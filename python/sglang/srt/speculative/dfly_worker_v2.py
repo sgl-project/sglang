@@ -145,7 +145,6 @@ class DFlyWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
@@ -217,7 +216,11 @@ class DFlyWorkerV2(BaseSpecWorker):
         host_tree = (
             HostVerifyTree.from_block(candidates) if verify.needs_host_tree else None
         )
-        logits, info = verify.adjust(logits_output, host_tree=host_tree, barrier=None)
+        logits, info = verify.adjust(
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
+        )
         num_correct_drafts, bonus_tokens, target_predict = self._accept(
             candidates=candidates,
             next_token_logits=logits,

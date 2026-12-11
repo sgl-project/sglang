@@ -315,6 +315,9 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           acc_rms[n] = warp::reduce_sum(acc_rms[n]);
           acc_dot[n] = warp::reduce_sum(acc_dot[n]);
         }
+        // Every warp must finish reading the previous chunk's partials before any warp overwrites them;
+        // the first chunk's slots were last read before the previous token's out-norm barrier.
+        if (ci > 0) ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
         if (lane_id == 0) {
 #pragma unroll
           for (uint32_t r = 0; r < an; ++r) {
@@ -323,6 +326,14 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
           }
         }
         ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+#ifdef SGL_ATTN_RES_TEST_READ_DELAY_CYCLES
+        // Test-only: warp 0 reads the partials late, so the other warps run ahead into the next chunk.
+        if (warp_id == 0 && ci + 1 < kNumChunks) {
+          const auto start = clock64();
+          while (clock64() - start < SGL_ATTN_RES_TEST_READ_DELAY_CYCLES) {
+          }
+        }
+#endif
         // Lane r totals row r, then broadcasts: an*16 smem loads per warp
         // instead of per thread.
         float lane_logit = 0.f;
@@ -588,12 +599,11 @@ struct AttnResFusedTmaKernel {
 
     if (num_tokens == 0) return;
 
-    [[maybe_unused]] static const bool attrs_set = [] {
+    runtime::init_per_device(device.unwrap(), [] {
       for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
-        CHECK_CUDA(cudaFuncSetAttribute(kTable[i], cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        runtime::set_max_dynamic_smem(kTable[i], kSmemBytes);
       }
-      return true;
-    }();
+    });
 
     const auto num_sm = runtime::get_sm_count(device.unwrap().device_id);
     const auto grid = std::min<int64_t>(static_cast<int64_t>(num_sm) * kOccupancy, num_tokens);
@@ -773,6 +783,481 @@ struct AttnResFusedTmaKernel {
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kAgTable[nvb], params);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Cluster-per-token fused Lamport AR + residual + attention-residual + RMSNorm.
+// One 16B vector (8 bf16) per thread across a cluster of kClusterSize CTAs,
+// ~256 B smem and ~48 regs/thread so the finish kernel co-resides on the same
+// SMs as the push kernel via PDL.
+// ---------------------------------------------------------------------------
+
+// Threads per CTA of the cluster finish kernel: one 16 B vector each, a row split over kClusterSize CTAs.
+template <int64_t kDim, uint32_t kClusterSize>
+inline constexpr uint32_t kLamportClusterThreads =
+    host::div_ceil(host::div_ceil(static_cast<uint32_t>(kDim / 8), kClusterSize), device::kWarpThreads) *
+    device::kWarpThreads;
+
+template <uint32_t kWorldSize>
+struct AttnResLamportParams {
+  const bf16_t* __restrict__ input;
+  const bf16_t* __restrict__ residual;
+  bf16_t* __restrict__ prefix_out;
+  const bf16_t* __restrict__ bank;
+  const bf16_t* __restrict__ cw;
+  const bf16_t* __restrict__ ow;
+  bf16_t* __restrict__ out;
+  int64_t stride_bm;
+  float eps;
+  uint32_t rank;
+  uint32_t num_tokens;
+  uint32_t half_vecs;
+  device::distributed::PushWorkSpace<kWorldSize> ws;
+};
+
+template <int64_t kDim, uint32_t kWorldSize, bool kTwoShot, bool kMcPush>
+__global__ __launch_bounds__(128) void attn_res_lamport_push_kernel(
+    const __grid_constant__ AttnResLamportParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecElems = 16 / sizeof(bf16_t);
+  constexpr uint32_t kRowVecs = kDim / kVecElems;
+  using vec_t = AlignedVector<bf16x2_t, kVecElems / 2>;
+  using Lamport = distributed::LamportTrait<bf16_t, kVecElems, /*kAtom=*/4>;
+  PDLWaitPrimary<true>();
+  PDLTriggerSecondary<true>();
+  const distributed::PushEpoch<kWorldSize> epoch{params.ws};
+  const auto r = params.rank;
+  const auto total = params.num_tokens * kRowVecs;
+  if constexpr (!kTwoShot) {
+    if constexpr (kMcPush) {
+      auto* const mc_ptr = params.ws.mc_workspace + epoch.slot_offset(r);
+      for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        vec_t vec;
+        vec.load(params.input, i);
+        Lamport::clear_pos_zero(vec.data());
+        ptx::st_multimem_16B(vec, mc_ptr, i);
+      }
+    } else {
+      void* push_ptrs[kWorldSize];
+#pragma unroll
+      for (uint32_t d = 0; d < kWorldSize; ++d) {
+        push_ptrs[d] = epoch.slot_ptr(d, r);
+      }
+      for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        vec_t vec;
+        vec.load(params.input, i);
+        Lamport::clear_pos_zero(vec.data());
+#pragma unroll
+        for (uint32_t d = 0; d < kWorldSize; ++d) {
+          ptx::st_relaxed_16B(vec, push_ptrs[d], i);
+        }
+      }
+    }
+  } else {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+      const auto token = i / kRowVecs;
+      const auto owner = token % kWorldSize;
+      if (owner == r) continue;
+      const auto col = i - token * kRowVecs;
+      vec_t vec;
+      vec.load(params.input, i);
+      Lamport::clear_pos_zero(vec.data());
+      ptx::st_relaxed_16B(vec, epoch.slot_ptr(owner, r), (token / kWorldSize) * kRowVecs + col);
+    }
+  }
+}
+
+template <uint32_t kClusterSize, uint32_t kNumWarps, uint32_t kCount>
+SGL_DEVICE void
+cluster_reduce_sum(const float (&vals)[kCount], float (&warp_tmp)[kNumWarps][kCount], float* cta_arr, float* out_arr) {
+  const auto tx = threadIdx.x;
+  const auto warp_id = tx / device::kWarpThreads;
+  const auto lane_id = tx % device::kWarpThreads;
+#pragma unroll
+  for (uint32_t k = 0; k < kCount; ++k) {
+    const float wsum = device::warp::reduce_sum(vals[k]);
+    if (lane_id == 0) warp_tmp[warp_id][k] = wsum;
+  }
+  __syncthreads();
+  if (tx < kCount) {
+    float s = 0.f;
+#pragma unroll
+    for (uint32_t w = 0; w < kNumWarps; ++w) {
+      s += warp_tmp[w][tx];
+    }
+    (kClusterSize > 1 ? cta_arr : out_arr)[tx] = s;
+  }
+  if constexpr (kClusterSize > 1) {
+    device::ptx::bar_cluster_sync();
+    if (tx < kCount) {
+      float total = 0.f;
+#pragma unroll
+      for (uint32_t c = 0; c < kClusterSize; ++c) {
+        float v;
+        asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(device::ptx::mapa_shared(&cta_arr[tx], c)));
+        total += v;
+      }
+      out_arr[tx] = total;
+    }
+  }
+  __syncthreads();
+}
+
+template <int64_t kDim, uint32_t kNvb, uint32_t kClusterSize, uint32_t kWorldSize, bool kTwoShot, bool kMcBcast>
+__global__ __launch_bounds__(kLamportClusterThreads<kDim, kClusterSize>) void attn_res_fused_lamport_cluster_kernel(
+    const __grid_constant__ AttnResLamportParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecElems = 16 / sizeof(bf16_t);
+  constexpr uint32_t kRowVecs = kDim / kVecElems;
+  constexpr uint32_t kBlockVecs = host::div_ceil(kRowVecs, kClusterSize);
+  constexpr uint32_t kNumWarps = kLamportClusterThreads<kDim, kClusterSize> / kWarpThreads;
+  constexpr uint32_t kFan = kWorldSize > 1 ? kWorldSize - 1 : 1;
+  constexpr float kScale = 1.f / static_cast<float>(kDim);
+  using vec_t = AlignedVector<bf16x2_t, kVecElems / 2>;
+  using Lamport = distributed::LamportTrait<bf16_t, kVecElems, /*kAtom=*/4>;
+
+  __shared__ float warp_bank[kNumWarps][2 * kNvb];
+  __shared__ float cta_bank[2 * kNvb];
+  __shared__ float cl_bank[2 * kNvb];
+  __shared__ float warp_pr[kNumWarps][2];
+  __shared__ float cta_pr[2];
+  __shared__ float cl_pr[2];
+  __shared__ float warp_ssq[kNumWarps][1];
+  __shared__ float cta_ssq[1];
+  __shared__ float cl_ssq[1];
+
+  // Safe to read the epoch before PDLWaitPrimary (despite the general rule on
+  // EpochCounter in communicator.cuh): the push kernel waits at PDLWaitPrimary
+  // before triggering us, so any prior epoch.commit() has already finished.
+  const distributed::PushEpoch<kWorldSize> epoch{params.ws};
+  const auto r = params.rank;
+  const auto cluster_id = blockIdx.x / kClusterSize;
+  const auto cta_rank = blockIdx.x % kClusterSize;
+  const auto n_own = (params.num_tokens + kWorldSize - 1 - r) / kWorldSize;
+  uint32_t token = cluster_id;
+  // Owner clusters take the lowest block indices so they are dispatched before
+  // non-owner clusters that poll for their broadcast.
+  if constexpr (kTwoShot) {
+    if (cluster_id < n_own) {
+      token = r + cluster_id * kWorldSize;
+    } else {
+      const auto j = cluster_id - n_own;
+      const auto q = j / kFan;
+      const auto rem = j - q * kFan;
+      token = q * kWorldSize + rem + (rem >= r ? 1 : 0);
+    }
+  }
+
+  const auto vid = cta_rank * kBlockVecs + threadIdx.x;
+  const bool valid = (threadIdx.x < kBlockVecs) && (vid < kRowVecs);
+  const auto owner = token % kWorldSize;
+  const auto row_base = (token / kWorldSize) * kRowVecs;
+  const auto global_vid = token * kRowVecs + vid;
+  const auto poll_base = epoch.slot_ptr(r);
+  const auto slot_vecs = params.ws.slot_bytes / static_cast<uint32_t>(sizeof(vec_t));
+  vec_t pos_zero_vec;
+  Lamport::fill_pos_zero(pos_zero_vec.data());
+
+  auto finish_lamport = [&](vec_t& prefix_v) {
+    if (!valid) return;
+    vec_t sum;
+    if constexpr (!kTwoShot) {
+      vec_t parts[kWorldSize];
+      bool pending;
+      do {
+        pending = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          ptx::ld_relaxed_16B(parts[i], poll_base, i * slot_vecs + global_vid);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          pending |= Lamport::has_pos_zero(parts[i].data());
+        }
+      } while (pending);
+      sum = device::reduce_vec(parts);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + global_vid);
+      }
+    } else if (owner == r) {
+      vec_t parts[kWorldSize];
+      vec_t local_vec;
+      local_vec.load(params.input, global_vid);
+      bool pending;
+      do {
+        pending = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) ptx::ld_relaxed_16B(parts[i], poll_base, i * slot_vecs + row_base + vid);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) pending |= Lamport::has_pos_zero(parts[i].data());
+        }
+      } while (pending);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i == r) parts[i] = local_vec;
+      }
+      sum = device::reduce_vec(parts);
+      Lamport::clear_pos_zero(sum.data());
+      if constexpr (kMcBcast) {
+        ptx::st_multimem_16B(sum, params.ws.mc_workspace + epoch.slot_offset(r), params.half_vecs + row_base + vid);
+      } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) ptx::st_relaxed_16B(sum, epoch.slot_ptr(i, r), params.half_vecs + row_base + vid);
+        }
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != r) ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + row_base + vid);
+      }
+    } else {
+      auto* const src = epoch.slot_ptr(r, owner);
+      do {
+        ptx::ld_relaxed_16B(sum, src, params.half_vecs + row_base + vid);
+      } while (Lamport::has_pos_zero(sum.data()));
+      ptx::st_global_16B(pos_zero_vec, src, params.half_vecs + row_base + vid);
+    }
+    if (params.residual != nullptr) {
+      vec_t res;
+      res.load(params.residual, global_vid);
+#pragma unroll
+      for (uint32_t k = 0; k < kVecElems / 2; ++k) {
+        sum[k] = cast<bf16x2_t>(math::add_f32x2(cast<float2>(sum[k]), cast<float2>(res[k])));
+      }
+    }
+    sum.store(params.prefix_out, global_vid);
+    prefix_v = sum;
+  };
+
+  // 1. In 2-shot mode, owner CTAs immediately reduce & multicast-broadcast.
+  vec_t prefix_v;
+  if constexpr (kTwoShot) {
+    if (owner == r) finish_lamport(prefix_v);
+  }
+
+  // 2. Load cw, ow, and all bank rows into registers, score bank rows (overlapped behind NVLink).
+  float2 cw2[kVecElems / 2] = {};
+  float2 ow2[kVecElems / 2] = {};
+  if (valid) {
+    vec_t cw_v, ow_v;
+    cw_v.load(params.cw, vid);
+    ow_v.load(params.ow, vid);
+#pragma unroll
+    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+      cw2[j] = cast<float2>(cw_v[j]);
+      ow2[j] = cast<float2>(ow_v[j]);
+    }
+  }
+
+  // Sum of squares and dot with cw over this thread's vector.
+  const auto score = [&](const vec_t& v, float& ssq, float& dot) {
+    float2 ssq2 = make_float2(0.f, 0.f);
+    float2 dot2 = make_float2(0.f, 0.f);
+#pragma unroll
+    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+      const auto f = cast<float2>(v[j]);
+      ssq2 = math::fma_f32x2(f, f, ssq2);
+      dot2 = math::fma_f32x2(f, cw2[j], dot2);
+    }
+    ssq = ssq2.x + ssq2.y;
+    dot = dot2.x + dot2.y;
+  };
+
+  vec_t bank_v[kNvb];
+  float bank_stats[2 * kNvb] = {};
+  if (valid) {
+    const auto* const bank_tok = params.bank + static_cast<int64_t>(token) * params.stride_bm;
+#pragma unroll
+    for (uint32_t b = 0; b < kNvb; ++b) {
+      bank_v[b].load(bank_tok + static_cast<int64_t>(b) * kDim, vid);
+      score(bank_v[b], bank_stats[b], bank_stats[kNvb + b]);
+    }
+  }
+  cluster_reduce_sum<kClusterSize, kNumWarps, 2 * kNvb>(bank_stats, warp_bank, cta_bank, cl_bank);
+
+  float logit[kNvb];
+  float run_max = -FLT_MAX;
+#pragma unroll
+  for (uint32_t b = 0; b < kNvb; ++b) {
+    logit[b] = cl_bank[kNvb + b] * rsqrtf(cl_bank[b] * kScale + params.eps);
+    run_max = fmaxf(run_max, logit[b]);
+  }
+  float run_sum = 0.f;
+  float2 acc[kVecElems / 2] = {};
+#pragma unroll
+  for (uint32_t b = 0; b < kNvb; ++b) {
+    const float w = exp2f((logit[b] - run_max) * math::log2e);
+    run_sum += w;
+    if (valid) {
+      const float2 w2 = make_float2(w, w);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+        acc[j] = math::fma_f32x2(w2, cast<float2>(bank_v[b][j]), acc[j]);
+      }
+    }
+  }
+
+  // 3. Poll Lamport AR for non-owners (or all CTAs in 1-shot) straight into prefix_v.
+  if constexpr (!kTwoShot) {
+    finish_lamport(prefix_v);
+  } else if (owner != r) {
+    finish_lamport(prefix_v);
+  }
+
+  // 4. Score prefix_v, fold into softmax accumulator, and run fused output RMSNorm.
+  float pr_stats[2] = {0.f, 0.f};
+  if (valid) score(prefix_v, pr_stats[0], pr_stats[1]);
+  cluster_reduce_sum<kClusterSize, kNumWarps, 2>(pr_stats, warp_pr, cta_pr, cl_pr);
+
+  const float pr_logit = cl_pr[1] * rsqrtf(cl_pr[0] * kScale + params.eps);
+  const float new_max = fmaxf(run_max, pr_logit);
+  const float corr = exp2f((run_max - new_max) * math::log2e);
+  const float pr_w = exp2f((pr_logit - new_max) * math::log2e);
+  run_sum = run_sum * corr + pr_w;
+
+  float ssq_arr[1] = {0.f};
+  if (valid) {
+    const float2 corr2 = make_float2(corr, corr);
+    const float2 pr_w2 = make_float2(pr_w, pr_w);
+    float2 ssq2 = make_float2(0.f, 0.f);
+#pragma unroll
+    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+      acc[j] = math::fma_f32x2(pr_w2, cast<float2>(prefix_v[j]), math::mul_f32x2(acc[j], corr2));
+      ssq2 = math::fma_f32x2(acc[j], acc[j], ssq2);
+    }
+    ssq_arr[0] = ssq2.x + ssq2.y;
+  }
+  cluster_reduce_sum<kClusterSize, kNumWarps, 1>(ssq_arr, warp_ssq, cta_ssq, cl_ssq);
+  if constexpr (kClusterSize > 1) {
+    // Arrive now (before out store + self-gather clear) to overlap cluster teardown.
+    ptx::bar_cluster_arrive_relaxed();
+  }
+
+  if (valid) {
+    const float inv_sum = 1.f / run_sum;
+    const float scale = inv_sum * rsqrtf(cl_ssq[0] * inv_sum * inv_sum * kScale + params.eps);
+    const float2 scale2 = make_float2(scale, scale);
+    vec_t out_vec;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+      out_vec[j] = cast<bf16x2_t>(math::mul_f32x2(math::mul_f32x2(acc[j], scale2), ow2[j]));
+    }
+    out_vec.store(params.out, global_vid);
+
+    if constexpr (kTwoShot && kMcBcast) {
+      if (owner == r) {
+        vec_t got;
+        do {
+          ptx::ld_relaxed_16B(got, poll_base, r * slot_vecs + params.half_vecs + row_base + vid);
+        } while (Lamport::has_pos_zero(got.data()));
+        ptx::st_global_16B(pos_zero_vec, poll_base, r * slot_vecs + params.half_vecs + row_base + vid);
+      }
+    }
+  }
+
+  if constexpr (kClusterSize > 1) {
+    ptx::bar_cluster_wait_acquire();
+  }
+  PDLWaitPrimary<true>();
+  PDLTriggerSecondary<true>();
+  __syncthreads();
+  epoch.commit();
+}
+
+template <int64_t kDim, uint32_t kMaxBankRows, uint32_t kClusterSize, uint32_t kWorldSize, bool kTwoShot>
+struct AttnResFusedLamportKernel {
+  using KernelFn = void (*)(const AttnResLamportParams<kWorldSize>);
+  static constexpr uint32_t kNumThreads = kLamportClusterThreads<kDim, kClusterSize>;
+
+  template <bool kMc, std::size_t... I>
+  static constexpr auto make_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{
+        nullptr, attn_res_fused_lamport_cluster_kernel<kDim, I + 1, kClusterSize, kWorldSize, kTwoShot, kMc>...};
+  }
+  // Multicast only changes the 2-shot finish and the 1-shot push, and needs 8+ ranks.
+  static constexpr bool kMcFinish = kWorldSize >= 8 && kTwoShot;
+  static constexpr bool kMcPush = kWorldSize >= 8 && !kTwoShot;
+  static constexpr auto kTableMc = make_table<kMcFinish>(std::make_index_sequence<kMaxBankRows>{});
+  static constexpr auto kTableUc = make_table<false>(std::make_index_sequence<kMaxBankRows>{});
+
+  static void
+  run(CommunicatorRef ref,
+      const tvm::ffi::TensorView input,
+      std::optional<tvm::ffi::TensorView> residual,
+      const tvm::ffi::TensorView prefix_out,
+      const tvm::ffi::TensorView bank,
+      const tvm::ffi::TensorView cw,
+      const tvm::ffi::TensorView ow,
+      const tvm::ffi::TensorView out,
+      int64_t nvb,
+      double eps) {
+    using namespace host;
+    const auto& push = ref.get()->get_push_obj();
+    RuntimeCheck(push.world_size == kWorldSize, "fused lamport: world_size mismatch");
+
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto NB_ = SymbolicSize{"num_bank_slots"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({T_, kDim})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(input)
+        .verify(prefix_out)
+        .verify(out);
+    if (residual.has_value()) {
+      TensorMatcher({T_, kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(residual.value());
+    }
+    TensorMatcher({T_, NB_, kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(bank);
+    TensorMatcher({kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(cw).verify(ow);
+
+    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
+    const auto NB = static_cast<int64_t>(NB_.unwrap());
+    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused lamport: invalid nvb=", nvb, " NB=", NB);
+    if (num_tokens == 0) return;
+
+    constexpr uint32_t kRowVecs = kDim / 8;
+    const auto half_vecs = div_ceil(static_cast<uint32_t>(num_tokens), kWorldSize) * kRowVecs;
+    const int64_t need_bytes = kTwoShot ? int64_t{2} * half_vecs * 16 : num_tokens * kDim * sizeof(bf16_t);
+    const auto ws = push.get_workspace<kWorldSize>(need_bytes);
+    const bool multicast = kWorldSize >= 8 && ws.mc_workspace != nullptr;
+
+    const auto params = AttnResLamportParams<kWorldSize>{
+        .input = static_cast<const bf16_t*>(input.data_ptr()),
+        .residual = residual.has_value() ? static_cast<const bf16_t*>(residual.value().data_ptr()) : nullptr,
+        .prefix_out = static_cast<bf16_t*>(prefix_out.data_ptr()),
+        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
+        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
+        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
+        .out = static_cast<bf16_t*>(out.data_ptr()),
+        .stride_bm = NB * kDim,
+        .eps = static_cast<float>(eps),
+        .rank = push.rank,
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .half_vecs = half_vecs,
+        .ws = ws,
+    };
+
+    const auto push_kernel = multicast ? attn_res_lamport_push_kernel<kDim, kWorldSize, kTwoShot, kMcPush>
+                                       : attn_res_lamport_push_kernel<kDim, kWorldSize, kTwoShot, false>;
+    const auto push_blocks =
+        std::min(push.default_blocks, div_ceil(static_cast<uint32_t>(num_tokens) * kRowVecs, 128u));
+    LaunchKernel(push_blocks, 128u, device.unwrap()).enable_pdl(true)(push_kernel, params);
+
+    const auto finish_kernel = multicast ? kTableMc[nvb] : kTableUc[nvb];
+    if constexpr (kClusterSize > 1) {
+      LaunchKernel(num_tokens * kClusterSize, kNumThreads, device.unwrap())
+          .config({.use_pdl = true, .cluster_dim = dim3(kClusterSize, 1, 1)})(finish_kernel, params);
+    } else {
+      LaunchKernel(num_tokens, kNumThreads, device.unwrap()).enable_pdl(true)(finish_kernel, params);
+    }
   }
 };
 

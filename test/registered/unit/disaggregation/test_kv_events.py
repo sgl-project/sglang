@@ -34,7 +34,7 @@ from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestLocalKvEventSource(CustomTestCase):
@@ -69,6 +69,17 @@ class TestLocalKvEventSource(CustomTestCase):
                     ),
                 )
                 self._assert_event_received(publisher, source)
+
+    def test_wildcard_bind_reports_the_advertised_host(self):
+        port = get_free_port()
+        publisher = self._publisher(endpoint=f"tcp://*:{port}")
+        self.assertEqual(
+            publisher.describe_local_source(64, advertise_host="10.1.2.3")["endpoint"],
+            f"tcp://10.1.2.3:{port}",
+        )
+        self.assertEqual(
+            publisher.describe_local_source(64)["endpoint"], f"tcp://127.0.0.1:{port}"
+        )
 
     def _assert_event_received(self, publisher, source):
         with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
@@ -151,6 +162,33 @@ class TestBlockStoredWireFormat(CustomTestCase):
         self.assertIsInstance(round_tripped.events[3], BlockRemoved)
         self.assertIsInstance(round_tripped.events[4], AllBlocksCleared)
 
+    def test_ownership_is_an_optional_map_key(self):
+        """Framework events omit it; backend-owned events name their owner."""
+        framework = [
+            self._event(),
+            BlockRemoved(block_hashes=[123], medium=StorageMedium.GPU),
+            AllBlocksCleared(),
+        ]
+        owned = [
+            msgspec.structs.replace(
+                self._event(), medium=StorageMedium.CPU, ownership="kvcr"
+            ),
+            BlockRemoved(
+                block_hashes=[123], medium=StorageMedium.CPU, ownership="kvcr"
+            ),
+        ]
+        for event in framework:
+            encoded = msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+            self.assertNotIn("ownership", encoded)
+        batch = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(KVEventBatch(ts=1.0, events=framework + owned)),
+            type=KVEventBatch,
+        )
+        self.assertEqual(
+            [getattr(event, "ownership", None) for event in batch.events],
+            [None, None, None, "kvcr", "kvcr"],
+        )
+
 
 class TestNamespacedBlockHash(CustomTestCase):
     def test_values_are_pinned(self):
@@ -164,6 +202,147 @@ class TestNamespacedBlockHash(CustomTestCase):
         self.assertEqual(
             namespaced_block_hash(-5, namespace_seed=seed), -1810974732006142875
         )
+
+    def test_bidir_extra_key_preserves_causal_and_isolates_default_kv_events(self):
+        import sys
+        import types
+        from array import array
+        from types import SimpleNamespace
+
+        from sglang.srt.disaggregation.kv_events import (
+            _escape_causal_extra_key,
+            _is_bidir_extra_key,
+            _unescape_causal_extra_key,
+        )
+        from sglang.srt.managers.req import Req
+        from sglang.srt.mem_cache.events import (
+            KvEventLoraNames,
+            event_namespace_seed,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # Printable causal extra_key values stay unchanged across upgrades.
+        for key in ("bidirectional-translation", "bidir", "bidir-foo"):
+            req = Req(
+                rid=f"c-{key}",
+                origin_input_text="",
+                origin_input_ids=array("q", [1, 2, 3]),
+                sampling_params=SamplingParams(),
+                extra_key=key,
+                bidir_prefix_len=-1,
+            )
+            self.assertEqual(req.extra_key, key)
+            self.assertFalse(_is_bidir_extra_key(req.extra_key))
+
+        # Adversarial control-prefixed causal keys escape injectively and invert.
+        raw_ctrl = "\x1fsglang_bidir:abcd|0|"
+        escaped = _escape_causal_extra_key(raw_ctrl)
+        self.assertFalse(_is_bidir_extra_key(escaped))
+        self.assertEqual(_unescape_causal_extra_key(escaped), raw_ctrl)
+
+        bidir_req = Req(
+            rid="b-1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2, 3, 4]),
+            sampling_params=SamplingParams(),
+            extra_key="bidirectional-translation",
+            bidir_prefix_len=4,
+        )
+        self.assertTrue(_is_bidir_extra_key(bidir_req.extra_key))
+
+        lora_names = KvEventLoraNames()
+        causal_seed = event_namespace_seed(
+            extra_key=None,
+            cache_salt=None,
+            dynamo_format=False,
+            lora_names=lora_names,
+        )
+        bidir_seed = event_namespace_seed(
+            extra_key=bidir_req.extra_key,
+            cache_salt=None,
+            dynamo_format=False,
+            lora_names=lora_names,
+        )
+        self.assertIsNone(causal_seed)
+        self.assertIsNotNone(bidir_seed)
+        self.assertNotEqual(
+            namespaced_block_hash(block_hash=123, namespace_seed=bidir_seed),
+            namespaced_block_hash(block_hash=123, namespace_seed=causal_seed),
+        )
+
+        # Rust adapter default-format events mirror event_namespace_seed.
+        fake_ext = types.ModuleType("sglang.srt.mem_cache.rust_tree_core.extension")
+        fake_ext.bindings = SimpleNamespace()
+        with patch.dict(
+            sys.modules, {"sglang.srt.mem_cache.rust_tree_core.extension": fake_ext}
+        ):
+            from sglang.srt.mem_cache.rust_tree_core.adapter import (
+                _kv_event_from_tagged,
+            )
+
+            stored_c = _kv_event_from_tagged(
+                event=("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None),
+                lora_names=lora_names,
+                dynamo_format=False,
+            )
+            stored_b = _kv_event_from_tagged(
+                event=(
+                    "block_stored",
+                    [123],
+                    None,
+                    [1, 2],
+                    2,
+                    "GPU",
+                    None,
+                    None,
+                    bidir_req.extra_key,
+                ),
+                lora_names=lora_names,
+                dynamo_format=False,
+            )
+            removed_c = _kv_event_from_tagged(
+                event=("block_removed", [123], "GPU", None),
+                lora_names=lora_names,
+                dynamo_format=False,
+            )
+            removed_b = _kv_event_from_tagged(
+                event=("block_removed", [123], "GPU", bidir_req.extra_key),
+                lora_names=lora_names,
+                dynamo_format=False,
+            )
+        self.assertEqual(stored_c.block_hashes, [123])
+        self.assertEqual(removed_c.block_hashes, [123])
+        self.assertEqual(
+            stored_b.block_hashes,
+            [namespaced_block_hash(block_hash=123, namespace_seed=bidir_seed)],
+        )
+        self.assertEqual(removed_b.block_hashes, stored_b.block_hashes)
+
+        # LoRA table keeps one normalized entry across distinct bidir states.
+        lora_id = "a" * 32
+        b1 = Req(
+            rid="bl1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2]),
+            sampling_params=SamplingParams(),
+            lora_id=lora_id,
+            bidir_prefix_len=2,
+        )
+        b2 = Req(
+            rid="bl2",
+            origin_input_text="",
+            origin_input_ids=array("q", [3, 4]),
+            sampling_params=SamplingParams(),
+            lora_id=lora_id,
+            bidir_prefix_len=2,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        lora_names.register(req=b1, lora_name="adapter-x")
+        self.assertEqual(lora_names.get(b2.extra_key), "adapter-x")
+        with get_parallel().override(tp_rank=0):
+            b1.set_finish_with_abort("aborted")
+        self.assertEqual(b1.extra_key, lora_id)
 
 
 class TestReplay(CustomTestCase):

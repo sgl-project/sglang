@@ -19,7 +19,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ROOM = 7
 _INDEX_PAGE_BYTES = 64 * (128 + 4)
@@ -176,7 +176,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         sender.trace_ctx = Mock()
         sender.conclude_state = None
         sender._transfer_start_time = None
-        sender._early_send_wait_event = None
+        sender._next_send_wait_event = None
         sender._transfer_metric = KVTransferMetric()
         sender._transfer_num_kv_indices = 0
         sender._transfer_num_state_indices = 0
