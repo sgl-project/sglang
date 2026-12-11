@@ -82,9 +82,8 @@ This plugin replaces the Core modifications of [#53817](https://github.com/sgl-p
 This experimental, opt-in extension follows up
 [#53817](https://github.com/sgl-project/sglang/pull/53817). It is a draft, tested on GPU only with
 BREAKABLE prefill graphs at TP2 on 2 × MI355X, with Qwen2.5-0.5B-Instruct and with
-DeepSeek-V4.1-Flash and DSpark, where a recapture keeps memory (see **Graph release
-and the graph pool**). It is NOT suitable for production serving. FULL prefill
-recapture has not run on a GPU.
+DeepSeek-V4.1-Flash and DSpark, and NOT suitable for production serving. FULL
+prefill recapture has not run on a GPU.
 
 ```python
 # Candidate module:
@@ -142,12 +141,12 @@ something allocated from it is alive (`use_count > 0`,
 [#44284](https://github.com/sgl-project/sglang/issues/44284)). Graphs that stay
 in the pool, such as a speculative draft's, keep it from being released.
 
-With speculative decoding that is every recapture: the draft's graphs keep the
-pool, and a recapture reuses the reset prefill graphs' blocks only in part. On
-DeepSeek-V4.1-Flash at TP2 with DSpark, free memory after each restore fell by
-0.5 to 1.1 GiB per cycle, and a capture that raised and was rolled back left
-one rank with 5.0 GiB less free, so `test_e2e_prefill.py` fails its two memory
-checks there.
+Before capturing, recapture collects the released runners with the heap
+unfrozen, and keeps it unfrozen until the captures end. A runner and its backend
+reference each other, and the Scheduler's heap is frozen, so a plain
+`gc.collect()` would leave them to the collection that ends the next capture;
+that capture would allocate beside them and leave split segments the allocator
+cannot return.
 
 A fresh pool leaks under custom all-reduce's registered capture: custom
 all-reduce registers every recapture's new buffer addresses as IPC handles,
