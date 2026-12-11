@@ -1629,9 +1629,10 @@ class DummyModelLoader(BaseModelLoader):
 
     @staticmethod
     def _process_dummy_weights(module, quant_method):
+        from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
         from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
-        if isinstance(quant_method, Mxfp4MoEMethod):
+        if isinstance(quant_method, (Mxfp4MoEMethod, KTEPWrapperMethod)):
             quant_method.process_weights_after_loading(module, dummy_weights=True)
         else:
             quant_method.process_weights_after_loading(module)
