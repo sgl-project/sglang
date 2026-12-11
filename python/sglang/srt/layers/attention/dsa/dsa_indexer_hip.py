@@ -574,6 +574,7 @@ def fp4_dcp_gather_index_k(
 ):
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import (
+        dcp_gather_plans,
         dcp_gather_request_rows,
     )
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
@@ -600,7 +601,7 @@ def fp4_dcp_gather_index_k(
         max(int(local_lens_cpu.max()), 1),
     )
     return fp4_index_hip.stage_fp4_index_k_rows(
-        dcp_gather_request_rows(rows, seq_lens_cpu)
+        dcp_gather_request_rows(rows, seq_lens_cpu, plans=dcp_gather_plans(metadata))
     )
 
 
