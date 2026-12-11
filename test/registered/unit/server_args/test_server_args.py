@@ -53,6 +53,7 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_cache_compatibility,
     handle_int8_kv_cache_compatibility,
     handle_kv4_compatibility,
+    handle_mxfp4_ds_mla_kv_cache_compatibility,
     handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
     handle_platform_kv_cache_dtype_compatibility,
@@ -2048,6 +2049,108 @@ class TestMxfp8KVCacheCompatibility(CustomTestCase):
                     arch="Inkling2ForConditionalGeneration",
                     enable_unified_memory=True,
                 )
+
+
+class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
+    @staticmethod
+    def _resolve(
+        *,
+        is_hip=True,
+        arch="KimiK31ForConditionalGeneration",
+        index_topk=2048,
+        **overrides,
+    ):
+        defaults = dict(
+            model_path="dummy",
+            kv_cache_dtype="mxfp4_ds_mla",
+            device="cuda",
+            page_size=1,
+            attention_backend="dsa",
+            dsa_prefill_backend="triton",
+            dsa_decode_backend="triton",
+        )
+        args = ServerArgs(**(defaults | overrides))
+        hf = SimpleNamespace(architectures=[arch], index_topk=index_topk)
+        args._model_config = SimpleNamespace(
+            hf_config=hf, kv_lora_rank=512, qk_rope_head_dim=64
+        )
+        with override_platform(is_hip=is_hip):
+            handle_mxfp4_ds_mla_kv_cache_compatibility(args)
+
+    def test_valid_config_is_admitted(self):
+        self._resolve()
+        self._resolve(
+            attention_backend="triton",
+            prefill_attention_backend="dsa",
+            decode_attention_backend="dsa",
+        )
+
+    def test_unsupported_flags_and_backends_are_rejected(self):
+        cases = (
+            ("speculative_algorithm", "DFLASH", "--speculative-algorithm"),
+            (
+                "dsa_paged_mqa_logits_backend",
+                "deepgemm",
+                "--dsa-paged-mqa-logits-backend",
+            ),
+            ("dsa_prefill_backend", "aiter", "--dsa-prefill-backend"),
+            ("dsa_decode_backend", "aiter", "--dsa-decode-backend"),
+            ("dcp_size", 2, "requires DCP1"),
+            ("attn_cp_size", 2, "requires DCP1"),
+            ("enable_prefill_cp", True, "requires DCP1"),
+            ("attention_backend", "triton", "requires the DSA attention backend"),
+        )
+        for field, value, pattern in cases:
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, pattern),
+            ):
+                self._resolve(**{field: value})
+
+    def test_other_dtype_returns_early_and_rejects_draft_pool(self):
+        self._resolve(is_hip=False, kv_cache_dtype="auto")
+        with self.assertRaisesRegex(ValueError, "does not support speculative draft"):
+            self._resolve(
+                is_hip=False,
+                kv_cache_dtype="auto",
+                speculative_draft_kv_cache_dtype="mxfp4_ds_mla",
+            )
+
+    def test_requires_rocm_and_kimi_k31(self):
+        with self.assertRaisesRegex(ValueError, "requires ROCm"):
+            self._resolve(is_hip=False)
+        with self.assertRaisesRegex(ValueError, "only supports Kimi-K3.1"):
+            self._resolve(arch="OtherModel")
+        with self.assertRaisesRegex(ValueError, "only supports Kimi-K3.1"):
+            self._resolve(index_topk=None)
+
+    def test_uint8_row_sizing_uses_400_bytes_for_mxfp4_ds_mla(self):
+        from sglang.srt.mem_cache import kv_cache_configurator as pools
+
+        hf = SimpleNamespace(
+            architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
+        )
+        model = SimpleNamespace(
+            hf_config=hf,
+            hf_text_config=hf,
+            dtype=torch.bfloat16,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+        )
+        kwargs = dict(model_config=model, kv_cache_dtype=torch.uint8)
+        with patch.object(pools, "_is_hip", True):
+            with get_context().override_server_args(
+                kv_cache_dtype="mxfp4_ds_mla",
+                dsa_prefill_backend="triton",
+                dsa_decode_backend="triton",
+            ):
+                self.assertEqual(pools.calculate_mla_kv_cache_dim(**kwargs), 400)
+            with get_context().override_server_args(
+                kv_cache_dtype="auto",
+                dsa_prefill_backend="triton",
+                dsa_decode_backend="triton",
+            ):
+                self.assertEqual(pools.calculate_mla_kv_cache_dim(**kwargs), 576)
 
 
 class TestLoraForwardDomains(unittest.TestCase):

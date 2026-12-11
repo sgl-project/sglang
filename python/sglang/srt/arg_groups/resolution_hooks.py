@@ -67,6 +67,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_linear_attn_backend",
         "handle_kv4_compatibility",
         "handle_mxfp8_kv_cache_compatibility",
+        "handle_mxfp4_ds_mla_kv_cache_compatibility",
         "handle_indexer_kv_cache_compatibility",
         "handle_platform_kv_cache_dtype_compatibility",
         "handle_amd_specifics",

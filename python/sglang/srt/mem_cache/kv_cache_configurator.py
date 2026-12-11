@@ -4496,6 +4496,13 @@ def calculate_mla_kv_cache_dim(
 
         return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
 
+    if (
+        _is_hip
+        and kv_cache_dtype == torch.uint8
+        and get_model().kv_cache_dtype == "mxfp4_ds_mla"
+    ):
+        return 400
+
     return kv_cache_dim
 
 

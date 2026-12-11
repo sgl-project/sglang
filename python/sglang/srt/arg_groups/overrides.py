@@ -715,11 +715,12 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         )
         return declared
 
+    if kimi_k31:
+        return _kimi_k31_dsa_backends(view)
+
     import torch
 
     major, _ = torch.cuda.get_device_capability()
-    if kimi_k31:
-        return _kimi_k31_dsa_backends(view)
 
     kv_cache_dtype = view.kv_cache_dtype
     user_set_prefill = view.dsa_prefill_backend is not None
@@ -873,12 +874,13 @@ def _kimi_k31_default_dsa_backend(view: Any) -> str:
 
 
 def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
-    if view.kv_cache_dtype not in ("auto", "fp8_e4m3"):
+    if view.kv_cache_dtype not in ("auto", "fp8_e4m3", "mxfp4_ds_mla"):
         raise ValueError(
             "Kimi-K3.1 requires --kv-cache-dtype fp8_e4m3 (the reference "
-            f"fp8_ds_mla format); got {view.kv_cache_dtype!r}."
+            "fp8_ds_mla format) or mxfp4_ds_mla on ROCm; "
+            f"got {view.kv_cache_dtype!r}."
         )
-    if view.kv_cache_dtype != "fp8_e4m3":
+    if view.kv_cache_dtype == "auto":
         logger.warning("Setting KV cache dtype to fp8_e4m3 for Kimi-K3.1.")
         return {"kv_cache_dtype": "fp8_e4m3"}
     return {}
