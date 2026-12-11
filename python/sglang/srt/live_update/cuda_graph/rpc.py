@@ -10,7 +10,13 @@ is one commit on an idle engine, and switching a Python call site stands in for 
         call_site="sglang.srt.layers.activation:silu_and_mul",
         shapes=[[8, 6144], [256, 6144]], pdl_safe=True, out="/tmp/swap.json")
 
-Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release, call. The KV cache is flushed after every op that changes what
+Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release, call.
+
+With tensor parallelism every rank runs each op. ``swap`` and ``edit`` keep the ranks consistent: after each rank
+decides, the ranks agree (all recapture if any must, since a recapture runs collectives), and after each rank
+applies, a failure on any rank makes the others undo, so no rank keeps a change the others do not have.
+``mismatch_on_rank``, ``fail_decide_on_rank`` and ``fail_apply_on_rank`` inject a canary mismatch, a failure before
+deciding, or an apply failure on one rank, for tests. The KV cache is flushed after every op that changes what
 the graphs compute, as the Model Forward level does.
 """
 
@@ -31,6 +37,7 @@ from sglang.srt.live_update.cuda_graph.probe import canary, probe, swap_from_pro
 from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
+    GraphPlan,
     GraphUpdateRefused,
     LaunchOverride,
     TopologyEdit,
@@ -75,6 +82,36 @@ def _paired_calls(old: str, new: str, p: dict, shapes) -> tuple[list, list]:
     return olds, news
 
 
+def _rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _gather(obj) -> list:
+    """``obj`` from every rank running this rpc, in rank order: the group the scheduler gathers rpc errors in."""
+    if not torch.distributed.is_initialized():
+        return [obj]
+    from sglang.srt.distributed.communication_op import (
+        control_request_all_gather_object,
+    )
+
+    return control_request_all_gather_object(obj)
+
+
+def _decide(step: GraphStep, p: dict, inputs: Callable[[], dict]) -> GraphPlan:
+    """This rank's plan from ``inputs()`` (probes, canary), agreed with the other ranks: every rank recaptures if
+    any rank must. Every rank reaches the gather, so a rank that fails before deciding cannot hang the others."""
+    plan, error = None, None
+    try:
+        plan = msgspec.to_builtins(step.decide(plan=_kernel_plan(p), **inputs()))
+    except Exception as exc:
+        error = f"rank {_rank()}: {exc}"
+    gathered = _gather((plan, error))
+    errors = [e for _, e in gathered if e]
+    if errors:
+        raise RuntimeError("no rank changed anything: " + "; ".join(errors))
+    return step.agree([msgspec.convert(x, GraphPlan) for x, _ in gathered])
+
+
 def _kernel_plan(p: dict) -> Plan:
     """The live-update plan of an edit that changes only a kernel source."""
     return Plan(
@@ -84,11 +121,24 @@ def _kernel_plan(p: dict) -> Plan:
     )
 
 
-def _commit(step: GraphStep, gp, site: Optional[tuple[str, str]] = None) -> dict:
+def _commit(
+    step: GraphStep, gp, p: dict, site: Optional[tuple[str, str]] = None
+) -> dict:
     out = dict(plan=msgspec.to_builtins(gp), applied=False)
     if gp.release_graphs:
         return out  # the prototype stops here; RankUpdater would release and recapture
-    receipt = step.rebuild()
+    receipt, error = None, None
+    try:
+        if _rank() == p.get("fail_apply_on_rank", -1):
+            raise GraphUpdateRefused("forced apply failure (fail_apply_on_rank)")
+        receipt = step.rebuild()
+    except Exception as exc:  # each rank's apply is all-or-nothing; this makes the commit so across ranks
+        error = f"rank {_rank()}: {exc}"
+    errors = [e for e in _gather(error) if e]
+    if errors:
+        if receipt is not None:
+            step.undo()
+        raise RuntimeError("commit undone on every rank: " + "; ".join(errors))
     if site and site[0]:
         module, attr = _resolve(site[0])
         new_module, new_attr = _resolve(site[1])
@@ -103,36 +153,42 @@ def _swap(step: GraphStep, p: dict) -> dict:
     """Swap ``old`` for ``new``. Unless ``canary`` is false, the launchers are also compared at ``canary_rows``
     and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE."""
     launch = LaunchOverride(block=tuple(p["block"])) if p.get("block") else None
-    cols = p.get("shapes", [[8, 6144]])[0][1]
-    extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
-    if not p.get("canary", True):
-        extra = []
-    q = dict(p, shapes=p.get("shapes", [[8, 6144]]) + extra)
-    swap = swap_from_probes(
-        _calls(p["old"], q),
-        _calls(p["new"], q),
-        launch=launch,
-        pdl_safe=p.get("pdl_safe", False),
-    )
-    if extra:
-        olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
-        labels = [f"{r}x{c}" for r, c in q["shapes"]]
-        mismatches = canary(olds, news, launch=launch, labels=labels)
-        swap = msgspec.structs.replace(swap, mismatches=mismatches)
-    gp = step.decide(
-        plan=_kernel_plan(p), swaps=[swap], compact=p.get("compact", False)
-    )
-    return _commit(step, gp, site=(p.get("call_site"), p["new"]))
+
+    def inputs() -> dict:
+        if _rank() == p.get("fail_decide_on_rank", -1):
+            raise RuntimeError("forced probe failure (fail_decide_on_rank)")
+        cols = p.get("shapes", [[8, 6144]])[0][1]
+        extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
+        if not p.get("canary", True):
+            extra = []
+        q = dict(p, shapes=p.get("shapes", [[8, 6144]]) + extra)
+        swap = swap_from_probes(
+            _calls(p["old"], q),
+            _calls(p["new"], q),
+            launch=launch,
+            pdl_safe=p.get("pdl_safe", False),
+        )
+        if extra:
+            olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
+            labels = [f"{r}x{c}" for r, c in q["shapes"]]
+            mismatches = canary(olds, news, launch=launch, labels=labels)
+            if _rank() == p.get("mismatch_on_rank", -1):
+                mismatches += ("forced (mismatch_on_rank)",)
+            swap = msgspec.structs.replace(swap, mismatches=mismatches)
+        return dict(swaps=[swap], compact=p.get("compact", False))
+
+    gp = _decide(step, p, inputs)
+    return _commit(step, gp, p, site=(p.get("call_site"), p["new"]))
 
 
 def _edit(step: GraphStep, p: dict) -> dict:
-    (ref, _), *_ = probe(_calls(p["kernel_of"], p)[0])
-    gp = step.decide(
-        plan=_kernel_plan(p),
-        swaps=[],
-        edits=[TopologyEdit(kind=EditKind(p["kind"]), kernel=ref)],
-    )
-    return _commit(step, gp)
+    def inputs() -> dict:
+        (ref, _), *_ = probe(_calls(p["kernel_of"], p)[0])
+        return dict(
+            swaps=[], edits=[TopologyEdit(kind=EditKind(p["kind"]), kernel=ref)]
+        )
+
+    return _commit(step, _decide(step, p, inputs), p)
 
 
 def _plan(step: GraphStep, p: dict) -> dict:
@@ -205,10 +261,13 @@ def _retire(step: GraphStep, p: dict) -> dict:
 
 
 def _references(step: GraphStep, p: dict) -> dict:
-    """Graph nodes that can still launch each kernel, pending undos included, by kernel name."""
+    """Graph nodes that can still launch each kernel, pending undos included, by kernel name (``all_ranks``: also
+    every rank's counts, in rank order)."""
     names: collections.Counter = collections.Counter()
     for func, n in step.references().items():
         names[driver.func_name(func)] += n
+    if p.get("all_ranks"):
+        return dict(nodes=dict(names), per_rank=_gather(dict(names)))
     return dict(nodes=dict(names))
 
 
@@ -264,8 +323,7 @@ def handle(
     result = _OPS[params["op"]](_STEP, params)
     if params["op"] not in _READ_ONLY and flush_cache is not None:
         flush_cache()
-    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    if params.get("out") and rank == 0:
+    if params.get("out") and _rank() == 0:
         with open(params["out"], "w") as f:
             json.dump(result, f, indent=1)
     return result
