@@ -32,6 +32,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_quant_fp8,
     static_quant_fp8,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
@@ -3311,6 +3312,38 @@ def use_aiter_bpreshuffle_gemm(output_size: int) -> bool:
     return _use_aiter_ck and output_size % 64 == 0
 
 
+def _triton_scaled_mm_deterministic(
+    qinput: torch.Tensor,
+    weight: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fixed K-reduction and N-tiling FP8 GEMM for batch-invariant outputs."""
+    qinput_2d = qinput.view(-1, qinput.shape[-1])
+    if not qinput_2d.is_contiguous():
+        qinput_2d = qinput_2d.contiguous()
+    # Keep K reduction and N tiling fixed so prefill, decode, and cache hits
+    # agree across arbitrary batch sizes and orderings. Only the row tile varies.
+    m = qinput_2d.shape[0]
+    block_m = 16 if m <= 16 else 32 if m < 128 else 128
+    return triton_scaled_mm(
+        qinput_2d,
+        weight,
+        x_scale,
+        weight_scale,
+        output_dtype,
+        bias,
+        block_size_m=block_m,
+        block_size_n=64,
+        block_size_k=128,
+        use_heuristic=False,
+        num_warps=4,
+        num_stages=3,
+    )
+
+
 def apply_fp8_linear_deterministic(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -3322,24 +3355,13 @@ def apply_fp8_linear_deterministic(
     output_shape = [*input.shape[:-1], weight.shape[1]]
     input_2d = input.reshape(-1, input.shape[-1]).contiguous()
     qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
-    # Keep K reduction and N tiling fixed so prefill and cache hits agree.
-    # Only the row tile varies, avoiding wasted decode work and small tiles
-    # on long prefills without changing each row's reduction.
-    m = input_2d.shape[0]
-    block_m = 16 if m <= 16 else 32 if m < 128 else 128
-    output = triton_scaled_mm(
-        qinput,
-        weight,
-        x_scale,
-        weight_scale,
-        input.dtype,
-        bias,
-        block_size_m=block_m,
-        block_size_n=64,
-        block_size_k=128,
-        use_heuristic=False,
-        num_warps=4,
-        num_stages=3,
+    output = _triton_scaled_mm_deterministic(
+        qinput=qinput,
+        weight=weight,
+        x_scale=x_scale,
+        weight_scale=weight_scale,
+        output_dtype=input.dtype,
+        bias=bias,
     )
     return output.view(*output_shape)
 
@@ -3378,6 +3400,16 @@ def apply_fp8_linear_bmm_flashinfer(
     else:
         qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
         output_dtype = input.dtype
+    if _is_cuda and is_batch_invariant_mode_enabled():
+        output = _triton_scaled_mm_deterministic(
+            qinput=qinput,
+            weight=weight,
+            x_scale=x_scale,
+            weight_scale=weight_scale,
+            output_dtype=output_dtype,
+            bias=bias,
+        )
+        return output.view(*output_shape)
     if bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS:
         # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
         # and adds the bias in its epilogue instead of in a separate kernel.
@@ -3530,6 +3562,17 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
+    if _is_cuda and is_batch_invariant_mode_enabled():
+        output = _triton_scaled_mm_deterministic(
+            qinput=qinput,
+            weight=weight,
+            x_scale=x_scale,
+            weight_scale=weight_scale,
+            output_dtype=output_dtype,
+            bias=bias,
+        )
+        return _process_scaled_mm_output(output, input_2d.shape, output_shape)
+
     # SAIL: use DeepGEMM for channelwise fp8 (no bias support)
     if (
         _is_sail
