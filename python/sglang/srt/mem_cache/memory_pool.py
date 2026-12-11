@@ -68,6 +68,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, maybe_dcp_kernel_indices
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    NVFP4KVCacheMethod,
     UnquantizedKVCacheMethod,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -3182,6 +3183,26 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         ]
         item_lens = [d.item_len_bytes(self.page_size) for d in self._kv_buffer_descs]
         return ptrs, lens, item_lens
+
+    def has_nvfp4_block_scales(self) -> bool:
+        return isinstance(self.quant_method, NVFP4KVCacheMethod)
+
+    def get_kv_scale_buf_infos(self):
+        # Linear scales are slot-major (a page is page_size rows); native TRT-LLM
+        # scales are page-major (a page is one row). Both move as whole pages.
+        tensors, item_lens = [], []
+        for bufs, rows_per_page in (
+            (self.k_scale_buffer, self.page_size),
+            (self.v_scale_buffer, self.page_size),
+            (self.native_k_scale_buffer, 1),
+            (self.native_v_scale_buffer, 1),
+        ):
+            if bufs is None:
+                continue
+            for t in bufs:
+                tensors.append(t)
+                item_lens.append(t[0].nbytes * rows_per_page)
+        return [t.data_ptr() for t in tensors], [t.nbytes for t in tensors], item_lens
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         assert not self.use_hnd, (

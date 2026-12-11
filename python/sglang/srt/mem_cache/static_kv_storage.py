@@ -980,7 +980,12 @@ def _static_state_entries(
             )
         )
 
-    if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
+    def ships_block_scales(pool) -> bool:
+        return isinstance(pool, MHATokenToKVPoolMXFP8) or (
+            isinstance(pool, MHATokenToKVPool) and pool.has_nvfp4_block_scales()
+        )
+
+    if ships_block_scales(token_to_kv_pool):
         add(
             StateType.BLOCK_SCALE,
             *token_to_kv_pool.get_kv_scale_buf_infos(),
@@ -1043,7 +1048,7 @@ def _static_state_entries(
                 # with window state keeps a window pool of its own.
                 view=lambda: token_to_kv_pool.swa_kv_pool,
             )
-            # MXFP8 KV: each sub-pool's block scales ride as their own component
+            # MXFP8 / NVFP4 KV: each sub-pool's block scales ride as their own component
             # so they inherit the index payload of the KV they describe.
             # Only a pool with a window sub-pool owns a full sub-pool here;
             # DeepSeek-V4 describes its state per entry.
@@ -1053,7 +1058,7 @@ def _static_state_entries(
                     (token_to_kv_pool.full_kv_pool, StateType.BLOCK_SCALE),
                     (token_to_kv_pool.swa_kv_pool, StateType.BLOCK_SCALE_SWA),
                 ):
-                    if isinstance(pool, MHATokenToKVPoolMXFP8):
+                    if ships_block_scales(pool):
                         add(state_type, *pool.get_kv_scale_buf_infos())
             # unified_kv: the SWA ring lives in the unified buffers (no separate
             # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
