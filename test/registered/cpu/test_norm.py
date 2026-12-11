@@ -785,5 +785,51 @@ class TestFusedQKNorm:
         torch.testing.assert_close(k, ref_k, atol=atol, rtol=rtol)
 
 
+class TestDeepseekV4MHC:
+    @pytest.mark.parametrize("M", [1, 3, 17])
+    @pytest.mark.parametrize("K", [4])
+    @pytest.mark.parametrize("H", [64, 70])
+    def test_mhc_kernels(self, M, K, H):
+        from sglang.kernels.ops.layernorm.mhc import (
+            hc_mix_stats_sinkhorn,
+            hc_split_sinkhorn,
+            mhc_combine,
+        )
+
+        D = K * H
+        mix_hc = 2 * K + K * K
+        x = torch.randn(M, D, dtype=torch.bfloat16)
+        hc_fn = torch.randn(mix_hc, D, dtype=torch.float32) * 0.05
+        hc_scale = torch.tensor([0.3, 0.7, 0.9], dtype=torch.float32)
+        hc_base = torch.randn(mix_hc, dtype=torch.float32) * 0.1
+        rms_eps, eps, iters = 1e-6, 1e-6, 20
+
+        x_f = x.float()
+        rsqrt = torch.rsqrt(x_f.square().mean(-1, keepdim=True) + rms_eps)
+        mixes_ref = (x_f @ hc_fn.t()) * rsqrt
+        pre_s, post_s, comb_s = hc_split_sinkhorn(
+            mixes_ref.unsqueeze(1), hc_scale, hc_base, K, iters, eps
+        )
+        pre_f, post_f, comb_f = hc_mix_stats_sinkhorn(
+            x, hc_fn, hc_scale, hc_base, K, iters, rms_eps, eps
+        )
+        torch.testing.assert_close(pre_f, pre_s.squeeze(1), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(post_f, post_s.squeeze(1), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(comb_f, comb_s.squeeze(1), atol=1e-4, rtol=1e-4)
+
+        comb_out = mhc_combine(x, pre_f, K, torch.bfloat16)
+        comb_ref = (x_f.view(M, K, H) * pre_f.view(M, K, 1)).sum(dim=1).to(torch.bfloat16)
+        torch.testing.assert_close(comb_out, comb_ref, atol=2e-2, rtol=2e-2)
+
+        branch = torch.randn(M, H, dtype=torch.bfloat16)
+        res = x.view(M, K, H)
+        post_out = torch.ops.sgl_kernel.mhc_post_cpu(branch, res, post_f, comb_f)
+        post_ref = (
+            torch.bmm(comb_f.transpose(1, 2), res.float())
+            + post_f.unsqueeze(-1) * branch.float().unsqueeze(1)
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(post_out, post_ref, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
