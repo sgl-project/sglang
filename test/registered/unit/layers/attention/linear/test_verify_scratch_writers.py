@@ -169,18 +169,24 @@ class TestCheck(CustomTestCase):
             with self.subTest(type(verify).__name__):
                 self._check(_hybrid(_kda(verify)))
 
-    def test_undeclared_verify_kernels_are_refused(self):
+    def test_out_of_scope_verify_kernels_are_left_alone(self):
+        """GDN AITER and KDA Helion verify are neither refused nor replaced."""
         for backend, name in (
             (_gdn(_kernel(AiterGDNKernel)), "AiterGDNKernel"),
             (_kda(_kernel(HelionKDAKernel)), "HelionKDAKernel"),
         ):
             with self.subTest(name):
-                with self.assertRaisesRegex(ValueError, f"verify kernel {name}"):
-                    self._check(_hybrid(backend))
-                # Nothing is swapped in its place.
+                self._check(_hybrid(backend))
                 self.assertEqual(
                     type(backend.kernel_dispatcher.verify_kernel).__name__, name
                 )
+
+    def test_undeclared_verify_kernels_are_refused(self):
+        class OutOfTreeVerify(TritonGDNKernel):
+            supports_request_scratch = False
+
+        with self.assertRaisesRegex(ValueError, "verify kernel OutOfTreeVerify"):
+            self._check(_hybrid(_gdn(_kernel(OutOfTreeVerify))))
 
     def test_gdn_on_xpu_is_refused(self):
         with patch.object(vsw, "is_xpu", return_value=True):
