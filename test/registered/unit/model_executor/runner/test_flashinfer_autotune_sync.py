@@ -157,7 +157,7 @@ class TestAutotuneProfileReplays(CustomTestCase):
                     ),
                     autotune.flashinfer_autotune_context(runner, run_lm_head=False),
                 ):
-                    self.assertIs(
+                    self.assertEqual(
                         torch.cuda.graph.default_capture_stream,
                         runner.forward_stream,
                     )
@@ -168,7 +168,7 @@ class TestAutotuneProfileReplays(CustomTestCase):
                     ),
                     autotune.flashinfer_autotune_context(runner, run_lm_head=False),
                 ):
-                    self.assertIs(
+                    self.assertEqual(
                         torch.cuda.graph.default_capture_stream,
                         runner.forward_stream,
                     )
