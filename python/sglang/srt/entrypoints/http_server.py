@@ -102,6 +102,7 @@ from sglang.srt.entrypoints.engine import (
     init_tokenizer_manager,
     node_hosts_rust_server,
 )
+from sglang.srt.entrypoints.fast_input_ids import contract_body, parse_generate_body
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
     OllamaGenerateRequest,
@@ -984,22 +985,57 @@ if os.environ.get("DUMPER_SERVER_PORT") == "reuse":
         return [x for result in results for x in result.response]
 
 
+class FastInputIdsRequest(ORJSONRequest):
+    """SGLANG_FAST_INPUT_IDS: a ``/generate`` request whose ``json()`` reads
+    the body's ``input_ids`` straight into ``array('q')`` (one C pass over
+    the ids' bytes, `fast_input_ids.parse_generate_body`) and the rest with
+    orjson. A body the fast reader does not take (text prompts, malformed
+    numbers, unusual shapes, ...) is decoded exactly as ``ORJSONRequest``
+    decodes it, so every error stays the stock one."""
+
+    async def json(self) -> Any:
+        if not hasattr(self, "_json"):
+            body = await self.body()
+            data = parse_generate_body(body)
+            self._json = orjson.loads(body) if data is None else data
+        return self._json
+
+
+class FastInputIdsRoute(APIRoute):
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
+
+        async def custom_handler(request: Request):
+            return await original_handler(
+                FastInputIdsRequest(request.scope, request.receive)
+            )
+
+        return custom_handler
+
+
 # fastapi implicitly converts json in the request to obj (dataclass)
-@app.api_route(
-    "/generate",
-    methods=["POST", "PUT"],
-    response_class=SGLangORJSONResponse,
-)
 async def generate_request(obj: GenerateReqInput, request: Request):
     """Handle a generate request."""
     # Starlette caches the parsed body, so this is the schema check, not a
-    # second decode.
-    contract_error = generate_contract_error(await request.json())
+    # second decode. Ids the fast reader already turned into array('q')
+    # (SGLANG_FAST_INPUT_IDS) are checked through a one-id stand-in.
+    contract_error = generate_contract_error(contract_body(await request.json()))
     if contract_error is not None:
         return ORJSONResponse(status_code=400, content={"error": contract_error})
     # The streaming response holds `request` until the request finishes.
     request.__dict__.pop("_json", None)
     return await serve_generate_request(obj, request)
+
+
+app.router.add_api_route(
+    "/generate",
+    generate_request,
+    methods=["POST", "PUT"],
+    response_class=SGLangORJSONResponse,
+    route_class_override=(
+        FastInputIdsRoute if envs.SGLANG_FAST_INPUT_IDS.get() else None
+    ),
+)
 
 
 async def serve_generate_request(obj: GenerateReqInput, request: Request):
