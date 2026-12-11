@@ -1340,11 +1340,11 @@ class MMEncoder:
             ),
             failures[0],
         )
-        phase = (
-            "Encoder metadata publication"
-            if failure_phase == 2
-            else "Encoder preprocessing"
-        )
+        phase = {
+            1: "Encoder preprocessing",
+            2: "Encoder metadata publication",
+            3: "Encoder prefix cache",
+        }[failure_phase]
         message = f"{phase} failed on TP rank {rank}: {errors[rank]}"
         if failure_code == HTTPStatus.BAD_REQUEST:
             raise BadRequestError(message)
@@ -1717,101 +1717,272 @@ class MMEncoder:
 
         return None
 
+    def _forward_direct_embedding(
+        self,
+        ctx: EncodeContext,
+        mm_items: List[MultimodalDataItem],
+        *,
+        keep_on_gpu: bool,
+    ) -> torch.Tensor:
+        forward_start = time.perf_counter()
+        with torch.inference_mode():
+            embedding = ctx.get_feature_fn(mm_items)
+            if not keep_on_gpu:
+                embedding = embedding.cpu()
+        if embedding.ndim != 2:
+            embedding = embedding.reshape(-1, embedding.shape[-1])
+        if encoder_metrics_collector is not None and not ctx.is_health_check:
+            encoder_metrics_collector.observe_model_forward(
+                time.perf_counter() - forward_start, modality=ctx.modality.name.lower()
+            )
+        return embedding
+
+    async def _lookup_prefix_mm_cache(
+        self, ctx: EncodeContext, *, per_item: bool, expected_tokens: Optional[int]
+    ) -> Tuple[List[Any], List[Optional[torch.Tensor]], List[int]]:
+        """Pin hits and map each miss to its first equal key on rank 0."""
+        if per_item:
+            keys = []
+            for index in range(ctx.num_items):
+                items = self._build_model_mm_items(
+                    ctx.mm_feature, ctx.preprocess_result, [index], ctx.modality
+                )
+                if len(items) != 1:
+                    raise InternalError("A single cache item must have one model item")
+                keys.append(items[0].cache_key)
+            token_counts = ctx.preprocess_result.token_counts
+        else:
+            items = self._build_model_mm_items(
+                ctx.mm_feature,
+                ctx.preprocess_result,
+                list(range(ctx.num_items)),
+                ctx.modality,
+            )
+            keys = [
+                MultiModalStaticCache.combine_hashes([item.cache_key for item in items])
+            ]
+            token_counts = [expected_tokens]
+
+        slices = [None] * len(keys)
+        owners = []
+        first_index = {}
+        async with self.mm_cache_lock:
+            for index, key in enumerate(keys):
+                first = first_index.setdefault(key, index)
+                if token_counts[index] != token_counts[first]:
+                    raise InternalError(
+                        "Equal cache keys have inconsistent token counts"
+                    )
+                if first != index:
+                    owners.append(owners[first])
+                    slices[index] = slices[first]
+                    continue
+                cached = self.mm_cache.get_single(key)
+                if cached is not None:
+                    embedding = cached.embedding
+                    if embedding.ndim != 2 or (
+                        token_counts[index] is not None
+                        and embedding.shape[0] != token_counts[index]
+                    ):
+                        self.mm_cache.free(key, None)
+                        if encoder_metrics_collector is not None:
+                            encoder_metrics_collector.set_cache_state(
+                                self.mm_cache.current_size, len(self.mm_cache)
+                            )
+                        cached = None
+                if cached is not None:
+                    slices[index] = cached.embedding
+                    owners.append(-1)
+                else:
+                    owners.append(index)
+        return keys, slices, owners
+
+    def _broadcast_prefix_cache_plan(
+        self, owners: Optional[List[int]], error: Optional[Exception]
+    ) -> List[int]:
+        # Only rank 0 consults the LRU. Hits (-1) and representative indices
+        # make every rank skip/deduplicate exactly the same model inputs.
+        payload = [(owners, str(error) if error is not None else None)]
+        parallel = get_parallel()
+        if parallel.tp_size > 1:
+            group = parallel.tp_group
+            torch.distributed.broadcast_object_list(
+                payload, src=group.ranks[0], group=group.cpu_group
+            )
+        owners, message = payload[0]
+        if message is not None:
+            raise InternalError(f"Encoder prefix cache lookup failed: {message}")
+        assert owners is not None
+        return owners
+
+    def _sync_prefix_cache_status(self, error: Optional[Exception]) -> None:
+        # No rank may enter the next forward (including video audio) while
+        # another failed to build inputs, validate output, or cache the result.
+        if get_parallel().tp_size > 1:
+            self._sync_tp_prepare_status(error, error_phase=3, layout_digest=(0, 0))
+        elif error is not None:
+            raise error
+
+    async def _compute_prefix_mm_cache_embedding(
+        self, ctx: EncodeContext, *, per_item: bool, expected_tokens: Optional[int]
+    ) -> Optional[torch.Tensor]:
+        keys, slices, owners = [], [], None
+        error = None
+        if self.rank == 0:
+            try:
+                keys, slices, owners = await self._lookup_prefix_mm_cache(
+                    ctx, per_item=per_item, expected_tokens=expected_tokens
+                )
+            except Exception as exc:
+                error = exc
+        owners = self._broadcast_prefix_cache_plan(owners, error)
+        missing = [index for index, owner in enumerate(owners) if owner == index]
+
+        error = None
+        mm_items = []
+        try:
+            if missing:
+                mm_items = self._build_model_mm_items(
+                    ctx.mm_feature,
+                    ctx.preprocess_result,
+                    missing if per_item else list(range(ctx.num_items)),
+                    ctx.modality,
+                )
+        except Exception as exc:
+            error = exc
+        self._sync_prefix_cache_status(error)
+
+        error = None
+        new_slices = []
+        try:
+            if missing:
+                new_embedding = self._forward_direct_embedding(
+                    ctx, mm_items, keep_on_gpu=False
+                )
+                new_slices = (
+                    self.slice_embedding(
+                        new_embedding,
+                        (ctx.preprocess_result.token_counts[i] for i in missing),
+                    )
+                    if per_item
+                    else [new_embedding]
+                )
+                if not per_item and expected_tokens is not None:
+                    self._validate_embedding_token_count(ctx, new_embedding)
+        except Exception as exc:
+            error = exc
+        # Validate every rank's forward before rank 0 admits any new slices.
+        self._sync_prefix_cache_status(error)
+
+        mm_embedding = None
+        error = None
+        try:
+            if self.rank == 0:
+                computed = dict(zip(missing, new_slices))
+                for index, owner in enumerate(owners):
+                    if owner >= 0:
+                        slices[index] = computed[owner]
+                mm_embedding = torch.cat(slices, dim=0) if per_item else slices[0]
+                if expected_tokens is not None:
+                    self._validate_embedding_token_count(ctx, mm_embedding)
+
+                modality = ctx.modality.name.lower()
+                async with self.mm_cache_lock:
+                    evictions = 0
+                    for index in missing:
+                        before = len(self.mm_cache)
+                        present = self.mm_cache.has(keys[index])
+                        # Cache admission clones slices that share batch storage.
+                        inserted = self.mm_cache.set(
+                            keys[index], EmbeddingResult(embedding=slices[index])
+                        )
+                        added = int(inserted and not present)
+                        evictions += max(0, added - (len(self.mm_cache) - before))
+                    if encoder_metrics_collector is not None:
+                        if evictions:
+                            encoder_metrics_collector.inc_cache_evictions(
+                                modality=modality, count=evictions
+                            )
+                        encoder_metrics_collector.set_cache_state(
+                            self.mm_cache.current_size, len(self.mm_cache)
+                        )
+                if encoder_metrics_collector is not None:
+                    # Repeated initially missing items are deduplicated misses,
+                    # not cache hits. Metrics count input occurrences.
+                    hit_files = (
+                        owners.count(-1)
+                        if per_item
+                        else ctx.num_items * (owners[0] == -1)
+                    )
+                    hit_tokens = (
+                        sum(
+                            count
+                            for count, owner in zip(
+                                ctx.preprocess_result.token_counts, owners
+                            )
+                            if owner == -1
+                        )
+                        if per_item
+                        else int(mm_embedding.shape[0]) * (owners[0] == -1)
+                    )
+                    encoder_metrics_collector.record_cache_tokens(
+                        hit_tokens, int(mm_embedding.shape[0]), modality=modality
+                    )
+                    encoder_metrics_collector.record_cache_files(
+                        hit_files, ctx.num_items, modality=modality
+                    )
+        except Exception as exc:
+            error = exc
+        self._sync_prefix_cache_status(error)
+        return mm_embedding
+
     async def _compute_direct_embedding(
         self,
         ctx: EncodeContext,
         *,
         keep_on_gpu: bool,
-    ) -> torch.Tensor:
+    ) -> Optional[torch.Tensor]:
         """Compute without global cache, optionally using the prefix MM cache."""
         modality = ctx.modality
-        modality_str = modality.name.lower()
         try:
-            mm_embedding = None
-            mm_hash = None
-
-            mm_items = self._build_model_mm_items(
-                ctx.mm_feature,
-                ctx.preprocess_result,
-                list(range(ctx.num_items)),
-                modality,
-            )
-
-            cache_hit = False
-            # The prefix cache hashes the whole request; a fused multi-request
-            # batch has no per-request key, so only N=1 contexts use it.
             use_mm_cache = (
                 get_mm().enable_prefix_mm_cache
                 and not ctx.is_health_check
                 and not keep_on_gpu
-                and len(ctx.items_per_req) == 1
             )
-            if use_mm_cache:
-                for mm_item in mm_items:
-                    mm_item.set_pad_value()
-                mm_hashes = [mm_item.cache_key for mm_item in mm_items]
-                mm_hash = MultiModalStaticCache.combine_hashes(mm_hashes)
-                async with self.mm_cache_lock:
-                    mm_cache = self.mm_cache.get(mm_hashes, combined_hash=mm_hash)
-                    if mm_cache is not None:
-                        mm_embedding = mm_cache.embedding
-                        cache_hit = True
-
-            if mm_embedding is None:
-                forward_start = time.perf_counter()
-                with torch.inference_mode():
-                    mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
-                    if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
-                if len(mm_embedding.shape) != 2:
-                    mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
-                if encoder_metrics_collector is not None and not ctx.is_health_check:
-                    encoder_metrics_collector.observe_model_forward(
-                        time.perf_counter() - forward_start, modality=modality_str
-                    )
-
+            counts = getattr(ctx.preprocess_result, "token_counts", None)
             try:
-                self._validate_embedding_token_count(ctx, mm_embedding)
-            except InternalError:
-                # Old releases could cache a malformed result before the
-                # outer validation ran. Do not make that entry permanently
-                # poison every request for the same media.
-                if cache_hit:
-                    async with self.mm_cache_lock:
-                        self.mm_cache.free(mm_hash, None)
-                raise
-
-            # Per-request cache hit metrics: tokens = embedding rows.
-            if use_mm_cache and encoder_metrics_collector is not None:
-                total_tokens = int(mm_embedding.shape[0])
-                hit_tokens = total_tokens if cache_hit else 0
-                encoder_metrics_collector.record_cache_tokens(
-                    hit_tokens, total_tokens, modality=modality_str
-                )
-                encoder_metrics_collector.record_cache_files(
-                    len(mm_items) if cache_hit else 0,
-                    len(mm_items),
-                    modality=modality_str,
-                )
-
-            if use_mm_cache:
-                async with self.mm_cache_lock:
-                    entries_before = len(self.mm_cache)
-                    already_present = self.mm_cache.has(mm_hash)
-                    inserted = self.mm_cache.set(
-                        mm_hash, EmbeddingResult(embedding=mm_embedding)
+                valid_counts = (
+                    counts is not None
+                    and len(counts) > 0
+                    and all(
+                        isinstance(count, (int, np.integer))
+                        and not isinstance(count, (bool, np.bool_))
+                        and count > 0
+                        for count in counts
                     )
-                    entries_after = len(self.mm_cache)
-                    if encoder_metrics_collector is not None:
-                        added = 0 if already_present else (1 if inserted else 0)
-                        evictions = max(0, added - (entries_after - entries_before))
-                        if evictions > 0:
-                            encoder_metrics_collector.inc_cache_evictions(
-                                modality=modality_str, count=evictions
-                            )
-                        encoder_metrics_collector.set_cache_state(
-                            self.mm_cache.current_size, entries_after
-                        )
+                )
+            except TypeError:
+                # Legacy hooks may expose a scalar aggregate instead.
+                valid_counts = False
+            per_item = valid_counts and len(counts) == ctx.num_items
+            expected_tokens = sum(counts) if valid_counts else None
+            if use_mm_cache and (per_item or len(ctx.items_per_req) == 1):
+                mm_embedding = await self._compute_prefix_mm_cache_embedding(
+                    ctx, per_item=per_item, expected_tokens=expected_tokens
+                )
+            else:
+                mm_items = self._build_model_mm_items(
+                    ctx.mm_feature,
+                    ctx.preprocess_result,
+                    list(range(ctx.num_items)),
+                    modality,
+                )
+                mm_embedding = self._forward_direct_embedding(
+                    ctx, mm_items, keep_on_gpu=keep_on_gpu
+                )
+                if expected_tokens is not None:
+                    self._validate_embedding_token_count(ctx, mm_embedding)
 
             if (
                 not keep_on_gpu

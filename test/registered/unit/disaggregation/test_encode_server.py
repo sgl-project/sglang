@@ -1,8 +1,11 @@
 import asyncio
 import concurrent.futures
 import pickle
+import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -35,14 +38,68 @@ from sglang.srt.disaggregation.encoder.server import (
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MooncakeTransferEngine,
 )
+from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.managers.io_struct import unwrap_from_pickle
-from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
+from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
+from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context, get_mm, get_parallel
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+
+def _make_prefix_cache_encoder(rank=0, max_size=4096):
+    encoder = MMEncoder.__new__(MMEncoder)
+    encoder.rank = rank
+    encoder.model_type = "qwen3_vl"
+    encoder.cache_namespace = "sha256:" + "12" * 32
+    encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+    encoder.preprocessor.model_type = encoder.model_type
+    encoder.mm_cache = MultiModalStaticCache(max_size)
+    encoder.mm_cache_lock = asyncio.Lock()
+    return encoder
+
+
+def _prefix_cache_forward(items):
+    # Four patches per output token, with distinguishable image contents.
+    return torch.cat([item.feature[::4] for item in items])
+
+
+def _make_prefix_cache_context(images, items_per_req=None, modality=Modality.IMAGE):
+    features = torch.cat([torch.full((4 * image, 2), float(image)) for image in images])
+    grids = torch.tensor([[1, 2, 2 * image] for image in images])
+    feature_attr, grid_attr = (
+        ("pixel_values", "image_grid_thw")
+        if modality == Modality.IMAGE
+        else ("pixel_values_videos", "video_grid_thw")
+    )
+    return EncodeContext(
+        req_id="prefix-cache-test",
+        modality=modality,
+        preprocess_result=EncoderPreprocessResult(
+            mm_inputs={feature_attr: features, grid_attr: grids},
+            grid_thw=grids,
+            token_counts=list(images),
+        ),
+        get_feature_fn=Mock(side_effect=_prefix_cache_forward),
+        mm_feature=features,
+        num_items=len(images),
+        items_per_req=items_per_req if items_per_req is not None else [len(images)],
+        aux_data={},
+        str_mm_hashes=None,
+        use_global_cache=False,
+        is_health_check=False,
+    )
+
+
+def _prefix_cache_key(encoder, ctx, index):
+    return encoder._build_model_mm_items(
+        ctx.mm_feature, ctx.preprocess_result, [index], ctx.modality
+    )[0].cache_key
 
 
 class TestEncoderDPErrorHandling(CustomTestCase):
@@ -185,11 +242,12 @@ class TestGrpcSend(CustomTestCase):
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
-    def test_direct_embedding_reuses_combined_identity(self):
-        """A prefix-cache hit returns the embedding without re-encoding or rebuilding its key."""
+    def test_direct_embedding_reuses_per_item_identity(self):
+        """Each image retains its full identity when cached from one request."""
 
         async def run():
             encoder = MMEncoder.__new__(MMEncoder)
+            encoder.rank = 0
             encoder.model_type = "qwen3_vl"
             encoder.cache_namespace = "sha256:" + "12" * 32
             encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
@@ -217,21 +275,18 @@ class TestEncoderCacheIdentity(CustomTestCase):
                 use_global_cache=False,
                 is_health_check=False,
             )
-            with patch.object(
-                MultiModalStaticCache,
-                "combine_hashes",
-                wraps=MultiModalStaticCache.combine_hashes,
-            ) as combine:
-                for _ in range(2):
-                    actual = await encoder._compute_direct_embedding(
-                        ctx, keep_on_gpu=False
-                    )
-                    torch.testing.assert_close(actual, expected)
-                self.assertEqual(combine.call_count, 2)
+            for _ in range(2):
+                actual = await encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
+                torch.testing.assert_close(actual, expected)
             forward.assert_called_once()
-            self.assertEqual(len(encoder.mm_cache), 1)
-
-        from sglang.srt.runtime_context import get_context
+            self.assertEqual(len(encoder.mm_cache), 2)
+            for index in range(2):
+                cached = encoder.mm_cache.get_single(
+                    _prefix_cache_key(encoder, ctx, index)
+                )
+                torch.testing.assert_close(
+                    cached.embedding, expected[index * 2 : (index + 1) * 2]
+                )
 
         override = get_context().override_server_args(enable_prefix_mm_cache=True)
         override.install()
@@ -269,6 +324,429 @@ class TestEncoderCacheIdentity(CustomTestCase):
         self.assertNotEqual(original[1], changed[1])
         encoder.cache_namespace = "sha256:" + "34" * 32
         self.assertTrue(all(a != b for a, b in zip(changed, keys())))
+
+
+class TestEncoderPrefixCache(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            enable_prefix_mm_cache=True, device="cpu"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.encoder = _make_prefix_cache_encoder()
+        self.metrics = Mock()
+        metrics_patch = patch.object(
+            encoder_server, "encoder_metrics_collector", self.metrics
+        )
+        metrics_patch.start()
+        self.addCleanup(metrics_patch.stop)
+
+    def _compute(self, ctx):
+        actual = asyncio.run(
+            self.encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
+        )
+        torch.testing.assert_close(actual, ctx.mm_feature[::4])
+        return actual
+
+    def test_fused_batch_all_hits_preserves_order(self):
+        self._compute(_make_prefix_cache_context([1, 2, 3], [1, 2]))
+        ctx = _make_prefix_cache_context([3, 1, 2, 1], [2, 2])
+        ctx.get_feature_fn.side_effect = AssertionError("all-hit batch ran forward")
+        self._compute(ctx)
+        self.assertEqual(len(self.encoder.mm_cache), 3)
+        self.metrics.record_cache_tokens.assert_called_with(7, 7, modality="image")
+        self.metrics.record_cache_files.assert_called_with(4, 4, modality="image")
+
+    def test_partial_hits_and_duplicate_misses_count_input_occurrences(self):
+        self._compute(_make_prefix_cache_context([2]))
+        ctx = _make_prefix_cache_context([1, 2, 1, 3, 2], [2, 3])
+        self._compute(ctx)
+        inputs = ctx.get_feature_fn.call_args.args[0]
+        torch.testing.assert_close(
+            _prefix_cache_forward(inputs), torch.tensor([[1.0, 1.0]] + [[3.0, 3.0]] * 3)
+        )
+        self.assertEqual(ctx.get_feature_fn.call_count, 1)
+        self.assertEqual(len(self.encoder.mm_cache), 3)
+        self.metrics.record_cache_tokens.assert_called_with(4, 9, modality="image")
+        self.metrics.record_cache_files.assert_called_with(2, 5, modality="image")
+
+    def test_cold_batch_deduplicates_equal_images(self):
+        ctx = _make_prefix_cache_context([2, 1, 2, 1], [1, 3])
+        self._compute(ctx)
+        inputs = ctx.get_feature_fn.call_args.args[0]
+        torch.testing.assert_close(
+            _prefix_cache_forward(inputs), torch.tensor([[2.0, 2.0]] * 2 + [[1.0, 1.0]])
+        )
+        self.assertEqual(len(self.encoder.mm_cache), 2)
+        self.metrics.record_cache_tokens.assert_called_with(0, 6, modality="image")
+        self.metrics.record_cache_files.assert_called_with(0, 4, modality="image")
+
+    def test_changing_image_combinations_reuses_unchanged_images(self):
+        self._compute(_make_prefix_cache_context([1, 2]))
+        changed = _make_prefix_cache_context([1, 3])
+        self._compute(changed)
+        torch.testing.assert_close(
+            _prefix_cache_forward(changed.get_feature_fn.call_args.args[0]),
+            torch.full((3, 2), 3.0),
+        )
+        reordered = _make_prefix_cache_context([2, 1], [1, 1])
+        reordered.get_feature_fn.side_effect = AssertionError("lost per-image hits")
+        self._compute(reordered)
+        self.assertEqual(len(self.encoder.mm_cache), 3)
+
+    def test_itemwise_processor_output_preserves_cache_hits_and_deduplication(self):
+        def context(images, layout):
+            ctx = _make_prefix_cache_context(images, layout)
+            items, offset = [], 0
+            for index, image in enumerate(images):
+                end = offset + 4 * image
+                items.append(
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        feature=ctx.mm_feature[offset:end],
+                        model_specific_data={
+                            "image_grid_thw": ctx.preprocess_result.grid_thw[
+                                index : index + 1
+                            ],
+                        },
+                    )
+                )
+                offset = end
+            ctx.preprocess_result.mm_inputs = EncoderPreprocessOutput(
+                ctx.preprocess_result.mm_inputs, mm_items=items
+            )
+            return ctx
+
+        self._compute(context([1, 2], [1, 1]))
+        ctx = context([2, 3, 3, 1], [2, 2])
+        self._compute(ctx)
+        inputs = ctx.get_feature_fn.call_args.args[0]
+        self.assertEqual(len(inputs), 1)
+        torch.testing.assert_close(inputs[0].feature, torch.full((12, 2), 3.0))
+        self.assertEqual(len(self.encoder.mm_cache), 3)
+
+    def test_malformed_slices_are_evicted_and_recomputed(self):
+        for bad_embedding in (torch.zeros(3, 2), torch.zeros(2)):
+            with self.subTest(shape=bad_embedding.shape):
+                self.encoder.mm_cache.clear()
+                warm = _make_prefix_cache_context([1, 2])
+                self._compute(warm)
+                key = _prefix_cache_key(self.encoder, warm, 0)
+                self.encoder.mm_cache.free(key, None)
+                self.encoder.mm_cache.set(key, EmbeddingResult(embedding=bad_embedding))
+                ctx = _make_prefix_cache_context([1, 2, 1], [1, 2])
+                self._compute(ctx)
+                torch.testing.assert_close(
+                    _prefix_cache_forward(ctx.get_feature_fn.call_args.args[0]),
+                    torch.ones(1, 2),
+                )
+                torch.testing.assert_close(
+                    self.encoder.mm_cache.get_single(key).embedding, torch.ones(1, 2)
+                )
+                self.assertEqual(self.encoder.mm_cache.current_size, 3 * 2 * 4)
+
+    def test_legacy_token_counts_keep_only_single_request_caching(self):
+        for counts in (
+            None,
+            [],
+            4,
+            [4],
+            [0, 4],
+            [-1, 5],
+            [True, 3],
+            [np.bool_(True), 3],
+            [1.0, 3],
+        ):
+            with self.subTest(counts=counts):
+                self.encoder.mm_cache.clear()
+                ctx = _make_prefix_cache_context([1, 3])
+                ctx.preprocess_result.token_counts = counts
+                self._compute(ctx)
+                self._compute(ctx)
+                self.assertEqual(ctx.get_feature_fn.call_count, 1)
+                self.assertEqual(len(self.encoder.mm_cache), 1)
+                self.assertTrue(
+                    all(isinstance(k, tuple) for k in self.encoder.mm_cache.mm_cache)
+                )
+                ctx.items_per_req = [1, 1]
+                self._compute(ctx)
+                self._compute(ctx)
+                self.assertEqual(ctx.get_feature_fn.call_count, 3)
+                self.assertEqual(len(self.encoder.mm_cache), 1)
+
+    def test_missing_token_counts_uses_combined_request_key(self):
+        ctx = _make_prefix_cache_context([1, 2])
+        del ctx.preprocess_result.token_counts
+        self._compute(ctx)
+        self._compute(ctx)
+        self.assertEqual(ctx.get_feature_fn.call_count, 1)
+        items = self.encoder._build_model_mm_items(
+            ctx.mm_feature, ctx.preprocess_result, [0, 1], ctx.modality
+        )
+        cached = self.encoder.mm_cache.get([item.cache_key for item in items])
+        torch.testing.assert_close(cached.embedding, ctx.mm_feature[::4])
+
+    def test_legacy_combined_cache_entry_self_heals(self):
+        ctx = _make_prefix_cache_context([1, 2])
+        ctx.preprocess_result.token_counts = [3]
+        items = self.encoder._build_model_mm_items(
+            ctx.mm_feature, ctx.preprocess_result, [0, 1], ctx.modality
+        )
+        key = MultiModalStaticCache.combine_hashes([item.cache_key for item in items])
+        self.encoder.mm_cache.set(key, EmbeddingResult(embedding=torch.zeros(2, 2)))
+        self._compute(ctx)
+        self._compute(ctx)
+        self.assertEqual(ctx.get_feature_fn.call_count, 1)
+        self.assertEqual(len(self.encoder.mm_cache), 1)
+        self.assertEqual(self.encoder.mm_cache.current_size, 3 * 2 * 4)
+
+    def test_numpy_integer_token_counts_enable_per_item_caching(self):
+        ctx = _make_prefix_cache_context([1, 2], [1, 1])
+        ctx.preprocess_result.token_counts = np.array([1, 2], dtype=np.int64)
+        self._compute(ctx)
+        self._compute(ctx)
+        self.assertEqual(ctx.get_feature_fn.call_count, 1)
+        self.assertEqual(len(self.encoder.mm_cache), 2)
+
+    def test_inconsistent_duplicate_token_counts_fail_before_forward(self):
+        ctx = _make_prefix_cache_context([1, 1], [1, 1])
+        ctx.preprocess_result.token_counts = [1, 2]
+        with self.assertRaisesRegex(
+            encoder_server.InternalError, "inconsistent token counts"
+        ):
+            self._compute(ctx)
+        self.assertEqual(ctx.get_feature_fn.call_count, 0)
+        self.assertEqual(len(self.encoder.mm_cache), 0)
+
+    def test_wrong_forward_token_count_is_not_admitted(self):
+        for counts in ([1, 2], [3]):
+            with self.subTest(counts=counts):
+                self.encoder.mm_cache.clear()
+                ctx = _make_prefix_cache_context([1, 2])
+                ctx.preprocess_result.token_counts = counts
+                ctx.get_feature_fn.side_effect = lambda _items: torch.zeros(2, 2)
+                with self.assertRaisesRegex(encoder_server.InternalError, "expected 3"):
+                    self._compute(ctx)
+                self.assertEqual(len(self.encoder.mm_cache), 0)
+                ctx.get_feature_fn.side_effect = _prefix_cache_forward
+                self._compute(ctx)
+
+    def test_admitted_slices_do_not_retain_or_alias_forward_batch_storage(self):
+        ctx = _make_prefix_cache_context([1, 2, 3], [1, 2])
+        batch = ctx.mm_feature[::4].clone()
+        ctx.get_feature_fn.side_effect = None
+        ctx.get_feature_fn.return_value = batch
+        self._compute(ctx)
+        for index, tokens in enumerate([1, 2, 3]):
+            cached = self.encoder.mm_cache.get_single(
+                _prefix_cache_key(self.encoder, ctx, index)
+            ).embedding
+            self.assertEqual(cached.untyped_storage().nbytes(), tokens * 2 * 4)
+            self.assertNotEqual(
+                cached.untyped_storage().data_ptr(), batch.untyped_storage().data_ptr()
+            )
+        self.assertEqual(self.encoder.mm_cache.current_size, batch.nbytes)
+        batch.zero_()
+        ctx.get_feature_fn.side_effect = AssertionError("cached slice was lost")
+        self._compute(ctx)
+
+    def test_hits_remain_pinned_while_new_slices_evict_lru_entries(self):
+        self.encoder = _make_prefix_cache_encoder(max_size=3 * 2 * 4)
+        self._compute(_make_prefix_cache_context([1, 2]))
+        ctx = _make_prefix_cache_context([1, 3, 2], [1, 2])
+        self._compute(ctx)
+        self.assertEqual(len(self.encoder.mm_cache), 1)
+        self.assertIsNotNone(
+            self.encoder.mm_cache.get_single(_prefix_cache_key(self.encoder, ctx, 1))
+        )
+        self.metrics.inc_cache_evictions.assert_called_with(modality="image", count=2)
+
+    def test_disabled_cache_health_checks_and_gpu_output_always_forward(self):
+        for enabled, health_check, keep_on_gpu in (
+            (False, False, False),
+            (True, True, False),
+            (True, False, True),
+        ):
+            with self.subTest(
+                enabled=enabled, health_check=health_check, gpu=keep_on_gpu
+            ):
+                self.encoder.mm_cache.clear()
+                ctx = _make_prefix_cache_context([1, 2], [1, 1])
+                self._compute(ctx)
+                ctx.is_health_check = health_check
+                ctx.get_feature_fn.reset_mock()
+                with get_mm().override(enable_prefix_mm_cache=enabled):
+                    for _ in range(2):
+                        actual = asyncio.run(
+                            self.encoder._compute_direct_embedding(
+                                ctx, keep_on_gpu=keep_on_gpu
+                            )
+                        )
+                        torch.testing.assert_close(actual, ctx.mm_feature[::4])
+                self.assertEqual(ctx.get_feature_fn.call_count, 2)
+                self.assertEqual(len(self.encoder.mm_cache), 2)
+
+
+def _run_prefix_cache_tp(rank, rendezvous):
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=15),
+    )
+    # Use the real coordinator's object collectives over the CPU world group.
+    group = GroupCoordinator.__new__(GroupCoordinator)
+    group.cpu_group = torch.distributed.group.WORLD
+    group.ranks = [0, 1]
+    group.world_size = 2
+
+    async def run():
+        encoder = _make_prefix_cache_encoder(rank)
+        forwards, audio_forwards = [], []
+        fault = None
+
+        def forward(items):
+            embedding = _prefix_cache_forward(items)
+            signatures = [None, None]
+            torch.distributed.all_gather_object(
+                signatures, embedding.tolist(), group=group.cpu_group
+            )
+            assert signatures[0] == signatures[1], signatures
+            forwards.append(embedding.tolist())
+            if rank == 1 and fault == "forward":
+                raise RuntimeError("forward failure")
+            if rank == 1 and fault == "tokens":
+                return embedding[:-1]
+            return embedding
+
+        def encode_video_audio(_inputs):
+            # A later model collective must never run if cache resolution failed.
+            token = torch.tensor(1)
+            torch.distributed.all_reduce(token, group=group.cpu_group)
+            assert token.item() == 2
+            audio_forwards.append(True)
+            return torch.ones(1, 2)
+
+        encoder.model = SimpleNamespace(encode_video_audio=encode_video_audio)
+
+        def context(images, layout, modality=Modality.IMAGE):
+            ctx = _make_prefix_cache_context(images, layout, modality)
+            ctx.get_feature_fn = forward
+            if modality == Modality.VIDEO:
+                ctx.preprocess_result.mm_inputs["video_audio_features"] = [True]
+            return ctx
+
+        async def compute(ctx):
+            actual = await encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
+            if rank == 0:
+                torch.testing.assert_close(actual, ctx.mm_feature[::4])
+            else:
+                assert actual is None
+
+        cold = context([1, 2, 1], [1, 2])
+        if rank == 1:
+            # Deliberately disagree with rank 0's LRU: it alone owns the plan.
+            encoder.mm_cache.set(
+                _prefix_cache_key(encoder, cold, 0),
+                EmbeddingResult(embedding=torch.full((1, 2), -1.0)),
+            )
+        await compute(cold)
+        assert forwards == [[[1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]], forwards
+        await compute(context([2, 1, 2], [2, 1]))
+        assert len(forwards) == 1  # All ranks skip the all-hit forward.
+        await compute(context([2, 3, 1, 3], [1, 3]))
+        assert forwards[-1] == [[3.0, 3.0]] * 3, forwards
+
+        poisoned = context([2, 1, 2], [1, 2])
+        if rank == 0:
+            key = _prefix_cache_key(encoder, poisoned, 0)
+            encoder.mm_cache.free(key, None)
+            encoder.mm_cache.set(key, EmbeddingResult(embedding=torch.zeros(1, 2)))
+        await compute(poisoned)
+        assert forwards[-1] == [[2.0, 2.0]] * 2, forwards
+
+        for image, stage in enumerate(
+            ("lookup", "inputs", "forward", "tokens", "assembly", "admission"),
+            start=4,
+        ):
+            ctx = context([image, image], [1, 1], Modality.VIDEO)
+            key = _prefix_cache_key(encoder, ctx, 0)
+            patcher = nullcontext()
+            if stage == "lookup" and rank == 0:
+                patcher = patch.object(
+                    encoder.mm_cache,
+                    "get_single",
+                    side_effect=RuntimeError("lookup failure"),
+                )
+            elif stage == "inputs" and rank == 1:
+                patcher = patch.object(
+                    encoder,
+                    "_build_model_mm_items",
+                    side_effect=RuntimeError("input failure"),
+                )
+            elif stage == "assembly" and rank == 0:
+                patcher = patch.object(
+                    encoder,
+                    "_validate_embedding_token_count",
+                    side_effect=RuntimeError("assembly failure"),
+                )
+            elif stage == "admission" and rank == 0:
+                patcher = patch.object(
+                    encoder.mm_cache,
+                    "set",
+                    side_effect=RuntimeError("admission failure"),
+                )
+            fault = stage
+            before_forward, before_audio = len(forwards), len(audio_forwards)
+            with patcher:
+                try:
+                    await encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
+                except encoder_server.InternalError as exc:
+                    message = str(exc)
+                else:
+                    raise AssertionError(f"rank {rank} did not fail during {stage}")
+            messages = [None, None]
+            torch.distributed.all_gather_object(
+                messages, message, group=group.cpu_group
+            )
+            assert messages[0] == messages[1], messages
+            expected = {
+                "inputs": "input failure",
+                "tokens": f"expected {image}",
+            }.get(stage, f"{stage} failure")
+            assert expected in message, message
+            assert len(audio_forwards) == before_audio, stage
+            if stage in ("lookup", "inputs"):
+                assert len(forwards) == before_forward, stage
+            if rank == 0:
+                assert not encoder.mm_cache.has(key), stage
+            fault = None
+            await compute(ctx)
+            assert len(audio_forwards) == before_audio + 1, stage
+            before_hit = len(forwards)
+            await compute(ctx)
+            assert len(forwards) == before_hit, stage
+        if rank == 1:
+            assert len(encoder.mm_cache) == 1  # Its stale LRU was never changed.
+
+    try:
+        with (
+            get_context().override_server_args(
+                enable_prefix_mm_cache=True, device="cpu", tp_size=2
+            ),
+            get_parallel().override(tp_group=group, tp_rank=rank, attn_tp_rank=rank),
+        ):
+            asyncio.run(run())
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class TestEncoderPrefixCacheTP(CustomTestCase):
+    def test_two_gloo_ranks_share_plans_and_recover_from_stage_errors(self):
+        """Divergent LRUs and one-rank failures must preserve collective order."""
+        with tempfile.TemporaryDirectory() as directory:
+            fork_ranks(_run_prefix_cache_tp, args=(f"{directory}/gloo",), nprocs=2)
 
 
 class TestEncoderMetaRegistry(CustomTestCase):
