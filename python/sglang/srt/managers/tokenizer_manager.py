@@ -4594,20 +4594,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A future, not an asyncio task, so a shutdown that reads the dumps can
         # wait for the last write from any thread, inside an event loop or not.
         future = _DUMP_WRITER.submit(save_request_dump, filename, data)
-        self.__dict__.setdefault("dump_write_futures", set()).add(future)
+        # Keyed by a per-batch number: unlike id(), it is never reused.
+        seq = self.__dict__.get("dump_write_seq", 0)
+        self.dump_write_seq = seq + 1
+        self.__dict__.setdefault("dump_write_futures", {})[seq] = future
         self.__dict__.setdefault("dump_write_errors", {})
-        future.add_done_callback(self._on_dump_written)
+        future.add_done_callback(lambda f, seq=seq: self._on_dump_written(seq, f))
 
-    def _on_dump_written(self, future) -> None:
+    def _on_dump_written(self, seq: int, future) -> None:
         error = future.exception()
         if error is not None:
             # Only a short message: the exception's traceback holds the whole batch.
             message = f"{type(error).__name__}: {error}"
             logger.error("Failed to write a request dump: %s", message)
-            self.dump_write_errors[id(future)] = message
-        # Recorded before the future leaves the set, so a waiting shutdown always
+            self.dump_write_errors[seq] = message
+        # Recorded before the future is dropped, so a waiting shutdown always
         # sees a failed write in one of the two.
-        self.dump_write_futures.discard(future)
+        self.dump_write_futures.pop(seq, None)
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())

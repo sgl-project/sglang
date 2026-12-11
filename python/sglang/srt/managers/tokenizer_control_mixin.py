@@ -537,14 +537,16 @@ class TokenizerControlMixin:
         ):
             return
         self._token_map_record_written = True
-        pending = list(getattr(self, "dump_write_futures", ()))
-        concurrent.futures.wait(pending)
+        pending = dict(getattr(self, "dump_write_futures", {}))
+        concurrent.futures.wait(list(pending.values()))
         # Checked on the futures too: wait() can return before their callbacks run.
+        # Both are keyed by the batch's own number, so no failure is counted twice
+        # or lost.
         errors = dict(getattr(self, "dump_write_errors", {}))
-        for f in pending:
+        for seq, f in pending.items():
             if f.exception() is not None:
                 errors.setdefault(
-                    id(f), f"{type(f.exception()).__name__}: {f.exception()}"
+                    seq, f"{type(f.exception()).__name__}: {f.exception()}"
                 )
         if errors:
             raise RuntimeError(

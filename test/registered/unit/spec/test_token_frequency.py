@@ -360,29 +360,46 @@ def test_a_failed_dump_write_stops_the_record():
     failed = pool.submit(boom)
     concurrent.futures.wait([failed])
 
-    # The callback records a short message before the future leaves the set.
-    class CheckedSet(set):
-        def discard(self, f):
-            assert id(f) in tm.dump_write_errors, "error recorded after discard"
-            super().discard(f)
+    # The callback records a short message before the future is dropped.
+    class CheckedDict(dict):
+        def pop(self, seq, *default):
+            assert seq in tm.dump_write_errors, "error recorded after the pop"
+            return super().pop(seq, *default)
 
-    tm = SimpleNamespace(dump_write_futures=CheckedSet({failed}), dump_write_errors={})
-    TokenizerManager._on_dump_written(tm, failed)
-    assert tm.dump_write_futures == set()
-    assert tm.dump_write_errors == {id(failed): "OSError: No space left on device"}
+    tm = SimpleNamespace(
+        dump_write_futures=CheckedDict({0: failed}), dump_write_errors={}
+    )
+    TokenizerManager._on_dump_written(tm, 0, failed)
+    assert tm.dump_write_futures == {}
+    assert tm.dump_write_errors == {0: "OSError: No space left on device"}
+    # A second failed batch is kept apart even if its future reuses the same
+    # object id: errors are keyed by batch number, not id().
+    TokenizerManager._on_dump_written(tm, 1, failed)
+    assert len(tm.dump_write_errors) == 2
 
     written = []
     for state in (
         # Callback already ran: the future is gone, its message kept.
-        SimpleNamespace(
-            dump_write_futures=set(), dump_write_errors=dict(tm.dump_write_errors)
+        (
+            SimpleNamespace(
+                dump_write_futures={}, dump_write_errors=dict(tm.dump_write_errors)
+            ),
+            2,
         ),
         # wait() returned before the callback: the error is read off the future.
-        SimpleNamespace(dump_write_futures={failed}, dump_write_errors={}),
+        (SimpleNamespace(dump_write_futures={0: failed}, dump_write_errors={}), 1),
+        # Both at once for the same batch: counted once.
+        (
+            SimpleNamespace(
+                dump_write_futures={0: failed}, dump_write_errors={0: "OSError: x"}
+            ),
+            1,
+        ),
     ):
+        state, n = state
         state.dump_requests_folder = "/run"
         state._write_token_map_record = lambda: written.append(True)
-        with pytest.raises(RuntimeError, match="1 request dump write.*No space left"):
+        with pytest.raises(RuntimeError, match=f"{n} request dump write"):
             TokenizerControlMixin.finish_token_map_record(state)
     assert written == []
     pool.shutdown()
@@ -446,7 +463,7 @@ def test_finishing_the_record_waits_for_dump_writes_without_an_event_loop():
     write = pool.submit(lambda: (release.wait(5), order.append("dump written")))
     tm = SimpleNamespace(
         dump_requests_folder="/run",
-        dump_write_futures={write},
+        dump_write_futures={0: write},
         _write_token_map_record=lambda: order.append("record written"),
     )
     threading.Timer(0.2, release.set).start()
