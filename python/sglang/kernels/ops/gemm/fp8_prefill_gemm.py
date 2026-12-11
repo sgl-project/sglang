@@ -84,7 +84,29 @@ _TLX_SMALL_M = {
         (767, None),
         (1023, (128, 256, 128, 8, 3)),
     ),
+    # The MoE pooler [4096, 8192] and unpooler [8192, 4096] (FP8 below 2048 rows only when opted in, see min_rows): vs
+    # hipBLASLt BF16 at 128..2047 rows 0.37-0.66x and 0.41-0.79x (tlx_ports/ck/sweep_pool.py), so their tables run
+    # to 2047 rows, past TLX_MIN_ROWS (the own route is slower there: 94.5 vs 63.2 us at 2047 rows for the pooler).
+    (4096, 8192): (
+        (255, None),
+        (511, (128, 64, 128, 8, 3)),
+        (767, (64, 64, 128, 4, 3)),
+        (1535, (128, 128, 128, 4, 2)),
+        (2047, (128, 256, 128, 8, 3)),
+    ),
+    (8192, 4096): (
+        (255, (64, 64, 256, 8, 3)),
+        (383, (64, 128, 128, 4, 3)),
+        (511, (128, 128, 128, 8, 3)),
+        (2047, (128, 128, 128, 4, 2)),
+    ),
 }
+# Under SGLANG_USE_TLX_FP8_PREFILL_POOLER_SMALL_M (opt-in, with SGLANG_USE_TLX_FP8_PREFILL_GEMM) the pooler / unpooler
+# take their FP8 copies from this many rows, as QKV / O do, instead of from MIN_ROWS (where CK started to beat BF16).
+# It changes those prefills' numerics: BF16 -> FP8 for prompts over 128 rows per rank (12 of 24 seeded greedy outputs
+# diverge after a common prefix); the default keeps BF16 hipBLASLt below MIN_ROWS.
+_TLX_MIN_ROWS_SMALL_M = 129
+_TLX_POOLER_SMALL_M = envs.SGLANG_USE_TLX_FP8_PREFILL_POOLER_SMALL_M.get()
 
 
 @triton.jit
@@ -162,7 +184,10 @@ def quantize_head_rows_fp8(x: torch.Tensor):
 
 def min_rows(n: int, k: int) -> int:
     """Rows from which an [N, K] weight's GEMM runs on the FP8 copy."""
-    return _MIN_ROWS.get((n, k), MIN_ROWS)
+    rows = _MIN_ROWS.get((n, k), MIN_ROWS)
+    if _USE_TLX and _TLX_POOLER_SMALL_M and (n, k) in _TLX_SMALL_M:
+        rows = min(rows, _TLX_MIN_ROWS_SMALL_M)
+    return rows
 
 
 def fp8_prefill_gemm_applies(x: torch.Tensor, fp8_weight) -> bool:
@@ -330,11 +355,9 @@ def _tlx_route(xq: torch.Tensor, wq: torch.Tensor):
     if not mm_fp8_supported(xq, wq):
         return None
     m = xq.shape[0]
-    if m >= TLX_MIN_ROWS:
-        return True, None
     table = _TLX_SMALL_M.get(tuple(wq.shape))
-    if table is None:
-        return None
+    if table is None or m > table[-1][0]:
+        return (True, None) if m >= TLX_MIN_ROWS else None
     tile = next(t for last, t in table if m <= last)
     if tile is None:
         return True, None

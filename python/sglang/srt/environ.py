@@ -1232,6 +1232,11 @@ class Envs:
     SGLANG_ROCM_MUSE_PEER_EMBEDDING = EnvBool(False)
     SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
     SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(32 << 20)
+    # gfx950 with SGLANG_USE_TLX_FP8_PREFILL_GEMM: the MoE pooler / unpooler use their FP8 weight copies from 129 rows
+    # (as QKV / O do) on measured tlx.ops.mm_fp8 tiles, 0.53-0.88x of the BF16 hipBLASLt GEMM incl. the row quant,
+    # instead of BF16 hipBLASLt below 2048 rows. Opt-in: it changes the prefill numerics of prompts over 128 rows per
+    # rank (BF16 -> FP8 for those two projections).
+    SGLANG_USE_TLX_FP8_PREFILL_POOLER_SMALL_M = EnvBool(False)
     # With SGLANG_USE_TLX_SP_COLLECTIVES, the larger token-shard all-gathers (the MXFP4 MoE input rows) run the TLX push
     # all-gather (kernels/ops/communication/tlx_push_all_gather.py, an 8 MB-per-rank uncached receive slot) instead of
     # aiter's custom all-gather.
