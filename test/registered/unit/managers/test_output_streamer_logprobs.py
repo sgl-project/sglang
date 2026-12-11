@@ -13,7 +13,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _REQUEST_STATS = RequestOutputStats(
     prompt_tokens=0,
@@ -54,7 +54,9 @@ class _FakeReq(FakeReq):
         self.retraction_count = 0
         self.request_stats_retraction_count = None
         self.time_stats = SimpleNamespace(
-            prefill_finished_time=0.0, enable_metrics=False
+            prefill_finished_time=0.0,
+            decode_prebuilt_finish_time=0.0,
+            enable_metrics=False,
         )
         self.weight_version_events = []
         self.prefill_weight_versions = None

@@ -30,7 +30,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _steps(*, output=None, returns_over_dp=False, ffn_sum_is_movable=True):
@@ -186,7 +186,7 @@ class TestDeferFfnReduction(CustomTestCase):
             residual_stream=types.SimpleNamespace(residual=torch.ones(batch_size, 4)),
         )
         with (
-            patch_communicator("_select_dp_reduce_scatter", return_value=step),
+            patch_communicator("select_dp_return", return_value=step),
             get_forward().scoped(sp_active=sp_active),
             patch_communicator("is_enable_moe_cp_allgather", return_value=False),
             patch_communicator("flashinfer_ar_fusion_applies", return_value=fused),

@@ -1,5 +1,6 @@
+import math
 from array import array
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 import torch
 from torch import nn
@@ -29,6 +30,14 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
 from sglang.srt.models.inkling_common.inkling2_attn import (
+    QKVR_PROJECTION_NAMES,
+    QKVR_SHARD_GATE,
+    QKVR_SHARD_K,
+    QKVR_SHARD_PAD,
+    QKVR_SHARD_Q,
+    QKVR_SHARD_R,
+    QKVR_SHARD_SINK,
+    QKVR_SHARD_V,
     AttentionSources,
     Inkling2Attention,
 )
@@ -766,25 +775,88 @@ class Inkling2ForConditionalGeneration(nn.Module):
             aux_hidden_states=auxiliary,
         )
 
+    def _load_legacy_packed_qkvr(
+        self,
+        *,
+        name: str,
+        checkpoint_name: str,
+        param: torch.nn.Parameter,
+        weight: torch.Tensor,
+        loader,
+    ) -> None:
+        qkvr = self.get_submodule(name.rsplit(".", 1)[0])
+        if weight.ndim != param.ndim or weight.shape[1:] != param.shape[1:]:
+            raise ValueError(
+                f"{checkpoint_name}: expected ndim={param.ndim} with trailing shape "
+                f"{tuple(param.shape[1:])}, got {tuple(weight.shape)}"
+            )
+        sizes = qkvr.output_sizes
+        k_full = sizes[QKVR_SHARD_K]
+        v_full = sizes[QKVR_SHARD_V]
+        q_full = sizes[QKVR_SHARD_Q]
+        r_full = sizes[QKVR_SHARD_R]
+        gate_full = sizes[QKVR_SHARD_GATE]
+        sink_full = sizes[QKVR_SHARD_SINK]
+        pad_full = sizes[QKVR_SHARD_PAD] if len(sizes) > QKVR_SHARD_PAD else 0
+        sum_6 = k_full + v_full + q_full + r_full + gate_full + sink_full
+        if name.endswith(".bias") and weight.shape[0] == q_full:
+            param.data.zero_()
+            loader(param, weight, QKVR_SHARD_Q)
+            return
+        head_dim = q_full // sink_full
+        head_gcd = math.gcd(sink_full, k_full // head_dim)
+        valid_rows = {sum_6, sum_6 + pad_full} | {
+            sum_6 + tp * (-(sum_6 // tp) % 8)
+            for tp in range(1, head_gcd + 1)
+            if head_gcd % tp == 0
+        }
+        if weight.shape[0] not in valid_rows:
+            raise ValueError(
+                f"{checkpoint_name}: unexpected packed qkvr rows {weight.shape[0]}"
+            )
+        offset = 0
+        for shard_id, size in (
+            (QKVR_SHARD_Q, q_full),
+            (QKVR_SHARD_K, k_full),
+            (QKVR_SHARD_V, v_full),
+            (QKVR_SHARD_R, r_full),
+            (QKVR_SHARD_GATE, gate_full),
+            (QKVR_SHARD_SINK, sink_full),
+        ):
+            loader(param, weight.narrow(0, offset, size), shard_id)
+            offset += size
+        if pad_full:
+            loader(
+                param,
+                weight.new_zeros((pad_full, *weight.shape[1:])),
+                QKVR_SHARD_PAD,
+            )
+
+    def _should_skip_weight(self, name: str) -> bool:
+        return (
+            name.startswith(("audio.", "mtp."))
+            or (self.visual is None and name.startswith(("visual.", "vision.")))
+            or (self.llm is None and not name.startswith("visual."))
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
+        if isinstance(weights, Collection):
+            for checkpoint_name, _ in weights:
+                name = checkpoint_name.removeprefix("model.")
+                if self._should_skip_weight(name):
+                    continue
+                if ".attn.kvqr." in name and name.endswith((".weight", ".bias")):
+                    raise ValueError(
+                        f"Unsupported packed runtime tensor in load_weights: "
+                        f"{checkpoint_name}. Use named attention projections, "
+                        "canonical packed qkvr checkpoints, or a sharded/remote loader."
+                    )
         loaded = set()
-        projections = (
-            "wq_du",
-            "wk_dv",
-            "wv_dv",
-            "wr_du",
-            "gate_attn",
-            "attn_sink_proj",
-        )
         packed_shards: dict[str, set[int]] = {}
         for checkpoint_name, weight in weights:
             name = checkpoint_name.removeprefix("model.")
-            if name.startswith(("audio.", "mtp.")):
-                continue
-            if self.visual is None and name.startswith(("visual.", "vision.")):
-                continue
-            if self.llm is None and not name.startswith("visual."):
+            if self._should_skip_weight(name):
                 continue
             if self.quant_config is not None:
                 expected_dtype = self.quant_config.tensor_dtypes[checkpoint_name]
@@ -797,11 +869,19 @@ class Inkling2ForConditionalGeneration(nn.Module):
             name = name.replace(".embed_tokens.embed_norm.", ".embed_norm.")
             name = name.replace(".embed.embed_norm.", ".embed_norm.")
             shard = None
-            for i, projection in enumerate(projections):
+            legacy_packed_qkvr = False
+            for i, projection in enumerate(QKVR_PROJECTION_NAMES):
                 if f".attn.{projection}." in name:
-                    name = name.replace(f".{projection}.", ".qkvr.")
+                    name = name.replace(f".{projection}.", ".kvqr.")
                     shard = i
                     break
+            if (
+                shard is None
+                and ".attn.qkvr." in name
+                and name.endswith((".weight", ".bias"))
+            ):
+                name = name.replace(".attn.qkvr.", ".attn.kvqr.")
+                legacy_packed_qkvr = True
             for leaf in ("w13_weight", "w2_weight"):
                 name = name.replace(f".mlp.{leaf}", f".mlp.experts.{leaf}")
             for suffix in ("scale", "amax", "outer_scale_denominator"):
@@ -821,16 +901,52 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     )
                 if shard in packed_shards.get(name, set()):
                     raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
+                qkvr = self.get_submodule(name.rsplit(".", 1)[0])
+                expected_shape = (
+                    (qkvr.output_sizes[shard], qkvr.input_size)
+                    if name.endswith(".weight")
+                    else (qkvr.output_sizes[shard],)
+                )
+                if tuple(weight.shape) != expected_shape:
+                    raise ValueError(
+                        f"{checkpoint_name}: expected shape {expected_shape}, "
+                        f"got {tuple(weight.shape)}"
+                    )
+                if name.endswith(".bias") and name not in packed_shards:
+                    param.data.zero_()
                 loader(param, weight, shard)
                 packed_shards.setdefault(name, set()).add(shard)
             else:
+                if name in packed_shards:
+                    raise ValueError(
+                        f"Checkpoint mixes packed and unpacked tensors: {checkpoint_name}"
+                    )
                 if name in loaded:
                     raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
-                loader(param, weight)
+                if legacy_packed_qkvr:
+                    self._load_legacy_packed_qkvr(
+                        name=name,
+                        checkpoint_name=checkpoint_name,
+                        param=param,
+                        weight=weight,
+                        loader=loader,
+                    )
+                elif ".attn.kvqr." in name and name.endswith((".weight", ".bias")):
+                    raise ValueError(
+                        f"Unsupported packed runtime tensor in load_weights: "
+                        f"{checkpoint_name}. Use named attention projections, "
+                        "canonical packed qkvr checkpoints, or a sharded/remote loader."
+                    )
+                else:
+                    loader(param, weight)
             loaded.add(name)
         missing = set(params) - loaded
         for name, shards in packed_shards.items():
-            expected = set(range(len(projections))) if name.endswith(".weight") else {0}
+            expected = (
+                set(range(len(QKVR_PROJECTION_NAMES)))
+                if name.endswith(".weight")
+                else {QKVR_SHARD_Q}
+            )
             if not expected.issubset(shards):
                 missing.add(f"{name} shards {sorted(expected - shards)}")
         if missing:
@@ -853,6 +969,27 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 module.scale_queries()
             elif isinstance(module, Inkling2CausalLLM):
                 module.prepare_loop()
+
+    def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
+        if ".attn.kvqr." not in param_name or not param_name.endswith(
+            (".weight", ".bias")
+        ):
+            return None
+        attn = self.get_submodule(param_name.rsplit(".", 2)[0])
+        return attn if isinstance(attn, Inkling2Attention) else None
+
+    def prepare_remote_instance_nccl_send_tensor(
+        self, name: str, tensor: torch.Tensor
+    ) -> torch.Tensor:
+        attn = self._kvqr_attention_module(name)
+        return attn.kvqr_to_canonical(tensor) if attn is not None else tensor
+
+    def post_remote_instance_nccl_recv_tensor(
+        self, name: str, tensor_data: torch.Tensor
+    ) -> None:
+        attn = self._kvqr_attention_module(name)
+        if attn is not None:
+            tensor_data.copy_(attn.canonical_to_kvqr(tensor_data))
 
 
 class Inkling2LoopForConditionalGeneration(Inkling2ForConditionalGeneration):

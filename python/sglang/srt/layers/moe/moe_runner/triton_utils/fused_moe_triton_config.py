@@ -10,10 +10,11 @@ import torch
 import triton
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_hip
+from sglang.srt.utils import get_device_name, is_hip, is_xpu
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES = 128 * 1024
 
 
@@ -60,6 +61,7 @@ def get_moe_configs(
     block_k: Optional[int] = 0,
     per_channel_quant: bool = False,
     down_moe: bool = False,
+    reuse_up_config: bool = True,
 ) -> Optional[Dict[int, Any]]:
     """
     Return optimized configurations for the fused MoE kernel.
@@ -140,6 +142,8 @@ def get_moe_configs(
                 return {int(key): val for key, val in json.load(f).items()}
 
     if down_moe:
+        if not reuse_up_config:
+            return None
         # A separate down-projection config enables the TMA path, but it is
         # optional. Reuse a tuned up-projection config when it is absent so
         # the second GEMM does not silently fall back to the heuristic.
@@ -235,9 +239,12 @@ def get_default_config(
                     }
         else:
             # Block-wise quant: BLOCK_SIZE_K must be divisible by block_shape[1]
+            # XPU dot requires at least 16 columns, even for one-row MXFP8 groups.
             config = {
                 "BLOCK_SIZE_M": 64,
-                "BLOCK_SIZE_N": block_shape[0],
+                "BLOCK_SIZE_N": (
+                    max(16, block_shape[0]) if _is_xpu else block_shape[0]
+                ),
                 "BLOCK_SIZE_K": block_shape[1],
                 "GROUP_SIZE_M": 32,
                 "num_warps": 4,
@@ -285,6 +292,12 @@ def try_get_optimal_moe_config(
     override_config = get_config()
     if override_config:
         config = override_config
+        from sglang.srt.layers.moe.moe_runner.triton_utils import get_down_config
+
+        override_down_config = get_down_config()
+        if return_down_config and override_down_config is not None:
+            down_config = dict(override_down_config)
+            max_block_m = down_config["BLOCK_SIZE_M"]
     else:
         # First try to load optimal config from the file
         E, _, N = w2_shape
