@@ -99,6 +99,11 @@ class TestZImageRopeRouting(unittest.TestCase):
         sp_group = patch.object(parallel_state, "_SP", SINGLE_RANK_SP_GROUP)
         sp_group.start()
         self.addCleanup(sp_group.stop)
+        # _is_rocm alone selects the route, independent of the host platform.
+        for platform_flag in ("_is_cuda", "_is_xpu"):
+            platform = patch.object(zimage_module, platform_flag, False)
+            platform.start()
+            self.addCleanup(platform.stop)
         lossless = patch.object(
             zimage_module, "request_allows_lossless", return_value=True
         )
