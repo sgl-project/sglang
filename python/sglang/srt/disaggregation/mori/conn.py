@@ -1447,6 +1447,8 @@ class MoriKVManager(CommonKVManager):
                 "c128_state",
                 "minimax_index_k",
                 "minimax_dense_kv",
+                "kv_canary",
+                "kv_canary_swa",
             ):
                 statuses.extend(
                     self._send_swa_dsa_state(

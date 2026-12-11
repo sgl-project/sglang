@@ -3,7 +3,6 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
-from sglang.srt.kv_canary.pool_patcher.buf_info_splice import patch_buf_info_method
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import alloc_canary_buf
 
 
@@ -40,14 +39,6 @@ def attach_dsv4(
         real_kv_sources_v=(),
         swa_index_lut=pool.full_to_swa_index_mapping,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
-    )
-
-    patch_buf_info_method(
-        pool,
-        method_name="get_state_buf_infos",
-        group=group,
-        has_v_half=False,
-        page_size=sub_pool.page_size,
     )
 
     return (group,)

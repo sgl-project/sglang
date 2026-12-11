@@ -115,20 +115,18 @@ class TestInstallGate(CustomTestCase):
             (ring, {}, "a per-request sliding-window ring"),
             (
                 DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool),
-                dict(disaggregation_mode="decode"),
-                "DeepSeek-V4 with PD decode retraction",
+                dict(disaggregation_mode="prefill"),
+                "DeepSeek-V4 with PD disaggregation",
             ),
         )
         for pool, config, name in cases:
             with self.subTest(name=name):
                 self.assertIn(name, self._refusal(pool=pool, **config))
 
-    def test_deepseek_v4_decode_without_retraction_backup_passes(self):
+    def test_deepseek_v4_without_pd_passes(self):
         refuse_unsupported_at_install(
             pool=DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool),
-            config=CanaryGateConfig(
-                disaggregation_mode="decode", decode_retraction_backup="none"
-            ),
+            config=CanaryGateConfig(),
         )
 
 

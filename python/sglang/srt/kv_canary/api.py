@@ -9,10 +9,12 @@ from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.gate import CanaryGateConfig, refuse_unsupported_at_install
+from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -84,6 +86,15 @@ def install_canary(
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
     allocator = model_runner.token_to_kv_pool_allocator
+    # A draft's labels never travel: the gate refuses speculative decoding under PD.
+    if not model_runner.is_draft_worker:
+        kv_storage_of(model_runner.req_to_token_pool, allocator).bind_label_entries(
+            label_state_entries(
+                buffer_groups,
+                page_size=model_runner.page_size,
+                wire_key=label_wire_key(config),
+            )
+        )
     swa_allocator = allocator if allocator.has_window_pool else None
     launch_capacities = CanaryLaunchCapacities.from_args(
         req_to_token_pool_size=model_runner.req_to_token_pool.size,

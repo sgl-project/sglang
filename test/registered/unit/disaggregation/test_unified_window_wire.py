@@ -8,6 +8,7 @@ import json
 import threading
 import unittest
 from collections import defaultdict
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -22,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.utils import (
+    IncompatiblePrefillError,
     align_window_tails,
     check_stage_state_wires,
     check_state_wire,
@@ -343,6 +345,16 @@ def _aborts(queue, waiting):
     return aborts
 
 
+@contextmanager
+def _refused(test, reason):
+    """The block raises exactly `IncompatiblePrefillError`, matching ``reason``:
+    the decode queue fails only that prefill's requests, and any other
+    exception, a plain RuntimeError included, stops the decode's scheduler."""
+    with test.assertRaisesRegex(IncompatiblePrefillError, reason) as caught:
+        yield
+    test.assertIs(type(caught.exception), IncompatiblePrefillError)
+
+
 class TestStateEntryAgreement(CustomTestCase):
     def test_a_prefill_keeping_more_of_a_window_pairs(self):
         decode = _wire({"window_16": 16, "window_8": 8})
@@ -520,6 +532,60 @@ class TestStateEntryAgreement(CustomTestCase):
         # A stage not registered yet leaves the coverage to be judged later.
         check_stage_state_wires([[["swa", None]], None], decode_wire)
 
+    def test_canary_labels_pair_only_with_the_same_format(self):
+        """A peer writing or checking labels another way would report every row
+        it receives; one without labels, or with another label format or
+        fingerprint recipe, is refused as a canary mismatch, from either side."""
+        labels = [["kv_canary", "fmt.partial"], ["kv_canary_swa", "fmt.partial"]]
+        ours = [["swa", None], *labels]
+        check_state_wire(ours, ours)
+        other_recipe = [["swa", None]] + [[t, "fmt.all"] for t, _ in labels]
+        for theirs in ([["swa", None]], other_recipe):
+            for prefill, decode in ((theirs, ours), (ours, theirs)):
+                with self.subTest(prefill=prefill, decode=decode):
+                    with _refused(self, "KV canary labels"):
+                        check_state_wire(prefill, decode)
+
+    def test_canary_labels_need_a_prefill_that_registers_them(self):
+        """A dense prefill without labels registers no state entries and sends
+        no state wire, which the entry check accepts; a decode checking labels
+        refuses it, and a prefill on another attention TP or PP size, whose
+        labels fingerprint other heads and layers."""
+
+        def decode(state_types):
+            return SimpleNamespace(
+                attn_tp_size=1,
+                pp_size=1,
+                kv_args=SimpleNamespace(
+                    state_types=state_types,
+                    state_wire_keys=["fmt"] * len(state_types),
+                    state_window_tails=[None] * len(state_types),
+                ),
+            )
+
+        stateless = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        with_labels = dataclasses.replace(stateless, state_wire=[["kv_canary", "fmt"]])
+        check = CommonKVManager._check_prefill_canary_labels
+        with _refused(self, "registers no canary labels"):
+            check(decode(["kv_canary"]), stateless)
+        for field in ("attn_tp_size", "pp_size"):
+            with self.subTest(field=field):
+                with _refused(self, "same attention TP and PP"):
+                    check(
+                        decode(["kv_canary"]),
+                        dataclasses.replace(with_labels, **{field: 2}),
+                    )
+        check(decode(["kv_canary"]), with_labels)
+        check(decode([]), stateless)
+
     def test_ranks_of_one_stage_must_agree(self):
         server = CommonKVBootstrapServer("127.0.0.1", 0)
         self.assertEqual(
@@ -625,6 +691,44 @@ class TestIncompatiblePrefill(CustomTestCase):
                     waiting[address][0].prefill_info_attempts,
                     int(address == "silent:1"),
                 )
+
+    def test_a_canary_prefill_labelling_otherwise_fails_beside_a_healthy_one(self):
+        """BUG REGRESSION. A decode checking KV canary labels turns away, through
+        its bootstrap queue, a prefill whose labels it cannot check: one with
+        another fingerprint recipe, and one that registers no labels. Their
+        requests fail at the prefill's first answer, each with its address and
+        the reason, and the prefill labelling alike, queued in the same pass,
+        is ready. Raised as a plain RuntimeError, the canary's refusals left
+        the queue and stopped the decode's scheduler."""
+        servers = {
+            "recipe:1": _prefill_server([["kv_canary", "fmt.all"]]),
+            "unlabelled:1": _prefill_server(None),
+            "healthy:1": _prefill_server([["kv_canary", "fmt.none"]]),
+        }
+        reasons = {
+            "recipe:1": "KV canary labels",
+            "unlabelled:1": "registers no canary labels",
+        }
+        decode = KVArgs()
+        decode.state_types, decode.state_sub_pools = [StateType.KV_CANARY], [None]
+        decode.state_wire_keys, decode.state_window_tails = ["fmt.none"], [None]
+        queue = _decode_queue(_decode_manager(decode))
+        waiting = _waiting(queue.kv_manager, servers)
+        with (
+            _answering(servers),
+            self.assertLogs("sglang.srt.disaggregation", "ERROR"),
+        ):
+            ready = queue._ensure_prefill_info(waiting)
+            aborts = _aborts(queue, waiting)
+        self.assertEqual(list(ready), ["healthy:1"])
+        self.assertEqual(list(queue.kv_manager.prefill_info_table), ["healthy:1"])
+        for address, abort in aborts.items():
+            with self.subTest(address):
+                if address in reasons:
+                    self.assertIn(f"Prefill server {address} cannot pair", abort)
+                    self.assertIn(reasons[address], abort)
+                else:
+                    self.assertIsNone(abort)
 
     def test_a_refused_address_is_asked_once_per_interval_then_forgotten(self):
         """The decode keeps no refusal past its retry interval. On the queue's

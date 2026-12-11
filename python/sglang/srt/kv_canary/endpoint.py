@@ -65,28 +65,70 @@ class CanaryEndpoint:
             plan=verify_plan,
             check_verify_expected_token=enable_verify_token_assert,
         )
+        self._launch_write(
+            context=context,
+            write_plan=write_plan,
+            input_ids=input_ids,
+            positions=positions,
+            out_cache_loc=out_cache_loc,
+            expected_inputs=expected_inputs if enable_write_input_assert else None,
+        )
 
+    def launch_write(
+        self,
+        *,
+        write_plan: WritePlan,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        violation_log: ViolationLog,
+        real_kv_hash_mode: RealKvHashMode,
+    ) -> None:
+        """Writes the labels of the rows ``write_plan`` names, verifying nothing."""
+        if is_sweep_tag(self.kernel_kind):
+            raise NotImplementedError(
+                f"kv-canary: launch_write not supported on sweep endpoint {self.kernel_kind.name}"
+            )
+        self._launch_write(
+            context=self._make_verify_or_write_context(
+                violation_log=violation_log,
+                real_kv_hash_mode=real_kv_hash_mode,
+            ),
+            write_plan=write_plan,
+            input_ids=input_ids,
+            positions=positions,
+            out_cache_loc=out_cache_loc,
+            expected_inputs=None,
+        )
+
+    def _launch_write(
+        self,
+        *,
+        context: VerifyOrWriteContext,
+        write_plan: WritePlan,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        expected_inputs: Optional[ExpectedInputs],
+    ) -> None:
         # SWA endpoints translate the per-token slot indices via a device tensor index op before invoking the write kernel.
         if self.full_to_swa_index_mapping is not None:
             out_cache_loc_for_canary = self.full_to_swa_index_mapping[out_cache_loc]
         else:
             out_cache_loc_for_canary = out_cache_loc
-        if enable_write_input_assert:
-            expected_input_tokens = expected_inputs.tokens
-            expected_input_positions = expected_inputs.positions
-        else:
-            expected_input_tokens = None
-            expected_input_positions = None
-
         launch_canary_write_kernel(
             context=context,
             plan=write_plan,
             input_ids=input_ids,
             positions=positions,
             out_cache_loc=out_cache_loc_for_canary,
-            enable_write_input_assert=enable_write_input_assert,
-            expected_input_tokens=expected_input_tokens,
-            expected_input_positions=expected_input_positions,
+            enable_write_input_assert=expected_inputs is not None,
+            expected_input_tokens=(
+                None if expected_inputs is None else expected_inputs.tokens
+            ),
+            expected_input_positions=(
+                None if expected_inputs is None else expected_inputs.positions
+            ),
         )
 
     def launch_sweep(

@@ -101,21 +101,41 @@ def state_indices_for_request(
     return _state_indices(scheduler, req, seq_len, start_idx)
 
 
+def _kv_pages(scheduler, req: Req, seq_len: int, start_idx: int) -> torch.Tensor:
+    kv_full = scheduler.req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, start_idx:seq_len
+    ]
+    return _to_page_indices_gpu(
+        kv_full, scheduler.token_to_kv_pool_allocator.get_kvcache().page_size
+    )
+
+
 def _state_indices(
     scheduler, req: Req, seq_len: int, start_idx: int = 0
 ) -> Union[None, torch.Tensor, List[torch.Tensor]]:
+    from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.mem_cache.static_kv_storage import (
+        kv_storage_of,
+        registers_plain_block_scales,
+    )
+
     pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
     router = pool.layer_router
     # A pool wrapping one token KV view keeps its other layers' state per request.
     if router.wrapped_view() is not None:
         return _state_slots(scheduler, req)
+    # Block scales mirror _block_scale_suffix_payload: the pages past the decode
+    # prefix, which both peers pass as start_idx. Canary labels ride with them.
+    if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None and (
+        isinstance(pool, (DSATokenToKVPool, MiniMaxSparseKVPool))
+        or registers_plain_block_scales(pool)
+    ):
+        return _kv_pages(scheduler, req, seq_len, start_idx)
+    storage = kv_storage_of(
+        scheduler.req_to_token_pool, scheduler.token_to_kv_pool_allocator
+    )
+    types = [entry.state_type for entry in storage.wire_entries()]
     if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
-        from sglang.srt.disaggregation.base.conn import StateType
-        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-
-        storage = kv_storage_of(
-            scheduler.req_to_token_pool, scheduler.token_to_kv_pool_allocator
-        )
         window = _window_rows(
             scheduler,
             req,
@@ -127,23 +147,18 @@ def _state_indices(
             start_idx,
         )
         # A window pool beside a recurrent state pool registers both entries;
-        # the state's is read at the request's slots, not at the window's pages.
-        types = [entry.state_type for entry in storage.wire_entries()]
-        if StateType.MAMBA not in types:
+        # the state's is read at the request's slots, not at the window's pages,
+        # and the full band's canary labels at the request's KV pages.
+        rows = {}
+        if StateType.MAMBA in types:
+            rows[StateType.MAMBA] = _state_slots(scheduler, req)
+        if StateType.KV_CANARY in types:
+            rows[StateType.KV_CANARY] = _kv_pages(scheduler, req, seq_len, start_idx)
+        if not rows:
             return window
-        slots = _state_slots(scheduler, req)
-        return [slots if t == StateType.MAMBA else window for t in types]
-    from sglang.srt.mem_cache.static_kv_storage import registers_plain_block_scales
-
-    # Block scales mirror _block_scale_suffix_payload: the pages past the decode
-    # prefix, which both peers pass as start_idx.
-    if isinstance(
-        pool, (DSATokenToKVPool, MiniMaxSparseKVPool)
-    ) or registers_plain_block_scales(pool):
-        kv_full = scheduler.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, start_idx:seq_len
-        ]
-        return _to_page_indices_gpu(kv_full, pool.page_size)
+        return [rows.get(t, window) for t in types]
+    if types and all(t == StateType.KV_CANARY for t in types):
+        return _kv_pages(scheduler, req, seq_len, start_idx)
     return None
 
 

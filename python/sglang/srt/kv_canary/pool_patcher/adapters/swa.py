@@ -5,7 +5,6 @@ from typing import Optional
 import torch
 
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
-from sglang.srt.kv_canary.pool_patcher.buf_info_splice import patch_buf_info_method
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
     make_row_source,
@@ -37,20 +36,6 @@ def attach_swa(
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
 
-    patch_buf_info_method(
-        pool,
-        method_name="get_contiguous_buf_infos",
-        group=full_group,
-        has_v_half=True,
-        page_size=pool.page_size,
-    )
-    patch_buf_info_method(
-        pool,
-        method_name="get_state_buf_infos",
-        group=swa_group,
-        has_v_half=True,
-        page_size=pool.page_size,
-    )
     # Per sub-pool: the window's copy is indexed and masked in window slots.
     patch_cpu_copy_methods(pool.full_kv_pool, group=full_group)
     patch_cpu_copy_methods(pool.swa_kv_pool, group=swa_group)

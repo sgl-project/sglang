@@ -549,8 +549,19 @@ def check_state_wire(
                 f"tail, decode tail): {shorter}. Both servers need the same "
                 "draft model and front rows, or a prefill keeping more."
             )
-    from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES, StateType
 
+    prefill_labels, decode_labels = (
+        [entry[:2] for entry in wire if entry[0] in KV_CANARY_STATE_TYPES]
+        for wire in (prefill_wire, decode_wire)
+    )
+    if prefill_labels != decode_labels:
+        raise IncompatiblePrefillError(
+            "PD state entry mismatch: the prefill server registers KV canary "
+            f"labels {prefill_labels}, the decode server {decode_labels} (state "
+            "type, label format). Run both servers with --kv-canary, the same "
+            "--kv-canary-real-data and the same SGLANG_KV_CANARY_ENABLE_MHA_V."
+        )
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
         ("prefill", prefill_wire, decode_wire),

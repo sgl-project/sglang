@@ -54,6 +54,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
+from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
@@ -4605,6 +4606,43 @@ class TestStaticWindowPairing(CustomTestCase):
                 self._seed(prefill)
                 getattr(self, name)(prefill, decode)
                 self.assertEqual(self._logical(decode), [0, 1, 2])
+
+
+class TestStateTypeSendPaths(unittest.TestCase):
+    """Each state type reaches a send path on each backend. Mooncake and Ascend
+    drop a type no branch names without a word, and NIXL fails its requests;
+    a new type is routed, or named unsupported here."""
+
+    def test_every_state_type_has_a_send_path(self):
+        mooncake_own = {
+            StateType.MAMBA,
+            StateType.DSA_TAIL,
+            StateType.MINIMAX_INDEX_K,
+            StateType.MINIMAX_DENSE_KV,
+        }
+        nixl_own = {
+            StateType.MAMBA,
+            StateType.DSA,
+            StateType.DSA_TAIL,
+            StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.MINIMAX_INDEX_K,
+            StateType.MINIMAX_DENSE_KV,
+        }
+        # Ascend-only pages; NIXL refuses them per request.
+        nixl_unsupported = {StateType.DSV4_C128}
+        for st in StateType:
+            with self.subTest(state_type=st.value):
+                self.assertTrue(
+                    st in mooncake_own
+                    or MooncakeKVManager._is_generic_kvcache_state_type(None, st)
+                )
+                self.assertTrue(
+                    st in nixl_own
+                    or st in nixl_unsupported
+                    or st in nixl_conn._GENERIC_STATE_TYPES
+                )
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ import zmq
 from aiohttp import web
 
 from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
     BaseKVBootstrapServer,
     BaseKVManager,
     BaseKVReceiver,
@@ -457,7 +458,12 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            # DSA index rows and the KV canary's labels ride the KV pages, so
+            # a prefill holding the pages holds them too.
+            if any(
+                state not in (StateType.DSA, StateType.KV_CANARY)
+                for state in args.state_types
+            ):
                 raise ValueError(
                     "prefill_complete currently supports full-attention and DSA KV pools only"
                 )
@@ -1877,6 +1883,27 @@ class CommonKVManager(BaseKVManager):
             decode_wire,
         )
 
+    def _check_prefill_canary_labels(self, info: PrefillServerInfo) -> None:
+        """Refuse a prefill whose KV canary labels cannot reach this server's
+        rows: a rank's labels fingerprint its own heads, a stage's its own
+        layers. A prefill with no state entries sends no state wire to check."""
+        decode_wire = state_wire(self.kv_args) or []
+        if not any(entry[0] in KV_CANARY_STATE_TYPES for entry in decode_wire):
+            return
+        if info.state_wire is None and not info.state_wires:
+            raise IncompatiblePrefillError(
+                "PD with --kv-canary: the prefill server registers no canary "
+                "labels; run both servers with --kv-canary and the same "
+                "--kv-canary-real-data."
+            )
+        if info.attn_tp_size != self.attn_tp_size or info.pp_size != self.pp_size:
+            raise IncompatiblePrefillError(
+                "PD with --kv-canary needs the same attention TP and PP sizes on "
+                f"both servers: prefill attn_tp_size={info.attn_tp_size}, "
+                f"pp_size={info.pp_size}; decode attn_tp_size={self.attn_tp_size}, "
+                f"pp_size={self.pp_size}."
+            )
+
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
         """Single non-blocking attempt to fetch and cache prefill parallel info.
         Returns True if info is available (cached or freshly fetched), and
@@ -2056,6 +2083,8 @@ class CommonKVManager(BaseKVManager):
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
                     f"state types {[st.value for st in block_scale_states]}."
                 )
+
+        self._check_prefill_canary_labels(info)
 
         if self.dcp_size > 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):

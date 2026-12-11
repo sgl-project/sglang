@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.canary_info.aux_output import CanaryInfoDeviceOutput
@@ -17,11 +18,13 @@ from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import (
     CanaryEndpoint,
     build_endpoints_from_group,
+    is_sweep_tag,
 )
 from sglang.srt.kv_canary.gate import refuse_unsupported_at_serving
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
 from sglang.srt.kv_canary.runner.health_checker import KernelRunCounterHealthChecker
+from sglang.srt.kv_canary.runner.kernel_launcher import passes_v_half_gate
 from sglang.srt.kv_canary.runner.stats_logger import PeriodicCanaryStatsLogger
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.runner.sweep import SweepOrchestrator
@@ -391,6 +394,43 @@ class CanaryManager:
         )
         self._sweep_orchestrator.attach_radix_cache(radix_cache)
         self._perturb_manager.attach_radix_cache(radix_cache)
+
+    def stamp_prompt_rows(
+        self, *, input_ids: Sequence[int], slots: torch.Tensor
+    ) -> None:
+        """Writes the labels a prefill forward writes for a prompt at positions
+        ``0..len(input_ids)`` in ``slots``, for a PD decode request whose rows
+        arrived without a transfer (a fake-transfer warmup): its next forward
+        then checks them like any other. Returns once they are written."""
+        device = slots.device
+        num_tokens = len(input_ids)
+        plan = WritePlan(
+            write_offsets=torch.tensor(
+                [0, num_tokens], dtype=torch.int64, device=device
+            ),
+            write_seed_slot_indices=torch.full(
+                (1,), -1, dtype=torch.int64, device=device
+            ),
+            write_num_valid_reqs=torch.ones(1, dtype=torch.int32, device=device),
+        )
+        tokens = torch.tensor(input_ids, dtype=torch.int64, device=device)
+        positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
+        rows = slots.to(torch.int64)
+        for endpoint in self._endpoints:
+            if is_sweep_tag(endpoint.kernel_kind) or not passes_v_half_gate(
+                endpoint.kernel_kind
+            ):
+                continue
+            endpoint.launch_write(
+                write_plan=plan,
+                input_ids=tokens,
+                positions=positions,
+                out_cache_loc=rows,
+                violation_log=self._device_state.violation_log,
+                real_kv_hash_mode=self.config.real_kv_hash_mode,
+            )
+        # The scheduler stream wrote them; the request's forward runs on another.
+        torch.get_device_module(device).current_stream(device).synchronize()
 
     def _get_outer_step_counter(self) -> int:
         return self._outer_step_counter
