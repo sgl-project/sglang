@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek-V4.1-Flash"
 metatags:
-  description: "Deploy DeepSeek-V4.1-Flash on Ascend A3 Series and 950PR/DT Series NPUs with SGLang using a unified, non-PD service."
+  description: "Deploy DeepSeek-V4.1-Flash on Ascend A3 Series and 950PR/DT Series NPUs with SGLang."
 tag: NEW
 ---
 
@@ -14,7 +14,7 @@ so image inputs are not enabled. For more model details, see the
 [DeepSeek-V4.1-Flash technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
 
 This guide covers DeepSeek-V4.1-Flash deployment on A3 Series and 950PR/DT Series (A5) NPUs with SGLang.
-Prefill and decode run in one service; Prefill-Decode (PD) disaggregation is not configured.
+This guide includes a unified service setup and an optional Mooncake Prefill-Decode (PD) setup.
 
 ## Configuration summary
 
@@ -118,6 +118,8 @@ docker exec -it "$NAME" bash
 </Tip>
 
 ## Online service deployment
+
+### Unified deployment: single-node and multi-node
 
 <table>
   <thead>
@@ -403,16 +405,467 @@ python3 -m sglang.launch_server \
   </Tab>
 </Tabs>
 
+### Mooncake PD disaggregation
+
+Before running the script for your hardware, fill in these values:
+
+- Set `MODEL_PATH` to the directory where you downloaded and extracted the model weights listed in the table below.
+- Set `P_IPS` and `D_IPS` to the Prefill and Decode node IPs. Set `P_IFS` and `D_IFS` to the matching HCCL interface names on those nodes.
+- For A5, set `CANNBOTDSL_CACHE_DIR` to a writable cache directory. Replace the Prefill IP in `ASCEND_MF_STORE_URL` with the same address used in `P_IPS`; change port `31001` only if your MemFabric service uses a different port.
+- Use the following container images for Mooncake PD:
+
+<table>
+    <thead>
+      <tr>
+        <th>Hardware</th>
+        <th>Image</th>
+        <th>Model weights</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>A3</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B061</td>
+        <td><a href="https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8">DeepSeek-V4.1-Flash-1017-w4a8</a></td>
+      </tr>
+      <tr>
+        <td>A5</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061</td>
+        <td><a href="https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017">DeepSeek-V4.1-Flash-1017</a></td>
+      </tr>
+    </tbody>
+</table>
+
+<Tabs>
+  <Tab title="A3 Series">
+
+```bash
+# Host setup
+unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+
+# Clear inherited HCCL settings
+unset HCCL_IF_IP 2>/dev/null || true
+unset HCCL_SOCKET_FAMILY 2>/dev/null || true
+unset RANK_TABLE_FILE 2>/dev/null || true
+
+# Load runtime environments and set runtime options
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32
+export SGLANG_SET_CPU_AFFINITY=1
+
+# DeepSeek-V4.1 optimization settings
+export SGLANG_OPT_FUSE_WQA_WKV=0
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+export SGLANG_DSV4_GRAPH_MAX_SEQ=131072
+export SGLANG_DSV4_NATIVE_ATTN=0
+export SGLANG_SHALLOW_FUSED_ROPE_FQ4=0
+export SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1
+export SGLANG_COMPRESSOR_DECODE_USE_TRITON=1
+
+# Speculative decoding settings
+export SGLANG_RAGGED_VERIFY_MODE=static
+
+# DeepEP and logging settings
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16
+export TRANSFORMERS_VERBOSITY=error
+
+# Model path
+export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+SERVED_MODEL_NAME=dsv41
+
+# Node IPs and HCCL interfaces
+P_IPS=("<A3_PREFILL_IP>")
+P_IFS=("<PREFILL_HCCL_INTERFACE>")
+D_IPS=("<A3_DECODE_IP>")
+D_IFS=("<DECODE_HCCL_INTERFACE>")
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
+MEMFABRIC_PACKAGE_DIR="$(python3 -c 'import pathlib,memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
+export LD_LIBRARY_PATH="$MEMFABRIC_PACKAGE_DIR/lib:$MOONCAKE_PACKAGE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MF_PROTOCOL=device_sdma
+export MC_USE_TENT=1
+export MC_TENT_CONF="$ROOT/memfabric_tent.json"
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+
+# Calculate parallelism and distributed addresses
+NUM_NPUS_PER_NODE=16
+P_NNODES=${#P_IPS[@]}
+D_NNODES=${#D_IPS[@]}
+P_TP_SIZE=$(( P_NNODES * NUM_NPUS_PER_NODE ))
+D_TP_SIZE=$(( D_NNODES * NUM_NPUS_PER_NODE ))
+P_DP_SIZE=8
+D_DP_SIZE=8
+P_MASTER="${P_IPS[0]}"
+D_MASTER="${D_IPS[0]}"
+P_DIST_INIT="${P_MASTER}:5567"
+D_DIST_INIT="${D_MASTER}:5569"
+
+LOCAL_HOST1=$(hostname -I | awk '{print $1}')
+LOCAL_HOST2=$(hostname -I | awk '{print $2}')
+export SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0
+
+# Launch Prefill service on matching node
+for i in "${!P_IPS[@]}"; do
+  if [[ "$LOCAL_HOST1" == "${P_IPS[$i]}" || "$LOCAL_HOST2" == "${P_IPS[$i]}" ]]; then
+    export HCCL_SOCKET_IFNAME="${P_IFS[$i]}"
+    export DEEPEP_HCCL_BUFFSIZE=384
+
+    export SGLANG_ENABLE_WAR_BARRIER=1
+    export SGLANG_FORCE_COARSE_WAR_BARRIER=1
+    python3 -m sglang.launch_server \
+      --model-path ${MODEL_PATH} \
+      --served-model-name "${SERVED_MODEL_NAME}" \
+      --page-size 128 \
+      --host 0.0.0.0 \
+      --port 30000 \
+      --nnodes ${P_NNODES} \
+      --node-rank ${i} \
+      --dist-init-addr ${P_DIST_INIT} \
+      --tp-size 16 \
+      --attn-dp-size 8 \
+      --enable-dp-lm-head \
+      --load-balance-method round_robin \
+      --disaggregation-mode prefill \
+      --disaggregation-transfer-backend mooncake \
+      --disaggregation-bootstrap-port 8998 \
+      --trust-remote-code \
+      --attention-backend dsv4 \
+      --tokenizer-worker-num 16 \
+      --device npu \
+      --watchdog-timeout 9000 \
+      --max-running-requests 16 \
+      --mem-fraction-static 0.90 \
+      --kv-cache-dtype auto \
+      --max-prefill-tokens 131072 \
+      --chunked-prefill-size 8192 \
+      --moe-a2a-backend deepep \
+      --deepep-mode auto \
+      --disable-prefill-cuda-graph \
+      --enable-metrics \
+      --language-model-only \
+      --json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"], "quantization_config": null}' \
+      --speculative-algorithm DSPARK \
+      --speculative-draft-model-path "${MODEL_PATH}" \
+      --speculative-draft-model-quantization modelslim \
+      --speculative-dspark-block-size 3
+    exit 1
+  fi
+done
+
+# Launch Decode service on matching node
+for i in "${!D_IPS[@]}"; do
+  if [[ "$LOCAL_HOST1" == "${D_IPS[$i]}" || "$LOCAL_HOST2" == "${D_IPS[$i]}" ]]; then
+    export HCCL_SOCKET_IFNAME="${D_IFS[$i]}"
+    export DEEPEP_HCCL_BUFFSIZE=256
+    python3 -m sglang.launch_server \
+      --model-path ${MODEL_PATH} \
+      --served-model-name "${SERVED_MODEL_NAME}" \
+      --host 0.0.0.0 \
+      --port 30000 \
+      --nnodes ${D_NNODES} \
+      --node-rank ${i} \
+      --dist-init-addr ${D_DIST_INIT} \
+      --tp-size 16 \
+      --attn-dp-size 8 \
+      --enable-dp-lm-head \
+      --load-balance-method round_robin \
+      --disaggregation-mode decode \
+      --disaggregation-transfer-backend mooncake \
+      --trust-remote-code \
+      --attention-backend dsv4 \
+      --device npu \
+      --watchdog-timeout 9000 \
+      --max-running-requests 32 \
+      --mem-fraction-static 0.85 \
+      --moe-a2a-backend deepep \
+      --deepep-mode low_latency \
+      --cuda-graph-bs-decode 1 2 4 8 10 12 \
+      --tokenizer-worker-num 8 \
+      --enable-metrics \
+      --language-model-only \
+      --json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"], "quantization_config": null}' \
+      --speculative-algorithm DSPARK \
+      --speculative-draft-model-path "${MODEL_PATH}" \
+      --speculative-draft-model-quantization modelslim \
+      --speculative-dspark-block-size 3
+
+    exit 1
+  fi
+done
+
+# No matching node found
+echo "ERROR: local IPs [${LOCAL_HOST1} ${LOCAL_HOST2}] not found in P_IPS=[${P_IPS[*]}] or D_IPS=[${D_IPS[*]}]"
+exit 1
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series (A5)">
+
+```bash
+# Host setup
+unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+
+# Clear HCCL environment
+unset HCCL_IF_IP 2>/dev/null || true
+unset HCCL_SOCKET_FAMILY 2>/dev/null || true
+unset RANK_TABLE_FILE 2>/dev/null || true
+
+# Load runtime environments and set runtime options
+source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
+source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+source /usr/local/memfabric_hybrid/set_env.sh
+source /usr/local/Ascend/ascend-toolkit/latest/vendors/dsv41a3_transformer/bin/set_env.bash
+source /usr/local/Ascend/ascend-toolkit/latest/vendors/dsv41a3cmp_transformer/bin/set_env.bash
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32
+export SGLANG_SET_CPU_AFFINITY=1
+
+# DeepSeek-V4.1 optimization settings
+export FORCE_DRAFT_MODEL_NON_QUANT=1
+export SGLANG_OPT_FUSE_WQA_WKV=0
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+export SGLANG_DSV4_GRAPH_MAX_SEQ=131072
+export SGLANG_DSV4_NATIVE_ATTN=0
+export SGLANG_SHALLOW_FUSED_ROPE_FQ4=0
+export SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1
+export SGLANG_COMPRESSOR_DECODE_USE_TRITON=1
+
+# Speculative decoding settings
+export SGLANG_RAGGED_VERIFY_MODE=static
+
+# Mooncake and MemFabric settings
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
+MEMFABRIC_PACKAGE_DIR="$(python3 -c 'import pathlib,memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
+export LD_LIBRARY_PATH="$MEMFABRIC_PACKAGE_DIR/lib:$MOONCAKE_PACKAGE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MF_PROTOCOL=device_urma
+export MC_USE_TENT=1
+export MC_TENT_CONF="$ROOT/memfabric_tent.json"
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+export MF_HYBM_USE_VMM_SEGMENT=1
+export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
+
+# DeepEP
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
+export TRANSFORMERS_VERBOSITY=error
+
+# cache
+export CANNBOTDSL_CACHE_DIR=/path/to/cannbotdsl-cache
+
+# Model and node configuration
+export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017
+SERVED_MODEL_NAME=dsv4
+P_IPS=("<A5_PREFILL_IP>")
+P_IFS=("<A5_PREFILL_HCCL_INTERFACE>")
+D_IPS=("<A5_DECODE_IP>")
+D_IFS=("<A5_DECODE_HCCL_INTERFACE>")
+export HCCL_HOST_SOCKET_PORT_RANGE=auto
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-data0.3001}"
+export ASCEND_MF_STORE_URL="tcp://<A5_PREFILL_IP>:31001"
+NUM_NPUS_PER_NODE=16
+P_NNODES=${#P_IPS[@]}
+D_NNODES=${#D_IPS[@]}
+P_TP_SIZE=$(( P_NNODES * NUM_NPUS_PER_NODE ))
+D_TP_SIZE=$(( D_NNODES * NUM_NPUS_PER_NODE ))
+P_DP_SIZE=8
+D_DP_SIZE=8
+
+# Distributed initialization and local node detection
+P_MASTER="${P_IPS[0]}"
+D_MASTER="${D_IPS[0]}"
+P_DIST_INIT="${P_MASTER}:5567"
+D_DIST_INIT="${D_MASTER}:5569"
+LOCAL_HOST1=$(hostname -I | awk '{print $1}')
+LOCAL_HOST2=$(hostname -I | awk '{print $2}')
+
+# Launch Prefill on a matching node
+for i in "${!P_IPS[@]}"; do
+  if [[ "$LOCAL_HOST1" == "${P_IPS[$i]}" || "$LOCAL_HOST2" == "${P_IPS[$i]}" ]]; then
+    export HCCL_SOCKET_IFNAME="${P_IFS[$i]}"
+    export DEEPEP_HCCL_BUFFSIZE=1500
+    export SGLANG_ENABLE_WAR_BARRIER=1
+    export SGLANG_FORCE_COARSE_WAR_BARRIER=1
+    python3 -m sglang.launch_server \
+      --model-path ${MODEL_PATH} \
+      --served-model-name "${SERVED_MODEL_NAME}" \
+      --page-size 128 \
+      --host 0.0.0.0 \
+      --port 30000 \
+      --nnodes ${P_NNODES} \
+      --node-rank ${i} \
+      --dist-init-addr ${P_DIST_INIT} \
+      --tp-size 8 \
+      --attn-dp-size 8 \
+      --enable-dp-lm-head \
+      --load-balance-method round_robin \
+      --disaggregation-mode prefill \
+      --disaggregation-transfer-backend mooncake \
+      --disaggregation-bootstrap-port 8998 \
+      --trust-remote-code \
+      --attention-backend dsv4 \
+      --tokenizer-worker-num 16 \
+      --device npu \
+      --watchdog-timeout 9000 \
+      --max-running-requests 16 \
+      --mem-fraction-static 0.85 \
+      --kv-cache-dtype auto \
+      --max-prefill-tokens 131072 \
+      --chunked-prefill-size 8192 \
+      --moe-a2a-backend deepep \
+      --deepep-mode auto \
+      --disable-decode-cuda-graph \
+      --disable-prefill-cuda-graph \
+      --enable-metrics \
+      --language-model-only \
+      --disable-radix-cache \
+      --speculative-algorithm DSPARK \
+      --speculative-draft-model-path "${MODEL_PATH}" \
+      --speculative-dspark-block-size 6 \
+    exit 1
+  fi
+done
+
+# Launch Decode on a matching node
+for i in "${!D_IPS[@]}"; do
+  if [[ "$LOCAL_HOST1" == "${D_IPS[$i]}" || "$LOCAL_HOST2" == "${D_IPS[$i]}" ]]; then
+    export HCCL_SOCKET_IFNAME="${D_IFS[$i]}"
+    export DEEPEP_HCCL_BUFFSIZE=1500
+    export MC_TENT_CONF="$ROOT/memfabric_tent_d.json"
+    python3 -m sglang.launch_server \
+      --model-path ${MODEL_PATH} \
+      --served-model-name "${SERVED_MODEL_NAME}" \
+      --host 0.0.0.0 \
+      --port 30000 \
+      --nnodes ${D_NNODES} \
+      --node-rank ${i} \
+      --dist-init-addr ${D_DIST_INIT} \
+      --tp-size 8 \
+      --swa-prefix-tails 8 \
+      --attn-dp-size 8 \
+      --enable-dp-lm-head \
+      --load-balance-method round_robin \
+      --disaggregation-mode decode \
+      --disaggregation-transfer-backend mooncake \
+      --trust-remote-code \
+      --attention-backend dsv4 \
+      --device npu \
+      --watchdog-timeout 9000 \
+      --max-running-requests 32 \
+      --mem-fraction-static 0.85 \
+      --moe-a2a-backend deepep \
+      --deepep-mode low_latency \
+      --cuda-graph-bs-decode 1 2 4 \
+      --tokenizer-worker-num 8 \
+      --enable-metrics \
+      --language-model-only \
+      --speculative-algorithm DSPARK \
+      --speculative-draft-model-path "${MODEL_PATH}" \
+      --speculative-dspark-block-size 6 \
+    exit 1
+  fi
+done
+# Report when no node IP matches
+echo "ERROR: local IPs [${LOCAL_HOST1} ${LOCAL_HOST2}] not found in P_IPS=[${P_IPS[*]}] or D_IPS=[${D_IPS[*]}]"
+exit 1
+```
+
+  </Tab>
+</Tabs>
+
+Place each configuration file in the same directory as the Mooncake PD launch script on the corresponding machine. Both PD machines need the launch script and their configuration file. For A3, save the configuration as `memfabric_tent.json` on both machines and set `rpc_server_hostname` to that machine's IP. For A5, save `memfabric_tent.json` on the Prefill machine with its IP, and save `memfabric_tent_d.json` on the Decode machine with its IP. The scripts load these files from their own directory.
+
+```json
+{
+  "metadata_type": "p2p",
+  "rpc_server_hostname": "<PREFILL_OR_DECODE_NODE_IP>",
+  "rpc_server_port": 0,
+  "log_level": "info",
+  "transports": {
+    "memfabric": {"enable": true},
+    "ascend_direct": {"enable": false},
+    "rdma": {"enable": false},
+    "tcp": {"enable": false},
+    "shm": {"enable": false},
+    "gds": {"enable": false},
+    "hp_tcp": {"enable": false},
+    "fabric": {"enable": false},
+    "mnnvl": {"enable": false},
+    "nvlink": {"enable": false}
+  },
+  "policy": [{
+    "name": "default_memory",
+    "segment_type": "memory",
+    "transports": ["memfabric"]
+  }]
+}
+```
+
+### Start the Router
+
+Run the Router on a host that can reach both workers. Replace `<PREFILL_IP>` and `<DECODE_IP>` with the addresses in `P_IPS` and `D_IPS`. The Router listens on localhost at port `6688`, so send client requests from the same host to the Router endpoint.
+
+```bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset ALL_PROXY all_proxy
+
+sgl-router \
+    --model-id dsv41 \
+    --no-tokenizer \
+    --worker-urls http://<PREFILL_IP>:30000 http://<DECODE_IP>:30000 \
+    --host 127.0.0.1 \
+    --port 6688
+```
+
+### HiCache with Mooncake storage
+
+This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACHE_RATIO` for your workload, replace the IP placeholders and backend tag, and use a Mooncake-compatible SGLang/Ascend environment.
+
+
+```bash
+--enable-hierarchical-cache \
+  --hicache-ratio "$HICACHE_RATIO" \
+  --hicache-io-backend kernel_ascend \
+  --hicache-mem-layout page_first \
+  --hicache-write-policy write_through \
+  --hicache-storage-backend mooncake \
+  --hicache-storage-backend-extra-config '{"master_server_address":"<IP>:50193","master_metrics_port":19193,"metadata_server":"P2PHANDSHAKE","protocol":"tcp","global_segment_size":"8gb","local_hostname":"<IP>","extra_backend_tag":"dsv41-a5-hicache-l3"}' \
+  --hicache-storage-prefetch-policy timeout
+```
+
 ## Functional verification
 
-The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+After the service starts, invoke the model by sending a prompt. Before running the command, set `HOST` to the server host address and `PORT` to the service port. For a multi-node deployment, use the address of the service endpoint reachable from the client, typically the rank-0 node (`MASTER_ADDR`).
 
-```shell
-curl http://127.0.0.1:30000/v1/chat/completions \
+```bash
+# Set HOST to the server host address (for example, localhost).
+# Set PORT to the listening port of the endpoint you are requesting: 30000 for a unified SGLang service or 6688 for the Mooncake PD Router shown above.
+HOST=localhost
+PORT=30000
+
+curl "http://${HOST}:${PORT}/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -d '{
+    "model": "dsv41",
     "messages": [{"role": "user", "content": "What is the capital of France?"}]
   }'
 ```
@@ -424,8 +877,7 @@ The commands on this page assume the default service address `127.0.0.1:30000` o
 started the service with a different `--host` or `--port`, replace the address in these commands accordingly.
 </Tip>
 
-For a multi-node deployment, send the request to the service endpoint reachable from the client, typically on the
-rank-0 node (`MASTER_ADDR`). The service output is displayed in the terminal on each node.
+Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more testing examples (health checks, Generate, Chat Completions, and port usage), see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
 For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
 see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
@@ -483,8 +935,8 @@ DeepSeek-V4.1 accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
 </table>
 
 The A5 results were obtained with DSPark and decode graph enabled. The A3 scores are reported for A3, but the
-corresponding launch settings were not provided; they do not establish that the A3 tutorial or Cookbook launch recipe
-was smoke-tested.
+corresponding launch settings were not provided; they are accuracy results only. The Cookbook A3 cell is
+marked **Verified** on its cookbook page.
 
 
 ## Performance

@@ -3,7 +3,7 @@
 use super::*;
 use crate::message::buffers::{Buffer, BufferData, find};
 use crate::message::config::{HiddenStatesMode, ServerArgs};
-use crate::message::request::{GenerateRequest, TokenizeInput};
+use crate::message::request::{GenerateRequest, GenerationPolicy, TokenizeInput, into_requests};
 use crate::message::response::ResponseSink;
 use crate::message::sampling::SamplingParams;
 use crate::multi_modality::worker::MediaError;
@@ -1032,6 +1032,103 @@ fn negative_and_logprob_token_ids_rejected() {
     }
 }
 
+fn into_intake(g: GenerateRequest) -> Request {
+    let (tx, _rx) = mpsc::channel(8);
+    Request {
+        rid: g.rid.clone(),
+        state: RequestState::Received,
+        sink: ResponseSink::Local(tx),
+        kind: RequestKind::Generate(Box::new(g)),
+    }
+}
+
+fn logprob_req(id: u64, return_logprob: bool, top_logprobs_num: i64) -> Request {
+    let mut req = generate_req(id, SamplingParams::default());
+    let RequestKind::Generate(g) = &mut req.kind else {
+        unreachable!()
+    };
+    g.return_logprob = return_logprob;
+    g.top_logprobs_num = top_logprobs_num;
+    req
+}
+
+fn top_logprobs_num(req: &Request) -> i64 {
+    let RequestKind::Generate(g) = &req.kind else {
+        unreachable!()
+    };
+    g.top_logprobs_num
+}
+
+/// A logprob request's `top_logprobs_num` must lie in `[0, vocab_size]`: a
+/// negative count corrupts the scheduler's logprob batch, and one past the
+/// vocab fails `torch.topk` (Python `_validate_top_logprobs_num`).
+#[test]
+fn top_logprobs_num_outside_vocab_is_rejected() {
+    let limits = test_limits();
+    let vocab = limits.vocab_size as i64;
+    for k in [-1, i64::MIN, vocab + 1, i64::MAX] {
+        let err = validate(&mut logprob_req(41, true, k), &limits).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{k}: {err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "top_logprobs must be an integer in [0, {vocab}], got {k}."
+            )),
+            "{err}"
+        );
+    }
+    for k in [0, vocab] {
+        let mut req = logprob_req(42, true, k);
+        assert!(validate(&mut req, &limits).is_ok(), "{k}");
+        assert_eq!(top_logprobs_num(&req), k, "an accepted count is sent as is");
+    }
+}
+
+/// Without `return_logprob` the count is not checked, and the scheduler gets 0:
+/// its logprob batch gathers every request's count, disabled ones included.
+#[test]
+fn disabled_logprobs_send_zero_top_logprobs_num() {
+    let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+    intake.drive(logprob_req(43, false, -1));
+    intake.drive(logprob_req(44, false, 1001));
+    let pushed = consumer.drain(16);
+    assert_eq!(pushed.len(), 2, "must reach the scheduler");
+    for req in &pushed {
+        let header = rmpv::decode::read_value(&mut &req.header[..]).unwrap();
+        let header = header.as_array().unwrap();
+        assert_eq!(header[9].as_bool(), Some(false), "return_logprob");
+        assert_eq!(header[11].as_i64(), Some(0), "top_logprobs_num");
+    }
+}
+
+/// A batch is checked item by item, after a list splits or a scalar
+/// broadcasts: only the items that request logprobs are bounded.
+#[test]
+fn batch_top_logprobs_num_is_checked_per_item() {
+    let items = |body: &str| -> Vec<Request> {
+        let body = serde_json::from_str(body).unwrap();
+        let (requests, is_batch) = into_requests(body, &GenerationPolicy::default()).unwrap();
+        assert!(is_batch);
+        requests.into_iter().map(into_intake).collect()
+    };
+    let limits = test_limits();
+
+    let mut split = items(
+        r#"{"text": ["a", "b", "c"], "return_logprob": [true, false, true],
+            "top_logprobs_num": [1000, 1001, 1001]}"#,
+    );
+    assert!(validate(&mut split[0], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&split[0]), 1000);
+    assert!(validate(&mut split[1], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&split[1]), 0);
+    assert!(validate(&mut split[2], &limits).is_err());
+
+    let mut broadcast =
+        items(r#"{"text": ["a", "b"], "return_logprob": [false, true], "top_logprobs_num": -1}"#);
+    assert!(validate(&mut broadcast[0], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&broadcast[0]), 0);
+    assert!(validate(&mut broadcast[1], &limits).is_err());
+}
+
 #[test]
 fn multimodal_sentinel_is_validated_after_expansion() {
     let mut req = generate_req(24, SamplingParams::default());
@@ -1521,7 +1618,7 @@ fn abort_while_in_mm_pool_then_server_fault_is_not_logged() {
 
 /// The same for the tokenizer stage: an abort while the request is in the
 /// tokenizer pool drops it on return, before any scheduler submission, and
-/// `/v1/loads` never counts it as pushed.
+/// `/v1/loads`, which counted it from its acceptance, counts it no more.
 #[test]
 fn abort_while_in_tokenizer_pool_drops_on_return() {
     let (mut intake, tok_rx, _mm_rx, consumer, detok_rx) = make_intake_with_tokenizer(true);
@@ -1532,10 +1629,13 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
     if let RequestKind::Generate(g) = &mut req.kind {
         g.input_ids = None;
         g.text = Some("hi".into());
+        // A text request has no ids to count before it is tokenized.
+        g.unpushed = Some(pushed.accept(0));
     }
     intake.drive(req);
     let mut req = tok_rx.try_recv().expect("sent to the tokenizer pool");
     assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    assert_eq!(pushed.get(), (1, 0), "accepted: a request, no tokens yet");
 
     intake.on_abort(AbortSource::Guard("77".to_string().into()));
     assert!(matches!(
@@ -1555,26 +1655,41 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
     intake.drive(req);
     assert!(consumer.drain(16).is_empty(), "cancelled: never submitted");
     assert!(rx.try_recv().is_err(), "no frame for a client that left");
-    assert_eq!(pushed.get(), (0, 0), "cancelled: never counted");
+    assert_eq!(pushed.get(), (0, 0), "cancelled: no longer counted");
 
     // The entry left with the return: a later request is unaffected.
-    intake.drive(generate_req(78, SamplingParams::default()));
+    let mut req = generate_req(78, SamplingParams::default());
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.unpushed = Some(pushed.accept(3));
+    }
+    intake.drive(req);
     assert_eq!(
         consumer.drain(16).len(),
         1,
         "an uncancelled request still queues"
     );
-    assert_eq!(pushed.get(), (1, 3), "counted with its three input ids");
+    assert_eq!(
+        pushed.get(),
+        (1, 3),
+        "counted once, with its three input ids"
+    );
 }
 
 /// A pre-tokenized multimodal request goes to the mm worker pool in `Encoding`
 /// (not the tokenizer pool, not the channel) and is pushed when it returns
-/// `Encoded`.
+/// `Encoded`. `/v1/loads` counts it with the client's ids while it is in the
+/// pool, and with exactly the expanded ids the scheduler receives once
+/// pushed.
 #[test]
 fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
     let (mut intake, _detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
+    let pushed = intake.to_scheduler_tx.pushed();
     let queued_after = std::time::Instant::now();
-    intake.drive(mm_pretokenized_req("mm-1"));
+    let mut req = mm_pretokenized_req("mm-1");
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.unpushed = Some(pushed.accept(3));
+    }
+    intake.drive(req);
 
     // The whole request is in the pool, in `Encoding`; nothing on the channel yet.
     let mut req = mm_rx.try_recv().expect("mm pool must receive the request");
@@ -1600,6 +1715,7 @@ fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
     // The processor learns when the request queued for a worker.
     assert!(mm.admission.queued_at.is_some_and(|at| at >= queued_after));
     assert!(consumer.drain(16).is_empty(), "in the pool, not queued");
+    assert_eq!(pushed.get(), (1, 3), "held: the client's ids");
 
     // The worker returns the final expanded ids -> pushed to the channel.
     encode_like_worker(&mut req, vec![5, 6, 7, 8], Vec::new());
@@ -1610,6 +1726,11 @@ fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
         ids_len(&batch[0]),
         4,
         "expanded ids ride the input_ids buffer"
+    );
+    assert_eq!(
+        pushed.get(),
+        (1, 4),
+        "pushed: the ids the scheduler receives"
     );
 }
 

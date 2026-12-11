@@ -84,7 +84,7 @@ def test_native_vision_keeps_checkpoint_parameter_names():
         out_hidden_size=12,
         deepstack_visual_indexes=[],
     )
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLVisionTransformer(config)
 
     assert isinstance(model.patch_embed, Qwen3VLVisionPatchEmbed)
@@ -125,7 +125,7 @@ def test_native_vision_accepts_srt_linear_quantization():
         "model.visual.blocks.0.mlp.linear_fc2",
     }
     quant_config = QuantoInt8Config(prefixes)
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLVisionTransformer(
             config,
             quant_config=quant_config,
@@ -216,7 +216,7 @@ def test_qwen3vl_ties_lm_head_to_input_embeddings():
     )
     config = SimpleNamespace(arch_config=arch_config, quant_config=None)
 
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLForConditionalGeneration(config)
 
     assert model.lm_head.weight is model.model.get_input_embeddings().weight

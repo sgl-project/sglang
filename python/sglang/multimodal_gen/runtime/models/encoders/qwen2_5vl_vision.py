@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
     PackedSequenceMetadata,
-    QwenVLVisionAttention,
+    qwen_vl_vision_attention,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.models.qwen2_5_vl import (
@@ -66,7 +66,7 @@ class Qwen2_5VLVisionBlock(nn.Module):
             cast_x_before_out_mul=True,
             force_native=True,
         )
-        self.attn = QwenVLVisionAttention(
+        self.attn = qwen_vl_vision_attention(
             config,
             prefix=f"visual.blocks.{layer_idx}.attn",
             model_name="Qwen2.5-VL",
@@ -89,8 +89,8 @@ class Qwen2_5VLVisionBlock(nn.Module):
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
-            metadata=metadata,
             position_embeddings=position_embeddings,
+            forward_metadata=metadata,
         )
         return hidden_states + self.mlp(self.norm2(hidden_states))
 

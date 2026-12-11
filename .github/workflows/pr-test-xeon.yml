@@ -3,7 +3,13 @@ name: PR Test (Xeon)
 on:
   push:
     branches: [ main ]
-  pull_request:
+  # The workflow file comes from the base branch, so a PR cannot edit this workflow's
+  # steps or its gate (pr-gate.yml, approval-mode commit). A PR could still add its own
+  # `pull_request` workflow targeting xeon-spr: the runners' job-started guard
+  # (scripts/ci/xpu/runner_job_started_guard.sh, deployed on the Xeon hosts) refuses those.
+  # No `labeled` type: the approving slash command reruns the gated run.
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [ main ]
   workflow_dispatch:
   workflow_call:
@@ -20,8 +26,17 @@ on:
         default: false
 
 concurrency:
-  group: pr-test-xeon-${{ inputs.ref || github.ref }}
+  # A PR keys on its number: under pull_request_target github.ref is the base branch.
+  group: pr-test-xeon-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+
+# Read-only for every job; the test job runs PR code.
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
 
 jobs:
   # ==================== Check Changes ==================== #
@@ -37,11 +52,14 @@ jobs:
           sudo rm -rf ${{ github.workspace }} || true
           sudo mkdir -p ${{ github.workspace }}
           sudo chown -R $(id -u):$(id -g) ${{ github.workspace }}
+      # Trusted code only: under pull_request_target github.sha is the base branch. On a PR
+      # event dorny/paths-filter lists the changed files through the API.
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           clean: false
-          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Determine run mode
         id: run-mode
@@ -68,6 +86,7 @@ jobs:
               - "test/**/!(*.md)"
               - "python/sglang/kernels/aot/**/!(*.md|THIRDPARTYNOTICES.txt|LICENSE)"
               - ".github/workflows/pr-test-xeon.yml"
+              - "scripts/ci/xeon/**"
               - "docker/xeon.Dockerfile"
 
   # ==================== PR Gate ==================== #
@@ -77,12 +96,18 @@ jobs:
     uses: ./.github/workflows/pr-gate.yml
     with:
       require-label: run-ci-xeon-extra
+      approval-mode: commit
     secrets: inherit
 
   build-test:
     needs: [check-changes, pr-gate]
     if: needs.check-changes.outputs.main_package == 'true' && needs.pr-gate.outputs.opted-in != 'false'
     runs-on: xeon-spr
+    env:
+      # PR code runs in this job: no HF token, cache overlays, no workspace bind mount
+      # (scripts/ci/xeon/xeon_ci_start_container.sh).
+      # Any PR event, including a reusable call from a PR-triggered caller.
+      XEON_CI_UNTRUSTED: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && '1' || '0' }}
 
     strategy:
       fail-fast: true
@@ -106,11 +131,38 @@ jobs:
           sudo rm -rf ${{ github.workspace }} || true
           sudo mkdir -p ${{ github.workspace }}
           sudo chown $(id -u):$(id -g) ${{ github.workspace }}
+      # Host-side container setup runs from the workflow's own revision (main, or the
+      # base branch under pull_request_target), never from the code under test. It is
+      # checked out into the still-empty workspace and moved to RUNNER_TEMP before the
+      # PR checkout, so no path in the PR (e.g. a `trusted-ci` symlink) is ever followed.
+      - name: Checkout trusted CI scripts
+        uses: actions/checkout@v4
+        with:
+          # Under a PR event github.sha can be the PR merge commit; the base is trusted.
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted-ci
+          sparse-checkout: scripts/ci/xeon
+          persist-credentials: false
+
+      - name: Move trusted CI scripts out of the workspace
+        run: |
+          TRUSTED_CI="${RUNNER_TEMP}/trusted-ci"
+          rm -rf "${TRUSTED_CI}" && mv trusted-ci "${TRUSTED_CI}"
+          echo "TRUSTED_CI=${TRUSTED_CI}/scripts/ci/xeon" >> "$GITHUB_ENV"
+          # Host-side logs also stay out of the PR checkout.
+          rm -rf "${RUNNER_TEMP}/xeon-logs" && mkdir -p "${RUNNER_TEMP}/xeon-logs"
+          echo "XEON_LOG_DIR=${RUNNER_TEMP}/xeon-logs" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           clean: false
-          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+          # On a PR event, always the head commit pr-gate approved, never a caller's ref.
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
+          # Fork PR code under pull_request_target: pr-gate.yml approved this exact commit
+          # first, and the checkout keeps no credentials.
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - name: Check disk space
         timeout-minutes: 10
@@ -155,13 +207,23 @@ jobs:
           # came from stale layers). One build per job, one container per box.
           CHECKOUT_SHA=$(git rev-parse HEAD)
           echo "Building Xeon image from checkout ${CHECKOUT_SHA}"
+          # The host reads this file: refuse a symlink (e.g. to a host secret).
+          if [[ -L docker/xeon.Dockerfile || ! -f docker/xeon.Dockerfile ]]; then
+            echo "::error::docker/xeon.Dockerfile must be a regular file"
+            exit 1
+          fi
 
           docker build \
             --build-arg "SGLANG_REPO=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
             --build-arg "VER_SGLANG=${CHECKOUT_SHA}" \
+            --iidfile "${RUNNER_TEMP}/xeon-image-id" \
             . -f docker/xeon.Dockerfile  -t sglang_xeon --no-cache
+          # Verify and start this build's immutable ID, not the shared tag another job
+          # on the same daemon could move in between.
+          IMAGE_ID=$(cat "${RUNNER_TEMP}/xeon-image-id")
+          echo "XEON_IMAGE_ID=${IMAGE_ID}" >> "$GITHUB_ENV"
 
-          IMAGE_SHA=$(docker run --rm --entrypoint git sglang_xeon rev-parse HEAD)
+          IMAGE_SHA=$(docker run --rm --entrypoint git "$IMAGE_ID" rev-parse HEAD)
           if [[ "$IMAGE_SHA" != "$CHECKOUT_SHA" ]]; then
             echo "::error::Xeon image source ${IMAGE_SHA} does not match checkout ${CHECKOUT_SHA}"
             exit 1
@@ -172,7 +234,8 @@ jobs:
         timeout-minutes: 120
         run: |
           set -uo pipefail
-          HF_TOKEN_VAL="$(cat ~/huggingface_token.txt)"
+          # No `hf auth login`: it would store the token in the host HF cache. Trusted
+          # runs get HF_TOKEN in the environment; PR runs get none (see the start script).
 
           # One socket-pinned container. Physical cores only (0-31 = socket0,
           # 32-63 = socket1); logical/HT siblings (64-127) are never bound.
@@ -182,26 +245,19 @@ jobs:
           run_socket () {
             local sid=$1 cpus=$2 mems=$3 pid=$4
             local cname=ci_sglang_${{ matrix.name }}_s${sid}
-            docker rm -f "$cname" >/dev/null 2>&1 || true
-            docker run -dt \
+            bash "${TRUSTED_CI}/xeon_ci_start_container.sh" --name "$cname" --image "$XEON_IMAGE_ID" -- \
               --cpuset-cpus="$cpus" --cpuset-mems="$mems" --memory=240g \
-              -v ${{ github.workspace }}:/sglang-checkout/ --shm-size=32g \
-              -v $HOME/.cache/huggingface:/root/.cache/huggingface \
-              -v $HOME/.cache/sgl_eval:/root/.cache/sgl_eval \
-              -e HF_TOKEN="$HF_TOKEN_VAL" \
-              -e SGLANG_CPU_OMP_THREADS_BIND="$cpus" \
-              --name "$cname" \
-              sglang_xeon
+              --shm-size=32g \
+              -e SGLANG_CPU_OMP_THREADS_BIND="$cpus" || return 1
             docker exec -w /sglang-checkout/ "$cname" bash -c \
               "source /opt/.venv/bin/activate && env -u SGLANG_USE_CPU_ENGINE python3 -c 'import torch; import sgl_kernel; from sglang.srt.platforms import current_platform; assert current_platform.is_cpu(), current_platform; assert torch.cpu._is_amx_tile_supported(); assert hasattr(torch.ops.sgl_kernel, \"convert_weight_packed\")' && \
-               hf auth login --token \$HF_TOKEN && \
                cd ./test && python3 run_suite.py --hw cpu --suite ${{ matrix.suite }} --auto-partition-id $pid --auto-partition-size ${{ matrix.part_size }} --timeout-from-est-time"
           }
 
           # socket0 -> part_lo, socket1 -> part_hi; run concurrently, wait both.
-          run_socket 0 "0-31"  0 ${{ matrix.part_lo }} > s0.log 2>&1 &
+          run_socket 0 "0-31"  0 ${{ matrix.part_lo }} > "${XEON_LOG_DIR}/s0.log" 2>&1 &
           P0=$!
-          run_socket 1 "32-63" 1 ${{ matrix.part_hi }} > s1.log 2>&1 &
+          run_socket 1 "32-63" 1 ${{ matrix.part_hi }} > "${XEON_LOG_DIR}/s1.log" 2>&1 &
           P1=$!
 
           rc=0
@@ -209,9 +265,9 @@ jobs:
           wait $P1 || rc=1
 
           echo "==================== socket0 (partition ${{ matrix.part_lo }}) ===================="
-          cat s0.log || true
+          cat "${XEON_LOG_DIR}/s0.log" || true
           echo "==================== socket1 (partition ${{ matrix.part_hi }}) ===================="
-          cat s1.log || true
+          cat "${XEON_LOG_DIR}/s1.log" || true
           exit $rc
 
       # ============================ Common ================================= #
@@ -226,9 +282,12 @@ jobs:
       - name: Cleanup container
         if: always()
         run: |
-          for c in ci_sglang_${{ matrix.name }}_s0 ci_sglang_${{ matrix.name }}_s1; do
-            docker rm -f "$c" || true
-          done
+          names="ci_sglang_${{ matrix.name }}_s0 ci_sglang_${{ matrix.name }}_s1"
+          if [[ -n "${TRUSTED_CI:-}" && -f "${TRUSTED_CI}/xeon_ci_remove_container.sh" ]]; then
+            bash "${TRUSTED_CI}/xeon_ci_remove_container.sh" $names
+          else
+            for c in $names; do docker rm -f "$c" || true; done
+          fi
           # Dangling images and old build cache only, so a concurrent job's
           # tagged image and running containers stay intact.
           docker image prune -f || true
