@@ -85,6 +85,7 @@ def _make_backend(batch_size, capture_width=7):
     backend.verify_reads_window_kv_only = False
     backend.use_sliding_window_kv_pool = False
     backend._verify_mask = None
+    backend._use_dflash_draft_verify = False
     return backend
 
 
@@ -203,6 +204,7 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
     backend.allow_bidirectional_attention_in_extend = False
     backend.page_size = 1
     backend.use_sliding_window_kv_pool = False
+    backend._use_dflash_draft_verify = False
     backend.window_write_sub_pools = ()
     layer_kv = SimpleNamespace(
         key=lambda: torch.zeros((1, 1, 4)), value=lambda: torch.zeros((1, 1, 4))

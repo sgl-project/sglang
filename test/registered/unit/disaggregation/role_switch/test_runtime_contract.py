@@ -31,7 +31,7 @@ def scheduler():
         tp_worker=SimpleNamespace(get_decode_cuda_graph_bs=lambda: []),
         _get_total_prefill_busy_us=lambda: 0,
         _carry_prefill_busy_us=Mock(),
-        gc_freezer=Mock(),
+        gc_controller=Mock(),
         init_disaggregation=Mock(),
         device="cuda",
     )

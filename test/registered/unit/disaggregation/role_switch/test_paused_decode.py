@@ -200,7 +200,7 @@ class PausedDecodeTests(CustomTestCase):
 
         def release(r, **kwargs):
             released.append(r.rid)
-            r.owner_list._leave([r])
+            _leave_owner_list(r)
 
         s.request_retirer = SimpleNamespace(release=release)
 

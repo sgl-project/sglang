@@ -15,7 +15,7 @@ from sglang.srt.layers.cp.utils import (
     from_cp_sharded,
     get_cp_sharded_padded_allocation_tokens,
 )
-from sglang.srt.managers.schedule_policy import AddReqResult
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 
 
 def _swa_reservation(scheduler, adder, req, storage, growth, required):

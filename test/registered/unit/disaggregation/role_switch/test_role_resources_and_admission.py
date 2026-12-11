@@ -12,7 +12,7 @@ from sglang.srt.disaggregation.role_switch.local import (
     role_switch_resources as resources,
 )
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
-from sglang.srt.managers.schedule_policy import AddReqResult
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -30,6 +30,7 @@ class ResourceAndAdmissionTests(CustomTestCase):
             with self.subTest(speculative=speculative):
                 allocator = SimpleNamespace(
                     page_size=256,
+                    state=None,
                     size_full=65536,
                     size_swa=16896,
                     available_size=lambda: 65536,
@@ -197,6 +198,7 @@ class ResourceAndAdmissionTests(CustomTestCase):
 
         allocator = SimpleNamespace(
             page_size=256,
+            state=None,
             size_full=50000,
             size_swa=50000,
             available_size=lambda: 50000,
@@ -501,6 +503,7 @@ class ResourceAndAdmissionTests(CustomTestCase):
                 with self.subTest(full=full, window=window):
                     allocator = SimpleNamespace(
                         page_size=256,
+                        state=None,
                         available_size=lambda: full,
                         full_available_size=lambda: full,
                         swa_available_size=lambda: window,

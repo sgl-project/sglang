@@ -225,7 +225,9 @@ class PendingTests(unittest.TestCase):
     def test_partial_prefill_is_drained_without_admitting_new_work(self):
         """Prepare must complete a started chunk, not suspend and recompute it."""
         from sglang.srt.disaggregation.role_switch.local import scheduler_hooks
-        from sglang.srt.managers.schedule_policy import AddReqResult
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
 
         s = scheduler()
         s._pd_prefill_quiesced = True
@@ -751,8 +753,8 @@ class PendingTests(unittest.TestCase):
             s.request_retirer.release.assert_called_once_with(req, checkpoint=False)
             req.finish_outside_step.assert_called_once()
             # A repeated D->P release with an empty carry is a true no-op.
-            s.disagg_carry_queue._items.clear()
-            req.owner_list = None
+            parked = IndexedReqList(LocalListKind.CARRY)
+            move([req], parked)
             release_drained_carry(s, "prefill")
             self.assertEqual(s.request_retirer.release.call_count, 1)
 

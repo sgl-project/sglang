@@ -32,7 +32,10 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import disable_cp_strategy, get_cp_strategy
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import KeyedReqList, ListKind
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator

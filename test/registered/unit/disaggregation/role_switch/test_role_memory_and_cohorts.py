@@ -18,7 +18,7 @@ from sglang.srt.disaggregation.role_switch.local.role_switch_coordinator import 
 from sglang.srt.disaggregation.role_switch.local.role_switch_policy import (
     PrefillFirstPolicy,
 )
-from sglang.srt.managers.schedule_policy import AddReqResult
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
@@ -159,6 +159,7 @@ class MemoryAndCohortTests(CustomTestCase):
                 required = 16896
                 allocator = SimpleNamespace(
                     page_size=256,
+                    state=None,
                     size_full=required * 8,
                     available_size=lambda: required * 8,
                 )
