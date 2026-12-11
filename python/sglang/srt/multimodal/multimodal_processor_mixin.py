@@ -17,6 +17,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils import logger
 
 
@@ -206,7 +207,7 @@ class MultimodalProcessorMixin:
                 if feature_name in result and isinstance(
                     result[feature_name], torch.Tensor
                 ):
-                    result[feature_name] = result[feature_name].to("cpu")
+                    result[feature_name] = copy_to_host(result[feature_name])
 
     @classmethod
     def _load_single_item(
