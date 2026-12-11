@@ -275,6 +275,51 @@ def test_chunked_video_takes_a_fraction_of_the_whole_calls_gpu_memory():
     assert chunked < whole / 4, (chunked, whole)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="chunks only on the GPU")
+def test_chunk_host_copy_waits_for_its_chunk_while_the_next_one_runs():
+    """A chunk's host copy runs on a side stream while the GPU works on the next
+    chunk; it must wait for its own chunk's values, or its rows read unfinished
+    ones. The stub writes each chunk's values only after a GPU sleep."""
+
+    class _SlowVideoProcessor:
+        temporal_patch_size = 2
+
+        def __call__(self, videos, video_metadata=None, **kwargs):
+            frames = videos[0]
+            grid_t = len(frames) // 2
+            values = torch.empty((grid_t * 4, 8), device=frames.device)
+            torch.cuda._sleep(20_000_000)
+            values.copy_(frames.reshape(grid_t * 4, -1)[:, :8])
+            return {
+                "pixel_values_videos": values,
+                "video_grid_thw": torch.tensor([[grid_t, 2, 2]]),
+            }
+
+    torch.manual_seed(0)
+    frames = torch.randint(0, 256, (6, 3, 4, 4), dtype=torch.uint8, device="cuda")
+    with patch.object(
+        qwen_vl,
+        "resize_qwen3_vl_video_frames",
+        side_effect=lambda frames, size, **kwargs: frames,
+    ):
+        output = qwen_vl._process_video_to_host_in_chunks(
+            _SlowVideoProcessor(),
+            frames=frames,
+            size=(4, 4),
+            metadata={},
+            processor_kwargs={"device": "cuda"},
+            chunk_frames=2,
+            pixel_values_dtype=None,
+            retry_on_cpu=False,
+        )
+
+    expected = torch.cat(
+        [chunk.reshape(4, -1)[:, :8].float() for chunk in frames.split(2)]
+    )
+    assert torch.equal(output["pixel_values_videos"], expected.cpu())
+    assert output["video_grid_thw"].tolist() == [[3, 2, 2]]
+
+
 @pytest.mark.parametrize(
     "source_size, target_size",
     [((720, 720), (704, 704)), ((2160, 3840), (2176, 3840)), ((64, 64), (64, 64))],
