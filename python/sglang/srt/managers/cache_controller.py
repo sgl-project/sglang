@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
+from urllib.parse import quote
 
 import torch
 
@@ -58,7 +59,12 @@ from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_memory,
+    get_model,
+    get_parallel,
+)
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -67,12 +73,27 @@ logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
 
+def _configured_revision() -> Optional[str]:
+    """The served model's configured revision, or None outside a published
+    model context (e.g. controllers built directly in unit tests)."""
+    if not get_context().is_config_namespace_published("model"):
+        return None
+    return get_model().revision
+
+
 def storage_model_name(
     model_name: Optional[str],
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
+    revision: Optional[str] = None,
 ) -> str:
-    """Namespace storage keys by page format and the server's logical KV dtype."""
+    """Namespace storage keys by model revision, page format and the server's
+    logical KV dtype.
+
+    Two revisions of one model ID usually share every shape and dtype, so
+    without the revision a server started from a new checkpoint would load KV
+    pages computed by the old weights.
+    """
     if not isinstance(kv_cache_dtype, torch.dtype):
         raise ValueError(
             "HiCache storage keys require a resolved logical KV cache dtype, "
@@ -80,6 +101,7 @@ def storage_model_name(
         )
     parts = [
         model_name,
+        f"rev_{quote(revision, safe='')}" if revision else None,
         host_pool.storage_format_tag,
         f"dtype_{normalize_dtype(kv_cache_dtype)}",
     ]
@@ -1009,7 +1031,10 @@ class HiCacheController:
         # Token KV views carry the server's resolved logical dtype, including
         # FP8 variants that share a uint8 backing buffer.
         model_name = storage_model_name(
-            model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
+            model_name,
+            self.storage_host_pool,
+            getattr(anchor, "dtype", None),
+            revision=_configured_revision(),
         )
         storage_writer_override = None
         if kv_sharded_store:

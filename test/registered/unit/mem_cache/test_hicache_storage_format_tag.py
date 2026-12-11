@@ -69,6 +69,52 @@ class TestStorageModelName(CustomTestCase):
             f"{tag}-dtype_bfloat16",
         )
 
+    def test_revision_namespaces_the_model_name(self):
+        pool = LogicalHostPool(size=4, page_size=2)
+        self.assertEqual(
+            storage_model_name("org/model", pool, torch.bfloat16, revision="abc123"),
+            "org/model-rev_abc123-dtype_bfloat16",
+        )
+        self.assertEqual(
+            storage_model_name("org/model", pool, torch.bfloat16, revision="refs/pr/1"),
+            "org/model-rev_refs%2Fpr%2F1-dtype_bfloat16",
+        )
+        # Distinct revision names must stay distinct after encoding.
+        self.assertNotEqual(
+            storage_model_name("org/model", pool, torch.bfloat16, revision="release/a"),
+            storage_model_name("org/model", pool, torch.bfloat16, revision="release-a"),
+        )
+        # No revision keeps existing keys unchanged.
+        self.assertEqual(
+            storage_model_name("org/model", pool, torch.bfloat16, revision=None),
+            "org/model-dtype_bfloat16",
+        )
+
+    def test_file_pages_are_isolated_by_revision(self):
+        """Two checkpoints of one model ID share shapes and dtype; their KV
+        pages must still never alias on disk."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        old = HiCacheFile(
+            _config(
+                storage_model_name(
+                    "org/model", HostKVCache, torch.bfloat16, revision="rev-a"
+                )
+            ),
+            file_path=root,
+        )
+        new = HiCacheFile(
+            _config(
+                storage_model_name(
+                    "org/model", HostKVCache, torch.bfloat16, revision="rev-b"
+                )
+            ),
+            file_path=root,
+        )
+        self.assertTrue(old.set("page-0", torch.zeros(64, dtype=torch.uint8)))
+        self.assertTrue(old.exists("page-0"))
+        self.assertFalse(new.exists("page-0"))
+
     def test_untagged_page_misses_under_the_unified_name(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
@@ -125,7 +171,8 @@ class TestStorageModelName(CustomTestCase):
                     torch.testing.assert_close(result, payload)
 
     def test_controller_uses_resolved_device_dtype(self):
-        """Host/FP8 backing bytes must not replace the logical dtype in keys."""
+        """Host/FP8 backing bytes must not replace the logical dtype in keys,
+        and the configured model revision reaches the key."""
         controller = SimpleNamespace(
             enable_storage_metrics=False,
             mem_pool_host=SimpleNamespace(layout="page_first"),
@@ -136,8 +183,17 @@ class TestStorageModelName(CustomTestCase):
         parallel = SimpleNamespace(
             tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, attn_dcp_size=1, attn_dcp_rank=0
         )
+        model = SimpleNamespace(revision="rev-a")
         with (
             patch.object(cache_controller, "get_parallel", return_value=parallel),
+            patch.object(cache_controller, "get_model", return_value=model),
+            patch.object(
+                cache_controller,
+                "get_context",
+                return_value=SimpleNamespace(
+                    is_config_namespace_published=lambda name: name == "model"
+                ),
+            ),
             patch.object(
                 cache_controller, "is_dp_attention_enabled", return_value=False
             ),
@@ -176,7 +232,9 @@ class TestStorageModelName(CustomTestCase):
                             )
                             self.assertEqual(
                                 config.model_name,
-                                storage_model_name("org/model", HostKVCache, dtype),
+                                storage_model_name(
+                                    "org/model", HostKVCache, dtype, revision="rev-a"
+                                ),
                             )
 
 
