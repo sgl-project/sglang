@@ -523,7 +523,9 @@ class TestGDNMISOutput(CustomTestCase):
                         cache_indices=slots,
                     )
                     backend.kernel_dispatcher = gdn_backend.GDNKernelDispatcher(
-                        LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.TRITON
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
                     )
                     extend = backend.kernel_dispatcher.extend
 

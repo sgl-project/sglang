@@ -12,7 +12,7 @@ from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class _Layer(SimpleNamespace):

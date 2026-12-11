@@ -24,7 +24,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -212,24 +212,9 @@ def scale_kv_cell_size_per_token_for_dflash(
 
 
 def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
-    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    backend = attn_backend
-    for _ in range(4):
-        if isinstance(backend, HybridAttnBackend):
-            # Resolve wrappers down to the backend that runs TARGET_VERIFY
-            backend = backend._select_backend(ForwardMode.TARGET_VERIFY)
-            continue
-        if isinstance(backend, TboAttnBackend):
-            # primary and children come from the same creator.
-            backend = backend.primary
-            continue
-        full_backend = getattr(backend, "full_attn_backend", None)
-        if full_backend is None:
-            break
-        backend = full_backend
+    backend = attn_backend.resolve(ForwardMode.TARGET_VERIFY)
     backend_name = type(backend).__name__
     return backend_name, (backend_name not in _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS)
 
@@ -618,6 +603,7 @@ class DFlashDraftConfig:
     attention_sink_bias: bool = False
     attention_value_scale: Optional[float] = None
     is_mla: bool = False
+    corrector: Optional[dict] = None
 
     @property
     def is_domino(self) -> bool:
@@ -664,6 +650,36 @@ class DFlashDraftConfig:
                     f"target_layer_ids[{idx}]={val}, target_num_layers={target_num_layers}."
                 )
         return resolved
+
+
+def _parse_domino_corrector(config: dict) -> dict:
+    corrector = config.get("corrector")
+    dimensions = ("d_model", "layers", "heads", "context_window")
+    if not isinstance(corrector, dict) or set(corrector) != {
+        *dimensions,
+        "context_attention",
+    }:
+        raise ValueError(
+            "DFLASH transformer corrector requires d_model, layers, heads, "
+            "context_window and context_attention."
+        )
+    for key in dimensions:
+        value = corrector[key]
+        if type(value) is not int or value < 1:
+            raise ValueError(f"DFLASH corrector.{key} must be a positive integer.")
+    if corrector["d_model"] % (2 * corrector["heads"]):
+        raise ValueError("DFLASH corrector requires an even rotary dimension per head.")
+    if corrector["context_attention"] is not True:
+        raise ValueError(
+            "DFLASH transformer corrector requires context_attention=true."
+        )
+    if (
+        config.get("layer_fusion") is not None
+        or config.get("layer_fusion_tap_norm") not in (None, "none")
+        or config.get("context_kv") not in (None, "shared")
+    ):
+        raise ValueError("DFLASH transformer corrector requires shared target context.")
+    return corrector
 
 
 def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
@@ -819,6 +835,8 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
     pure_draft_prefix_len = None
     gru_hidden_dim = None
     emb_dim = None
+    corrector = None
+    conditional_head = dflash_cfg.get("conditional_head", "gru")
     if projector_type == "domino":
         shift_label = dflash_cfg.get(
             "shift_label", _cfg_get(draft_hf_config, "shift_label", None)
@@ -864,19 +882,44 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
                 "DFLASH Domino requires dflash_config.shift_label to be a bool, "
                 f"got {shift_label!r}."
             )
-        if pure_draft_prefix_len != 1:
+        if conditional_head == "transformer":
+            corrector = _parse_domino_corrector(dflash_cfg)
+            if shift_label or pure_draft_prefix_len is None:
+                raise ValueError(
+                    "DFLASH transformer corrector requires shift_label=false and "
+                    "a non-negative pure_draft_prefix_len."
+                )
+            if gru_hidden_dim is not None or selector_rank:
+                raise ValueError(
+                    "DFLASH transformer corrector replaces the GRU and selector."
+                )
+            if output_multiplier != 1.0 or final_logit_softcapping is not None:
+                raise ValueError(
+                    "DFLASH transformer corrector requires unscaled LM head logits."
+                )
+        elif conditional_head == "gru":
+            if pure_draft_prefix_len != 1:
+                raise ValueError(
+                    "DFLASH Domino GRU requires pure_draft_prefix_len=1, "
+                    f"got {pure_draft_prefix_len!r}."
+                )
+            if gru_hidden_dim is None:
+                raise ValueError("DFLASH Domino requires dflash_config.gru_hidden_dim.")
+        else:
             raise ValueError(
-                "DFLASH Domino currently requires pure_draft_prefix_len=1, "
-                f"got {pure_draft_prefix_len!r}."
+                f"Unsupported DFLASH Domino conditional_head={conditional_head!r}."
             )
-        if gru_hidden_dim is None:
-            raise ValueError("DFLASH Domino requires dflash_config.gru_hidden_dim.")
         if emb_dim is None:
             raise ValueError("DFLASH Domino requires dflash_config.emb_dim.")
         if block_size is not None and block_size <= 1:
             raise ValueError(
                 f"DFLASH Domino requires block_size > 1, got {block_size}."
             )
+
+    if corrector is None and (
+        "corrector" in dflash_cfg or conditional_head == "transformer"
+    ):
+        raise ValueError("DFLASH corrector requires a Domino transformer head.")
 
     return DFlashDraftConfig(
         num_hidden_layers=num_hidden_layers,
@@ -899,6 +942,7 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         attention_sink_bias=attention_sink_bias,
         attention_value_scale=attention_value_scale,
         is_mla=is_mla,
+        corrector=corrector,
     )
 
 
@@ -1279,11 +1323,9 @@ def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
     return accept_tokens, num_correct_drafts.to(torch.int32) + 1
 
 
-def validate_dflash_request(
-    req: Req, enable_overlap: bool, bound_runtime: bool
-) -> Optional[str]:
+def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
-    if enable_overlap and req.return_hidden_states:
+    if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
 
     if bound_runtime and uses_penalty(req.sampling_params):
