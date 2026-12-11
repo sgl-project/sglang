@@ -410,6 +410,189 @@ class TestGdnLosslessVerify(CustomTestCase):
         with self.assertRaises(ValueError):
             _pool(True, 4, 16, 32, torch.float32, topk=2)
 
+    def test_fused_track_and_commit_single_pass_boundaries(self):
+        """Single-pass fused replay matches the two-pass track-then-main replay
+        bit for bit across step orderings, negative/out-of-range indices, and
+        mixed int32/int64 index dtypes."""
+        d = 4
+        hv = 8
+        num_rows = 15
+        num_slots = 32
+        for ssm_dtype in (torch.float32, torch.bfloat16):
+            for use_ptx in (True, False):
+                if use_ptx and torch.version.hip is not None:
+                    continue
+                with self.subTest(ssm_dtype=ssm_dtype, use_ptx=use_ptx):
+                    gen = torch.Generator(device=DEVICE).manual_seed(17)
+                    ssm_ref = (
+                        torch.randn(
+                            NUM_LAYERS,
+                            num_slots,
+                            hv,
+                            V,
+                            K,
+                            generator=gen,
+                            device=DEVICE,
+                        )
+                        * 0.1
+                    ).to(ssm_dtype)
+                    ssm_fused = ssm_ref.clone()
+                    u = torch.randn(
+                        NUM_LAYERS, num_rows, d, hv, V, generator=gen, device=DEVICE
+                    )
+                    k = torch.randn(
+                        NUM_LAYERS, num_rows, d, hv, K, generator=gen, device=DEVICE
+                    )
+                    g = (
+                        torch.randn(
+                            NUM_LAYERS, num_rows, d, hv, generator=gen, device=DEVICE
+                        )
+                        * 0.2
+                        - 0.5
+                    )
+                    # Rows cover:
+                    # 0: track < main
+                    # 1: track == main
+                    # 2: track > main
+                    # 3: main < 0, track >= 0
+                    # 4: main >= 0, track < 0
+                    # 5: both < 0
+                    # 6: both >= block (clamped to d - 1)
+                    # 7: dest == num_slots (out of range), track_dest valid
+                    # 8: track_dest < 0, dest valid
+                    # 9: pool < 0 (neither written)
+                    # 10: track_dest == dest with track_step > main_step >= 0 (main wins)
+                    # 11: track_dest == num_slots (out of range), dest valid
+                    # 12: track_dest == dest with main_step < 0, track_step >= 0 (track writes)
+                    # 13: cache_idx < 0 (neither written)
+                    # 14: cache_idx == num_rows (out of range, neither written)
+                    pool_idx = torch.tensor(
+                        [0, 1, 2, 3, 4, 5, 6, 7, 8, -1, 10, 21, 22, 23, 24],
+                        dtype=torch.int32,
+                        device=DEVICE,
+                    )
+                    dest_idx = torch.tensor(
+                        [0, 1, 2, 3, 4, 5, 6, num_slots, 8, 9, 11, 21, 25, 23, 24],
+                        dtype=torch.int64,
+                        device=DEVICE,
+                    )
+                    track_dest_idx = torch.tensor(
+                        [
+                            12,
+                            13,
+                            14,
+                            15,
+                            16,
+                            17,
+                            18,
+                            19,
+                            -1,
+                            20,
+                            11,
+                            num_slots,
+                            25,
+                            26,
+                            27,
+                        ],
+                        dtype=torch.int32,
+                        device=DEVICE,
+                    )
+                    cache_idx = torch.tensor(
+                        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1, num_rows],
+                        dtype=torch.int32,
+                        device=DEVICE,
+                    )
+                    main_steps = torch.tensor(
+                        [3, 2, 1, -1, 2, -1, 6, 2, 1, 2, 1, 2, -1, 2, 2],
+                        dtype=torch.int64,
+                        device=DEVICE,
+                    )
+                    track_steps = torch.tensor(
+                        [1, 2, 3, 2, -1, -1, 5, 1, 2, 1, 3, 1, 2, 1, 1],
+                        dtype=torch.int32,
+                        device=DEVICE,
+                    )
+
+                    # Two-pass reference: track first, then main.
+                    hlab._reconstruct_ssm_from_tuples(
+                        ssm_ref,
+                        u,
+                        k,
+                        g,
+                        pool_idx,
+                        cache_idx,
+                        track_steps,
+                        dest_indices=track_dest_idx,
+                        use_ptx=use_ptx,
+                    )
+                    hlab._reconstruct_ssm_from_tuples(
+                        ssm_ref,
+                        u,
+                        k,
+                        g,
+                        pool_idx,
+                        cache_idx,
+                        main_steps,
+                        dest_indices=dest_idx,
+                        use_ptx=use_ptx,
+                    )
+
+                    # Fused single-pass.
+                    hlab._reconstruct_ssm_from_tuples(
+                        ssm_fused,
+                        u,
+                        k,
+                        g,
+                        pool_idx,
+                        cache_idx,
+                        main_steps,
+                        dest_indices=dest_idx,
+                        use_ptx=use_ptx,
+                        track_dest_indices=track_dest_idx,
+                        track_step_indices=track_steps,
+                    )
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(ssm_fused, ssm_ref))
+
+        # Untracked commit path and mismatched index shape guards.
+        stock = _pool(False, d, 16, 32, torch.float32)
+        lossless = _pool(True, d, 16, 32, torch.float32)
+        _fill([stock, lossless], 29)
+        inputs = _inputs(d, 16, 32, 30)
+        rows = torch.arange(N + 1, dtype=torch.int32, device=DEVICE)
+        outs_s = _verify(stock, inputs, d, rows)
+        outs_l = _verify(lossless, inputs, d, rows)
+        last, _, _ = _accept_pattern(d)
+        _commit(stock, last, track_idx=None, track_steps=None)
+        _commit(lossless, last, track_idx=None, track_steps=None)
+        torch.cuda.synchronize()
+        self._assert_identical(stock, lossless, outs_s, outs_l)
+
+        c = lossless.mamba_cache
+        slots = torch.tensor(SLOTS, device=DEVICE)
+        with self.assertRaises(AssertionError):
+            hlab._reconstruct_ssm_from_tuples(
+                c.temporal,
+                c.intermediate_ssm_u,
+                c.intermediate_ssm_k,
+                c.intermediate_ssm_g,
+                slots,
+                torch.arange(N - 1, device=DEVICE),
+                last,
+            )
+        with self.assertRaises(AssertionError):
+            hlab._reconstruct_ssm_from_tuples(
+                c.temporal,
+                c.intermediate_ssm_u,
+                c.intermediate_ssm_k,
+                c.intermediate_ssm_g,
+                slots,
+                torch.arange(N, device=DEVICE),
+                last,
+                track_dest_indices=slots,
+                track_step_indices=last[:-1],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,19 @@ def _select_recurrent_launch_config(
         # faster than BV=32 and bit-identical; larger batches are unmeasured.
         return 8, 1
     if (
+        target_verify
+        and not _is_hip
+        and not is_kda
+        and 0 < n <= 64
+        and k == 128
+        and v == 128
+        and _is_sm120
+    ):
+        # Measured on SM120 (RTX PRO 5000): BV=4 drifts on BF16, whereas BV=8
+        # drops registers from 248 to 80 while staying bit-identical to BV=32 on
+        # FP32 and BF16; BV=16 holds past n=16.
+        return (8 if n <= 16 else 16), 1
+    if (
         _is_sm103
         and is_kda
         and target_verify
