@@ -6,6 +6,9 @@ from typing import Callable, Optional, Sequence
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
+from sglang.srt.model_executor.runner_utils.pool import (
+    get_or_create_global_graph_capture_stream,
+)
 
 # append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs)
 AuxAppendFn = Callable[
@@ -78,7 +81,8 @@ class DFlashAuxGraphRunner:
         # A private pool: the graphs may replay on a side stream beside other graphs.
         self._pool = torch.cuda.graph_pool_handle()
         # Largest first, so smaller buckets reuse the pool's blocks.
-        stream = torch.cuda.Stream(device=self.device)
+        # Reuse the shared capture stream to avoid activating an extra CUDA stream.
+        stream = get_or_create_global_graph_capture_stream()
         current = torch.cuda.current_stream(self.device)
         for bs in reversed(self.capture_bs):
             stream.wait_stream(current)
