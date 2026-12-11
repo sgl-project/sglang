@@ -499,6 +499,33 @@ class TestCPUGraph(CustomTestCase):
             self.assertEqual(out.shape, hidden.shape)
             self.assertEqual(out.dtype, torch.bfloat16)
 
+            out_clamped = torch.ops.sgl_kernel.fused_experts_cpu(
+                hidden,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                False,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                10.0,
+                True,
+                "silu",
+            )
+            self.assertEqual(out_clamped.shape, hidden.shape)
+            self.assertEqual(out_clamped.dtype, torch.bfloat16)
+
+            act_in = torch.randn(2, 128, dtype=torch.bfloat16)
+            act_out = torch.empty(2, 64, dtype=torch.bfloat16)
+            torch.ops.sgl_kernel.silu_and_mul_clamp_cpu(act_in, act_out, 10.0)
+
     @staticmethod
     def _patch_graph_setup_context(
         *,
