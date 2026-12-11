@@ -1,6 +1,7 @@
 """Host side of the DSpark one-call top-p accept: the kernel's scratch buffer, the
 structural gate (NVIDIA platform, top-p-only rows, FP32 contiguous logits) resolved
-once and shared with the simulated-acceptance bonus. No kernel runs: the JIT module is
+once and shared with the simulated-acceptance bonus, and the threshold search that
+follows the stock renorm's deterministic rule. No kernel runs: the JIT module is
 a stub."""
 
 import unittest
@@ -21,6 +22,7 @@ BYTES_PER_ROW = 1000
 class _StubModule:
     def __init__(self):
         self.workspaces = []
+        self.calls = []
 
     @staticmethod
     def workspace_bytes(rows, vocab):
@@ -28,6 +30,7 @@ class _StubModule:
 
     def run(self, logits, temperatures, top_ps, probs, workspace, *args):
         self.workspaces.append(workspace)
+        self.calls.append(args)
 
 
 class TestWorkspace(CustomTestCase):
@@ -35,11 +38,13 @@ class TestWorkspace(CustomTestCase):
         top_p_probs._WORKSPACES.clear()
         self.addCleanup(top_p_probs._WORKSPACES.clear)
         self.module = _StubModule()
-        patcher = mock.patch.object(
-            top_p_probs, "_jit_module", return_value=self.module
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (
+            ("_jit_module", self.module),
+            ("_plain_radix_default", False),
+        ):
+            patcher = mock.patch.object(top_p_probs, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def _call(self, rows):
         top_p_probs.top_p_probs(
@@ -71,6 +76,61 @@ class TestWorkspace(CustomTestCase):
         grown = self.module.workspaces[-1]
         for rows in range(12, 21):
             self.assertIs(self._call(rows), grown)
+
+
+class TestPlainRadixFollowsTheStockRenorm(CustomTestCase):
+    """The one-call chain takes AIR's plain search exactly where the stock renorm is not
+    the deterministic one, and its deterministic search otherwise."""
+
+    def setUp(self):
+        top_p_probs._plain_radix_default.cache_clear()
+        self.addCleanup(top_p_probs._plain_radix_default.cache_clear)
+        self.module = _StubModule()
+        patcher = mock.patch.object(
+            top_p_probs, "_jit_module", return_value=self.module
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(top_p_probs._WORKSPACES.clear)
+
+    def _plain_radix_passed(self, **kwargs):
+        top_p_probs.top_p_probs(
+            logits=torch.zeros(2, 4),
+            temperatures=torch.ones(1, 1),
+            top_ps=torch.full((1,), 0.9),
+            rows_per_request=2,
+            **kwargs,
+        )
+        # The entry's last argument.
+        return self.module.calls[-1][-1]
+
+    def test_follows_renorm_deterministic_resolved_once(self):
+        from sglang.srt.layers import sampling_renorm
+
+        for deterministic in (True, False):
+            top_p_probs._plain_radix_default.cache_clear()
+            with mock.patch.object(
+                sampling_renorm, "renorm_deterministic", return_value=deterministic
+            ) as rule:
+                for _ in range(3):
+                    self.assertEqual(self._plain_radix_passed(), int(not deterministic))
+            rule.assert_called_once_with()
+
+    def test_explicit_choice_wins(self):
+        from sglang.srt.layers import sampling_renorm
+
+        with mock.patch.object(
+            sampling_renorm, "renorm_deterministic", return_value=False
+        ):
+            self.assertEqual(self._plain_radix_passed(plain_radix=False), 0)
+            self.assertEqual(self._plain_radix_passed(plain_radix=True), 1)
+            # The softmax-only call never needs a threshold search.
+            top_p_probs.top_p_probs_softmax(
+                logits=torch.zeros(2, 4),
+                temperatures=torch.ones(1, 1),
+                rows_per_request=2,
+            )
+            self.assertEqual(self.module.calls[-1][-1], 0)
 
 
 class TestCanTopPProbs(CustomTestCase):

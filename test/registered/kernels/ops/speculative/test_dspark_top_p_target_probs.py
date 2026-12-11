@@ -119,11 +119,19 @@ class TestTopPReferenceSoftmax(CustomTestCase):
     NAME = "reference softmax"
 
     def setUp(self):
-        # More than one TP rank runs the deterministic renormalization.
+        # More than one TP rank runs the deterministic renormalization, and the
+        # one-call chain then takes the deterministic search with it.
         self._saved = dflash_utils.top_p_renorm_prob
         dflash_utils.top_p_renorm_prob = functools.partial(
             sampling_renorm._top_p_renorm_prob, deterministic=True
         )
+        top_p_probs_module._plain_radix_default.cache_clear()
+        self.addCleanup(top_p_probs_module._plain_radix_default.cache_clear)
+        patcher = mock.patch.object(
+            sampling_renorm, "renorm_deterministic", return_value=True
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         dflash_utils.top_p_renorm_prob = self._saved
@@ -347,9 +355,9 @@ class TestTopPOneCall(TestTopPReferenceSoftmax):
             self.assertTrue(torch.equal(in_place, masked), kind)
 
     def test_plain_radix_keeps_the_same_tokens(self):
-        """SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX: float histograms add in no fixed
-        order, so only a row whose kept mass is within rounding of top_p may move, and
-        then by one group of tied tokens."""
+        """The plain search (taken where ``renorm_deterministic()`` is false): float
+        histograms add in no fixed order, so only a row whose kept mass is within
+        rounding of top_p may move, and then by one group of tied tokens."""
         differing = rows_seen = 0
         for kind in KINDS:
             for top_p in (0.5, 0.9, 0.95, 0.999):

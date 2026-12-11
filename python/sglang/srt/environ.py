@@ -640,12 +640,6 @@ class Envs:
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
-    # With the one-call top-p accept, on ranks that sample only their own requests
-    # (attention DP with one attention TP rank, where the stock renorm is not the
-    # deterministic one either): FlashInfer's plain AIR radix search instead of its
-    # deterministic one. A row whose kept mass is within float rounding of top_p may get
-    # either neighbouring threshold from call to call.
-    SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)

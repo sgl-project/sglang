@@ -1,27 +1,27 @@
 """Top-p target probabilities of a verify step, from logits, in one kernel call.
 
-``softmax(logits / T)`` followed by the deterministic top-p renorm, as one host call
-that launches every device kernel of the chain. The softmax gives equal logits equal
-bits (see ``softmax_ties``, the reference implementation of the same arithmetic), and
-the threshold is FlashInfer's deterministic AIR top-p, run unchanged.
+``softmax(logits / T)`` followed by the top-p renorm, as one host call that launches
+every device kernel of the chain. The softmax gives equal logits equal bits (see
+``softmax_ties``, the reference implementation of the same arithmetic), and the
+threshold is FlashInfer's AIR top-p, run unchanged.
 
 DSpark's sampling accept takes it on NVIDIA GPUs for batches whose rows truncate with
 top-p only, on row-contiguous FP32 logits (``dspark_accept.top_p_one_call`` and
 ``can_top_p_probs``); every other batch keeps the separate softmax and renorm.
 
-``plain_radix`` (SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX when left at None, and then only
-where ``renorm_deterministic()`` is false, as the stock renorm decides): AIR's plain
-search in place of its deterministic one.
+The threshold search follows the stock renorm's rule: AIR's deterministic search where
+``renorm_deterministic()`` is true (more than one rank samples a batch, or deterministic
+inference), its plain float-histogram search elsewhere. ``plain_radix`` overrides that.
 """
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
@@ -80,10 +80,12 @@ def can_top_p_probs(logits: torch.Tensor) -> bool:
     )
 
 
-@cache_once
+@cache
 def _plain_radix_default() -> bool:
-    if not envs.SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX.get():
-        return False
+    """The plain search exactly where the stock renorm is not the deterministic one:
+    each rank samples only its own requests, so no two ranks must agree on the bits.
+    There a row whose kept mass is within float rounding of top-p may keep one group of
+    tied tokens more or fewer from call to call. Resolved once per process."""
     from sglang.srt.layers.sampling_renorm import renorm_deterministic
 
     return not renorm_deterministic()
