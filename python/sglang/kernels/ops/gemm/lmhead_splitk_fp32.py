@@ -152,9 +152,10 @@ def wide_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
 
 
 def lmhead_fp32(
-    x: torch.Tensor, w: torch.Tensor, cfg=None, out_dtype=torch.float32
+    x: torch.Tensor, w: torch.Tensor, cfg=None, out_dtype=torch.float32, out=None
 ) -> torch.Tensor:
-    """``x @ w.T`` with FP32 accumulate, stored as ``out_dtype`` (FP32 for the head, BF16 for the DFlash candidates)."""
+    """``x @ w.T`` with FP32 accumulate, stored as ``out_dtype`` (FP32 for the head, BF16 for the DFlash candidates);
+    into ``out`` (contiguous ``[M, N]`` of ``out_dtype``) when given, on the split-K Triton path."""
     m, k = x.shape
     n = w.shape[0]
     if m > MAX_M:
@@ -171,7 +172,7 @@ def lmhead_fp32(
     # Row tile: optional 6th entry; 64 by default (larger M then re-reads the weight once per 64-row tile).
     bm = cfg[5] if len(cfg) > 5 else min(_bm(m), 64)
     if sk == 1:
-        y = torch.empty((m, n), device=x.device, dtype=out_dtype)
+        y = torch.empty((m, n), device=x.device, dtype=out_dtype) if out is None else out
         _lmhead_partial[(triton.cdiv(n, bn), triton.cdiv(m, bm), 1)](
             x, w, y, m, n, k, bm, bn, bk, 1, num_warps=warps, num_stages=stages
         )
@@ -180,6 +181,55 @@ def lmhead_fp32(
     _lmhead_partial[(triton.cdiv(n, bn), triton.cdiv(m, bm), sk)](
         x, w, p, m, n, k, bm, bn, bk, sk, num_warps=warps, num_stages=stages
     )
-    y = torch.empty((m, n), device=x.device, dtype=out_dtype)
+    y = torch.empty((m, n), device=x.device, dtype=out_dtype) if out is None else out
     _lmhead_sum[(triton.cdiv(m * n, 1024),)](p, y, m * n, sk, 1024, num_warps=4)
     return y
+
+
+# gfx950, BF16 out: (N, K) -> ((last row count, (BN, BK, SK, warps, stages, BM)), ...) for the DFlash draft's decode
+# GEMMs, CUDA-graph timed on MI355X against hipBLASLt torch.mm (tlx_ports/blas2/cmp_rm_sk.py, best of 64 tiles per
+# row count): the context KV projection [1280, 8192] (a slice of the fused QKV weight) 5.7-9.3 vs 9.4-13.3 us at
+# 1..64 rows, and the TP8 context fc slice [1024, 40960] 13.7-21.1 vs 16.4-23.6 us at 1..48 rows (hipBLASLt from 64).
+DRAFT_SPLITK = {
+    (1280, 8192): (
+        (1, (128, 256, 16, 8, 2, 16)),
+        (2, (64, 256, 8, 4, 3, 16)),
+        (4, (16, 256, 8, 4, 2, 16)),
+        (8, (32, 256, 8, 4, 2, 16)),
+        (12, (32, 256, 16, 4, 2, 16)),
+        (16, (64, 256, 8, 4, 3, 16)),
+        (32, (16, 256, 8, 4, 2, 32)),
+        (64, (64, 128, 8, 4, 3, 64)),
+    ),
+    (1024, 40960): (
+        (2, (64, 256, 16, 4, 3, 16)),
+        (4, (16, 256, 8, 4, 3, 16)),
+        (8, (64, 256, 16, 4, 3, 16)),
+        (16, (64, 128, 16, 4, 3, 16)),
+        (32, (128, 128, 32, 4, 3, 32)),
+        (48, (64, 128, 16, 4, 3, 64)),
+    ),
+}
+
+
+def draft_splitk_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """Whether ``draft_splitk`` has a measured tile for ``x @ w.T`` (BF16, row-major, 2-D)."""
+    table = DRAFT_SPLITK.get(tuple(w.shape))
+    return (
+        table is not None
+        and x.dim() == 2
+        and 0 < x.shape[0] <= table[-1][0]
+        and x.dtype == w.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and w.stride(1) == 1
+        and w.stride(0) == w.shape[1]
+        and x.shape[1] == w.shape[1]
+    )
+
+
+def draft_splitk(x: torch.Tensor, w: torch.Tensor, out=None) -> torch.Tensor:
+    """BF16 ``x @ w.T`` on the split-K Triton GEMM with the DRAFT_SPLITK tile for this row count; the caller checks
+    ``draft_splitk_applies``."""
+    m = x.shape[0]
+    cfg = next(c for last, c in DRAFT_SPLITK[tuple(w.shape)] if m <= last)
+    return lmhead_fp32(x, w, cfg=cfg, out_dtype=torch.bfloat16, out=out)

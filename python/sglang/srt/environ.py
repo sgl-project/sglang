@@ -2799,8 +2799,9 @@ class Envs:
     # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
     # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
     # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
-    # gfx950: the LM head and the DFlash candidate projection at 1-64 rows run the split-K Triton GEMV
-    # (kernels/ops/gemm/lmhead_splitk_fp32.py) instead of hipBLASLt (0.83x at 8 rows, parity at 32-64).
+    # gfx950: the LM head and the DFlash candidate projection at 1-64 rows, and the DFlash draft's decode-width context
+    # KV projection and fc slice, run the split-K Triton GEMV (kernels/ops/gemm/lmhead_splitk_fp32.py) instead of
+    # hipBLASLt (0.83x at 8 rows, parity at 32-64 for the heads; 0.55-0.85x for the draft GEMMs).
     SGLANG_ROCM_MUSE_TRITON_LMHEAD = EnvBool(False)
     SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # With SGLANG_ROCM_MUSE_EXTEND_TLX, the sliding-window layers too run muse_extend_tlx (its window path) instead of the

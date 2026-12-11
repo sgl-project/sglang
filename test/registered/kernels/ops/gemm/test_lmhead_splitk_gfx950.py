@@ -52,3 +52,26 @@ def test_rejects():
         torch.zeros(8, 8000, device="cuda", dtype=torch.bfloat16),
         w[:, :8000].contiguous(),
     )
+
+
+@pytest.mark.parametrize("n,k", [(1280, 8192), (1024, 40960)])
+@pytest.mark.parametrize("rows", [1, 3, 8, 13, 24, 33, 48])
+def test_draft_splitk_matches_fp32_reference(n, k, rows):
+    """The DFlash draft's decode GEMMs on their measured tiles (DRAFT_SPLITK), BF16 out, into a row block of a larger
+    output (the fc writes straight into the column gather's staging view)."""
+    from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+        draft_splitk,
+        draft_splitk_applies,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(rows + n)
+    x = torch.randn(rows, k, device="cuda", generator=g).bfloat16()
+    w = (torch.randn(n, k, device="cuda", generator=g) * 0.02).bfloat16()
+    assert draft_splitk_applies(x, w)
+    big = torch.full((rows + 2, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    y = draft_splitk(x, w, out=big[1 : rows + 1])
+    assert y.data_ptr() == big[1].data_ptr()
+    ref = x.float() @ w.float().T
+    assert ((y.float() - ref).norm() / ref.norm()).item() < 4e-3
+    assert big[0].isnan().all() and big[rows + 1].isnan().all()
+    assert not draft_splitk_applies(torch.zeros(65, k, device="cuda", dtype=torch.bfloat16), w)
