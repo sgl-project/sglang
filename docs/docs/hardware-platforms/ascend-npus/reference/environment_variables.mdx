@@ -202,7 +202,7 @@ Set these variables on each prefill and decode service when you use Mooncake for
 | --- | --- | --- |
 | `MC_USE_TENT` | `1` | Enables TENT mode in Mooncake. |
 | `MC_TENT_CONF` | `/etc/sglang/memfabric_tent.json` | Path to the TENT JSON configuration readable by the service process. |
-| `MF_PROTOCOL` | `device_sdma` | Selects the MemFabric protocol for PD transfers. `device_sdma` is the A3 example. |
+| `MF_PROTOCOL` | `device_sdma` (A3 Series), `device_urma` (950PR/DT Series with URMA) | Selects the MemFabric protocol for PD transfers. |
 | `MF_TRANSFER_TIMEOUT` | `10000` | Sets the timeout in milliseconds for `quiesce()` to poll outstanding MemFabric transfers. Mooncake defaults to `10000`. |
 | `ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE` | `true` | Enables the Ascend initialization path for Mooncake transfers in SGLang. |
 
@@ -214,7 +214,7 @@ These settings apply to SGLang processes that use `--hicache-storage-backend moo
 
 | Environment variable | Description |
 | --- | --- |
-| `MF_STORE_PROTOCOL` | Selects the MemFabric transport protocol and host-memory allocation mode for Mooncake Store. In Mooncake `0.3.14`, an unset or empty value falls back to `MF_PROTOCOL`. |
+| `MF_STORE_PROTOCOL` | Selects the MemFabric transport protocol and host-memory allocation mode when the Store JSON sets `protocol` to `ascend`. Use `device_sdma` for the A3 Series example or `device_urma` for a 950PR/DT Series deployment using URMA. In Mooncake `0.3.14`, an unset or empty value falls back to `MF_PROTOCOL`. |
 | `SGLANG_HICACHE_MOONCAKE_REUSE_TE` | Allows reuse of a compatible existing Mooncake transfer engine. Defaults to `true`. Set to `0` to disable reuse. |
 | `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` | Optional path to the Store client JSON configuration readable by the SGLang process. |
 
