@@ -579,9 +579,18 @@ def gathered_shards_to_float32(
     width = num_shards * shard_width if vocab_size is None else vocab_size
     if out is None:
         out = torch.empty((rows, width), dtype=torch.float32, device=logits.device)
+    else:
+        assert tuple(out.shape) == (rows, width), (
+            f"out shape {tuple(out.shape)} != ({rows}, {width})"
+        )
+        assert out.dtype == torch.float32, f"out dtype {out.dtype} != float32"
     if rows == 0:
         return out
-    return gathered_softcap_logits(logits.permute(1, 0, 2), None, out)
+    gathered = logits.permute(1, 0, 2)
+    if logits.is_cuda and gathered.is_contiguous():
+        return gathered_softcap_logits(gathered, None, out)
+    flat = logits.reshape(rows, num_shards * shard_width)[:, :width].float()
+    return out.copy_(flat)
 
 
 @functools.cache
@@ -1792,12 +1801,15 @@ class LogitsProcessor(nn.Module):
         if logits is logits_buffer and softcap is None:
             return logits
         if logits.dim() == 3:
+            assert softcap is None, "3D gathered shards do not support softcap here"
             rows = logits.shape[0]
             if logits_buffer is not None and tuple(logits_buffer.shape) != (
                 rows,
                 self.vocab_size,
             ):
                 logits_buffer = None
+            if logits_buffer is not None:
+                assert logits_buffer.dtype == torch.float
             return gathered_shards_to_float32(
                 logits, out=logits_buffer, vocab_size=self.vocab_size
             )

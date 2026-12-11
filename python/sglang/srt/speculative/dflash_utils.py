@@ -113,7 +113,7 @@ def _dflash_npu_top_k_top_p_renorm_prob(
 def _dflash_top_k_renorm_prob(
     probs: torch.Tensor, top_ks: torch.Tensor
 ) -> torch.Tensor:
-    if top_k_renorm_prob is not None:
+    if top_k_renorm_prob is not None and probs.device.type != "cpu":
         return top_k_renorm_prob(probs, top_ks)
 
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ks=top_ks)
@@ -134,7 +134,7 @@ def _dflash_top_k_renorm_prob(
 def _dflash_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor
 ) -> torch.Tensor:
-    if top_p_renorm_prob is not None:
+    if top_p_renorm_prob is not None and probs.device.type != "cpu":
         return top_p_renorm_prob(probs, top_ps)
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
     if npu_probs is not None:
