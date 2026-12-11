@@ -1,4 +1,4 @@
-"""Unit tests for NPU clipped SwiGLU fusion in MoE and GLM-5.3 ViT."""
+"""Unit tests for NPU clipped SwiGLU fusion in MoE."""
 
 import unittest
 from types import SimpleNamespace
@@ -9,7 +9,6 @@ import torch.nn.functional as F
 
 import sglang.srt.layers.quantization.unquant  # noqa: F401
 from sglang.srt.hardware_backend.npu.moe.activation import (
-    _NPU_CLIPPED_SWIGLU_SUPPORT,
     AllGatherActivationWrapper,
     NPUSwiglu,
     NPUSwigluDeepEPKernel,
@@ -87,12 +86,6 @@ def _build_runner(
 
 
 class TestNPUClippedSwiGLU(unittest.TestCase):
-    def setUp(self):
-        _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
-
-    def tearDown(self):
-        _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
-
     def test_fallback_matches_fp32_clip_before_silu(self):
         x = torch.tensor(
             [[15.0, -20.0, 12.0, -12.0], [1.5, -0.5, 2.0, -3.0]],
@@ -121,153 +114,33 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertEqual(captured["args"], (1.0, 10.0, 0.0, False))
         self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, limit=10.0)))
 
-    def test_unsupported_inputs_skip_fused_op_upfront(self):
-        from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
-
-        swiglu_clamped = getattr(_swiglu_clamped, "__wrapped__", _swiglu_clamped)
+    def test_npu_fp32_or_missing_op_uses_fallback(self):
         called = 0
 
         def counting_op(*args, **kwargs):
             nonlocal called
             called += 1
-            raise AssertionError("Unsupported input should skip fused op upfront")
+            raise AssertionError("FP32 input should not dispatch to BF16/FP16 op")
 
         raw_fp32 = torch.randn((4, 16), dtype=torch.float32)
-        raw_nc = torch.randn((16, 4), dtype=torch.bfloat16).t()
-        raw_bf16 = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
-
         with patch.object(
-            torch.ops, "npu", SimpleNamespace(npu_clipped_swiglu=counting_op), create=True
+            torch.ops,
+            "npu",
+            SimpleNamespace(npu_clipped_swiglu=counting_op),
+            create=True,
         ):
-            act = NPUSwigluWithLimit(limit=7.0)
-            out_fp32, _ = act._apply_activation(_FakeNpuTensor(raw_fp32))
-            out_nc, _ = act._apply_activation(_FakeNpuTensor(raw_nc))
-            out_zero = swiglu_clamped(_FakeNpuTensor(raw_bf16), 0.0)
-
+            out_fp32, _ = NPUSwigluWithLimit(limit=7.0)._apply_activation(
+                _FakeNpuTensor(raw_fp32)
+            )
         self.assertEqual(called, 0)
-        self.assertEqual(_NPU_CLIPPED_SWIGLU_SUPPORT, {})
         self.assertTrue(torch.allclose(out_fp32, _ref_clipped_swiglu(raw_fp32, 7.0)))
-        self.assertTrue(torch.equal(out_nc, _ref_clipped_swiglu(raw_nc, 7.0)))
-        self.assertTrue(
-            torch.equal(out_zero.as_subclass(torch.Tensor), _ref_clipped_swiglu(raw_bf16, 0.0))
-        )
 
-    def test_unavailable_op_caches_and_falls_back(self):
-        from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
-
-        swiglu_clamped = getattr(_swiglu_clamped, "__wrapped__", _swiglu_clamped)
-        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
-        x_npu = _FakeNpuTensor(raw)
-
-        for err, expected_calls in (
-            (TypeError("unexpected keyword argument 'bias'"), 1),
-            (NotImplementedError("npu_clipped_swiglu is not implemented"), 2),
-            (RuntimeError("当前 CANN 版本不支持该算子"), 2),
-        ):
-            with self.subTest(err=repr(err)):
-                _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
-                calls = 0
-
-                def failing_op(*args, **kwargs):
-                    nonlocal calls
-                    calls += 1
-                    raise err
-
-                with patch.object(
-                    torch.ops,
-                    "npu",
-                    SimpleNamespace(npu_clipped_swiglu=failing_op),
-                    create=True,
-                ):
-                    act = NPUSwigluWithLimit(limit=7.0)
-                    out1, _ = act._apply_activation(x_npu)
-                    out2, _ = act._apply_activation(x_npu)
-                    vit_out = swiglu_clamped(x_npu, 7.0)
-
-                self.assertEqual(calls, expected_calls)
-                self.assertIs(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), False)
-                expected = _ref_clipped_swiglu(raw, 7.0)
-                self.assertTrue(torch.equal(out1, expected))
-                self.assertTrue(torch.equal(out2, expected))
-                self.assertTrue(torch.equal(vit_out.as_subclass(torch.Tensor), expected))
-
-    def test_shape_specific_error_does_not_poison_cache_when_probe_succeeds(self):
-        raw_bad = torch.randn((4, 32), dtype=torch.bfloat16) * 4.0
-        raw_ok = torch.randn((4, 16), dtype=torch.bfloat16) * 4.0
-
-        for err in (
-            RuntimeError("unsupported shape (4, 32)"),
-            NotImplementedError("unsupported shape (4, 32)"),
-        ):
-            with self.subTest(err=repr(err)):
-                _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
-                shapes = []
-
-                def shape_strict_op(x, *, limit=7.0, **kwargs):
-                    shapes.append(tuple(x.shape))
-                    if tuple(x.shape) == (4, 32):
-                        raise err
-                    return _ref_clipped_swiglu(x.as_subclass(torch.Tensor), limit=limit)
-
-                with patch.object(
-                    torch.ops,
-                    "npu",
-                    SimpleNamespace(npu_clipped_swiglu=shape_strict_op),
-                    create=True,
-                ):
-                    act = NPUSwigluWithLimit(limit=7.0)
-                    out_bad, _ = act._apply_activation(_FakeNpuTensor(raw_bad))
-                    self.assertIs(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), True)
-                    out_ok, _ = act._apply_activation(_FakeNpuTensor(raw_ok))
-
-                self.assertEqual(shapes, [(4, 32), (1, 2), (4, 16)])
-                self.assertTrue(torch.equal(out_bad, _ref_clipped_swiglu(raw_bad, 7.0)))
-                self.assertTrue(torch.equal(out_ok, _ref_clipped_swiglu(raw_ok, 7.0)))
-
-    def test_runtime_and_device_errors_are_reraised(self):
-        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 4.0
-        act = NPUSwigluWithLimit(limit=7.0)
-
-        for err in (
-            torch.OutOfMemoryError("NPU out of memory"),
-            RuntimeError("AICore execution error: 507015"),
-            RuntimeError("call aclnnGroupedMatmul failed, error code is 161002"),
-        ):
-            with self.subTest(err=repr(err)):
-                _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
-                calls = 0
-
-                def fail_once(x, *, limit=7.0, **kwargs):
-                    nonlocal calls
-                    calls += 1
-                    if calls == 1:
-                        raise err
-                    return _ref_clipped_swiglu(x.as_subclass(torch.Tensor), limit=limit)
-
-                with patch.object(
-                    torch.ops, "npu", SimpleNamespace(npu_clipped_swiglu=fail_once), create=True
-                ):
-                    with self.assertRaises(type(err)) as ctx:
-                        act._apply_activation(_FakeNpuTensor(raw))
-                    self.assertIs(ctx.exception, err)
-                    out, _ = act._apply_activation(_FakeNpuTensor(raw))
-                self.assertIs(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), True)
-                self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, 7.0)))
-
-        # OOM during the (1, 2) probe must also propagate verbatim.
-        _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
-        probe_oom = torch.OutOfMemoryError("NPU OOM during probe")
-
-        def probe_oom_op(x, **kwargs):
-            raise probe_oom if tuple(x.shape) == (1, 2) else RuntimeError("unsupported shape")
-
-        with patch.object(
-            torch.ops, "npu", SimpleNamespace(npu_clipped_swiglu=probe_oom_op), create=True
-        ):
-            with self.assertRaises(torch.OutOfMemoryError) as ctx:
-                act._apply_activation(_FakeNpuTensor(raw))
-        self.assertIs(ctx.exception, probe_oom)
-        self.assertNotIn((0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT)
+        raw_bf16 = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
+        with patch.object(torch.ops, "npu", SimpleNamespace(), create=True):
+            out_bf16, _ = NPUSwigluWithLimit(limit=7.0)._apply_activation(
+                _FakeNpuTensor(raw_bf16)
+            )
+        self.assertTrue(torch.equal(out_bf16, _ref_clipped_swiglu(raw_bf16, 7.0)))
 
     def test_ascend_runner_selects_clipped_swiglu_for_unquant_moe(self):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
@@ -293,7 +166,10 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
             runner = _build_runner(NPUUnquantMoEMethod, swiglu_limit=swiglu_limit)
             self.assertIsInstance(runner.activation, NPUSwiglu)
 
-    def test_ascend_runner_special_activation_params_take_priority(self):
+    def test_ascend_runner_special_activation_params_and_block_fp8(self):
+        from sglang.srt.hardware_backend.npu.quantization.block_fp8_moe import (
+            _NPUBlockFp8MoEKernel,
+        )
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
             NPUUnquantMoEMethod,
         )
@@ -319,56 +195,9 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertIsInstance(runner_no_a2a.activation, NPUSwigluStepAndMul)
         self.assertEqual(runner_no_a2a.activation._clamp_limit, 7.0)
 
-    def test_ascend_runner_block_fp8_selects_clipped_swiglu_with_fallback(self):
-        from sglang.srt.hardware_backend.npu.quantization.block_fp8_moe import (
-            _NPUBlockFp8MoEKernel,
-        )
-
-        runner = _build_runner(_NPUBlockFp8MoEKernel, swiglu_limit=7.0)
-        self.assertIsInstance(runner.activation, NPUSwigluWithLimit)
-
-        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
-        fake_ops = SimpleNamespace(
-            npu_clipped_swiglu=lambda *a, **kw: (_ for _ in ()).throw(
-                RuntimeError("aclnnClippedSwiGlu unsupported on this CANN/SoC")
-            )
-        )
-        with patch.object(torch.ops, "npu", fake_ops, create=True):
-            out, scale = runner.activation._apply_activation(_FakeNpuTensor(raw))
-        self.assertIsNone(scale)
-        self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, limit=7.0)))
-
-    def test_glm5_vit_swiglu_clamped_npu_dispatch_and_fallback_parity(self):
-        from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
-
-        swiglu_clamped = getattr(_swiglu_clamped, "__wrapped__", _swiglu_clamped)
-        captured = {}
-
-        def fake_op(x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False):
-            captured["args"] = (alpha, limit, bias, interleaved)
-            return _ref_clipped_swiglu(x.as_subclass(torch.Tensor), limit=limit)
-
-        # Fixed BF16 case (gate=-1, up=3.5, limit=7): FP32-intermediate gives -0.94140625.
-        fixed = torch.tensor([[-1.0, 3.5]], dtype=torch.bfloat16)
-        expected_fixed = torch.tensor([[-0.94140625]], dtype=torch.bfloat16)
-        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
-
-        with patch.object(
-            torch.ops, "npu", SimpleNamespace(npu_clipped_swiglu=fake_op), create=True
-        ):
-            out_fused = swiglu_clamped(_FakeNpuTensor(raw), 7.0)
-            fixed_fused = swiglu_clamped(_FakeNpuTensor(fixed), 7.0)
-        with patch.object(torch.ops, "npu", SimpleNamespace(), create=True):
-            out_fallback = swiglu_clamped(_FakeNpuTensor(raw), 7.0)
-            fixed_fallback = swiglu_clamped(_FakeNpuTensor(fixed), 7.0)
-
-        self.assertEqual(captured["args"], (1.0, 7.0, 0.0, False))
-        self.assertTrue(torch.equal(out_fused, _ref_clipped_swiglu(raw, limit=7.0)))
-        self.assertTrue(torch.equal(out_fallback.as_subclass(torch.Tensor), out_fused))
-        self.assertTrue(torch.equal(fixed_fused, expected_fixed))
-        self.assertTrue(
-            torch.equal(fixed_fallback.as_subclass(torch.Tensor), expected_fixed)
-        )
+        runner_fp8 = _build_runner(_NPUBlockFp8MoEKernel, swiglu_limit=7.0)
+        self.assertIsInstance(runner_fp8.activation, NPUSwigluWithLimit)
+        self.assertEqual(runner_fp8.activation.limit, 7.0)
 
 
 if __name__ == "__main__":

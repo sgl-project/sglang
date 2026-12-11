@@ -1,4 +1,3 @@
-import math
 from abc import ABC, abstractmethod
 from typing import Optional, Tuple
 
@@ -33,119 +32,6 @@ class NPUSwiglu(BaseActivation):
         return npu_activation_ops.swiglu(hidden_states), None
 
 
-_NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
-
-
-def _is_fatal_clipped_swiglu_error(exc: Exception) -> bool:
-    """Return True for OOM or device/execution faults that must re-raise."""
-    if isinstance(exc, torch.OutOfMemoryError):
-        return True
-    msg = str(exc).lower()
-    return any(
-        marker in msg
-        for marker in (
-            "out of memory",
-            "oom",
-            "aicore",
-            "507015",
-            "stream not found",
-            "invalid stream",
-            "161001",
-            "aclnn_err_param_nullptr",
-        )
-    )
-
-
-def _probe_clipped_swiglu_support(
-    clipped_op, hidden_states: torch.Tensor, limit_val: float
-) -> bool:
-    """Probe with a minimal contiguous (1, 2) tensor to test device/CANN support."""
-    try:
-        probe = hidden_states.new_zeros((1, 2))
-        clipped_op(
-            probe,
-            alpha=1.0,
-            limit=limit_val,
-            bias=0.0,
-            interleaved=False,
-        )
-    except torch.OutOfMemoryError:
-        raise
-    except (RuntimeError, NotImplementedError, TypeError) as probe_exc:
-        if _is_fatal_clipped_swiglu_error(probe_exc):
-            raise
-        return False
-    return True
-
-
-def try_npu_clipped_swiglu(
-    hidden_states: torch.Tensor, limit: float
-) -> Optional[torch.Tensor]:
-    """Run fused ``npu_clipped_swiglu`` when supported, else return None."""
-    limit_val = float(limit)
-    if (
-        not (limit_val > 0.0 and math.isfinite(limit_val))
-        or hidden_states.device.type != "npu"
-        or not hidden_states.is_contiguous()
-        or hidden_states.dtype not in (torch.bfloat16, torch.float16)
-    ):
-        return None
-    npu_ops = getattr(torch.ops, "npu", None)
-    clipped_op = (
-        getattr(npu_ops, "npu_clipped_swiglu", None) if npu_ops is not None else None
-    )
-    if clipped_op is None:
-        return None
-
-    cache_key = (getattr(hidden_states.device, "index", None), hidden_states.dtype)
-    cached = _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key)
-    if cached is False:
-        return None
-
-    try:
-        out = clipped_op(
-            hidden_states,
-            alpha=1.0,
-            limit=limit_val,
-            bias=0.0,
-            interleaved=False,
-        )
-    except (RuntimeError, NotImplementedError, TypeError) as exc:
-        if _is_fatal_clipped_swiglu_error(exc):
-            raise
-        if isinstance(exc, TypeError):
-            _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
-            return None
-        if cached is not True:
-            if not _probe_clipped_swiglu_support(clipped_op, hidden_states, limit_val):
-                _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
-                return None
-            _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
-        if isinstance(exc, NotImplementedError):
-            return None
-        msg = str(exc).lower()
-        if any(
-            marker in msg
-            for marker in ("unsupported", "not support", "not implement", "unimplement")
-        ):
-            return None
-        raise
-
-    _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
-    return out
-
-
-def npu_clipped_swiglu(hidden_states: torch.Tensor, limit: float) -> torch.Tensor:
-    """Clip gate/up before SiLU on NPU, using fused kernel with FP32 fallback."""
-    fused = try_npu_clipped_swiglu(hidden_states, limit)
-    if fused is not None:
-        return fused
-    gate, up = hidden_states.float().chunk(2, dim=-1)
-    gate = gate.clamp(max=limit)
-    up = up.clamp(min=-limit, max=limit)
-    return (F.silu(gate) * up).to(hidden_states.dtype)
-
-
 class NPUSwigluWithLimit(BaseActivation):
     """Clip gate/up before SiLU, keeping the floating output dtype."""
 
@@ -153,7 +39,25 @@ class NPUSwigluWithLimit(BaseActivation):
         self.limit = float(limit)
 
     def _apply_activation(self, hidden_states: torch.Tensor):
-        return npu_clipped_swiglu(hidden_states, self.limit), None
+        if (
+            hidden_states.device.type == "npu"
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hasattr(getattr(torch.ops, "npu", None), "npu_clipped_swiglu")
+        ):
+            return (
+                torch.ops.npu.npu_clipped_swiglu(
+                    hidden_states,
+                    alpha=1.0,
+                    limit=self.limit,
+                    bias=0.0,
+                    interleaved=False,
+                ),
+                None,
+            )
+        gate, up = hidden_states.float().chunk(2, dim=-1)
+        gate = gate.clamp(max=self.limit)
+        up = up.clamp(min=-self.limit, max=self.limit)
+        return (F.silu(gate) * up).to(hidden_states.dtype), None
 
 
 def _clipped_swiglu_quant(
