@@ -203,7 +203,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
         idx = text.find(self.bot_token)
         if idx != -1:
             normal_text = text[:idx].removesuffix("\n\n")
-            sections = re.findall(self.function_calls_regex, text, re.DOTALL)
+            body_start = idx + len(self.bot_token)
+            ridx = text.rfind(self.eot_token, body_start)
+            sections = [text[body_start:ridx]] if ridx != -1 else []
         else:
             # The streaming path accepts bare invokes without the outer
             # wrapper; parse them here too instead of leaking raw DSML.
