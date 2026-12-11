@@ -101,7 +101,7 @@ def _matrix_entry(master: dict, point: str, label: str) -> tuple:
 def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
     """``(variant, recipe, environment)`` for ``point``, bound by InferenceX's planner."""
     sys.path.insert(0, str(e2e))
-    from infx.matrix.generate import agentic_dram_offload_gb
+    from infx.matrix import generate
     from infx.matrix.validation import DEFAULT_AGENTIC_DURATION_SECONDS, srt_recipe_path
     from infx.srt_slurm.single_node import select_recipe
     from infx.srt_slurm.synthetic_acceptance import build_overrides
@@ -111,13 +111,6 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
     master = master[config_key]
     scenario, entry, tp, dp_attention, dcp, conc = _matrix_entry(
         master=master, point=point, label=f"{config_key} at InferenceX {commit}"
-    )
-    # The host-DRAM budget InferenceX's matrix gives a KV-offload point; 0 otherwise.
-    total_cpu_dram_gb, _ = agentic_dram_offload_gb(
-        scenario,
-        entry,
-        master["runner"],
-        yaml.safe_load((e2e / "configs" / "runners.yaml").read_text()),
     )
     offload_backend = entry.get("kv-offload-backend")
     # The inputs InferenceX's benchmark template gives a single-node AgentX point.
@@ -142,7 +135,6 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
         "KV_OFFLOAD_BACKEND_METADATA": (
             json.dumps(offload_backend) if offload_backend else ""
         ),
-        "TOTAL_CPU_DRAM_GB": str(total_cpu_dram_gb),
         "IS_AGENTIC": "1",
         "SCENARIO_TYPE": "agentic-coding",
         "IS_MULTINODE": "false",
@@ -153,6 +145,15 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
         "DURATION": str(DEFAULT_AGENTIC_DURATION_SECONDS),
         "AIPERF_EXPERIMENTAL_FAST": "0",
     }
+    # Newer InferenceX recipes declare their offload pool in benchmark.env.
+    if hasattr(generate, "agentic_dram_offload_gb"):
+        total_cpu_dram_gb, _ = generate.agentic_dram_offload_gb(
+            scenario,
+            entry,
+            master["runner"],
+            yaml.safe_load((e2e / "configs" / "runners.yaml").read_text()),
+        )
+        environment["TOTAL_CPU_DRAM_GB"] = str(total_cpu_dram_gb)
     path = e2e / srt_recipe_path(False, master["srt-recipe-dir"], entry["srt-recipe"])
     variant, recipe = select_recipe(
         str(path), environment, root=e2e, expand=expand_variants
@@ -259,6 +260,15 @@ def _server_launch(recipe: dict) -> tuple:
     """``(model, served_model_name, other_args, env)`` of the recipe's sglang worker."""
     role = recipe["roles"]["agg"]
     args = dict(role["args"])
+    # Older InferenceX images selected the AMD monokernel with the backend flag.
+    if args.get("monokernel-backend") == "amd":
+        del args["monokernel-backend"]
+        args["enable-amd-monokernel"] = True
+    # In these recipes the old DP size shards attention within TP. Leaving it
+    # on the command line would also launch that many independent replicas.
+    if args.pop("enable-dp-attention", False):
+        dp_size = args.pop("data-parallel-size", 1)
+        args["attn-dp-size"] = args.pop("dp-size", dp_size)
     model = recipe["model"]["path"].removeprefix("hf:")
     served_model_name = args.pop("served-model-name", model)
     other_args = ["--served-model-name", served_model_name]

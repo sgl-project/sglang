@@ -60,7 +60,7 @@ on:
         required: false
         default: 'none'
         type: choice
-        options: [none, all, tp8-c6, tp8-c10, tp8-c28, tp4-c28, tp4-c36, tp4-c40]
+        options: [none, all, tp8-c1, tp8-c4, tp8-c7, tp8-c17, tp8-c28, tp8-c32, tp4-c24, tp4-c28, tp4-c36, tp4-c48, tp4-c58]
       kimi_k31_pro_point:
         description: 'Kimi-K3.1-Pro MXFP4 DFlash point to run (none: skip the curve)'
         required: false
@@ -489,7 +489,7 @@ jobs:
 
   # ============================================================================
   # Muse Spark Open 816B MXFP4 with DFlash2: the whole row, both arms (TP8/EP8 on
-  # GPU KV, TP4/EP4 with HiCache host-DRAM offload), 6 points. The test pins its
+  # GPU KV, TP4/EP4 with HiCache host-DRAM offload), 11 points. The test pins its
   # own InferenceX commit. The model and the draft must already be in each
   # perf-bench node's HF cache (see the test).
   # SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D only changes how MoE weights are
@@ -501,7 +501,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        point: ${{ fromJson(inputs.muse_spark_point && inputs.muse_spark_point != 'all' && format('["{0}"]', inputs.muse_spark_point) || '["tp8-c6", "tp8-c10", "tp8-c28", "tp4-c28", "tp4-c36", "tp4-c40"]') }}
+        point: ${{ fromJson(inputs.muse_spark_point && inputs.muse_spark_point != 'all' && format('["{0}"]', inputs.muse_spark_point) || '["tp8-c1", "tp8-c4", "tp8-c7", "tp8-c17", "tp8-c28", "tp8-c32", "tp4-c24", "tp4-c28", "tp4-c36", "tp4-c48", "tp4-c58"]') }}
     runs-on: linux-sglang-mi35x-perf-bench
     timeout-minutes: 610
     steps:
@@ -588,13 +588,8 @@ jobs:
           overwrite: true
 
   # ============================================================================
-  # Kimi-K3.1-Pro MXFP4 with DFlash: tp8-c1, the row's TP8 arm on GPU KV with
-  # the AMD monokernel at one request. The rest of the row stops at server start
-  # on main, so it is not scheduled; dispatch can still name any point:
-  # - tp8-c4: with more than one request the monokernel's wide launch imports
-  #   Kimi-K3.1 HIP modules main does not have yet.
-  # - the DCP8 arm (HiCache host-DRAM offload): main accepts Kimi-K3.1 DCP +
-  #   DFLASH only with the cutedsl_mla draft backend, which ROCm does not have.
+  # Kimi-K3.1-Pro MXFP4 with DFlash: the 8 published TP8 points. The c1 and
+  # c4 points keep KV on GPU; c8 through c56 use DCP8 and HiCache host offload.
   # The model must already be in each perf-bench node's HF cache (see the test).
   # SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D only changes how MoE weights are
   # loaded, as every MI35x nightly model load sets it.
@@ -605,7 +600,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        point: ${{ fromJson(inputs.kimi_k31_pro_point && inputs.kimi_k31_pro_point != 'all' && format('["{0}"]', inputs.kimi_k31_pro_point) || '["tp8-c1"]') }}
+        point: ${{ fromJson(inputs.kimi_k31_pro_point && inputs.kimi_k31_pro_point != 'all' && format('["{0}"]', inputs.kimi_k31_pro_point) || '["tp8-c1", "tp8-c4", "tp8-dcp8-c8", "tp8-dcp8-c16", "tp8-dcp8-c24", "tp8-dcp8-c32", "tp8-dcp8-c48", "tp8-dcp8-c56"]') }}
     runs-on: linux-sglang-mi35x-perf-bench
     timeout-minutes: 610
     steps:
