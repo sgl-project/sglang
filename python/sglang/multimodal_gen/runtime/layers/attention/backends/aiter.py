@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX942,
     USE_AITER_GFX1250,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
 
@@ -267,16 +268,12 @@ _MHA_V4 = _load_mha_v4()
 # because its output differs from fmha v3 at BF16 rounding, and a 40-step Wan2.2 run
 # has not matched the default path yet.
 _ROCM_MHA_V4_ENABLED = os.environ.get("SGLANG_ROCM_MHA_V4", "0") == "1"
-# aiter builds before the head-dim-256 kernels lack the constant
-_MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None)
+# gfx950 only; aiter builds before the head-dim-256 kernels lack the constant
+_MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None) if is_gfx95_supported() else None
 
 
 def _mha_v4_takes(q: torch.Tensor, return_lse: bool) -> bool:
-    """MHA v4 for BF16 head dim 128, and for head dim 256 without LSE.
-
-    At head dim 256 fmha v3 falls back to its slower CK kernel. The MHA v4
-    head-dim-256 LSE has not been validated, so ring merges keep fmha v3.
-    """
+    """BF16 head dim 128, or 256 without LSE (its LSE is unvalidated)."""
     if _MHA_V4 is None or q.dtype != torch.bfloat16:
         return False
     head_dim = q.shape[-1]

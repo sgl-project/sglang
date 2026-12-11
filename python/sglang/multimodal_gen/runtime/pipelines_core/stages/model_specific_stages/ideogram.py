@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -49,6 +50,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
+from sglang.srt.utils import is_gfx95_supported
 
 SEQUENCE_PADDING_INDICATOR = -1
 OUTPUT_IMAGE_INDICATOR = 2
@@ -745,7 +747,11 @@ class Ideogram4DecodingStage(PipelineStage):
         vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
         with (
             self.use_declared_component(component_name="vae", module=self.vae) as vae,
-            use_vae_decode_quality(vae, batch.sampling_params.quality),
+            (
+                use_vae_decode_quality(vae, batch.sampling_params.quality)
+                if is_gfx95_supported()
+                else nullcontext()
+            ),
         ):
             z = z.to(vae_dtype)
             decoded = vae.decode(z)

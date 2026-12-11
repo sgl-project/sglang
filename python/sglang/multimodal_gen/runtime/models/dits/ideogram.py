@@ -57,8 +57,14 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_gfx95_supported
+
+_is_cuda = current_platform.is_cuda()
 
 logger = init_logger(__name__)
 
@@ -110,14 +116,11 @@ def _ideogram_qk_norm(
     norm_q: "Ideogram4RMSNorm",
     norm_k: "Ideogram4RMSNorm",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """q/k RMSNorm, on ROCm read straight from the strided QKV views.
-
-    aten's ROCm kernel runs one block per head row behind a ``.contiguous()``
-    copy; the Triton replica keeps its reduction order and is checked on first
-    sight.
-    """
+    """q/k RMSNorm; on gfx950 read from the strided QKV views without the
+    ``.contiguous()`` copies aten needs, by a bit-exact replica."""
     if (
-        can_use_aten_rms_norm_rocm(q)
+        is_gfx95_supported()
+        and can_use_aten_rms_norm_rocm(q)
         and can_use_aten_rms_norm_rocm(k)
         and q.dtype == norm_q.weight.dtype == norm_k.weight.dtype
     ):
@@ -135,7 +138,7 @@ def _ideogram_qk_norm(
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
-    if a.is_cuda and a.dtype is torch.bfloat16:
+    if a.is_cuda and a.dtype is torch.bfloat16 and (_is_cuda or is_gfx95_supported()):
         return _IDEOGRAM_SWIGLU.run(
             lambda: fused_silu_mul_bitexact(a, b),
             lambda: F.silu(a) * b,
@@ -497,10 +500,11 @@ class Ideogram4TransformerBlock(nn.Module):
         self.attention_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         # RMSNorm modulate/gate fusion sites, mounted per batch by quality tier:
-        # FP32 math from lossless, BF16-native at high; exact keeps the eager chain
+        # BF16-native at high; FP32 math from lossless on gfx950
         norm_attrs = ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
         FUSED_GATE_RMSNORM.mark(self, norm_attrs)
-        FUSED_GATE_RMSNORM_FP32.mark(self, norm_attrs)
+        if is_gfx95_supported():
+            FUSED_GATE_RMSNORM_FP32.mark(self, norm_attrs)
         self.adaln_modulation = _linear(
             adaln_dim,
             4 * hidden_size,

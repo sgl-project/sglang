@@ -183,7 +183,7 @@ For FP8 `TP=2`, replace the model ID with `ideogram-ai/Ideogram-4.6-dev-fp8` and
 
 #### Single MI350X recipe and latency
 
-One 288 GB MI350X keeps every component resident for the BF16 and FP8 4.6 dev checkpoints. Verified with SGLang installed from source in a ROCm 10 image (the quick-start `uv pip` command targets CUDA). Select **MI350X** in the picker above, or:
+One 288 GB MI350X or MI355X keeps every component resident for the BF16 and FP8 4.6 dev checkpoints. Verified on MI350X with SGLang installed from source in a ROCm 10 image (the quick-start `uv pip` command targets CUDA); MI355X runs the same gfx950 paths but is unverified. Select **MI350X** or **MI355X** in the picker above, or:
 
 ```bash
 HF_TOKEN=$HF_TOKEN sglang serve \

@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """RMSNorm modulate/gate fusions shared by diffusion transformer models.
 
-By default every intermediate rounds to BF16 (Z-Image's native-BF16 reference).
-With ``fp32_math`` the statistics, ``1 + scale``, ``tanh(gate)`` and the
-products stay in FP32 and only the stored outputs round to BF16, which keeps
-the precision of an ``F.rms_norm`` reference (Ideogram's ``quality="lossless"``).
+Every intermediate rounds to BF16 (Z-Image's reference); with ``fp32_math``
+only the stored outputs do, matching an ``F.rms_norm`` reference's precision.
 """
 
 from __future__ import annotations
@@ -130,8 +128,7 @@ def _rmsnorm_tanh_residual_kernel(
     tl.store(y_ptr + row * dim + offsets, y, mask=mask)
 
     if WITH_SCALE and FP32_MATH:
-        # the stored BF16 residual stream is the next norm's input, as in the
-        # reference; FP32 statistics and raw adaLN scale as _rmsnorm_scale_kernel
+        # the next norm reads the stored BF16 residual, as the reference does
         y = tl.where(mask, y, 0.0)
         scale_weight = tl.load(scale_weight_ptr + offsets, mask=mask, other=0.0)
         scale = tl.load(

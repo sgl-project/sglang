@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import functools
 import logging
 
 import torch
@@ -17,6 +16,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+from sglang.srt.utils import is_gfx95_supported
 
 FP8_WEIGHT_DTYPE = torch.float8_e4m3fn
 W8A8_FP8_GEMM_ENV = "SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM"
@@ -63,18 +63,11 @@ def _apply_srt_w8a8_fp8_linear(*args, **kwargs) -> torch.Tensor:
     return apply_fp8_linear(*args, **kwargs)
 
 
-@functools.lru_cache(maxsize=None)
-def _is_gfx950(device_index: int) -> bool:
-    return torch.version.hip is not None and torch.cuda.get_device_properties(
-        device_index
-    ).gcnArchName.startswith("gfx950")
-
-
 def _can_apply_rocm_rowwise_w8a8(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """gfx950 runs OCP e4m3 GEMMs with per-row and per-column scales in
     hipBLASLt's epilogue; srt's ROCm path rescales in separate FP32 kernels."""
     return (
-        _is_gfx950(x.device.index or 0)
+        is_gfx95_supported()
         and x.dim() >= 2
         and x.numel() > 0
         and weight.shape[1] % 16 == 0
@@ -156,12 +149,11 @@ def _apply_weight_only_fp8_linear(
 def w8a8_shared_input_gemm(
     linears: list[nn.Module], x: torch.Tensor
 ) -> torch.Tensor | None:
-    """The concatenated outputs of FP8 linears that read the same ``x``, from
-    one quantization of ``x`` and one rowwise W8A8 GEMM; None if any of them
-    cannot take that path.
+    """The concatenated outputs of FP8 linears reading the same ``x``, from one
+    quantization and one rowwise W8A8 GEMM, or None.
 
-    Their weights and scales are packed into consecutive rows of one buffer on
-    first use, so the combined weight is a view, not a copy.
+    Weights and scales are packed into one buffer on first use, so the combined
+    weight is a view.
     """
     from sglang.multimodal_gen.runtime.layers.linear import (
         pack_rows_into_one_buffer,

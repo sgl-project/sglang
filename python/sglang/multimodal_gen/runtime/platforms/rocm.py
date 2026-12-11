@@ -261,7 +261,8 @@ class RocmPlatform(Platform):
                 maybe_optimize_flux2_vae,
             )
 
-            vae = maybe_optimize_flux2_vae(vae)
+            if is_gfx95_supported():
+                vae = maybe_optimize_flux2_vae(vae)
         except Exception:
             logger.warning(
                 "Failed to apply the FLUX.2 VAE fast path; using the unmodified VAE.",

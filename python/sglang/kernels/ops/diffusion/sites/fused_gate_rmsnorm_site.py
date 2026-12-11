@@ -15,10 +15,8 @@ fused-linear-GELU precedent, sites are therefore mounted only for
 ``quality="high"`` requests at batch boundaries; the default ``"exact"`` path
 keeps the unmodified reference chain bit-for-bit.
 
-``FUSED_GATE_RMSNORM_FP32`` marks the same sites for the kernels' FP32 contract
-(FP32 statistics and modulation, one BF16 rounding per output). That keeps the
-reference precision and only drops intermediate roundings, so it mounts from
-``quality="lossless"``.
+``FUSED_GATE_RMSNORM_FP32`` runs the same sites with FP32 math and one BF16
+rounding per output, so it mounts from ``quality="lossless"``.
 
 Mounting is all-or-nothing per transformer: if any marked site fails the
 static guards (non-bf16 norm weight, hidden size above the kernel limit, ...)
