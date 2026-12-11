@@ -62,21 +62,12 @@ class MlaContextKV:
         """The writer of a DFLASH worker's draft layers under --enable-amd-monokernel,
         or None. Build it on first use: it stacks the draft's kv_a rows, which load
         after the worker's init."""
-        from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-
         if not get_exec().kernel.enable_amd_monokernel:
             return None
         draft = worker.draft_model
         attns = [layer.self_attn for layer in draft.layers]
         # one GEMM serves every layer only when each reads the same projected row
-        if (
-            type(draft).prepare_context_hidden_for_kv
-            is not DFlashDraftModel.prepare_context_hidden_for_kv
-            or not all(
-                isinstance(a, DFlashMLAAttention) and a.q_lora_rank is not None
-                for a in attns
-            )
-        ):
+        if not draft.supports_stacked_mla_context_kv():
             blocker = "not low-rank-q MLA layers reading one projected context row"
         else:
             blocker = cls.blocker(attns)
