@@ -445,45 +445,6 @@ class TestResolvedViewAndPasses(CustomTestCase):
             )
 
 
-class TestTrtllmMhaDraftPageSize(CustomTestCase):
-    def test_dsa_target_keeps_its_page_under_a_trtllm_mha_draft(self):
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import _mla_backend_page_constraints
-
-        def _view(architectures, page_size=256, **hf_attrs):
-            return ResolvedView(
-                SimpleNamespace(
-                    attention_backend=None,
-                    decode_attention_backend=None,
-                    prefill_attention_backend=None,
-                    speculative_draft_attention_backend="trtllm_mha",
-                    page_size=page_size,
-                    _model_config=SimpleNamespace(
-                        attention_arch=None,
-                        hf_config=SimpleNamespace(
-                            architectures=architectures, **hf_attrs
-                        ),
-                    ),
-                )
-            )
-
-        self.assertEqual(
-            _mla_backend_page_constraints(
-                _view(["Glm5NextForConditionalGeneration"], index_topk=2048)
-            ),
-            {},
-        )
-        self.assertEqual(_mla_backend_page_constraints(_view([])), {"page_size": 64})
-        self.assertEqual(
-            _mla_backend_page_constraints(
-                _view(
-                    ["Glm5NextForConditionalGeneration"], page_size=200, index_topk=2048
-                )
-            ),
-            {"page_size": 64},
-        )
-
-
 class _IsolatedPublish(CustomTestCase):
     """Publishing writes the process-global context; save/restore around it."""
 

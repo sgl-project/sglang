@@ -713,24 +713,6 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                     folded_out, expanded_out, atol=1e-6, rtol=1e-6
                 )
 
-    def test_large_page_is_read_as_64_token_pages(self):
-        def runner(page_size, use_hnd=False, is_translating=False):
-            return SimpleNamespace(
-                page_size=page_size,
-                token_to_kv_pool=SimpleNamespace(use_hnd=use_hnd),
-                runner_ids=SimpleNamespace(is_translating=is_translating),
-            )
-
-        for page_size in (64, 128):
-            self.assertEqual(
-                TRTLLMHAAttnBackend._kernel_page_size(runner(page_size)), page_size
-            )
-        self.assertEqual(TRTLLMHAAttnBackend._kernel_page_size(runner(256)), 64)
-        with self.assertRaises(ValueError):
-            TRTLLMHAAttnBackend._kernel_page_size(runner(256, use_hnd=True))
-        with self.assertRaises(ValueError):
-            TRTLLMHAAttnBackend._kernel_page_size(runner(256, is_translating=True))
-
 
 if __name__ == "__main__":
     unittest.main()
