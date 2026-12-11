@@ -54,7 +54,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)  # token * stride_qg_t overflows int32
     head = tl.program_id(1)
     is_k = head >= NUM_Q_HEADS
     local_head = tl.where(is_k, head - NUM_Q_HEADS, head)

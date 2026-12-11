@@ -109,6 +109,7 @@ GROUP_STAMPS = {
     "attn_tp_group": "_ATTN_TP",
     "attn_cp_group": "_ATTN_CP",
     "shared_experts_tp_group": "_SHARED_EXPERTS_TP",
+    "lm_head_vp_group": "_LM_HEAD_VP",
 }
 
 
