@@ -40,7 +40,7 @@ import triton
 
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
-    masked_set_kv_buffer_kernel,
+    masked_set_kv_buffer,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
@@ -3442,27 +3442,12 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             cache_v = cache_v.view(self.store_dtype)
 
         if dcp_kv_mask is not None:
-            N, H, D = cache_k.shape
             k_buf = self.k_buffer[layer_id - self.start_layer]
             v_buf = self.v_buffer[layer_id - self.start_layer]
-            masked_set_kv_buffer_kernel[(N,)](
-                cache_k,
-                cache_v,
-                k_buf,
-                v_buf,
-                loc,
-                dcp_kv_mask,
-                N,
-                H,
-                D,
-                128,
-                cache_k.stride(0),
-                cache_k.stride(1),
-                cache_v.stride(0),
-                cache_v.stride(1),
-                k_buf.stride(0),
-                v_buf.stride(0),
-            )
+            if self.use_hnd:
+                # [pages, heads, page_size, dim] -> [pages, page_size, heads, dim]
+                k_buf, v_buf = k_buf.transpose(1, 2), v_buf.transpose(1, 2)
+            masked_set_kv_buffer(cache_k, cache_v, k_buf, v_buf, loc, dcp_kv_mask)
             return
 
         if self.use_hnd:

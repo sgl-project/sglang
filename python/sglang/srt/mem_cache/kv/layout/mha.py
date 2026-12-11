@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
 import msgspec
 import torch
 
-from sglang.kernels.ops.kvcache.cache_move import masked_set_kv_buffer_kernel
+from sglang.kernels.ops.kvcache.cache_move import masked_set_kv_buffer
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
@@ -528,25 +528,7 @@ class MHAView(MHAKVView):
         k_buf = self.k_buffer[layer_id - self.start_layer]
         v_buf = self.v_buffer[layer_id - self.start_layer]
         if dcp_kv_mask is not None:
-            n, h, d = cache_k.shape
-            masked_set_kv_buffer_kernel[(n,)](
-                cache_k,
-                cache_v,
-                k_buf,
-                v_buf,
-                loc,
-                dcp_kv_mask,
-                n,
-                h,
-                d,
-                128,
-                cache_k.stride(0),
-                cache_k.stride(1),
-                cache_v.stride(0),
-                cache_v.stride(1),
-                k_buf.stride(0),
-                v_buf.stride(0),
-            )
+            masked_set_kv_buffer(cache_k, cache_v, k_buf, v_buf, loc, dcp_kv_mask)
             return
         _set_kv_buffer_impl(
             cache_k,
