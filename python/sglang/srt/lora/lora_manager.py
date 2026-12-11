@@ -34,7 +34,7 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
@@ -42,16 +42,17 @@ from sglang.srt.lora.utils import (
     EMBEDDING_NAMES,
     LoRAType,
     auto_detect_lora_target_modules,
-    get_normalized_target_modules,
     get_target_module_name,
     replace_submodule,
     warn_if_adapter_targets_embeddings,
 )
 from sglang.srt.managers.io_struct import LoRAUpdateOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     get_exec,
+    get_flags,
     get_forward,
     get_lora,
     get_parallel,
@@ -168,6 +169,10 @@ class LoRAManager:
                 "Right-sized shared MoE LoRA CUDA graph buffers "
                 f"(max_tokens={max_moe_tokens})"
             )
+        self._reserve_moe_stage_slab(
+            is_prefill=False,
+            max_tokens=max_moe_tokens,
+        )
 
         # ===== TO BE REFACTORED ====
         # Pre-create the experimental LoRA two-stream side stream now (gated) so the
@@ -181,7 +186,11 @@ class LoRAManager:
         # ===== END TO BE REFACTORED ====
 
     def init_prefill_cuda_graph_batch_info(
-        self, max_num_tokens: int, max_num_requests: Optional[int] = None
+        self,
+        max_num_tokens: int,
+        max_num_requests: Optional[int] = None,
+        *,
+        decode_max_num_tokens: Optional[int] = None,
     ):
         """Allocate static LoRA metadata and MoE scratch before prefill capture."""
         self.lora_backend.init_prefill_cuda_graph_batch_info(
@@ -197,6 +206,41 @@ class LoRAManager:
                     prefill=True,
                 )
                 break
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+
+        # Prefill captures first, so cover decode graphs too when they are enabled.
+        decode_max_tokens = (
+            0
+            if not decode_max_num_tokens
+            or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            else decode_max_num_tokens
+        )
+        self._reserve_moe_stage_slab(
+            is_prefill=True,
+            max_tokens=max_num_tokens,
+            decode_max_tokens=decode_max_tokens,
+        )
+
+    def _reserve_moe_stage_slab(
+        self,
+        *,
+        is_prefill: bool,
+        max_tokens: int,
+        decode_max_tokens: int = 0,
+    ) -> None:
+        """Size each lora_* layer's stage-slab reserve for this graph family."""
+        for module in self.base_model.modules():
+            if isinstance(module, FusedMoEWithLoRA):
+                module.reserve_lora_stage_slab(
+                    is_prefill=is_prefill,
+                    max_tokens=max_tokens,
+                    decode_max_tokens=decode_max_tokens,
+                    max_loras=self.max_loras_per_batch,
+                )
 
     @property
     def supports_prefill_cuda_graph(self) -> bool:
@@ -563,6 +607,18 @@ class LoRAManager:
             forward_batch.forward_mode.is_extend()
             and not forward_batch.forward_mode.is_cuda_graph()
         )
+        workspace = getattr(self.lora_backend, "lora_workspace", None)
+        if workspace is not None:
+            # Dense and MoE LoRA use graph storage only while a graph runner captures.
+            # The full prefill backend enters capture mode after this call.
+            batch_info = self.lora_backend.batch_info
+            batch_info.use_graph_workspace = batch_info.use_cuda_graph and (
+                get_is_capture_mode() or get_flags().dp.capturing_prefill_graph
+            )
+            workspace.begin_forward(
+                graph_mode=batch_info.use_graph_workspace,
+                is_prefill_graph=use_prefill_cuda_graph,
+            )
         if self.attn_dp_enabled:
             self.lora_backend.prepare_global_lora_batch(forward_batch)
             if forward_batch.forward_mode.is_idle():
@@ -1091,7 +1147,17 @@ class LoRAManager:
 
         from sglang.srt.models.inkling_common.dense_mlp import InklingBatchDenseMLP
 
+        backend = getattr(self, "moe_lora_runner_backend", None)
+        use_lora_moe_runner = backend is not None and backend.is_lora()
+        base_only_moe = use_lora_moe_runner and self.target_modules.isdisjoint(
+            {"gate_up_proj", "down_proj"}
+        )
+
         for module_name, module in self.base_model.named_modules():
+            if base_only_moe and isinstance(module, FusedMoE):
+                # This layer needs a runner, but has no adapter weights to register.
+                self.set_lora_module(module_name, module)
+                continue
             # Handle embed_tokens and lm_head before the should_apply_lora gate,
             # since VL models' should_apply_lora patterns only match language
             # model layers and would incorrectly skip these.
@@ -1192,10 +1258,7 @@ class LoRAManager:
                     lora_module.lora_use_virtual_experts = self.lora_use_virtual_experts
                 self.lora_modules[layer_id][module_name] = lora_module
 
-        # lora_* quant methods leave execution to the LoRA wrapper; reject
-        # target sets that leave every MoE layer without one.
-        backend = getattr(self, "moe_lora_runner_backend", None)
-        if backend is not None and backend.is_lora():
+        if use_lora_moe_runner:
             modules = list(self.base_model.modules())
             if any(isinstance(module, FusedMoE) for module in modules) and not any(
                 isinstance(module, FusedMoEWithLoRA) for module in modules

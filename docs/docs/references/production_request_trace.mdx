@@ -62,9 +62,10 @@ This section explains how to configure the request tracing and export the trace 
 
     **At runtime** — dynamically adjust via HTTP API without restarting:
     ```bash Command
-    curl http://0.0.0.0:30000/set_trace_level?level=2
+    curl http://0.0.0.0:30000/set_trace_level?level=2 \
+      -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}"
     ```
-    Replace `0.0.0.0:30000` with your actual server address, and replace `level=2` with the level you want to set.
+    Replace `0.0.0.0:30000` with your actual server address, and replace `level=2` with the level you want to set. The header is needed when the server has a key: the admin key if one is set, otherwise the `--api-key`.
 
     **Note**: You must set the parameter `--enable-trace`; otherwise, the trace capability will not be enabled regardless of any dynamic adjustments to the trace level.
 
@@ -123,8 +124,8 @@ We have already inserted instrumentation points in the tokenizer and scheduler m
 
     * Add slice tracing normally:
         ```python Example
-        trace_ctx.trace_slice_start(RequestStage.TOKENIZER.stage_name)
-        trace_ctx.trace_slice_end(RequestStage.TOKENIZER.stage_name)
+        trace_ctx.trace_slice_start(RequestStage.TOKENIZE.stage_name, RequestStage.TOKENIZE.level)
+        trace_ctx.trace_slice_end(RequestStage.TOKENIZE.stage_name, RequestStage.TOKENIZE.level)
 
         or
         trace_ctx.trace_slice(slice: TraceSliceContext)
@@ -132,7 +133,7 @@ We have already inserted instrumentation points in the tokenizer and scheduler m
 
     - The end of the last slice in a thread must be marked with thread_finish_flag=True, or explicitly call trace_ctx.abort(); otherwise, the thread's span will not be properly generated.
         ```python Example
-        trace_ctx.slice_end(RequestStage.D.stage_name, thread_finish_flag = True)
+        trace_ctx.trace_slice_end(RequestStage.DECODE_FORWARD.stage_name, RequestStage.DECODE_FORWARD.level, thread_finish_flag=True)
         trace_ctx.abort()
         ```
 

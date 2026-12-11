@@ -6,9 +6,9 @@ step's requests. The mask is built when the stage runs, from the grammar
 objects' state at that point. The scheduler owns everything around it:
 
 - Host-side matching: it advances each grammar over the sampled tokens.
-- With overlap scheduling, `sampling_info.facts.grammar` makes
-  `TpModelWorker.forward_batch_generation` defer the sample until the previous
-  step's tokens were accepted, so the mask sees the advanced grammars.
+- With overlap scheduling, `TpModelWorker.forward_batch_generation` calls the
+  sampling barrier before a batch with decode rows samples; it advances the
+  grammars over the queued results' tokens, so the mask sees them.
 - `Sampler` syncs the sampled tokens across TP ranks when `grammars` is set.
 
 Speculative verify builds its own mask over the draft tree:
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
@@ -80,6 +80,80 @@ def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -
         grammar_mask.apply(logits)
 
 
+def _traverse_tree_dfs(
+    curr: int,
+    parent_pos: int,
+    retrieve_next_token: List[int],
+    retrieve_next_sibling: List[int],
+    draft_tokens: List[int],
+    grammar: BaseGrammarObject,
+    allocate_token_bitmask: torch.Tensor,
+    bitmask_cpu,
+    vocab_size: Optional[int],
+):
+    while curr != -1:
+        sibling = retrieve_next_sibling[curr]
+        accepted_token = False
+
+        if curr != 0:
+            current_token = draft_tokens[curr]
+            if vocab_size and current_token >= vocab_size:
+                curr = sibling
+                continue
+
+            # 32 mask bits are packed per int32.
+            word_idx = current_token // 32
+            bit_idx = current_token % 32
+            parent_word = (
+                int(bitmask_cpu[parent_pos, word_idx])
+                if bitmask_cpu is not None
+                else int(allocate_token_bitmask[parent_pos, word_idx])
+            )
+            if (parent_word & (1 << bit_idx)) == 0:
+                curr = sibling
+                continue
+
+            try:
+                grammar.accept_token(current_token)
+            except ValueError:
+                # Mask/matcher desync (e.g. a disagg retracted-request double-accept):
+                # clear the bit in the parent row and prune this branch instead of
+                # raising. The accept failed, so no rollback is owed for this node.
+                allocate_token_bitmask[parent_pos, word_idx] &= ~(1 << bit_idx)
+                curr = sibling
+                continue
+            accepted_token = True
+
+        try:
+            if not grammar.is_terminated():
+                grammar.fill_vocab_mask(allocate_token_bitmask, curr)
+                child = retrieve_next_token[curr]
+                if child != -1:
+                    _traverse_tree_dfs(
+                        child,
+                        curr,
+                        retrieve_next_token,
+                        retrieve_next_sibling,
+                        draft_tokens,
+                        grammar,
+                        allocate_token_bitmask,
+                        bitmask_cpu,
+                        vocab_size,
+                    )
+        except BaseException:
+            if accepted_token:
+                try:
+                    grammar.rollback(1)
+                except Exception:
+                    # Preserve the traversal failure that triggered this cleanup.
+                    logger.exception("Grammar rollback failed during exception cleanup")
+            raise
+
+        if accepted_token:
+            grammar.rollback(1)
+        curr = sibling
+
+
 def traverse_tree(
     retrieve_next_token: torch.Tensor,
     retrieve_next_sibling: torch.Tensor,
@@ -100,63 +174,17 @@ def traverse_tree(
         else None
     )
 
-    def dfs(
-        curr: int,
-        retrieve_next_token: List[int],
-        retrieve_next_sibling: List[int],
-        parent_pos: int,
-    ):
-        if curr == 0:
-            # root: the target model's own token, already accepted
-            is_accepted = True
-        else:
-            current_token = draft_tokens[curr]
-            if vocab_size and current_token >= vocab_size:
-                is_accepted = False
-            else:
-                # 32 mask bits are packed per int32
-                parent_word = (
-                    int(bitmask_cpu[parent_pos, current_token // 32])
-                    if bitmask_cpu is not None
-                    else int(allocate_token_bitmask[parent_pos, current_token // 32])
-                )
-                is_accepted = (parent_word & (1 << (current_token % 32))) != 0
-
-        if is_accepted:
-            if curr != 0:
-                try:
-                    grammar.accept_token(draft_tokens[curr])
-                except ValueError:
-                    # Mask/matcher desync (e.g. a disagg retracted-request double-accept):
-                    # clear the bit in the parent row and prune this branch instead of
-                    # raising. The accept failed, so no rollback is owed for this node.
-                    allocate_token_bitmask[parent_pos, current_token // 32] &= ~(
-                        1 << (current_token % 32)
-                    )
-                    is_accepted = False
-            if is_accepted:
-                if not grammar.is_terminated():
-                    grammar.fill_vocab_mask(allocate_token_bitmask, curr)
-                    if retrieve_next_token[curr] != -1:
-                        dfs(
-                            retrieve_next_token[curr],
-                            retrieve_next_token,
-                            retrieve_next_sibling,
-                            curr,
-                        )
-
-                if curr != 0:
-                    grammar.rollback(1)
-
-        if retrieve_next_sibling[curr] != -1:
-            dfs(
-                retrieve_next_sibling[curr],
-                retrieve_next_token,
-                retrieve_next_sibling,
-                parent_pos,
-            )
-
-    dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
+    _traverse_tree_dfs(
+        0,
+        -1,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        draft_tokens,
+        grammar,
+        allocate_token_bitmask,
+        bitmask_cpu,
+        vocab_size,
+    )
 
 
 def _generate_token_bitmask(
@@ -207,15 +235,10 @@ def build_verify_grammar_mask(
     tree: HostVerifyTree,
     vocab_size: int,
     device,
-    barrier: Optional[Callable[[], None]],
 ) -> Optional[GrammarMask]:
     """Call after the target verify launch: the host work overlaps that forward.
-
-    ``barrier`` advances the previous batch's FSM over its committed tokens, which the
-    traversal reads, so it runs first.
+    Under overlap, call it after the sampling barrier, which advances the FSM.
     """
-    if barrier is not None:
-        barrier()
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,
         *tree.resolve(),
