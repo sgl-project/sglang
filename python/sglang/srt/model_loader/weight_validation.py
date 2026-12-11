@@ -193,9 +193,9 @@ def handle_unloaded_weights(
         message_prefix=message_prefix,
         max_display=max_display,
     )
-    if envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.get():
+    if not envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.get():
         raise RuntimeError(
-            f"{msg}. Set SGLANG_ENABLE_STRICT_WEIGHT_LOAD=false to downgrade to a warning."
+            f"{msg}. Set SGLANG_DISABLE_STRICT_WEIGHT_LOAD=true to downgrade to a warning."
         )
     (log or logger).warning("%s", msg)
 

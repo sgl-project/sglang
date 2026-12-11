@@ -719,8 +719,8 @@ class TestStrictWeightLoadValidation(CustomTestCase):
     def setUp(self):
         from sglang.srt.environ import envs
 
-        envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.clear()
-        self.addCleanup(envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.clear)
+        envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.clear()
+        self.addCleanup(envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.clear)
 
     def _make_two_param_model(self, *, return_loaded=True):
         class _TwoParamModel(torch.nn.Module):
@@ -739,20 +739,20 @@ class TestStrictWeightLoadValidation(CustomTestCase):
 
         return _TwoParamModel()
 
-    def test_default_strict_env_raises_and_false_downgrades_to_warning(self):
+    def test_default_strict_env_raises_and_disable_downgrades_to_warning(self):
         from sglang.srt.environ import envs
         from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 
-        self.assertTrue(envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.get())
+        self.assertFalse(envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.get())
 
         with self.assertRaisesRegex(
             RuntimeError,
             r"Some weights are not initialized from checkpoints.*missing\.weight.*"
-            r"SGLANG_ENABLE_STRICT_WEIGHT_LOAD=false",
+            r"SGLANG_DISABLE_STRICT_WEIGHT_LOAD=true",
         ):
             handle_unloaded_weights({"missing.weight"})
 
-        with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+        with envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.override(True):
             with self.assertLogs(
                 "sglang.srt.model_loader.weight_validation", level="WARNING"
             ) as logs:
@@ -772,7 +772,7 @@ class TestStrictWeightLoadValidation(CustomTestCase):
                 )
 
             model = self._make_two_param_model()
-            with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+            with envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.override(True):
                 with self.assertLogs(
                     "sglang.srt.model_loader.weight_validation", level="WARNING"
                 ) as logs:
@@ -906,7 +906,7 @@ class TestStrictWeightLoadValidation(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "lm_head.weight"):
             mamba.load_weights([("model.norm.weight", torch.ones(4))])
 
-        with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+        with envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.override(True):
             with self.assertLogs("sglang.srt.models.mamba2", level="WARNING") as logs:
                 mamba.load_weights([("model.norm.weight", torch.ones(4))])
         self.assertTrue(
@@ -952,7 +952,7 @@ class TestStrictWeightLoadValidation(CustomTestCase):
         ):
             gemma.load_weights([("model.norm.weight", torch.ones(4))])
 
-        with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+        with envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.override(True):
             with self.assertLogs(
                 "sglang.srt.models.gemma4_causal", level="WARNING"
             ) as logs:
