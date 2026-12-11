@@ -1523,6 +1523,13 @@ class Envs:
     # per-rank symmetric workspace; must be >= the largest padded per-rank batch
     # (derived from cuda_graph_max_bs / chunked_prefill_size when unset).
     SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK = EnvInt(0)
+    # Opt-in FlashInfer NVSwitch multicast sentinel all-gather and BF16
+    # reduce-scatter for DP-attention dense MLP collectives.
+    SGLANG_OPT_MULTICAST_DENSE_MLP = EnvBool(False)
+    # Override FlashInfer multicast BF16 reduce-scatter (unset: world_size <= 16).
+    SGLANG_OPT_MULTICAST_DENSE_RS = EnvBool(None)
+    # Max local rows/rank for the multicast dense workspace (unset: 224 if world_size <= 16 else 64).
+    SGLANG_OPT_MULTICAST_DVP_MAX_DENSE_ROWS = EnvInt(None)
     # Opt-in smaller MegaMOE workspace (per-call cost scales with capacity) for
     # decode-only forwards of ModelOpt NVFP4 MoE; 0 is off. Unused when startup
     # autotuning runs, whose profiles already size small batches. A forward that
