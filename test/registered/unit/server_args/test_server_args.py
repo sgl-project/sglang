@@ -3381,6 +3381,31 @@ class TestHiCacheArgs(CustomTestCase):
                 )
                 self.assertEqual(resolution_result(args, "hicache_size"), expected_size)
 
+    def test_rocm_integrated_gpu_defaults_to_buffer_only(self):
+        """ROCm has no torch.version.cuda, so the CUDA-only probe hid gfx1151's
+        integrated property and left a redundant host KV tier in shared memory."""
+        from sglang.srt.utils import device as device_utils
+
+        device_utils.is_integrated_gpu.cache_clear()
+        self.addCleanup(device_utils.is_integrated_gpu.cache_clear)
+        with (
+            patch.object(device_utils, "is_cuda", return_value=False),
+            patch.object(device_utils, "is_hip", return_value=True),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(is_integrated=1),
+            ),
+        ):
+            args = self._make_args(
+                enable_hierarchical_cache=True,
+                hicache_storage_backend="file",
+            )
+        self.assertEqual(
+            resolution_result(args, "hicache_host_memory_mode"), "buffer_only"
+        )
+        self.assertEqual(resolution_result(args, "hicache_size"), 4)
+
     def test_buffer_only_accepts_both_tree_cores(self):
         for backend in ("python", "rust"):
             args = self._make_args(
