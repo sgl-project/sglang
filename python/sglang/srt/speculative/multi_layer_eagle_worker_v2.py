@@ -743,9 +743,11 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         next_draft_input = EagleDraftInput(
             topk_p=torch.cat(topk_p_list, dim=1),
             topk_index=torch.cat(topk_index_list, dim=1),
-            # Chain-style left the last step's hidden_states on the extend
-            # input; non-chain keeps the target hidden states.
-            hidden_states=extend_input.hidden_states,
+            # Never carry token-level target hidden states on the request-level
+            # next_draft_input: they pollute the spec_info shape ([num_tokens, H]
+            # vs [bs, H]) when filter_batch trims the batch. Matches
+            # _draft_extend_for_decode (which sets hidden_states=None).
+            hidden_states=None,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
@@ -1189,6 +1191,10 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                         iteration_ids=iteration_ids,
                     )
                 )
+            if not batch.return_hidden_states:
+                # Draft consumed them; drop the [num_tokens, H] target hidden
+                # states so the overlap result buffer does not pin them.
+                batch_output.logits_output.hidden_states = None
             return batch_output
         else:
             if batch.spec_info is None:
@@ -1223,6 +1229,8 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                     staged=staged,
                     iteration_ids=verify_input.iteration_ids,
                 )
+            if not batch.return_hidden_states:
+                batch_output.logits_output.hidden_states = None
             return batch_output
 
     def verify(self, batch: ScheduleBatch):
