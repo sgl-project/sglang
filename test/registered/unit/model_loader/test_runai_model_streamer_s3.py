@@ -207,6 +207,7 @@ class TestRunaiModelStreamerS3(CustomTestCase):
             model = Qwen3_5ForCausalLMMTP.__new__(Qwen3_5ForCausalLMMTP)
             torch.nn.Module.__init__(model)
             model.config = SimpleNamespace()
+            model.num_fused_shared_experts = 0
             model.model = torch.nn.Module()
             model.model.layers = torch.nn.ModuleList(
                 [torch.nn.Linear(2, 1, bias=False)]

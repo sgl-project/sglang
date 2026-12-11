@@ -141,7 +141,9 @@ Missing or invalid selection metadata, absent hooks, prefixed sources, indexed
 drafts, and empty selections keep the full file list.
 
 Distributed workers agree on the union of required shards when their original
-file lists match; otherwise each keeps its original list.
+file lists match; otherwise each keeps its original list. This coordination
+applies only to WORLD-distributed streaming. Stage-local draft loading and
+noncollective loading retain their existing independent streaming behavior.
 
 ## Limitations
 

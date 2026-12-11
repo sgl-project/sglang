@@ -1,12 +1,19 @@
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
-from torch import nn
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+from sglang.srt.mem_cache.platform_kv_cache_dtype import (
+    registered_kv_cache_storage_dtype,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import get_device_capability
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -19,42 +26,104 @@ TORCH_DTYPE_TO_KV_CACHE_STR = {
     torch.bfloat16: "bf16",
 }
 
+# Quantization recipes of the NPU DSA quantized indexer cache. Unlike the
+# quant_lightning_indexer (v2) FP8/MXFP8/FP4 quant modes, the INT8 recipe
+# runs the v1 npu_quant_lightning_indexer op, where the quantization is
+# implied by the INT8 key dtype (its quant_mode args stay 0).
+QUANT_MODE_TOKEN_INT8 = 0
 
-def allow_target_draft_different_cache_dtype(
-    *, is_dflash: bool, speculative_draft_attention_backend: Optional[str]
+_INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
+    "int8": QUANT_MODE_TOKEN_INT8,
+}
+
+
+# FA4 on SM90 reads an fp8 e4m3 KV cache with unquantized (fp16/bf16) Q, casting
+# K/V in-kernel, but only at these head dims (flash_attn.cute interface rejects others).
+FA4_SM90_FP8_KV_HEAD_DIMS = (256, 512)
+
+
+def current_device_index() -> int:
+    """The worker's own CUDA device, which set_device selected before KV cache and
+    attention backend init. get_device_capability() alone reads GPU 0, and with
+    --base-gpu-id that GPU can be a different architecture."""
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
+
+
+def fa4_casts_fp8_kv(
+    *,
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str,
+    use_mla: bool,
+    device_capability: tuple,
 ) -> bool:
-    """Whether fused draft KV may use a different dtype from the target.
+    """Whether FA4 reads this KV cache with unquantized Q, casting K/V in-kernel.
 
-    DFLASH-family FA4 drafts use their compute dtype for KV, even when the
-    target's KV is quantized. Their fused region has its own typed views.
+    SM90 fp8 e4m3 only (MXFP8 has its own block-scaled path). MHA only: absorbed
+    MLA passes qv, which that kernel path does not take. The kernel also needs a
+    head_dim in FA4_SM90_FP8_KV_HEAD_DIMS; callers check that against their layers.
     """
-    return is_dflash and speculative_draft_attention_backend == "fa4"
+    return (
+        device_capability[0] == 9
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_cache_dtype_str != "mxfp8"
+        and not use_mla
+    )
+
+
+def _fa4_draft_reads_kv_dtype(
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str,
+    draft_model_config: Optional["ModelConfig"],
+) -> bool:
+    """Whether an fa4 draft runner of this config can read this quantized KV cache."""
+    if _is_hip or draft_model_config is None:
+        return False
+    from sglang.srt.configs.model_config import AttentionArch
+
+    if getattr(draft_model_config, "head_dim", None) not in FA4_SM90_FP8_KV_HEAD_DIMS:
+        return False
+    is_mla = getattr(draft_model_config, "attention_arch", None) == AttentionArch.MLA
+    return fa4_casts_fp8_kv(
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype_str=kv_cache_dtype_str,
+        use_mla=is_mla,
+        device_capability=get_device_capability(current_device_index()),
+    )
+
+
+def mxfp8_kv_via_bf16(*, platform) -> bool:
+    """SM90 and SM120 lack the tcgen05 block-scaled operands of the FA4 MXFP8
+    path: prefill reads a BF16 copy of an MXFP8 cache, decode dequantizes inline."""
+    return platform.is_sm90 or platform.is_sm120
 
 
 def configure_kv_cache_dtype(
     *,
     server_args_kv_cache_dtype: str,
-    model: nn.Module | None,
+    quant_config: Optional["QuantizationConfig"],
     model_dtype: torch.dtype,
     is_draft_worker: bool,
     is_dflash: bool,
     speculative_draft_attention_backend: str,
     speculative_draft_kv_cache_dtype: Optional[str] = None,
-) -> tuple[Optional[str], torch.dtype]:
-    resolved_kv_cache_dtype: Optional[str] = None
+    model_config: Optional["ModelConfig"] = None,
+) -> tuple[str, torch.dtype]:
+    """(label, torch dtype) of a runner's KV cache; a pool in the compute
+    dtype is labelled "auto", which backends gate FP8 casts and descales on.
+
+    ``model_config`` is the runner's own model, which decides whether a draft
+    can keep an INT8 target's packed DSA record."""
     if is_draft_worker and speculative_draft_kv_cache_dtype is not None:
         server_args_kv_cache_dtype = speculative_draft_kv_cache_dtype
-        if server_args_kv_cache_dtype != "auto":
-            resolved_kv_cache_dtype = server_args_kv_cache_dtype
+    kv_cache_dtype_str = server_args_kv_cache_dtype
     if server_args_kv_cache_dtype == "auto":
-        quant_config = getattr(model, "quant_config", None)
         kv_cache_quant_algo = getattr(quant_config, "kv_cache_quant_algo", None)
         if (
             isinstance(kv_cache_quant_algo, str)
             and kv_cache_quant_algo.upper() == "FP8"
         ):
             kv_cache_dtype = fp8_dtype if _is_hip else torch.float8_e4m3fn
-            resolved_kv_cache_dtype = TORCH_DTYPE_TO_KV_CACHE_STR[kv_cache_dtype]
+            kv_cache_dtype_str = TORCH_DTYPE_TO_KV_CACHE_STR[kv_cache_dtype]
         else:
             kv_cache_dtype = model_dtype
     elif server_args_kv_cache_dtype == "fp8_e5m2":
@@ -73,6 +142,9 @@ def configure_kv_cache_dtype(
         kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
         kv_cache_dtype = torch.bfloat16
+    elif server_args_kv_cache_dtype == "int8":
+        # Startup checks and the NPU capability admit it for DSA on A2 only.
+        kv_cache_dtype = torch.int8
     elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
             kv_cache_dtype = torch.float4_e2m1fn_x2
@@ -86,16 +158,24 @@ def configure_kv_cache_dtype(
                 "torch.float4_e2m1fn_x2 support. Please use PyTorch 2.8.0+ "
                 "with CUDA 12.8+."
             )
+    elif (
+        storage_dtype := registered_kv_cache_storage_dtype(server_args_kv_cache_dtype)
+    ) is not None:
+        kv_cache_dtype = storage_dtype
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {server_args_kv_cache_dtype}.")
 
-    # DFLASH: fa4 draft attention can't read the target's fp8 KV (needs K.dtype == Q.dtype),
-    # so give the fa4 draft its own compute-dtype KV. fp8-capable backends keep the target dtype.
+    # DFLASH: fa4 draft attention needs K.dtype == Q.dtype except where FA4 casts the
+    # cache in-kernel (fa4_casts_fp8_kv, the predicate FlashAttentionBackend runs on),
+    # so elsewhere give the fa4 draft its own compute-dtype KV.
     if (
         is_draft_worker
         and is_dflash
         and speculative_draft_attention_backend == "fa4"
         and kv_cache_dtype != model_dtype
+        and not _fa4_draft_reads_kv_dtype(
+            kv_cache_dtype, kv_cache_dtype_str, model_config
+        )
     ):
         logger.info(
             "DFLASH fa4 draft: overriding KV cache dtype %s -> %s "
@@ -105,6 +185,71 @@ def configure_kv_cache_dtype(
         )
         kv_cache_dtype = model_dtype
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
-        resolved_kv_cache_dtype = "auto"
+        kv_cache_dtype_str = "auto"
 
-    return resolved_kv_cache_dtype, kv_cache_dtype
+    # INT8 only exists as the packed DSA record. A draft with any other layout
+    # would cast its K/V to INT8 without scales, so it gets its own
+    # compute-dtype KV.
+    if (
+        is_draft_worker
+        and kv_cache_dtype == torch.int8
+        and not draft_reads_packed_dsa_kv(
+            draft_model_config=model_config,
+            draft_attention_backend=speculative_draft_attention_backend,
+        )
+    ):
+        logger.info(
+            "Draft cannot read the target's packed INT8 DSA KV record: "
+            "overriding its KV cache dtype %s -> %s.",
+            kv_cache_dtype,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
+        kv_cache_dtype_str = "auto"
+
+    return kv_cache_dtype_str, kv_cache_dtype
+
+
+def draft_reads_packed_dsa_kv(
+    *,
+    draft_model_config: Optional["ModelConfig"],
+    draft_attention_backend: Optional[str],
+) -> bool:
+    """Whether a draft's own KV layout is the packed DSA record: a DSA draft
+    read by the Ascend backend's sparse attention. An unknown draft model is
+    taken as one that cannot read it."""
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    return (
+        draft_model_config is not None
+        and is_deepseek_dsa(draft_model_config.hf_config)
+        and draft_attention_backend in (None, "ascend")
+    )
+
+
+def resolve_indexer_quant_mode(
+    indexer_kv_cache_dtype: Optional[str],
+    main_kv_cache_dtype: torch.dtype,
+) -> Optional[int]:
+    """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
+    NPU DSA indexer cache.
+
+    None leaves the pool to select the default: an FP8 main KV uses an FP8
+    indexer, an INT8 main KV uses an INT8 indexer, and a BF16 main KV uses
+    an unquantized BF16 indexer. The explicit INT8 recipe requires a non-FP8
+    main KV; the FP8 main cache already stores the indexer quantized.
+    """
+    if indexer_kv_cache_dtype is None:
+        return None
+    quant_mode = _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE.get(indexer_kv_cache_dtype)
+    if quant_mode is None:
+        raise ValueError(
+            f"Unsupported indexer_kv_cache_dtype: {indexer_kv_cache_dtype}."
+        )
+    if main_kv_cache_dtype == torch.float8_e4m3fn:
+        raise ValueError(
+            f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires a "
+            "non-FP8 main KV cache (--kv-cache-dtype auto, bf16 or int8), "
+            f"got {main_kv_cache_dtype}."
+        )
+    return quant_mode

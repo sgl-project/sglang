@@ -2,10 +2,11 @@
 
 from dataclasses import dataclass
 
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
-)
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 IDEOGRAM4_PRESETS: dict[str, dict[str, object]] = {
     "V4_QUALITY_48": {
@@ -68,9 +69,22 @@ IDEOGRAM4_PRESETS: dict[str, dict[str, object]] = {
 }
 
 
+IDEOGRAM46_PRESETS = {
+    "V4_6_TURBO_12": {
+        "num_steps": 12,
+        "guidance_schedule": (1.0,) * 12,
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25,
+        "skip_unconditional": True,
+    }
+}
+
+
 @dataclass
 class Ideogram4SamplingParams(SamplingParams):
     data_type: DataType = DataType.IMAGE
+    presets = IDEOGRAM4_PRESETS
     prompt: str = " "
     negative_prompt: str = " "
     height: int = 1024
@@ -85,12 +99,12 @@ class Ideogram4SamplingParams(SamplingParams):
         return frozenset({"preset"})
 
     def __post_init__(self) -> None:
-        if self.preset not in IDEOGRAM4_PRESETS:
+        if self.preset not in self.presets:
             raise ValueError(
                 f"Unknown Ideogram 4 preset {self.preset!r}; "
-                f"expected one of {sorted(IDEOGRAM4_PRESETS)}"
+                f"expected one of {sorted(self.presets)}"
             )
-        preset_cfg = IDEOGRAM4_PRESETS[self.preset]
+        preset_cfg = self.presets[self.preset]
         preset_steps = int(preset_cfg["num_steps"])
         explicit_fields = getattr(self, "_explicit_fields", None)
         num_steps_is_explicit = (
@@ -119,6 +133,55 @@ class Ideogram4SamplingParams(SamplingParams):
         self.num_inference_steps = preset_steps
         self.guidance_scale = float(preset_cfg["guidance_schedule"][-1])
         super().__post_init__()
+
+    def _adjust_visual_fields(self, server_args, pipeline_config) -> None:
+        super()._adjust_visual_fields(server_args, pipeline_config)
+        self._align_resolution(pipeline_config)
+
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args) -> None:
+        # Warmup overwrites the dimensions after _adjust has run.
+        self._align_resolution(server_args.pipeline_config)
+
+    def _align_resolution(self, pipeline_config) -> None:
+        from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
+            Ideogram4PipelineConfig,
+        )
+
+        # Ideogram4TextEncodingStage._build_inputs rejects sizes off the patch grid.
+        if not isinstance(pipeline_config, Ideogram4PipelineConfig):
+            return
+        if not isinstance(self.width, int) or not isinstance(self.height, int):
+            return
+        if self.width <= 0 or self.height <= 0:
+            return
+        m = pipeline_config.patch_size * pipeline_config.ae_scale_factor
+        requested_size = (self.width, self.height)
+        self.width = max(m, self.width // m * m)
+        self.height = max(m, self.height // m * m)
+        if (self.width, self.height) != requested_size:
+            logger.warning(
+                "Ideogram 4 requires dimensions divisible by %s; adjusted requested "
+                "resolution from %sx%s to %sx%s",
+                m,
+                *requested_size,
+                self.width,
+                self.height,
+            )
+
+
+@dataclass
+class Ideogram46SamplingParams(Ideogram4SamplingParams):
+    presets = IDEOGRAM46_PRESETS
+    preset: str = "V4_6_TURBO_12"
+    snapback: bool = True
+
+    @classmethod
+    def image_request_extra_fields(cls):
+        return super().image_request_extra_fields() | {"snapback"}
+
+    def _align_resolution(self, pipeline_config):
+        if self.height is not None and self.width is not None:
+            pipeline_config.validate_canvas(self.width, self.height)
 
 
 @dataclass

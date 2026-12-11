@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 from collections.abc import Iterable
 from typing import Optional
 
@@ -11,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 
 import sglang.srt.managers.mm_utils as mm_utils
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
@@ -24,12 +26,12 @@ from sglang.srt.layers.muse_spark.muse_spark_navit import (
     get_navit_video_patch_count,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -37,8 +39,11 @@ from sglang.srt.multimodal.mm_utils import (
     _pad_mrope_vision_embeddings_for_tp_gather,
     get_dp_encoder_lb_assignment,
 )
-from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
-from sglang.srt.utils import add_prefix, is_cpu
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_disagg, get_forward, get_mm, get_parallel
+from sglang.srt.utils import is_cpu
+
+logger = logging.getLogger(__name__)
 
 
 def _run_dp_sharded_encode(
@@ -117,6 +122,29 @@ class _RMSNormWithoutScale(nn.Module):
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         return F.rms_norm(value, (value.shape[-1],), None, self.eps)
+
+
+def _sp_embed_rows(lm, ids: torch.Tensor) -> torch.Tensor:
+    """Embeddings with only this rank's SP rows filled (the SP body reads no others)."""
+    g = get_parallel().tp_group
+    r = -(-ids.shape[0] // g.world_size)
+    e, p = lm.embed_tokens, F.pad(ids, (0, r * g.world_size - ids.shape[0]), value=-1)
+    if (b := getattr(lm, "sp_buffers", None)) and (
+        x := b.push_embed(
+            p.long(),
+            e.weight,
+            e.shard_indices.org_vocab_start_index,
+            e.shard_indices.org_vocab_end_index,
+        )
+    ) is not None:
+        out = x.new_empty((p.shape[0], x.shape[1]))
+        out[g.rank_in_group * r :][:r] = lm.embed_norm(x)
+        return out[: ids.shape[0]]
+    partial = e._embed_local_shard(p)
+    out = partial.new_empty(partial.shape)
+    g.reduce_scatter_tensor(shard := out[g.rank_in_group * r :][:r], partial)
+    shard.copy_(lm.embed_norm(shard))
+    return out[: ids.shape[0]]
 
 
 class _NormalizedEmbedding(nn.Module):
@@ -262,6 +290,14 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 positions=positions,
             )
 
+        if (
+            input_embeds is None
+            and layernorm_sp.runs_sp(forward_batch.forward_mode, input_ids.shape[0])
+            and self.model.language_model.embed_tokens.tp_size > 1
+            and not is_in_full_prefill_graph()
+            and self.model.language_model.hopper_kernels
+        ):
+            input_embeds = _sp_embed_rows(self.model.language_model, input_ids)
         if input_embeds is None:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
@@ -284,9 +320,11 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         inputs = [
             value.to(device=parameter.device, dtype=parameter.dtype) for value in inputs
         ]
-        output, _ = self.model.vision_projection(
-            self.model.vision_adapter(self.model.vision_tower(inputs))
-        )
+        # Vision inputs are replicated token rows, independent of language-model SP.
+        with get_forward().scoped(sp_active=False):
+            output, _ = self.model.vision_projection(
+                self.model.vision_adapter(self.model.vision_tower(inputs))
+            )
         if self.perception_emb_norm is not None:
             output = self.perception_emb_norm(output)
         return output
@@ -418,6 +456,14 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         parameters = dict(self.named_parameters())
 
+        # The released Quark MXFP4 export also carries a second set of multimodal towers
+        # in the pre-release layout -- vision_model.* and modalities.* -- with different
+        # weights and no counterpart under model.vision_tower.* / model.audio_tower.*,
+        # which are complete on their own. Those strays are counted per root and left
+        # unread rather than force-fitted. The BF16 and NVFP4 releases do not ship them.
+        stray_roots = ("vision_model.", "modalities.")
+        stray = {}
+
         def text_weights():
             for name, weight in weights:
                 if name.startswith("model.language_model.") or name == "lm_head.weight":
@@ -432,6 +478,10 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                         "model.audio_tower.",
                     )
                 ):
+                    continue
+                if name.startswith(stray_roots) and name not in parameters:
+                    root = name.split(".", 2)[0] + "." + name.split(".", 2)[1]
+                    stray[root] = stray.get(root, 0) + 1
                     continue
                 if ".attn." in name:
                     for projection in ("q", "k", "v"):
@@ -469,6 +519,13 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 pass
         else:
             super().load_weights(text_weights())
+        if stray:
+            logger.warning(
+                "Skipped stray pre-release-layout tensors that no parameter claims "
+                "(%s); the checkpoint carries a second set of towers beside "
+                "model.vision_tower.* / model.audio_tower.*.",
+                ", ".join(f"{root}*={n}" for root, n in sorted(stray.items())),
+            )
 
 
 EntryClass = [MuseSparkForConditionalGeneration]

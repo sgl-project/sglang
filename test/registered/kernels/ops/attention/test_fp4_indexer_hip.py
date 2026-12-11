@@ -87,12 +87,13 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.deepseek_v4.common import (
     ceil_ue8m0_exp_ref,
     fp4_e2m1_code_ref,
+    make_legacy_context,
 )
 from sglang.test.kernels.deepseek_v4.fp4_index_k_reference import (
     read_fp4_index_k_split,
 )
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not (is_hip() and is_gfx95_supported()),
@@ -524,10 +525,7 @@ def test_fp4_fused_norm_rope_store_layout(num_tokens: int) -> None:
         torch.arange(1, num_tokens + 1, device=get_device(), dtype=torch.int64)
         * compress_ratio
     )
-    req_pool_indices = torch.arange(num_tokens, device=get_device(), dtype=torch.int64)
-    plan = CompressorDecodePlan.generate_legacy(
-        compress_ratio, req_pool_indices, seq_lens
-    )
+    plan = make_legacy_context(num_tokens, compress_ratio).make_decode_plan(seq_lens)
     loc = torch.arange(num_tokens, device=get_device(), dtype=torch.int64)
     rope_len = int(seq_lens.max().item()) + 1
     cos, sin, freqs_cis = _rope_tables(rope_len)
@@ -1227,9 +1225,9 @@ def _selected_slots(page_indices: torch.Tensor) -> list[list[int]]:
 
 
 # ---------------------------------------------------------------------------
-# DeepSeek-V4 C4 decode / DSpark target-verify on the row-group kernel
-# (SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP): the backend builds a row-group decode
-# workspace for both modes and the indexer scores verify rows as decode rows.
+# DeepSeek-V4 C4 decode / DSpark target-verify on the row-group kernel: the
+# backend builds a row-group decode workspace for both modes and the indexer
+# scores verify rows as decode rows.
 # ---------------------------------------------------------------------------
 
 _C4_RATIO = 4
