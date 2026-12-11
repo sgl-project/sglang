@@ -649,6 +649,45 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   }
   assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
   assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
+  for (const checkpoint of ["dev46", "dev46fp8", "dev46nf4"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const pro = resolve(ideogram, { hw: "rtxpro6000", checkpoint, mode });
+      assert.equal(pro.verified, true);
+      assert.deepEqual(pro.builder.errors, []);
+      if (checkpoint === "dev46") {
+        assert.ok(!pro.flags.some((flag) => flag.startsWith("--component-residency")));
+      } else {
+        assert.ok(pro.flags.includes("--component-residency all=resident"));
+        assert.ok(!pro.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+      }
+    }
+  }
+  for (const quantization of ["mxfp8", "nvfp4"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const q = resolve(ideogram, { hw: "rtxpro6000", checkpoint: "dev46", quantization, mode });
+      assert.equal(q.verified, true);
+      assert.deepEqual(q.builder.errors, []);
+      assert.ok(q.flags.includes(`--quantization ${quantization}`));
+      assert.ok(q.flags.includes("--component-residency all=resident"));
+    }
+  }
+  for (const overrides of [
+    { checkpoint: "dev46", quantization: "native" },
+    { checkpoint: "dev46", quantization: "mxfp8" },
+    { checkpoint: "dev46fp8" },
+  ]) {
+    for (const mode of ["t2i", "edit"]) {
+      const tp2 = resolve(ideogram, { hw: "rtxpro6000", gpus_per_node: 2, mode, ...overrides });
+      assert.equal(tp2.verified, true);
+      assert.deepEqual(tp2.builder.errors, []);
+      assert.ok(tp2.flags.includes("--num-gpus 2"));
+      assert.ok(tp2.flags.includes("--tp-size 2"));
+      assert.ok(tp2.flags.includes("--component-residency all=resident"));
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtxpro6000", gpus_per_node: 2, checkpoint: "dev46", quantization: "nvfp4" }).builder.errors.length);
+  assert.ok(resolve(ideogram, { hw: "rtxpro6000", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
+  assert.equal(resolve(ideogram, { hw: "rtxpro6000", checkpoint: "nf4" }).verified, false);
   assert.ok(
     resolve(ideogram, {
       hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",

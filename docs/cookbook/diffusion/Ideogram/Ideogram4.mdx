@@ -208,6 +208,67 @@ For FP8 `TP=2`, replace the model ID with `ideogram-ai/Ideogram-4.6-dev-fp8` and
 - **2048×2048 single-GPU headroom**: all three single-RTX 5090 recipes above also clear 2048×2048 generation (BF16: 28.76 s at 29.70 GiB peak reserved across 2048×2048 requests, FP8: 28.15 s at 29.84 GiB, NF4: 28.57 s at 28.84 GiB). Moving to 2× RTX 5090 `TP=2` cuts 2048×2048 latency to 19.57 s (BF16) and 18.61 s (FP8) while dropping BF16 host offloading.
 - **PCIe topology tradeoff**: on non-NVLink PCIe RTX 5090 pairs, `--tp-size 2` speeds up both 1024×1024 (~1.4×) and 2048×2048 (~1.5×) generation. `--ulysses-degree 2` keeps the 18.56 GB DiT replicated on each GPU, retains text-encoder offloading, and pays heavy PCIe all-to-all overhead, making it slower than a single card.
 
+#### RTX PRO 6000 Blackwell (96 GB) recipes and latency
+
+On a single 96 GB NVIDIA RTX PRO 6000 Blackwell Server Edition, `--performance-mode auto` automatically keeps all Ideogram 4.6 dev components GPU-resident with zero host offloading (including BF16 at 36.48 GiB reserved and default cached FP8 at 46.41 GiB reserved), leaving ample VRAM headroom through 2048×2048. Select **RTX PRO 6000** and a **4.6 dev** checkpoint in the deployment picker above, or launch directly:
+
+- **BF16** (fastest lossless single-card recipe; `--performance-mode auto` automatically disables offloading on 96 GB GPUs):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --port 30010
+```
+
+- **FP8** (matches BF16 steady-state speed with the default FP8 dequantization cache enabled; set `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` to cut 1024×1024 peak reserved VRAM from 46.41 GiB to 20.50 GiB):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev-fp8 \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --component-residency all=resident \
+  --port 30010
+```
+
+- **BF16 + online MXFP8 / NVFP4** (opt-in approximate Blackwell fast paths; all components stay GPU-resident through 2048×2048 with zero allocator retries):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --quantization mxfp8 \
+  --component-residency all=resident \
+  --port 30010
+```
+
+Replace `--quantization mxfp8` with `--quantization nvfp4` for the fastest single-card approximate path (1.53 s T2I / 2.25 s 2-image edit / 10.88 s at 2048×2048).
+
+Measured warm HTTP latencies on a single 96 GB RTX PRO 6000 Blackwell under the same 12-step `V4_6_TURBO_12` protocol (median of three timed 1024×1024 requests, single timed 1536×1024 request, and mean of two timed 2048×2048 requests after warmup; PyTorch 2.14.1+cu130, Transformers 5.19.0, FlashInfer 0.7.4, bitsandbytes 0.50.2, default `torch_sdpa` attention):
+
+| Checkpoint / mode (1× RTX PRO 6000) | 1024×1024 T2I | 1024×1024 2-image edit | 1536×1024 T2I | 2048×2048 T2I | Peak reserved / allocated (1024²) | Peak reserved / allocated (2048²) | Settings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| BF16 | 3.08 s | 4.23 s | 4.90 s | 17.01 s | 36.48 / 34.13 GiB | 50.12 / 41.27 GiB | `--performance-mode auto` (auto all-resident) |
+| FP8 (cached, default) | 3.10 s | 4.24 s | 4.87 s | 16.94 s | 46.41 / 34.13 GiB | 60.05 / 41.27 GiB | `all=resident` |
+| FP8 (uncached) | 3.28 s | 4.43 s | 5.08 s | 17.10 s | 20.50 / 19.00 GiB | 34.89 / 26.14 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` |
+| NF4 | 3.28 s | 4.42 s | 5.07 s | 17.13 s | 15.46 / 12.93 GiB | 29.10 / 20.07 GiB | `all=resident` |
+| FP8 (approximate W8A8) | 2.12 s | 3.02 s | — | — | 21.43 / 19.00 GiB | — | `all=resident`, `DEQUANT_CACHE=0`, `ENABLE_W8A8=1` |
+| BF16 (online MXFP8) | 2.07 s | 2.96 s | 3.43 s | 12.86 s | 28.12 / 25.74 GiB | 41.76 / 32.88 GiB | `--quantization mxfp8`, `all=resident` |
+| BF16 (online NVFP4) | 1.53 s | 2.25 s | 2.60 s | 10.88 s | 25.10 / 22.79 GiB | 38.74 / 29.93 GiB | `--quantization nvfp4`, `all=resident` |
+
+- **Attention and exact mode**: explicit `--attention-backend fa` matched default `torch_sdpa` in BF16 steady-state latency (3.10 s T2I / 4.23 s edit) while adding ~6 s of startup overhead. Passing `"quality": "exact"` ran 1024×1024 BF16 T2I in 3.54 s with bit-exact reference arithmetic.
+- **FP8 cache and online quantization fidelity**: `fp8` cached and uncached outputs matched pixel for pixel (T2I SSIM 0.9024, edit SSIM 0.9991 vs BF16). Online `mxfp8` (T2I SSIM 0.8829, edit SSIM 0.9999 / 49.05 dB vs BF16) and `nvfp4` (T2I SSIM 0.8304, edit SSIM 0.9998 / 44.70 dB vs BF16) both completed 1024×1024, 1536×1024, and 2048×2048 all-resident with zero allocator retries.
+- **Two-GPU PCIe (`SYS`) scaling**: on two cross-NUMA PCIe-connected RTX PRO 6000 GPUs (no NVLink), `--tp-size 2` primarily accelerates 2048×2048 generation (~1.20×) and lowers per-GPU VRAM, whereas 1024×1024 latency is already best served by one GPU per replica:
+
+| 2× RTX PRO 6000 layout (PCIe `SYS`) | 1024×1024 T2I | 1024×1024 2-image edit | 1536×1024 T2I | 2048×2048 T2I | Peak reserved per GPU (1024 / 2048) | Settings |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| BF16 TP=2 | 3.11 s | 4.19 s | 4.63 s | 14.15 s | 21.49 / 35.13 GiB | `--tp-size 2`, `all=resident` |
+| FP8 (cached) TP=2 | 3.07 s | 4.25 s | 4.83 s | 14.13 s | 26.03 / 39.67 GiB | `--tp-size 2`, `all=resident` |
+| BF16 MXFP8 TP=2 | 2.55 s | 3.51 s | 3.99 s | 12.13 s | 17.23 / 30.87 GiB | `--tp-size 2`, `--quantization mxfp8`, `all=resident` |
+
 #### Optional Magic Prompt
 
 The image server accepts plain text and prewritten structured captions. To have it rewrite natural-language requests, serve Qwen3-VL-8B-Instruct with the trained Magic Prompt adapter on an OpenAI-compatible endpoint. The adapter covers the vision tower as well as the language model. The generator repositories contain the adapter and LM head. The standalone prompt-enhancer repository packages the captioning stage for modular workflows. See the [official server setup](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md#faster-magic-prompt-on-a-separate-server).

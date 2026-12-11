@@ -16,19 +16,24 @@ export const config = (() => {
       s.hw === "rtx5090" &&
       ((s.checkpoint === "dev46" && quant === "native") || s.checkpoint === "dev46fp8") &&
       Number(s.gpus_per_node) === 2;
+    const isTwoGpuPro6000 =
+      s.hw === "rtxpro6000" &&
+      ((s.checkpoint === "dev46" && ["native", "mxfp8"].includes(quant)) || s.checkpoint === "dev46fp8") &&
+      Number(s.gpus_per_node) === 2;
+    const isTwoGpu = isTwoGpu5090 || isTwoGpuPro6000;
     const flags = [
       "--model-path " + modelOf(s),
       ...(s.hw === "xeon"
         ? ["--port {{PORT}}"]
-        : isTwoGpu5090
+        : isTwoGpu
           ? ["--num-gpus 2", "--tp-size 2", "--performance-mode auto", "--port {{PORT}}"]
           : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
     ];
     if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
       flags.splice(flags.length - 1, 0, "--dit-layerwise-offload");
     }
-    let gpus = isTwoGpu5090 ? 2 : 1;
-    let t = { tp_size: isTwoGpu5090 ? 2 : 1, ulysses_degree: 1, ring_degree: 1 };
+    let gpus = isTwoGpu ? 2 : 1;
+    let t = { tp_size: isTwoGpu ? 2 : 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
     const warnings = [];
     const errors = [];
@@ -63,12 +68,21 @@ export const config = (() => {
       } else {
         flags.push("--component-residency all=resident");
       }
+    } else if (s.hw === "rtxpro6000" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)) {
+      if (s.checkpoint === "dev46" && quant !== "native") {
+        flags.push("--quantization " + quant);
+        flags.push("--component-residency all=resident");
+      } else if (isTwoGpuPro6000 || s.checkpoint !== "dev46") {
+        flags.push("--component-residency all=resident");
+      }
     } else if (s.checkpoint === "dev46" && quant !== "native") {
       flags.push("--quantization " + quant);
     }
     if (s.checkpoint === "dev46" && quant !== "native") {
-      if (!["rtx5090", "b200"].includes(s.hw))
-        errors.push("Online " + quant.toUpperCase() + " quantization requires a Blackwell GPU (RTX 5090 or B200).");
+      if (!["rtxpro6000", "rtx5090", "b200"].includes(s.hw))
+        errors.push(
+          "Online " + quant.toUpperCase() + " quantization requires a Blackwell GPU (RTX PRO 6000, RTX 5090, or B200).",
+        );
       warnings.push(
         "Online " +
           quant.toUpperCase() +
@@ -101,10 +115,11 @@ export const config = (() => {
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "h200", "b200", "rtx5090", "xeon", "arc_b"],
+    supportedHardware: ["cuda", "h200", "b200", "rtxpro6000", "rtx5090", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
+      { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96 GB", vendor: "blackwell" },
       { id: "rtx5090", label: "RTX 5090", vram: "32 GB", vendor: "nvidia" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
@@ -147,7 +162,7 @@ export const config = (() => {
         title: "Online quantization",
         scope: "serve",
         default: "native",
-        showWhen: (s) => s.checkpoint === "dev46" && ["rtx5090", "b200"].includes(s.hw),
+        showWhen: (s) => s.checkpoint === "dev46" && ["rtxpro6000", "rtx5090", "b200"].includes(s.hw),
         description:
           "Native BF16 preserves release precision. Online MXFP8 and NVFP4 quantize the DiT on Blackwell at load time for faster inference; outputs are approximate. Restart to change.",
         options: [
@@ -155,12 +170,12 @@ export const config = (() => {
           {
             id: "mxfp8",
             label: "MXFP8 DiT (Blackwell)",
-            showWhen: (s) => s.checkpoint === "dev46" && ["rtx5090", "b200"].includes(s.hw),
+            showWhen: (s) => s.checkpoint === "dev46" && ["rtxpro6000", "rtx5090", "b200"].includes(s.hw),
           },
           {
             id: "nvfp4",
             label: "NVFP4 DiT (Blackwell)",
-            showWhen: (s) => s.checkpoint === "dev46" && ["rtx5090", "b200"].includes(s.hw),
+            showWhen: (s) => s.checkpoint === "dev46" && ["rtxpro6000", "rtx5090", "b200"].includes(s.hw),
           },
         ],
       },
@@ -175,9 +190,12 @@ export const config = (() => {
             max: 2,
             disabledWhen: (s) =>
               !(
-                s.hw === "rtx5090" &&
-                ((s.checkpoint === "dev46" && (s.quantization || "native") === "native") ||
-                  s.checkpoint === "dev46fp8")
+                (s.hw === "rtx5090" &&
+                  ((s.checkpoint === "dev46" && (s.quantization || "native") === "native") ||
+                    s.checkpoint === "dev46fp8")) ||
+                (s.hw === "rtxpro6000" &&
+                  ((s.checkpoint === "dev46" && ["native", "mxfp8"].includes(s.quantization || "native")) ||
+                    s.checkpoint === "dev46fp8"))
               ),
             disabledValue: 1,
           },
@@ -200,6 +218,18 @@ export const config = (() => {
             ["t2i", "edit"].map((mode) => ({
               ...defaults, hw: "rtx5090", gpus_per_node: 2, tp_size: 2, checkpoint, mode,
               id: "rtx5090-2gpu-" + checkpoint + "-" + mode, default: false,
+            })),
+          ),
+          ...["dev46", "dev46fp8", "dev46nf4"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtxpro6000", checkpoint, mode, id: "rtxpro6000-" + checkpoint + "-" + mode,
+              default: checkpoint === "dev46" && mode === "t2i",
+            })),
+          ),
+          ...["dev46", "dev46fp8"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtxpro6000", gpus_per_node: 2, tp_size: 2, checkpoint, mode,
+              id: "rtxpro6000-2gpu-" + checkpoint + "-" + mode, default: false,
             })),
           ),
         ],
@@ -232,7 +262,7 @@ export const config = (() => {
         const verified =
           errors.length === 0 &&
           ((["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint)) ||
-            (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
+            (["rtx5090", "rtxpro6000"].includes(s.hw) && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");
