@@ -155,9 +155,9 @@ jobs:
           # deep_gemm imports torch before loading _C.so, so torch must preload the
           # libcudart the cu134 wheel links. Pin the torch the wheel was built against.
           python3 -m pip install "torch==${TORCH_VER}" --index-url "https://download.pytorch.org/whl/${CU_TAG}" --force-reinstall
-          # sgl-deep-ep's own torch pin must match TORCH_VER (0.1.3.post1 pins torch==2.15.0),
+          # sgl-deep-ep's own torch pin must match TORCH_VER (0.1.3.post2 pins torch==2.15.0),
           # or pip replaces the cu134 torch above.
-          python3 -m pip install numpy "tilelang==0.1.9" "apache-tvm-ffi==0.1.11" "tile-kernels==1.0.0" "sgl-deep-ep==0.1.3.post1"
+          python3 -m pip install numpy "tilelang==0.1.9" "apache-tvm-ffi==0.1.11" "tile-kernels==1.0.0" "sgl-deep-ep==0.1.3.post2"
           # --force-reinstall: a base image may already carry this exact version,
           # in which case pip skips the wheel and the job tests a stale _C.so.
           python3 -m pip install dist/*.whl --force-reinstall --no-deps

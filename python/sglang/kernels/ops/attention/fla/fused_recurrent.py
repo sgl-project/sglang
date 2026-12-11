@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
-from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
 from sglang.srt.utils import is_cuda
 
 
@@ -518,6 +518,21 @@ def fused_recurrent_kda_packed_decode_kernel(
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+def _kda_packed_decode_value_tile(initial_state: torch.Tensor) -> int:
+    """V rows each program of the packed KDA decode updates."""
+    # With an FP32 state on SM90 and SM10x, 8-row tiles launch 4x the programs
+    # of BV = 32 and take 8-40% less kernel time on H20 and 1-25% on B300 at
+    # 8-64 heads, batch 1-256. Output and state are bit-identical to BV = 32.
+    # BF16 states keep BV = 32; not measured.
+    if (
+        is_cuda()
+        and initial_state.dtype == torch.float32
+        and torch.cuda.get_device_capability(initial_state.device)[0] in (9, 10)
+    ):
+        return 8
+    return 32
+
+
 def fused_recurrent_kda_packed_decode(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -698,7 +713,7 @@ def fused_recurrent_kda_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), _kda_packed_decode_value_tile(initial_state))
     num_stages = 3
     num_warps = 1
 
@@ -1182,7 +1197,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
     @staticmethod
-    @input_guard
+    @input_guard(keep_strides=("initial_state_source",))
     def forward(
         ctx,
         q: torch.Tensor,
@@ -1278,6 +1293,21 @@ def fused_recurrent_gated_delta_rule_update(
         assert scale > 0, "scale must be positive"
     if beta is None:
         beta = torch.ones_like(q[..., 0])
+    if initial_state_source is not None and not has_packed_slots(initial_state_source):
+        if not disable_state_update:
+            raise ValueError(
+                "initial_state_source is updated in place, so each slot's state "
+                f"must be contiguous; got shape {tuple(initial_state_source.shape)} "
+                f"with strides {initial_state_source.stride()}."
+            )
+        initial_state_source = initial_state_source.contiguous()
+    if (
+        intermediate_states_buffer is not None
+        and not intermediate_states_buffer.is_contiguous()
+    ):
+        raise ValueError(
+            "intermediate_states_buffer is written in place and must be contiguous."
+        )
     o = FusedRecurrentUpdateFunction.apply(
         q,
         k,

@@ -17,7 +17,7 @@ use super::generate_hook::{
     GenerateFrameHook, GenerateFrameInfo, GenerateFrameKeys, GenerateHook, GenerateTerminal,
 };
 use super::pre_generate::HeldGeneration;
-use super::request_headers::apply_header_overrides;
+use super::request_headers::{apply_header_overrides, prefill_received_ts};
 use crate::api_server::core::flat_top_logprobs::{self, FrameKeys, TopLogprobKeys};
 use crate::api_server::core::{
     CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
@@ -30,7 +30,7 @@ use crate::message::ids::Rid;
 use crate::message::request::GenerationPolicy;
 use crate::message::request::{FlatTopLogprobs, GenerateRequest, into_requests};
 use crate::message::response::{CustomizedInfo, RequestStats};
-use crate::message::wire::{ClientMaxNewTokens, merge_preferred_sampling};
+use crate::message::wire::{ClientMaxNewTokens, clear_remaining_context, merge_preferred_sampling};
 use crate::utils::{
     environ,
     response::{error_response, error_value, sse_error_response, sse_response},
@@ -654,6 +654,7 @@ async fn generate(
     State(state): State<Arc<AppState>>,
     start: Option<Extension<crate::RequestStart>>,
     held: Option<Extension<HeldGeneration>>,
+    ext: Option<Extension<crate::GenerateExt>>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
@@ -685,6 +686,13 @@ async fn generate(
         Err((code, message, stream)) => return native_error(code, &message, stream),
     };
     let stream = payloads.first().is_some_and(|request| request.stream);
+    if is_batch && ext.is_some() {
+        // A layer's per-request data names no item; inserting it on a batch
+        // is the layer's bug, not the client's.
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        tracing::error!(error = %message, "rejected request");
+        return native_error(StatusCode::INTERNAL_SERVER_ERROR, message, stream);
+    }
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
     // equivalent boundary: into_requests() has normalized the body, while prefetch
@@ -699,6 +707,7 @@ async fn generate(
             .into_iter()
             .next()
             .expect("into_requests yields >=1 payload");
+        payload.ext = ext.map(|Extension(ext)| ext);
         let held = held
             .and_then(|Extension(held)| held.take())
             .map(|held| held.claim(&mut payload));
@@ -837,13 +846,15 @@ fn decode_body(
         // handler runs).
         Err(rejection) => return Err((StatusCode::BAD_REQUEST, rejection.body_text(), false)),
     };
-    let overrides = if state.server_args.enable_request_header_overrides {
-        match apply_header_overrides(&mut body, headers) {
-            Ok(applied) => Some(applied),
+    let (overrides, prefill_received_ts) = if state.server_args.enable_request_header_overrides {
+        match apply_header_overrides(&mut body, headers)
+            .and_then(|applied| Ok((Some(applied), prefill_received_ts(headers)?)))
+        {
+            Ok(read) => read,
             Err(error) => return Err((StatusCode::BAD_REQUEST, error, false)),
         }
     } else {
-        None
+        (None, None)
     };
     let client_sampling_params = state
         .generate_hook
@@ -859,7 +870,10 @@ fn decode_body(
         snapshot: state.core.snapshot_body(&body, Some(raw_body), headers),
         started_at,
     };
-    let (payloads, is_batch) = generate_requests(state, body)?;
+    let (mut payloads, is_batch) = generate_requests(state, body)?;
+    for payload in &mut payloads {
+        payload.prefill_received_ts = prefill_received_ts;
+    }
     Ok(DecodedBody {
         payloads,
         is_batch,
@@ -923,20 +937,24 @@ pub(super) fn generate_requests(
     let sampling_logprobs_mode = body.get("sampling_logprobs_mode").cloned();
     let bidir_prefix_len = body.get("bidir_prefix_len").cloned();
     let flat_top_logprobs = flat_top_logprobs_of(&body);
+    let refused = crate::message::request::check_refused_body_fields(&body);
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
-    let body: api::GenerateRequest = match serde_json::from_value(body) {
+    let mut body: api::GenerateRequest = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => return Err((StatusCode::BAD_REQUEST, error.to_string(), false)),
     };
+    clear_remaining_context(body.sampling_params.as_mut(), &client_max_new_tokens);
     let stream = body.stream.unwrap_or(false);
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
     // Request normalization only returns validation failures.
-    let (mut requests, is_batch) = into_requests(body, &state.generation_policy).map_err(|e| {
-        tracing::warn!(error = %e, "rejected request");
-        (StatusCode::BAD_REQUEST, e.to_string(), stream)
-    })?;
+    let (mut requests, is_batch) = refused
+        .and_then(|()| into_requests(body, &state.generation_policy))
+        .map_err(|e| {
+            tracing::warn!(error = %e, "rejected request");
+            (StatusCode::BAD_REQUEST, e.to_string(), stream)
+        })?;
     // Python refuses a mode without `return_sampling_mask=true`, and
     // `into_requests` refused the mask.
     let batch = is_batch.then_some(requests.len());
@@ -1346,7 +1364,8 @@ fn json_response(status: StatusCode, json: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::request::RequestKind;
+    use crate::message::buffers::{BufferData, BufferStore};
+    use crate::message::request::{REFUSED_BODY_FIELDS, RequestKind};
     use crate::message::response::{ChunkEvent, ResponseItem};
     use crate::tokenizer_manager::wiring::TmEvent;
     use crate::utils::error::Error;
@@ -1648,9 +1667,14 @@ mod tests {
         assert!(intake_rx.try_recv().is_err());
     }
 
+    /// A layer's [`crate::GenerateExt`]: the msgpack map `{"k": true}`.
+    const TEST_EXT: &[u8] = b"\x81\xa1k\xc3";
+
     /// Also: an HTTP layer's [`crate::RequestStart`] starts the request's
-    /// timing, so `e2e_latency` covers the layer's work too.
-    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool) {
+    /// timing, so `e2e_latency` covers the layer's work too; with `ext`, its
+    /// [`crate::GenerateExt`] reaches the request and leaves as the `ext`
+    /// buffer, which a request without one does not carry.
+    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool, ext: bool) {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
         let core = crate::api_server::handlers::CoreHandle::new(
@@ -1683,15 +1707,25 @@ mod tests {
 
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
-            let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+            let TmEvent::Intake {
+                mut request,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
             else {
                 panic!("HTTP generation must enter through core intake");
             };
             assert!(admission.try_accept());
-            let RequestKind::Generate(generate) = &request.kind else {
+            let RequestKind::Generate(generate) = &mut request.kind else {
                 panic!("/generate must submit a generation request");
             };
             assert_eq!(generate.input_ids.as_deref(), Some([1, 2].as_slice()));
+            let buffers = generate.take_buffers();
+            let ext_bytes = match crate::message::buffers::find(&buffers, "ext").map(|b| &b.store) {
+                Some(BufferStore::Inline(BufferData::U8(bytes))) => Some(bytes.clone()),
+                None => None,
+                Some(store) => panic!("ext must be inline bytes: {store:?}"),
+            };
+            assert_eq!(ext_bytes.as_deref(), ext.then_some(TEST_EXT));
             let rid = request.rid.clone();
             if stream {
                 request
@@ -1724,13 +1758,17 @@ mod tests {
         });
 
         let layer_work = Duration::from_secs(5);
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri("/generate")
             .header("content-type", "application/json")
             .extension(crate::RequestStart(
                 Instant::now().checked_sub(layer_work).unwrap(),
-            ))
+            ));
+        if ext {
+            request = request.extension(crate::GenerateExt(TEST_EXT.to_vec()));
+        }
+        let request = request
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "rid": client_rid,
@@ -1787,14 +1825,14 @@ mod tests {
 
     #[tokio::test]
     async fn unary_http_generate_round_trips_through_frontend_handle() {
-        assert_native_http_rid_echo("client-rid", false).await;
+        assert_native_http_rid_echo("client-rid", false, true).await;
     }
 
     #[tokio::test]
     async fn long_rids_round_trip_through_unary_and_streaming_http() {
         for client_rid in ["x".repeat(200), "é".repeat(128)] {
             for stream in [false, true] {
-                assert_native_http_rid_echo(&client_rid, stream).await;
+                assert_native_http_rid_echo(&client_rid, stream, false).await;
             }
         }
     }
@@ -1999,6 +2037,13 @@ mod tests {
             openai_chat: None,
         });
         let app = routes().with_state(state.clone());
+        // Each field Python acts on outside the schema, set.
+        let refused_fields = REFUSED_BODY_FIELDS.map(|field| {
+            (
+                serde_json::json!({"text": "hi", field: true}),
+                format!("{field} is not supported by the Rust server"),
+            )
+        });
         for (body, message) in [
             (
                 serde_json::json!({"text": "hi", "input_ids": [1]}),
@@ -2028,7 +2073,19 @@ mod tests {
                 }),
                 "return_sampling_mask is not supported by the Rust server",
             ),
-        ] {
+            (
+                serde_json::json!({"text": ["a", "b"], "token_indices_to_pool": [null, [0]]}),
+                "token_indices_to_pool is not supported by the Rust server",
+            ),
+            (
+                serde_json::json!({"text": "hi", "watermark": {"enabled": true}}),
+                "watermark is not supported by the Rust server",
+            ),
+        ]
+        .map(|(body, message)| (body, message.to_owned()))
+        .into_iter()
+        .chain(refused_fields)
+        {
             for stream in [false, true] {
                 let mut body = body.clone();
                 body["stream"] = stream.into();
@@ -2069,16 +2126,65 @@ mod tests {
                 }
                 let rejections = logs.rejections();
                 assert!(
-                    matches!(rejections.as_slice(), [line] if line.contains("WARN") && line.contains(message)),
+                    matches!(rejections.as_slice(), [line] if line.contains("WARN") && line.contains(&message)),
                     "{rejections:?}"
                 );
             }
         }
-        // A mode Python reads as unset passes.
+        // A layer's GenerateExt is for one request: on a batch it is the
+        // server's error, logged as one.
+        let logs = crate::utils::logging::capture_logs();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .extension(crate::GenerateExt(TEST_EXT.to_vec()))
+            .body(Body::from(r#"{"text": ["a", "b"]}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        assert_eq!(
+            parse(std::str::from_utf8(&bytes).unwrap())["error"]["message"],
+            message
+        );
+        let rejections = logs.rejections();
+        assert!(
+            matches!(rejections.as_slice(), [line] if line.contains("ERROR") && line.contains(message)),
+            "{rejections:?}"
+        );
+        // A mode or field Python reads as unset passes, as do the fields
+        // Python acts on only under a flag Rust-server mode refuses at startup,
+        // and `mm_content_hashes`, which only verify the media.
+        let unset_fields = REFUSED_BODY_FIELDS.iter().flat_map(|field| {
+            [
+                serde_json::json!(null),
+                serde_json::json!(false),
+                serde_json::json!(""),
+                serde_json::json!({"enabled": false}),
+                serde_json::json!([null, false, {"enabled": false}]),
+            ]
+            .map(|value| serde_json::json!({"text": "hi", *field: value}))
+        });
         for body in [
             serde_json::json!({"text": "hi", "sampling_logprobs_mode": null}),
             serde_json::json!({"text": ["a", "b"], "sampling_logprobs_mode": [null, null, "support"]}),
-        ] {
+            serde_json::json!({
+                "text": "hi",
+                "lora_id": "x",
+                "return_routed_experts": true,
+                "routed_experts_start_len": 1,
+                "return_indexer_topk": true,
+                "multi_item_delimiter_indices": [1],
+                "mm_content_hashes": [["sha256:0"]],
+            }),
+        ]
+        .into_iter()
+        .chain(unset_fields)
+        {
             assert!(generate_requests(&state, body.clone()).is_ok(), "{body}");
         }
         // A body the schema refuses is refused as such first, unlogged, as
@@ -2244,6 +2350,32 @@ mod tests {
         assert!(
             worst < Duration::from_millis(200),
             "the ticker stalled {worst:?}"
+        );
+    }
+
+    /// `use_remaining_context` reads as an explicit null past the preferred value,
+    /// object by object; a limit the client sent still wins.
+    #[tokio::test]
+    async fn use_remaining_context_reads_as_an_explicit_null() {
+        use crate::message::config::{PreferredSamplingParams, ServerArgs};
+        let server_args = ServerArgs {
+            preferred_sampling_params: Some(PreferredSamplingParams(
+                serde_json::json!({"max_new_tokens": 4096}),
+            )),
+            ..Default::default()
+        };
+        let body = serde_json::json!({
+            "input_ids": [[1], [2], [3]],
+            "sampling_params": [
+                {"use_remaining_context": true},
+                {"use_remaining_context": true, "max_new_tokens": 8},
+                {"use_remaining_context": false},
+            ],
+        });
+        let submitted = submitted_max_new_tokens(server_args, body, 3).await;
+        assert_eq!(
+            submitted,
+            vec![(None, true), (Some(8), false), (Some(4096), true)]
         );
     }
 
