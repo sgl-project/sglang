@@ -229,14 +229,65 @@ def enable_mm_routing_labels() -> None:
     MM_ROUTING_LABELS.enabled = True
 
 
+def is_mm_routing_labels_enabled() -> bool:
+    return MM_ROUTING_LABELS.enabled
+
+
+def req_mm_routing_spans(
+    req, max_len: Optional[int] = None
+) -> tuple[tuple[int, int, str], ...]:
+    """Occurrence-scoped routing spans for ``req`` when Dynamo KV events are on."""
+    if not MM_ROUTING_LABELS.enabled or req.multimodal_inputs is None:
+        return ()
+    return mm_routing_spans_from_items(req.multimodal_inputs.mm_items, max_len)
+
+
+def mm_routing_spans_from_items(
+    mm_items, max_len: Optional[int] = None
+) -> tuple[tuple[int, int, str], ...]:
+    """Occurrence-scoped half-open ``(start, end, label)`` spans for one prompt."""
+    if not mm_items:
+        return ()
+    spans = []
+    for item in mm_items:
+        label = getattr(item, "routing_label", None)
+        offsets = getattr(item, "offsets", None)
+        if not label or not offsets:
+            continue
+        for start, end in offsets:
+            span_end = end + 1 if max_len is None else min(end + 1, max_len)
+            if start < span_end:
+                spans.append((start, span_end, label))
+    if not spans:
+        return ()
+    spans.sort()
+    return tuple(spans)
+
+
+def slice_mm_routing_spans(
+    spans: tuple[tuple[int, int, str], ...], start: int, stop: int
+) -> tuple[tuple[int, int, str], ...]:
+    """Project occurrence spans onto ``[start, stop)`` with 0-based coordinates."""
+    if not spans or start >= stop:
+        return ()
+    result = []
+    for span_start, span_end, label in spans:
+        if span_end <= start:
+            continue
+        if span_start >= stop:
+            break
+        result.append(
+            (max(span_start, start) - start, min(span_end, stop) - start, label)
+        )
+    return tuple(result)
+
+
 def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
     """Attach caller routing labels to processed items, per media type.
 
-    Each type's inputs fill that type's placeholders in order, so the k-th
-    image item is the k-th image input however images and videos interleave
-    in the prompt. A type whose item count differs from its labels, such as
-    an unsplit bundle, stays unlabeled and its tokens are reported without
-    spans.
+    Each type's inputs fill that type's placeholders in order. Items split
+    from the same input share a label. If the number of media inputs represented
+    by the items differs from the label count, that type stays unlabeled.
     """
     if not labels_by_modality or not mm_items:
         return
@@ -247,19 +298,24 @@ def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
         if isinstance(item, MultimodalDataItem):
             items_by_modality.setdefault(item.modality.name.lower(), []).append(item)
     for modality, labels in labels_by_modality.items():
-        items = items_by_modality.get(modality, [])
-        if len(items) != len(labels):
+        groups = {}
+        for item in items_by_modality.get(modality, []):
+            index = item.routing_group_index
+            # An ungrouped item represents a separate media input.
+            groups.setdefault(object() if index is None else index, []).append(item)
+        if len(groups) != len(labels):
             logger.warning(
-                "mm_routing_labels has %d %s labels for %d %s items; "
+                "mm_routing_labels has %d %s labels for %d %s media groups; "
                 "leaving those items unlabeled.",
                 len(labels),
                 modality,
-                len(items),
+                len(groups),
                 modality,
             )
             continue
-        for item, label in zip(items, labels):
-            item.routing_label = label or None
+        for group, label in zip(groups.values(), labels):
+            for item in group:
+                item.routing_label = label or None
 
 
 def register_mm_routing_labels(mm_items) -> None:
@@ -267,13 +323,26 @@ def register_mm_routing_labels(mm_items) -> None:
         return
     for item in mm_items or ():
         label = item.routing_label
-        if label:
+        # Split slices can be shared across different media inputs, so a global
+        # pad_value -> label entry would mislabel later occurrences; those are
+        # resolved from the occurrence's spans on RadixKey instead.
+        if label and item.routing_group_index is None:
             MM_ROUTING_LABELS.register(item.padding_values(), label)
 
 
-def mm_routing_spans(token_ids, block_size: int, num_blocks: int):
+def mm_routing_spans(
+    token_ids,
+    block_size: int,
+    num_blocks: int,
+    *,
+    occurrence_spans: tuple[tuple[int, int, str], ...] = (),
+):
     """Per-block [start, length, label] runs of labeled multimodal tokens."""
-    if not MM_ROUTING_LABELS or block_size <= 0 or not token_ids:
+    if (
+        (not MM_ROUTING_LABELS and not occurrence_spans)
+        or block_size <= 0
+        or not token_ids
+    ):
         return None
     if isinstance(token_ids[0], tuple):
         return None  # bigram (Eagle) keys are not labeled
@@ -284,17 +353,33 @@ def mm_routing_spans(token_ids, block_size: int, num_blocks: int):
         return None
     per_block = []
     any_span = False
+    span_index = 0
+    num_occurrence_spans = len(occurrence_spans)
     for block_index in range(num_blocks):
-        block = token_ids[block_index * block_size : (block_index + 1) * block_size]
+        block_start = block_index * block_size
+        block = token_ids[block_start : block_start + block_size]
         spans = []
         per_block.append(spans)
         if not block or max(block) < MM_PAD_SHIFT_VALUE:
             continue
         run_start, run_label = 0, None
         for position, token in enumerate(block):
-            label = (
-                MM_ROUTING_LABELS.get(token) if token >= MM_PAD_SHIFT_VALUE else None
-            )
+            if token >= MM_PAD_SHIFT_VALUE:
+                global_pos = block_start + position
+                while (
+                    span_index < num_occurrence_spans
+                    and occurrence_spans[span_index][1] <= global_pos
+                ):
+                    span_index += 1
+                if (
+                    span_index < num_occurrence_spans
+                    and occurrence_spans[span_index][0] <= global_pos
+                ):
+                    label = occurrence_spans[span_index][2]
+                else:
+                    label = MM_ROUTING_LABELS.get(token)
+            else:
+                label = None
             if label != run_label:
                 if run_label is not None:
                     spans.append((run_start, position - run_start, run_label))
@@ -471,6 +556,7 @@ class KVCacheEventRecorder:
         logical_len = len(node.key)
         is_bigram = node.key.is_bigram
         raw = node.key.token_ids
+        node_routing_spans = getattr(node.key, "mm_routing_spans", ())
         for start in range(0, logical_len, self.page_size):
             end = min(start + self.page_size, logical_len)
             if end <= start:
@@ -485,6 +571,11 @@ class KVCacheEventRecorder:
                 hash_str_to_int64(event_hash_values[page_index]),
                 namespace_seed=namespace_seed,
             )
+            page_occurrence_spans = (
+                slice_mm_routing_spans(node_routing_spans, start, end)
+                if routing_spans and not is_bigram and node_routing_spans
+                else ()
+            )
 
             yield BlockStored(
                 block_hashes=[block_hash],
@@ -498,7 +589,12 @@ class KVCacheEventRecorder:
                 session_id=session_id,
                 lora_name=lora_name,
                 mm_routing_spans=(
-                    mm_routing_spans(page_tokens, len(page_tokens), 1)
+                    mm_routing_spans(
+                        page_tokens,
+                        len(page_tokens),
+                        1,
+                        occurrence_spans=page_occurrence_spans,
+                    )
                     if routing_spans and not is_bigram
                     else None
                 ),

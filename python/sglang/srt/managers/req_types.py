@@ -147,6 +147,8 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    # Request-local group shared by items split from one media input.
+    routing_group_index: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -863,15 +865,34 @@ class MultimodalInputs:
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets
 
-        # args needed to be merged
-        optional_args = [
-            "mm_items",
-            "image_pad_len",
-        ]
-        for arg in optional_args:
-            self_arg = getattr(self, arg, None)
-            if self_arg is not None:
-                setattr(self, arg, self_arg + getattr(other, arg))
+        # Rebase turn-local routing_group_index on appended items so media split
+        # in later turns never merges with earlier turns' groups in Session._cuts_media.
+        if self.mm_items is not None and other.mm_items is not None:
+            group_offset = (
+                max(
+                    (
+                        item.routing_group_index
+                        for item in self.mm_items
+                        if item.routing_group_index is not None
+                    ),
+                    default=-1,
+                )
+                + 1
+            )
+            other_items = [
+                (
+                    msgspec.structs.replace(
+                        item,
+                        routing_group_index=item.routing_group_index + group_offset,
+                    )
+                    if group_offset and item.routing_group_index is not None
+                    else item
+                )
+                for item in other.mm_items
+            ]
+            self.mm_items = self.mm_items + other_items
+        if self.image_pad_len is not None and other.image_pad_len is not None:
+            self.image_pad_len = self.image_pad_len + other.image_pad_len
 
         mrope_positions = self.mrope_positions
         if mrope_positions is not None:

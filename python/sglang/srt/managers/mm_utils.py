@@ -5,6 +5,7 @@ Multi-modality utils
 import copy
 import hashlib
 import logging
+import math
 import mmap
 import os
 import sys
@@ -360,6 +361,16 @@ def _fill_mm_placeholder_token_ids(
             input_ids.masked_fill_(mask.view(input_ids.shape), token_id)
 
 
+def _item_overlaps_chunk(
+    item: MultimodalDataItem, chunk_start: int, chunk_end: int
+) -> bool:
+    if not item.offsets:
+        return True
+    if chunk_end <= chunk_start:
+        return False
+    return any(start < chunk_end and end >= chunk_start for start, end in item.offsets)
+
+
 def _sorted_pad_values_tensor(
     items: List[MultimodalDataItem], device: torch.device
 ) -> torch.Tensor:
@@ -375,17 +386,36 @@ def _sorted_pad_values_tensor(
 
 
 def _fill_mm_placeholder_token_ids_from_pad_values(
-    input_ids: torch.Tensor, mm_inputs_list: List[MultimodalInputs]
+    input_ids: torch.Tensor,
+    mm_inputs_list: List[MultimodalInputs],
+    extend_prefix_lens: Optional[List[int]] = None,
+    extend_seq_lens: Optional[List[int]] = None,
 ) -> None:
-    items = [
-        item
-        for mm_inputs in mm_inputs_list
-        for item in mm_inputs.mm_items
-        if item is not None
-    ]
     modalities, masks = [], []
     for modality in Modality.all():
-        modality_items = [item for item in items if item.is_modality(modality=modality)]
+        modality_items = []
+        for i, mm_inputs in enumerate(mm_inputs_list):
+            mm_items = [
+                item
+                for item in mm_inputs.mm_items
+                if item is not None and item.is_modality(modality=modality)
+            ]
+            if not mm_items:
+                continue
+            if extend_prefix_lens is not None and extend_seq_lens is not None:
+                if i >= len(extend_prefix_lens):
+                    continue
+                chunk_start = extend_prefix_lens[i]
+                chunk_end = chunk_start + (
+                    extend_seq_lens[i] if i < len(extend_seq_lens) else 0
+                )
+                modality_items.extend(
+                    item
+                    for item in mm_items
+                    if _item_overlaps_chunk(item, chunk_start, chunk_end)
+                )
+            else:
+                modality_items.extend(mm_items)
         if modality_items:
             pad_values = _sorted_pad_values_tensor(
                 items=modality_items, device=input_ids.device
@@ -429,21 +459,39 @@ def embed_mm_inputs(
     if mm_inputs_list is None:
         return None
 
-    # 1. Calculate the multimodal data which exists in input_ids, with the help of pad_values
-    # we assume that multimodal data are represented with its pad_values in input_ids
-    item_flatten_list = []
-    for mm_inputs in mm_inputs_list:
-        item_flatten_list += [item for item in mm_inputs.mm_items if item is not None]
-
     # deepstack_embeddings: per-modality
     modalities, embeddings, masks, deepstack_embeddings = [], [], [], []
 
-    # 2. Get multimodal embedding separately
-    # Try get mm embedding if any
+    # 1. Get multimodal embedding separately, limiting pad-value lookup tables
+    # to items whose spans overlap this prefill chunk.
     for modality in Modality.all():
-        items = [
-            item for item in item_flatten_list if item.is_modality(modality=modality)
-        ]
+        items = []
+        overlapping_items = []
+        items_size = [0]
+        items_offsets = []
+        for i, mm_inputs in enumerate(mm_inputs_list):
+            mm_items = [
+                item
+                for item in mm_inputs.mm_items
+                if item is not None and item.is_modality(modality=modality)
+            ]
+            items.extend(mm_items)
+            items_size.append(len(items))
+            items_offsets.append(
+                flatten_nested_list([item.offsets for item in mm_items])
+            )
+            if mm_items and i < len(extend_prefix_lens):
+                chunk_start = extend_prefix_lens[i]
+                chunk_end = chunk_start + (
+                    extend_seq_lens[i] if i < len(extend_seq_lens) else 0
+                )
+                overlapping_items.extend(
+                    item
+                    for item in mm_items
+                    if _item_overlaps_chunk(item, chunk_start, chunk_end)
+                )
+        if not items:
+            continue
         embedder = (
             None
             if data_embedding_func_mapping is None
@@ -453,49 +501,37 @@ def embed_mm_inputs(
             # "image", "video", etc
             modality_id = modality.name.lower()
             embedder = getattr(multimodal_model, f"get_{modality_id}_feature", None)
-        if len(items) != 0:
-            assert embedder is not None, f"no embedding method found for {modality}"
-            placeholder_tensor = _sorted_pad_values_tensor(
-                items=items, device=input_ids.device
-            )
-            # calculate per request items length offset
-            items_size = [0]
-            items_offsets = []
-            for mm_inputs in mm_inputs_list:
-                mm_items = [
-                    item
-                    for item in mm_inputs.mm_items
-                    if item.is_modality(modality=modality)
-                ]
-                items_size.append(items_size[-1] + len(mm_items))
-                items_offsets.append(
-                    flatten_nested_list([item.offsets for item in mm_items])
-                )
+        assert embedder is not None, f"no embedding method found for {modality}"
+        if not overlapping_items:
+            continue
+        placeholder_tensor = _sorted_pad_values_tensor(
+            items=overlapping_items, device=input_ids.device
+        )
 
-            # TODO(esarafian): when EVS prunes tokens this returns a new
-            # input_ids, so forward_batch.input_ids keeps the pad values there
-            # and per-layer embeddings still differ from HF.
-            embedding, mask, input_ids = get_embedding_and_mask(
-                data_embedding_func=embedder,
-                embedding_items=items,
-                placeholder_tensor=placeholder_tensor,
-                input_ids=input_ids,
-                items_size=items_size,
-                prefix_length=extend_prefix_lens,
-                extend_length=extend_seq_lens,
-                items_offset_list=items_offsets,
-            )
+        # TODO(esarafian): when EVS prunes tokens this returns a new
+        # input_ids, so forward_batch.input_ids keeps the pad values there
+        # and per-layer embeddings still differ from HF.
+        embedding, mask, input_ids = get_embedding_and_mask(
+            data_embedding_func=embedder,
+            embedding_items=items,
+            placeholder_tensor=placeholder_tensor,
+            input_ids=input_ids,
+            items_size=items_size,
+            prefix_length=extend_prefix_lens,
+            extend_length=extend_seq_lens,
+            items_offset_list=items_offsets,
+        )
 
-            if use_deepstack.get(modality, None) and embedding is not None:
-                embedding, deepstack_embedding = (
-                    multimodal_model.separate_deepstack_embeds(embedding)
-                )
-                deepstack_embeddings += [deepstack_embedding]
-            else:
-                deepstack_embeddings += [None]
-            modalities += [modality]
-            embeddings += [embedding]
-            masks += [mask]
+        if use_deepstack.get(modality, None) and embedding is not None:
+            embedding, deepstack_embedding = multimodal_model.separate_deepstack_embeds(
+                embedding
+            )
+            deepstack_embeddings += [deepstack_embedding]
+        else:
+            deepstack_embeddings += [None]
+        modalities += [modality]
+        embeddings += [embedding]
+        masks += [mask]
 
     # 3. Get input embeddings
     # Models may read input_ids after this routine (e.g. per-layer N-gram
@@ -799,6 +835,26 @@ def prepare_mm_inputs(
             input_embeds = forward_batch.input_embeds
     else:
         if is_mm_extend:
+            prefix_lens_cpu = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+            seq_lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            extend_prefix_lens = (
+                [
+                    prefix_len
+                    for i, prefix_len in enumerate(prefix_lens_cpu)
+                    if forward_batch.mm_inputs[i] is not None
+                ]
+                if prefix_lens_cpu is not None
+                else None
+            )
+            extend_seq_lens = (
+                [
+                    seq_len
+                    for i, seq_len in enumerate(seq_lens_cpu)
+                    if forward_batch.mm_inputs[i] is not None
+                ]
+                if seq_lens_cpu is not None
+                else None
+            )
             _fill_mm_placeholder_token_ids_from_pad_values(
                 input_ids=input_ids,
                 mm_inputs_list=[
@@ -806,6 +862,8 @@ def prepare_mm_inputs(
                     for mm_input in forward_batch.mm_inputs
                     if mm_input is not None
                 ],
+                extend_prefix_lens=extend_prefix_lens,
+                extend_seq_lens=extend_seq_lens,
             )
         input_embeds = None
     return input_embeds
@@ -871,7 +929,7 @@ def tensor_hash(tensor_list) -> int:
 
 
 def _identity_data(value):
-    if isinstance(value, ShmPointerMMData):
+    if isinstance(value, (ShmPointerMMData, ShmTensorViewMMData)):
         # Reading must not consume the handle needed by the encoder later.
         return value.tensor
     if isinstance(value, CudaIpcTensorTransportProxy):
@@ -1445,8 +1503,11 @@ class ShmPointerMMData:
     def close_and_unlink(self) -> None:
         """Release this rank's view and unlink the shared feature segment."""
         handle = self._shm_handle
+        if handle is None and getattr(self, "_unlinked", False):
+            return
         self._shm_handle = None
         self.tensor = None
+        self._unlinked = True
         if handle is None and shared_memory._USE_POSIX:
             # shm_unlink needs no new descriptor, including after a receiver
             # failed to open the segment at its file-descriptor limit.
@@ -1501,6 +1562,58 @@ class ShmPointerMMData:
             self.tensor = None
             self._shm_handle.close()
             self._shm_handle = None
+
+
+class ShmTensorViewMMData:
+    """Slice view into a shared ShmPointerMMData segment.
+
+    Lets many slices that share one backing CPU tensor (e.g., split video
+    temporal slices) travel in a single SHM segment and open one descriptor
+    per receiving rank. Not msgpack-faithful, so wrap_pickle_fields pickles
+    all views in one Pickler stream and preserves shared pointer identity.
+    """
+
+    __slots__ = ("pointer", "element_offset", "shape", "dtype", "precomputed_hash")
+
+    def __init__(
+        self,
+        pointer: ShmPointerMMData,
+        element_offset: int,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        precomputed_hash: Optional[int] = None,
+    ):
+        self.pointer = pointer
+        self.element_offset = element_offset
+        self.shape = shape
+        self.dtype = dtype
+        self.precomputed_hash = precomputed_hash
+
+    def _slice(self, base: torch.Tensor) -> torch.Tensor:
+        numel = math.prod(self.shape)
+        return base[self.element_offset : self.element_offset + numel].reshape(
+            self.shape
+        )
+
+    @property
+    def tensor(self) -> Optional[torch.Tensor]:
+        base = self.pointer.tensor
+        return None if base is None else self._slice(base)
+
+    def materialize(
+        self, materialized: Optional[dict[int, torch.Tensor]] = None
+    ) -> torch.Tensor:
+        if materialized is None:
+            return self._slice(self.pointer.materialize())
+        key = id(self.pointer)
+        base = materialized.get(key)
+        if base is None:
+            base = self.pointer.materialize()
+            materialized[key] = base
+        return self._slice(base)
+
+    def close_and_unlink(self) -> None:
+        self.pointer.close_and_unlink()
 
 
 def _get_is_default_transport():
@@ -1660,6 +1773,84 @@ def _wrap_model_specific_data(item, pending_handles: Optional[list] = None) -> N
         item.model_specific_data = wrapped
 
 
+def _wrap_shared_cpu_features(
+    items: List[MultimodalDataItem],
+    inline_memo: dict,
+    pending_handles: Optional[list] = None,
+) -> set[tuple[int, str]]:
+    """Pack multiple contiguous CPU views sharing one storage into one SHM segment."""
+    groups: dict[
+        tuple[int, torch.dtype],
+        tuple[object, list[tuple[MultimodalDataItem, str, torch.Tensor]]],
+    ] = {}
+    for item in items:
+        for attr in ("feature", "precomputed_embeddings"):
+            tensor = getattr(item, attr)
+            if (
+                type(tensor) is torch.Tensor
+                and tensor.is_cpu
+                and tensor.layout == torch.strided
+                and tensor.is_contiguous()
+                and tensor.numel() > 0
+            ):
+                storage = tensor.untyped_storage()
+                key = (storage.data_ptr(), tensor.dtype)
+                entry = groups.get(key)
+                if entry is None:
+                    groups[key] = (storage, [(item, attr, tensor)])
+                else:
+                    entry[1].append((item, attr, tensor))
+
+    handled: set[tuple[int, str]] = set()
+    for (_ptr, dtype), (storage, entries) in groups.items():
+        if len(entries) < 2:
+            continue
+        min_offset = min(tensor.storage_offset() for _, _, tensor in entries)
+        max_offset = max(
+            tensor.storage_offset() + tensor.numel() for _, _, tensor in entries
+        )
+        total_numel = sum(tensor.numel() for _, _, tensor in entries)
+        # Skip sparse views that would copy more than separate segments.
+        if max_offset - min_offset > total_numel:
+            continue
+        packed = torch.empty(0, dtype=dtype).set_(
+            storage, min_offset, (max_offset - min_offset,), (1,)
+        )
+        try:
+            pointer = ShmPointerMMData(packed)
+            if pending_handles is not None:
+                try:
+                    pending_handles.append(pointer)
+                except BaseException:
+                    pointer.close_and_unlink()
+                    raise
+        except OSError as e:
+            print_warning_once(
+                f"Failed to allocate shared memory for multimodal feature transport "
+                f"({e}); falling back to inline transport. "
+                f"Consider increasing /dev/shm size."
+            )
+            for item, attr, tensor in entries:
+                setattr(item, attr, _compact_inline_tensors(tensor, inline_memo))
+                handled.add((id(item), attr))
+            continue
+
+        for item, attr, tensor in entries:
+            setattr(
+                item,
+                attr,
+                ShmTensorViewMMData(
+                    pointer=pointer,
+                    element_offset=tensor.storage_offset() - min_offset,
+                    shape=tensor.shape,
+                    dtype=tensor.dtype,
+                    precomputed_hash=item.hash,
+                ),
+            )
+            handled.add((id(item), attr))
+    return handled
+
+
 def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
     """
     Wrap multimodal features in SHM pointers, or compact inline CPU storage.
@@ -1668,6 +1859,15 @@ def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
 
     if obj.mm_inputs:
         inline_memo = {}
+        handled = (
+            _wrap_shared_cpu_features(
+                obj.mm_inputs.mm_items,
+                inline_memo,
+                pending_handles=pending_handles,
+            )
+            if use_shm
+            else set()
+        )
         wrap_model_data = (
             use_shm
             and obj.mm_inputs.shm_model_specific_data
@@ -1675,7 +1875,7 @@ def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
         )
         for item in obj.mm_inputs.mm_items:
             item_hash = item.hash
-            if item.feature is not None:
+            if item.feature is not None and (id(item), "feature") not in handled:
                 item.feature = (
                     _wrap_tensor_or_list(
                         item.feature,
@@ -1685,7 +1885,10 @@ def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
                     if use_shm
                     else _compact_inline_tensors(item.feature, inline_memo)
                 )
-            if item.precomputed_embeddings is not None:
+            if (
+                item.precomputed_embeddings is not None
+                and (id(item), "precomputed_embeddings") not in handled
+            ):
                 item.precomputed_embeddings = (
                     _wrap_tensor_or_list(
                         item.precomputed_embeddings,
@@ -1709,10 +1912,10 @@ def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
 
 def _feature_has_shm(feat) -> bool:
     """Check whether a single feature (tensor, ShmPointer, or list) contains ShmPointerMMData."""
-    if isinstance(feat, ShmPointerMMData):
+    if isinstance(feat, (ShmPointerMMData, ShmTensorViewMMData)):
         return True
     if isinstance(feat, (list, tuple)):
-        return any(isinstance(t, ShmPointerMMData) for t in feat)
+        return any(isinstance(t, (ShmPointerMMData, ShmTensorViewMMData)) for t in feat)
     return False
 
 
@@ -1737,13 +1940,21 @@ def has_shm_features(recv_reqs):
     return False
 
 
-def _discard_tensor_or_list(value) -> None:
-    if isinstance(value, ShmPointerMMData):
-        value.close_and_unlink()
+def _discard_tensor_or_list(value, released: set[int]) -> None:
+    if isinstance(value, ShmTensorViewMMData):
+        pointer = value.pointer
+        key = id(pointer)
+        if key not in released:
+            released.add(key)
+            pointer.close_and_unlink()
+    elif isinstance(value, ShmPointerMMData):
+        key = id(value)
+        if key not in released:
+            released.add(key)
+            value.close_and_unlink()
     elif isinstance(value, (list, tuple)):
         for tensor in value:
-            if isinstance(tensor, ShmPointerMMData):
-                tensor.close_and_unlink()
+            _discard_tensor_or_list(tensor, released)
 
 
 def discard_shm_features(obj) -> None:
@@ -1758,13 +1969,14 @@ def discard_shm_features(obj) -> None:
         return
     if isinstance(obj.mm_inputs, MultimodalProcessorOutput):
         obj.mm_inputs = unwrap_object_fields_from_pickle(obj.mm_inputs)
+    released: set[int] = set()
     for item in obj.mm_inputs.mm_items:
-        _discard_tensor_or_list(item.feature)
-        _discard_tensor_or_list(item.precomputed_embeddings)
+        _discard_tensor_or_list(item.feature, released)
+        _discard_tensor_or_list(item.precomputed_embeddings, released)
         # Rejecting a request must release its crop segments too, or each one
         # leaks a multi-megabyte /dev/shm allocation.
         for _key, value in _model_specific_shm_values(item):
-            value.close_and_unlink()
+            _discard_tensor_or_list(value, released)
 
 
 def strip_mm_features_for_pp_relay(reqs: List) -> List:
@@ -1786,25 +1998,121 @@ def _strip_mm_features(req):
     if not isinstance(req.mm_inputs, MultimodalProcessorOutput):
         return req
     items = req.mm_inputs.mm_items
-    if not any(item.hash is not None and item.feature is not None for item in items):
+    inline_memo = {}
+    changed = False
+    stripped_items = []
+    for item in items:
+        if item.hash is not None:
+            if item.feature is not None:
+                stripped_items.append(msgspec.structs.replace(item, feature=None))
+                changed = True
+            else:
+                stripped_items.append(item)
+        else:
+            # An unhashed item keeps its feature so the next stage can hash it;
+            # compact oversized CPU views so pickle does not resend the whole
+            # shared backing storage once per slice.
+            feature = _compact_inline_tensors(item.feature, inline_memo)
+            precomputed = _compact_inline_tensors(
+                item.precomputed_embeddings, inline_memo
+            )
+            if (
+                feature is not item.feature
+                or precomputed is not item.precomputed_embeddings
+            ):
+                stripped_items.append(
+                    msgspec.structs.replace(
+                        item, feature=feature, precomputed_embeddings=precomputed
+                    )
+                )
+                changed = True
+            else:
+                stripped_items.append(item)
+    if not changed:
         return req
-    # An unhashed item keeps its feature: the next stage hashes it to derive the pad value.
-    stripped_items = [
-        msgspec.structs.replace(item, feature=None) if item.hash is not None else item
-        for item in items
-    ]
     stripped_mm_inputs = msgspec.structs.replace(req.mm_inputs, mm_items=stripped_items)
     return msgspec.structs.replace(req, mm_inputs=stripped_mm_inputs)
 
 
-def _unwrap_tensor_or_list(value):
+class _LocalTpBroadcastTensor:
+    """Placeholder for a CPU tensor already unwrapped locally on every TP rank."""
+
+
+_LOCAL_TP_BROADCAST_TENSOR = _LocalTpBroadcastTensor()
+
+
+def prepare_mm_inputs_for_tp_broadcast(
+    mm_inputs: MultimodalInputs,
+    orig_local_tensors: Optional[List[Tuple[object, object]]] = None,
+) -> MultimodalInputs:
+    """Strip locally-identical CPU tensors and compact remaining views before
+    ``broadcast_object_list`` so split-video slices sharing one backing storage
+    never suffer O(N^2) pickle amplification across TP ranks.
+    """
+    if not isinstance(mm_inputs, MultimodalInputs):
+        return mm_inputs
+    inline_memo = {}
+    wire_items = []
+    for index, item in enumerate(mm_inputs.mm_items):
+        orig_feat, orig_pre = (
+            orig_local_tensors[index]
+            if orig_local_tensors is not None and index < len(orig_local_tensors)
+            else (None, None)
+        )
+        wire_item = copy.copy(item)
+        if (
+            item.feature is orig_feat
+            and type(orig_feat) is torch.Tensor
+            and orig_feat.is_cpu
+        ):
+            wire_item.feature = _LOCAL_TP_BROADCAST_TENSOR
+        else:
+            wire_item.feature = _compact_inline_tensors(item.feature, inline_memo)
+        if (
+            item.precomputed_embeddings is orig_pre
+            and type(orig_pre) is torch.Tensor
+            and orig_pre.is_cpu
+        ):
+            wire_item.precomputed_embeddings = _LOCAL_TP_BROADCAST_TENSOR
+        else:
+            wire_item.precomputed_embeddings = _compact_inline_tensors(
+                item.precomputed_embeddings, inline_memo
+            )
+        wire_item.model_specific_data = _compact_inline_tensors(
+            item.model_specific_data, inline_memo
+        )
+        wire_items.append(wire_item)
+    wire_inputs = copy.copy(mm_inputs)
+    wire_inputs.mm_items = wire_items
+    return wire_inputs
+
+
+def restore_mm_inputs_after_tp_broadcast(
+    mm_inputs: MultimodalInputs, raw_mm_inputs: object
+) -> None:
+    """Reattach local CPU tensors stripped by ``prepare_mm_inputs_for_tp_broadcast``."""
+    if not isinstance(mm_inputs, MultimodalInputs) or not isinstance(
+        raw_mm_inputs, MultimodalProcessorOutput
+    ):
+        return
+    local_items = [item for item in raw_mm_inputs.mm_items if item.is_valid()]
+    for item, local_item in zip(mm_inputs.mm_items, local_items):
+        if isinstance(item.feature, _LocalTpBroadcastTensor):
+            item.feature = local_item.feature
+        if isinstance(item.precomputed_embeddings, _LocalTpBroadcastTensor):
+            item.precomputed_embeddings = local_item.precomputed_embeddings
+
+
+def _unwrap_tensor_or_list(
+    value, materialized: Optional[dict[int, torch.Tensor]] = None
+):
     """Restore ShmPointerMMData wrappers back into standard torch.Tensors."""
+    if isinstance(value, ShmTensorViewMMData):
+        return value.materialize(materialized)
     if isinstance(value, ShmPointerMMData):
         return value.materialize()
     elif isinstance(value, (list, tuple)):
-        unwrapped = [
-            t.materialize() if isinstance(t, ShmPointerMMData) else t for t in value
-        ]
+        unwrapped = [_unwrap_tensor_or_list(t, materialized) for t in value]
         return type(value)(unwrapped) if isinstance(value, tuple) else unwrapped
     return value
 
@@ -1825,12 +2133,13 @@ def unwrap_shm_features(obj):
     if isinstance(
         obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
     ) and isinstance(obj.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
+        materialized: dict[int, torch.Tensor] = {}
         for item in obj.mm_inputs.mm_items:
             if item.feature is not None:
-                item.feature = _unwrap_tensor_or_list(item.feature)
+                item.feature = _unwrap_tensor_or_list(item.feature, materialized)
             if item.precomputed_embeddings is not None:
                 item.precomputed_embeddings = _unwrap_tensor_or_list(
-                    item.precomputed_embeddings
+                    item.precomputed_embeddings, materialized
                 )
             # Fresh dict, for the same copy.copy aliasing reason as the wrap.
             unwrapped = None

@@ -52,7 +52,13 @@ from sglang.srt.mem_cache.cpp_utils.native_hash import (
     get_native_hash,
     get_native_media_hash,
 )
-from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
+from sglang.srt.mem_cache.events import (
+    KVCacheEventRecorder,
+    LoRANameTable,
+    is_mm_routing_labels_enabled,
+    mm_routing_spans_from_items,
+    slice_mm_routing_spans,
+)
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
@@ -78,6 +84,7 @@ class RadixKey:
         "is_bigram",
         "limit",
         "media_identity",
+        "mm_routing_spans",
     )
 
     def __init__(
@@ -89,6 +96,7 @@ class RadixKey:
         cache_salt: Optional[str] = None,
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
         media_identity: Optional[MediaPrefixIdentity] = None,
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ):
         # token ids sequence (raw ints in both modes)
         self.token_ids = token_ids
@@ -108,6 +116,8 @@ class RadixKey:
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
         self.media_identity = media_identity or EMPTY_MEDIA_PREFIX
+        # Occurrence-scoped routing spans: event metadata only, never cache identity.
+        self.mm_routing_spans = mm_routing_spans
 
     @classmethod
     def from_req(
@@ -120,6 +130,16 @@ class RadixKey:
     ) -> RadixKey:
         if is_mm_page_proof_namespace(req.cache_salt):
             token_ids = req.cache_key_token_ids(token_ids)
+        routing_spans = (
+            mm_routing_spans_from_items(
+                req.multimodal_inputs.mm_items,
+                len(token_ids) if limit is None else min(limit, len(token_ids)),
+            )
+            if not is_bigram
+            and is_mm_routing_labels_enabled()
+            and req.multimodal_inputs is not None
+            else ()
+        )
         # Avoid keyword dispatch on the request-key hot path.
         return cls(
             token_ids,
@@ -129,6 +149,7 @@ class RadixKey:
             req.cache_salt,
             req._user_cache_salt,
             req.media_prefix_identity,
+            routing_spans,
         )
 
     def _raw_len(self) -> int:
@@ -195,6 +216,7 @@ class RadixKey:
             cache_salt=self.cache_salt,
             media_identity=self.media_identity.slice(start, stop),
             request_cache_salt=self.request_cache_salt,
+            mm_routing_spans=slice_mm_routing_spans(self.mm_routing_spans, start, stop),
         )
 
     def __repr__(self) -> str:

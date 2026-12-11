@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.events import slice_mm_routing_spans
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -153,6 +154,7 @@ class _StagedPrefetch(msgspec.Struct):
     operation_id: int
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
     request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
+    mm_routing_spans: tuple[tuple[int, int, str], ...] = ()
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
@@ -362,6 +364,9 @@ class BufferModePipeline:
         self._prefetch_prefix_ctx: dict[
             CacheRequestHandle,
             tuple[list[int], Optional[str], Optional[str], MediaPrefixIdentity],
+        ] = {}
+        self._prefetch_routing_spans: dict[
+            CacheRequestHandle, tuple[tuple[int, int, str], ...]
         ] = {}
         self.staged_prefetches: dict[CacheRequestHandle, _StagedPrefetch] = {}
         self.ongoing_buffer_load_back: dict[int, _OngoingBufferLoadBack] = {}
@@ -1563,6 +1568,7 @@ class BufferModePipeline:
         extra_key: Optional[str] = None,
         cache_salt: Optional[str] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> None:
         """Record the device-matched prefix (and its tree-key namespace) at
         prefetch enqueue; consumed at staging commit to build the full-span
@@ -1573,9 +1579,18 @@ class BufferModePipeline:
             cache_salt,
             media_identity,
         )
+        routing_spans_map = getattr(self, "_prefetch_routing_spans", None)
+        if routing_spans_map is not None:
+            if mm_routing_spans:
+                routing_spans_map[request] = mm_routing_spans
+            else:
+                routing_spans_map.pop(request, None)
 
     def pop_prefix_ctx(self, request: CacheRequestHandle) -> None:
         self._prefetch_prefix_ctx.pop(request, None)
+        routing_spans_map = getattr(self, "_prefetch_routing_spans", None)
+        if routing_spans_map is not None:
+            routing_spans_map.pop(request, None)
 
     def prefetch_prefix_key(self, request: CacheRequestHandle) -> RadixKey:
         prefix_tokens, extra_key, cache_salt, media_identity = (
@@ -1621,6 +1636,7 @@ class BufferModePipeline:
             cache_salt=f.cache_salt,
             media_identity=f.media_identity,
             request_cache_salt=f.request_cache_salt,
+            mm_routing_spans=f.mm_routing_spans,
         )
         matched_len, node_id = self._match_full_device_anchor(key)
         if matched_len < f.matched_len:
@@ -1807,6 +1823,10 @@ class BufferModePipeline:
         comp_xfers = info.comp_xfers
         cc = cache.cache_controller
         prefix_ctx = self._prefetch_prefix_ctx.pop(request, None)
+        routing_spans_map = getattr(self, "_prefetch_routing_spans", None)
+        routing_spans = (
+            routing_spans_map.pop(request, ()) if routing_spans_map is not None else ()
+        )
         prefix_tokens = prefix_ctx[0] if prefix_ctx is not None else None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         # Component transfers are already present in comp_xfers.  Preserve the
@@ -1832,6 +1852,7 @@ class BufferModePipeline:
             media_identity=(
                 prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
             ),
+            mm_routing_spans=routing_spans,
         )
         if staged is None:
             # Nothing usable fetched: recompute.
@@ -1870,6 +1891,7 @@ class BufferModePipeline:
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> Optional[_StagedPrefetch]:
         has_aux = any(
             t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
@@ -1877,6 +1899,22 @@ class BufferModePipeline:
         if (num_tokens == 0 and not has_aux) or prefix_tokens is None:
             return None
         key = info.prefetch_key
+        full_len = len(prefix_tokens) + num_tokens
+        if key.is_bigram:
+            staged_routing_spans: tuple[tuple[int, int, str], ...] = ()
+        elif mm_routing_spans:
+            staged_routing_spans = slice_mm_routing_spans(mm_routing_spans, 0, full_len)
+        elif key.mm_routing_spans:
+            # PP prefetch tickets carry suffix-relative spans on prefetch_key.
+            prefix_len = len(prefix_tokens)
+            staged_routing_spans = tuple(
+                (start + prefix_len, end + prefix_len, label)
+                for start, end, label in slice_mm_routing_spans(
+                    key.mm_routing_spans, 0, num_tokens
+                )
+            )
+        else:
+            staged_routing_spans = ()
         return _StagedPrefetch(
             request=request,
             key_tokens=array(
@@ -1896,6 +1934,7 @@ class BufferModePipeline:
             media_identity=media_identity.slice(
                 0, len(prefix_tokens) + num_tokens + int(key.is_bigram)
             ),
+            mm_routing_spans=staged_routing_spans,
         )
 
     def defer_staged_admission(self, req: Req, pool: str) -> None:

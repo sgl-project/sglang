@@ -16,7 +16,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.mm_utils import ShmPointerMMData
+from sglang.srt.managers.mm_utils import ShmPointerMMData, ShmTensorViewMMData
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
 from sglang.srt.utils.nvtx_utils import operations_nvtx_range
 
@@ -290,8 +290,9 @@ def create_async_shm_materializer(
 def _pointer_bytes(candidate, pointers: dict[str, int]) -> None:
     values = candidate if isinstance(candidate, (list, tuple)) else (candidate,)
     for value in values:
-        if isinstance(value, ShmPointerMMData):
-            pointers[value.shm_name] = prod(value.shape) * value.dtype.itemsize
+        pointer = value.pointer if isinstance(value, ShmTensorViewMMData) else value
+        if isinstance(pointer, ShmPointerMMData):
+            pointers[pointer.shm_name] = prod(pointer.shape) * pointer.dtype.itemsize
 
 
 def estimate_shm_bytes(value) -> int:

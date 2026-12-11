@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back, shares_memory
+from sglang.srt.mem_cache.events import slice_mm_routing_spans
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -193,6 +194,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> None:
         assert not media_identity.boundaries
         del last_hash, prefix_keys, storage_hit_end, kv_hints
@@ -212,6 +214,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
             request_cache_salt=request_cache_salt,
+            mm_routing_spans=(
+                slice_mm_routing_spans(mm_routing_spans, 0, len(token_ids))
+                if not self.tree_core.is_eagle and mm_routing_spans
+                else ()
+            ),
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return

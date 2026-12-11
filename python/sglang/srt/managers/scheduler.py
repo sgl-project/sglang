@@ -245,7 +245,12 @@ from sglang.srt.managers.min_free_slots_delayer import (
     resolve_min_free_slots,
 )
 from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
-from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
+from sglang.srt.managers.mm_utils import (
+    duplicate_pad_mm_input_ids,
+    join_padded_mm_turn,
+    prepare_mm_inputs_for_tp_broadcast,
+    restore_mm_inputs_after_tp_broadcast,
+)
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
@@ -383,7 +388,7 @@ from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
-from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.mem_cache.events import KvEventLoraNames, req_mm_routing_spans
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
@@ -3590,6 +3595,16 @@ class Scheduler(
         # increase the CUDA kernel launch time.
         result = None
         if self.dp_tp_group.rank_in_group == 0:
+            orig_local_tensors = (
+                [
+                    (item.feature, item.precomputed_embeddings)
+                    for item in raw_mm_inputs.mm_items
+                    if item.is_valid()
+                ]
+                if group_world_size > 1
+                and isinstance(raw_mm_inputs, MultimodalProcessorOutput)
+                else None
+            )
             try:
                 result = _MultimodalInputBroadcast(
                     inputs=MultimodalInputs.from_processor_output(
@@ -3606,14 +3621,24 @@ class Scheduler(
                 )
 
             # Broadcast either the prepared inputs or the request-local error.
+            # Strip CPU tensors already unwrapped locally on every TP rank (and
+            # compact any remaining views) to avoid O(N^2) pickle blowup.
             if group_world_size > 1:
-                obj_list = [result]
+                wire_result = (
+                    _MultimodalInputBroadcast(
+                        inputs=prepare_mm_inputs_for_tp_broadcast(
+                            result.inputs, orig_local_tensors
+                        )
+                    )
+                    if result.inputs is not None
+                    else result
+                )
+                obj_list = [wire_result]
                 torch.distributed.broadcast_object_list(
                     obj_list,
                     src=self.dp_tp_group.first_rank,
                     group=self.dp_tp_cpu_group,
                 )
-                result = obj_list[0]
         else:
             # Non-entry ranks: receive if group size > 1; otherwise materialize locally.
             if group_world_size > 1:
@@ -3624,6 +3649,8 @@ class Scheduler(
                     group=self.dp_tp_cpu_group,
                 )
                 result = obj_list[0]
+                if result.inputs is not None:
+                    restore_mm_inputs_after_tp_broadcast(result.inputs, raw_mm_inputs)
             else:
                 result = _MultimodalInputBroadcast(
                     inputs=MultimodalInputs.from_processor_output(
@@ -3712,14 +3739,17 @@ class Scheduler(
         if mm is None or mm.mrope_positions is not None:
             return
 
-        mrope_positions, mrope_position_delta = (
-            self._mm_processor.compute_mrope_positions(
-                req.origin_input_ids, mm.mm_items
-            )
+        input_ids = req.origin_input_ids
+        # Use the original token values only when padding preserved sequence length.
+        if len(req.origin_input_ids_unpadded) == len(input_ids):
+            input_ids = req.origin_input_ids_unpadded
+
+        positions, delta = self._mm_processor.compute_mrope_positions(
+            input_ids, mm.mm_items
         )
-        if mrope_positions is not None:
-            mm.mrope_positions = mrope_positions
-            mm.mrope_position_delta = mrope_position_delta
+        if positions is not None:
+            mm.mrope_positions = positions
+            mm.mrope_position_delta = delta
 
     def _record_kv_event_lora_name(self, req: Req, lora_name: Optional[str]) -> None:
         # Keyed by the final extra_key, so it must run after elastic namespacing.
@@ -4451,6 +4481,7 @@ class Scheduler(
                     kv_hints=req.kv_hints,
                     media_identity=req.media_prefix_identity,
                     request_cache_salt=req._user_cache_salt,
+                    mm_routing_spans=req_mm_routing_spans(req, match_end),
                 )
 
     def _process_storage_prefetch_retries(self):

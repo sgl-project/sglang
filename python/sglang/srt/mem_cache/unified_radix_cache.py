@@ -65,6 +65,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.events import slice_mm_routing_spans
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolHitPolicy,
@@ -3156,6 +3157,7 @@ class UnifiedRadixCache(BasePrefixCache):
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        mm_routing_spans: tuple[tuple[int, int, str], ...] = (),
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -3210,6 +3212,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 storage_start, storage_start + len(new_input_tokens)
             ),
             request_cache_salt=request_cache_salt,
+            mm_routing_spans=(
+                slice_mm_routing_spans(
+                    mm_routing_spans,
+                    storage_start,
+                    storage_start + len(new_input_tokens),
+                )
+                if not self.tree_core.is_eagle and mm_routing_spans
+                else ()
+            ),
         ).page_aligned(self.page_size)
         assume_stored = (
             assume_stored and storage_start + len(prefetch_key) == storage_hit_end
@@ -3342,6 +3353,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_key=extra_key,
                 cache_salt=cache_salt,
                 media_identity=media_identity,
+                mm_routing_spans=mm_routing_spans,
             )
         else:
             # Cache mode reserves the requested span up front; buffer mode
@@ -4221,6 +4233,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     trim_tokens, old_key._raw_len()
                 ),
                 request_cache_salt=old_key.request_cache_salt,
+                mm_routing_spans=(
+                    slice_mm_routing_spans(
+                        old_key.mm_routing_spans, trim_tokens, old_key._raw_len()
+                    )
+                    if not old_key.is_bigram and old_key.mm_routing_spans
+                    else ()
+                ),
             )
         )
         self.ongoing_prefetch[request] = info
