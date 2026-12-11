@@ -131,6 +131,11 @@ class C_DecodeTransferQueueHook(BaseHook):
 
     @classmethod
     def hook(cls, target) -> None:
+        from sglang_simulator.simulation.manager.env import Envs
+
+        if Envs.simulation_mode() == "BLOCKING":
+            # Standalone decode receives immediately through SGLang's fake backend.
+            return
         original_poll_with_metadata_gate = target._poll_with_metadata_gate
         original_poll_with_staging = target._poll_with_staging
 
