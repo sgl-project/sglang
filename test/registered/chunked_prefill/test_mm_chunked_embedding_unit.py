@@ -671,10 +671,17 @@ class _Unreadable:
         raise AssertionError(f"the plan read feature.{name}")
 
 
+def _ranks(tp_size):
+    return get_parallel().override(
+        tp_size=tp_size, attn_tp_size=tp_size, moe_tp_size=tp_size
+    )
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("deferred", [False, True])
-def test_the_plan_reads_no_feature(deferred):
+def test_the_plan_reads_no_feature(deferred, tp_size):
     """Ranks that hold different feature states must plan alike, or their
-    encoder collectives diverge."""
+    encoder collectives diverge. Only one GPU splits a deferred video."""
     mm_schedule.init_mm_embedding_cache(0)
     model = _FrameGroupModel()
     plans = []
@@ -691,14 +698,17 @@ def test_the_plan_reads_no_feature(deferred):
             extend_prefix_len=7,
             extend_seq_len=7,
         )
-        with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        with (
+            _ranks(tp_size),
+            mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        ):
             plan = mm_schedule._plan_frame_groups(
                 model.get_video_feature, req_info, owner_rid="r"
             )
         plans.append(None if plan is None else (plan.split, plan.chunk_start))
 
     assert plans[0] == plans[1]
-    assert plans[0] == (None if deferred else ([True], 7))
+    assert plans[0] == (None if deferred and tp_size > 1 else ([True], 7))
 
 
 def _held_tail(rid):
@@ -908,3 +918,104 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
         ("set", "combined", 0, (), (8, HIDDEN)),
     ]
     reconstruct.assert_not_called()
+
+
+class _DeferredFeature:
+    """A transport proxy: only reconstruct turns it into the tensor."""
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+
+class _DeferringFrameGroupModel(_FrameGroupModel):
+    video_frame_group_temporal_patches = 1
+
+    def get_video_feature(self, items):
+        # The whole-video path materializes a deferred feature in the model.
+        for item in items:
+            if isinstance(item.feature, _DeferredFeature):
+                item.feature = item.feature.tensor
+        return super().get_video_feature(items)
+
+
+def _deferred(video):
+    # A deferred item arrives hashed; its proxy cannot be hashed.
+    video.set_pad_value()
+    video.feature = _DeferredFeature(video.feature)
+    video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+    return video
+
+
+@pytest.fixture
+def copies(monkeypatch):
+    """(item hash, chunk index) of each copy `MultimodalDataItem.reconstruct` made."""
+    log = {"chunk": None, "copies": []}
+
+    def reconstruct(item, target_device, ipc_consumer_count=1):
+        if isinstance(item.feature, _DeferredFeature):
+            log["copies"].append((item.hash, log["chunk"]))
+            item.feature = item.feature.tensor
+
+    monkeypatch.setattr(MultimodalDataItem, "reconstruct", reconstruct)
+    # The copy targets the current GPU, which a CPU-only run does not have.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return log
+
+
+def _run_logged_chunks(copies, model, videos, chunks):
+    outs = []
+    for index, (prefix_len, extend_len) in enumerate(chunks):
+        copies["chunk"] = index
+        outs.append(
+            _run_video_chunk(model.get_video_feature, videos, prefix_len, extend_len)
+        )
+    return outs
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_a_deferred_video_is_split_and_copied_once_only_on_one_gpu(copies, tp_size):
+    """On one GPU the encoding rank is this one: the video is copied at its first
+    chunk and encoded by frame group. On several, it keeps the whole-video path."""
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _DeferringFrameGroupModel()
+    video = _make_video()
+    expected = [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
+    video = _deferred(video)
+    with _ranks(tp_size), mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_logged_chunks(copies, model, [video], VIDEO_CHUNKS)
+
+    _assert_chunks_equal(outs, expected)
+    if tp_size == 1:
+        assert copies["copies"] == [(video.hash, 0)]
+        assert sum(model.call_rows) == GROUPS * GROUP_ROWS
+    else:
+        assert copies["copies"] == []
+        assert model.call_rows == [GROUPS * GROUP_ROWS] * len(VIDEO_CHUNKS)
+
+
+@pytest.mark.parametrize("leading_video_cached", [False, True])
+def test_a_deferred_video_is_copied_when_a_chunk_reaches_it(
+    copies, leading_video_cached
+):
+    """A video before the chunk is copied at once, which releases its transport
+    lease as the whole-video path does; one after the chunk waits for its own."""
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _DeferringFrameGroupModel()
+    videos = [_make_video(seed=7), _make_video(seed=8, start=VIDEO_LEN)]
+    end = 2 * VIDEO_LEN
+    # A radix hit covers the first video: prefill starts at the second.
+    first = VIDEO_LEN if leading_video_cached else 0
+    chunks = [(p, min(7, end - p)) for p in range(first, end, 7)]
+    expected = [_expected_request_rows(videos, p, n) for p, n in chunks]
+    videos = [_deferred(v) for v in videos]
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_logged_chunks(copies, model, videos, chunks)
+
+    _assert_chunks_equal(outs, expected)
+    first_video, second_video = (v.hash for v in videos)
+    if leading_video_cached:
+        assert copies["copies"] == [(first_video, 0), (second_video, 0)]
+    else:
+        # The second video starts at token 40, in the sixth chunk, [35, 42).
+        assert copies["copies"] == [(first_video, 0), (second_video, 5)]
+    assert sum(model.call_rows) <= 2 * GROUPS * GROUP_ROWS
