@@ -1460,7 +1460,9 @@ class BufferModePipeline:
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
         cc.prefetch_buffer.put(operation)
 
-    def _has_anchor_headroom_after_pin(self, evict_before: int) -> bool:
+    def _has_anchor_headroom_after_pin(
+        self, evict_before: int, *, record_digest: bool = True
+    ) -> bool:
         """Check whether live GPU headroom remains above the reserve after
         pinning an anchor that removed ``evict_before - evict_after`` tokens."""
         cache = self._cache
@@ -1473,33 +1475,71 @@ class BufferModePipeline:
             return True
         if shares_memory(allocator):
             headroom_demand = KVDemand.same_tokens(allocator, min_headroom)
+            if record_digest:
+                return allocator.admits(
+                    headroom_demand, evictable=evictable_by_sub_pool(cache)
+                )
             return allocator.admits(
-                headroom_demand, evictable=evictable_by_sub_pool(cache)
+                headroom_demand,
+                evictable=evictable_by_sub_pool(cache),
+                record_digest=False,
             )
         avail_now = allocator.owner_available_size()
         return not isinstance(avail_now, int) or avail_now + evict_after >= min_headroom
 
-    def has_anchor_headroom(self, anchor_node: NodeId) -> bool:
-        """Probe whether pinning ``anchor_node`` keeps live GPU headroom above
-        the reserve without leaving the pin held. Used by PP0 to carry one
-        pin decision through ``PPPrefetchTicket``."""
+    def probe_pp_anchor_headroom(
+        self,
+        ticket,
+        remaining_full_tokens: int,
+        *,
+        extra_locked_tokens: int = 0,
+    ) -> tuple[bool, Optional[NodeId], int]:
+        """Probe on PP0 at completion time whether pinning ``ticket``'s live
+        device anchor keeps GPU headroom above the reserve without mutating
+        PP stage-capacity digests.
+
+        When pinning fits and needs a temporary pin for subsequent tickets in
+        the same ready batch, returns ``(True, anchor_node, anchor_tokens)``
+        with ``anchor_node`` pinned once (caller releases via ``dec_full_pin``).
+        """
         cache = self._cache
         min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
         allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+        if min_headroom <= 0 or allocator is None:
+            return True, None, 0
+        prefix_tokens = ticket.matched_prefix_tokens
+        prefetch_key = ticket.prefetch_key
+        full_key_tokens = array("q", prefix_tokens)
+        if remaining_full_tokens or cache.tree_core.is_eagle:
+            raw_len = remaining_full_tokens + int(prefetch_key.is_bigram)
+            full_key_tokens.extend(prefetch_key.token_ids[:raw_len])
+        if not full_key_tokens:
+            return True, None, 0
+        full_key = RadixKey(
+            full_key_tokens,
+            extra_key=prefetch_key.extra_key,
+            is_bigram=cache.tree_core.is_eagle,
+            cache_salt=prefetch_key.cache_salt,
+            media_identity=ticket.media_identity.slice(0, len(full_key_tokens)),
+        )
+        matched_full, anchor_node, anchor_tokens = (
+            cache.tree_core.match_full_device_prefix(full_key)
+        )
+        if matched_full < len(prefix_tokens) or anchor_tokens == 0:
+            return True, None, 0
         if (
-            min_headroom <= 0
-            or allocator is None
-            or cache.tree_core.is_root(anchor_node)
+            self.anchor_locked_tokens_ + extra_locked_tokens + anchor_tokens
+            > self.anchor_lock_cap_tokens
         ):
-            return True
+            return False, None, 0
         evict_before = cache.full_evictable_size()
         if not isinstance(evict_before, int):
-            return True
+            return True, None, 0
         cache.tree_core.inc_full_pin(anchor_node)
-        try:
-            return self._has_anchor_headroom_after_pin(evict_before)
-        finally:
+        if not self._has_anchor_headroom_after_pin(evict_before, record_digest=False):
             cache.tree_core.dec_full_pin(anchor_node)
+            return False, None, 0
+        return True, anchor_node, anchor_tokens
 
     def try_lock_anchor(
         self, request: CacheRequestHandle, remaining_full_tokens: int
@@ -1902,10 +1942,9 @@ class BufferModePipeline:
             cc is not None
             and getattr(cc, "pp_prefetch_command_group", None) is not None
         ):
-            # Retire the consumed PP ticket on every stage so the replacement
-            # retry can issue and bind a fresh ticket instead of being rejected
-            # by PP0's consumed-ticket deduplication.
-            cc.release_pp_prefetch(f.request.rid)
+            # Retire only an already-consumed previous generation so a renewal
+            # that arrived early on a follower stage is preserved.
+            cc.release_pp_prefetch(f.request.rid, consumed_only=True)
         self._cache.storage_prefetch_retries.refetch(
             f.request.rid, f.matched_len + f.num_tokens
         )

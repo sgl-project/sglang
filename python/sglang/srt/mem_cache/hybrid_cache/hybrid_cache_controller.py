@@ -138,7 +138,7 @@ class PPPrefetchTicket:
     pool_specs: tuple[PPPrefetchPoolSpec, ...]
     storage_read_metadata: Optional[dict[str, Any]] = None
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
-    pin_anchor: bool = True
+    generation: int = 0
 
 
 class PPPrefetchDecision(Enum):
@@ -419,6 +419,7 @@ class HybridCacheController(BaseHiCacheController):
         self.pp_prefetch_state_lock = threading.Lock()
         self.pp_prefetch_states: dict[str, PPPrefetchState] = {}
         self.pp_prefetch_decisions: dict[str, PPPrefetchDecision] = {}
+        self._next_pp_prefetch_generation: int = 0
         # The pool names a collective over a set of sync groups reduces, with
         # the groups they were agreed on (`_host_pool_schema`).
         self._host_pool_schemas: List[tuple] = []
@@ -591,6 +592,7 @@ class HybridCacheController(BaseHiCacheController):
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
             self.pp_prefetch_decisions.clear()
+            self._next_pp_prefetch_generation = 0
 
     def register_host_pool_entry(self, entry: PoolEntry) -> None:
         if not isinstance(self.mem_pool_host, HostPoolGroup):
@@ -733,6 +735,7 @@ class HybridCacheController(BaseHiCacheController):
         with self.pp_prefetch_state_lock:
             self.pp_prefetch_states.clear()
             self.pp_prefetch_decisions.clear()
+            self._next_pp_prefetch_generation = 0
         if self.enable_storage and self.pp_prefetch_command_group is not None:
             self.pp_prefetch_command_queue = Queue()
             self.pp_prefetch_command_thread = threading.Thread(
@@ -1413,7 +1416,6 @@ class HybridCacheController(BaseHiCacheController):
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         storage_read_metadata: Optional[dict[str, Any]] = None,
         kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
-        pin_anchor: bool = True,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1435,43 +1437,45 @@ class HybridCacheController(BaseHiCacheController):
             raise RuntimeError("Only PP0 can submit a PP prefetch ticket.")
 
         rid = handle.rid
-        ticket = PPPrefetchTicket(
-            handle=handle,
-            prefetch_key=RadixKey(
-                array("q", prefetch_key.token_ids),
-                extra_key=prefetch_key.extra_key,
-                cache_salt=prefetch_key.cache_salt,
-                request_cache_salt=prefetch_key.request_cache_salt,
-                is_bigram=prefetch_key.is_bigram,
-                media_identity=prefetch_key.media_identity,
-            ),
-            last_hash=last_hash,
-            prefix_keys=list(prefix_keys) if prefix_keys else None,
-            matched_prefix_tokens=list(matched_prefix_tokens or []),
-            media_identity=media_identity,
-            pool_specs=tuple(
-                PPPrefetchPoolSpec.from_transfer(transfer)
-                for transfer in pool_transfers or []
-            ),
-            storage_read_metadata=storage_read_metadata,
-            pin_anchor=pin_anchor,
-        )
-        operation = PrefetchOperation(
-            handle,
-            ticket.prefetch_key,
-            last_hash,
-            prefix_keys=ticket.prefix_keys,
-            pool_transfers=pool_transfers,
-            storage_read_metadata=ticket.storage_read_metadata,
-        )
-
-        # Every rank queries and allocates in ticket order on the worker.
-        # Admission waits for the normal completion ACK, including misses.
-        operation.is_pp_broadcast = True
-        state = PPPrefetchState(ticket=ticket, operation=operation)
         with self.pp_prefetch_state_lock:
             if rid in self.pp_prefetch_states:
                 raise RuntimeError(f"Duplicate PP prefetch request id: {rid}")
+            generation = getattr(self, "_next_pp_prefetch_generation", 0) + 1
+            self._next_pp_prefetch_generation = generation
+            ticket = PPPrefetchTicket(
+                handle=handle,
+                prefetch_key=RadixKey(
+                    array("q", prefetch_key.token_ids),
+                    extra_key=prefetch_key.extra_key,
+                    cache_salt=prefetch_key.cache_salt,
+                    request_cache_salt=prefetch_key.request_cache_salt,
+                    is_bigram=prefetch_key.is_bigram,
+                    media_identity=prefetch_key.media_identity,
+                ),
+                last_hash=last_hash,
+                prefix_keys=list(prefix_keys) if prefix_keys else None,
+                matched_prefix_tokens=list(matched_prefix_tokens or []),
+                media_identity=media_identity,
+                pool_specs=tuple(
+                    PPPrefetchPoolSpec.from_transfer(transfer)
+                    for transfer in pool_transfers or []
+                ),
+                storage_read_metadata=storage_read_metadata,
+                generation=generation,
+            )
+            operation = PrefetchOperation(
+                handle,
+                ticket.prefetch_key,
+                last_hash,
+                prefix_keys=ticket.prefix_keys,
+                pool_transfers=pool_transfers,
+                storage_read_metadata=ticket.storage_read_metadata,
+            )
+
+            # Every rank queries and allocates in ticket order on the worker.
+            # Admission waits for the normal completion ACK, including misses.
+            operation.is_pp_broadcast = True
+            state = PPPrefetchState(ticket=ticket, operation=operation)
             self.pp_prefetch_states[rid] = state
             self.pp_prefetch_decisions[rid] = PPPrefetchDecision.TICKETED
 
@@ -1558,6 +1562,13 @@ class HybridCacheController(BaseHiCacheController):
                 self.mem_pool_host.free(transfer.host_indices, pool=transfer.name)
                 transfer.host_indices = None
 
+    def peek_pp_prefetch_state(self, rid: str) -> Optional[PPPrefetchState]:
+        with self.pp_prefetch_state_lock:
+            state = self.pp_prefetch_states.get(rid)
+            if state is None or state.consumed or not state.ready_event.is_set():
+                return None
+            return state
+
     def is_pp_prefetch_ready(self, rid: str) -> bool:
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)
@@ -1587,9 +1598,19 @@ class HybridCacheController(BaseHiCacheController):
                 self._free_pp_prefetch_state(state)
             return state
 
-    def release_pp_prefetch(self, rid: str) -> bool:
-        """Retire a ticket; free only buffers not handed to buffer mode."""
+    def release_pp_prefetch(self, rid: str, *, consumed_only: bool = False) -> bool:
+        """Retire a ticket; free only buffers not handed to buffer mode.
+
+        When ``consumed_only`` is true (used when a staged hit shrinks and
+        will be refetched), only an already-consumed previous generation is
+        popped so an early-arriving renewal on a follower stage is preserved.
+        """
         with self.pp_prefetch_state_lock:
+            if consumed_only:
+                state = self.pp_prefetch_states.get(rid)
+                if state is not None and state.consumed:
+                    self.pp_prefetch_states.pop(rid)
+                return False
             decision = self.pp_prefetch_decisions.pop(rid, None)
             state = self.pp_prefetch_states.get(rid)
             if state is None:
@@ -1632,7 +1653,9 @@ class HybridCacheController(BaseHiCacheController):
                 rid = ticket.handle.rid
                 with self.pp_prefetch_state_lock:
                     state = self.pp_prefetch_states.get(rid)
-                    if state is None:
+                    if state is None or state.ticket.generation < ticket.generation:
+                        if state is not None and not state.consumed:
+                            self._free_pp_prefetch_state(state)
                         operation = PrefetchOperation(
                             ticket.handle,
                             ticket.prefetch_key,
@@ -2434,7 +2457,7 @@ class HybridCacheController(BaseHiCacheController):
 
                 with self.pp_prefetch_state_lock:
                     state = self.pp_prefetch_states.get(operation.request_id)
-                    if state is None:
+                    if state is None or state.operation is not operation:
                         continue
                     operation.hash_value = operation.hash_value[
                         : operation.completed_tokens // self.page_size

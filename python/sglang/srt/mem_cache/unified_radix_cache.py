@@ -586,6 +586,7 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheRequestHandle, int
         ] = {}
         self.storage_prefetch_retries = StoragePrefetchRetries()
+        self._pending_pp_prefetch_decisions: dict[str, bool] = {}
         self.ongoing_backup: dict[int, tuple[NodeId, DecLockRefParams]] = {}
         # Requested KV tokens of each cache-mode storage write in
         # ongoing_backup: the ack drain settles every write at a rank-agreed
@@ -1021,7 +1022,9 @@ class UnifiedRadixCache(BasePrefixCache):
         demands = {n: p for n, p in allocator.page_demands(demand).items() if p > 0}
         if not demands or allocator.fits_after_frees(demands):
             return EvictResult()
-        result = self._reclaim(demands, windows_first=windows_first)
+        result = self._reclaim(
+            demands, windows_first=windows_first, already_checked_fit=True
+        )
         pipeline = getattr(self, "buffer_pipeline", None)
         if (
             pipeline is not None
@@ -1036,7 +1039,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 result,
                 has_shortfall=_has_shortfall,
                 has_anchor_shortfall=_has_shortfall,
-                retry_evict=lambda: self._reclaim(demands, windows_first=windows_first),
+                retry_evict=lambda: self._reclaim(
+                    demands, windows_first=windows_first, already_checked_fit=True
+                ),
             )
         return result
 
@@ -1046,11 +1051,11 @@ class UnifiedRadixCache(BasePrefixCache):
         }
 
         def _evict_once() -> EvictResult:
-            short = {
-                ct: n - self._pool_available(ct)
-                for ct, n in demand_by_type.items()
-                if self._pool_available(ct) < n
-            }
+            short: dict[ComponentType, int] = {}
+            for ct, n in demand_by_type.items():
+                avail = self._pool_available(ct)
+                if avail < n:
+                    short[ct] = n - avail
             if not short:
                 return EvictResult()
             return self._evict(
@@ -1115,7 +1120,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _reclaim(
-        self, units: dict[str, int], *, windows_first: bool = False
+        self,
+        units: dict[str, int],
+        *,
+        windows_first: bool = False,
+        already_checked_fit: bool = False,
     ) -> EvictResult:
         """Evict cached entries until the allocator can take ``units`` (pages
         per sub-pool, slots for state), and report what was evicted.
@@ -1127,8 +1136,10 @@ class UnifiedRadixCache(BasePrefixCache):
         back first: neither the allocator nor the cache sees them as room."""
         allocator = self.token_to_kv_pool_allocator
         result = EvictResult()
-        demands = {n: d for n, d in units.items() if d > 0}
-        if allocator.fits_after_frees(demands):
+        demands = (
+            units if already_checked_fit else {n: d for n, d in units.items() if d > 0}
+        )
+        if not already_checked_fit and allocator.fits_after_frees(demands):
             return result
         if not allocator.admits(
             self._units_demand(demands), evictable=evictable_by_sub_pool(self)
@@ -1876,6 +1887,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.cache_controller.pp_prefetch_command_group is not None
             and req.finished()
         ):
+            pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+            if pending is not None:
+                pending.pop(req.rid, None)
             self.cache_controller.release_pp_prefetch(req.rid)
         if self._heals_storage_swa_gap:
             # The request already carries its branch point; a retracted one re-queries.
@@ -3406,16 +3420,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     media_identity=media_identity,
                 )
             )
-        if (
-            buffer_mode
-            and getattr(self, "pp_size", 1) > 1
-            and self.buffer_pipeline is not None
-            and getattr(self.cache_controller, "pp_prefetch_command_group", None)
-            is not None
-        ):
-            event_kwargs["pin_anchor"] = self.buffer_pipeline.has_anchor_headroom(
-                last_host_node_id
-            )
         submission = self.cache_controller.submit_prefetch(
             request,
             prefetch_key,
@@ -3582,20 +3586,49 @@ class UnifiedRadixCache(BasePrefixCache):
                 PPPrefetchDecision.TICKETED if decision else PPPrefetchDecision.SKIPPED
             )
 
-    def sync_pp_prefetch_decision(self, req_id: str, decision: Optional[bool]) -> None:
-        """Broadcast PP0's retry ticket verdict so downstream stages bind a
-        renewed ticket before ``poll_prefetch_progress`` runs."""
+    def queue_pp_prefetch_decision(self, req_id: str, decision: Optional[bool]) -> None:
+        """Buffer PP0's retry ticket verdict for the next batched PP sync."""
+        cc = self.cache_controller
+        if (
+            cc is None
+            or cc.pp_prefetch_command_group is None
+            or self.pp_rank != 0
+            or decision is None
+        ):
+            return
+        pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+        if pending is None:
+            pending = {}
+            self._pending_pp_prefetch_decisions = pending
+        pending[req_id] = bool(decision)
+
+    def sync_pp_prefetch_decisions(self) -> None:
+        """Relay buffered PP0 retry ticket verdicts to downstream PP stages in
+        one exchange at a step every stage enters, even when local retry lists
+        are empty."""
         cc = self.cache_controller
         if cc is None or cc.pp_prefetch_command_group is None:
             return
-        verdict = torch.tensor(
-            [int(self.pp_rank == 0 and bool(decision))],
-            dtype=torch.int,
-            device="cpu",
+        payload = b""
+        if self.pp_rank == 0:
+            pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+            if pending:
+                payload = json.dumps(list(pending.items())).encode("utf-8")
+                pending.clear()
+        header = torch.tensor([len(payload)], dtype=torch.int64, device="cpu")
+        self._pp_sync(header)
+        nbytes = int(header.item())
+        if nbytes == 0:
+            return
+        buf = (
+            torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+            if self.pp_rank == 0
+            else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
         )
-        self._all_reduce(verdict, torch.distributed.ReduceOp.MAX)
+        self._pp_sync(buf)
         if self.pp_rank != 0:
-            self.bind_prefetch_ticket(req_id, bool(verdict.item()))
+            for req_id, decision in json.loads(bytes(buf.tolist()).decode("utf-8")):
+                self.bind_prefetch_ticket(req_id, bool(decision))
 
     def _is_pp_ticketed(self, request: CacheRequestHandle) -> bool:
         return (
@@ -3604,29 +3637,60 @@ class UnifiedRadixCache(BasePrefixCache):
             is PPPrefetchDecision.TICKETED
         )
 
-    def _pp_prefetch_ready(self, requests: list[CacheRequestHandle]) -> list[bool]:
-        # PP0 decides; one exchange carries every verdict along the pipeline.
-        ready = torch.tensor(
-            [
-                int(
-                    self.pp_rank == 0
-                    and self.cache_controller.is_pp_prefetch_ready(request.rid)
-                )
-                for request in requests
-            ],
-            dtype=torch.int,
-            device="cpu",
-        )
+    def _pp_prefetch_ready(
+        self, requests: list[CacheRequestHandle]
+    ) -> list[tuple[bool, bool]]:
+        # PP0 decides readiness and fresh anchor-pin headroom; one exchange
+        # carries all verdicts along the pipeline:
+        #   0 = not ready, 1 = ready + pin anchor, 2 = ready + skip anchor pin.
+        verdicts = [0] * len(requests)
+        if self.pp_rank == 0:
+            cc = self.cache_controller
+            pipeline = self.buffer_pipeline
+            min_headroom = getattr(pipeline, "_anchor_min_headroom_tokens", 0)
+            probe_headroom = isinstance(min_headroom, int) and min_headroom > 0
+            temp_pinned: list[NodeId] = []
+            sim_locked_tokens = 0
+            try:
+                for idx, request in enumerate(requests):
+                    if not cc.is_pp_prefetch_ready(request.rid):
+                        continue
+                    pin_anchor = True
+                    if probe_headroom:
+                        state = cc.peek_pp_prefetch_state(request.rid)
+                        if (
+                            state is not None
+                            and state.operation.host_indices is not None
+                            and state.operation.completed_tokens > 0
+                        ):
+                            pin_anchor, pin_node, pin_tokens = (
+                                pipeline.probe_pp_anchor_headroom(
+                                    state.ticket,
+                                    state.operation.completed_tokens,
+                                    extra_locked_tokens=sim_locked_tokens,
+                                )
+                            )
+                            if pin_anchor and pin_node is not None:
+                                temp_pinned.append(pin_node)
+                                sim_locked_tokens += pin_tokens
+                    verdicts[idx] = 1 if pin_anchor else 2
+            finally:
+                for node_id in reversed(temp_pinned):
+                    self.tree_core.dec_full_pin(node_id)
+        ready = torch.tensor(verdicts, dtype=torch.int, device="cpu")
         self._all_reduce(ready, torch.distributed.ReduceOp.MAX)
-        return [bool(flag) for flag in ready.tolist()]
+        return [(flag > 0, flag == 1) for flag in ready.tolist()]
 
     def _check_pp_prefetch_progress(self, request: CacheRequestHandle) -> bool:
-        if not self._pp_prefetch_ready([request])[0]:
+        ready, pin_anchor = self._pp_prefetch_ready([request])[0]
+        if not ready:
             return False
-        self._finish_pp_prefetch(request)
+        self._finish_pp_prefetch(request, pin_anchor=pin_anchor)
         return True
 
-    def _finish_pp_prefetch(self, request: CacheRequestHandle) -> None:
+    def _finish_pp_prefetch(
+        self, request: CacheRequestHandle, *, pin_anchor: bool = True
+    ) -> None:
         req_id = request.rid
         state = self.cache_controller.take_ready_pp_prefetch(req_id)
         if state is None:
@@ -3662,7 +3726,7 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=prefetch_key.cache_salt,
             media_identity=ticket.media_identity,
         )
-        if ticket.pin_anchor:
+        if pin_anchor:
             self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
         self.cache_controller.append_host_mem_release(
             operation.host_indices[operation.completed_tokens :]
@@ -3676,9 +3740,11 @@ class UnifiedRadixCache(BasePrefixCache):
         for request in requests:
             (tickets if self._is_pp_ticketed(request) else others).append(request)
         if tickets:
-            for request, ready in zip(tickets, self._pp_prefetch_ready(tickets)):
+            for request, (ready, pin_anchor) in zip(
+                tickets, self._pp_prefetch_ready(tickets)
+            ):
                 if ready:
-                    self._finish_pp_prefetch(request)
+                    self._finish_pp_prefetch(request, pin_anchor=pin_anchor)
         for request in others:
             self.check_prefetch_progress(request)
 
@@ -4100,6 +4166,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._heals_storage_swa_gap:
             self._storage_swa_gap_end_by_reqid.pop(request, None)
         self.storage_prefetch_retries.cancel(rid)
+        pending = getattr(self, "_pending_pp_prefetch_decisions", None)
+        if pending is not None:
+            pending.pop(rid, None)
         if (
             self.buffer_pipeline is not None
             and self.cache_controller.pp_prefetch_command_group is not None

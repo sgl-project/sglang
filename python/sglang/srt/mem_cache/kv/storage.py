@@ -351,18 +351,23 @@ class KVStorage:
         fit. See `take_extend` for ``tree_cache`` and ``batch``."""
 
         page_size = self._allocator.page_size
-        need_tokens = (
+        num_new_pages = (
             get_num_new_pages(seq_lens=seq_lens_cpu, page_size=page_size, decode=True)
-            * page_size
             if page_size > 1
-            else len(seq_lens)
+            else None
+        )
+        need_tokens = (
+            num_new_pages * page_size if num_new_pages is not None else len(seq_lens)
         )
         if need_tokens > 0:
             make_room(need_tokens)
-        if req_to_token_write is None:
-            return self._allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        extra_alloc_kwargs = {}
+        if req_to_token_write is not None:
+            extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
+        if num_new_pages is not None:
+            extra_alloc_kwargs["num_new_pages"] = num_new_pages
         return self._allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, last_loc, req_to_token_write=req_to_token_write
+            seq_lens, seq_lens_cpu, last_loc, **extra_alloc_kwargs
         )
 
     def free_tokens(self, ids: torch.Tensor) -> None:

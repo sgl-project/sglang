@@ -20,7 +20,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _AnchorLock,
-    _StagedPrefetch,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -34,7 +33,6 @@ from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN
 from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.component_type import (
     BASE_COMPONENT_TYPE,
     ComponentType,
@@ -126,7 +124,7 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         )
         cache.token_to_kv_pool_allocator = allocator
 
-        def fake_reclaim(units, *, windows_first=False):
+        def fake_reclaim(units, *, windows_first=False, already_checked_fit=False):
             need = max(0, units.get("full", 0) - state["avail"])
             if state["evictable"] < need:
                 return EvictResult()
@@ -420,6 +418,7 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
                     make_room=make_room,
                 )
                 make_room.assert_not_called()
+                self.assertEqual(alloc_decode.call_args.kwargs.get("num_new_pages"), 0)
 
                 # One request wrapping 128 -> 129, one going 129 -> 130: 1 page.
                 seq_lens_one_wrap = torch.tensor([129, 130], dtype=torch.int64)
@@ -431,6 +430,67 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
                     make_room=make_room,
                 )
                 make_room.assert_called_once_with(128)
+                self.assertEqual(alloc_decode.call_args.kwargs.get("num_new_pages"), 1)
+
+    def test_reclaim_jointly_and_pool_shortfalls_avoid_duplicate_checks(self):
+        """reclaim_jointly must not repeat fits_after_frees at _reclaim entry,
+        and evict_pool_shortfalls must query _pool_available once per pool."""
+        # 1) Shared-pool reclaim_jointly -> _reclaim skips initial fits_after_frees
+        fits_calls = []
+        evicted = {"done": False}
+
+        def fake_fits(demands):
+            fits_calls.append(dict(demands))
+            return evicted["done"]
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.disable = False
+        cache.buffer_pipeline = None
+        cache.evicts_by_joint_lru = False
+        cache._sub_pool_roles = lambda: ("full", (), None)
+        cache._units_demand = lambda demands: KVDemand(full_tokens=128)
+        cache._reclaimable_units = lambda: {"full": 1}
+        cache.full_evictable_size = lambda: 128
+        cache._window_sub_pools_by_slot = lambda: {}
+        cache.slot_id = lambda role: None
+
+        def fake_evict_units(units, demands, result):
+            evicted["done"] = True
+            result.num_tokens_evicted += 128
+
+        cache._evict_units = fake_evict_units
+        cache.token_to_kv_pool_allocator = SimpleNamespace(
+            pools_share_memory=True,
+            page_size=128,
+            window_pool_names=lambda: (),
+            sub_pool_roles=lambda: ("full", (), None),
+            page_demands=lambda d: {"full": 1},
+            fits_after_frees=fake_fits,
+            admits=lambda d, evictable=None: True,
+            units_fit=lambda d: False,
+            compaction_can_run=lambda: False,
+        )
+
+        res = cache.reclaim_jointly(KVDemand(full_tokens=128))
+        self.assertEqual(res.num_tokens_evicted, 128)
+        # Entry check in reclaim_jointly (False) + first loop check in _reclaim
+        # (False) + second loop check after eviction (True); NOT repeated at
+        # _reclaim entry before admits().
+        self.assertEqual(len(fits_calls), 3)
+
+        # 2) Non-shared evict_pool_shortfalls queries _pool_available once per pool
+        avail_calls = []
+        state = {"avail": 0, "evictable": 256}
+        own_cache = _make_own_pool_cache(state)
+        orig_avail = own_cache._pool_available
+
+        def counting_avail(ct):
+            avail_calls.append(ct)
+            return orig_avail(ct)
+
+        own_cache._pool_available = counting_avail
+        own_cache.evict_pool_shortfalls(KVDemand(full_tokens=128))
+        self.assertEqual(avail_calls, [BASE_COMPONENT_TYPE])
 
     def test_shared_memory_fitting_decode_computes_page_demands_once(self):
         """When a shared-memory allocation already fits, evict_for_alloc must
@@ -512,13 +572,14 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         self.assertEqual(cc.ack_write_queue, [ack2])
         self.assertEqual(set(pipeline.ongoing_write_through), {ack_id2})
 
-    def test_pp_ticket_carries_single_anchor_pin_decision_across_stages(self):
-        """PP0 decides pin_anchor once on the ticket; downstream stages follow
-        the ticket instead of running a local headroom check that can diverge
-        under differing D2H retirement timing."""
-        for pin_decision in (False, True):
-            with self.subTest(pin_anchor=pin_decision):
-                state = {"avail": 0, "evictable": 4096, "pinned": False}
+    def test_pp_ready_carries_fresh_pin_decision_without_digest_drift(self):
+        """PP0 decides pin_anchor at completion time in _pp_prefetch_ready
+        (observing headroom spent while the L3 read was in flight) with
+        record_digest=False so PP stage-capacity digests stay aligned."""
+        for headroom_ok in (False, True):
+            with self.subTest(headroom_ok=headroom_ok):
+                state = {"evictable": 4096, "pinned": False}
+                admits_kwargs = []
 
                 def inc_full_pin(nid, s=state):
                     s["pinned"] = True
@@ -528,14 +589,19 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
                     s["pinned"] = False
                     s["evictable"] = 4096
 
-                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-                cache.pp_size = 2
-                cache.pp_rank = 1
-                cache.ongoing_prefetch = {}
-                cache.prefetch_loaded_tokens_by_reqid = {}
-                cache.root_node_handle = lambda extra_key=None: 0
-                cache._handle_prefetch_result = Mock()
-                cache.tree_core = SimpleNamespace(
+                def fake_admits(demand, *, evictable=None, record_digest=True):
+                    admits_kwargs.append(record_digest)
+                    return headroom_ok
+
+                cache0 = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache0.pp_size = 2
+                cache0.pp_rank = 0
+                cache0.ongoing_prefetch = {}
+                cache0.prefetch_loaded_tokens_by_reqid = {}
+                cache0.root_node_handle = lambda extra_key=None: 0
+                cache0._handle_prefetch_result = Mock()
+                cache0._all_reduce = lambda tensor, _op: None
+                cache0.tree_core = SimpleNamespace(
                     page_size=128,
                     is_eagle=False,
                     is_root=lambda nid: nid == 0,
@@ -543,24 +609,22 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
                     inc_full_pin=inc_full_pin,
                     dec_full_pin=dec_full_pin,
                 )
-                cache.full_evictable_size = lambda s=state: s["evictable"]
-                cache.token_to_kv_pool_allocator = SimpleNamespace(
-                    pools_share_memory=False,
-                    owner_available_size=lambda s=state: s["avail"],
+                cache0.full_evictable_size = lambda s=state: s["evictable"]
+                cache0.window_evictable_size = lambda name: 0
+                cache0.mamba_evictable_size = lambda: 0
+                cache0.token_to_kv_pool_allocator = SimpleNamespace(
+                    pools_share_memory=True,
+                    window_pool_names=lambda: ("swa",),
+                    sub_pool_roles=lambda: ("full", ("swa",), None),
+                    admits=fake_admits,
                 )
 
-                pipeline = BufferModePipeline.__new__(BufferModePipeline)
-                pipeline._cache = cache
-                pipeline.reset()
-                pipeline.anchor_lock_cap_tokens = 32768
-                pipeline._anchor_min_headroom_tokens = 8192
-                cache.buffer_pipeline = pipeline
-
-                # Probe on PP0 sees tight headroom -> returns False without
-                # leaving anchor pinned.
-                self.assertFalse(pipeline.has_anchor_headroom(5))
-                self.assertFalse(state["pinned"])
-                self.assertEqual(state["evictable"], 4096)
+                pipeline0 = BufferModePipeline.__new__(BufferModePipeline)
+                pipeline0._cache = cache0
+                pipeline0.reset()
+                pipeline0.anchor_lock_cap_tokens = 32768
+                pipeline0._anchor_min_headroom_tokens = 2048
+                cache0.buffer_pipeline = pipeline0
 
                 handle = CacheRequestHandle("r_pp", 0)
                 ticket = PPPrefetchTicket(
@@ -570,39 +634,53 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
                     prefix_keys=None,
                     matched_prefix_tokens=[1] * 4096,
                     pool_specs=(),
-                    pin_anchor=pin_decision,
                 )
                 op = PrefetchOperation(handle, ticket.prefetch_key)
                 op.host_indices = torch.arange(256, dtype=torch.int64)
                 op.completed_tokens = 256
-                cache.cache_controller = SimpleNamespace(
-                    take_ready_pp_prefetch=Mock(
-                        return_value=PPPrefetchState(ticket=ticket, operation=op)
-                    ),
+                pp_state = PPPrefetchState(ticket=ticket, operation=op)
+                pp_state.ready_event.set()
+                cache0.cache_controller = SimpleNamespace(
+                    is_pp_prefetch_ready=lambda rid: True,
+                    peek_pp_prefetch_state=lambda rid: pp_state,
+                    take_ready_pp_prefetch=Mock(return_value=pp_state),
                     append_host_mem_release=Mock(),
                 )
 
-                cache._finish_pp_prefetch(handle)
+                verdicts = cache0._pp_prefetch_ready([handle])
+                self.assertEqual(verdicts, [(True, headroom_ok)])
+                # Temporary probe pin is always released and skips digest recording.
+                self.assertFalse(state["pinned"])
+                self.assertEqual(admits_kwargs, [False])
 
-                if pin_decision:
-                    # Downstream honors ticket.pin_anchor=True even when local
-                    # headroom is below reserve, matching PP0 identically.
-                    self.assertIn(handle, pipeline.anchor_locks)
+                # Downstream PP1 follows the ready verdict even if local state differs.
+                ready, pin_anchor = verdicts[0]
+                self.assertTrue(ready)
+                cache0.pp_rank = 1
+                cache0._finish_pp_prefetch(handle, pin_anchor=pin_anchor)
+                if headroom_ok:
+                    self.assertIn(handle, pipeline0.anchor_locks)
                     self.assertTrue(state["pinned"])
                 else:
-                    self.assertNotIn(handle, pipeline.anchor_locks)
+                    self.assertNotIn(handle, pipeline0.anchor_locks)
                     self.assertFalse(state["pinned"])
 
-    def test_pp_shrunk_refetch_retires_consumed_ticket_and_syncs_renewal(self):
-        """When a staged PP prefetch shrinks, _refetch_staged must retire the
-        consumed PP ticket so PP0 accepts the replacement read and
-        sync_pp_prefetch_decision binds it on downstream PP stages."""
+    def test_pp_renewal_generation_and_batched_retry_sync(self):
+        """A higher-generation renewal arriving on PP1 before PP1 retires its
+        consumed ticket must replace the old state and survive late
+        consumed_only retirement; batched sync_pp_prefetch_decisions must relay
+        multiple verdicts in one exchange and tolerate empty retry lists."""
+        from queue import Queue
+        from unittest.mock import patch
+
         cc0 = HybridCacheController.__new__(HybridCacheController)
         cc0.storage_config = SimpleNamespace(pp_rank=0)
         cc0.pp_prefetch_command_group = object()
         cc0.pp_prefetch_state_lock = threading.Lock()
         cc0.pp_prefetch_states = {}
         cc0.pp_prefetch_decisions = {}
+        cc0.pp_prefetch_command_queue = Queue()
+        cc0._next_pp_prefetch_generation = 0
 
         cc1 = HybridCacheController.__new__(HybridCacheController)
         cc1.storage_config = SimpleNamespace(pp_rank=1)
@@ -610,65 +688,104 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         cc1.pp_prefetch_state_lock = threading.Lock()
         cc1.pp_prefetch_states = {}
         cc1.pp_prefetch_decisions = {}
+        cc1.page_size = 128
+        cc1.prefetch_threshold = 128
+        cc1.prefetch_tokens_occupied = 0
+        cc1.prefetch_buffer = Queue()
+        cc1.storage_stop_event = threading.Event()
+        cc1.storage_backend = SimpleNamespace(consumes_kv_hints=lambda: False)
+        cc1.mem_pool_host = SimpleNamespace(
+            available_size=lambda pool=None: 1024,
+            alloc=lambda size, pool=None: torch.arange(size, dtype=torch.int64),
+            free=Mock(),
+        )
+        cc1._storage_hit_query = lambda op: (["h1"], 128)
+        cc1._sync_prefetch_hit_query = lambda op, hits: hits
 
         handle = CacheRequestHandle("r_pp_shrunk", 0)
-        ticket = PPPrefetchTicket(
-            handle=handle,
-            prefetch_key=RadixKey(array("q", [2] * 256)),
-            last_hash=None,
-            prefix_keys=None,
-            matched_prefix_tokens=[1] * 256,
-            pool_specs=(),
+        key = RadixKey(array("q", [2] * 256))
+        sub1 = cc0.submit_prefetch(handle, key, None, None, [1] * 256, None)
+        ticket1 = cc0.pp_prefetch_command_queue.get_nowait()
+        self.assertEqual(ticket1.generation, 1)
+        self.assertTrue(sub1.decision)
+
+        # Mark generation 1 consumed on both PP0 and PP1.
+        cc0.pp_prefetch_states[handle.rid].consumed = True
+        cc0.pp_prefetch_decisions.pop(handle.rid, None)
+        op1_pp1 = PrefetchOperation(handle, key)
+        cc1.pp_prefetch_states[handle.rid] = PPPrefetchState(
+            ticket=ticket1, operation=op1_pp1, consumed=True
         )
-        for cc in (cc0, cc1):
-            op = PrefetchOperation(handle, ticket.prefetch_key)
-            cc.pp_prefetch_states[handle.rid] = PPPrefetchState(
-                ticket=ticket, operation=op, consumed=True
-            )
 
-        # Before retirement, PP0's consumed ticket rejects any new submission.
+        # PP0 shrinks and retires its consumed ticket, then submits generation 2.
         self.assertEqual(cc0.get_prefetch_submission(handle.rid).decision, False)
-
-        # _refetch_staged on both PP0 and PP1 retires the consumed ticket.
-        for pp_rank, cc in ((0, cc0), (1, cc1)):
-            cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-            cache.pp_size = 2
-            cache.pp_rank = pp_rank
-            cache.cache_controller = cc
-            cache.storage_prefetch_retries = StoragePrefetchRetries()
-            pipeline = BufferModePipeline.__new__(BufferModePipeline)
-            pipeline._cache = cache
-            pipeline.reset()
-            pipeline.release_staged_hold = Mock()
-            staged = _StagedPrefetch(
-                request=handle,
-                key_tokens=array("q", [1] * 512),
-                extra_key=None,
-                cache_salt=None,
-                matched_len=256,
-                num_tokens=256,
-                occupied_tokens=256,
-                host_indices=torch.arange(256, dtype=torch.int64),
-                aux_xfers=[],
-                hash_values=[],
-                operation_id=1,
-            )
-            pipeline._refetch_staged(staged)
-
+        cc0.release_pp_prefetch(handle.rid, consumed_only=True)
         self.assertIsNone(cc0.get_prefetch_submission(handle.rid))
-        self.assertNotIn(handle.rid, cc0.pp_prefetch_states)
-        self.assertNotIn(handle.rid, cc1.pp_prefetch_states)
+        cc0.submit_prefetch(handle, key, None, None, [1] * 128, None)
+        ticket2 = cc0.pp_prefetch_command_queue.get_nowait()
+        self.assertEqual(ticket2.generation, 2)
 
-        # Downstream stage binds the renewed ticket via sync_pp_prefetch_decision.
+        # PP1 receives ticket2 on its command worker BEFORE PP1 runs
+        # _refetch_staged / release_pp_prefetch(consumed_only=True).
+        commands = iter([ticket2, None])
+        with (
+            patch.object(torch.distributed, "get_rank", return_value=1),
+            patch.object(
+                torch.distributed, "get_process_group_ranks", return_value=[0, 1]
+            ),
+            patch(
+                f"{HybridCacheController.__module__}.broadcast_pyobj",
+                side_effect=lambda *args, **kwargs: [next(commands)],
+            ),
+        ):
+            cc1.pp_prefetch_command_thread_func()
+
+        new_state = cc1.pp_prefetch_states.get(handle.rid)
+        self.assertIsNotNone(new_state)
+        self.assertEqual(new_state.ticket.generation, 2)
+        self.assertIsNot(new_state.operation, op1_pp1)
+        self.assertFalse(new_state.consumed)
+
+        # Late _refetch_staged on PP1 calls release_pp_prefetch(consumed_only=True)
+        # and must preserve the new unconsumed generation-2 state.
+        cc1.release_pp_prefetch(handle.rid, consumed_only=True)
+        self.assertIs(cc1.pp_prefetch_states.get(handle.rid), new_state)
+
+        # Batched retry decision sync relays multiple verdicts in one exchange
+        # and handles empty batches cleanly without hanging.
+        cache0 = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache0.pp_size = 2
+        cache0.pp_rank = 0
+        cache0.cache_controller = cc0
+        cache0._pending_pp_prefetch_decisions = {}
+
         cache1 = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache1.pp_size = 2
         cache1.pp_rank = 1
         cache1.cache_controller = cc1
-        cache1._all_reduce = lambda tensor, _op: tensor.fill_(1)
-        cache1.sync_pp_prefetch_decision(handle.rid, None)
-        self.assertIs(
-            cc1.pp_prefetch_decisions.get(handle.rid), PPPrefetchDecision.TICKETED
-        )
+        cache1._pending_pp_prefetch_decisions = {}
+
+        wire = []
+        cache0._pp_sync = lambda data, **kw: wire.append(data.clone())
+        cache1._pp_sync = lambda data, **kw: data.copy_(wire.pop(0))
+
+        # Empty round: only 1 tiny header tensor exchanged, no bind calls.
+        cache0.sync_pp_prefetch_decisions()
+        self.assertEqual(len(wire), 1)
+        cache1.sync_pp_prefetch_decisions()
+        self.assertEqual(wire, [])
+
+        # Multiple requests retried in the same pass -> one header + one payload.
+        cache0.queue_pp_prefetch_decision("r_a", True)
+        cache0.queue_pp_prefetch_decision("r_b", False)
+        cache0.queue_pp_prefetch_decision("r_c", True)
+        cache0.sync_pp_prefetch_decisions()
+        self.assertEqual(len(wire), 2)
+        cache1.sync_pp_prefetch_decisions()
+        self.assertEqual(wire, [])
+        self.assertIs(cc1.pp_prefetch_decisions["r_a"], PPPrefetchDecision.TICKETED)
+        self.assertIs(cc1.pp_prefetch_decisions["r_b"], PPPrefetchDecision.SKIPPED)
+        self.assertIs(cc1.pp_prefetch_decisions["r_c"], PPPrefetchDecision.TICKETED)
 
 
 if __name__ == "__main__":

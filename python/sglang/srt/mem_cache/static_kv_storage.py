@@ -388,11 +388,13 @@ class StaticKVStorage:
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
         page_size = allocator.page_size
-        need_tokens = (
+        num_new_pages = (
             get_num_new_pages(seq_lens=seq_lens_cpu, page_size=page_size, decode=True)
-            * page_size
             if page_size > 1
-            else len(seq_lens)
+            else None
+        )
+        need_tokens = (
+            num_new_pages * page_size if num_new_pages is not None else len(seq_lens)
         )
         if need_tokens > 0:
             make_room(need_tokens)
@@ -403,6 +405,8 @@ class StaticKVStorage:
         extra_alloc_kwargs = {}
         if req_to_token_write is not None:
             extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
+        if num_new_pages is not None:
+            extra_alloc_kwargs["num_new_pages"] = num_new_pages
         if is_dsv4:
             c128_num_pages = allocator.c128_num_pages_needed(
                 (seq_lens_cpu - 1).clamp(min=0), seq_lens_cpu

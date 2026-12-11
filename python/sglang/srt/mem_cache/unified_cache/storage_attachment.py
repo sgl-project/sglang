@@ -499,4 +499,7 @@ class StorageAttachment:
         if cache._heals_storage_swa_gap:
             cache._storage_swa_gap_end_by_reqid.clear()
         cache.storage_prefetch_retries.clear()
+        pending = getattr(cache, "_pending_pp_prefetch_decisions", None)
+        if pending is not None:
+            pending.clear()
         cache._storage_prefetch_wait.clear()

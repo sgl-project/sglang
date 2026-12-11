@@ -668,6 +668,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         key: Callable[[], Any],
         on_stage: Callable[[ChainSnapshot], Any],
         combine: Callable = all,
+        *,
+        record_digest: bool = True,
     ):
         """Question ``(op, key())`` answered by ``on_stage`` on the pricing snapshot,
         or under pipeline stages ``combine`` of its answers on every stage's
@@ -676,7 +678,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         if capacity is None:
             return on_stage(self.pricing_snapshot())
         answer = combine(on_stage(s) for s in self._stage_snapshots())
-        if capacity.checks:
+        if record_digest and capacity.checks:
             capacity.note(op, key(), answer)
         return answer
 
@@ -955,6 +957,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         *,
         evictable: Optional[Dict[str, int]] = None,
         empty_pool: bool = False,
+        record_digest: bool = True,
     ) -> bool:
         """Whether ``demand`` fits once ``evictable`` cached entries (tokens per
         sub-pool, slots for state) are evicted, or in an empty pool. Every
@@ -980,7 +983,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
 
         if units is None:
-            return self._ask("admits", key, lambda snapshot: False)
+            return self._ask(
+                "admits", key, lambda snapshot: False, record_digest=record_digest
+            )
         demands, reclaim = units
         return self._ask(
             "admits",
@@ -988,6 +993,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             lambda snapshot: self._admits_on(
                 snapshot, demand.state_slots, demands, reclaim, empty_pool
             ),
+            record_digest=record_digest,
         )
 
     def _admission_units(
@@ -2122,13 +2128,16 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
+        *,
+        num_new_pages: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         """Paged decode: one new token per request, consuming a page only when the
         decode wraps."""
         with record_function("ChainAllocator.alloc_decode"):
-            num_new_pages = get_num_new_pages(
-                seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
-            )
+            if num_new_pages is None:
+                num_new_pages = get_num_new_pages(
+                    seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
+                )
 
             def decode_tokens(free_pages: torch.Tensor) -> torch.Tensor:
                 bs = len(seq_lens)

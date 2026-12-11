@@ -297,6 +297,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: Optional[torch.Tensor],
         req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         swa: Optional[Tuple[PagedTokenToKVPoolAllocator, torch.Tensor]] = None,
+        num_new_pages: Optional[int] = None,
     ):
         """req_to_token_write=(req_to_token, req_pool_indices): read last_loc from
         and write the new slot to req_to_token in the same launch (last_loc unused).
@@ -307,16 +308,16 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
 
         bs = len(seq_lens)
+        if num_new_pages is None:
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                decode=True,
+            )
         allocators = [self] if swa is None else [self, swa[0]]
         for a in allocators:
-            if bs > len(a.free_pages):
+            if num_new_pages > len(a.free_pages):
                 a.merge_and_sort_free()
-
-        num_new_pages = get_num_new_pages(
-            seq_lens=seq_lens_cpu,
-            page_size=self.page_size,
-            decode=True,
-        )
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
 
