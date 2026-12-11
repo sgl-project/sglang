@@ -5030,6 +5030,80 @@ class TestErgoServingBundle(CustomTestCase):
                     resolution_result(sa, "moe_runner_backend"), "flashinfer_mxfp4"
                 )
 
+    def test_sm90_mxfp4_marlin_overrides(self):
+        from sglang.srt.server_args import ServerArgs
+
+        hf_mxfp4 = PretrainedConfig(quantization_config={"quant_method": "mxfp4"})
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        tok = SimpleNamespace(control_protocol=None)
+
+        def _resolve(platform_kw, **sa_kw):
+            facts = {
+                "is_sm90": False,
+                "is_sm100": False,
+                "is_sm120": False,
+            }
+            facts.update(platform_kw)
+            with (
+                override_platform(**facts),
+                patch(target, return_value=tok),
+            ):
+                sa = ServerArgs(model_path="dummy", **sa_kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, hf_mxfp4
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                return sa
+
+        # SM90 + mxfp4 defaults to marlin + all-reduce EP (none), including with DP attention.
+        for dp_size in (1, 2, 4, 8):
+            sa_sm90 = _resolve(
+                {"is_sm90": True},
+                tp_size=8,
+                ep_size=8,
+                attn_dp_size=dp_size,
+                enable_dp_lm_head=dp_size > 1,
+            )
+            self.assertEqual(resolution_result(sa_sm90, "moe_runner_backend"), "marlin")
+            self.assertEqual(resolution_result(sa_sm90, "moe_a2a_backend"), "none")
+
+        # SM100 + mxfp4 keeps deep_gemm + deepep_v2 default, and honors explicit none.
+        sa_sm100 = _resolve({"is_sm100": True}, tp_size=8, ep_size=8)
+        self.assertEqual(resolution_result(sa_sm100, "moe_runner_backend"), "deep_gemm")
+        self.assertEqual(resolution_result(sa_sm100, "moe_a2a_backend"), "deepep_v2")
+
+        sa_sm100_none = _resolve(
+            {"is_sm100": True}, tp_size=8, ep_size=8, moe_a2a_backend="none"
+        )
+        self.assertEqual(resolution_result(sa_sm100_none, "moe_a2a_backend"), "none")
+
+        # SM90 + mxfp4 rejects deep_gemm and marlin+deepep_v2.
+        with self.assertRaisesRegex(ValueError, "marlin"):
+            _resolve(
+                {"is_sm90": True},
+                tp_size=8,
+                ep_size=8,
+                moe_runner_backend="deep_gemm",
+            )
+        with self.assertRaisesRegex(ValueError, "none"):
+            _resolve(
+                {"is_sm90": True},
+                tp_size=8,
+                ep_size=8,
+                moe_runner_backend="marlin",
+                moe_a2a_backend="deepep_v2",
+            )
+        # Non-SM90/SM100 rejects mxfp4 even with marlin.
+        with self.assertRaisesRegex(ValueError, "Blackwell"):
+            _resolve(
+                {},
+                tp_size=8,
+                ep_size=8,
+                moe_runner_backend="marlin",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -493,6 +493,122 @@ def test_should_combine_shared_respects_custom_allreduce_limit():
         assert ffn._should_combine_shared(hidden(256), decode_fb) is False
 
 
+def test_dp_allreduce_ep_dispatch_and_idle_rank():
+    from sglang.srt.layers.dp_attention import DpPaddingMode
+
+    ffn = object.__new__(ergo_mod.ErgoMoEFeedForward)
+    ffn.shard_shared_expert = True
+    ffn.dp_allreduce_ep = True
+    ffn._routed_experts = lambda g: g * 2.0
+
+    # DP all-reduce EP never packs shared (attn_tp) with routed (tp) reductions.
+    decode_fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    assert ffn._should_combine_shared(torch.empty((4, 8), dtype=torch.bfloat16), decode_fb) is False
+
+    calls = []
+
+    class _FakeGroup:
+        def __init__(self, name: str):
+            self.name = name
+
+        def all_reduce(self, t: torch.Tensor) -> torch.Tensor:
+            calls.append(("all_reduce", self.name, tuple(t.shape)))
+            return t * 3.0
+
+    tp_g, atp_g = _FakeGroup("tp"), _FakeGroup("attn_tp")
+
+    def run_case(dp_size: int, tp_size: int, padding, local_rows: int, global_rows: int):
+        calls.clear()
+        p = SimpleNamespace(
+            tp_size=tp_size,
+            attn_dp_size=dp_size,
+            attn_tp_size=tp_size // dp_size,
+            tp_group=tp_g,
+            attn_tp_group=atp_g,
+        )
+        fb = SimpleNamespace(dp_padding_mode=padding)
+        x = torch.ones((local_rows, 8), dtype=torch.bfloat16)
+        gbuf = torch.ones((global_rows, 8), dtype=torch.bfloat16)
+        lbuf = torch.zeros((local_rows, 8), dtype=torch.bfloat16)
+
+        def fake_rs(lo, ro):
+            calls.append(("reduce_scatter", tuple(lo.shape), tuple(ro.shape)))
+            lo.fill_(7.0)
+
+        def fake_scatter(lo, ro, _fb):
+            calls.append(("scatter", tuple(lo.shape), tuple(ro.shape)))
+            if lo.shape[0] > 0:
+                lo.copy_(ro[: lo.shape[0]])
+
+        with (
+            patch.object(ergo_mod, "get_parallel", return_value=p),
+            patch.object(ergo_mod, "get_global_dp_buffer", return_value=gbuf),
+            patch.object(
+                ergo_mod,
+                "get_local_dp_buffer",
+                side_effect=lambda grp: (calls.append(("lbuf_group", grp.name)), lbuf)[1],
+            ),
+            patch.object(
+                ergo_mod,
+                "dp_gather_replicate",
+                side_effect=lambda g, lx, _fb: calls.append(
+                    ("gather", tuple(g.shape), tuple(lx.shape))
+                ),
+            ),
+            patch.object(ergo_mod, "can_use_dp_reduce_scatter", return_value=True),
+            patch.object(ergo_mod, "dp_reduce_scatter_tensor", side_effect=fake_rs),
+            patch.object(ergo_mod, "dp_scatter", side_effect=fake_scatter),
+        ):
+            return ffn._forward_dp_allreduce_ep(x, fb), list(calls)
+
+    # DP4/TP2/EP8 MAX_LEN -> reduce_scatter with attn_tp_group local buffer
+    out, c = run_case(4, 8, DpPaddingMode.MAX_LEN, 4, 16)
+    assert out.shape == (4, 8) and torch.all(out == 7.0)
+    assert ("lbuf_group", "attn_tp") in c and ("reduce_scatter", (4, 8), (16, 8)) in c
+
+    # DP8/TP1/EP8 MAX_LEN -> reduce_scatter with tp_group local buffer
+    out, c = run_case(8, 8, DpPaddingMode.MAX_LEN, 2, 16)
+    assert out.shape == (2, 8) and torch.all(out == 7.0)
+    assert ("lbuf_group", "tp") in c and ("reduce_scatter", (2, 8), (16, 8)) in c
+
+    # DP4/TP2/EP8 SUM_LEN active rank -> tp_group.all_reduce + dp_scatter
+    out, c = run_case(4, 8, DpPaddingMode.SUM_LEN, 6, 10)
+    assert out.shape == (6, 8) and torch.all(out == 6.0)
+    assert ("all_reduce", "tp", (10, 8)) in c and ("scatter", (6, 8), (10, 8)) in c
+
+    # DP4/TP2/EP8 SUM_LEN 0-row idle rank -> participates in gather + all_reduce, returns (0, 8)
+    out, c = run_case(4, 8, DpPaddingMode.SUM_LEN, 0, 10)
+    assert out.shape == (0, 8)
+    assert ("all_reduce", "tp", (10, 8)) in c and ("scatter", (0, 8), (10, 8)) in c
+
+    # Init rejects attn_cp_size > 1 under DP all-reduce EP.
+    reset_context()
+    cfg = ErgoConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        shared_intermediate_size=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+    )
+    with (
+        get_parallel().override(
+            moe_tp_size=1,
+            moe_ep_size=8,
+            moe_ep_rank=0,
+            attn_tp_size=2,
+            attn_tp_rank=0,
+            attn_dp_size=2,
+            attn_cp_size=2,
+        ),
+        patch.object(ergo_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE),
+        patch.object(ergo_mod, "is_dp_attention_enabled", return_value=True),
+    ):
+        with pytest.raises(ValueError, match="attn_cp_size == 1"):
+            ergo_mod.ErgoMoEFeedForward(cfg, lid=1, qcfg=None, prefix="model.layers.1")
+    reset_context()
+
+
 def test_ergo_collective_parity_4rank_gloo():
     with tempfile.TemporaryDirectory(prefix="ergo_gloo_") as tmpdir:
         rendezvous = os.path.join(tmpdir, "rendezvous")
