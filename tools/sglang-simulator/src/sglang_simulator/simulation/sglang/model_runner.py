@@ -1,13 +1,14 @@
 import logging
 import math
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
 import torch
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
 from sglang_simulator.simulation.sglang.forward_timing import (
+    SIM_PP_TIMING_KEY,
     AttentionDPTimingCoordinator,
     ForwardTiming,
     ForwardTimingCoordinator,
@@ -65,6 +66,54 @@ def _make_mock_model_loader(model_runner_type):
     return None
 
 
+@contextmanager
+def _cpu_meta_quant_compat(device):
+    """Allow Blackwell NVFP4/MXFP4 meta-weight construction on a CPU simulator host."""
+    if str(device) != "cpu":
+        yield
+        return
+
+    with ExitStack() as stack:
+        try:
+            from sglang.srt.runtime_context import get_platform, override_platform
+        except ImportError:
+            pass
+        else:
+            platform = get_platform()
+            overrides = {
+                attr: True
+                for attr in ("is_blackwell", "is_sm100")
+                if hasattr(platform, attr) and not getattr(platform, attr)
+            }
+            if overrides:
+                stack.enter_context(override_platform(**overrides))
+
+        try:
+            from sglang.srt.layers.linear import LinearBase
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        except ImportError:
+            pass
+        else:
+            orig_get_quant_method = Mxfp4Config.get_quant_method
+
+            def _compat_mxfp4_get_quant_method(self, layer, prefix):
+                try:
+                    return orig_get_quant_method(self, layer, prefix)
+                except NotImplementedError:
+                    if isinstance(layer, LinearBase):
+                        return UnquantizedLinearMethod()
+                    return None
+
+            stack.enter_context(
+                patch.object(
+                    Mxfp4Config, "get_quant_method", _compat_mxfp4_get_quant_method
+                )
+            )
+
+        yield
+
+
 class C_ForwardBatchHook(BaseHook):
     HOOK_CLASS_NAME = "ForwardBatch"
     HOOK_MODULE_NAME = "sglang.srt.model_executor.forward_batch_info"
@@ -108,6 +157,7 @@ class C_ModelRunnerHook(BaseHook):
             with (
                 model_parallel_layout(self.server_args),
                 getattr(self, "model_context", nullcontext)(),
+                _cpu_meta_quant_compat(self.device),
             ):
                 self.model = build_meta_model(self.model_config, self.device)
             self.dtype = self.model_config.dtype
@@ -148,17 +198,24 @@ class C_ModelRunnerHook(BaseHook):
             self.simulation_ready_at = 0.0
             self.simulation_mode = SimulationMode(Envs.simulation_mode())
             self.simulation_ignore_cpu_overhead = ConfigManager.ignore_cpu_overhead()
+            self.simulation_pp_rank = int(getattr(parallel, "pp_rank", 0))
+            self.simulation_pp_size = int(getattr(parallel, "pp_size", 1))
 
-        def wrapped_forward(self, forward_batch, *args, **kwargs):
+        def wrapped_forward(
+            self, forward_batch, *args, pp_proxy_tensors=None, **kwargs
+        ):
             from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+            from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
             from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 
-            output = LogitsProcessorOutput(
-                next_token_logits=torch.empty(
-                    size=(forward_batch.batch_size, self.model_config.vocab_size),
-                    device=self.device,
-                )
+            upstream_pp = (
+                pp_proxy_tensors.tensors.get(SIM_PP_TIMING_KEY)
+                if pp_proxy_tensors is not None
+                else None
             )
+            pp_rank = getattr(self, "simulation_pp_rank", 0)
+            pp_size = getattr(self, "simulation_pp_size", 1)
+
             # A blocking prediction consumes part of this device deadline in real time.
             if self.simulation_mode == SimulationMode.BLOCKING:
                 launch_time = time.time()
@@ -166,44 +223,146 @@ class C_ModelRunnerHook(BaseHook):
             local_batch = _local_batch(forward_batch)
             coordinator = self.simulation_coordinator
             load = StateManager.pop_hicache_l2_load_dur()
-            if self.simulation_mode == SimulationMode.BLOCKING:
-                compute_start = coordinator.shared_compute_start(
-                    max(self.simulation_ready_at, launch_time + load)
-                )
             batches = coordinator.gather_batches(local_batch)
-            duration, error = None, None
+            stage_duration, hop_comm, error = None, 0.0, None
+            stage_metrics_local: dict = {}
             if coordinator.is_root:
                 try:
-                    duration = float(self.simulation_predictor.predict_step(batches))
-                    if not math.isfinite(duration) or duration < 0:
+                    if pp_size > 1:
+                        stage_duration = float(
+                            self.simulation_predictor.predict_stage_step(
+                                batches, pp_rank=pp_rank, pp_size=pp_size
+                            )
+                        )
+                    else:
+                        stage_duration = float(
+                            self.simulation_predictor.predict_step(batches)
+                        )
+                    if not math.isfinite(stage_duration) or stage_duration < 0:
                         raise ValueError(
-                            f"Invalid step latency {duration} for {batches}"
+                            f"Invalid step latency {stage_duration} for {batches}"
+                        )
+                    if (
+                        pp_rank > 0
+                        and upstream_pp is not None
+                        and any(b.reqs for b in batches)
+                    ):
+                        comm_batch = next((b for b in batches if b.reqs), local_batch)
+                        hop_comm = float(
+                            self.simulation_predictor.predict_pp_comm_time(
+                                comm_batch,
+                                src_stage=pp_rank - 1,
+                                dst_stage=pp_rank,
+                                pp_size=pp_size,
+                            )
+                        )
+                        if not math.isfinite(hop_comm) or hop_comm < 0:
+                            raise ValueError(
+                                f"Invalid PP comm latency {hop_comm} for {local_batch}"
+                            )
+                    if pp_size > 1:
+                        stage_metrics_local = (
+                            self.simulation_predictor.get_stage_metrics(pp_rank)
                         )
                 except Exception as exc:
                     error = exc
-            duration = coordinator.share_duration(duration, error)
+            stage_duration = coordinator.share_duration(stage_duration, error)
+            if pp_size > 1:
+                hop_comm = coordinator.share_duration(hop_comm, None)
             cost = time.perf_counter() - start
             StateManager.record_prediction_time(cost)
+
+            upstream_ready_at = (
+                float(upstream_pp["ready_at"]) + hop_comm
+                if pp_rank > 0 and upstream_pp is not None
+                else 0.0
+            )
             if self.simulation_mode == SimulationMode.BLOCKING:
                 now = launch_time
+                compute_start = coordinator.shared_compute_start(
+                    max(self.simulation_ready_at, now + load, upstream_ready_at)
+                )
             else:
                 now = offline_time(self.simulation_ignore_cpu_overhead)
-                compute_start = max(self.simulation_ready_at, now + load)
+                compute_start = max(
+                    self.simulation_ready_at, now + load, upstream_ready_at
+                )
             # Transfers for this batch can run while an earlier forward is in flight.
-            # Its compute waits for both that forward and its own inputs.
+            # On PP stage r > 0, compute also waits for upstream activations + P2P hop.
             load_ready_at = now + load
-            visible_load_start = max(now, self.simulation_ready_at)
-            self.simulation_ready_at = compute_start + duration
-            output.simulation_timing = ForwardTiming(
+            visible_load_start = max(now, self.simulation_ready_at, upstream_ready_at)
+            visible_load = max(load_ready_at - visible_load_start, 0.0)
+            self.simulation_ready_at = compute_start + stage_duration
+
+            stage_predictor_metrics: tuple[dict, ...] = ()
+            if pp_size > 1:
+                if pp_rank > 0 and upstream_pp is not None:
+                    upstream_m = tuple(
+                        dict(m) for m in upstream_pp.get("stage_predictor_metrics", ())
+                    )
+                    if upstream_m or stage_metrics_local:
+                        stage_predictor_metrics = (
+                            *upstream_m,
+                            dict(stage_metrics_local),
+                        )
+                elif stage_metrics_local:
+                    stage_predictor_metrics = (dict(stage_metrics_local),)
+
+            if pp_rank > 0 and upstream_pp is not None:
+                stage_durations = (
+                    *(float(d) for d in upstream_pp.get("stage_durations", ())),
+                    stage_duration,
+                )
+                comm_duration = float(upstream_pp.get("comm_duration", 0.0)) + hop_comm
+                total_duration = sum(stage_durations) + comm_duration
+                total_pred_cost = float(upstream_pp.get("prediction_cost", 0.0)) + (
+                    cost if coordinator.is_root else 0.0
+                )
+                total_load = max(float(upstream_pp.get("load_duration", 0.0)), load)
+                total_visible_load = (
+                    float(upstream_pp.get("visible_load", 0.0)) + visible_load
+                )
+            else:
+                stage_durations = (stage_duration,)
+                comm_duration = 0.0
+                total_duration = stage_duration
+                total_pred_cost = cost if coordinator.is_root else 0.0
+                total_load = load
+                total_visible_load = visible_load
+
+            timing = ForwardTiming(
                 batch=local_batch,
-                duration=duration,
+                duration=total_duration,
                 ready_at=self.simulation_ready_at,
-                prediction_cost=cost if coordinator.is_root else 0.0,
+                prediction_cost=total_pred_cost,
                 ignore_cpu_overhead=self.simulation_ignore_cpu_overhead,
                 mode=self.simulation_mode,
-                load_duration=load,
-                visible_load=max(load_ready_at - visible_load_start, 0.0),
+                load_duration=total_load,
+                visible_load=total_visible_load,
+                stage_durations=stage_durations,
+                comm_duration=comm_duration,
+                stage_predictor_metrics=stage_predictor_metrics,
             )
+
+            pp_group = getattr(self, "pp_group", None)
+            if pp_group is not None and not pp_group.is_last_rank:
+                # Non-last PP stages pass only lightweight causal timing metadata
+                # through native PPProxyTensors — zero hidden-state tensor payload.
+                proxy = PPProxyTensors({SIM_PP_TIMING_KEY: timing.to_pp_payload()})
+                proxy.simulation_timing = timing
+                return ModelRunnerOutput(
+                    logits_output=proxy,
+                    can_run_graph=False,
+                    expert_distribution_metrics=None,
+                )
+
+            output = LogitsProcessorOutput(
+                next_token_logits=torch.empty(
+                    size=(forward_batch.batch_size, 1),
+                    device=self.device,
+                )
+            )
+            output.simulation_timing = timing
             return ModelRunnerOutput(
                 logits_output=output,
                 can_run_graph=False,

@@ -82,10 +82,7 @@ class TestDSAIndexerFp4(CustomTestCase):
         self.enterContext(envs.SGLANG_DSA_FUSE_TOPK.override(False))
         self.batch_size = 1
         self._init_model_runner({"use_fp4_indexer": True} if fp4 else None)
-        indexer = self._create_indexer()
-        if gate:
-            with torch.device(self.device):
-                indexer.enable_flashindexer()
+        indexer = self._create_indexer(enable_flashindexer=gate)
         for parameter in indexer.parameters():
             torch.nn.init.normal_(parameter, std=0.02)
 

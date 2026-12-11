@@ -15,7 +15,8 @@ from functools import lru_cache
 
 import pytest
 import torch
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, try_to_load_from_cache
+from safetensors import safe_open
 
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2KleinPipelineConfig,
@@ -165,11 +166,18 @@ CASES = [
 _MAX_MATERIALIZED_NUMEL = 1 << 21
 
 
-def _header_state_dict(repo_id: str, filename: str) -> dict[str, torch.Tensor]:
+def _tensor_shapes(repo_id: str, filename: str):
+    cached = try_to_load_from_cache(repo_id, filename)
+    if isinstance(cached, str):
+        with safe_open(cached, framework="pt") as f:
+            return {k: f.get_slice(k).get_shape() for k in f.keys()}
     tensors = HfApi().parse_safetensors_file_metadata(repo_id, filename).tensors
+    return {name: info.shape for name, info in tensors.items()}
+
+
+def _header_state_dict(repo_id: str, filename: str) -> dict[str, torch.Tensor]:
     state_dict = {}
-    for name, info in tensors.items():
-        shape = list(info.shape)
+    for name, shape in _tensor_shapes(repo_id, filename).items():
         numel = 1
         for size in shape:
             numel *= size
@@ -192,19 +200,19 @@ def _base_layers(base_model: str) -> frozenset[str]:
     """Names of the DiT layers a LoRA can target, from the base checkpoint."""
     arch = _arch_config(base_model)
     param_names_mapping_fn = get_param_names_mapping(arch.param_names_mapping)
-    api = HfApi()
     _, pattern = BASES[base_model]
-    files = [
-        name
-        for name in fnmatch.filter(api.list_repo_files(base_model), pattern)
-        if name.endswith(".safetensors")
-    ]
+    files = [pattern]
+    if "*" in pattern:
+        files = [
+            name
+            for name in fnmatch.filter(HfApi().list_repo_files(base_model), pattern)
+            if name.endswith(".safetensors")
+        ]
     assert files, f"no transformer weights in {base_model}"
     layers = set()
     for filename in files:
-        tensors = api.parse_safetensors_file_metadata(base_model, filename).tensors
-        for name, info in tensors.items():
-            if not name.endswith(".weight") or len(info.shape) != 2:
+        for name, shape in _tensor_shapes(base_model, filename).items():
+            if not name.endswith(".weight") or len(shape) != 2:
                 continue
             target_name, _, _ = param_names_mapping_fn(
                 name.replace("model.diffusion_model.", "")
