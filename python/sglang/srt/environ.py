@@ -1147,6 +1147,8 @@ class Envs:
     SGLANG_USE_AITER = EnvBool(False)
     # gfx950: BF16/FP16 unquantized linears without bias run the vendored tlx.ops.mm
     # (sglang.kernels.ops.gemm.tlx) ahead of every other dense GEMM path. Needs TLX (uTLX or fbtriton).
+    # gfx1250 diffusion: the ten measured FLUX.2 BF16 projections use installed
+    # triton.tlx.ops.mm. Requires fbtriton with gfx1250 mm; native elsewhere.
     SGLANG_USE_TLX_GEMM = EnvBool(False)
     # gfx950 ROCm Muse Spark: residual-stream boundaries that need no FP8 or router copy of their output run the
     # vendored tlx.ops.norm_residual_norm (sglang.kernels.ops.layernorm.tlx) instead of the fused Triton kernel,
