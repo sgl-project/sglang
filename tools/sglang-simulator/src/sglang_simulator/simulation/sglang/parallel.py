@@ -112,10 +112,6 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
 
     distribution = ConfigManager.get_correct_drafts_distribution(0)
     if distribution.enabled:
-        if server_args.pp_size > 1:
-            # PP reconstructs decode results from the last stage without the
-            # simulated per-request draft counts needed for token and KV commits.
-            raise ValueError("spec_correct_drafts_histogram requires pp_size=1")
         algorithm = (server_args.speculative_algorithm or "NEXTN").upper()
         if algorithm not in (
             "NEXTN",

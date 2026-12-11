@@ -2,6 +2,7 @@ import heapq
 import importlib
 import json
 import time
+from copy import copy
 from dataclasses import asdict
 from functools import partial
 from typing import Any
@@ -20,6 +21,11 @@ from sglang_simulator.simulation.sglang.forward_timing import (
 )
 from sglang_simulator.simulation.sglang.parallel import is_pp_rank_zero
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
+from sglang_simulator.simulation.sglang.speculative import (
+    SIM_PP_DRAFTS_KEY,
+    apply_verify_result,
+    reserve_correct_drafts,
+)
 from sglang_simulator.simulation.types import (
     RequestStats,
     SimulationMode,
@@ -277,8 +283,43 @@ class C_SchedulerRequestReceiver(BaseHook):
         SimulationMode(Envs.simulation_mode())
     )
 
+    # Set by the owning scheduler after the native worker establishes its context.
+    output_length_policy = None
+
     @classmethod
     def hook(cls, target):
+        pull_raw = target._pull_raw_reqs
+
+        def pull_and_sample(self):
+            requests = pull_raw(self)
+            policy = cls.output_length_policy
+            if not requests or policy is None:
+                return requests
+            from sglang.srt.managers.io_struct import (
+                BatchTokenizedGenerateReqInput,
+                TokenizedGenerateReqInput,
+            )
+
+            # Only the ingress leader owns this policy. Assign the budget before
+            # any TP broadcast, PP relay or deferred request behind a pause.
+            for item in requests:
+                for req in (
+                    item.batch
+                    if isinstance(item, BatchTokenizedGenerateReqInput)
+                    else (item,)
+                ):
+                    if (
+                        isinstance(req, TokenizedGenerateReqInput)
+                        and req.sampling_params.max_new_tokens != 0
+                    ):
+                        params = copy(req.sampling_params)
+                        params.max_new_tokens = policy.sample(
+                            max_length=self.model_config.context_len
+                        )
+                        req.sampling_params = params
+            return requests
+
+        target._pull_raw_reqs = pull_and_sample
         if Envs.simulation_mode() == "BLOCKING":
             return
         original_recv_requests = target.recv_requests
@@ -343,6 +384,19 @@ class C_SchedulerHook(BaseHook):
                 seed
             )
             original_init(self, *args, **kwargs)
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            self.sim_shared_length = parallel.pp_size > 1 or parallel.attn_tp_size > 1
+            C_SchedulerRequestReceiver.output_length_policy = (
+                self.sim_output_length
+                if self.sim_shared_length
+                and parallel.pp_rank == 0
+                and parallel.attn_tp_rank == 0
+                and self.disaggregation_mode != DisaggregationMode.PREFILL
+                and self.sim_output_length.mode != "request"
+                else None
+            )
             if self.sim_draft_distribution.enabled and self.rust_server is None:
                 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -425,14 +479,17 @@ class C_SchedulerHook(BaseHook):
             if (
                 self.disaggregation_mode != DisaggregationMode.PREFILL
                 and params.max_new_tokens != 0
+                and self.sim_output_length.mode != "request"
             ):
-                length = self.sim_output_length.sample(
-                    max_length=self.max_req_len - len(req.origin_input_ids)
+                remaining = max(0, self.max_req_len - len(req.origin_input_ids))
+                length = (
+                    min(params.max_new_tokens, remaining)
+                    if self.sim_shared_length
+                    else self.sim_output_length.sample(max_length=remaining)
                 )
-                if length is not None:
-                    params.max_new_tokens = length
-                    params.min_new_tokens = min(params.min_new_tokens, length)
-                    params.ignore_eos = True
+                params.max_new_tokens = length
+                params.min_new_tokens = min(params.min_new_tokens, length)
+                params.ignore_eos = True
             return req
 
         init_length = target.init_req_max_new_tokens
@@ -452,30 +509,37 @@ class C_SchedulerHook(BaseHook):
 
         run_batch = target.run_batch
 
-        def run_speculative_batch(self, batch, *args, **kwargs):
-            result = run_batch(self, batch, *args, **kwargs)
+        def run_speculative_batch(self, batch, pp_proxy_tensors=None):
+            if pp_proxy_tensors is None:
+                result = run_batch(self, batch)
+            else:
+                result = run_batch(self, batch, pp_proxy_tensors)
             if (
                 self.sim_draft_distribution.enabled
                 and batch is not None
                 and batch.forward_mode.is_decode()
                 and batch.reqs
             ):
-                from sglang_simulator.simulation.sglang.speculative import (
-                    commit_correct_drafts,
-                )
+                from sglang.srt.runtime_context import get_parallel
 
-                num_correct_drafts_per_req = commit_correct_drafts(
-                    batch, self.sim_draft_distribution
+                parallel = get_parallel()
+                upstream = None
+                if parallel.pp_rank:
+                    upstream = pp_proxy_tensors.tensors[SIM_PP_DRAFTS_KEY]
+                reserved = reserve_correct_drafts(
+                    batch, self.sim_draft_distribution, upstream, parallel.attn_tp_group
                 )
-                result.num_correct_drafts = sum(num_correct_drafts_per_req)
-                result.num_correct_drafts_per_req_cpu = num_correct_drafts_per_req
-                if result.num_correct_drafts:
-                    rows = self.batch_result_processor.resolve_output_ids(result, batch)
-                    for row, count in zip(
-                        rows, num_correct_drafts_per_req, strict=True
-                    ):
-                        if count:
-                            row.extend([row[-1]] * count)
+                if parallel.pp_size == 1:
+                    apply_verify_result(self, batch, result, reserved, reserved)
+                else:
+                    result.simulation_reserved_drafts = {
+                        req.rid: count
+                        for req, count in zip(batch.reqs, reserved, strict=True)
+                    }
+                    if not self.pp_group.is_last_rank:
+                        result.pp_hidden_states_proxy_tensors.tensors[
+                            SIM_PP_DRAFTS_KEY
+                        ] = result.simulation_reserved_drafts
             return result
 
         target.run_batch = run_speculative_batch
@@ -495,6 +559,8 @@ class C_SchedulerHook(BaseHook):
             )
             stage_timing = _extract_simulation_timing(result)
             md = mb_metadata[mb_id]
+            if hasattr(result, "simulation_reserved_drafts"):
+                md.simulation_reserved_drafts = result.simulation_reserved_drafts
             if md is not None and stage_timing is not None:
                 md._sim_pp_stage_timing = stage_timing
                 if offline:
@@ -515,6 +581,8 @@ class C_SchedulerHook(BaseHook):
 
         def wrapped_pp_prepare_tensor_dict(self, result, batch):
             tensor_dict = original_pp_prepare_tensor_dict(self, result, batch)
+            if hasattr(result, "simulation_reserved_drafts"):
+                tensor_dict[SIM_PP_DRAFTS_KEY] = result.simulation_reserved_drafts
             timing = _extract_simulation_timing(result)
             if timing is not None:
                 tensor_dict[SIM_PP_TIMING_KEY] = timing.to_pp_payload()
@@ -524,6 +592,16 @@ class C_SchedulerHook(BaseHook):
             output_result = original_pp_prep_batch_result(
                 self, batch, mb_metadata, pp_outputs
             )
+            if hasattr(mb_metadata, "simulation_reserved_drafts"):
+                reserved = mb_metadata.simulation_reserved_drafts
+                accepted = pp_outputs.tensors[SIM_PP_DRAFTS_KEY]
+                apply_verify_result(
+                    self,
+                    batch,
+                    output_result,
+                    [reserved[req.rid] for req in batch.reqs],
+                    [accepted[req.rid] for req in batch.reqs],
+                )
             # Read without popping: non-last ranks forward pp_outputs.tensors
             # around the PP ring on the next iteration.
             payload = (

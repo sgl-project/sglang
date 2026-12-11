@@ -618,14 +618,6 @@ def test_parallel_folds_intra_stage_tp_for_single_and_cross_node_pp(monkeypatch)
             )
         )
 
-    monkeypatch.setitem(
-        ConfigManager._raw_config, "spec_correct_drafts_histogram", [0, 1]
-    )
-    with pytest.raises(
-        ValueError, match="spec_correct_drafts_histogram requires pp_size=1"
-    ):
-        simulation_server_args(ServerArgs(**base_kwargs, pp_size=2))
-
 
 def test_group_coordinator_hook_repairs_tensor_metadata_module(monkeypatch):
     fake_mod_name = C_CPUGroupCoordinatorHook.HOOK_MODULE_NAME
@@ -750,7 +742,9 @@ class _PPServingRunner:
             self.server_proc.wait()
 
 
-def _write_pp_replay_config(tmp_path: Path, *, pp_comm_ms: float = 2.0) -> Path:
+def _write_pp_replay_config(
+    tmp_path: Path, *, pp_comm_ms: float = 2.0, **config_overrides
+) -> Path:
     replay_table = tmp_path / "pp_replay.json"
     replay_table.write_text(json.dumps({}), encoding="utf-8")
     cfg = {
@@ -775,6 +769,7 @@ def _write_pp_replay_config(tmp_path: Path, *, pp_comm_ms: float = 2.0) -> Path:
             "backend_name": "sglang",
         },
     }
+    cfg.update(config_overrides)
     cfg_path = tmp_path / "pp_sim_config.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     return cfg_path
@@ -805,12 +800,25 @@ def test_pp2_serving_blocking(engine_args, tmp_path):
     assert metrics["input_throughput"] > 0
 
 
-def test_pp2_serving_offline_records_stage_latencies(tmp_path):
-    cfg_path = _write_pp_replay_config(tmp_path, pp_comm_ms=2.0)
+def test_pp2_serving_offline_records_stage_latencies_and_correct_drafts(tmp_path):
+    cfg_path = _write_pp_replay_config(
+        tmp_path,
+        pp_comm_ms=2.0,
+        output_length={"distribution": "poisson", "mean": 7},
+        spec_correct_drafts_histogram=[0.1, 0.2, 0.7],
+    )
     runner = _PPServingRunner(
         cfg_path,
         tmp_path,
-        engine_args=("--pp-size", "2", "--tp-size", "2"),
+        engine_args=(
+            "--pp-size",
+            "2",
+            "--tp-size",
+            "2",
+            "--random-seed",
+            "42",
+            "--skip-server-warmup",
+        ),
         mode="offline",
     )
     try:
@@ -819,7 +827,15 @@ def test_pp2_serving_offline_records_stage_latencies(tmp_path):
         runner.shutdown()
 
     assert metrics["completed"] == 3
-    assert metrics["total_output"] == 12
+    requests = [
+        json.loads(line)
+        for line in (runner.output_dir / "request.jsonl").read_text().splitlines()
+    ]
+    lengths = sorted(req["output_length"] for req in requests)
+    assert lengths == [7, 9, 9]
+    assert metrics["total_output"] == sum(lengths)
+    for req in requests:
+        assert len(req["gen_token_latencies"]) == req["output_length"]
     assert metrics["mean_ttft_ms"] >= 35.0
     iter_rows = [
         json.loads(line)
@@ -833,3 +849,29 @@ def test_pp2_serving_offline_records_stage_latencies(tmp_path):
     assert all(
         row.get("pp_comm_latency", 0.0) == pytest.approx(0.002) for row in iter_rows
     )
+
+    # A verify round emits one bonus token plus its accepted drafts. The
+    # next round for a continuing row must start after all of those KV slots.
+    verify_rows = [
+        (width, past, count)
+        for step in iter_rows
+        if "num_correct_drafts_per_req" in step
+        for (width, past), count in zip(
+            step["requests"], step["num_correct_drafts_per_req"], strict=True
+        )
+    ]
+    assert all(width == 3 and 0 <= count <= 2 for width, _, count in verify_rows)
+    assert (
+        sum(1 + count for _, _, count in verify_rows) + len(requests)
+        == metrics["total_output"]
+    )
+    accepted_tokens = sum(count for _, _, count in verify_rows)
+    assert accepted_tokens > 0
+    assert accepted_tokens == sum(
+        req["gen_token_latencies"].count(0) for req in requests
+    )
+    starts = collections.Counter(past for _, past, _ in verify_rows)
+    ends = collections.Counter(past + 1 + count for _, past, count in verify_rows)
+    assert starts + collections.Counter(
+        req["input_length"] + req["output_length"] - 1 for req in requests
+    ) == ends + collections.Counter(req["input_length"] for req in requests)

@@ -416,7 +416,12 @@ the request's KV positions. The replay or ML predictor receives the full
 verify width and the preceding KV length. The width defaults to the array
 length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
 including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 are
-supported with `--pp-size 1`. To match a five-draft NEXTN deployment explicitly, pass
+supported. With pipeline parallelism, the ingress leader samples the output budget
+once and forwards it with the request. For each verify step the first stage
+samples one correct-draft count per request. Each stage reserves the KV slots
+it can provide, and the final counts travel back with the output so every
+stage commits the same tokens. PP uses the native non-overlap schedule.
+To match a five-draft NEXTN deployment explicitly, pass
 `--speculative-algorithm NEXTN --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6`
 along with the six `spec_correct_drafts_histogram` weights in the simulator config.
 Use timings from the modeled draft-and-verify deployment for
