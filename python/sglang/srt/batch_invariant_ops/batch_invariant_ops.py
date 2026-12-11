@@ -984,7 +984,7 @@ def bmm_kernel_persistent(
         offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
         # Add batch offset
-        if A_LARGE or B_LARGE:
+        if A_LARGE or B_LARGE or C_LARGE:
             batch_idx_typed = batch_idx.to(tl.int64)
         else:
             batch_idx_typed = batch_idx
