@@ -1308,9 +1308,9 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             cfg.speculative_algorithm,
         )
 
-    # SGLANG_1093_CHUNKED_PREFILL_DEFAULT
-    # Disabling chunked prefill under EAGLE/NEXTN causes multi-turn decode
-    # bubbles (prefill starves speculative decode). Default to 1024.
+    # EAGLE/NEXTN: if chunked prefill is disabled (None/<=0), default it to
+    # 1024. Otherwise multi-turn decode bubbles appear (prefill starves
+    # speculative decode). This is a section marker, not a runtime variable.
     _cps = cfg.chunked_prefill_size
     if _cps is None or _cps <= 0:
         declare_resolution(
