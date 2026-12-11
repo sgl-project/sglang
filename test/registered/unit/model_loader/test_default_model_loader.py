@@ -11,6 +11,7 @@ import safetensors.torch
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -172,6 +173,35 @@ class TestDefaultCheckpointSelection(CustomTestCase):
 
 
 class TestDefaultModelLoader(CustomTestCase):
+    def test_auto_excludes_sid_trie_before_selecting_checkpoint_format(self):
+        loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+        weights = {"model.weight": torch.ones(1)}
+        for filename in ("pytorch_model.bin", "model.safetensors"):
+            with (
+                self.subTest(filename=filename),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                safetensors.torch.save_file(
+                    {"root_token_ids": torch.tensor([0])},
+                    os.path.join(folder, TRIE_OUTPUT_HEAD_FILENAME),
+                )
+                checkpoint = os.path.join(folder, filename)
+                use_safetensors = filename.endswith(".safetensors")
+                if use_safetensors:
+                    safetensors.torch.save_file(weights, checkpoint)
+                else:
+                    torch.save(weights, checkpoint)
+
+                _, weight_files, selected_safetensors = loader._prepare_weights(
+                    model_name_or_path=folder,
+                    revision=None,
+                    fall_back_to_pt=False,
+                    verify_checksum=False,
+                )
+
+                self.assertEqual(weight_files, [checkpoint])
+                self.assertEqual(selected_safetensors, use_safetensors)
+
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
         with tempfile.TemporaryDirectory() as model_path:
