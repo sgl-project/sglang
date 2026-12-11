@@ -3,6 +3,7 @@ structural gate (NVIDIA platform, top-p-only rows, FP32 contiguous logits) resol
 once and shared with the simulated-acceptance bonus. No kernel runs: the JIT module is
 a stub."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -213,11 +214,14 @@ class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
             probs[:, 4] = 1.0
             return probs
 
-        for nvidia in (False, True):
+        for nvidia, headers in itertools.product((False, True), repeat=2):
             seen.clear()
             dspark_accept.top_p_one_call.cache_clear()
             with (
                 mock.patch.object(dspark_accept, "is_cuda", return_value=nvidia),
+                mock.patch.object(
+                    top_p_probs, "air_top_p_headers_available", return_value=headers
+                ),
                 mock.patch.object(
                     dspark_verify,
                     "build_speculative_verify_target_probs",
@@ -239,7 +243,7 @@ class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
                 )
                 accept_choice = dspark_accept.top_p_one_call()
             self.assertEqual(len(seen), 1)
-            self.assertIs(seen[0]["one_call_top_p"], nvidia)
+            self.assertIs(seen[0]["one_call_top_p"], nvidia and headers)
             self.assertIs(seen[0]["one_call_top_p"], accept_choice)
             self.assertNotIn("fused_softmax", seen[0])
             self.assertTrue(torch.equal(bonus, torch.full((bs,), 4)))
