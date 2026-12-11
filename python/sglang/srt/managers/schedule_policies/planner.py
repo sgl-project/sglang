@@ -510,7 +510,10 @@ class SchedulePlanner:
         )
         reserved = 0
         for req in waiting_queue:
-            work = prefill_work(self.tree_cache, req)
+            # A replay recovers an SWA recompute hit; only the suffix past it is extended.
+            work = max(
+                1, prefill_work(self.tree_cache, req) - req.swa_recompute_hit_length
+            )
             charge = ceil_div(work, page_size) * page_size
             # Admission also charges the chunk a hit's encoder replay rows. It
             # re-matches the prefix, but a longer page-aligned match adds at most

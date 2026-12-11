@@ -356,6 +356,21 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                 limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
             )
 
+    def test_chunk_limit_reserves_a_recompute_hit_as_its_suffix_and_replay(self):
+        """A recompute hit's recoverable prefix is not extend work: it ranks by the
+        suffix past it and reserves that suffix plus one replay, as admission does."""
+        page, replay = 256, 5632
+        continuation = self.make_req("continuation", 16384)
+        hit = self.make_req("hit", 12288 + 1)
+        hit.swa_recompute_hit_length = 12288
+        self.planner.tree_cache.swa_recompute_len = replay
+
+        cap = self.planner.chunked_req_limit(
+            continuation, [hit], 8192, page, processed_tokens=0
+        )
+
+        self.assertEqual(cap, 8192 - page - replay)
+
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
     PREFIX = list(range(64))
