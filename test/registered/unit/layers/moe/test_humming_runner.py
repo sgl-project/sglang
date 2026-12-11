@@ -48,6 +48,60 @@ def make_runner(module):
     return runner
 
 
+@pytest.mark.parametrize(
+    "enabled, published, gemm_type_name, local_experts, capability, expected",
+    [
+        (True, True, "INDEXED", 3, (8, 0), True),
+        (False, True, "INDEXED", 3, (8, 0), False),
+        (True, False, "INDEXED", 3, (8, 0), False),
+        (True, True, "INDEXED", 3, (8, 9), False),
+        (True, True, "INDEXED", 2, (8, 0), False),
+        (True, True, "GROUPED_CONTIGUOUS", 3, (8, 0), False),
+    ],
+)
+def test_batch_invariant_indexed_config(
+    monkeypatch, enabled, published, gemm_type_name, local_experts, capability, expected
+):
+    runner = make_runner(humming)
+    runner.num_experts = local_experts
+    runner.global_num_experts = 3
+    runner.humming_gemm_configs = {}
+
+    def get_exec():
+        assert published
+        return SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=enabled)
+        )
+
+    monkeypatch.setattr(
+        humming,
+        "get_context",
+        lambda: SimpleNamespace(is_config_namespace_published=lambda name: published),
+    )
+    monkeypatch.setattr(humming, "get_exec", get_exec)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    tuning = Mock(return_value=[(0, 512, {"block_shape": (8, 32, 32)})])
+    monkeypatch.setattr(humming.HummingMethod, "get_default_tuning_configs", tuning)
+
+    gemm_type = getattr(humming.HummingGemmType, gemm_type_name)
+    configs = runner.get_humming_gemm_configs(gemm_type)
+    expected_flag = True if expected else None
+    assert configs["compute_config"].get("use_batch_invariant") is expected_flag
+    assert [call.kwargs["sublayer_name"] for call in tuning.call_args_list] == ["w13", "w2"]
+    for call in tuning.call_args_list:
+        assert call.kwargs.get("use_batch_invariant") is expected_flag
+
+    if not published:
+        assert gemm_type.value not in runner.humming_gemm_configs
+        published = True
+        tuning.reset_mock()
+        updated = runner.get_humming_gemm_configs(gemm_type)
+        assert updated["compute_config"]["use_batch_invariant"] is True
+        assert all(call.kwargs["use_batch_invariant"] for call in tuning.call_args_list)
+        assert runner.get_humming_gemm_configs(gemm_type) is updated
+
+
 def _byte_range(tensor):
     start = tensor.data_ptr()
     return start, start + tensor.numel() * tensor.element_size()
