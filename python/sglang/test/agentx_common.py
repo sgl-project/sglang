@@ -259,10 +259,61 @@ def _router_cli_args(config: dict) -> list:
     return args
 
 
+# Engine options SGLang 1.0 removed (sglang#51074) that pinned InferenceX recipes
+# still set. A recipe's own value for the replacement wins.
+_REMOVED_MONOKERNEL_BACKENDS = {
+    "amd": "enable-amd-monokernel",
+    "msa": "enable-nvidia-megakernel",
+}
+
+
+_TRUTHY = ("1", "true", "yes", "y", "on")  # what EnvBool accepts
+
+
+def _migrate_removed_options(args: dict, env: dict) -> None:
+    """Rewrite removed engine flags and env vars in ``args`` / ``env`` in place."""
+    # _engine_cli_args also accepts underscore spellings of a flag.
+    for key in list(args):
+        if "_" in key:
+            args.setdefault(key.replace("_", "-"), args.pop(key))
+
+    backend = args.pop("monokernel-backend", None)
+    if backend is not None:
+        if backend not in _REMOVED_MONOKERNEL_BACKENDS:
+            raise ValueError(f"No SGLang 1.0 flag for monokernel-backend {backend!r}")
+        args.setdefault(_REMOVED_MONOKERNEL_BACKENDS[backend], True)
+
+    # --dp-size N --enable-dp-attention is now --attn-dp-size N.
+    if args.pop("enable-dp-attention", False):
+        for key in ("dp-size", "data-parallel-size"):
+            if key in args:
+                args.setdefault("attn-dp-size", args.pop(key))
+
+    engram = {}
+    if env.pop("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "0").lower() in _TRUTHY:
+        engram["placement"] = "cpu"
+    layout = env.pop("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", None)
+    # Legacy LAYOUT=shared (pre-1.0) meant replication per_node; any other
+    # value (including per_node, which was never valid) kept per_rank tables.
+    if engram and layout == "shared":
+        engram["replication"] = "per_node"
+    # Before 1.0 this took effect only on CUDA.
+    env.pop("SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS", None)
+    # As before 1.0, a recipe's own --engram-config makes the env vars moot.
+    if engram and "engram-config" not in args:
+        args["engram-config"] = json.dumps(engram)
+
+
 def _server_launch(recipe: dict) -> tuple:
     """``(model, served_model_name, other_args, env)`` of the recipe's sglang worker."""
     role = recipe["roles"]["agg"]
     args = dict(role["args"])
+    # Models stay in the CI's hub cache when a recipe moves HF_HOME, as they stay
+    # in srt-slurm's shared HF_HUB_CACHE.
+    env = {"HF_HUB_CACHE": huggingface_hub.constants.HF_HUB_CACHE, **os.environ}
+    for scope in (recipe.get("environment") or {}, role.get("env") or {}):
+        env.update((key, str(value)) for key, value in scope.items())
+    _migrate_removed_options(args, env)
     model = recipe["model"]["path"].removeprefix("hf:")
     served_model_name = args.pop("served-model-name", model)
     other_args = ["--served-model-name", served_model_name]
@@ -280,11 +331,6 @@ def _server_launch(recipe: dict) -> tuple:
             "--load-publish-endpoint",
             "auto",
         ]
-    # Models stay in the CI's hub cache when a recipe moves HF_HOME, as they stay
-    # in srt-slurm's shared HF_HUB_CACHE.
-    env = {"HF_HUB_CACHE": huggingface_hub.constants.HF_HUB_CACHE, **os.environ}
-    for scope in (recipe.get("environment") or {}, role.get("env") or {}):
-        env.update((key, str(value)) for key, value in scope.items())
     return model, served_model_name, other_args, env
 
 
