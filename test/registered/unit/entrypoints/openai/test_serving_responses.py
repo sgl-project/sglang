@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -42,6 +43,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
+from sglang.srt.function_call.kimik3_format import CALL_CLOSE, TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -53,6 +55,7 @@ from sglang.srt.runtime_context import (
     publish,
     reset_context,
 )
+from sglang.srt.sampling.sampling_params import get_request_section_stop
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
@@ -567,6 +570,133 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 },
                 {"role": "assistant", "content": "done", "phase": "final_answer"},
             ],
+        )
+
+    def test_make_request_keeps_the_thinking_end_for_output_parsing(self):
+        """The output is parsed from the Responses request, not the chat
+        request that rendered the prompt and saw the grammar."""
+        serving = make_serving()
+
+        def fake_process(chat_request, is_multimodal, **_):
+            chat_request._response_parser_thinking_end = "</think>"
+            chat_request._response_parser_answer_excludes_calls = True
+            chat_request._response_parser_json_answer_channel = True
+            return MessageProcessingResult(
+                prompt="prompt",
+                prompt_ids=[1, 2, 3],
+                image_data=None,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=[],
+            )
+
+        serving._process_messages = Mock(side_effect=fake_process)
+        request = ResponsesRequest(model="x", input="hi", store=False)
+
+        asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+
+        self.assertEqual(request._response_parser_thinking_end, "</think>")
+        self.assertTrue(request._response_parser_answer_excludes_calls)
+        self.assertTrue(request._response_parser_json_answer_channel)
+
+    def _kimi_responses_serving(self):
+        serving = make_serving()
+        serving.tool_call_parser = "kimi_k3"
+        serving.chat_encoding_spec = "kimi_k3"
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "string"
+        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        return serving
+
+    def test_kimi_compact_json_answer_keeps_tools_callable(self):
+        """With --constrained-json-disable-any-whitespace the Kimi grammar still
+        holds both the calls and the text.format answer, so the request is not
+        refused for combining them, and an empty response closed before the
+        calls parses as those calls with stream=false."""
+        serving = self._kimi_responses_serving()
+        tokenizer = serving.tokenizer_manager.tokenizer
+        schema = {"type": "object", "properties": {"word": {"type": "string"}}}
+        answer_format = {"type": "json_schema", "name": "answer", "schema": schema}
+        call = (
+            TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
+            '<|open|>argument key="path" type="string"<|sep|>note.txt'
+            "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
+        )
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        tool = {
+            "type": "function",
+            "name": "read_file",
+            "parameters": {"properties": {"path": {"type": "string"}}},
+            "strict": True,
+        }
+        for compact in (False, True):
+            with (
+                self.subTest(compact=compact),
+                get_context().override_server_args(
+                    constrained_json_disable_any_whitespace=compact
+                ),
+            ):
+                request = ResponsesRequest(
+                    model="x",
+                    input="Read note.txt, report the word.",
+                    store=False,
+                    tools=[tool],
+                    text={"format": answer_format},
+                )
+                *_, processed = asyncio.run(
+                    serving._make_request(request, None, tokenizer)
+                )
+                params = request.to_sampling_params(
+                    None,
+                    {},
+                    stop=processed.stop,
+                    tool_call_constraint=processed.tool_call_constraint,
+                    tool_call_constraint_covers_answer=processed.tool_call_constraint_covers_answer,
+                )
+                self.assertNotIn("json_schema", params)
+                grammar = Grammar.from_structural_tag(params["structural_tag"])
+                self.assertEqual(
+                    _is_grammar_accept_string(
+                        grammar, opener + '{\n"word": "hi"\n}' + closer
+                    ),
+                    not compact,
+                )
+                for raw in (opener + closer + call, closer + call):
+                    _, content, calls, _ = serving._parse_text_output(
+                        request,
+                        raw,
+                        serving._response_tools_to_chat_tools(request),
+                        require_reasoning=False,
+                    )
+                    self.assertFalse(content, raw)
+                    self.assertEqual(
+                        [(c.name, json.loads(c.parameters)) for c in calls],
+                        [("read_file", {"path": "note.txt"})],
+                    )
+
+    def test_kimi_section_stop_reaches_responses_sampling_params(self):
+        serving = self._kimi_responses_serving()
+
+        async def fake_generate(req, *_):
+            yield {"text": "", "meta_info": {"finish_reason": {"type": "stop"}}}
+
+        serving.tokenizer_manager.generate_request = Mock(side_effect=fake_generate)
+        request = ResponsesRequest(
+            model="x",
+            input="ping",
+            store=False,
+            max_output_tokens=16,
+            tools=[{"type": "function", "name": "ping", "parameters": {}}],
+        )
+        asyncio.run(serving.create_responses(request))
+        sent_req = serving.tokenizer_manager.generate_request.call_args.args[0]
+        self.assertEqual(
+            get_request_section_stop(sent_req.sampling_params["custom_params"]),
+            CALL_CLOSE + TOOLS_CLOSE,
         )
 
 

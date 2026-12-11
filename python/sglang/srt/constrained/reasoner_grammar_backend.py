@@ -14,9 +14,10 @@
 """The baseclass of a backend for reasoner grammar-guided constrained decoding."""
 
 import logging
+import os
 from collections import OrderedDict
 from concurrent.futures import Future
-from typing import Callable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
@@ -47,6 +48,83 @@ _TOOLS_VARIANT = "tools"
 _UNFRAMED_VARIANT = "unframed"
 # Arbitrary bound; budgets are a per-request knob, so only recent variants stay cached.
 _BUDGET_VARIANT_CACHE_SIZE = 32
+# Tokens that start an implicit end, and their text.
+_Spelling = Tuple[Tuple[int, ...], str]
+
+
+def _build_implicit_end_vocab(
+    grammar_backend: BaseGrammarBackend,
+    tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
+    implicit_end_texts: Sequence[str],
+) -> Tuple[Optional[frozenset[int]], Dict[int, str], Dict[str, Tuple[int, ...]]]:
+    """Precompute implicit-end start tokens, pieces, and finisher tokens."""
+    pieces: Dict[int, str] = {}
+    finishers_by_suffix: Dict[str, List[int]] = {}
+    if not implicit_end_texts:
+        return frozenset(), pieces, {}
+    suffixes = tuple(
+        dict.fromkeys(text[i:] for text in implicit_end_texts for i in range(len(text)))
+    )
+    first_bytes = frozenset(
+        b for text in implicit_end_texts for b in text.encode("utf-8")
+    )
+    token_items: Optional[Iterable[Tuple[int, str]]] = None
+    tokenizer_info = getattr(grammar_backend, "_tokenizer_info", None)
+    if tokenizer_info is not None and hasattr(tokenizer_info, "decoded_vocab"):
+        token_items = (
+            (tid, raw.decode("utf-8", errors="replace"))
+            for tid, raw in enumerate(tokenizer_info.decoded_vocab)
+            if raw and raw[0] in first_bytes
+        )
+    elif hasattr(tokenizer, "get_vocab") and callable(tokenizer.get_vocab):
+        vocab = tokenizer.get_vocab()
+        if isinstance(vocab, dict) and vocab:
+            ids = list(vocab.values())
+            if hasattr(tokenizer, "batch_decode"):
+                decoded = tokenizer.batch_decode(
+                    [[tid] for tid in ids],
+                    skip_special_tokens=False,
+                    spaces_between_special_tokens=False,
+                )
+            else:
+                decoded = [
+                    tokenizer.decode(
+                        [tid],
+                        skip_special_tokens=False,
+                        spaces_between_special_tokens=False,
+                    )
+                    for tid in ids
+                ]
+            token_items = zip(ids, decoded)
+    if token_items is None:
+        for text in implicit_end_texts:
+            for start in range(1, len(text)):
+                ids = tokenizer.encode(text[start:], add_special_tokens=False)
+                if len(ids) == 1:
+                    finishers_by_suffix.setdefault(text[start:], []).append(ids[0])
+        return (
+            None,
+            pieces,
+            {k: tuple(dict.fromkeys(v)) for k, v in finishers_by_suffix.items()},
+        )
+    start_ids: set[int] = set()
+    for tid, text in token_items:
+        if not text:
+            continue
+        if any(
+            end.startswith(text) or text.startswith(end) for end in implicit_end_texts
+        ):
+            start_ids.add(tid)
+        matched = [suf for suf in suffixes if text.startswith(suf)]
+        if matched or any(text in end for end in implicit_end_texts):
+            pieces[tid] = text
+            for suf in matched:
+                finishers_by_suffix.setdefault(suf, []).append(tid)
+    return (
+        frozenset(start_ids),
+        pieces,
+        {k: tuple(dict.fromkeys(v)) for k, v in finishers_by_suffix.items()},
+    )
 
 
 class ReasonerGrammarObject(BaseGrammarObject):
@@ -67,6 +145,12 @@ class ReasonerGrammarObject(BaseGrammarObject):
         decode: Optional[Callable[[List[int]], str]] = None,
         think_start_id: Optional[int] = None,
         tool_start_ids: Optional[List[int]] = None,
+        extra_tool_start_ids: Sequence[Sequence[int]] = (),
+        implicit_end_texts: Sequence[str] = (),
+        implicit_end_pieces: Optional[Dict[int, str]] = None,
+        implicit_end_finishers: Optional[Dict[str, Sequence[int]]] = None,
+        implicit_end_start_ids: Optional[frozenset[int]] = None,
+        unchecked_end_probe: Sequence[int] = (),
     ):
         super().__init__()
         self.grammar = grammar
@@ -78,8 +162,57 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self.decode = decode
         self._think_end_matcher = TokenSequenceMatcher(self.think_end_ids)
         self.tool_start_ids = tuple(tool_start_ids or ())
-        self._tool_start_matcher = (
-            TokenSequenceMatcher(self.tool_start_ids) if self.tool_start_ids else None
+        self.extra_tool_start_ids = tuple(
+            tuple(ids) for ids in extra_tool_start_ids if ids
+        )
+        self._implicit_end_ids: Tuple[Tuple[int, ...], ...] = tuple(
+            seq for seq in (self.tool_start_ids, *self.extra_tool_start_ids) if seq
+        )
+        # The last implicit end may instead be the closer of an answer given without
+        # ending the thinking, which the grammar never saw. It stays thinking, and
+        # is masked unless the grammar admits the probe: free text with that closer.
+        self._unchecked_end_probe = tuple(unchecked_end_probe)
+        self._unchecked_end = (
+            len(self._implicit_end_ids) - 1 if self._unchecked_end_probe else None
+        )
+        self._implicit_end_matchers = [
+            TokenSequenceMatcher(seq) for seq in self._implicit_end_ids
+        ]
+        # The text of each implicit end, which the reasoning parser matches in any
+        # tokenization: a channel name split in two or a marker token written out.
+        # Another spelling is matched when its tokens decode to exactly that text.
+        self.implicit_end_texts = tuple(implicit_end_texts)
+        self._respelling_cap = (
+            max(len(text.encode()) for text in self.implicit_end_texts)
+            if decode is not None
+            and len(self.implicit_end_texts) == len(self._implicit_end_ids)
+            and self.implicit_end_texts
+            else 0
+        )
+        self._implicit_end_first_ids = frozenset(
+            seq[0] for seq in self._implicit_end_ids
+        )
+        # Shared by the backend's objects: each token's text if it occurs in or
+        # finishes an implicit end, else "", finisher tokens by suffix, and the
+        # precomputed set of token IDs that can start an implicit end from idle.
+        self._implicit_end_pieces = (
+            {} if implicit_end_pieces is None else implicit_end_pieces
+        )
+        self._implicit_end_finishers: Dict[str, Tuple[int, ...]] = {
+            suf: (tids,) if isinstance(tids, int) else tuple(tids)
+            for suf, tids in (implicit_end_finishers or {}).items()
+        }
+        self._implicit_end_start_ids = implicit_end_start_ids
+        self._implicit_end_prefixes = frozenset(
+            text[:i]
+            for text in self.implicit_end_texts
+            for i in range(1, len(text) + 1)
+        )
+        # Matched prefix of each encoded implicit end, and the latest run of
+        # tokens with its text that starts one, if any.
+        self._implicit_end_idle: Tuple[Tuple[int, ...], Optional[_Spelling]] = (
+            (0,) * len(self._implicit_end_matchers),
+            None,
         )
         self.think_excluded_token_ids = think_excluded_token_ids
         self.max_think_tokens = max_think_tokens
@@ -104,18 +237,26 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self._awaits_opener = False
         self._opener_optional = False
         self._num_accepted = 0
-        self._matched_tool_start_tokens = 0
-        self._tool_start_match_history: List[int] = []
-        # Unlike </think>, a tool-start marker belongs to the inner grammar.
+        self._implicit_end_state = self._implicit_end_idle
+        # Immutable states, so recording one per thinking token copies nothing.
+        self._implicit_end_history: List[
+            Tuple[Tuple[int, ...], Optional[_Spelling]]
+        ] = []
+        # Unlike </think>, a tool/channel-start marker belongs to the inner grammar.
         # Track the replay separately from tokens emitted after the boundary.
         self._tool_start_prefix_len = 0
-        self._tool_start_rejected: Optional[bool] = None
+        self._implicit_end_rejected: List[Optional[bool]] = [None] * len(
+            self._implicit_end_matchers
+        )
+        # Whether the inner grammar rejects each respelling probed for the mask.
+        self._respelling_rejected: Dict[Tuple[int, ...], bool] = {}
+        self._idle_rejected: Optional[List[int]] = None
 
     def maybe_init_reasoning(self, reasoning: bool):
         self._matched_think_end_tokens = 0
         self._thinking_match_history.clear()
-        self._matched_tool_start_tokens = 0
-        self._tool_start_match_history.clear()
+        self._implicit_end_state = self._implicit_end_idle
+        self._implicit_end_history.clear()
         self._tool_start_prefix_len = 0
         self._num_accepted = 0
         self._opener_optional = reasoning and self.think_start_id is not None
@@ -154,6 +295,10 @@ class ReasonerGrammarObject(BaseGrammarObject):
                 "the grammar must cover the reasoning before decoding starts"
             )
         self.reasoning_in_grammar = True
+        if self._opener_optional:
+            self._opener_optional = False
+            self._awaits_opener = False
+            self.tokens_in_think = 0
 
     def continue_open_reasoning(self) -> None:
         """Start inside the reasoning block the prompt left open, rather than
@@ -206,34 +351,45 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self._is_thinking():
             previous_match = self._matched_think_end_tokens
             matched = self._think_end_matcher.advance(previous_match, token)
-            tool_match = (
-                self._tool_start_matcher.advance(self._matched_tool_start_tokens, token)
-                if self._tool_start_matcher is not None
-                else 0
-            )
-            implicit_end = (
-                self._tool_start_matcher is not None
-                and tool_match == len(self._tool_start_matcher)
-                and matched != len(self._think_end_matcher)
-            )
-            if implicit_end and not self._accept_tool_start():
-                # A constraint that cannot start with the marker (e.g. a JSON
-                # schema) keeps it as reasoning text.
-                implicit_end = False
-                tool_match = self._tool_start_matcher.prefix_lengths[-1]
+            state = self._implicit_end_state
+            end_ids = None
+            # Most thinking tokens neither continue nor start an implicit end.
+            if self._implicit_end_start_ids is not None:
+                should_advance = (
+                    state is not self._implicit_end_idle
+                    or token in self._implicit_end_start_ids
+                )
+            else:
+                should_advance = (
+                    state is not self._implicit_end_idle
+                    or token in self._implicit_end_first_ids
+                    or (
+                        bool(self._respelling_cap)
+                        and (
+                            (piece := self._implicit_end_piece(token))
+                            in self._implicit_end_prefixes
+                            or any(
+                                piece.startswith(end) for end in self.implicit_end_texts
+                            )
+                        )
+                    )
+                )
+            if should_advance:
+                self._implicit_end_state, end_ids = self._advance_implicit_ends(
+                    token, can_end=matched != len(self._think_end_matcher)
+                )
             self._thinking_match_history.append(previous_match)
-            if self._tool_start_matcher is not None:
-                self._tool_start_match_history.append(self._matched_tool_start_tokens)
-            self._matched_tool_start_tokens = tool_match
+            if self._implicit_end_matchers:
+                self._implicit_end_history.append(state)
             if matched == len(self._think_end_matcher):
                 self._matched_think_end_tokens = 0
-                self._matched_tool_start_tokens = 0
+                self._implicit_end_state = self._implicit_end_idle
                 self.tokens_after_end = 0
-            elif implicit_end:
+            elif end_ids is not None:
                 self._matched_think_end_tokens = 0
-                self._matched_tool_start_tokens = 0
+                self._implicit_end_state = self._implicit_end_idle
                 self._tool_start_prefix_len = (
-                    0 if self.reasoning_in_grammar else len(self.tool_start_ids)
+                    0 if self.reasoning_in_grammar else len(end_ids)
                 )
                 self.tokens_after_end = 0
             else:
@@ -242,28 +398,179 @@ class ReasonerGrammarObject(BaseGrammarObject):
         elif self._is_generation():
             self.tokens_after_end += 1
 
-    def _accept_tool_start(self) -> bool:
+    def _advance_implicit_ends(
+        self, token: int, can_end: bool
+    ) -> Tuple[Tuple[Tuple[int, ...], Optional[_Spelling]], Optional[Tuple[int, ...]]]:
+        """The implicit-end state after `token`, and the tokens of the implicit
+        end it completes, if any."""
+        matches, spelling = self._implicit_end_state
+        new_matches = [
+            matcher.advance(cur, token)
+            for matcher, cur in zip(self._implicit_end_matchers, matches)
+        ]
+        if self._respelling_cap:
+            spelling = self._extend_spelling(spelling, token)
+        end_ids = None
+        if can_end:
+            for i, matcher in enumerate(self._implicit_end_matchers):
+                if new_matches[i] == len(matcher):
+                    ids = self._implicit_end_ids[i]
+                elif self._respells_implicit_end(i, spelling):
+                    ids = spelling[0]
+                else:
+                    continue
+                if i != self._unchecked_end and self._accept_implicit_end(ids):
+                    end_ids = ids
+                    break
+                # A constraint that cannot start with the marker (e.g. a JSON
+                # schema) keeps it as reasoning text.
+                if new_matches[i] == len(matcher):
+                    new_matches[i] = matcher.prefix_lengths[-1]
+        if (
+            end_ids is None
+            and spelling is not None
+            and spelling[1] not in self._implicit_end_prefixes
+        ):
+            tokens, text = spelling
+            while tokens and text not in self._implicit_end_prefixes:
+                text = text[len(self._implicit_end_pieces[tokens[0]]) :]
+                tokens = tokens[1:]
+            spelling = (tokens, text) if tokens else None
+        state = (tuple(new_matches), spelling)
+        if state == self._implicit_end_idle:
+            state = self._implicit_end_idle
+        return state, end_ids
+
+    def _implicit_end_piece(self, token: int) -> str:
+        if self._implicit_end_start_ids is not None:
+            return self._implicit_end_pieces.get(token, "")
+        piece = self._implicit_end_pieces.get(token)
+        if piece is None:
+            piece = self.decode([token])
+            if not (
+                any(piece in text for text in self.implicit_end_texts)
+                or any(
+                    piece.startswith(text[i:])
+                    for text in self.implicit_end_texts
+                    for i in range(len(text))
+                )
+            ):
+                piece = ""
+            self._implicit_end_pieces[token] = piece
+        return piece
+
+    def _extend_spelling(
+        self, spelling: Optional[_Spelling], token: int
+    ) -> Optional[_Spelling]:
+        """The longest run of tokens ending at `token` whose text starts an
+        implicit end, with that text."""
+        piece = self._implicit_end_piece(token)
+        if not piece:
+            return None
+        tokens, text = spelling or ((), "")
+        tokens, text = tokens + (token,), text + piece
+        while (
+            tokens
+            and text not in self._implicit_end_prefixes
+            and not any(text.startswith(end) for end in self.implicit_end_texts)
+        ):
+            text = text[len(self._implicit_end_pieces[tokens[0]]) :]
+            tokens = tokens[1:]
+        return (tokens, text) if tokens else None
+
+    def _respells_implicit_end(self, index: int, spelling: Optional[_Spelling]) -> bool:
+        # The reasoning parser reads text, so it ends the thinking there too.
+        text = self.implicit_end_texts[index]
+        return (
+            spelling is not None
+            and spelling[1].startswith(text)
+            and self.decode(list(spelling[0])).startswith(text)
+        )
+
+    def _accept_implicit_end(self, ids: Tuple[int, ...]) -> bool:
         return (
             self.reasoning_in_grammar
             or self.grammar is None
-            or self.grammar.try_accept_tokens(list(self.tool_start_ids))
+            or self.grammar.try_accept_tokens(list(ids))
         )
 
-    def _can_complete_rejected_tool_start(self) -> bool:
-        if (
-            self._tool_start_matcher is None
-            or self.reasoning_in_grammar
-            or self.grammar is None
-            or self._matched_tool_start_tokens != len(self.tool_start_ids) - 1
-        ):
-            return False
-        if self._tool_start_rejected is None:
+    def _rejected_implicit_end_next_tokens(self) -> List[int]:
+        if self.reasoning_in_grammar or self.grammar is None:
+            return []
+        idle = self._implicit_end_state is self._implicit_end_idle
+        if idle and self._idle_rejected is not None:
+            return self._idle_rejected
+        blocked: List[int] = []
+        matches, spelling = self._implicit_end_state
+        for i, ids in enumerate(self._implicit_end_ids):
+            matched = matches[i]
+            if (
+                matched == len(ids) - 1
+                or i == self._unchecked_end
+                # Steer to the think closer as soon as the two part ways.
+                and matched >= len(os.path.commonprefix([ids, self.think_end_ids])) > 0
+            ) and self._rejects_implicit_end(i):
+                blocked.append(ids[matched])
+        if self._respelling_cap:
+            blocked += self._rejected_respelling_finishers(*(spelling or ((), "")))
+        if idle:
+            self._idle_rejected = blocked
+        return blocked
+
+    def _rejects_implicit_end(self, index: int) -> bool:
+        rejected = self._implicit_end_rejected[index]
+        if rejected is None:
             # While thinking the inner grammar has consumed nothing, so a copy
             # probes its start state without touching it.
-            self._tool_start_rejected = not self.grammar.copy().try_accept_tokens(
-                list(self.tool_start_ids)
+            ids = (
+                self._unchecked_end_probe
+                if index == self._unchecked_end
+                else self._implicit_end_ids[index]
             )
-        return self._tool_start_rejected
+            rejected = not self.grammar.copy().try_accept_tokens(list(ids))
+            self._implicit_end_rejected[index] = rejected
+        return rejected
+
+    def _rejected_respelling_finishers(
+        self, tokens: Tuple[int, ...], text: str
+    ) -> List[int]:
+        """Tokens that would finish another spelling of an implicit end the inner
+        grammar rejects; the reasoning parser would end the thinking there too."""
+        blocked: List[int] = []
+        prefix_ok = None
+        for i, end in enumerate(self.implicit_end_texts):
+            if not end.startswith(text):
+                continue
+            finishers = self._implicit_end_finishers.get(end[len(text) :])
+            if not finishers:
+                continue
+            for finisher in finishers:
+                spelling = (*tokens, finisher)
+                if spelling in self._implicit_end_ids:
+                    continue
+                rejected = self._respelling_rejected.get(spelling)
+                if rejected is None:
+                    if not self.decode(list(spelling)).startswith(end):
+                        rejected = False
+                    elif i == self._unchecked_end:
+                        rejected = self._rejects_implicit_end(i)
+                    else:
+                        if prefix_ok is None:
+                            prefix_ok = (
+                                self.grammar.copy().try_accept_tokens(list(tokens))
+                                if tokens
+                                else True
+                            )
+                        if not prefix_ok:
+                            rejected = True
+                        else:
+                            rejected = not self.grammar.copy().try_accept_tokens(
+                                list(spelling)
+                            )
+                    self._respelling_rejected[spelling] = rejected
+                if rejected:
+                    blocked.append(finisher)
+        return blocked
 
     def rollback_state(self):
         if self._num_accepted > 0:
@@ -275,19 +582,15 @@ class ReasonerGrammarObject(BaseGrammarObject):
                     previous_match + 1 - self._matched_think_end_tokens
                 )
                 self._matched_think_end_tokens = previous_match
-                if self._tool_start_matcher is not None:
-                    self._matched_tool_start_tokens = (
-                        self._tool_start_match_history.pop()
-                    )
+                if self._implicit_end_matchers:
+                    self._implicit_end_state = self._implicit_end_history.pop()
         elif self._is_generation():
             if self.tokens_after_end == 0:
                 if self._thinking_match_history:
                     self.tokens_after_end = -1
                     self._matched_think_end_tokens = self._thinking_match_history.pop()
-                    if self._tool_start_matcher is not None:
-                        self._matched_tool_start_tokens = (
-                            self._tool_start_match_history.pop()
-                        )
+                    if self._implicit_end_matchers:
+                        self._implicit_end_state = self._implicit_end_history.pop()
                     self._tool_start_prefix_len = 0
             elif self.tokens_after_end > 0:
                 self.tokens_after_end -= 1
@@ -421,12 +724,17 @@ class ReasonerGrammarObject(BaseGrammarObject):
                         idx,
                         is_allowed=True,
                     )
-            if self._can_complete_rejected_tool_start():
+            rejected_tokens = (
+                self._rejected_implicit_end_next_tokens()
+                if self._implicit_end_matchers
+                else None
+            )
+            if rejected_tokens:
                 # The reasoning parser ends reasoning at the marker, but a constraint
                 # that cannot start with it would keep it as reasoning here.
                 self.token_filter_fn(
                     vocab_mask,
-                    [self.tool_start_ids[-1]],
+                    rejected_tokens,
                     idx,
                     is_allowed=False,
                     reset_vocab_mask=False,
@@ -470,6 +778,12 @@ class ReasonerGrammarObject(BaseGrammarObject):
             decode=self.decode,
             think_start_id=self.think_start_id,
             tool_start_ids=self.tool_start_ids,
+            extra_tool_start_ids=self.extra_tool_start_ids,
+            implicit_end_texts=self.implicit_end_texts,
+            implicit_end_pieces=self._implicit_end_pieces,
+            implicit_end_finishers=self._implicit_end_finishers,
+            implicit_end_start_ids=self._implicit_end_start_ids,
+            unchecked_end_probe=self._unchecked_end_probe,
         )
         new_obj._awaits_opener = self._awaits_opener
         new_obj._opener_optional = self._opener_optional
@@ -478,10 +792,17 @@ class ReasonerGrammarObject(BaseGrammarObject):
         new_obj.tokens_after_end = self.tokens_after_end
         new_obj._matched_think_end_tokens = self._matched_think_end_tokens
         new_obj._thinking_match_history = list(self._thinking_match_history)
-        new_obj._matched_tool_start_tokens = self._matched_tool_start_tokens
-        new_obj._tool_start_match_history = list(self._tool_start_match_history)
+        # The states are immutable; only the idle one is compared by identity.
+        new_obj._implicit_end_state = (
+            new_obj._implicit_end_idle
+            if self._implicit_end_state is self._implicit_end_idle
+            else self._implicit_end_state
+        )
+        new_obj._implicit_end_history = list(self._implicit_end_history)
         new_obj._tool_start_prefix_len = self._tool_start_prefix_len
-        new_obj._tool_start_rejected = self._tool_start_rejected
+        new_obj._implicit_end_rejected = list(self._implicit_end_rejected)
+        new_obj._respelling_rejected = dict(self._respelling_rejected)
+        new_obj._idle_rejected = self._idle_rejected
         new_obj._finished = self._finished
         new_obj.current_token = self.current_token
         new_obj.reasoning_in_grammar = self.reasoning_in_grammar
@@ -549,6 +870,8 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         )
         tool_start_token = getattr(detector, "tool_start_token", None)
         self.tool_start_ids = None
+        self.extra_tool_start_ids: List[List[int]] = []
+        self.implicit_end_texts: List[str] = []
         # A token mask cannot see line starts, so a line-anchored marker would end
         # thinking where the reasoning parser does not.
         if tool_start_token and not getattr(
@@ -562,6 +885,28 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     f"tool_start_token '{tool_start_token}' could not be encoded "
                     "by the tokenizer."
                 )
+            self.implicit_end_texts.append(tool_start_token)
+        for token in getattr(detector, "extra_tool_start_tokens", ()) or ():
+            ids = tokenizer.encode(token, add_special_tokens=False)
+            if ids:
+                self.extra_tool_start_ids.append(ids)
+                self.implicit_end_texts.append(token)
+        self._unchecked_end_probe: List[int] = []
+        closer = getattr(detector, "unclosed_think_answer_end", None)
+        if closer:
+            ids = tokenizer.encode(closer, add_special_tokens=False)
+            probe = tokenizer.encode("x" + closer, add_special_tokens=False)
+            if ids and probe:
+                self.extra_tool_start_ids.append(ids)
+                self.implicit_end_texts.append(closer)
+                self._unchecked_end_probe = probe
+        (
+            self._implicit_end_start_ids,
+            self._implicit_end_pieces,
+            self._implicit_end_finishers,
+        ) = _build_implicit_end_vocab(
+            self.grammar_backend, tokenizer, self.implicit_end_texts
+        )
         self._enable_strict_thinking = enable_strict_thinking
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
@@ -630,6 +975,12 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             decode=self._decode,
             think_start_id=self.think_start_id,
             tool_start_ids=self.tool_start_ids,
+            extra_tool_start_ids=self.extra_tool_start_ids,
+            implicit_end_texts=self.implicit_end_texts,
+            implicit_end_pieces=self._implicit_end_pieces,
+            implicit_end_finishers=self._implicit_end_finishers,
+            implicit_end_start_ids=self._implicit_end_start_ids,
+            unchecked_end_probe=self._unchecked_end_probe,
             **mask_fns,
         )
         obj.maybe_init_reasoning(reasoning)

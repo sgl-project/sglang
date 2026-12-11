@@ -79,7 +79,10 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    get_request_section_stop,
+)
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -454,6 +457,7 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.section_stop = get_request_section_stop(sampling_params.custom_params)
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
@@ -1431,6 +1435,26 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def _check_section_stop_finish(self, new_accepted_len: int) -> bool:
+        stop = self.section_stop
+        if stop is None or self.tokenizer is None:
+            return False
+        # Only a token holding the closer's last character can complete it, so
+        # other steps decode nothing but their new tokens.
+        if stop[-1] not in self.tokenizer.decode(self.output_ids[-new_accepted_len:]):
+            return False
+        window = self.output_ids[-(len(stop) + new_accepted_len - 1) :]
+        if stop not in self.tokenizer.decode(window):
+            return False
+        end = len(window) - new_accepted_len + 1
+        while stop not in self.tokenizer.decode(window[:end]):
+            end += 1
+        # The detokenizer trims a plain matched string, but the last call's
+        # parser needs the closer; an escaped one is not found in the output.
+        self.finished_reason = FINISHED_MATCHED_REGEX(matched=re.escape(stop))
+        self.finished_len = len(self.output_ids) - len(window) + end
+        return True
+
     def _check_vocab_boundary_finish(self, new_accepted_tokens: List[int] = None):
         for i, token_id in enumerate(new_accepted_tokens):
             if token_id < 0 or (
@@ -1501,7 +1525,9 @@ class Req(ReqDllmMixin):
         # Stop string beats EOS/stop-token matched in the same step (speculative
         # decoding can accept >1 token): token-based would trim only the last
         # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
+        if self._check_str_based_finish(
+            new_accepted_len
+        ) or self._check_section_stop_finish(new_accepted_len):
             self._cap_finished_len_at_max_new_tokens()
             return
 

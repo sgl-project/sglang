@@ -23,12 +23,24 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
     set_token_filter_torch,
 )
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest, Tool
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
+    Function,
+    Tool,
+)
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
+from sglang.srt.function_call.kimik3_format import (
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
+    THINK_CLOSE,
+    TOOLS_OPEN,
+)
+from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_answer_structural_tag,
+)
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_MODEL_END_SAMPLING,
@@ -60,6 +72,9 @@ class _DummyTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         return list(self._token_map.get(text, []))
+
+    def decode(self, token_ids, **_):
+        return ""
 
 
 class _DummyGrammarBackend(BaseGrammarBackend):
@@ -1125,6 +1140,256 @@ class TestImplicitToolReasoningBoundary(CustomTestCase):
     def test_unencodable_tool_start_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "tool_start_token"):
             self._make_object(())
+
+
+class TestRespelledImplicitEnd(CustomTestCase):
+    """The reasoning parser reads text, so it ends the thinking at an implicit
+    end however the model tokenizes it; the grammar must take over there too."""
+
+    _OPEN, _TOOLS, _RESPONSE, _SEP, _CLOSE, _THINK = 3, 4, 5, 6, 7, 8
+    _RES, _PONSE, _OTHER = 11, 12, 20
+    # Ordinary tokens that write out the marker tokens.
+    _BAR, _SEP_TEXT, _OPEN_TEXT = 13, 14, 15
+    _PIECES = {
+        3: "<|open|>",
+        4: "tools",
+        5: "response",
+        6: "<|sep|>",
+        7: "<|close|>",
+        8: "think",
+        11: "res",
+        12: "ponse",
+        13: "<|",
+        14: "sep|>",
+        15: "open|>",
+        20: "x",
+    }
+
+    _UNCHECKED_ANSWER = [_OTHER, _CLOSE, _RESPONSE, _SEP]
+
+    class _Tokenizer(_DummyTokenizer):
+        def __init__(self, token_map, pieces):
+            super().__init__(token_map)
+            self._pieces = pieces
+
+        def decode(self, token_ids, **_):
+            return "".join(self._pieces[token] for token in token_ids)
+
+    def _make_object(self, reasoning=True):
+        backend = _DummyGrammarBackend()
+        backend._dispatch_result = _RecordingGrammar()
+        tokenizer = self._Tokenizer(
+            {
+                THINK_CLOSE: [self._CLOSE, self._THINK, self._SEP],
+                TOOLS_OPEN: [self._OPEN, self._TOOLS, self._SEP],
+                RESPONSE_OPEN: [self._OPEN, self._RESPONSE, self._SEP],
+                RESPONSE_CLOSE: [self._CLOSE, self._RESPONSE, self._SEP],
+                "x" + RESPONSE_CLOSE: self._UNCHECKED_ANSWER,
+                "<|sep|>": [self._SEP],
+                "sep|>": [self._SEP_TEXT],
+            },
+            self._PIECES,
+        )
+        reasoner = ReasonerGrammarBackend(
+            backend, SimpleNamespace(detector=KimiK3ReasoningDetector()), tokenizer
+        )
+        return reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps({"type": "test"})), reasoning
+        )
+
+    def test_response_opener_ends_thinking_however_it_is_split(self):
+        for respelled in (
+            [self._OPEN, self._RESPONSE, self._SEP],
+            [self._OPEN, self._RES, self._PONSE, self._SEP],
+            [self._OPEN, self._RESPONSE, self._BAR, self._SEP_TEXT],
+            [self._BAR, self._OPEN_TEXT, self._RES, self._PONSE, self._SEP],
+        ):
+            with self.subTest(respelled=respelled):
+                obj = self._make_object()
+                for token in [self._BAR, self._OTHER, *respelled]:
+                    obj.accept_token(token)
+                self.assertTrue(obj._is_generation())
+                self.assertEqual(obj.grammar.tokens, respelled)
+                obj.accept_token(self._OTHER)
+                self.assertEqual(obj.grammar.tokens, [*respelled, self._OTHER])
+
+    def test_other_text_between_the_same_tokens_stays_thinking(self):
+        for middle in ([self._RES], [self._RES, self._OTHER], [self._PONSE]):
+            with self.subTest(middle=middle):
+                obj = self._make_object()
+                for token in [self._OPEN, *middle, self._SEP]:
+                    obj.accept_token(token)
+                self.assertTrue(obj._is_thinking())
+                self.assertEqual(obj.grammar.tokens, [])
+
+    def test_respelling_rejected_by_inner_grammar_stays_thinking(self):
+        obj = self._make_object()
+        obj.grammar.rejected_token = self._RES
+        for token in (self._OPEN, self._RES, self._PONSE, self._SEP):
+            obj.accept_token(token)
+        self.assertTrue(obj._is_thinking())
+        self.assertEqual(obj.grammar.tokens, [])
+
+    class _RejectingGrammar(_RecordingGrammar):
+        """Rejects its rejected token in copies too, as a real grammar would."""
+
+        def copy(self):
+            result = type(self)()
+            result.tokens = list(self.tokens)
+            result.rejected_token = self.rejected_token
+            return result
+
+    def test_mask_blocks_the_last_token_of_a_rejected_respelling(self):
+        """A split channel name the inner grammar rejects must be masked like the
+        encoded one, or the parser ends thinking while the grammar stays out."""
+        for rejected, prefix, blocked in (
+            (self._RES, [self._OPEN, self._RES, self._PONSE], [self._SEP]),
+            (self._RESPONSE, [self._OPEN, self._RESPONSE], [self._SEP]),
+            (self._BAR, [self._OPEN, self._RESPONSE, self._BAR], [self._SEP_TEXT]),
+            (self._BAR, [self._BAR, self._OPEN_TEXT, self._RESPONSE], [self._SEP]),
+            (None, [self._OPEN, self._RESPONSE, self._BAR], []),
+            (self._RES, [self._OPEN, self._RES], []),
+            (self._RES, [self._OPEN, self._PONSE], []),
+            (None, [self._OPEN, self._RES, self._PONSE], []),
+            # Closing a response while thinking makes the reasoning the answer,
+            # so a grammar that rejects free text must not let the turn end there.
+            (self._OTHER, [self._CLOSE], [self._RESPONSE]),
+            (self._OTHER, [self._CLOSE, self._RES, self._PONSE], [self._SEP]),
+            (self._OTHER, [self._CLOSE, self._THINK], []),
+            (None, [self._CLOSE, self._RESPONSE], []),
+            (None, self._UNCHECKED_ANSWER, []),
+        ):
+            with self.subTest(rejected=rejected, prefix=prefix):
+                obj = self._make_object()
+                obj.grammar = self._RejectingGrammar()
+                obj.grammar.rejected_token = rejected
+                obj.accept_token(self._OTHER)
+                for token in prefix:
+                    obj.accept_token(token)
+                self.assertTrue(obj._is_thinking())
+                self.assertEqual(obj._rejected_implicit_end_next_tokens(), blocked)
+                # A copy, as the scheduler makes, masks the same way.
+                self.assertEqual(
+                    obj.copy()._rejected_implicit_end_next_tokens(), blocked
+                )
+
+    def test_rollback_matches_fresh_replay(self):
+        """Every sequence over the marker tokens, rolled back by any amount,
+        leaves the state a fresh replay of the kept tokens reaches."""
+        alphabet = (self._OPEN, self._RESPONSE, self._BAR, self._SEP_TEXT, self._SEP)
+        fields = (
+            "tokens_in_think",
+            "tokens_after_end",
+            "_matched_think_end_tokens",
+            "_implicit_end_state",
+            "_tool_start_prefix_len",
+        )
+
+        def snapshot(obj):
+            return obj.grammar.tokens, [getattr(obj, field) for field in fields]
+
+        for tokens in itertools.product(alphabet, repeat=5):
+            obj = self._make_object()
+            for token in tokens:
+                obj.accept_token(token)
+            for k in range(1, len(tokens) + 1):
+                rolled = obj.copy()
+                rolled.rollback(k)
+                fresh = self._make_object()
+                for token in tokens[:-k]:
+                    fresh.accept_token(token)
+                self.assertEqual(snapshot(rolled), snapshot(fresh), (tokens, k))
+                for token in tokens[-k:]:
+                    rolled.accept_token(token)
+                self.assertEqual(snapshot(rolled), snapshot(obj), (tokens, k))
+
+    def test_precomputed_vocab_skips_decode_and_masks_opener_suffix_token(self):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        vocab = {
+            "<eos>": 0,
+            THINK_CLOSE: 1,
+            TOOLS_OPEN: 2,
+            RESPONSE_OPEN: 3,
+            "<|open|>": 4,
+            "response": 5,
+            "<|sep|": 6,
+            ">": 7,
+            ">\n": 8,
+            ">{}": 9,
+            ">{": 10,
+            "}": 11,
+            "{}": 12,
+            '"word"': 13,
+            ":": 14,
+            '"ok"': 15,
+            "<|close|>": 16,
+            "alpha": 17,
+            "beta": 18,
+        }
+        bt = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<eos>"))
+        bt.pre_tokenizer = pre_tokenizers.ByteLevel(
+            add_prefix_space=False, use_regex=False
+        )
+        bt.decoder = decoders.ByteLevel()
+        tok = PreTrainedTokenizerFast(
+            tokenizer_object=bt, eos_token="<eos>", pad_token="<eos>"
+        )
+        decode_calls = []
+        orig_decode = tok.decode
+        tok.decode = lambda *a, **kw: (
+            decode_calls.append(a[0]),
+            orig_decode(*a, **kw),
+        )[1]
+
+        reasoner = ReasonerGrammarBackend(
+            XGrammarGrammarBackend(tok, len(vocab)),
+            SimpleNamespace(detector=KimiK3ReasoningDetector()),
+            tok,
+        )
+        tag = get_kimik3_answer_structural_tag(
+            [
+                Tool(
+                    type="function",
+                    function=Function(
+                        name="ping", parameters={"type": "object", "properties": {}}
+                    ),
+                )
+            ],
+            {
+                "type": "object",
+                "properties": {"word": {"type": "string"}},
+                "required": ["word"],
+            },
+        )
+        obj = reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps(tag.model_dump(by_alias=True))), True
+        )
+        decode_calls.clear()
+        for tid in (17, 18):
+            obj.accept_token(tid)
+        self.assertEqual(decode_calls, [])
+
+        for tid in (4, 5, 6):
+            obj.accept_token(tid)
+        mask = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7, 8, 9, 10]), [7, 8, 10])
+
+        obj.accept_token(8)  # ">\n" opens the answer and enters the grammar
+        self.assertTrue(obj._is_generation())
+        mask2 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask2, 0)
+        self.assertEqual(_allowed_token_ids(mask2, [12, 16]), [16])
+
+        obj.rollback(1)
+        self.assertTrue(obj._is_thinking())
+        obj.accept_token(10)  # ">{" opens the answer directly into JSON
+        self.assertTrue(obj._is_generation())
+        mask3 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask3, 0)
+        self.assertEqual(_allowed_token_ids(mask3, [11, 13]), [13])
 
 
 class TestImplicitToolStartOnRealBackends(CustomTestCase):

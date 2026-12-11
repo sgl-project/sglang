@@ -17,6 +17,7 @@ import itertools
 import json
 import unittest
 import uuid
+import weakref
 from http import HTTPStatus
 from typing import Optional
 from unittest.mock import Mock, patch
@@ -2195,6 +2196,653 @@ class ServingChatTestCase(CustomTestCase):
                 parser.get_structure_constraint.call_args.kwargs["thinking_mode"]
             )
 
+    _WORD_ANSWER_SCHEMA = {
+        "type": "object",
+        "properties": {"word": {"type": "string"}},
+        "required": ["word"],
+        "additionalProperties": False,
+    }
+
+    def _auto_json_params(
+        self,
+        parser_name,
+        strict,
+        enable_thinking=False,
+        schema=None,
+        prefix=None,
+        tool_choice="auto",
+        response_format=None,
+        tool=None,
+        **fields,
+    ):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.tool_call_parser = parser_name
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        msgs = [{"role": "user", "content": "Read note.txt, report the word."}]
+        if prefix is not None:
+            msgs.append({"role": "assistant", "content": prefix})
+        fmt = response_format or {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": schema or self._WORD_ANSWER_SCHEMA,
+            },
+        }
+        req = ChatCompletionRequest(
+            model="x",
+            messages=msgs,
+            continue_final_message=prefix is not None,
+            tools=[tool or self._read_file_tool(strict=strict)],
+            tool_choice=tool_choice,
+            response_format=fmt,
+            chat_template_kwargs={"enable_thinking": enable_thinking},
+            **fields,
+        )
+        self._processed = p = self.chat._process_messages(req, is_multimodal=False)
+        return req.to_sampling_params(
+            stop=p.stop,
+            model_generation_config={},
+            tool_call_constraint=p.tool_call_constraint,
+            renderer_handles_response_format=self.chat._renders_response_format(),
+            tool_call_constraint_covers_answer=p.tool_call_constraint_covers_answer,
+        )
+
+    def _assert_grammar(self, grammar, cases, prefix=""):
+        for out, ok in cases:
+            with self.subTest(out=out):
+                self.assertEqual(_is_grammar_accept_string(grammar, prefix + out), ok)
+
+    def test_glm47_auto_tools_with_json_answer_keeps_tools_callable(self):
+        """tool_choice="auto" plus a JSON response_format leaves tools callable."""
+        for thinking in (False, True):
+            params = self._auto_json_params("glm47", False, enable_thinking=thinking)
+            self.assertNotIn("json_schema", params)
+            self.assertTrue(params["ebnf_full_assistant"])
+            self._assert_grammar(
+                Grammar.from_ebnf(params["ebnf"]),
+                (
+                    (self._GLM_CALL, True),
+                    ('{"word": "banana"}', True),
+                    ("The word is banana.", False),
+                    ('{"other": "banana"}', False),
+                    ("The word is banana." + self._GLM_CALL, False),
+                ),
+                prefix="Plan.</think>" if thinking else "",
+            )
+
+    _KIMI_RESP_OPEN = "<|open|>response<|sep|>"
+    _KIMI_RESP_CLOSE = "<|close|>response<|sep|>"
+    _KIMI_THINK_CLOSE = "<|close|>think<|sep|>"
+    _KIMI_MSG_END = "<|close|>response<|sep|><|close|>message<|sep|>"
+    _KIMI_TAGS = (_KIMI_RESP_OPEN, _KIMI_RESP_CLOSE, _KIMI_THINK_CLOSE, _KIMI_MSG_END)
+    _KIMI_NOTE = [("read_file", {"path": "note.txt"})]
+    _KIMI_READ_NOTE = (
+        TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
+        '<|open|>argument key="path" type="string"<|sep|>note.txt'
+        "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
+    )
+
+    def _setup_kimi(self, reasoning_parser=None, toggle=None):
+        self.chat.tool_call_parser = "kimi_k3"
+        self.chat.reasoning_parser = reasoning_parser
+        det_map = ReasoningParser.DetectorMap
+        self.chat._reasoning_detector = (
+            det_map[reasoning_parser]() if reasoning_parser else None
+        )
+        self.template_manager.force_reasoning = reasoning_parser is not None
+        cfg = (
+            {"special_case": "always"}
+            if toggle == "always"
+            else {"toggle_param": toggle, "default_enabled": True}
+        )
+        self.template_manager.reasoning_config = (
+            ReasoningToggleConfig(**cfg) if toggle else None
+        )
+
+    def _assert_served_modes(self, raw_or_out, expected, **fields):
+        label = raw_or_out if isinstance(raw_or_out, str) else raw_or_out["text"]
+        for stream, inc in ((False, False), (True, False), (True, True)):
+            with self.subTest(raw=label, stream=stream, incremental=inc):
+                actual = self._served_answer(raw_or_out, stream, inc, **fields)
+                self.assertEqual(actual, expected)
+
+    def test_kimi_k3_auto_tools_with_json_answer_keeps_tools_callable(self):
+        """The Kimi-K3 tag admits tools or a schema-shaped response."""
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat._encoding_adapter = self.chat._build_chat_encoding_adapter()
+        params = self._auto_json_params("kimi_k3", True)
+        self.assertNotIn("json_schema", params)
+        self.assertNotIn(TOOLS_CLOSE, params["stop"] or ())
+        call, rc = self._KIMI_READ_NOTE, self._KIMI_RESP_CLOSE
+        self._assert_grammar(
+            Grammar.from_structural_tag(params["structural_tag"]),
+            (
+                (call, True),
+                (call + "extra", False),
+                ('{"word": "banana"}' + rc, True),
+                ('{"word": "' + TOOLS_CLOSE + '"}' + rc, True),
+                ("The word is banana." + rc, False),
+            ),
+        )
+
+    def test_auto_tools_with_json_answer_keeps_backend_checks(self):
+        """Schemas or backends that cannot compile the combined grammar keep plain json_schema."""
+        nul = {"type": "string", "pattern": "\x00"}
+        uniq = {"type": "array", "items": {"type": "string"}, "uniqueItems": True}
+        no_props = {"type": "object", "required": ["id"]}
+        no_props = {"name": "f", "strict": True, "parameters": no_props}
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat._encoding_adapter = self.chat._build_chat_encoding_adapter()
+        cases = (
+            ("kimi_k3", {"tool": {"type": "function", "function": no_props}}, {}),
+            ("glm47", {"schema": {"type": "string", "pattern": "(("}}, {}),
+            ("glm47", {"schema": nul}, {}),
+            ("kimi_k3", {"schema": nul}, {}),
+            ("glm47", {"schema": uniq}, {}),
+            ("kimi_k3", {"schema": uniq}, {}),
+            ("hermes", {}, {}),  # has no combined grammar
+            ("glm47", {}, {"grammar_backend": "outlines"}),
+            ("kimi_k3", {}, {"grammar_backend": "outlines"}),
+        )
+        for parser_name, kwargs, config in cases:
+            with self.subTest(parser=parser_name, config=config):
+                self.tm._config_overrides.update(config)
+                params = self._auto_json_params(
+                    parser_name, parser_name == "kimi_k3", **kwargs
+                )
+                self.tm._config_overrides.clear()
+                self.assertEqual(
+                    json.loads(params["json_schema"]),
+                    kwargs.get("schema", self._WORD_ANSWER_SCHEMA),
+                )
+                self.assertIsNone(params.get("ebnf"))
+                self.assertIsNone(params.get("structural_tag"))
+                if parser_name == "kimi_k3":
+                    self.assertNotIn(TOOLS_CLOSE, params["stop"] or ())
+                    self.assertIsNone(self._processed.section_stop)
+
+    def test_kimi_k3_json_answer_without_combined_grammar_keeps_quoted_markers(self):
+        """With JSON schema holding output alone, quoted channel markers stay text."""
+        self.chat.tool_call_parser = "kimi_k3"
+        self.tm._config_overrides["grammar_backend"] = "outlines"
+        self.addCleanup(self.tm._config_overrides.clear)
+        ro, rc, _, me = self._KIMI_TAGS
+        for ans in (
+            '{"word":"' + TOOLS_OPEN + '"}',
+            '{"word":"' + ro + 'x"}',
+            '{"word":"a' + rc + 'b"}',
+        ):
+            for raw in (ans + me, ro + ans + me):
+                self._assert_served_modes(raw, ("", ans, []))
+
+    def test_kimi_k3_forced_call_keeps_tools_stop_with_json_format(self):
+        """Forced tool calls replace the JSON format and stop after the last call,
+        outside the client's stop_regex, whose quota they would use up."""
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat._encoding_adapter = self.chat._build_chat_encoding_adapter()
+        named = {"type": "function", "function": {"name": "read_file"}}
+        schema_fmt = self._json_answer_fields()["response_format"]
+        for tc, fmt in itertools.product(
+            ("required", named), ({"type": "json_object"}, schema_fmt)
+        ):
+            with self.subTest(tool_choice=tc, format=fmt["type"]):
+                params = self._auto_json_params(
+                    "kimi_k3",
+                    False,
+                    tool_choice=tc,
+                    response_format=fmt,
+                    stop_regex=["x"],
+                )
+                self.assertNotIn("json_schema", params)
+                self.assertNotIn(TOOLS_CLOSE, params["stop"] or ())
+                self.assertEqual(params["stop_regex"], ["x"])
+                self.assertEqual(
+                    self._processed.section_stop, "<|close|>call<|sep|>" + TOOLS_CLOSE
+                )
+
+    def test_glm_auto_tools_with_json_answer_follows_effective_reasoning(self):
+        """GLM-5.3 thinks even with enable_thinking=false."""
+        self.chat.reasoning_parser = "glm45"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        params = self._auto_json_params("glm47", False, enable_thinking=False)
+        self._assert_grammar(
+            Grammar.from_ebnf(params["ebnf"]),
+            (('Plan.</think>{"word": "banana"}', True), ('{"word": "banana"}', False)),
+        )
+
+    def test_glm_json_answer_continuing_closed_thinking_opens_no_block(self):
+        """Continuing closed thinking must not require a second think block."""
+        self.chat.reasoning_parser = "glm45"
+        self._toggle_enable_thinking()
+        for prefix in ("Plan.</think>", [{"type": "text", "text": "Plan.</think>"}]):
+            params = self._auto_json_params(
+                "glm47", False, enable_thinking=True, prefix=prefix
+            )
+            self._assert_grammar(
+                Grammar.from_ebnf(params["ebnf"]),
+                (
+                    (self._GLM_CALL, True),
+                    ('{"word": "banana"}', True),
+                    ('</think>{"word": "banana"}', False),
+                ),
+            )
+
+    def test_glm_tool_strict_level_parameter_skips_non_strict_grammar(self):
+        """SGLANG_TOOL_STRICT_LEVEL=2 enforces required params on non-strict tools."""
+        from sglang.srt.environ import ToolStrictLevel, envs
+
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.tool_call_parser = "glm47"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        with envs.SGLANG_TOOL_STRICT_LEVEL.override(ToolStrictLevel.PARAMETER.value):
+            req = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Read note.txt"}],
+                tools=[self._read_file_tool(strict=False)],
+                tool_choice="auto",
+            )
+            processed = self.chat._process_messages(req, is_multimodal=False)
+            params = self._auto_json_params("glm47", False)
+        # With a JSON answer it would be a second constraint, which Responses rejects.
+        self.assertIn("json_schema", params)
+        self.assertIsNone(self._processed.tool_call_constraint)
+        self.assertEqual(processed.tool_call_constraint[0], "structural_tag")
+        self._assert_grammar(
+            Grammar.from_structural_tag(processed.tool_call_constraint[1]),
+            (
+                ("<tool_call>read_file{}</tool_call>", False),
+                (self._GLM_CALL.replace("note.txt", '"a.txt"'), True),
+            ),
+        )
+
+    def test_auto_tools_with_json_answer_follows_whitespace_flags(self):
+        """The server's JSON whitespace flags apply to the answer branch."""
+        for flags, spaced, allowed in (
+            ({"constrained_json_disable_any_whitespace": True}, "\n", False),
+            ({"constrained_json_max_whitespace_cnt": 1}, " ", True),
+            ({"constrained_json_max_whitespace_cnt": 1}, "    ", False),
+        ):
+            cases = (('{"word":%s"hi"}' % spaced, allowed), ('{"word": "hi"}', True))
+            with get_context().override_server_args(**flags):
+                kimi = self._auto_json_params("kimi_k3", True)
+                glm = self._auto_json_params("glm47", False)
+            self._assert_grammar(
+                Grammar.from_structural_tag(kimi["structural_tag"]),
+                [
+                    (self._KIMI_RESP_OPEN + a + self._KIMI_RESP_CLOSE, ok)
+                    for a, ok in cases
+                ],
+            )
+            self._assert_grammar(Grammar.from_ebnf(glm["ebnf"]), cases)
+
+    def test_glm_auto_tools_with_json_answer_under_strict_thinking(self):
+        """Only requests that reason under a reasoning parser skip full-assistant EBNF."""
+        self._toggle_enable_thinking()
+        for rp, thinking, combined in (
+            ("glm45", True, False),
+            ("glm45", False, True),
+            (None, True, True),
+        ):
+            with self.subTest(reasoning_parser=rp, enable_thinking=thinking):
+                self.chat.reasoning_parser = rp
+                with get_context().override_server_args(enable_strict_thinking=True):
+                    params = self._auto_json_params(
+                        "glm47", False, enable_thinking=thinking
+                    )
+                if combined:
+                    self.assertTrue(params["ebnf_full_assistant"])
+                    self.assertIsNone(params.get("json_schema"))
+                else:
+                    self.assertEqual(
+                        json.loads(params["json_schema"]), self._WORD_ANSWER_SCHEMA
+                    )
+                    self.assertIsNone(params.get("ebnf"))
+
+    _READ_FILE_TOOL = {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }
+    _GLM_CALL = "<tool_call>read_file<arg_key>path</arg_key><arg_value>note.txt</arg_value></tool_call>"
+
+    def _read_file_tool(self, **function_fields):
+        tool = self._READ_FILE_TOOL
+        return {**tool, "function": {**tool["function"], **function_fields}}
+
+    def _toggle_enable_thinking(self):
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+
+    def _served_answer(self, raw_or_out, stream, incremental, **fields):
+        out = (
+            raw_or_out
+            if isinstance(raw_or_out, dict)
+            else self._stopped_on_token(raw_or_out, 1)
+        )
+        fields = {**self._json_answer_fields(), **fields}
+        return self._served(out, stream, incremental=incremental, **fields)
+
+    def _json_answer_fields(self):
+        return {
+            "tools": [self._READ_FILE_TOOL],
+            "tool_choice": "auto",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": self._WORD_ANSWER_SCHEMA},
+            },
+        }
+
+    def test_glm_json_answer_thinking_end_only_without_reasoning_parser(self):
+        """Mark thinking end for tool parser only when no reasoning parser separates it."""
+        self.chat.tool_call_parser = "glm47"
+        self._toggle_enable_thinking()
+        for rp, kw, sep, end in (
+            (None, None, True, "</think>"),
+            (None, {"enable_thinking": False}, True, ""),
+            (None, None, False, "</think>"),
+            ("glm45", None, True, ""),
+            ("glm45", None, False, "</think>"),
+        ):
+            with self.subTest(reasoning_parser=rp, template_kwargs=kw, separate=sep):
+                self.chat.reasoning_parser = rp
+                _, req = self._convert_rendered_as(
+                    "<assistant>",
+                    chat_template_kwargs=kw,
+                    separate_reasoning=sep,
+                    **self._json_answer_fields(),
+                )
+                self.assertEqual(req._response_parser_thinking_end, end)
+
+    def test_glm_json_answer_without_reasoning_parser_drops_thinking(self):
+        """With no reasoning parser, leading thinking stays out of content."""
+        self.chat.tool_call_parser = "glm47"
+        call, note = self._GLM_CALL, self._KIMI_NOTE
+        cut_off = self._stopped_on_token("Plan the", 1)
+        cut_off["meta_info"]["finish_reason"] = {"type": "length", "length": 2}
+        qtc = '{"word": "<tool_call>"}'
+        for output, expected in (
+            ('Plan.</think>{"word": "banana"}', ("", '{"word": "banana"}', [])),
+            ('Plan.</think>{"word": "a</think>b"}', ("", '{"word": "a</think>b"}', [])),
+            ("Plan.</think>" + qtc, ("", qtc, [])),
+            ("Plan.</think>" + call, ("", "", note)),
+            (cut_off, ("", "", [])),
+        ):
+            self._assert_served_modes(output, expected)
+
+    def test_glm_json_answer_unseparated_keeps_thinking_before_calls(self):
+        """Unseparated thinking without a reasoning parser stays before calls."""
+        self.chat.tool_call_parser = "glm47"
+        call, note = self._GLM_CALL, self._KIMI_NOTE
+        cut_off = self._stopped_on_token("Plan the", 1)
+        cut_off["meta_info"]["finish_reason"] = {"type": "length", "length": 2}
+        qtc = '{"word": "<tool_call>"}'
+        cases = [
+            ("Plan.</think>" + call, ("", "Plan.</think>", note)),
+            ('Plan.</think>{"word": "hi"}', ("", '{"word": "hi"}', [])),
+            ("Plan.</think>" + qtc, ("", qtc, [])),
+            (
+                "I may <tool_call> later.</think>" + call,
+                ("", "I may <tool_call> later.</think>", note),
+            ),
+            (cut_off, ("", "Plan the", [])),
+        ]
+        for text in ("Plan.</think>", "Plan.</think> \n", "Plan.</think><tool_"):
+            stopped = self._stopped_on_token(text, 1)
+            stopped["meta_info"]["finish_reason"] = {"type": "length", "length": 3}
+            cases.append((stopped, ("", text, [])))
+        for output, expected in cases:
+            self._assert_served_modes(output, expected, separate_reasoning=False)
+        parser = FunctionCallParser(
+            [Tool.model_validate(self._READ_FILE_TOOL)],
+            "glm47",
+            thinking_end="</think>",
+            keep_thinking_before_calls=True,
+        )
+        streamed = "".join(
+            parser.parse_stream_chunk(c)[0] for c in "Plan.</think><tool_call>"
+        )
+        streamed += parser.parse_stream_end()[0]
+        self.assertTrue(streamed.startswith("Plan.</think>"), streamed)
+
+    def test_glm_json_answer_with_reasoning_parser_parses_calls_by_turn(self):
+        """With glm45, quoted markers stay answers and calls keep thinking."""
+        self.chat.tool_call_parser = "glm47"
+        self.chat.reasoning_parser = "glm45"
+        self._toggle_enable_thinking()
+        call, note = self._GLM_CALL, self._KIMI_NOTE
+        qtc = '{"word": "<tool_call>"}'
+        quoted = '{"word": "<tool_call>ping</tool_call>"}'
+        off = {"enable_thinking": False}
+        for raw, sep, kw, expected in (
+            ("Plan.</think>" + qtc, True, None, ("Plan.", qtc, [])),
+            ("Plan.</think>" + call, False, None, ("", "Plan.</think>", note)),
+            (call, False, None, ("", "", note)),
+            ("Plan." + call, False, None, ("", "Plan.", note)),
+            ('Plan.</think>{"word": "hi"}', False, None, ("", '{"word": "hi"}', [])),
+            ("Plan.</think>" + qtc, False, None, ("", qtc, [])),
+            (quoted, False, off, ("", quoted, [])),
+            (call, False, off, ("", "", note)),
+        ):
+            self._assert_served_modes(
+                raw, expected, separate_reasoning=sep, chat_template_kwargs=kw
+            )
+
+    def test_kimi_k3_json_answer_content_matches_streaming(self):
+        """Kimi-K3 answers drop only response markers and keep quoted openers."""
+        self._setup_kimi("kimi_k3")
+        ro, _, tc, me = self._KIMI_TAGS
+        for ans in ('{"word": "hi"}', '{"word": "' + ro + 'hi"}'):
+            output = self._stopped_on_token("Plan." + tc + ro + ans + me, 1)
+            for sep, expected in (
+                (True, ("Plan.", ans, [])),
+                (False, ("", "Plan." + tc + ans, [])),
+            ):
+                for stream in (False,) if ro in ans else (False, True):
+                    with self.subTest(ans=ans, separate=sep, stream=stream):
+                        served = self._served(
+                            output,
+                            stream,
+                            tools=[self._READ_FILE_TOOL],
+                            separate_reasoning=sep,
+                        )
+                        self.assertEqual(served, expected)
+
+    def test_kimi_k3_answer_without_tool_call_drops_response_markers(self):
+        """With only kimi_k3 tool parser, response markers drop while quoted ones stay."""
+        self.chat.tool_call_parser = "kimi_k3"
+        ro, rc, tc, me = self._KIMI_TAGS
+        quoted = '{"marker": "' + ro + rc + '"}'
+        for raw, answer in (
+            ('{"word": "hi"}' + me, None),
+            ("Plan." + tc + ro + quoted + me, "Plan." + tc + quoted),
+            (ro + quoted + "<|close|>response", quoted),
+        ):
+            with self.subTest(raw=raw):
+                tool_calls, text, _ = self.chat._process_tool_calls(
+                    text=raw,
+                    tools=[self._READ_FILE_TOOL],
+                    finish_reason={"type": "stop", "matched": None},
+                    tool_choice="auto",
+                )
+                self.assertIsNone(tool_calls)
+                self.assertEqual(text, answer or '{"word": "hi"}')
+
+    def test_kimi_k3_framed_json_answer_keeps_quoted_markers_streamed_or_not(self):
+        """Framed Kimi-K3 JSON answers drop only their own response markers."""
+        ro, rc, tc, me = self._KIMI_TAGS
+        answers = (
+            '{"word": "' + ro + 'hi"}',
+            '{"word": "a' + rc + 'b"}',
+            '{"word": "x' + rc + '<|close|>message<|sep|>"}',
+            '{"word": "' + TOOLS_OPEN + '"}',
+            "Not JSON.",
+        )
+        for rp, prefix in ((None, ""), ("kimi_k3", "Plan." + tc)):
+            self._setup_kimi(rp, toggle="always" if prefix else None)
+            for ans, opened in itertools.product(answers, (True, False)):
+                if opened or not prefix:
+                    for sep in (False, True):
+                        self._assert_served_modes(
+                            prefix + (ro if opened else "") + ans + me,
+                            ("Plan." if sep and prefix else "", ans, []),
+                            separate_reasoning=sep,
+                        )
+
+    def test_kimi_k3_json_answer_cut_off_in_a_string_keeps_its_tail(self):
+        """Text that looks like a marker at a length cutoff is still the string's."""
+        ro, rc, tc, _ = self._KIMI_TAGS
+        for rp, tail in itertools.product(
+            (None, "kimi_k3"), ("<", "<|close|>resp", rc)
+        ):
+            self._setup_kimi(rp, toggle="always" if rp else None)
+            ans = '{"word": "' + tail
+            out = self._stopped_on_token((tc + ro if rp else "") + ans, 1)
+            out["meta_info"]["finish_reason"] = {"type": "length", "length": 1}
+            for sep in (False, True):
+                self._assert_served_modes(out, ("", ans, []), separate_reasoning=sep)
+
+    def test_kimi_k3_json_answer_unseparated_keeps_thinking_before_calls(self):
+        """With separate_reasoning=false, Kimi-K3 keeps thinking only before calls."""
+        self._setup_kimi("kimi_k3", toggle="always")
+        ro, tc, me = self._KIMI_RESP_OPEN, self._KIMI_THINK_CLOSE, self._KIMI_MSG_END
+        hi = '{"word": "hi"}'
+        for raw, expected in (
+            ("Plan." + tc + self._KIMI_READ_NOTE, ("", "Plan." + tc, self._KIMI_NOTE)),
+            ("Plan." + tc + ro + hi + me, ("", hi, [])),
+            ("Plan." + ro + hi + me, ("", hi, [])),
+            ("Plan." + ro, ("", "", [])),
+            ("Plan." + tc + ro, ("", "Plan." + tc, [])),
+        ):
+            self._assert_served_modes(raw, expected, separate_reasoning=False)
+
+    def test_kimi_k3_json_answer_opener_only_at_the_channel_boundary(self):
+        """Only boundary openers open the channel; quoted openers/closers stay text."""
+        ro, tc, me = self._KIMI_RESP_OPEN, self._KIMI_THINK_CLOSE, self._KIMI_MSG_END
+        quoted = '{"word": "' + ro + '"}'
+        qpair = '{"word": "' + tc + ro + 'x"}'
+        self._setup_kimi("kimi_k3", toggle="thinking")
+        for thinking, raw, content in (
+            (True, "Plan." + tc + ro + '{"word": "hi"}' + me, '{"word": "hi"}'),
+            (True, "Plan." + tc + qpair + me, qpair),
+            (True, ro + qpair + me, qpair),
+            (False, quoted + me, quoted),
+            (False, qpair + me, qpair),
+            (False, ro + qpair + me, qpair),
+        ):
+            self._assert_served_modes(
+                raw,
+                ("", content, []),
+                separate_reasoning=False,
+                chat_template_kwargs={"thinking": thinking},
+            )
+
+    def test_kimi_k3_json_answer_after_another_reasoning_parser(self):
+        """After another reasoning parser separates thinking, Kimi drops its opener."""
+        self._setup_kimi("qwen3", toggle="enable_thinking")
+        ans = '{"word": "hi"}'
+        raw = "Plan.</think>" + self._KIMI_RESP_OPEN + ans + self._KIMI_MSG_END
+        self._assert_served_modes(raw, ("Plan.", ans, []))
+
+    def test_kimi_k3_json_answer_parser_frees_without_the_collector(self):
+        """A JSON-answer Kimi-K3 parser holds no reference cycle."""
+        parser = FunctionCallParser(
+            [Tool.model_validate(self._READ_FILE_TOOL)],
+            "kimi_k3",
+            json_answer_channel=True,
+        )
+        parser.parse_stream_chunk(self._KIMI_RESP_OPEN + '{"word": "hi"}')
+        parser.parse_stream_end()
+        detector = weakref.ref(parser.detector)
+        gc.disable()
+        try:
+            del parser
+            self.assertIsNone(detector())
+        finally:
+            gc.enable()
+
+    def test_kimi_k3_json_answer_channel_holds_a_closer_before_tools(self):
+        """An empty answer closed before tools streams no closer across split chunks."""
+        raw = self._KIMI_RESP_OPEN + self._KIMI_RESP_CLOSE + self._KIMI_READ_NOTE
+        split = raw.index("tools<|sep|>")
+        for chunks in (
+            [raw[:split], raw[split:]],
+            [raw[: split - 3], raw[split - 3 : split], raw[split:]],
+            list(raw),
+        ):
+            with self.subTest(chunks=len(chunks)):
+                parser = FunctionCallParser(
+                    [Tool.model_validate(self._READ_FILE_TOOL)],
+                    "kimi_k3",
+                    json_answer_channel=True,
+                )
+                out = [parser.parse_stream_chunk(c) for c in chunks] + [
+                    parser.parse_stream_end()
+                ]
+                text = "".join(n for n, _ in out)
+                names = [c.name for _, cs in out for c in cs if c.name]
+                self.assertEqual((text, names), ("", ["read_file"]))
+
+    def test_kimi_k3_json_answer_empty_response_before_calls(self):
+        """An empty response before calls routes to tool calls, streamed or not."""
+        ro, rc, tc, _ = self._KIMI_TAGS
+        call, note = self._KIMI_READ_NOTE, self._KIMI_NOTE
+        for rp, sep, raw, expected in (
+            (None, True, ro + rc + call, ("", "", note)),
+            (None, True, rc + call, ("", "", note)),
+            ("kimi_k3", False, "Plan." + tc + ro + rc + call, ("", "Plan." + tc, note)),
+            ("kimi_k3", False, "Plan." + ro + rc + call, ("", "Plan.", note)),
+            ("kimi_k3", True, "Plan." + tc + ro + rc + call, ("Plan.", "", note)),
+            ("kimi_k3", True, "Plan." + ro + rc + call, ("Plan.", "", note)),
+        ):
+            self._setup_kimi(rp, toggle="always" if rp else None)
+            self._assert_served_modes(raw, expected, separate_reasoning=sep)
+
+    def test_kimi_k3_json_answer_thinking_ends_at_the_reasoning_parser_closer(self):
+        """Unseparated thinking from another parser ends only at its closer."""
+        self._setup_kimi("qwen3", toggle="enable_thinking")
+        ro, _, _, me = self._KIMI_TAGS
+        call, note, ans = self._KIMI_READ_NOTE, self._KIMI_NOTE, '{"word": "hi"}'
+        for thinking in (
+            "Plan.",
+            "Say " + ro + " then.",
+            "Use " + TOOLS_OPEN + " maybe.",
+            "Close " + self._KIMI_THINK_CLOSE + " here.",
+        ):
+            for raw, content, calls in (
+                (thinking + "</think>" + ro + ans + me, ans, []),
+                (thinking + "</think>" + call, thinking + "</think>", note),
+            ):
+                self._assert_served_modes(
+                    raw, ("", content, calls), separate_reasoning=False
+                )
+
+    def test_kimi_k3_json_answer_thinking_ends_at_the_request_effort_closer(self):
+        """k2_horizon closes thinking with the token of the request's effort."""
+        self._setup_kimi("k2_horizon", toggle="enable_thinking")
+        ro, me, ans = self._KIMI_RESP_OPEN, self._KIMI_MSG_END, '{"word": "hi"}'
+        for effort, think_end in (
+            ("medium", "</ifm|think_fast>"),
+            ("low", "</ifm|think_faster>"),
+            ("high", "</ifm|think>"),
+        ):
+            self._assert_served_modes(
+                "Plan." + think_end + ro + ans + me,
+                ("", ans, []),
+                separate_reasoning=False,
+                reasoning_effort=effort,
+            )
+
     def test_validate_request_accepts_draft07_schema_identifiers(self):
         """A plain-name ``$id`` fragment is valid draft-07 but fails the 2020-12
         metaschema; it constrains nothing, so the tool is accepted."""
@@ -2542,6 +3190,8 @@ class ServingChatTestCase(CustomTestCase):
             call_info2.tool_index = 1
 
             parser_instance.has_tool_call.return_value = True
+            parser_instance.answers_without_calls.return_value = False
+            parser_instance.split_thinking.side_effect = lambda text: ("", text)
             parser_instance.parse_non_stream.return_value = (
                 "",
                 [call_info, call_info2],
@@ -2585,6 +3235,8 @@ class ServingChatTestCase(CustomTestCase):
                 call_info.tool_index = 0
                 calls.append(call_info)
             parser_instance.has_tool_call.return_value = True
+            parser_instance.answers_without_calls.return_value = False
+            parser_instance.split_thinking.side_effect = lambda text: ("", text)
             parser_instance.parse_non_stream.return_value = ("", calls)
 
             tool_calls, _, finish_reason = self.chat._process_tool_calls(
@@ -4737,6 +5389,8 @@ class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
 
             parser_instance = ParserMock.return_value
             parser_instance.has_tool_call.return_value = True
+            parser_instance.answers_without_calls.return_value = False
+            parser_instance.split_thinking.side_effect = lambda text: ("", text)
             parser_instance.parse_non_stream.return_value = ("", [call_info])
 
             finish_reason = {"type": "stop", "matched": None}
@@ -4760,6 +5414,8 @@ class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
         ) as ParserMock:
             parser_instance = ParserMock.return_value
             parser_instance.has_tool_call.return_value = True
+            parser_instance.answers_without_calls.return_value = False
+            parser_instance.split_thinking.side_effect = lambda text: ("", text)
             parser_instance.detector.supports_structural_tag.return_value = True
             parser_instance.parse_non_stream.return_value = ("Visible prefix.", [])
 
