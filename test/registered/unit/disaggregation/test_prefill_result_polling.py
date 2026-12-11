@@ -353,7 +353,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.actions.append((self.iteration, "barrier", None))
 
     def process_batch_result(self, batch, result):
-        assert all(record.result is not result for record in self.inflight_steps)
+        assert all(step.result is not result for step in self.inflight_steps)
         self.result_processes[batch.forward_iter] += 1
         self.actions.append((self.iteration, "process_result", batch.forward_iter))
         Scheduler.process_batch_result(self, batch, result)

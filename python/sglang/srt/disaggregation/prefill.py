@@ -1285,7 +1285,7 @@ class SchedulerDisaggregationPrefillMixin:
                         continue
                 # Process the oldest batch result.
                 oldest = self.inflight_steps.popleft()
-                self.process_batch_result(oldest.step, oldest.result)
+                self.process_batch_result(oldest.batch, oldest.result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()

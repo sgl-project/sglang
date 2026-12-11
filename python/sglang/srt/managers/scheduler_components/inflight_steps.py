@@ -16,25 +16,25 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class InflightStep:
-    step: ScheduleBatch
+    batch: ScheduleBatch
     result: Union[GenerationBatchResult, EmbeddingBatchResult]
 
 
 class InflightSteps:
     def __init__(self):
-        self._records: Deque[InflightStep] = deque()
+        self._steps: Deque[InflightStep] = deque()
 
     def __len__(self) -> int:
-        return len(self._records)
+        return len(self._steps)
 
     def __iter__(self) -> Iterator[InflightStep]:
-        return iter(self._records)
+        return iter(self._steps)
 
-    def push(self, record: InflightStep) -> None:
-        self._records.append(record)
+    def push(self, step: InflightStep) -> None:
+        self._steps.append(step)
 
     def popleft(self) -> InflightStep:
-        return self._records.popleft()
+        return self._steps.popleft()
 
     def oldest(self) -> InflightStep:
-        return self._records[0]
+        return self._steps[0]

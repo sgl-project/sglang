@@ -2469,8 +2469,8 @@ class Scheduler(
 
         def pop_and_process():
             # Process the results of the last batch
-            record = self.inflight_steps.popleft()
-            self.process_batch_result(record.step, record.result)
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
 
         while True:
             if self.gracefully_exit:
@@ -2563,8 +2563,8 @@ class Scheduler(
         """
         emit_output = self._emits_output_at_grammar_barrier()
         pending_output_ids: Dict[Req, List[int]] = {}
-        for record in self.inflight_steps:
-            prev_batch, prev_result = record.step, record.result
+        for step in self.inflight_steps:
+            prev_batch, prev_result = step.batch, step.result
             mode = prev_batch.forward_mode
             # A prefill-only batch wrote placeholder tokens, not output ids.
             if prev_batch.is_prefill_only or not (mode.is_decode() or mode.is_extend()):
@@ -6899,7 +6899,7 @@ class Scheduler(
         """Results still to process, optionally excluding request-free batches."""
         if not ignore_idle_batches:
             return len(self.inflight_steps)
-        return sum(1 for record in self.inflight_steps if not record.step.is_empty())
+        return sum(1 for step in self.inflight_steps if not step.batch.is_empty())
 
     def is_fully_idle(
         self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
@@ -7340,7 +7340,7 @@ class Scheduler(
             inflight_batches = [*self.running_mbs, *self.mbs]
         if self.enable_continuous_input_polling and self.inflight_steps:
             # Polling can run intake before the newest queued batch becomes last_batch.
-            inflight_batches.extend(record.step for record in self.inflight_steps)
+            inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
 
     def _abort_waiting(self, recv_req: AbortReq) -> None:
@@ -7427,8 +7427,8 @@ class Scheduler(
             ):
                 # Retract skips the chunk step that sets this result's KV send boundary.
                 req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
-            record = self.inflight_steps.popleft()
-            self.process_batch_result(record.step, record.result)
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
         elif self.enable_overlap_mlx:
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.

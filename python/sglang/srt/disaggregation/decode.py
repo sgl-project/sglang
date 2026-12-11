@@ -4256,9 +4256,9 @@ class SchedulerDisaggregationDecodeMixin:
             return no_span
 
         def pop_and_process():
-            record = self.inflight_steps.popleft()
-            with span("process_result", record.step.forward_iter):
-                self.process_batch_result(record.step, record.result)
+            step = self.inflight_steps.popleft()
+            with span("process_result", step.batch.forward_iter):
+                self.process_batch_result(step.batch, step.result)
 
         while True:
             if self.gracefully_exit:
