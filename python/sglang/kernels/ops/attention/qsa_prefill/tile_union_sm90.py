@@ -540,16 +540,7 @@ def _union_call(
         G_=G, ROW_ELEMS=HQ * D, CH=ccfg["CH"], WIDE=WIDE_BLOCKS + 1, num_warps=ccfg["num_warps"],
     )  # fmt: skip
     if plan.attn == "cute":
-        _launch(
-            tk._order_kernel,
-            (n_tiles,),
-            ctx,
-            s.ucnt,
-            s.order,
-            n_tiles,
-            CH=1024,
-            num_warps=4,
-        )
+        _launch(tk._order_kernel, (n_tiles,), ctx, s.ucnt, s.order, n_tiles, CH=1024, num_warps=4)  # fmt: skip
         _cute_attention(plan, a, s)
     else:
         _triton_attention(plan, a, s, ctx)
