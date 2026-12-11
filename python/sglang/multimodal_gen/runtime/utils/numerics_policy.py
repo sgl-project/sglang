@@ -30,6 +30,41 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+# torch 2.15 routes these to its vendored quack CuTeDSL kernel on SM90/SM100/SM12x.
+_TORCH_NATIVE_RMS_NORM_OPS = ["_fused_rms_norm", "_fused_rms_norm_backward"]
+
+
+def uses_aten_rms_norm() -> bool:
+    """Query at module construction, not in the denoise loop or CUDA graph."""
+    try:
+        from torch.backends.python_native import (
+            get_dsl_operations,
+            is_operation_disabled,
+        )
+    except ImportError:
+        return True
+    op = _TORCH_NATIVE_RMS_NORM_OPS[0]
+    return is_operation_disabled(op) or op not in get_dsl_operations("cutedsl")
+
+
+def _pin_aten_rms_norm() -> None:
+    """Keep F.rms_norm on aten's kernel instead of torch's native DSL override.
+
+    The override rounds a few outputs per million differently and compiles once
+    per hidden size on first use, so exact outputs would depend on the torch build.
+    """
+    try:
+        from torch._native import registry
+    except ImportError:
+        return
+    deregister = getattr(registry, "deregister_op_overrides", None)
+    if deregister is None:
+        return
+    try:
+        deregister(disable_op_symbols=_TORCH_NATIVE_RMS_NORM_OPS)
+    except Exception as exc:
+        logger.warning_once("Could not pin aten rms_norm: %s", exc)
+
 
 def apply_numerics_policy(
     *, allow_cudnn_tf32: bool, allow_bf16_reduced_precision_reduction: bool
@@ -42,6 +77,8 @@ def apply_numerics_policy(
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
         allow_bf16_reduced_precision_reduction
     )
+    if current_platform.is_cuda():
+        _pin_aten_rms_norm()
     approximate = [
         name
         for name, enabled in (

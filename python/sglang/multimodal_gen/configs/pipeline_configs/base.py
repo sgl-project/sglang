@@ -1156,6 +1156,7 @@ class PipelineConfig:
                     model_path,
                     backend=kwargs.get("backend"),
                     model_id=kwargs.get("model_id"),
+                    revision=kwargs.get("revision"),
                 )
                 if model_info is None:
                     from sglang.multimodal_gen.registry import (
@@ -1177,6 +1178,7 @@ class PipelineConfig:
                     model_path,
                     backend=kwargs.get("backend"),
                     model_id=kwargs.get("model_id"),
+                    revision=kwargs.get("revision"),
                 )
             except (ValueError, OSError):
                 if (
