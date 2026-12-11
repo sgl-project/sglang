@@ -356,7 +356,6 @@ SGL_DEVICE void ragged_window_topk(
  */
 template <bool kPDL>
 TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams params) {
-  device::enable_smem_spilling();
   const auto bx = blockIdx.x;
   // issue all metadata prefetch ahead of time
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
@@ -441,7 +440,6 @@ SGL_DEVICE void ragged_select_transform(
 
 template <bool kPDL>
 TOPK_KERNEL void topk_ragged_kpool_kernel(const __grid_constant__ TopKRaggedKpoolParams params) {
-  device::enable_smem_spilling();
   __shared__ RaggedSmem smem;
   __shared__ int32_t s_topk_indices[kMaxTopK];
   const auto bx = blockIdx.x;
@@ -520,7 +518,6 @@ candidates_one_block(const TopKCandidatesParams& params, const uint32_t bx, Ragg
 
 template <bool kPDL>
 TOPK_KERNEL void topk_candidates_kernel(const __grid_constant__ TopKCandidatesParams params) {
-  device::enable_smem_spilling();
   __shared__ RaggedSmem smem;
   __shared__ int32_t s_topk_indices[kMaxTopK];
   candidates_one_block<kPDL>(params, blockIdx.x, &smem, s_topk_indices);
@@ -566,7 +563,6 @@ struct TopKPackedParams {
  */
 template <bool kPDL>
 TOPK_KERNEL void topk_packed_kernel(const __grid_constant__ TopKPackedParams params) {
-  device::enable_smem_spilling();
   __shared__ RaggedSmem smem;
   __shared__ int32_t s_topk_indices[kMaxTopK];
   const auto bx = blockIdx.x;
