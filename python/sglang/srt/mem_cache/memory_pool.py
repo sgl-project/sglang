@@ -926,7 +926,9 @@ class MambaPool:
                     for conv_shape in conv_state_shape
                 ]
 
-                if _is_npu:
+                if _is_npu and not getattr(
+                    cache_params.shape, "disable_conv_window_dedup", False
+                ):
                     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
                         _init_npu_conv_state,
                     )

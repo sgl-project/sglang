@@ -3348,6 +3348,8 @@ class KVCacheConfigurator:
             assert not is_float4_e2m1fn_x2(self.kv_cache_dtype), (
                 "FP4 is not supported on NPU yet."
             )
+            if get_exec().kernel.attention_backend == "triton":
+                return mha_pool_class
             from sglang.srt.hardware_backend.npu.memory_pool_npu import (
                 NPUMHATokenToKVPool,
             )

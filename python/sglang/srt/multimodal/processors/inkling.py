@@ -142,7 +142,7 @@ class InklingMultimodalProcessor(SGLangBaseProcessor):
 
                 image_processor = InklingRustImageProcessor(patch_size=patch_size)
                 logger.info("Using Rust-accelerated Inkling image processor")
-            except ImportError:
+            except (ImportError, RuntimeError, OSError):
                 logger.warning(
                     "SGLANG_INKLING_RS_MM_PREPROCESS=1 but "
                     "sglang.srt.rust_extensions._multimodal is not available; "

@@ -4,6 +4,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt.utils import is_cuda
+
 try:
     from sgl_kernel import rmsnorm
 except ImportError:
@@ -20,7 +22,7 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
             return x
-        if not x.is_cuda or rmsnorm is None:
+        if not is_cuda() or not x.is_cuda or rmsnorm is None:
             return F.rms_norm(
                 x, (self.hidden_size,), self.weight, self.variance_epsilon
             )

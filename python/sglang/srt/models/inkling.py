@@ -109,7 +109,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -674,7 +674,7 @@ class InklingCausalLLM(nn.Module):
         # Custom-AR resources must exist BEFORE any CUDA-graph capture (with
         # the prefill graph disabled and --skip-server-warmup there is no eager
         # forward to build them lazily; decode capture would bake the fallback).
-        if envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
+        if is_cuda() and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
             ensure_inkling_ar_resources(get_parallel().tp_group)
             ensure_inkling_ar_resources(get_parallel().attn_tp_group)
 
@@ -1561,6 +1561,21 @@ class InklingForConditionalGeneration(nn.Module):
             if ".experts.w13_weight" in name:
                 experts = modules_dict.get(name.rsplit(".", 1)[0])
                 experts = getattr(experts, "base_layer", experts)
+                if (
+                    experts is not None
+                    and loaded_weight.dtype != torch.uint8
+                    and self.text_config.inference_moe_w13_interleaved
+                    and is_npu()
+                ):
+                    # On NPU, shard into rank-local device storage first so we avoid
+                    # faulting/copying the full unsharded w13 tensor on host CPU, then
+                    # de-interleave the rank's contiguous [gate, up] rows in-place on NPU.
+                    if self._load_fused_moe_param(
+                        params_dict, loaded_params, name, loaded_weight, "w13"
+                    ):
+                        param = params_dict[name]
+                        param.data.copy_(deinterleave_gate_up(param.data, dim=1))
+                        continue
                 # bf16 routed layers run the stock FusedMoE forward (not moe_tp_forward)
                 # under --enable-lora, or natively on trtllm_routed for UNQUANTIZED
                 # checkpoints: de-interleave per moe_tp block for the stock weight prep.
@@ -1872,8 +1887,12 @@ class InklingForConditionalGenerationMTP(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if is_npu():
+            torch.npu.empty_cache()
+            torch.npu.synchronize()
+        elif is_cuda():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         params_dict = dict(self.named_parameters())
