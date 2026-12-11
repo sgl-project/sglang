@@ -13,7 +13,7 @@ use sglang_api_types::api::v1::{
     token_ids_or_list,
 };
 
-use super::kimi_k3_tag::auto_tool_call_tag;
+use super::kimi_k3_tag::{auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag};
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
     lora_path, one, usage_flags, yes,
@@ -29,7 +29,7 @@ use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetecto
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
 
-use tools::RequestTools;
+use tools::{RequestTools, ToolChoice};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -461,14 +461,35 @@ pub fn lower_chat(
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
     let tools = RequestTools::parse(&raw)?;
+    // Only K3's tool parser has its forced-call structural tag here; strict
+    // tools and every other parser's forced call depend on the engine's own
+    // grammars. Without a tool parser or a chat encoding spec, a forced call
+    // takes `get_json_schema_constraint`'s schema below.
     if let Some(tools) = &tools
-        && (tools.choice.forces_call() || tools.strict())
+        && (tools.strict() || (tools.choice.forces_call() && tool_call_parser != Some("kimi_k3")))
         && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
     {
         return Err(Unsupported("tool_choice"));
     }
+    // `SGLANG_TOOL_STRICT_LEVEL`: above `OFF` Python constrains `auto` over any
+    // tools (`FUNCTION`) and holds every tool strict (`PARAMETER`), which the
+    // grammars here do not model. A forced call, lowered only by this layer's
+    // own tag, also needs the engine to report the level; `auto`, lowered
+    // before the level was reported, assumes the default.
+    if let (Some(_), Some(tools)) = (tool_call_parser, &tools)
+        && tools.callable()
+        && !match settings.tool_strict_level {
+            Some(level) => level == 0,
+            None => tools.choice == ToolChoice::Auto,
+        }
+    {
+        return Err(Unsupported("tool_strict_level"));
+    }
+    // `tool_choice: "none"` keeps the tools out of parsing and the prompt's
+    // tool framing (`_process_messages` skips both for it).
+    let parses_tools = tools.as_ref().is_some_and(RequestTools::callable);
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, &original, parses_tools)?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -488,8 +509,8 @@ pub fn lower_chat(
     }
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
-        (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
+    let tool_parsing = match (tool_call_parser, parses_tools, &tool_definitions) {
+        (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
             Some((parser.to_owned(), definitions.clone()))
         }
@@ -529,7 +550,7 @@ pub fn lower_chat(
         request.skip_special_tokens = false;
     }
     // `_process_messages`: tool output keeps the parser's special tokens.
-    if tools.is_some() {
+    if parses_tools {
         request.skip_special_tokens = false;
     }
     // K3 also stops on its tool parser's `eot_token`.
@@ -561,9 +582,9 @@ pub fn lower_chat(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
     lowered.custom_labels = labels;
-    // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
-    // its structural tag, unless the request is already constrained; Python
-    // tests the constraints by truthiness, so empty strings are unset.
+    // `get_structure_constraint`: K3's tool parser constrains tool calls by its
+    // structural tag, unless the request is already constrained; Python tests
+    // the constraints by truthiness, so empty strings are unset.
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
         .as_mut()
@@ -571,11 +592,26 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
-    if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
+    let constrained = [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|v| !v.is_empty()));
+    let forced = tools.as_ref().and_then(|tools| tools.choice.forced());
+    if let (Some(forced), Some((tool_parser, _)), Some(definitions)) =
+        (forced, &tool_parsing, &tool_definitions)
         && tool_parser == "kimi_k3"
-        && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
-            .iter()
-            .all(|value| value.as_deref().is_none_or(str::is_empty))
+    {
+        // `to_sampling_params` refuses a forced call under another output
+        // constraint, except a JSON `response_format` a renderer states in the
+        // prompt, which it drops; the engine's layer serves both.
+        if constrained {
+            return Err(Unsupported("tool_choice"));
+        }
+        let tag = forced_tool_call_tag(definitions, forced, parallel_tool_calls)
+            .ok_or(Unsupported("invalid_request"))?;
+        sampling.structural_tag = Some(python_json(&tag, true));
+    } else if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
+        && tool_parser == "kimi_k3"
+        && !constrained
     {
         // `strip_structural_tag_excludes`: the reasoning parser owns the think tokens.
         let strip = parser
@@ -585,8 +621,20 @@ pub fn lower_chat(
         if let Some(tag) = auto_tool_call_tag(definitions, parallel_tool_calls, &strip)? {
             sampling.structural_tag = Some(python_json(&tag, true));
         }
+    } else if tools
+        .as_ref()
+        .is_some_and(|tools| tools.choice == ToolChoice::None)
+        && tool_call_parser == Some("kimi_k3")
+        && model.is_kimi_k3()
+        && !constrained
+    {
+        // `_process_messages`: the K3 prompt still lists the tools, so the
+        // output is held to a nonempty response with no tools section.
+        sampling.structural_tag = Some(python_json(&none_tool_call_tag(), true));
     }
+    // Without a tool parser, `get_json_schema_constraint` constrains a forced call.
     if let Some(tools) = &tools
+        && tool_call_parser.is_none()
         && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
     {
         let constrained = [
@@ -1426,7 +1474,12 @@ impl ChatResponder {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
                     self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
-                let tool_calls = self.has_tool_calls.contains(&index);
+                // A call the stream left open does not finish as `tool_calls`.
+                let tool_calls = self.has_tool_calls.contains(&index)
+                    && !self
+                        .tool_detectors
+                        .get(&index)
+                        .is_some_and(|detector| detector.has_incomplete_call());
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
                 } else {
@@ -1895,6 +1948,236 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A K3 request whose `tool_choice` forces a call is lowered with the
+    /// forced-call tag and the tools close as a stop, and its output's calls
+    /// are parsed as under `auto`. Another tool parser has no such tag here.
+    #[test]
+    fn forced_tool_choice_lowers_and_parses_kimi_k3_calls() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let tools = json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "get_time"}},
+        ]);
+        let output = "I need the weather.<|close|>think<|sep|><|open|>tools<|sep|>\
+            <|open|>call tool=\"get_weather\" index=\"1\"<|sep|>\
+            <|open|>argument key=\"city\" type=\"string\"<|sep|>Paris<|close|>argument<|sep|>\
+            <|close|>call<|sep|>";
+        for (choice, callable) in [
+            (json!("required"), vec!["get_weather", "get_time"]),
+            (
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                vec!["get_weather"],
+            ),
+        ] {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": tools,
+                "tool_choice": choice,
+            });
+            let lower = |settings: &OpenAiSettings| {
+                lower_chat(
+                    &serde_json::to_vec(&body).unwrap(),
+                    &OpenAiHeaders::default(),
+                    settings,
+                    &k3,
+                    |_: &Value| Some(vec![1]),
+                    None,
+                )
+            };
+            let (generate, responder) = lower(&settings).unwrap();
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            let tag: Value =
+                serde_json::from_str(sampling["structural_tag"].as_str().unwrap()).unwrap();
+            let calls = &tag["format"]["elements"][1]["content"]["tags"];
+            let names: Vec<&str> = calls
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|call| call["begin"].as_str().unwrap())
+                .map(|begin| begin.split('"').nth(1).unwrap())
+                .collect();
+            assert_eq!(names, callable, "{choice}");
+            assert_eq!(sampling["stop"], json!([KIMI_K3_TOOLS_CLOSE]), "{choice}");
+
+            let frame: GenerateResponse = serde_json::from_value(json!({
+                "text": output,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": {"type": "stop", "matched": KIMI_K3_TOOLS_CLOSE},
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                },
+            }))
+            .unwrap();
+            let reply = responder.unary(vec![frame]).expect("unary reply");
+            let choice_out = &serde_json::from_str::<Value>(&reply.body).unwrap()["choices"][0];
+            assert_eq!(choice_out["finish_reason"], "tool_calls", "{choice}");
+            let message = &choice_out["message"];
+            assert_eq!(message["reasoning_content"], "I need the weather.");
+            assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
+            assert_eq!(
+                message["tool_calls"][0]["function"]["arguments"],
+                "{\"city\": \"Paris\"}"
+            );
+
+            let qwen = OpenAiSettings {
+                tool_call_parser: Some("qwen3_coder".into()),
+                ..settings.clone()
+            };
+            assert_eq!(lower(&qwen).err(), Some(Unsupported("tool_choice")));
+
+            // Unreported or above `OFF`, the engine's forced grammar may hold
+            // every tool strict, which this tag does not.
+            for level in [None, Some(1), Some(2)] {
+                let strict = OpenAiSettings {
+                    tool_strict_level: level,
+                    ..settings.clone()
+                };
+                assert_eq!(
+                    lower(&strict).err(),
+                    Some(Unsupported("tool_strict_level")),
+                    "{choice} {level:?}"
+                );
+            }
+        }
+    }
+
+    /// A reported `SGLANG_TOOL_STRICT_LEVEL` above `OFF` leaves a request
+    /// whose tools a tool parser constrains to the engine, `tool_choice:
+    /// "none"` aside. An unreported level still lowers `auto`, which assumes
+    /// the default.
+    #[test]
+    fn a_strict_level_above_off_leaves_tool_requests_to_the_engine() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let lower = |choice: &str, parser: Option<&str>, level: Option<i64>| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "time?"}],
+                "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                "tool_choice": choice,
+            });
+            let settings = OpenAiSettings {
+                tool_call_parser: parser.map(Into::into),
+                tool_strict_level: level,
+                ..OpenAiSettings::default()
+            };
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .map(|_| ())
+        };
+        for level in [None, Some(0)] {
+            assert_eq!(lower("auto", Some("kimi_k3"), level), Ok(()), "{level:?}");
+        }
+        for level in [Some(1), Some(2)] {
+            assert_eq!(
+                lower("auto", Some("kimi_k3"), level),
+                Err(Unsupported("tool_strict_level")),
+                "{level:?}"
+            );
+            assert_eq!(lower("none", Some("kimi_k3"), level), Ok(()), "{level:?}");
+            // Without a tool parser the tools only reach the prompt.
+            assert_eq!(lower("auto", None, level), Ok(()), "{level:?}");
+        }
+    }
+
+    /// A K3 request with tools and `tool_choice: "none"` is lowered with the
+    /// nonempty-response tag, no tools-close stop, and its output as content.
+    /// Another constraint or another tool parser leaves the request untagged.
+    #[test]
+    fn none_tool_choice_constrains_kimi_k3_to_a_response() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "get_time"}}],
+            "tool_choice": "none",
+        });
+        let lower = |body: &Value, settings: &OpenAiSettings| {
+            lower_chat(
+                &serde_json::to_vec(body).unwrap(),
+                &OpenAiHeaders::default(),
+                settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+        };
+        let (generate, responder) = lower(&body, &settings).unwrap();
+        let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+        let tag: Value =
+            serde_json::from_str(sampling["structural_tag"].as_str().unwrap()).unwrap();
+        let response = &tag["format"]["elements"][0]["elements"];
+        assert_eq!(response[0]["begin"], "<|open|>response<|sep|>");
+        assert_eq!(response[1]["begin"], "");
+        assert!(
+            sampling.get("stop").is_none_or(Value::is_null),
+            "{sampling}"
+        );
+
+        let output = "Greet back.<|close|>think<|sep|>\
+            <|open|>response<|sep|>Hello!<|close|>response<|sep|><|close|>message<|sep|>";
+        let frame: GenerateResponse = serde_json::from_value(json!({
+            "text": output,
+            "output_ids": [2],
+            "meta_info": {
+                "id": "r",
+                "finish_reason": {"type": "stop"},
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+            },
+        }))
+        .unwrap();
+        let reply = responder.unary(vec![frame]).expect("unary reply");
+        let choice = &serde_json::from_str::<Value>(&reply.body).unwrap()["choices"][0];
+        assert_eq!(choice["message"]["reasoning_content"], "Greet back.");
+        assert_eq!(choice["message"]["content"], "Hello!");
+        assert_eq!(choice["message"]["tool_calls"], Value::Null);
+
+        // `to_sampling_params` only warns: another constraint wins, unserved.
+        let mut constrained = body.clone();
+        constrained["regex"] = json!("[a-z]+");
+        let (generate, _) = lower(&constrained, &settings).unwrap();
+        let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+        assert!(sampling.get("structural_tag").is_none_or(Value::is_null));
+
+        let qwen = OpenAiSettings {
+            tool_call_parser: Some("qwen3_coder".into()),
+            ..settings.clone()
+        };
+        let (generate, _) = lower(&body, &qwen).unwrap();
+        let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+        assert!(sampling.get("structural_tag").is_none_or(Value::is_null));
     }
 
     /// The usage of a one-frame chat reply with cache reporting on: unary

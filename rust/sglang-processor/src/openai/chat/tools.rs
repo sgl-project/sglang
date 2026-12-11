@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
+use crate::openai::kimi_k3_tag::ForcedChoice;
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -121,7 +122,16 @@ impl ToolChoice {
     }
 
     pub(super) fn forces_call(&self) -> bool {
-        matches!(self, Self::Required | Self::Named(_))
+        self.forced().is_some()
+    }
+
+    /// `"required"` or a named tool: the output must call a tool.
+    pub(super) fn forced(&self) -> Option<ForcedChoice<'_>> {
+        match self {
+            Self::Required => Some(ForcedChoice::Required),
+            Self::Named(name) => Some(ForcedChoice::Named(name)),
+            Self::Auto | Self::None => None,
+        }
     }
 
     fn validate(&self, tools: &[Tool]) -> Result<(), Unsupported> {
@@ -140,7 +150,9 @@ pub(super) struct RequestTools {
 }
 
 impl RequestTools {
-    /// `None` when the request has no tools or `tool_choice` turns them off.
+    /// `None` when the request declares no tools. `tool_choice: "none"` keeps
+    /// them: they stay out of parsing, but a chat encoding may still constrain
+    /// the output by them.
     pub(super) fn parse(raw: &Map<String, Value>) -> Result<Option<Self>, Unsupported> {
         let choice = ToolChoice::parse(raw.get("tool_choice"))?;
         if raw
@@ -163,8 +175,12 @@ impl RequestTools {
         if !tools.iter().all(|tool| tool.reproduced(forced)) {
             return Err(Unsupported("tool_definition"));
         }
-        let callable = !tools.is_empty() && choice != ToolChoice::None;
-        Ok(callable.then_some(Self { choice, tools }))
+        Ok((!tools.is_empty()).then_some(Self { choice, tools }))
+    }
+
+    /// Whether the model may call the tools, i.e. `tool_choice` is not `none`.
+    pub(super) fn callable(&self) -> bool {
+        self.choice != ToolChoice::None
     }
 
     pub(super) fn strict(&self) -> bool {
@@ -353,7 +369,7 @@ mod tests {
             Some(Unsupported("invalid_request"))
         );
         assert!(request(&[], json!("auto")).unwrap().is_none());
-        assert!(request(&tools, json!("none")).unwrap().is_none());
+        assert!(!request(&tools, json!("none")).unwrap().unwrap().callable());
     }
 
     /// Expected values from `get_json_schema_constraint` in Python.

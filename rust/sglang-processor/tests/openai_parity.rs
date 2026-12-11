@@ -102,7 +102,10 @@ fn fixtures_match_sglang() {
         let model = fixture["model"].as_str().unwrap();
         let checkpoint = resolve_model_file(model, fixture["revision"].as_str(), "tokenizer.json")
             .map(|path| Checkpoint::load(&path));
-        let settings: OpenAiSettings = serde_json::from_value(fixture["settings"].clone()).unwrap();
+        let mut settings: OpenAiSettings =
+            serde_json::from_value(fixture["settings"].clone()).unwrap();
+        // The generator runs SGLang at the default `SGLANG_TOOL_STRICT_LEVEL`.
+        settings.tool_strict_level.get_or_insert(0);
         let mut chat_model: ChatModel =
             serde_json::from_value(fixture["chat_model"].clone()).unwrap();
         if let Some(checkpoint) = &checkpoint {
