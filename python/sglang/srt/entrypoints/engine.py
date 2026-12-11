@@ -100,7 +100,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
 )
-from sglang.srt.managers.load_snapshot import unlink_pushed_counts
+from sglang.srt.managers.load_snapshot import (
+    remove_instance_load_snapshot,
+    unlink_pushed_counts,
+)
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -1528,6 +1531,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 self._weight_cache_daemon_procs = []
 
             kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
+            if port_args := getattr(self, "port_args", None):
+                remove_instance_load_snapshot(port_args.instance_id)
         finally:
             if isinstance(self.tokenizer_manager, TokenizerManager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)

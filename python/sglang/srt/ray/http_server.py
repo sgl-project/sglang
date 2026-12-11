@@ -17,6 +17,7 @@ from typing import Callable, Optional
 
 from sglang.srt.entrypoints.engine import init_tokenizer_manager
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+from sglang.srt.managers.load_snapshot import remove_instance_load_snapshot
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.server_args import ServerArgs
 
@@ -46,6 +47,7 @@ def launch_server(
 
     reserved_socket = _reserve_http_socket(server_args)
     _limit_tokenizer_intra_op_threads()
+    port_args = None
     try:
         (
             tokenizer_manager,
@@ -75,3 +77,5 @@ def launch_server(
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if port_args is not None:
+            remove_instance_load_snapshot(port_args.instance_id)

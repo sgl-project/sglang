@@ -661,6 +661,19 @@ def shm_path_for(ipc_name: str) -> str:
     return f"/dev/shm/sglang_loads_{safe_name}_{digest}.shm"
 
 
+def remove_instance_load_snapshot(instance_id: str) -> None:
+    """The launcher removes the shared file after all of its workers stop."""
+    if not instance_id:
+        return
+    path = shm_path_for(instance_id)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Could not remove load snapshot %s: %s", path, exc)
+
+
 def file_size(dp_size: int, slot_size: int = SLOT_SIZE) -> int:
     return HEADER_STRUCT.size + dp_size * slot_size
 

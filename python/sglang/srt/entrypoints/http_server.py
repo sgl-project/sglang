@@ -199,7 +199,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
-from sglang.srt.managers.load_snapshot import unlink_pushed_counts
+from sglang.srt.managers.load_snapshot import (
+    remove_instance_load_snapshot,
+    unlink_pushed_counts,
+)
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -3539,6 +3542,7 @@ def launch_server(
     """
     reserved_socket = _reserve_http_socket(server_args)
     _limit_tokenizer_intra_op_threads()
+    port_args = None
     try:
         # Launch subprocesses
         (
@@ -3604,3 +3608,5 @@ def launch_server(
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if port_args is not None:
+            remove_instance_load_snapshot(port_args.instance_id)

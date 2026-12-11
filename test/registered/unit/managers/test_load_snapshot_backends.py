@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from sglang.srt.environ import envs
@@ -82,6 +83,32 @@ def _read_until(read_fn, predicate, attempts=100, interval=0.05):
 
 
 class TestShmRoundTrip(CustomTestCase):
+    def test_engine_shutdown_releases_only_its_own_snapshot(self):
+        """Attached readers and neighboring engines keep their snapshots."""
+        from sglang.srt.entrypoints.engine import Engine
+        from sglang.srt.managers import load_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {key: Path(tmp, key) for key in ("owner", "neighbor")}
+            for path in files.values():
+                path.touch()
+            engine = Engine.__new__(Engine)
+            engine.port_args = mock.Mock(instance_id="owner")
+            engine.tokenizer_manager = None
+            with (
+                mock.patch.object(load_snapshot, "shm_path_for", files.__getitem__),
+                mock.patch("sglang.srt.entrypoints.engine.kill_process_tree"),
+            ):
+                engine._attached = True
+                engine.shutdown()
+                self.assertTrue(files["owner"].exists())
+
+                engine._attached = False
+                engine.shutdown()
+                engine.shutdown()
+                self.assertFalse(files["owner"].exists())
+                self.assertTrue(files["neighbor"].exists())
+
     def test_multi_rank_write_read_all(self):
         path = _temp_path()
         writers = []
