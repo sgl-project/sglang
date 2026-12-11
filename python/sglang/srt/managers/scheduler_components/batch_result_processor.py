@@ -29,6 +29,7 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -1780,6 +1781,7 @@ class SchedulerBatchResultProcessor:
         self, req: Req, *, release_ops: Optional[List[Callable[[], None]]] = None
     ) -> None:
         """Release a request whose step committed no output."""
+        release_held_video_tail(req.rid)
         if req.multimodal_inputs is not None and req.session is None:
             req.multimodal_inputs.release_features()
         release = partial(self._release_finished_req, req, cache=False)
@@ -1875,6 +1877,7 @@ class SchedulerBatchResultProcessor:
                 )
 
             # delete feature to save memory
+            release_held_video_tail(req.rid)
             if req.multimodal_inputs is not None and req.session is None:
                 req.multimodal_inputs.release_features()
             self._maybe_collect_routed_experts(req)

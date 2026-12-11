@@ -432,8 +432,8 @@ class ViTCudaGraphRunner:
         # Optional output reordering (Qwen2.5-VL window permutation inverse)
         if output_indices is not None:
             return out.index_select(0, output_indices)
-        # The next replay of this graph rewrites its output buffer, while callers
-        # keep results across encoder calls (the embedding cache, later packs).
+        # The next replay of this graph rewrites the buffer, and a forward holds
+        # results across encoder calls: other requests, other modalities, the cache.
         return out.clone()
 
     def run(
