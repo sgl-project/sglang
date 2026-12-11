@@ -42,6 +42,16 @@ class FakeMHAPool:
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
     page_size: int = 1
+    # The retraction CPU copy the canary wraps; a fake pool never backs up.
+    cpu_offloading_chunk_size: int = 8192
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        raise NotImplementedError
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        raise NotImplementedError
 
     def get_contiguous_buf_infos(self):
         ptrs = [b.data_ptr() for b in self.k_buffer] + [
@@ -58,6 +68,16 @@ class FakeMHAPool:
 class FakeSwaSubPool:
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
+    # The retraction CPU copy the canary wraps; a fake pool never backs up.
+    cpu_offloading_chunk_size: int = 8192
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        raise NotImplementedError
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        raise NotImplementedError
 
 
 @dataclass
