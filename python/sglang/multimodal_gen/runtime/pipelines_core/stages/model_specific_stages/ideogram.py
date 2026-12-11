@@ -447,6 +447,9 @@ class Ideogram4DenoisingStage(DenoisingStage):
     ) -> torch.Tensor:
         runner = self._maybe_get_bcg_runner(current_model)
         if runner is not None:
+            call_kwargs.pop("output_start", None)
+            call_kwargs.pop("step_cache", None)
+            call_kwargs.pop("enable_fused_qknorm_rope", None)
             # the BCG prompt padder pads the raw LLM features with the sequence
             return self._bcg_run(runner, call_kwargs, current_model)
         # project the request-constant LLM conditioning once per branch, then reuse it
@@ -586,6 +589,7 @@ class Ideogram4DenoisingStage(DenoisingStage):
                 "ideogram4_neg_attn_mask_meta": build_varlen_mask_meta(neg_attn_mask),
                 "ideogram4_neg_llm_features": neg_llm_features,
                 "ideogram4_llm_cond": {},
+                "ideogram4_step_cache": {"positive": {}, "negative": {}},
             }
         )
         return ctx
@@ -613,6 +617,10 @@ class Ideogram4DenoisingStage(DenoisingStage):
         pos_z = torch.cat([ctx.extra["ideogram4_text_z_padding"], z], dim=1)
         use_nvtx = self.current_use_nvtx
 
+        allow_lossless_fusions = getattr(batch, "quality", "lossless") != "exact"
+        step_cache_map = ctx.extra.setdefault(
+            "ideogram4_step_cache", {"positive": {}, "negative": {}}
+        )
         with maybe_nvtx_range("predict_noise", use_nvtx):
             with set_forward_context(
                 current_timestep=i,
@@ -635,11 +643,22 @@ class Ideogram4DenoisingStage(DenoisingStage):
                         indicator=data["indicator"],
                         attn_mask=ctx.extra["ideogram4_attn_mask"],
                         attn_mask_meta=ctx.extra["ideogram4_attn_mask_meta"],
+                        output_start=(
+                            max_text_tokens if allow_lossless_fusions else None
+                        ),
+                        step_cache=step_cache_map["positive"],
+                        enable_fused_qknorm_rope=allow_lossless_fusions,
                     ),
                     ctx.extra["ideogram4_llm_cond"],
                     "positive",
                 )
-                pos_v = pos_out[:, max_text_tokens : max_text_tokens + num_image_tokens]
+                pos_v = (
+                    pos_out
+                    if pos_out.shape[1] == num_image_tokens
+                    else pos_out[
+                        :, max_text_tokens : max_text_tokens + num_image_tokens
+                    ]
+                )
 
             neg_v = None
             if not skip_unconditional and self.unconditional_transformer is not None:
@@ -660,6 +679,8 @@ class Ideogram4DenoisingStage(DenoisingStage):
                             indicator=ctx.extra["ideogram4_neg_indicator"],
                             attn_mask=ctx.extra["ideogram4_neg_attn_mask"],
                             attn_mask_meta=ctx.extra["ideogram4_neg_attn_mask_meta"],
+                            step_cache=step_cache_map["negative"],
+                            enable_fused_qknorm_rope=allow_lossless_fusions,
                         ),
                         ctx.extra["ideogram4_llm_cond"],
                         "negative",
@@ -687,6 +708,9 @@ class Ideogram46DenoisingStage(Ideogram4DenoisingStage):
         call_kwargs["llm_cond"] = llm_cond_cache[branch]
         runner = self._maybe_get_bcg_runner(current_model)
         if runner is not None:
+            call_kwargs.pop("output_start", None)
+            call_kwargs.pop("step_cache", None)
+            call_kwargs.pop("enable_fused_qknorm_rope", None)
             return self._bcg_run(runner, call_kwargs, current_model)
         return current_model(**call_kwargs)
 
@@ -809,8 +833,9 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
         alpha = np.clip(1 - dist / 60.0, 0, 1)
         alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
         if changed.any():
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
-            ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+            # Reuse the Euclidean distance transform already computed for alpha
+            # instead of running an O(H*W*121^2) CPU morphological dilation.
+            ring = (dist > 0) & (dist <= 60.0)
             if ring.sum() > 50:
                 lab = cv2.cvtColor(out / 255, cv2.COLOR_RGB2LAB)
                 ref_lab = cv2.cvtColor(ref / 255, cv2.COLOR_RGB2LAB)
