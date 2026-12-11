@@ -2169,7 +2169,9 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
         for eid, w in zip(eids, slab):
             self._quantize_expert_slice(layer, pn, eid, w)
 
-    def process_weights_after_loading(self, layer):
+    def process_weights_after_loading(self, layer, *, dummy_weights: bool = False):
+        # dummy_weights is not forwarded: an online load cuts experts evenly and
+        # refuses a partial group, so a dummy load must check that width too.
         rc = _moe_runner_config(layer, self)
         if rc is not None and getattr(rc, "is_gated", True):
             layer.moe_runner_config = self.moe_runner_config = replace(

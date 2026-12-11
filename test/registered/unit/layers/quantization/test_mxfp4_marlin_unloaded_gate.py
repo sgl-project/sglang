@@ -1,6 +1,7 @@
 """A dummy load validates the padded expert width; a real per-expert load
 does not."""
 
+import contextlib
 import itertools
 import types
 import unittest
@@ -16,7 +17,11 @@ from sglang.srt.layers.quantization import marlin_utils_fp4
 from sglang.srt.layers.quantization.marlin_utils import (
     check_moe_marlin_supports_layer,
 )
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
+from sglang.srt.layers.quantization.mxfp4 import (
+    Mxfp4Config,
+    Mxfp4MoEMethod,
+    Mxfp4OnlineMoEMethod,
+)
 from sglang.srt.model_loader import loader as loader_module
 from sglang.srt.model_loader.loader import DummyModelLoader
 from sglang.srt.runtime_context import (
@@ -33,6 +38,31 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 MXFP4_BLOCK = 32
 GPT_OSS_INTERMEDIATE = 2880
 GPT_OSS_HIDDEN = 2880
+
+
+@contextlib.contextmanager
+def _marlin_runtime(tp_size):
+    with (
+        get_context().override_server_args(model_path="dummy"),
+        get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN),
+        get_parallel().override(
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=tp_size,
+            moe_tp_rank=0,
+            moe_dp_size=1,
+            tp_size=tp_size,
+            tp_rank=0,
+            attn_tp_size=tp_size,
+            attn_tp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+        ),
+        override_platform(is_sm90=True, is_sm100=False, is_sm120=False),
+    ):
+        yield
 
 
 class TestMxfp4MarlinUnloadedGate(CustomTestCase):
@@ -133,26 +163,7 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
         w2_scale = torch.randint(
             120, 124, (hidden, intermediate // 32), generator=gen, dtype=torch.uint8
         )
-        with (
-            get_context().override_server_args(model_path="dummy"),
-            get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN),
-            get_parallel().override(
-                moe_ep_size=1,
-                moe_ep_rank=0,
-                moe_tp_size=tp_size,
-                moe_tp_rank=0,
-                moe_dp_size=1,
-                tp_size=tp_size,
-                tp_rank=0,
-                attn_tp_size=tp_size,
-                attn_tp_rank=0,
-                attn_dp_size=1,
-                attn_dp_rank=0,
-                attn_cp_size=1,
-                attn_cp_rank=0,
-            ),
-            override_platform(is_sm90=True, is_sm100=False, is_sm120=False),
-        ):
+        with _marlin_runtime(tp_size):
             layer = FusedMoE(
                 num_experts=2,
                 hidden_size=hidden,
@@ -193,6 +204,56 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
                 with self.assertRaises(RuntimeError):
                     layer.quant_method.process_weights_after_loading(layer)
             repack.assert_not_called()
+
+    def test_online_dummy_load_agrees_with_the_real_online_load(self):
+        """Online quantization cuts experts evenly: 1440 is whole groups, 720 is not."""
+        hidden = 256
+        w2 = torch.ones(hidden, GPT_OSS_INTERMEDIATE, dtype=torch.bfloat16)
+        for tp_size, fits in ((2, True), (4, False)):
+            with self.subTest(tp_size=tp_size), _marlin_runtime(tp_size):
+                layer = FusedMoE(
+                    num_experts=2,
+                    hidden_size=hidden,
+                    intermediate_size=GPT_OSS_INTERMEDIATE,
+                    layer_id=0,
+                    top_k=1,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Mxfp4Config(),
+                    prefix="model.layers.0.mlp.experts",
+                )
+                self.assertIsInstance(layer.quant_method, Mxfp4OnlineMoEMethod)
+                param = layer.w2_weight
+                name = "model.layers.0.mlp.experts.0.w2_weight"
+                with (
+                    contextlib.nullcontext()
+                    if fits
+                    else self.assertRaisesRegex(ValueError, r"w2_weight: \(256, 720\)")
+                ):
+                    param.weight_loader(param, w2, name, "w2", 0)
+
+                model = torch.nn.Module()
+                model.add_module("experts", layer)
+                with (
+                    mock.patch.object(
+                        loader_module, "_initialize_model", return_value=model
+                    ),
+                    mock.patch.object(
+                        DummyModelLoader, "model_quant_config", return_value=None
+                    ),
+                    mock.patch.object(
+                        marlin_utils_fp4, "prepare_moe_mxfp4_layer_for_marlin"
+                    ) as repack,
+                    (
+                        contextlib.nullcontext()
+                        if fits
+                        else self.assertRaisesRegex(RuntimeError, "not supported")
+                    ),
+                ):
+                    DummyModelLoader(LoadConfig(load_format="dummy")).load_model(
+                        model_config=types.SimpleNamespace(dtype=torch.bfloat16),
+                        device_config=types.SimpleNamespace(device="cpu"),
+                    )
+                self.assertEqual(repack.call_count, int(fits))
 
     def test_a_loaded_size_still_takes_precedence(self):
         # The whole-block loader writes whole 32-element blocks, so its size is
