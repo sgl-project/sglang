@@ -1082,7 +1082,9 @@ class MuseSpark1xMoE(nn.Module):
                         == (10, 0)
                     )
                 )
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+                and gemm_ag_supported(
+                    comm, hidden_states, self.pre_expert_proj.weight, pooler=True
+                )
             ):
                 if self._fuse_ag_norm_quant(hidden_states):
                     fp4, sf = gemm_ag_norm_fp4_quant(

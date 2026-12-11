@@ -55,22 +55,31 @@ TP4_MAX_TOKENS = 1024
 
 
 def gemm_ag_supported(
-    comm: Optional[WorkspaceLease], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[WorkspaceLease],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    pooler: bool = False,
 ) -> bool:
+    """``pooler`` selects the pre-expert projection's rule: SM107 joins SM103, and TP4
+    gathers up to TP4_MAX_TOKENS. The unpooler measured faster here on SM103 only."""
     if comm is None or not comm.has_multicast or comm.world_size < 2:
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
     n = weight.shape[0]
+    pooler_arch = pooler and (
+        current_arch().is_sm(10, 3) or current_arch().is_sm(10, 7)
+    )
+    max_tokens = TP4_MAX_TOKENS if pooler_arch and comm.world_size == 4 else MAX_TOKENS
     return (
-        1 <= m <= (TP4_MAX_TOKENS if comm.world_size == 4 else MAX_TOKENS)
+        1 <= m <= max_tokens
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and (current_arch().is_sm(10, 3) or current_arch().is_sm(10, 7))
+                and (current_arch().is_sm(10, 3) or pooler_arch)
             )
             or (
                 comm.world_size in (4, 8)

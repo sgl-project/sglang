@@ -24,7 +24,9 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.comm.has_multicast = True
         self.comm.request = SimpleNamespace(push_slot_bytes=512 * 8192 * 2)
 
-    def supported(self, m=16, n=4096, capability=(10, 0), *, x=None, weight=None):
+    def supported(
+        self, m=16, n=4096, capability=(10, 0), *, x=None, weight=None, pooler=False
+    ):
         x = torch.empty(m, 64, dtype=torch.bfloat16) if x is None else x
         weight = torch.empty(n, 64, dtype=torch.bfloat16) if weight is None else weight
         with (
@@ -32,7 +34,7 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
             patch.object(gather, "current_arch") as arch,
         ):
             arch.return_value.is_sm.side_effect = lambda *sm: sm == capability
-            return gather.gemm_ag_supported(self.comm, x, weight)
+            return gather.gemm_ag_supported(self.comm, x, weight, pooler=pooler)
 
     def test_b200_tp8_token_and_output_boundaries(self):
         for n in (4096, 8192):
@@ -47,8 +49,16 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         for capability in ((10, 3), (10, 7)):
             for tp, cap in ((4, gather.TP4_MAX_TOKENS), (8, gather.MAX_TOKENS)):
                 self.comm.world_size = tp
-                self.assertTrue(self.supported(cap, capability=capability))
-                self.assertFalse(self.supported(cap + 1, capability=capability))
+                self.assertTrue(self.supported(cap, capability=capability, pooler=True))
+                self.assertFalse(
+                    self.supported(cap + 1, capability=capability, pooler=True)
+                )
+        # The unpooler keeps SM103 only, up to MAX_TOKENS.
+        for tp in (4, 8):
+            self.comm.world_size = tp
+            self.assertTrue(self.supported(gather.MAX_TOKENS, capability=(10, 3)))
+            self.assertFalse(self.supported(gather.MAX_TOKENS + 1, capability=(10, 3)))
+            self.assertFalse(self.supported(9, capability=(10, 7)))
         for tp in (2, 4):
             self.comm.world_size = tp
             self.assertFalse(self.supported(9))

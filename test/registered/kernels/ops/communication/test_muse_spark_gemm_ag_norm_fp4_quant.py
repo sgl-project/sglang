@@ -41,7 +41,8 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+# The serving gate (SM103 / SM107) admits the large pooler rows only there.
+register_cuda_ci(est_time=120, stage="base-c", runner_config="4-gpu-gb300")
 
 K, N = 8192, 4096
 EPS = 1e-5
@@ -179,7 +180,7 @@ def test_matches_gathered_gemm_then_norm_quant(use_graph: bool):
     xs = {}
     for m in ROWS:
         x = torch.empty(m, K, dtype=torch.bfloat16, device="cuda")
-        if gemm_ag_supported(comm, x, weight):
+        if gemm_ag_supported(comm, x, weight, pooler=True):
             xs[m] = x
 
     def refill(x):
