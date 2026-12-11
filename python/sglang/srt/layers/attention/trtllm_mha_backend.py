@@ -661,6 +661,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         page_size = model_runner.page_size
         if page_size <= 128:
             return page_size
+        assert page_size % 64 == 0, f"{page_size=} is not a multiple of 64"
         if model_runner.runner_ids.is_translating:
             raise ValueError(
                 f"trtllm_mha cannot read {page_size}-token pages from a unified "
