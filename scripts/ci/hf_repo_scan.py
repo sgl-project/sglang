@@ -26,6 +26,8 @@ import re
 import sys
 from typing import Dict, List, Optional, Set
 
+import rerun_groups  # scripts/ci/, this file's directory
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # A HuggingFace repo id is `namespace/name`: exactly one slash, each side
@@ -283,7 +285,9 @@ def partition_repo_ids(
     repo_root: str, partitions: Dict[str, Dict], partition_model_file: Optional[str]
 ) -> Dict[str, List[List[str]]]:
     """`suite -> [repo ids of partition i]` for each CUDA suite of
-    ``partitions`` (scripts/ci/utils/compute_partitions.py's output)."""
+    ``partitions`` (scripts/ci/utils/compute_partitions.py's output). A lane
+    entry selects its files as run_suite.py does for it: the group's files in
+    its `suites`."""
     ci_register = load_ci_register(repo_root)
     tests = ci_register.collect_tests(
         ci_register.registered_test_files(repo_root), sanity_check=False
@@ -291,12 +295,20 @@ def partition_repo_ids(
     scanner = RepoIdScanner(repo_root)
     result: Dict[str, List[List[str]]] = {}
     for suite, info in sorted(partitions.items()):
+        suites = info.get("suites", suite).split(",")
         suite_tests, _ = ci_register.filter_tests(
-            tests, ci_register.HWBackend.CUDA, [suite]
+            tests, ci_register.HWBackend.CUDA, suites
         )
+        if "test_group" in info:
+            group = set(rerun_groups.resolve_group(info["test_group"], repo_root))
+            suite_tests = [
+                t
+                for t in suite_tests
+                if os.path.relpath(t.filename, repo_root) in group
+            ]
         if not suite_tests:
             continue
-        live_est = ci_register.load_live_est(partition_model_file, [suite], repo_root)
+        live_est = ci_register.load_live_est(partition_model_file, suites, repo_root)
         result[suite] = []
         for partition_id in range(info["size"]):
             ids = set()

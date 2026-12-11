@@ -538,7 +538,11 @@ def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
             .permute(1, 0, 2, 3, 4)
             .reshape(batch, world * rows, *record)
         )
-    return _usp_output_all_to_all(fmt.attend(received), head_dim=2)
+    out = fmt.attend(received)
+    exchanged = fmt.exchange_output(out)
+    if exchanged is None:
+        exchanged = _usp_output_all_to_all(out, head_dim=2)
+    return exchanged
 
 
 def ulysses_head_group_pipelined_attention(

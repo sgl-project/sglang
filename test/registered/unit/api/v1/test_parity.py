@@ -50,6 +50,7 @@ FIXTURES = REPO_ROOT / "rust" / "sglang-api-types" / "testdata" / "json_parity.j
 PYTHON_ONLY_REQUEST_FIELDS = frozenset(
     {
         "background",
+        "bidir_prefix_len",
         "conversation_id",
         "encoder_urls",
         "external_trace_header",
@@ -124,8 +125,9 @@ def codec(type_name):
 
 
 # Schema-only sampling inputs the Rust server lowers before the scheduler
-# (choice -> regex); Python's SamplingParams never receives them.
-SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice"})
+# (choice -> regex, use_remaining_context -> no max_new_tokens); Python's
+# SamplingParams never receives them.
+SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice", "use_remaining_context"})
 
 
 class TestCrossLanguageFixtures(CustomTestCase):
