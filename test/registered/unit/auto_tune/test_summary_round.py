@@ -339,6 +339,26 @@ class ChampionsTest(CustomTestCase):
         self.assertEqual(allowed.loc[1024, "champion"], "fast_int4")
         self.assertIn(2048, allowed.index)
 
+    def test_the_lossy_backends_left_out_are_reported_with_what_the_filter_cost(self):
+        summary = self.summary(
+            [
+                ("fast_int4", 1024, 5.0, 0.11),
+                ("fast_int4", 2048, 12.0, 0.11),
+                ("exact", 1024, 10.0),
+                ("exact", 2048, 10.0),
+            ]
+        )
+        excluded = summary_round._excluded(summary, self.champions(summary)).set_index(
+            "backend"
+        )
+        self.assertEqual(list(excluded.index), ["fast_int4"])
+        self.assertEqual(excluded.loc["fast_int4", "sizes"], 2)
+        self.assertEqual(excluded.loc["fast_int4", "precision_error"], 0.11)
+        self.assertEqual(excluded.loc["fast_int4", "faster_at"], 1)  # 1024, not 2048
+        self.assertAlmostEqual(
+            excluded.loc["fast_int4", "best_gain_pct"], (10 - 5) / 10 * 100
+        )
+
 
 class MainTest(CustomTestCase):
     def write_runs(self, raw_dir, meta=META, mode="eager"):

@@ -56,7 +56,12 @@ _COMM_METHODS = {
     "custom_all_reduce",
     "quick_all_reduce",
     "pcie_ipc_all_reduce",
+    "fly_ar",
 }
+
+# The constructor keyword a class takes its quantization regime from, whose default is the
+# regime it runs when the tuner does not pass one.
+_QUANT_PARAMETER = "quantization"
 
 DEFAULT_OUTPUT_NAME = "aiter_comms.csv"
 
@@ -64,9 +69,12 @@ _COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator|All2AllManager)$")
 
 _QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
 
-# The environment variable a QuickReduce module reads to pick its regime
-# (``AITER_QUICK_REDUCE_QUANTIZATION`` in AITER, ``ROCM_...`` in SGLang).
+# The environment variables a QuickReduce module reads to pick its regime and to decide
+# whether bf16 is cast to fp16. AITER spells them ``AITER_QUICK_REDUCE_...`` and SGLang
+# ``ROCM_QUICK_REDUCE_...``, and each module ignores the other's spelling, so the names a
+# module reads are taken from that module.
 _QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
+_QR_CAST_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_CAST_BF16_TO_FP16")
 
 # Classes the scan finds that a sweep does not time, and why. Empty on purpose:
 # the tuner runs on more than one architecture, so no class is dropped for the
@@ -176,11 +184,15 @@ class FoundComm(msgspec.Struct, frozen=True):
     qualname: str
     methods: Tuple[str, ...]
     quant: str = ""
+    # The regime the constructor defaults to, for a class that is built at one quantization
+    # (FlyDSL): it runs that regime and no other, whatever the class name says.
+    ctor_quant: str = ""
     # HIP QuickReduce classes only: the ``QuickReduceRegime`` members declared in the
     # class's own module (AITER and SGLang declare different sets) and the environment
-    # variable that module reads to pick one.
+    # variables that module reads, to pick one and to cast bf16 to fp16.
     regimes: Tuple[str, ...] = ()
     env: str = ""
+    cast_env: str = ""
 
 
 class AiterScan(msgspec.Struct, frozen=True):
@@ -281,15 +293,15 @@ def class_regimes(item: FoundComm) -> Tuple[str, ...]:
     """The quantization regimes the class itself offers; empty for a plain all-reduce.
 
     HIP QuickReduce offers the regimes its module declares. A class with a quant suffix
-    (``QuickAllReduceInt4``) offers that quant. ``FlyQuickAllReduce`` has no suffix but is
-    the FlyDSL INT4 two-shot, so it offers INT4.
+    (``QuickAllReduceInt4``) offers that quant. A class with neither, whose constructor takes
+    a ``quantization`` default (FlyDSL), offers the regime it is built at.
     """
     if item.regimes:
         return item.regimes
     if item.quant:
         return (item.quant,)
-    if short_name(item.qualname) == "FlyQuickAllReduce":
-        return ("INT4",)
+    if item.ctor_quant:
+        return (item.ctor_quant,)
     return ()
 
 
@@ -355,6 +367,10 @@ class ScannedParams(TypedDict):
     quant: str
     lift_cap: bool
     cast_bf16_to_fp16: bool
+    # The environment variables the class's own module reads, "" when it reads neither. Set
+    # around its construction, so a class is built the way the sweep asks for.
+    quant_env: str
+    cast_env: str
 
 
 class OpenerSpec(TypedDict):
@@ -423,6 +439,8 @@ def backend_plan(
                 "quant": regime,
                 "lift_cap": bool(lift_cap),
                 "cast_bf16_to_fp16": bool(qr_cast_bf16_to_fp16),
+                "quant_env": item.env,
+                "cast_env": item.cast_env,
             },
         }
     return plan, tuple(skipped), tuple(defaulted), tuple(left_out)
@@ -522,16 +540,8 @@ def _read_source(
         if isinstance(node, ast.ClassDef) and node.name == "QuickReduceRegime"
         for member in _enum_members(node)
     )
-    env = next(
-        (
-            node.value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and _QR_ENV.fullmatch(node.value)
-        ),
-        "",
-    )
+    env = _env_name(tree, _QR_ENV)
+    cast_env = _env_name(tree, _QR_CAST_ENV)
     regimes.extend(module_regimes)
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -547,12 +557,28 @@ def _read_source(
                         f"{module}.{node.name}",
                         methods,
                         quant,
+                        ctor_quant=_constructor_quant(node),
                         regimes=module_regimes if hip else (),
                         env=env if hip else "",
+                        cast_env=cast_env if hip else "",
                     )
                 )
         elif isinstance(node, ast.Assign):
             fly.extend(_fly_quantizations(node))
+
+
+def _env_name(tree: ast.Module, pattern: re.Pattern[str]) -> str:
+    """The environment variable this module reads whose name matches, or "" when it reads none."""
+    return next(
+        (
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and pattern.fullmatch(node.value)
+        ),
+        "",
+    )
 
 
 def _module_name(root: Path, source: Path) -> str:
@@ -561,6 +587,34 @@ def _module_name(root: Path, source: Path) -> str:
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
+
+
+def _constructor_quant(node: ast.ClassDef) -> str:
+    """The regime the class is built at when nobody passes one: the default of its ``quantization``
+    parameter, or "" when it has no such parameter or that parameter defaults to None."""
+    init = next(
+        (
+            child
+            for child in node.body
+            if isinstance(child, ast.FunctionDef) and child.name == "__init__"
+        ),
+        None,
+    )
+    if init is None:
+        return ""
+    arguments = init.args
+    named = [*arguments.args, *arguments.kwonlyargs]
+    defaults = [
+        *([None] * (len(arguments.args) - len(arguments.defaults))),
+        *arguments.defaults,
+        *arguments.kw_defaults,
+    ]
+    for argument, default in zip(named, defaults):
+        if argument.arg != _QUANT_PARAMETER:
+            continue
+        if isinstance(default, ast.Constant) and isinstance(default.value, str):
+            return default.value.upper()
+    return ""
 
 
 def _comm_methods(node: ast.ClassDef) -> Tuple[str, ...]:
