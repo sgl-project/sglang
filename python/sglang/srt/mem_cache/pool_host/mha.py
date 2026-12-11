@@ -6,6 +6,7 @@ from typing import Sequence
 
 import torch
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.kernels.ops.kvcache.hicache import (
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
@@ -41,7 +42,9 @@ from sglang.srt.mem_cache.device_pool_info import (
     KVScaleLayout,
     MHABufferInfo,
 )
-from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
+from sglang.srt.mem_cache.pool_host._kvcacheio import (
+    require_kvcacheio_ops,
+)
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
@@ -93,9 +96,15 @@ elif _is_xpu:
         transfer_kv_per_layer_ph_lf,
     )
 if _is_npu:
-    from sgl_kernel_npu.operators.mem_cache import (
-        transfer_kv_all_layer_kv_split_lf_pf,
-        transfer_kv_per_layer_kv_split_pf_lf,
+    (transfer_kv_all_layer_kv_split_lf_pf, transfer_kv_per_layer_kv_split_pf_lf) = (
+        required_npu_ops(
+            "mem_cache",
+            (
+                "transfer_kv_all_layer_kv_split_lf_pf",
+                "transfer_kv_per_layer_kv_split_pf_lf",
+            ),
+            feature="HiCache host<->device KV transfer",
+        )
     )
 
 logger = logging.getLogger(__name__)

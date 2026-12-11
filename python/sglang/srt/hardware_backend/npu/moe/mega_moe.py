@@ -7,11 +7,14 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.runtime_context import get_buffer, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators.data_move import format_cast
+    format_cast = required_npu_ops(
+        "data_move", "format_cast", feature="MegaMoE weight preparation"
+    )
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
