@@ -232,6 +232,13 @@ class UnlimitedOCRForCausalLM(nn.Module):
 
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
         """Process multimodal data items into concatenated vision features."""
+        if len(mm_items) > 1 and (
+            len({item.feature.shape for item in mm_items}) > 1
+            or len({item.images_crop.shape for item in mm_items}) > 1
+        ):
+            return torch.cat(
+                [self._process_image_input([item]) for item in mm_items], dim=0
+            )
         target_dtype = self.vision_model.dtype
         has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
         pixel_values = torch.stack([item.feature for item in mm_items], dim=0).type(
