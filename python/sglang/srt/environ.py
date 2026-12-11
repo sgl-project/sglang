@@ -1925,6 +1925,8 @@ class Envs:
     # Stream overlap for DMTP post-verify graphs: 0=serial 1-graph,
     # 1=2-stream (DF_KV+Mamba || MTP+T1), 2=3-stream (DF_KV || MTP+T1, deferred Mamba).
     SGLANG_OPT_DMTP_POST_VERIFY_OVERLAP = EnvInt(2)
+    # Run eligible local DFlash prefill KV appends alongside native MTP.
+    SGLANG_OPT_DMTP_PREFILL_OVERLAP = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
