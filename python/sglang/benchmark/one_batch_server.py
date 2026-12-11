@@ -654,7 +654,11 @@ def _stream_sub_batch(
         _http_session(trust_env) as session,
         session.post(
             gen_url,
-            json=payload,
+            **(
+                {"data": payload, "headers": {"Content-Type": "application/json"}}
+                if isinstance(payload, bytes)
+                else {"json": payload}
+            ),
             stream=True,
             timeout=DEFAULT_TIMEOUT,
         ) as response,
@@ -693,6 +697,7 @@ def _stream_batch(
     recorder: BatchStreamRecorder,
     ignore_eos: bool,
     trust_env: bool,
+    bodies=None,
 ) -> None:
     """Stream a batched /generate into `recorder`, split over `gen_urls`.
 
@@ -705,7 +710,7 @@ def _stream_batch(
     if len(parts) == 1:
         _stream_sub_batch(
             gen_urls[0],
-            payload,
+            bodies[0] if bodies else payload,
             parts[0],
             recorder,
             ignore_eos,
@@ -723,7 +728,7 @@ def _stream_batch(
             pool.submit(
                 _stream_sub_batch,
                 gen_url,
-                _sub_batch_payload(payload, indices),
+                bodies[i] if bodies else _sub_batch_payload(payload, indices),
                 indices,
                 recorder,
                 ignore_eos,
@@ -731,7 +736,7 @@ def _stream_batch(
                 lock,
                 stop,
             )
-            for gen_url, indices in zip(gen_urls, parts)
+            for i, (gen_url, indices) in enumerate(zip(gen_urls, parts))
         ]
         done, _ = wait(futures, return_when=FIRST_EXCEPTION)
         failed = next((f for f in done if f.exception() is not None), None)
@@ -1050,6 +1055,16 @@ def run_one_case(
 
     # Run the request
     recorder: Optional[BatchStreamRecorder] = None
+    bodies = None
+    if backend != "vllm" and type(_http_session(True)) is requests.Session:
+        urls = [gen_base + "/generate" for gen_base in gen_bases]
+        parts = _round_robin_parts(len(payload["input_ids"]), len(urls))
+        bodies = [
+            json.dumps(
+                payload if len(parts) == 1 else _sub_batch_payload(payload, i)
+            ).encode()
+            for i in parts
+        ]
     tic = time.perf_counter()
     if backend == "vllm":
         with requests.post(
@@ -1088,6 +1103,7 @@ def run_one_case(
             recorder,
             ignore_eos,
             trust_env=not listener_urls,
+            bodies=bodies,
         )
         missing = recorder.missing_indices()
         if missing:

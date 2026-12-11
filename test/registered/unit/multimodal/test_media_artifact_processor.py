@@ -1,8 +1,9 @@
 import asyncio
 import base64
 import io
+import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -562,6 +563,230 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(artifacts[0].content_digest, digest)
         self.assertEqual(artifacts[0].feature, b"fresh")
         self.assertEqual(len(processor.batches), 1)
+
+    def test_cached_inputs_are_not_decoded(self):
+        processor = _Processor()
+        decoded = []
+        decode = processor.decode_media_snapshot
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = record_decode
+        try:
+            for expected_decodes in ([b"a", b"b"], []):
+                decoded.clear()
+                asyncio.run(processor.prepare_media_artifacts([b"a", b"b"]))
+                self.assertEqual(sorted(decoded), expected_decodes)
+        finally:
+            processor.close()
+
+    def test_concurrent_requests_decode_a_shared_uncached_input_once(self):
+        """The second request joins the first one's claimed miss instead of
+        decoding the input again."""
+        processor = _Processor()
+        both_reading = threading.Barrier(2, timeout=10)
+        loads = []
+        submit = processor.io_executor.submit
+        snapshot = processor.snapshot_media_source
+        claim = processor.mm_preprocess_cache.lookup_or_claim_many
+        decode = processor.decode_media_snapshot
+        decoded = []
+
+        def tracked_submit(fn, *args, **kwargs):
+            future = submit(fn, *args, **kwargs)
+            loads.append(future)
+            return future
+
+        def paired_snapshot(source, modality):
+            both_reading.wait()
+            return snapshot(source, modality)
+
+        def claim_after_both_loads(*args, **kwargs):
+            # Neither request claims the miss before both have read the input.
+            wait(loads[:2], timeout=10)
+            return claim(*args, **kwargs)
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.io_executor.submit = tracked_submit
+        processor.snapshot_media_source = paired_snapshot
+        processor.mm_preprocess_cache.lookup_or_claim_many = claim_after_both_loads
+        processor.decode_media_snapshot = record_decode
+
+        async def two_requests():
+            return await asyncio.gather(
+                processor.prepare_media_artifacts([b"shared"]),
+                processor.prepare_media_artifacts([b"shared"]),
+            )
+
+        try:
+            first, second = asyncio.run(two_requests())
+        finally:
+            processor.close()
+
+        self.assertEqual(decoded, [b"shared"])
+        self.assertEqual([first[0].feature, second[0].feature], [b"shared"] * 2)
+
+    def test_failed_request_drops_its_decodes_that_have_not_started(self):
+        """When one input fails, the request's decodes still queued never run."""
+        processor = _Processor()
+        processor.io_executor.shutdown()
+        processor.io_executor = ThreadPoolExecutor(max_workers=2)
+        slow_started = threading.Event()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+        decoded = []
+
+        def failing_or_slow_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            if snapshot.data == b"bad":
+                slow_started.wait(timeout=10)
+                raise ValueError("bad image")
+            if snapshot.data == b"slow":
+                slow_started.set()
+            if snapshot.data != b"queued":
+                release.wait(timeout=10)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = failing_or_slow_decode
+
+        async def scenario():
+            with self.assertRaisesRegex(ValueError, "bad image"):
+                await processor.prepare_media_artifacts(
+                    [b"bad", b"slow", b"next", b"queued"]
+                )
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
+            processor.close()
+
+        # With two workers, "next" may take the failed decode's worker first.
+        self.assertNotIn(b"queued", decoded)
+
+    def test_input_still_decoding_after_a_failure_serves_a_later_request(self):
+        """An input still decoding when another input of its request fails does
+        not pass that failure on: a request already waiting on it and a later
+        request both get its artifact, and the failed request does not wait for
+        that decode."""
+        processor = _Processor()
+        processor.mm_preprocess_cache = _JoinSignalingCache(1024 * 1024)
+        slow_started = threading.Event()
+        waiter_joined = threading.Event()
+        release = threading.Event()
+        slow_finished = threading.Event()
+        decode = processor.decode_media_snapshot
+
+        def failing_or_slow_decode(snapshot, modality):
+            if snapshot.data == b"bad":
+                slow_started.wait(timeout=10)
+                waiter_joined.wait(timeout=10)
+                raise ValueError("bad image")
+            slow_started.set()
+            release.wait(timeout=10)
+            slow_finished.set()
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = failing_or_slow_decode
+
+        async def scenario():
+            failing = asyncio.ensure_future(
+                processor.prepare_media_artifacts([b"bad", b"slow"])
+            )
+            await asyncio.wait_for(asyncio.to_thread(slow_started.wait, 10), 15)
+            waiter = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            await _reach(
+                "waiter joins the slow decode",
+                processor.mm_preprocess_cache.joined,
+                waiter,
+            )
+            waiter_joined.set()
+            with self.assertRaisesRegex(ValueError, "bad image"):
+                await asyncio.wait_for(failing, _HANDSHAKE_TIMEOUT_S)
+            self.assertFalse(slow_finished.is_set())
+
+            claim = processor.mm_preprocess_cache.lookup_or_claim_many
+            looked_up = asyncio.Event()
+
+            def claim_and_report(*args, **kwargs):
+                results = claim(*args, **kwargs)
+                looked_up.set()
+                return results
+
+            processor.mm_preprocess_cache.lookup_or_claim_many = claim_and_report
+            later = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            await _reach("later request looks up the slow input", looked_up, later)
+            release.set()
+            return await asyncio.wait_for(
+                asyncio.gather(waiter, later), _HANDSHAKE_TIMEOUT_S
+            )
+
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            release.set()
+            waiter_joined.set()
+            processor.close()
+
+        for artifacts in results:
+            self.assertEqual([artifact.feature for artifact in artifacts], [b"slow"])
+
+    def test_repeated_cold_input_is_decoded_once(self):
+        """Repeats of one uncached input in a request share a single decode."""
+        processor = _Processor()
+        decoded = []
+        decode = processor.decode_media_snapshot
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = record_decode
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"a", b"a", b"b", b"a"])
+            )
+        finally:
+            processor.close()
+
+        self.assertEqual(sorted(decoded), [b"a", b"b"])
+        self.assertEqual(
+            [artifact.feature for artifact in artifacts], [b"a", b"a", b"b", b"a"]
+        )
+
+    def test_hash_mismatch_is_reported_without_waiting_for_slow_inputs(self):
+        processor = _Processor()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+
+        def slow_decode(snapshot, modality):
+            if snapshot.data == b"slow":
+                release.wait(30)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = slow_decode
+
+        async def prepare():
+            return await asyncio.wait_for(
+                processor.prepare_media_artifacts(
+                    [b"a", b"slow"], content_hashes=["sha256:" + "0" * 64, None]
+                ),
+                timeout=5,
+            )
+
+        try:
+            with self.assertRaisesRegex(
+                ValueError, "content hash mismatch for media_data\\[0\\]"
+            ):
+                asyncio.run(prepare())
+        finally:
+            release.set()
+            processor.close()
 
     def test_without_cache_still_validates_caller_content_hash(self):
         processor = _Processor()

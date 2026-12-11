@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
     PackedSequenceMetadata,
-    QwenVLVisionAttention,
+    qwen_vl_vision_attention,
 )
 from sglang.srt.layers.linear import LinearParallelGroup
 from sglang.srt.models.qwen3_vl import (
@@ -74,12 +74,12 @@ class Qwen3VLVisionBlock(nn.Module):
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=1e-6)
-        self.attn = QwenVLVisionAttention(
+        self.attn = qwen_vl_vision_attention(
             config,
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
             quant_config=quant_config,
-            parallel_group=parallel_group,
+            replicated=parallel_group == "replicated",
         )
         self.mlp = Qwen3_VisionMLP(
             config.hidden_size,
@@ -100,8 +100,8 @@ class Qwen3VLVisionBlock(nn.Module):
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
-            metadata=metadata,
             position_embeddings=position_embeddings,
+            forward_metadata=metadata,
         )
         return hidden_states + self.mlp(self.norm2(hidden_states))
 

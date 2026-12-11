@@ -17,7 +17,8 @@
         "act_family": "materialized",
         "finalize_family": "materialized",
         "gate_up_overlap": "gate_up_a_b",
-        "down_overlap": "down_a_b"
+        "down_overlap": "down_a_b",
+        "route_builder": "beside_base"
       },
       "tiles": [
         {
@@ -833,7 +834,7 @@
         "finalize_family": "shared_one_pass",
         "gate_up_overlap": "gate_up_a_b",
         "down_overlap": "down_a",
-        "route_builder": "parallel_shared_outer"
+        "route_builder": "beside_base"
       },
       "tiles": [
         {
