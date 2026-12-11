@@ -334,7 +334,8 @@ class GumbelVerify(VerifyWatermark):
         draft_tokens = verify_rows.draft_tokens.reshape(-1)
         positions = verify_rows.positions.reshape(-1)
         custom_mask = verify_rows.custom_mask
-        if verify_rows.is_block:
+        is_chain = verify_rows.is_block
+        if is_chain:
             batch_size = verify_rows.draft_tokens.shape[0]
             custom_mask = self.state.chain_mask(draft_token_num)[:batch_size].reshape(
                 -1
@@ -352,6 +353,7 @@ class GumbelVerify(VerifyWatermark):
                 keys=self.rows.keys,
                 context_windows=self.rows.context_windows,
                 watermark_enabled=self.rows.enabled,
+                is_chain=is_chain,
             )
         else:
             contexts, context_lengths = self.state.speculative_contexts(
@@ -363,6 +365,17 @@ class GumbelVerify(VerifyWatermark):
                 full_mask=verify_rows.full_mask,
                 context_windows=self.rows.context_windows,
             )
+            tree_mask = (
+                None
+                if is_chain
+                else self.state.extract_tree_mask(
+                    custom_mask,
+                    positions,
+                    req_pool_indices.shape[0],
+                    draft_token_num,
+                    verify_rows.full_mask,
+                )
+            )
             context_hashes, selected = self.state.force_speculative(
                 logits=logits,
                 req_pool_indices=req_pool_indices,
@@ -372,6 +385,7 @@ class GumbelVerify(VerifyWatermark):
                 draft_token_num=draft_token_num,
                 keys=self.rows.keys,
                 watermark_enabled=self.rows.enabled,
+                tree_mask=tree_mask,
             )
         self._forced = (req_pool_indices, context_hashes, selected)
         return logits
@@ -423,4 +437,13 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         raise ValueError(
             "--enable-watermark is incompatible with "
             "--speculative-use-rejection-sampling"
+        )
+    if cfg.speculative_algorithm == "DFLASH" and (
+        cfg.speculative_accept_threshold_single != 1.0
+        or cfg.speculative_accept_threshold_acc != 1.0
+    ):
+        raise ValueError(
+            "--enable-watermark with DFLASH requires "
+            "--speculative-accept-threshold-single=1.0 and "
+            "--speculative-accept-threshold-acc=1.0"
         )

@@ -115,12 +115,20 @@ def compute_post_capture_kv_resize(
                 )
                 / 1024,
             )
+    prewarm = model_runner.sampling_prewarm_result
     if not graph_pool_borrow_enabled():
         # Borrowing serves the sampling temporaries out of idle graph storage;
         # without it they need real headroom the KV pool must not claim.
         headroom_gb = max(
             headroom_gb,
-            model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
+            prewarm.sampling_headroom_bytes / (1 << 30),
+        )
+    elif prewarm.unborrowed_sampling_headroom_bytes > 0:
+        # Unborrowed sampling scratch stays in ordinary GPU memory,
+        # even while verify borrows graph storage.
+        headroom_gb = max(
+            headroom_gb,
+            prewarm.unborrowed_sampling_headroom_bytes / (1 << 30),
         )
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,

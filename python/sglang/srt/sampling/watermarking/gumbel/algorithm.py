@@ -129,6 +129,50 @@ def _truncate_probabilities(
     )
 
 
+def _admit_speculative_contexts_cpu(
+    eligible: torch.Tensor,
+    context_hashes: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    num_watermarked_contexts: torch.Tensor,
+    draft_token_num: int,
+    max_contexts_per_req: int,
+    tree_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    admitted = eligible.clone()
+    batch_size = req_pool_indices.shape[0]
+    if batch_size == 0 or draft_token_num == 0:
+        return admitted
+    admitted_2d = admitted.view(batch_size, draft_token_num)
+    hashes_2d = context_hashes.view(batch_size, draft_token_num).to(torch.int32)
+    counts = num_watermarked_contexts[req_pool_indices.to(torch.int64)].tolist()
+    mask_3d = (
+        tree_mask.bool().view(batch_size, draft_token_num, draft_token_num)
+        if tree_mask is not None
+        else None
+    )
+    for req_row in range(batch_size):
+        base_count = int(counts[req_row])
+        admitted_positions: list[int] = []
+        seen: set[int] = set()
+        for pos in range(draft_token_num):
+            if not admitted_2d[req_row, pos]:
+                continue
+            ctx_hash = int(hashes_2d[req_row, pos].item())
+            if mask_3d is None:
+                path_used = base_count + len(admitted_positions)
+            else:
+                row_anc = mask_3d[req_row, pos]
+                path_used = base_count + sum(
+                    1 for prior in admitted_positions if bool(row_anc[prior])
+                )
+            if path_used >= max_contexts_per_req or ctx_hash in seen:
+                admitted_2d[req_row, pos] = False
+            else:
+                seen.add(ctx_hash)
+                admitted_positions.append(pos)
+    return admitted
+
+
 def force_watermark_tokens(
     logits: torch.Tensor,
     context_hashes: torch.Tensor,
@@ -145,6 +189,12 @@ def force_watermark_tokens(
     partial_token_ids: Optional[torch.Tensor] = None,
     output_token_ids: Optional[torch.Tensor] = None,
     max_probability: float = 1.0,
+    *,
+    draft_token_num: Optional[int] = None,
+    req_pool_indices: Optional[torch.Tensor] = None,
+    num_watermarked_contexts: Optional[torch.Tensor] = None,
+    max_contexts_per_req: Optional[int] = None,
+    tree_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if logits.is_cuda:
         from sglang.kernels.ops.sampling.textseal_selector import (
@@ -167,13 +217,33 @@ def force_watermark_tokens(
             partial_token_ids=partial_token_ids,
             output_token_ids=output_token_ids,
             max_probability=max_probability,
+            draft_token_num=draft_token_num,
+            req_pool_indices=req_pool_indices,
+            num_watermarked_contexts=num_watermarked_contexts,
+            max_contexts_per_req=max_contexts_per_req,
+            tree_mask=tree_mask,
         )
-        return eligible & (selected >= 0)
+        return selected >= 0
 
     probabilities = _truncate_probabilities(
         logits, temperatures, top_ks, top_ps, min_ps
     )
-    eligible = eligible & (probabilities.amax(dim=-1) <= max_probability)
+    max_probs = probabilities.amax(dim=-1)
+    has_candidate = torch.isfinite(max_probs) & (max_probs > 0.0)
+    eligible = eligible & has_candidate & (max_probs <= max_probability)
+    if draft_token_num is not None:
+        assert req_pool_indices is not None
+        assert num_watermarked_contexts is not None
+        assert max_contexts_per_req is not None
+        eligible = _admit_speculative_contexts_cpu(
+            eligible=eligible,
+            context_hashes=context_hashes,
+            req_pool_indices=req_pool_indices,
+            num_watermarked_contexts=num_watermarked_contexts,
+            draft_token_num=draft_token_num,
+            max_contexts_per_req=max_contexts_per_req,
+            tree_mask=tree_mask,
+        )
     rows = eligible.nonzero(as_tuple=True)[0]
     if rows.numel() == 0:
         return eligible
