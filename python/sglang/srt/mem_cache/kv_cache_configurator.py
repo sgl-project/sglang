@@ -5,7 +5,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import msgspec
 import torch
@@ -35,6 +35,7 @@ from sglang.srt.configs.model_config import (
     get_unlimited_ocr_v2_sparse_config,
     is_deepseek_dsa,
     is_deepseek_v4,
+    is_encoderless_language_only_model,
     is_kimi_k31,
     is_minimax_sparse,
     is_q8_raw_fp8_nope_layout,
@@ -289,15 +290,54 @@ def _should_enable_lazy_compaction() -> bool:
     return not envs.SGLANG_DISABLE_LAZY_COMPACTION.get()
 
 
+def mm_embedding_cache_size_mb(
+    *,
+    is_multimodal: bool,
+    disaggregation_mode: Optional[str] = "null",
+    language_only: bool = False,
+    enable_pd_role_switch: bool = False,
+    model_architectures: Optional[Sequence[str]] = None,
+) -> int:
+    """Local ViT embedding cache capacity in MiB (MultiModalStaticCache).
+
+    Decode-only workers (unless runtime PD role switch can flip them to prefill)
+    and encoderless --language-only workers never run local multimodal encoding,
+    so they skip both KV-budget reservation and cache allocation.
+    """
+    if (
+        not is_multimodal
+        or (disaggregation_mode == "decode" and not enable_pd_role_switch)
+        or (
+            language_only
+            and bool(model_architectures)
+            and is_encoderless_language_only_model(model_architectures)
+        )
+    ):
+        return 0
+    return envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+
+
 def mm_runtime_reservation_gb(
-    *, is_multimodal: bool, mm_feature_transport: Optional[str]
+    *,
+    is_multimodal: bool,
+    mm_feature_transport: Optional[str],
+    disaggregation_mode: Optional[str] = "null",
+    language_only: bool = False,
+    enable_pd_role_switch: bool = False,
+    model_architectures: Optional[Sequence[str]] = None,
 ) -> float:
     """Multimodal GPU memory allocated only after the KV pool is sized
     (mm embedding cache + GPU feature-transport pools); reserve it out of
     the KV budget so it doesn't have to fit in the runtime slack."""
     if not is_multimodal:
         return 0.0
-    reserved_mb = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+    reserved_mb = mm_embedding_cache_size_mb(
+        is_multimodal=is_multimodal,
+        disaggregation_mode=disaggregation_mode,
+        language_only=language_only,
+        enable_pd_role_switch=enable_pd_role_switch,
+        model_architectures=model_architectures,
+    )
     if mm_feature_transport in ("cuda_ipc", "cuda_vmm"):
         reserved_mb += envs.SGLANG_MM_FEATURE_CACHE_MB.get()
     if reserved_mb > 0:
@@ -3657,9 +3697,16 @@ class KVCacheConfigurator:
                 )
                 / 1024,
             )
+        disagg = get_disagg()
         mm_reservation_gb = mm_runtime_reservation_gb(
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
+            disaggregation_mode=disagg.disaggregation_mode,
+            language_only=disagg.language_only,
+            enable_pd_role_switch=disagg.enable_pd_role_switch,
+            model_architectures=getattr(
+                getattr(self.model_config, "hf_config", None), "architectures", None
+            ),
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
