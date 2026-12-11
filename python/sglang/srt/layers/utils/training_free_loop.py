@@ -59,6 +59,7 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.utils.looped_layers import (
     LoopWindow,
     RunPass,
@@ -124,6 +125,102 @@ def check_loop_placement(
             start_layer=start_layer,
             end_layer=end_layer,
         )
+
+
+def loop_layer_costs(config: LoopConfig, *, num_hidden_layers: int) -> List[int]:
+    """Decoder-layer passes per looped forward, by layer: ``k`` iterations in
+    the window, plus the stash pass of ``cache_strategy`` ``"first"`` or
+    ``"last"``; 1 outside it. ``decode_mode="bypass"`` decode steps run the
+    window once, so this is the prefill cost."""
+
+    passes = config.k + (0 if config.cache_strategy == "last_iteration" else 1)
+    return [
+        passes if config.start <= idx < config.end else 1
+        for idx in range(num_hidden_layers)
+    ]
+
+
+def loop_pp_layer_partition(
+    config: LoopConfig, *, num_hidden_layers: int, pp_size: int
+) -> Tuple[int, ...]:
+    """The layers per pipeline stage closest to the even split that keep every
+    loop window inside one stage; the even split itself when it already does."""
+
+    return _loop_partition(
+        config,
+        costs=[1] * num_hidden_layers,
+        num_hidden_layers=num_hidden_layers,
+        pp_size=pp_size,
+    )
+
+
+def _compute_balanced_loop_pp_layer_partition(
+    config: LoopConfig, *, num_hidden_layers: int, pp_size: int
+) -> Tuple[int, ...]:
+    """The split that balances looped compute. Not the default: it moves
+    layers onto the other stages, and the stage with the most layers sets the
+    KV pool, so it is slower once the KV cache is the limit."""
+
+    return _loop_partition(
+        config,
+        costs=loop_layer_costs(config, num_hidden_layers=num_hidden_layers),
+        num_hidden_layers=num_hidden_layers,
+        pp_size=pp_size,
+    )
+
+
+def _loop_partition(
+    config: LoopConfig, *, costs: List[int], num_hidden_layers: int, pp_size: int
+) -> Tuple[int, ...]:
+    from sglang.srt.distributed.utils import get_cost_balanced_pp_partition
+
+    return get_cost_balanced_pp_partition(
+        costs,
+        pp_size,
+        unsplittable=TrainingFreeLoop(config=config).windows(),
+        # Two layers keep both attention kinds of an alternating hybrid-SWA
+        # stack (GPT-OSS) on every stage, which unified memory requires.
+        min_stage_layers=2 if num_hidden_layers >= 2 * pp_size else 1,
+    )
+
+
+def apply_loop_pp_layer_partition(
+    config: Optional[LoopConfig], *, num_hidden_layers: int, pp_size: int
+) -> None:
+    """Set SGLANG_PP_LAYER_PARTITION to ``loop_pp_layer_partition`` when the
+    user has not set it and that split differs from the even one. Every
+    reader of the split (``get_pp_indices``, the weight cache) goes through
+    the variable, and the processes the server spawns inherit it."""
+
+    global _loop_set_partition
+    from sglang.srt.distributed.utils import get_even_pp_partition
+
+    current = envs.SGLANG_PP_LAYER_PARTITION.get()
+    if current is not None and current != _loop_set_partition:
+        return  # set by the user: it wins, and check_loop_placement validates it
+    partition = None
+    if config is not None and pp_size > 1 and config.end <= num_hidden_layers:
+        partition = loop_pp_layer_partition(
+            config, num_hidden_layers=num_hidden_layers, pp_size=pp_size
+        )
+        even = get_even_pp_partition(num_hidden_layers, pp_size)
+        _log_loop_partition(
+            config, partition=partition, num_hidden_layers=num_hidden_layers
+        )
+        if partition == even:
+            partition = None
+    if partition is not None:
+        _loop_set_partition = ",".join(map(str, partition))
+        envs.SGLANG_PP_LAYER_PARTITION.set(_loop_set_partition)
+    elif current is not None:
+        # Our split from an earlier engine in this process; it must not
+        # read as a user setting for this one.
+        envs.SGLANG_PP_LAYER_PARTITION.clear()
+        _loop_set_partition = None
+
+
+# The value apply_loop_pp_layer_partition last wrote, to tell it from a user's.
+_loop_set_partition: Optional[str] = None
 
 
 def unsupported_with(
@@ -251,12 +348,48 @@ def _pp_handoff(x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
     return hidden_states
 
 
+def _log_loop_partition(
+    config: LoopConfig, *, partition: Tuple[int, ...], num_hidden_layers: int
+) -> None:
+    costs = loop_layer_costs(config, num_hidden_layers=num_hidden_layers)
+    balanced = _compute_balanced_loop_pp_layer_partition(
+        config, num_hidden_layers=num_hidden_layers, pp_size=len(partition)
+    )
+    logger.info(
+        "training-free loop: PP layer partition %s (looped stage costs %s)",
+        list(partition),
+        _stage_costs(costs, partition),
+    )
+    if balanced != partition:
+        logger.info(
+            "training-free loop: SGLANG_PP_LAYER_PARTITION=%s balances looped "
+            "compute (stage costs %s) but puts up to %d layers on one stage "
+            "instead of %d, which shrinks the KV pool; it is faster only while "
+            "the running batch fits that pool",
+            ",".join(map(str, balanced)),
+            _stage_costs(costs, balanced),
+            max(balanced),
+            max(partition),
+        )
+
+
+def _stage_costs(costs: Sequence[int], partition: Sequence[int]) -> List[int]:
+    stage_costs, start = [], 0
+    for size in partition:
+        stage_costs.append(sum(costs[start : start + size]))
+        start += size
+    return stage_costs
+
+
 __all__ = [
     "LoopConfig",
     "TrainingFreeLoop",
     "anchored_euler",
+    "apply_loop_pp_layer_partition",
     "check_loop_placement",
     "configured_stack_loop",
+    "loop_layer_costs",
+    "loop_pp_layer_partition",
     "parse_loop_config",
     "unsupported_with",
 ]

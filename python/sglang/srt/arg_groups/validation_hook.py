@@ -255,6 +255,7 @@ def validate_training_free_loop(server_args: Any) -> None:
     can loop, in a configuration the loop supports."""
     from sglang.srt.layers.utils.looped_layers import loopable_call_contract
     from sglang.srt.layers.utils.training_free_loop import (
+        apply_loop_pp_layer_partition,
         check_loop_placement,
         parse_loop_config,
         unsupported_with,
@@ -263,9 +264,16 @@ def validate_training_free_loop(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     config = parse_loop_config(cfg.training_free_loop)
     if config is None:
+        # Drops a loop split an earlier engine in this process left behind.
+        apply_loop_pp_layer_partition(None, num_hidden_layers=0, pp_size=cfg.pp_size)
         return
     model_config = model_config_of(server_args)
     loopable_call_contract(model_config.hf_config.architectures or [])
+    apply_loop_pp_layer_partition(
+        config,
+        num_hidden_layers=model_config.num_hidden_layers,
+        pp_size=cfg.pp_size,
+    )
     check_loop_placement(
         config,
         num_hidden_layers=model_config.num_hidden_layers,

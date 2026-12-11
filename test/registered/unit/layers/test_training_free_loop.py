@@ -4,13 +4,22 @@ whose forward is the plain index loop over its layers. The toy layers keep
 their residual in forward_batch.residual_stream and their K/V in
 forward_batch.kv_cache."""
 
+import itertools
+import os
+import random
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from torch import nn
 
 from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
+from sglang.srt.distributed.utils import (
+    get_cost_balanced_pp_partition,
+    get_even_pp_partition,
+    get_pp_indices,
+)
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
@@ -20,6 +29,7 @@ from sglang.srt.layers.layer_boundary.residual.stream import (
     OwedOutput,
     ResidualStream,
 )
+from sglang.srt.layers.utils import training_free_loop as training_free_loop_module
 from sglang.srt.layers.utils.layer_list import make_layers, make_pp_layers
 from sglang.srt.layers.utils.looped_layers import (
     LayerCallContract,
@@ -33,8 +43,11 @@ from sglang.srt.layers.utils.looped_layers import (
 from sglang.srt.layers.utils.training_free_loop import (
     LoopConfig,
     TrainingFreeLoop,
+    _compute_balanced_loop_pp_layer_partition,
     anchored_euler,
     check_loop_placement,
+    loop_layer_costs,
+    loop_pp_layer_partition,
     parse_loop_config,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -45,6 +58,7 @@ from sglang.test.test_utils import CustomTestCase, published_topology
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 N_LAYERS = 7
+PARTITION_ENV = "SGLANG_PP_LAYER_PARTITION"
 CONTRACT = LayerCallContract(per_layer_args=("capture_output",))
 
 
@@ -430,6 +444,21 @@ class TestLoop(CustomTestCase):
         self.assertEqual(block.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6])
         self.assertEqual(layer.calls(), [0, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6])
 
+    def test_layer_costs_count_the_passes_each_layer_runs(self):
+        """The PP split balances these costs; they must follow the passes
+        the loop actually runs, stash pass included."""
+        for loop_mode in ("block", "layer"):
+            for k in (2, 3):
+                for strategy in ("first", "last", "last_iteration"):
+                    config = _config(mode=loop_mode, k=k, cache_strategy=strategy)
+                    with self.subTest(mode=loop_mode, k=k, strategy=strategy):
+                        model, _, _, _ = self._run(config)
+                        calls = model.calls()
+                        self.assertEqual(
+                            [calls.count(idx) for idx in range(N_LAYERS)],
+                            loop_layer_costs(config, num_hidden_layers=N_LAYERS),
+                        )
+
     def test_single_layer_window_block_equals_layer(self):
         _, _, block, _ = self._run(_config(start=3, end=4, mode="block", k=3))
         _, _, layer, _ = self._run(_config(start=3, end=4, mode="layer", k=3))
@@ -751,6 +780,154 @@ class TestPlanLocalWindows(CustomTestCase):
             )
 
 
+def _ranges(partition):
+    bounds = list(itertools.accumulate(partition, initial=0))
+    return list(zip(bounds, bounds[1:]))
+
+
+def _stage_costs(costs, partition):
+    return [sum(costs[start:end]) for start, end in _ranges(partition)]
+
+
+def _brute_force_max_cost(costs, pp_size, unsplittable, min_stage_layers):
+    """The smallest largest stage cost over every allowed split, or None."""
+    num_layers = len(costs)
+    cuts = [
+        b
+        for b in range(1, num_layers)
+        if not any(start < b < end for start, end in unsplittable)
+    ]
+    best = None
+    for chosen in itertools.combinations(cuts, pp_size - 1):
+        partition = [b - a for a, b in zip((0, *chosen), (*chosen, num_layers))]
+        if min(partition) < min_stage_layers:
+            continue
+        worst = max(_stage_costs(costs, partition))
+        best = worst if best is None else min(best, worst)
+    return best
+
+
+class TestPPPartition(CustomTestCase):
+    def test_even_partition_matches_get_pp_indices(self):
+        """The loop sets SGLANG_PP_LAYER_PARTITION only when its split differs
+        from this one, so it must stay get_pp_indices' default split."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop(PARTITION_ENV, None)
+            for num_layers in range(1, 97):
+                for pp_size in range(1, min(num_layers, 16) + 1):
+                    self.assertEqual(
+                        _ranges(get_even_pp_partition(num_layers, pp_size)),
+                        [
+                            get_pp_indices(num_layers, rank, pp_size)
+                            for rank in range(pp_size)
+                        ],
+                        msg=f"{num_layers=} {pp_size=}",
+                    )
+
+    def test_uniform_costs_give_the_even_split(self):
+        for num_layers in range(1, 65):
+            for pp_size in range(1, min(num_layers, 16) + 1):
+                self.assertEqual(
+                    get_cost_balanced_pp_partition([1] * num_layers, pp_size),
+                    get_even_pp_partition(num_layers, pp_size),
+                    msg=f"{num_layers=} {pp_size=}",
+                )
+
+    def test_optimal_against_brute_force(self):
+        rng = random.Random(0)
+        for _ in range(300):
+            num_layers = rng.randint(2, 14)
+            pp_size = rng.randint(1, min(num_layers, 5))
+            costs = [rng.choice((1, 1, 1, 2, 3, 5)) for _ in range(num_layers)]
+            start = rng.randrange(num_layers)
+            unsplittable = [(start, rng.randint(start + 1, num_layers))]
+            kwargs = dict(
+                unsplittable=unsplittable, min_stage_layers=rng.choice((1, 2))
+            )
+            expected = _brute_force_max_cost(costs, pp_size, **kwargs)
+            with self.subTest(costs=costs, pp_size=pp_size, **kwargs):
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "cannot split"):
+                        get_cost_balanced_pp_partition(costs, pp_size, **kwargs)
+                    continue
+                partition = get_cost_balanced_pp_partition(costs, pp_size, **kwargs)
+                self.assertEqual(len(partition), pp_size)
+                self.assertEqual(sum(partition), num_layers)
+                self.assertGreaterEqual(min(partition), kwargs["min_stage_layers"])
+                self.assertEqual(max(_stage_costs(costs, partition)), expected)
+                for bound in itertools.accumulate(partition):
+                    self.assertFalse(any(s < bound < e for s, e in unsplittable))
+
+    def test_invalid_inputs_raise(self):
+        for costs, unsplittable, message in (
+            ([1, 0, 1], (), "positive"),
+            ([1] * 4, [(2, 5)], "not inside"),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    get_cost_balanced_pp_partition(costs, 2, unsplittable=unsplittable)
+
+    def test_default_split_is_the_even_one_when_it_keeps_the_window(self):
+        # 32 layers, [8, 12) on 4 ranks: the even 8/8/8/8 split holds the window.
+        config = LoopConfig(start=8, end=12, k=4)
+        self.assertEqual(
+            loop_pp_layer_partition(config, num_hidden_layers=32, pp_size=4),
+            (8, 8, 8, 8),
+        )
+
+    def test_default_split_is_nearest_to_even_without_cutting_the_window(self):
+        # 24 layers, [10, 14) on 2 ranks: the even split cuts at 12.
+        config = LoopConfig(start=10, end=14, k=4)
+        partition = loop_pp_layer_partition(config, num_hidden_layers=24, pp_size=2)
+        self.assertEqual(max(partition), 14)
+        self.assertTrue(partition[0] <= 10 or partition[0] >= 14)
+
+    def test_default_keeps_the_even_split_when_balancing_would_shrink_the_kv_pool(self):
+        """Balancing looped compute (12/24) left a smaller KV pool than 18/18
+        and was slower once the batch did not fit it, so it is only a hint."""
+        config = LoopConfig(start=2, end=6, k=4)
+        self.assertEqual(
+            loop_pp_layer_partition(config, num_hidden_layers=36, pp_size=2), (18, 18)
+        )
+        self.assertEqual(
+            _compute_balanced_loop_pp_layer_partition(
+                config, num_hidden_layers=36, pp_size=2
+            ),
+            (12, 24),
+        )
+        with self.assertLogs(training_free_loop_module.logger, level="INFO") as logs:
+            training_free_loop_module._log_loop_partition(
+                config, partition=(18, 18), num_hidden_layers=36
+            )
+        self.assertTrue(
+            any("SGLANG_PP_LAYER_PARTITION=12,24" in m for m in logs.output)
+        )
+
+    def test_compute_balanced_split_gives_the_window_stage_fewer_layers(self):
+        # The opt-in hint: the even split's window stage costs 4 * 4 + 4 = 20,
+        # the balanced one 16.
+        config = LoopConfig(start=8, end=12, k=4)
+        partition = _compute_balanced_loop_pp_layer_partition(
+            config, num_hidden_layers=32, pp_size=4
+        )
+        costs = loop_layer_costs(config, num_hidden_layers=32)
+        self.assertEqual(partition, (8, 4, 10, 10))
+        self.assertEqual(_stage_costs(costs, partition), [8, 16, 10, 10])
+
+    def test_layer_mode_may_split_the_range_between_its_windows(self):
+        # mode="layer" loops each layer on its own, so only single-layer
+        # windows bind; [8, 16) may span ranks.
+        config = LoopConfig(start=8, end=16, k=4, mode="layer")
+        partition = _compute_balanced_loop_pp_layer_partition(
+            config, num_hidden_layers=32, pp_size=4
+        )
+        costs = loop_layer_costs(config, num_hidden_layers=32)
+        self.assertEqual(max(_stage_costs(costs, partition)), 16)
+        self.assertTrue(
+            any(8 < bound < 16 for bound in itertools.accumulate(partition))
+        )
+
+
 class TestCallContract(CustomTestCase):
     def test_listed_architectures(self):
         self.assertEqual(
@@ -815,10 +992,29 @@ def _model_config(architecture="GptOssForCausalLM", num_hidden_layers=24):
 class TestStartupValidation(CustomTestCase):
     LOOP = '{"start":12,"end":15,"k":2,"anchor_beta":0.35}'
 
-    def _validate(self, model_config=None, **fields):
+    def _validate(self, model_config=None, partition=None, **fields):
+        """Validate with SGLANG_PP_LAYER_PARTITION set to ``partition`` (unset
+        for None); returns the variable as validation leaves it."""
+        args = ServerArgs(model_path="dummy", **fields)
+        args._model_config = model_config or _model_config()
+        with mock.patch.dict(os.environ), self._fresh_process():
+            os.environ.pop(PARTITION_ENV, None)
+            if partition is not None:
+                os.environ[PARTITION_ENV] = partition
+            validate_training_free_loop(args)
+            return os.environ.get(PARTITION_ENV)
+
+    @staticmethod
+    def _fresh_process():
+        return mock.patch.object(training_free_loop_module, "_loop_set_partition", None)
+
+    def _validate_in_this_process(self, model_config=None, **fields):
+        """Validate without resetting SGLANG_PP_LAYER_PARTITION, as a second
+        engine started in the same process would."""
         args = ServerArgs(model_path="dummy", **fields)
         args._model_config = model_config or _model_config()
         validate_training_free_loop(args)
+        return os.environ.get(PARTITION_ENV)
 
     def test_off_reads_no_model_config(self):
         self._validate(model_config=SimpleNamespace())
@@ -845,17 +1041,72 @@ class TestStartupValidation(CustomTestCase):
                 "MellumForCausalLM",
             ),
             (dict(training_free_loop='{"start":20,"end":26}'), None, "past the last"),
-            (
-                dict(training_free_loop='{"start":10,"end":14}', pp_size=2),
-                None,
-                "pipeline-parallel",
-            ),
         ):
             with (
                 self.subTest(fields=fields),
                 self.assertRaisesRegex((ValueError, NotImplementedError), message),
             ):
                 self._validate(model_config=model_config, **fields)
+
+    def test_pp_split_without_a_partition_keeps_the_window_on_one_rank(self):
+        """The even split of 24 layers on 2 ranks cuts [10, 14) at layer 12,
+        which refused to start; the loop now picks a split that keeps the
+        window on one rank and publishes it for every reader of the split."""
+        loop = '{"start":10,"end":14}'
+        chosen = self._validate(training_free_loop=loop, pp_size=2)
+        self.assertEqual(chosen, "10,14")
+        with mock.patch.dict(os.environ, {PARTITION_ENV: chosen}):
+            self.assertEqual(get_pp_indices(24, 1, 2), (10, 24))
+
+    def test_pp_split_is_left_alone_when_it_is_already_best(self):
+        # The even 12/12 split already holds [12, 15) on one rank at the
+        # smallest largest stage cost; pp_size 1 and no loop never split.
+        for fields in (
+            dict(training_free_loop=self.LOOP, pp_size=2),
+            dict(training_free_loop='{"start":10,"end":14}'),
+            dict(training_free_loop='{"start":10,"end":14,"k":1}', pp_size=2),
+            dict(pp_size=2),
+        ):
+            with self.subTest(fields=fields):
+                self.assertIsNone(self._validate(**fields))
+
+    def test_a_later_engine_in_the_process_does_not_inherit_the_loop_split(self):
+        """The split the loop published must not read as a user setting for
+        the next engine: it is replaced, or dropped when no longer wanted."""
+        loop = '{"start":10,"end":14}'
+        with mock.patch.dict(os.environ), self._fresh_process():
+            os.environ.pop(PARTITION_ENV, None)
+            self.assertEqual(
+                self._validate_in_this_process(training_free_loop=loop, pp_size=2),
+                "10,14",
+            )
+            self.assertIsNone(self._validate_in_this_process(pp_size=2))
+            self.assertIsNone(
+                self._validate_in_this_process(training_free_loop=self.LOOP, pp_size=2)
+            )
+            self.assertEqual(
+                self._validate_in_this_process(training_free_loop=loop, pp_size=2),
+                "10,14",
+            )
+            os.environ[PARTITION_ENV] = "8,16"
+            self.assertEqual(
+                self._validate_in_this_process(training_free_loop=loop, pp_size=2),
+                "8,16",
+            )
+
+    def test_an_explicit_partition_wins_and_is_still_checked(self):
+        loop = '{"start":10,"end":14}'
+        self.assertEqual(
+            self._validate(training_free_loop=loop, pp_size=2, partition="8,16"),
+            "8,16",
+        )
+        with self.assertRaisesRegex(ValueError, "pipeline-parallel"):
+            self._validate(training_free_loop=loop, pp_size=2, partition="12,12")
+
+    def test_infeasible_pp_split_raises(self):
+        # Cuts may only fall at layers 1 and 23: at most three stages.
+        with self.assertRaisesRegex(ValueError, "cannot split 24 layers into 4"):
+            self._validate(training_free_loop='{"start":1,"end":23}', pp_size=4)
 
     def test_rejects_unsupported_features(self):
         for fields, message in (

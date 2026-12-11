@@ -8,7 +8,6 @@
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import dataclasses
 import logging
-import os
 import pickle
 import time
 from collections import deque
@@ -24,6 +23,7 @@ except ImportError:  # older torch builds only have the *_tensor names
     from torch.distributed import all_gather_into_tensor as _all_gather_single
     from torch.distributed import reduce_scatter_tensor as _reduce_scatter_single
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_resources
 
 all_gather_single = _all_gather_single
@@ -111,7 +111,7 @@ def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
     """The layer count of each pipeline stage set by SGLANG_PP_LAYER_PARTITION,
     or None for the even split."""
     # partition_list_str can be set to None in sglang
-    partition_list_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
+    partition_list_str = envs.SGLANG_PP_LAYER_PARTITION.get()
     if pp_size == 1:
         # A singleton draft PP group owns every layer and must ignore the target's
         # process-global pipeline partition list.
@@ -157,6 +157,103 @@ def get_pp_indices(
             end_layer = start_layer + base_layers
 
     return (start_layer, end_layer)
+
+
+def get_even_pp_partition(num_hidden_layers: int, pp_size: int) -> Tuple[int, ...]:
+    """The layer count of each stage under ``get_pp_indices``' even split:
+    the last ``num_hidden_layers % pp_size`` stages get one extra layer."""
+    base_layers, remainder = divmod(num_hidden_layers, pp_size)
+    return tuple(
+        base_layers + (1 if pp_rank >= pp_size - remainder else 0)
+        for pp_rank in range(pp_size)
+    )
+
+
+def get_cost_balanced_pp_partition(
+    costs: Sequence[int],
+    pp_size: int,
+    *,
+    unsplittable: Sequence[Tuple[int, int]] = (),
+    min_stage_layers: int = 1,
+) -> Tuple[int, ...]:
+    """The layer count of each of ``pp_size`` contiguous stages over layers
+    with the given per-layer ``costs``, minimizing the largest stage cost.
+
+    No stage boundary falls strictly inside a range ``[start, end)`` of
+    ``unsplittable``, and every stage holds at least ``min_stage_layers``
+    layers. Among the splits with the smallest largest stage cost it picks the
+    one with the smallest sum of squared stage costs, then the one whose stage
+    sizes are lexicographically smallest, so uniform costs give
+    ``get_even_pp_partition``. Raises ValueError when no split satisfies the
+    constraints.
+    """
+    num_layers = len(costs)
+    if pp_size < 1:
+        raise ValueError(f"need pp_size >= 1, got {pp_size}")
+    if min_stage_layers < 1:
+        raise ValueError(f"need min_stage_layers >= 1, got {min_stage_layers}")
+    if any(cost <= 0 for cost in costs):
+        raise ValueError(f"layer costs must be positive, got {list(costs)}")
+    for start, end in unsplittable:
+        if not 0 <= start < end <= num_layers:
+            raise ValueError(
+                f"unsplittable range [{start}, {end}) is not inside the "
+                f"{num_layers} layers"
+            )
+    can_cut = [True] * (num_layers + 1)
+    for start, end in unsplittable:
+        for boundary in range(start + 1, end):
+            can_cut[boundary] = False
+
+    prefix = [0]
+    for cost in costs:
+        prefix.append(prefix[-1] + cost)
+
+    def ends(first: int, stages: int):
+        # The end layer of a stage starting at ``first`` when ``stages``
+        # stages, this one included, cover layers [first, num_layers).
+        if stages == 1:
+            if num_layers - first >= min_stage_layers:
+                yield num_layers
+            return
+        last = num_layers - (stages - 1) * min_stage_layers
+        for end in range(first + min_stage_layers, last + 1):
+            if can_cut[end]:
+                yield end
+
+    # Pass 1: the smallest largest stage cost over layers [first, num_layers)
+    # split into ``stages`` stages.
+    inf = float("inf")
+    max_cost = [[inf] * (num_layers + 1) for _ in range(pp_size + 1)]
+    max_cost[0][num_layers] = 0
+    for stages in range(1, pp_size + 1):
+        for first in range(num_layers):
+            for end in ends(first, stages):
+                candidate = max(prefix[end] - prefix[first], max_cost[stages - 1][end])
+                max_cost[stages][first] = min(max_cost[stages][first], candidate)
+    cap = max_cost[pp_size][0]
+    if cap == inf:
+        raise ValueError(
+            f"cannot split {num_layers} layers into {pp_size} pipeline stages of "
+            f"at least {min_stage_layers} layer(s) without cutting the "
+            f"unsplittable layer ranges {[list(r) for r in unsplittable]}"
+        )
+
+    # Pass 2: under that cap, the smallest (sum of squared stage costs, stage
+    # sizes) over layers [first, num_layers) split into ``stages`` stages.
+    best: list = [[None] * (num_layers + 1) for _ in range(pp_size + 1)]
+    best[0][num_layers] = (0, ())
+    for stages in range(1, pp_size + 1):
+        for first in range(num_layers):
+            for end in ends(first, stages):
+                stage_cost = prefix[end] - prefix[first]
+                rest = best[stages - 1][end]
+                if stage_cost > cap or rest is None:
+                    continue
+                candidate = (rest[0] + stage_cost**2, (end - first,) + rest[1])
+                if best[stages][first] is None or candidate < best[stages][first]:
+                    best[stages][first] = candidate
+    return best[pp_size][0][1]
 
 
 @dataclasses.dataclass

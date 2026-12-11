@@ -848,6 +848,9 @@ class Envs:
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
+    # Layers per PP stage, comma-separated; unset means the even split. Under
+    # --training-free-loop, startup sets it to a loop-aware split when unset.
+    SGLANG_PP_LAYER_PARTITION = EnvStr(None)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
