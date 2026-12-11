@@ -73,6 +73,10 @@ class MistralDetector(BaseFormatDetector):
 
         normal_text = text[:marker_idx].strip()
         tool_part = text[marker_idx:]
+        # Pre-v11 tekken templates (e.g. Mistral-Nemo-Instruct-2407) render the
+        # array right after "[TOOL_CALLS]" with no space; normalize to
+        # self.bot_token so the rest of this method handles both the same way.
+        tool_part = tool_part.replace("[TOOL_CALLS][", "[TOOL_CALLS] [")
 
         # Canonical: `[TOOL_CALLS] [{...}, ...]`
         if self.bot_token in tool_part:
@@ -137,6 +141,11 @@ class MistralDetector(BaseFormatDetector):
         chunk (OpenAI streaming semantics).
         """
         self._buffer += new_text
+        # Pre-v11 tekken templates render the array right after "[TOOL_CALLS]"
+        # with no space; normalize so this method and the base class's JSON
+        # streaming logic (reached via super() below) match self.bot_token
+        # either way.
+        self._buffer = self._buffer.replace("[TOOL_CALLS][", "[TOOL_CALLS] [")
         current_text = self._buffer
 
         # No marker: either flush as normal text or keep buffering a partial marker.
