@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
@@ -21,7 +21,7 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.sampling.custom_logit_processor import (
     NGRAM_OUTPUT_ONLY_KEY,
-    ROW_PREFIX_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
     DeepseekOCRNoRepeatNGramLogitProcessor,
     DeepSeekR1ThinkingBudgetLogitProcessor,
@@ -31,7 +31,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
@@ -72,11 +72,11 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             vocab_size=4,
             facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
-            custom_logit_processor={
-                0: ProcessorEntry(
-                    processor=processor, rows=[0, 2], indices=torch.tensor([0, 2])
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=processor, rows_host=[0, 2], rows=torch.tensor([0, 2])
                 )
-            },
+            ],
             device="cpu",
         )
         logits = torch.zeros(batch_size * num_tokens, 4)
@@ -133,7 +133,7 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                 ):
                     rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
                     rows = rows._replace(facts=SamplingFacts())
-                    info.set_step_state(reqs, rows, num_prefill_rows=0)
+                    info.set_launch_state(reqs, rows, num_prefill_rows=0)
                 logits = torch.full((3, 4), -1.0)
                 apply_custom_logit_processor(logits, info)
                 want = [float(rid) if rid in opted_in else -1.0 for rid in order]
@@ -870,27 +870,29 @@ class TestNGramProcessorBatchEdits(CustomTestCase):
         self.assertTrue(torch.equal(result.cpu(), self._expected()))
 
 
-class TestRowPrefixReadsAsOutput(CustomTestCase):
-    """A verify row with a draft prefix reads as a request whose output holds it."""
+class TestUncommittedOutputIdsReadAsOutput(CustomTestCase):
+    """A row's uncommitted output ids read as a request whose output holds them."""
 
-    def _check(self, processor, params, prompt, output, prefixes, vocab):
-        for prefix in prefixes:
-            with self.subTest(processor=type(processor).__name__, prefix=prefix):
-                as_prefix = processor(
+    def _check(self, processor, params, prompt, output, uncommitted_cases, vocab):
+        for uncommitted in uncommitted_cases:
+            with self.subTest(
+                processor=type(processor).__name__, uncommitted=uncommitted
+            ):
+                as_uncommitted = processor(
                     torch.zeros(1, vocab),
                     [
                         {
                             **params,
                             "__req__": _make_req(prompt, output),
-                            ROW_PREFIX_KEY: prefix,
+                            UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted,
                         }
                     ],
                 )
                 as_output = processor(
                     torch.zeros(1, vocab),
-                    [{**params, "__req__": _make_req(prompt, output + prefix)}],
+                    [{**params, "__req__": _make_req(prompt, output + uncommitted)}],
                 )
-                self.assertTrue(torch.equal(as_prefix, as_output))
+                self.assertTrue(torch.equal(as_uncommitted, as_output))
 
     def test_thinking_budget(self):
         p = Qwen3ThinkingBudgetLogitProcessor
@@ -928,7 +930,7 @@ class TestRowPrefixReadsAsOutput(CustomTestCase):
                     "max_page_tokens": 3,
                     "page_token_id": page,
                     "eos_token_id": 1,
-                    ROW_PREFIX_KEY: [page, 11],
+                    UNCOMMITTED_OUTPUT_IDS_KEY: [page, 11],
                 }
             ],
         )

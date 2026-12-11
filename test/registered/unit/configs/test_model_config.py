@@ -15,6 +15,7 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -24,17 +25,19 @@ from sglang.srt.configs.model_config import (
     load_decision_config,
     register_model_config_factory,
 )
+from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
 )
+from sglang.srt.hf_transformers import get_config
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestHybridLayerIds(CustomTestCase):
@@ -154,6 +157,39 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
 
+    def test_native_ling_dspark_draft_drops_inherited_quantization(self):
+        for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
+            with self.subTest(arch=arch):
+                config = object.__new__(ModelConfig)
+                config.is_draft_model = True
+                config.speculative_algorithm = "DSPARK"
+                config.is_draft_quantization_explicit = False
+                config.quantization = "fp8"
+                text = BailingHybridConfig(num_hidden_layers=42, layer_group_size=6)
+                original = text.to_dict()
+                config.hf_text_config = text
+                config.hf_config = SimpleNamespace(
+                    architectures=["BailingMoeV3VLForConditionalGeneration"],
+                    text_config=text,
+                    quantization_config={"quant_method": "fp8"},
+                    dspark_bundle_format="namespaced_safetensors",
+                    dspark_bundle_version=1,
+                    dspark_config={
+                        "architectures": [arch],
+                        "attention_type": "mla",
+                        "num_hidden_layers": 2,
+                    },
+                )
+                config._config_draft_model()
+                self.assertEqual(text.to_dict(), original)
+                self.assertEqual(config.hf_config.architectures, [arch])
+                native = arch == "LingV3ForCausalLMDSparkMLA"
+                self.assertEqual(config.quantization, None if native else "fp8")
+                self.assertEqual(
+                    config.hf_config.quantization_config,
+                    None if native else {"quant_method": "fp8"},
+                )
+
 
 class TestExternalModelConfig(CustomTestCase):
     def setUp(self):
@@ -267,6 +303,27 @@ class TestDefaultContextLength(CustomTestCase):
             worst_input = (window + 1) * MAX_PAGE_PROMPT_TOKENS + 64
             self.assertLessEqual(ask + worst_input, context, window)
             self.assertGreaterEqual(ask, window * 8000, window)
+
+
+class TestNemotronLabsDiffusionConfig(CustomTestCase):
+    def test_native_config_does_not_execute_checkpoint_code(self):
+        with TemporaryDirectory() as directory:
+            payload = {
+                "model_type": "nemotron_labs_diffusion",
+                "architectures": ["NemotronLabsDiffusionModel"],
+                "auto_map": {"AutoConfig": "not_installed.Config"},
+                "rope_scaling": {
+                    "type": "yarn",
+                    "factor": 16,
+                    "original_max_position_embeddings": 16384,
+                },
+            }
+            with open(os.path.join(directory, "config.json"), "w") as f:
+                json.dump(payload, f)
+            config = get_config(directory, trust_remote_code=False)
+            self.assertIsInstance(config, NemotronLabsDiffusionConfig)
+            self.assertEqual(config.rope_parameters["rope_type"], "yarn")
+            self.assertNotIn("type", config.rope_parameters)
 
 
 if __name__ == "__main__":

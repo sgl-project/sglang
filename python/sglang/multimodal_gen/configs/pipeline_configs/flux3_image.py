@@ -16,17 +16,17 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MissingSidePolicy,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines.flux3_image_package import (
         Flux3ImagePackage,
     )
-
-logger = init_logger(__name__)
 
 _IMAGE_MODES = frozenset({"t2i", "i2i"})
 
@@ -60,6 +60,32 @@ def is_flux3_image_package(model_path: str) -> bool:
     )
 
 
+# LoRA key renames onto the native DiT modules. Adapters come with BFL/ostris
+# ``dit.`` or diffusers ``transformer.`` prefixes; diffusers and SimpleTuner
+# save ``Flux3Transformer2DModel`` module names, the inverse of diffusers'
+# ``convert_flux3_transformer_checkpoint_to_diffusers``. The norm_out lora_B
+# row swap ([scale, shift] -> [shift, scale]) happens in the LoRA loader.
+FLUX3_LORA_PARAM_NAMES_MAPPING = {
+    r"^dit\.": "",
+    r"^transformer\.": "",
+    r"^mode_blocks\.": "content_mode_blocks.",
+    r"^single_transformer_blocks\.": "single_blocks.",
+    r"^(.*)\.attn\.to_(q|k|v)\.": r"\1.\2_proj.",
+    r"^(.*)\.attn\.to_out\.0\.": r"\1.attn_out.",
+    r"^(.*)\.ff\.linear_in\.": r"\1.mlp_in.",
+    r"^(.*)\.ff\.linear_out\.": r"\1.mlp_out.",
+    r"^((?:early|single)_stream_modulations\.[^.]+)\.linear\.": r"\1.lin.",
+    r"^x_embedders\.": "emb_in.",
+    r"^context_embedder\.": "txt_in.",
+    r"^timestep_embedder\.linear_1\.": "time_in.in_layer.",
+    r"^timestep_embedder\.linear_2\.": "time_in.out_layer.",
+    r"^target_timestep_embedder\.linear_1\.": "ref_time_in.in_layer.",
+    r"^target_timestep_embedder\.linear_2\.": "ref_time_in.out_layer.",
+    r"^proj_out\.": "final_layer.image.linear.",
+    r"^norm_out\.linear\.": "final_layer.image.adaLN_modulation.1.",
+}
+
+
 def flux3_image_dit_config(**arch_overrides: Any) -> Flux3DiTConfig:
     """The FLUX 3 DiT config with image streams (defaults: FLUX.3 Image Klein)."""
     arch = {
@@ -69,8 +95,7 @@ def flux3_image_dit_config(**arch_overrides: Any) -> Flux3DiTConfig:
         "vec_in_dim": None,
         # Empty: the native DiT owns its packed-QKV checkpoint mapping.
         "param_names_mapping": {},
-        # Adapter key prefixes: BFL/ostris ``dit.`` and diffusers ``transformer.``.
-        "lora_param_names_mapping": {r"^dit\.": "", r"^transformer\.": ""},
+        "lora_param_names_mapping": dict(FLUX3_LORA_PARAM_NAMES_MAPPING),
         **arch_overrides,
     }
     return Flux3DiTConfig(arch_config=Flux3ArchConfig(**arch))
@@ -83,6 +108,8 @@ class Flux3ImageSamplingParams(SamplingParams):
     data_type: DataType = DataType.IMAGE
     _default_height = 1024
     _default_width = 1024
+    _request_size_model_name = "FLUX.3"
+    _request_size_missing_side = MissingSidePolicy.PER_SIDE
 
     # The reference CFG pairs the prompt with an empty negative prompt.
     negative_prompt: str = ""
@@ -113,31 +140,12 @@ class Flux3ImageSamplingParams(SamplingParams):
             # is synthesized under breakable CUDA graphs) it warms the t2i path.
             req.image_path = None
             self.flux3_mode = "t2i"
-        # Warmup overwrites the dimensions after _adjust has run.
-        self._align_resolution(server_args.pipeline_config)
+        super().prepare_synthetic_warmup_request_for_queue(req, server_args)
 
-    def _adjust_visual_fields(self, server_args: Any, pipeline_config: Any) -> None:
-        super()._adjust_visual_fields(server_args, pipeline_config)
-        self._align_resolution(pipeline_config)
-
-    def _align_resolution(self, pipeline_config: Any) -> None:
+    def _request_size_multiple(self, pipeline_config: Any) -> int | None:
         if not isinstance(pipeline_config, Flux3ImagePipelineConfig):
-            return
-        m = _FLUX3_SIZE_MULTIPLE
-        requested_size = (self.width, self.height)
-        if self.width is not None and self.width > 0:
-            self.width = max(m, self.width // m * m)
-        if self.height is not None and self.height > 0:
-            self.height = max(m, self.height // m * m)
-        if (self.width, self.height) != requested_size:
-            logger.warning(
-                "FLUX.3 requires dimensions divisible by %s; adjusted requested "
-                "resolution from %sx%s to %sx%s",
-                m,
-                *requested_size,
-                self.width,
-                self.height,
-            )
+            return None
+        return _FLUX3_SIZE_MULTIPLE
 
     def _adjust(self, server_args: Any) -> None:
         package = server_args.pipeline_config.flux3_package
