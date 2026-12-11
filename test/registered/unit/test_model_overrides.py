@@ -1594,6 +1594,13 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )["mamba_radix_cache_strategy"],
                 "extra_buffer",
             )
+            # LFM2-MoE keeps the same (kernel_size-1)-token conv cache as LFM3
+            self.assertEqual(
+                _mamba_radix_cache_resolution(
+                    _view(SimpleNamespace(architectures=["Lfm2MoeForCausalLM"]))
+                )["mamba_radix_cache_strategy"],
+                "extra_buffer",
+            )
 
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(
