@@ -138,8 +138,7 @@ void dispatch_paged_decode_kernels(
   uint32_t num_sg = 4u;
   bool sinks_flag = has_sinks;
   const std::string p1_kname = "paged_decode_attn_2pass_part1_" + variant_infix + suffix;
-  auto* p1_pipe =
-      d.get_kernel(p1_kname, lib, make_hash(p1_kname, num_sg, sinks_flag), make_consts(num_sg, sinks_flag));
+  auto* p1_pipe = d.get_kernel(p1_kname, lib, make_hash(p1_kname, num_sg, sinks_flag), make_consts(num_sg, sinks_flag));
   if (!p1_pipe) {
     throw std::runtime_error("paged_decode_attn: failed to resolve 2-pass part1 kernel: " + p1_kname);
   }
@@ -529,8 +528,7 @@ void validate_common_inputs(
     int head_dim,
     int num_qo_heads,
     int num_kv_heads) {
-  validate_q_table_seq_sinks(
-      q, page_table, seq_lens, sinks, head_dim, num_qo_heads, num_kv_heads, "paged_decode_attn");
+  validate_q_table_seq_sinks(q, page_table, seq_lens, sinks, head_dim, num_qo_heads, num_kv_heads, "paged_decode_attn");
   if (k_pool.ndim() != 3 || v_pool.ndim() != 3) {
     throw std::runtime_error("paged_decode_attn: k_pool, v_pool must be 3-D");
   }
