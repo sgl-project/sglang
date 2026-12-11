@@ -53,11 +53,18 @@ def mm_fp8_supported(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def mm_fp8(
-    a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor, b_scale: torch.Tensor
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor | None = None,
+    config=None,
 ) -> torch.Tensor:
     """BF16 ``(a @ b.T) * a_scale[:, None] * b_scale[None, :]`` for E4M3 ``a [M, K]`` / ``b [N, K]`` and FP32 scales of
     M / N elements (any shape that views as 1-D), FP32 accumulation: the contract of aiter's ``gemm_a8w8`` CK kernels.
-    The caller checks ``mm_fp8_supported``."""
+    ``out``: a BF16 ``[M, N]`` destination with unit column stride (e.g. a row block of a larger output). ``config``:
+    a ``tlx_mm_fp8.Config`` tile for the single-launch simple kernel instead of the kernel's own route (a caller's
+    measured table for shapes the route does not serve well). The caller checks ``mm_fp8_supported``."""
     from sglang.kernels.jit.utils.tlx_runtime import (
         add_missing_hip_options,
         add_missing_triton_knobs,
@@ -68,4 +75,6 @@ def mm_fp8(
     add_missing_triton_knobs()
     add_missing_hip_options()
     inline_intra_wave_pipeline_stages()
-    return _mm_fp8(a, a_scale.reshape(-1).float(), b, b_scale.reshape(-1).float())
+    return _mm_fp8(
+        a, a_scale.reshape(-1).float(), b, b_scale.reshape(-1).float(), out, config
+    )

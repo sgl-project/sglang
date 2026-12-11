@@ -61,9 +61,30 @@ PRESHUFFLE_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int, int, int]] =
 }
 _preshuffle_gemm_a8 = None
 _USE_TLX = envs.SGLANG_USE_TLX_FP8_PREFILL_GEMM.get()
-# Rows from which tlx.ops.mm_fp8 beats CK, MI355X under uTLX (tlx_ports/ck/test_mm_fp8.py, CUDA-graph timed): at the
-# 2048-row TP8 shards 0.62-0.86x of CK on QKV / O / pooler / unpooler, at 444 rows 0.92-1.13x.
+# Rows from which tlx.ops.mm_fp8's own route beats CK, MI355X under uTLX (tlx_ports/ck/test_mm_fp8.py, CUDA-graph
+# timed): at the 2048-row TP8 shards 0.62-0.86x of CK on QKV / O / pooler / unpooler.
 TLX_MIN_ROWS = 1024
+# Below TLX_MIN_ROWS, per (N, K): (last row count, simple-kernel tile (block_m, block_n, block_k, warps, stages) or
+# None for the kernel's own route). Only the gathered Ulysses QKV / O weights reach the FP8 GEMM below 2048 rows
+# (_MIN_ROWS), e.g. the last prefill chunk's tail. CUDA-graph timed against CK on MI355X at 129..1023 rows
+# (tlx_ports/ck/sweep_all.py, then through this dispatch at 44 row counts): 0.65-0.99x of CK on QKV, 0.73-0.98x
+# on O, 0.87x summed.
+_TLX_SMALL_M = {
+    (18432, 8192): (
+        (192, (64, 256, 128, 8, 3)),
+        (511, (128, 128, 128, 4, 2)),
+        (512, None),
+        (767, (128, 128, 128, 4, 2)),
+        (1023, None),
+    ),
+    (8192, 8192): (
+        (255, (64, 64, 256, 8, 2)),
+        (383, (128, 64, 128, 8, 3)),
+        (575, (128, 128, 128, 8, 3)),
+        (767, None),
+        (1023, (128, 256, 128, 8, 3)),
+    ),
+}
 
 
 @triton.jit
@@ -214,7 +235,7 @@ def fp8_prefill_gemm(
     A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch, into ``out`` (a row block of a
     preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's row-wise FP8 GEMM where
     ``on_hipblaslt``, else aiter's CK a8w8 GEMM, or in its place under ``SGLANG_USE_TLX_FP8_PREFILL_GEMM`` the vendored
-    ``tlx.ops.mm_fp8`` (same contract) from ``TLX_MIN_ROWS`` rows when it takes the operands."""
+    ``tlx.ops.mm_fp8`` (same contract) where ``_tlx_route`` sends the operands."""
     if len(fp8_weight) == 3:
         wq, ws, (tile_m, tile_n, tile_k, async_copy, waves_per_eu, lds_stage) = (
             fp8_weight
@@ -244,11 +265,10 @@ def fp8_prefill_gemm(
         return torch._scaled_mm(
             xq, wq.t(), xs.view(-1, 1), ws.view(1, -1), out_dtype=torch.bfloat16
         )
-    if _USE_TLX and xq.shape[0] >= TLX_MIN_ROWS:
-        from sglang.kernels.ops.gemm.tlx import mm_fp8, mm_fp8_supported
+    if (tlx := _tlx_route(xq, wq)) is not None:
+        from sglang.kernels.ops.gemm.tlx import mm_fp8
 
-        if mm_fp8_supported(xq, wq):
-            return mm_fp8(xq, xs, wq, ws)
+        return mm_fp8(xq, xs, wq, ws, config=tlx[1])
     return _gemm()(
         xq, wq, xs.view(-1, 1), ws.view(-1, 1), bias=None, dtype=torch.bfloat16
     )
@@ -258,7 +278,7 @@ def fp8_prefill_gemm_into(
     out: torch.Tensor, xq, xs, fp8_weight, hipblaslt: bool = False
 ) -> None:
     """``fp8_prefill_gemm`` written into ``out``, a row block of a preallocated output (CK runs without split-K: no
-    tuned config for these shapes)."""
+    tuned config for these shapes; ``tlx.ops.mm_fp8`` in its place where ``_tlx_route`` sends the operands)."""
     if len(fp8_weight) == 3:
         fp8_prefill_gemm(xq, xs, fp8_weight, out=out)
         return
@@ -272,6 +292,11 @@ def fp8_prefill_gemm_into(
             out_dtype=torch.bfloat16,
             out=out,
         )
+        return
+    if (tlx := _tlx_route(xq, wq)) is not None:
+        from sglang.kernels.ops.gemm.tlx import mm_fp8
+
+        mm_fp8(xq, xs, wq, ws, out, config=tlx[1])
         return
     from aiter import gemm_a8w8_ck
 
@@ -293,3 +318,26 @@ def warm_hipblaslt_widths(fp8_weights) -> None:
                 xq = torch.zeros((m, k), device=weight[0].device, dtype=F8)
                 xs = torch.ones(m, device=xq.device, dtype=torch.float32)
                 fp8_prefill_gemm(xq, xs, weight, hipblaslt=True)
+
+
+def _tlx_route(xq: torch.Tensor, wq: torch.Tensor):
+    """``(True, tile or None)`` when ``SGLANG_USE_TLX_FP8_PREFILL_GEMM`` sends these operands to tlx.ops.mm_fp8 (its
+    own route from TLX_MIN_ROWS, else a measured _TLX_SMALL_M tile), else None (CK)."""
+    if not _USE_TLX:
+        return None
+    from sglang.kernels.ops.gemm.tlx import mm_fp8_supported
+
+    if not mm_fp8_supported(xq, wq):
+        return None
+    m = xq.shape[0]
+    if m >= TLX_MIN_ROWS:
+        return True, None
+    table = _TLX_SMALL_M.get(tuple(wq.shape))
+    if table is None:
+        return None
+    tile = next(t for last, t in table if m <= last)
+    if tile is None:
+        return True, None
+    from sglang.kernels.ops.gemm.tlx_mm_fp8 import Config
+
+    return True, Config(*tile, 1)
