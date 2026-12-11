@@ -588,26 +588,113 @@ class _DeferringFrameGroupEncoder(_FrameGroupEncoder):
         return super().get_video_feature(items)
 
 
-def test_video_deferred_to_the_encoding_rank_keeps_one_path_across_chunks():
+def _make_deferred_video():
+    video = _make_video()
+    # A deferred item arrives hashed; its proxy cannot be hashed.
+    video.set_pad_value()
+    video.feature = _DeferredFeature(video.feature)
+    video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+    return video
+
+
+@pytest.fixture
+def reconstructions(monkeypatch):
+    """Copies of a deferred feature made by `MultimodalDataItem.reconstruct`."""
+    copies = []
+
+    def reconstruct(item, target_device, ipc_consumer_count=1):
+        if isinstance(item.feature, _DeferredFeature):
+            copies.append(target_device)
+            item.feature = item.feature.tensor
+
+    monkeypatch.setattr(MultimodalDataItem, "reconstruct", reconstruct)
+    # The copy targets the current GPU, which a CPU-only run does not have.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return copies
+
+
+def _several_ranks():
+    return get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2)
+
+
+def _chunked_prefill_size(tokens):
+    override = get_context().override_server_args(
+        tp_size=1, chunked_prefill_size=tokens
+    )
+    override.install()
+    return override
+
+
+def test_video_deferred_to_one_of_several_ranks_keeps_one_path_across_chunks(
+    reconstructions,
+):
     """A deferred feature is a proxy in chunk 1 and a tensor after it, on one rank
     only; the split must not follow it, or ranks and chunks disagree."""
     mm_schedule.init_mm_embedding_cache(0)
     encoder = _DeferringFrameGroupEncoder()
     video = _make_video()
     expected = [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS]
-    # A deferred item arrives hashed; its proxy cannot be hashed.
-    video.set_pad_value()
-    video.feature = _DeferredFeature(video.feature)
-    video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
-    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
-        outs = _run_video_chunks(encoder, video)
+    video = _make_deferred_video()
+    override = _chunked_prefill_size(8)
+    try:
+        with (
+            _several_ranks(),
+            mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        ):
+            outs = _run_video_chunks(encoder, video)
+    finally:
+        override.restore()
 
     _assert_chunks_equal(outs, expected)
     # Uncached, every chunk encodes the whole video; none of them splits it.
     assert encoder.call_rows == [GROUPS * GROUP_ROWS] * len(VIDEO_CHUNKS)
+    assert reconstructions == []
 
 
-def test_split_and_packs_do_not_depend_on_whether_a_feature_is_materialized():
+def test_single_gpu_copies_a_deferred_video_longer_than_a_chunk_once_to_split_it(
+    reconstructions,
+):
+    """On one GPU a deferred video that spans chunks was encoded whole for every
+    chunk; it is copied once, at its first chunk, and encoded by frame group."""
+    mm_schedule.init_mm_embedding_cache(0)
+    encoder = _DeferringFrameGroupEncoder()
+    video = _make_video()
+    expected = [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS]
+    video = _make_deferred_video()
+    override = _chunked_prefill_size(8)
+    try:
+        outs = _run_video_chunks(encoder, video)
+    finally:
+        override.restore()
+
+    _assert_chunks_equal(outs, expected)
+    assert len(reconstructions) == 1
+    assert max(encoder.call_rows) <= 3 * GROUP_ROWS
+    assert sum(encoder.call_rows) <= (GROUPS + len(VIDEO_CHUNKS) - 1) * GROUP_ROWS
+
+
+def test_deferred_video_that_fits_in_one_chunk_is_not_copied_early(reconstructions):
+    """A video that fits in one chunk is encoded once by the whole-video path; it is
+    not copied ahead of it, even below a lowered split threshold."""
+    mm_schedule.init_mm_embedding_cache(0)
+    video = _make_deferred_video()
+    override = _chunked_prefill_size(VIDEO_LEN)
+    try:
+        with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+            split = mm_schedule._split_long_videos(
+                _FrameGroupEncoder().get_video_feature, [video], _CPU
+            )
+    finally:
+        override.restore()
+
+    assert split == [video]
+    assert isinstance(video.feature, _DeferredFeature)
+    assert reconstructions == []
+
+
+def test_split_and_packs_do_not_depend_on_whether_a_feature_is_materialized(
+    reconstructions,
+):
     """Ranks hold the same items with features materialized on some only; any
     difference in calls would desynchronize the encoder's collectives."""
     mm_schedule.init_mm_embedding_cache(0)
@@ -641,13 +728,14 @@ def test_split_and_packs_do_not_depend_on_whether_a_feature_is_materialized():
             return [torch.zeros(GROUP_TOKENS, HIDDEN) for _ in items]
 
         with (
+            _several_ranks(),
             mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
             mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(
                 2 * GROUP_ROWS
             ),
         ):
             split = mm_schedule._split_long_videos(
-                _FrameGroupEncoder().get_video_feature, [video]
+                _FrameGroupEncoder().get_video_feature, [video], _CPU
             )
             mm_schedule._encode_items_in_packs(
                 encode, images, [GROUP_TOKENS] * len(images), torch.device("cpu")
@@ -679,7 +767,7 @@ def test_uneven_frame_group_spans_keep_the_whole_video():
     video = _make_video()
     start, end = video.offsets[-1]
     video.offsets[-1] = (start, end + 1)
-    assert mm_schedule._video_frame_groups(video) is None
+    assert mm_schedule._video_frame_groups(video, _CPU) is None
 
 
 if __name__ == "__main__":

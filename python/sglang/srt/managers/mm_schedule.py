@@ -16,7 +16,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
 
@@ -403,20 +403,40 @@ def _video_split_min_tokens() -> Optional[int]:
     return min_tokens if min_tokens is not None and min_tokens > 0 else None
 
 
-def _video_frame_groups(item: MultimodalDataItem) -> Optional[List[MultimodalDataItem]]:
+def _copies_deferred_video_to_split(item: MultimodalDataItem) -> bool:
+    """Whether a video whose transport proxy is reconstructed lazily may be copied
+    here, at the first chunk that touches its request, to split it.
+
+    Only on a single GPU, where the whole-video path copies it at that chunk too;
+    and only for a video too long for one chunk, which that path encodes again for
+    every later chunk.
+    """
+    chunk_tokens = get_schedule().chunked_prefill_size
+    tokens = sum(end - start + 1 for start, end in item.offsets)
+    return (
+        get_parallel().tp_size == 1
+        and chunk_tokens is not None
+        and 0 < chunk_tokens < tokens
+    )
+
+
+def _video_frame_groups(
+    item: MultimodalDataItem, device: torch.device
+) -> Optional[List[MultimodalDataItem]]:
     """One single-span item per temporal patch, as views of the video's patch rows.
 
     Decided from metadata only, so every rank and every chunk of a request agree.
     """
+    deferred = item.model_specific_data.get(
+        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
+    )
     if (
         not item.is_video()
         or len(item.offsets) < 2
         or item.precomputed_embeddings is not None
-        # Its feature stays a transport proxy until the encoding rank takes it, on
-        # that rank only; splitting it could differ between ranks and between chunks.
-        or item.model_specific_data.get(
-            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
-        )
+        # Elsewhere its feature stays a transport proxy until the encoding rank takes
+        # it, on that rank only; splitting it could differ between ranks and chunks.
+        or (deferred and not _copies_deferred_video_to_split(item))
     ):
         return None
     grid = item.model_specific_data.get("video_grid_thw")
@@ -427,6 +447,10 @@ def _video_frame_groups(item: MultimodalDataItem) -> Optional[List[MultimodalDat
     span_tokens = {end - start + 1 for start, end in item.offsets}
     if t != len(item.offsets) or len(span_tokens) != 1 or rows % span_tokens.pop():
         return None
+    if deferred:
+        item.reconstruct(
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
     feature = item.feature
     # Any other transport proxy was reconstructed on receipt, on every rank.
     assert isinstance(feature, torch.Tensor), type(feature)
@@ -448,7 +472,9 @@ def _video_frame_groups(item: MultimodalDataItem) -> Optional[List[MultimodalDat
 
 
 def _split_long_videos(
-    data_embedding_func: DataEmbeddingFunc, items: List[MultimodalDataItem]
+    data_embedding_func: DataEmbeddingFunc,
+    items: List[MultimodalDataItem],
+    device: torch.device,
 ) -> List[MultimodalDataItem]:
     """Videos the whole-video path would encode again for every chunk become frame
     groups, so a chunk encodes only its own; any other item is kept as it is."""
@@ -469,7 +495,7 @@ def _split_long_videos(
                 tokens > min_tokens
                 and tokens * bytes_per_token > embedding_cache.max_size
             ):
-                groups = _video_frame_groups(item)
+                groups = _video_frame_groups(item, device)
         split_items.extend([item] if groups is None else groups)
     return split_items
 
@@ -757,7 +783,7 @@ def _get_chunked_prefill_embedding(
             continue
 
         embedding_items_per_req = _split_long_videos(
-            data_embedding_func, embedding_items_per_req
+            data_embedding_func, embedding_items_per_req, device
         )
         req_info = PerImageRequestInfo(
             req_idx=i,
