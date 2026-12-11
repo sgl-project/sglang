@@ -149,7 +149,11 @@ def pool_at_positions(
         indices_tensor = per_request_indices[req_idx]
         n = len(indices_tensor)
         if n > 0:
-            all_index_tensors.append(indices_tensor + offset)
+            # A negative position counts from the end of the request's sequence.
+            positions = torch.where(
+                indices_tensor < 0, indices_tensor + req_seq_len, indices_tensor
+            )
+            all_index_tensors.append(positions + offset)
         counts.append(n)
         offset += req_seq_len
 
@@ -264,9 +268,19 @@ class Pooler(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> EmbeddingPoolerOutput:
-        pooled_data = pool_hidden_states(
-            self.pooling_type, hidden_states, forward_batch
-        )
+        if forward_batch.token_indices_to_pool is not None:
+            # Read out AT the requested positions instead of the pooling type's row.
+            rows = pool_at_positions(
+                hidden_states,
+                forward_batch.token_indices_to_pool,
+                forward_batch,
+                hidden_states.device,
+            )
+            pooled_data = torch.cat(rows)
+        else:
+            pooled_data = pool_hidden_states(
+                self.pooling_type, hidden_states, forward_batch
+            )
 
         if forward_batch.dimensions is not None:
             all_same_dimensions = len(set(forward_batch.dimensions)) == 1

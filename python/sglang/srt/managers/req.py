@@ -1710,6 +1710,7 @@ class Req(ReqDllmMixin):
         self.origin_input_ids = array(
             "q", [0]
         )  # set it to one token to skip the long prefill
+        self.token_indices_to_pool = None  # they indexed the dropped prompt
         # The boundary indexed the dropped prompt, so the one-token stub runs
         # causally under the caller key.
         if self.bidir_prefix_len >= 0:

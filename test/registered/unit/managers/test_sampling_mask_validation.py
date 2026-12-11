@@ -79,11 +79,19 @@ class TestSamplingMaskValidation(CustomTestCase):
                         self.manager._validate_one_request(req, req.input_ids)
 
     def test_token_indices_to_pool_must_be_prompt_positions(self):
+        readout = get_context().override_server_args(
+            enable_custom_logit_processor=True,
+            disable_radix_cache=True,
+            chunked_prefill_size=-1,
+        )
+        readout.install()
+        self.addCleanup(readout.restore)
         prompt_only = {"max_new_tokens": 0}
         for indices, sampling_params, accepted in (
             ([0, 2], prompt_only, True),
             ([], prompt_only, False),
             ([3], prompt_only, False),
+            ([-1], prompt_only, False),
             ([0], {}, False),
         ):
             with self.subTest(indices=indices, sampling_params=sampling_params):

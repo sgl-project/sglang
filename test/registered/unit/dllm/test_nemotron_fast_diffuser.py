@@ -1093,14 +1093,17 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         TokenizerManager._validate_token_indices_to_pool(
                             None, tok_obj, [1, 2, 3]
                         )
-                    for null_sp in (
-                        {"id": None},
-                        {"id": None, "rid": None},
+                    with get_context().override_server_args(
+                        disable_radix_cache=True, chunked_prefill_size=-1
                     ):
-                        tok_obj.session_params = null_sp
-                        TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
-                        )
+                        for null_sp in (
+                            {"id": None},
+                            {"id": None, "rid": None},
+                        ):
+                            tok_obj.session_params = null_sp
+                            TokenizerManager._validate_token_indices_to_pool(
+                                None, tok_obj, [1, 2, 3]
+                            )
                 else:
                     TokenizerManager._validate_token_indices_to_pool(
                         None, tok_obj, [1, 2, 3]

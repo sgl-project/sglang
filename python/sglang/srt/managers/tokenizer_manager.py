@@ -68,6 +68,7 @@ from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
     is_minimax_sparse,
+    is_score_and_pool_model,
 )
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -2285,20 +2286,55 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # would ignore them.
         if obj.sampling_params.get("max_new_tokens") != 0:
             raise ValueError("token_indices_to_pool requires max_new_tokens=0.")
+        # The positions are full-prompt coordinates, but the pooler counts them
+        # from the tokens one forward step computes, as in score extraction.
+        if not get_memory().disable_radix_cache:
+            raise ValueError(
+                "token_indices_to_pool requires --disable-radix-cache because "
+                "pooling positions are relative to the full prompt."
+            )
+        if get_schedule().chunked_prefill_size != -1:
+            raise ValueError(
+                "token_indices_to_pool requires --chunked-prefill-size -1 "
+                "because all pooling positions must be processed in one prefill."
+            )
+        if get_serving().allow_auto_truncate:
+            raise ValueError(
+                "token_indices_to_pool is not supported with --allow-auto-truncate: "
+                "pooling positions index the full prompt, and truncating it would "
+                "move them."
+            )
+        if isinstance(obj, EmbeddingReqInput) and obj.embedding_truncate in (
+            "END",
+            "START",
+        ):
+            raise ValueError(
+                "token_indices_to_pool is not supported with embedding_truncate "
+                "END or START: pooling positions index the full prompt, and "
+                "truncating it would move them."
+            )
         if input_ids is not None:
             seq_len = len(input_ids)
         elif obj.input_embeds is not None:
             seq_len = len(obj.input_embeds)
         else:
             return
+        # Only the pooler resolves negative positions; Pooler.forward reads one row.
+        embedding = isinstance(obj, EmbeddingReqInput)
+        lowest = -seq_len if embedding else 0
+        one_row = embedding and not is_score_and_pool_model(
+            self.model_config.hf_config.architectures or []
+        )
         if (
             not isinstance(indices, list)
             or not indices
-            or any(type(i) is not int or not 0 <= i < seq_len for i in indices)
+            or (one_row and len(indices) > 1)
+            or any(type(i) is not int or not lowest <= i < seq_len for i in indices)
         ):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
-                f"positions in [0, {seq_len}), got {indices!r}."
+                f"positions in [{lowest}, {seq_len}), one per embedding request unless "
+                f"the model pools per position, got {indices!r}."
             )
 
     def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:
