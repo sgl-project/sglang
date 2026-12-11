@@ -1442,6 +1442,9 @@ class Envs:
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
     # ROCm: SiluAndMul runs the Triton kernel (kernels/ops/activation/silu_and_mul_triton.py) instead of sgl-kernel's.
     SGLANG_USE_TRITON_SILU_AND_MUL = EnvBool(False)
+    # ROCm (aiter): RMSNorm with a residual add runs kernels/ops/layernorm/add_rmsnorm_triton.py instead of aiter's
+    # rmsnorm2d_fwd_with_add (same rounding points; the sum of squares runs in another order).
+    SGLANG_USE_TRITON_ADD_RMSNORM = EnvBool(False)
     # Unified KV wired the fused qk-norm-rope kernel to decode only, so MTP
     # target-verify kept running the norm+RoPE as separate kernels. Set to 0 to
     # go back to the unfused chain on the verify path.

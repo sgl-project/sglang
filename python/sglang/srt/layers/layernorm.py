@@ -55,6 +55,8 @@ _is_npu = is_npu()
 _is_mlu = is_mlu()
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+# ROCm: the residual-add RMSNorm runs the Triton kernel instead of aiter's rmsnorm2d_fwd_with_add.
+_TRITON_ADD_RMSNORM = _use_aiter and envs.SGLANG_USE_TRITON_ADD_RMSNORM.get()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _flashinfer_layernorm_available = False
@@ -115,6 +117,11 @@ if _use_aiter:
     from aiter import layernorm2d_fwd as layer_norm
     from aiter import rmsnorm2d_fwd as rms_norm
     from aiter import rmsnorm2d_fwd_with_add as fused_add_rms_norm
+
+    from sglang.kernels.ops.layernorm.add_rmsnorm_triton import (
+        add_rmsnorm_triton,
+        add_rmsnorm_triton_supported,
+    )
 
     _has_aiter_layer_norm = True  # aiter provides the layer_norm functions
     _has_vllm_rms_norm = True  # aiter provides the rms_norm functions
@@ -868,14 +875,24 @@ class RMSNorm(BaseFusedOp):
             output = torch.empty_like(x)
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            fused_add_rms_norm(
-                output,
-                x,
-                residual,
-                residual_out,
-                self.weight.data,
-                self.variance_epsilon,
-            )
+            if _TRITON_ADD_RMSNORM and add_rmsnorm_triton_supported(x):
+                add_rmsnorm_triton(
+                    output,
+                    x,
+                    residual,
+                    residual_out,
+                    self.weight.data,
+                    self.variance_epsilon,
+                )
+            else:
+                fused_add_rms_norm(
+                    output,
+                    x,
+                    residual,
+                    residual_out,
+                    self.weight.data,
+                    self.variance_epsilon,
+                )
             if needs_reshape:
                 return output.reshape(original_shape), residual_out.reshape(
                     residual_shape

@@ -21,6 +21,7 @@ for _mod, _fn in (
     register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_op("layernorm.add_rmsnorm_triton", KernelBackend.TRITON)
 for _fn in (
     "fused_dual_residual_rmsnorm",
     "fused_rmsnorm",
