@@ -323,13 +323,25 @@ def _init_parallel_groups(
     parallel = get_parallel()
     tp_size, pp_size = parallel.tp_size, parallel.pp_size
     tp_rank, pp_rank = parallel.tp_rank, parallel.pp_rank
-    is_ep_joiner = get_exec().moe.is_ep_joiner
-    is_scale_joiner = get_exec().moe.is_ep_scale_joiner
+    moe = get_exec().moe
+    is_ep_joiner = moe.is_ep_joiner
+    is_scale_joiner = moe.is_ep_scale_joiner
     rank_offset = parallel.ep_join_rank_offset if is_scale_joiner else 0
     world_size = (
         rank_offset + tp_size * pp_size if is_scale_joiner else tp_size * pp_size
     )
     rank = rank_offset + tp_size * pp_rank + tp_rank
+
+    # NCCL2 eagerly allocates RCCL communicators. A static single-rank world
+    # can defer those allocations while keeping device collectives available.
+    if (
+        backend == "nccl"
+        and world_size == 1
+        and moe.elastic_ep_backend is None
+        and current_platform.is_rocm()
+        and dist.is_backend_available("nccl-legacy")
+    ):
+        backend = "nccl-legacy"
 
     init_distributed_environment(
         backend=backend,
@@ -338,7 +350,7 @@ def _init_parallel_groups(
         local_rank=gpu_id,
         distributed_init_method=dist_init_method,
         timeout=get_parallel().dist_timeout,
-        moe_a2a_backend=get_exec().moe.moe_a2a_backend,
+        moe_a2a_backend=moe.moe_a2a_backend,
         recovered_rank=is_ep_joiner,
         max_world_size=get_parallel().max_ep_size,
     )
