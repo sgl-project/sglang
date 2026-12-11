@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.pd_disaggregation_hook import (
     _validate_deferred_decode_allocation,
 )
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
@@ -37,7 +38,6 @@ from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import (
-    StateType,
     TransferBackend,
     poll_and_all_reduce_prefill_pp_sections,
 )
