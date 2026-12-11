@@ -1,16 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""StableDiffusion3 Transformer model implementation.
-
-NOTE: This initial implementation uses diffusers' JointTransformerBlock directly.
-A native SGLang attention implementation is needed for FlashAttention, TP/SP,
-quantization, and LoRA support.
-"""
+"""StableDiffusion3 Transformer model implementation."""
 
 from typing import Any
 
 import torch
 import torch.nn as nn
 from diffusers.models.attention import JointTransformerBlock
+from diffusers.models.attention_processor import Attention, JointAttnProcessor2_0
 from diffusers.models.embeddings import CombinedTimestepTextProjEmbeddings, PatchEmbed
 from diffusers.models.normalization import AdaLayerNormContinuous
 
@@ -22,9 +18,117 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+class SD3AscendAttentionProcessor:
+    """Use Ascend fused attention when the inputs are supported by the kernel."""
+
+    def __init__(self, fallback: JointAttnProcessor2_0):
+        self.fallback = fallback
+
+    def __call__(
+        self,
+        attn: Attention,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        dtype = hidden_states.dtype
+        device_type = hidden_states.device.type
+        # Autocast can change the precision of the projections and SDPA.
+        if torch.is_autocast_enabled(device_type) and dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        ):
+            dtype = torch.get_autocast_dtype(device_type)
+        if attention_mask is not None or dtype not in (torch.float16, torch.bfloat16):
+            return self.fallback(
+                attn,
+                hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                attention_mask=attention_mask,
+            )
+
+        image_tokens = hidden_states.shape[1]
+        query = attn.to_q(hidden_states)
+        key = attn.to_k(hidden_states)
+        value = attn.to_v(hidden_states)
+        head_dim = query.shape[-1] // attn.heads
+
+        def normalize(tensor, norm):
+            if norm is not None:
+                tensor = norm(tensor.unflatten(-1, (attn.heads, head_dim))).flatten(-2)
+            return tensor
+
+        query = normalize(query, attn.norm_q)
+        key = normalize(key, attn.norm_k)
+        if encoder_hidden_states is not None:
+            text_query = normalize(
+                attn.add_q_proj(encoder_hidden_states), attn.norm_added_q
+            )
+            text_key = normalize(
+                attn.add_k_proj(encoder_hidden_states), attn.norm_added_k
+            )
+            text_value = attn.add_v_proj(encoder_hidden_states)
+            query = torch.cat((query, text_query), dim=1)
+            key = torch.cat((key, text_key), dim=1)
+            value = torch.cat((value, text_value), dim=1)
+
+        if query.dtype == key.dtype == value.dtype == dtype:
+            import torch_npu
+
+            padded_head_dim = (head_dim + 15) // 16 * 16
+            if padded_head_dim != head_dim:
+                # CANN BSH requires aligned heads. Padding preserves the dot products
+                # when the original head dimension is used for the softmax scale.
+                query, key, value = (
+                    nn.functional.pad(
+                        tensor.unflatten(-1, (attn.heads, head_dim)),
+                        (0, padded_head_dim - head_dim),
+                    ).flatten(-2)
+                    for tensor in (query, key, value)
+                )
+            output, _ = torch_npu.npu_fused_infer_attention_score(
+                query,
+                key,
+                value,
+                input_layout="BSH",
+                num_heads=attn.heads,
+                num_key_value_heads=attn.heads,
+                scale=head_dim**-0.5,
+            )
+            if padded_head_dim != head_dim:
+                output = output.unflatten(-1, (attn.heads, padded_head_dim))[
+                    ..., :head_dim
+                ].flatten(-2)
+        else:
+            # LayerNorm can produce FP32 Q/K under autocast. Let SDPA apply its
+            # own autocast policy and restore the query dtype as Diffusers does.
+            query_heads, key_heads, value_heads = (
+                tensor.unflatten(-1, (attn.heads, head_dim)).transpose(1, 2)
+                for tensor in (query, key, value)
+            )
+            output = nn.functional.scaled_dot_product_attention(
+                query_heads, key_heads, value_heads
+            )
+            output = output.transpose(1, 2).flatten(-2).to(query.dtype)
+
+        if encoder_hidden_states is not None:
+            hidden_states = output[:, :image_tokens]
+            encoder_hidden_states = output[:, image_tokens:]
+            if not attn.context_pre_only:
+                encoder_hidden_states = attn.to_add_out(encoder_hidden_states)
+        else:
+            hidden_states = output
+        hidden_states = attn.to_out[1](attn.to_out[0](hidden_states))
+        if encoder_hidden_states is not None:
+            return hidden_states, encoder_hidden_states
+        return hidden_states
 
 
 class SD3Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -84,6 +188,16 @@ class SD3Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 for i in range(num_layers)
             ]
         )
+        if current_platform.is_npu():
+            logger.info("Enabled Ascend fused inference attention for SD3 FP16/BF16.")
+            for block in self.transformer_blocks:
+                block.attn.set_processor(
+                    SD3AscendAttentionProcessor(block.attn.processor)
+                )
+                if block.attn2 is not None:
+                    block.attn2.set_processor(
+                        SD3AscendAttentionProcessor(block.attn2.processor)
+                    )
 
         self.norm_out = AdaLayerNormContinuous(
             self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6

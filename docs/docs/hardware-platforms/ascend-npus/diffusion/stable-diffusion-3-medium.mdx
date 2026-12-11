@@ -1,0 +1,69 @@
+---
+title: "Stable Diffusion 3 Medium"
+description: "Generate images with the native Stable Diffusion 3 Medium pipeline and fused MMDiT attention on Ascend NPUs."
+---
+
+Use the native SGLang Diffusion pipeline to generate images with Stable Diffusion 3 Medium on an Ascend NPU. The pipeline loads two CLIP text encoders, a T5 encoder, the MMDiT denoiser, and the VAE from a Diffusers checkpoint. On Ascend, MMDiT uses the CANN fused inference attention operator for the joint sequence of image and text tokens.
+
+## Prerequisites
+
+- Use Linux with one visible Ascend NPU and matching driver, CANN, PyTorch, TorchNPU, and `sgl-kernel-npu` packages. End-to-end generation was tested on `Ascend910_9362` with CANN 9.1.0, Python 3.12, PyTorch 2.10.0, and `torch_npu` 2.10.0.post4 using the A3 package from the `sgl-kernel-npu` 2026.11.0.post17 release. The prebuilt A3 wheel needs a host or container with compatible glibc. [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) · [A3 kernel release](https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post17)
+- Use a build of SGLang with the native SD3 Ascend processor and the NPU diffusion dependencies, including Diffusers 0.37.0. The `all_npu` extra in `python/pyproject_npu.toml` includes the diffusion dependencies. [Ascend source installation](/docs/hardware-platforms/ascend-npus/getting-started/installation#method-1-installing-from-source-with-prerequisites)
+- Use the Diffusers copy of the checkpoint with `model_index.json`, all three encoder and tokenizer pairs, the transformer, the scheduler, and the VAE. To download the gated Hugging Face checkpoint, accept the model terms and make a read token available as `HF_TOKEN`. If you already have a complete snapshot, set `MODEL_PATH` to its directory. [Stable Diffusion 3 Medium Diffusers checkpoint](https://huggingface.co/stabilityai/stable-diffusion-3-medium-diffusers)
+
+With CANN active in the shell, check device visibility and the TorchNPU operator binding:
+
+```bash
+npu-smi info
+python - <<'PY'
+import torch
+import torch_npu
+
+assert torch.npu.is_available(), "No Ascend NPU is visible to PyTorch"
+assert callable(torch_npu.npu_fused_infer_attention_score)
+print(torch.__version__, torch_npu.__version__, torch.npu.get_device_name(0))
+PY
+```
+
+## Generate an image
+
+This command uses one NPU and disables weight offload for the text encoders, denoiser, and VAE. Start with a 512 × 512 image and a fixed seed.
+
+```bash
+MODEL_PATH="stabilityai/stable-diffusion-3-medium-diffusers"
+
+sglang generate \
+  --model-path "$MODEL_PATH" \
+  --backend sglang \
+  --num-gpus 1 \
+  --dit-precision bf16 \
+  --dit-cpu-offload false \
+  --dit-layerwise-offload false \
+  --text-encoder-cpu-offload false \
+  --vae-cpu-offload false \
+  --prompt "A red paper lantern hanging above a quiet courtyard at dusk" \
+  --width 512 --height 512 --num-inference-steps 28 \
+  --seed 42 --generator-device cpu \
+  --save-output --output-path ./outputs
+```
+
+The native SD3 pipeline selects the Ascend attention processor automatically. Matching BF16 or FP16 Q/K/V tensors use fused attention, and FP32 requests use the Diffusers attention processor. If normalization produces mixed Q/K/V dtypes under autocast, the processor uses PyTorch SDPA to preserve the original precision behavior. The CPU random number generator produces the initial noise for seed 42. The pipeline saves the image under `./outputs`.
+
+## Best practices
+
+- Start with one request at a time. If you hit a device memory limit, reduce image resolution before trying offload. Offload changes memory residency and adds transfers that can affect request latency.
+- Reuse the loaded pipeline for repeated requests. For timing comparisons, keep the checkpoint revision, seed, prompt, resolution, scheduler settings, and denoising steps fixed. Report model load time and warmed request latency separately.
+- When checking device residency, profile a generation request that executes all three stages. Look for NPU work in text encoding, MMDiT denoising, and VAE decoding, and check the denoising trace for fused attention and repeated host-to-device weight transfers. [Ascend profiling guide](/docs/hardware-platforms/ascend-npus/optimization/profiling)
+
+## Run the regression tests
+
+From the SGLang repository root with the NPU runtime active and a local checkpoint, run:
+
+```bash
+SGLANG_SD3_MODEL_PATH="$MODEL_PATH" python -m pytest \
+  python/sglang/multimodal_gen/test/single_test_file/test_sd3_ascend.py
+```
+
+The model tests check 512 × 512 text-to-image generation and warm request latency at 1024 × 1024 with 28 denoising steps. Both tests disable the conditioning cache so every request executes all three text encoders. Additional NPU tests compare joint, final, and dual attention blocks against Diffusers with LayerNorm and FP16/BF16 autocast. You can set `SGLANG_SD3_MAX_MEDIAN_LATENCY_MS` to enforce a latency budget for your hardware.
+
+For cross-device validation, run `python -m sglang.multimodal_gen.test.scripts.validate_sd3 generate --help`. Choose an empty output directory for each run. The tool publishes `image.png` and `summary.json` together after successful generation and records SHA256 fingerprints of the checkpoint files. Its `compare` command checks checkpoint contents, precision, cache settings, request parameters, and run counts before reporting image similarity and latency ratios. Regenerate older results to include this metadata.
