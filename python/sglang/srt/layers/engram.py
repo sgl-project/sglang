@@ -807,6 +807,12 @@ def _sorted_host_reads(device: int) -> bool:
     return err == driver.CUresult.CUDA_SUCCESS and uses_host_page_tables == 0
 
 
+# Register large host mmap regions in 64 MiB chunks on CUDA so cudaHostRegister
+# does not fail on fragmented or NUMA-constrained hosts. Under CUDA UVA, the
+# single contiguous mmap keeps one contiguous device address range.
+_HOST_REGISTER_CHUNK_BYTES = 64 << 20
+
+
 def _registered_device_ptr(host_ptr: int) -> int:
     """
     Address kernels must use for registered host memory.
@@ -819,6 +825,51 @@ def _registered_device_ptr(host_ptr: int) -> int:
     if err != 0 or not device_ptr.value:
         raise RuntimeError(f"hipHostGetDevicePointer failed: {err}")
     return device_ptr.value
+
+
+def _register_host_memory(
+    host_ptr: int,
+    nbytes: int,
+    *,
+    chunk_bytes: int = _HOST_REGISTER_CHUNK_BYTES,
+) -> int:
+    """Pin host memory for device access and return its base device pointer.
+
+    On CUDA, register in bounded chunks to avoid single-call failures on large
+    tables (e.g. 4-GPU / NUMA-constrained hosts). On HIP, keep a single
+    registration because hipHostGetDevicePointer does not guarantee contiguous
+    device pointers across separate registrations.
+    """
+    if nbytes <= 0:
+        return _registered_device_ptr(host_ptr)
+    cudart = torch.cuda.cudart()
+    if _is_hip or chunk_bytes <= 0 or nbytes <= chunk_bytes:
+        err = cudart.cudaHostRegister(host_ptr, nbytes, 0)
+        if int(err) != 0:
+            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+        return _registered_device_ptr(host_ptr)
+
+    registered_ptrs: list[int] = []
+    offset = 0
+    while offset < nbytes:
+        size = min(chunk_bytes, nbytes - offset)
+        ptr = host_ptr + offset
+        err = cudart.cudaHostRegister(ptr, size, 0)
+        if int(err) != 0:
+            unregister = getattr(cudart, "cudaHostUnregister", None)
+            if unregister is not None:
+                for prev_ptr in reversed(registered_ptrs):
+                    try:
+                        unregister(prev_ptr)
+                    except Exception:
+                        pass
+            raise RuntimeError(
+                f"cudaHostRegister({size} bytes at offset {offset}/{nbytes}) "
+                f"failed: {err}"
+            )
+        registered_ptrs.append(ptr)
+        offset += size
+    return _registered_device_ptr(host_ptr)
 
 
 class _HostTable:
@@ -863,10 +914,7 @@ class _HostTable:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
-        err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
-        if int(err) != 0:
-            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
-        self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
+        self.device_ptr = _register_host_memory(self.bytes.data_ptr(), nbytes)
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
