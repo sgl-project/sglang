@@ -32,6 +32,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
@@ -703,6 +704,17 @@ def _apply_joint_top_k_top_p(
     return probs
 
 
+def _verify_renorm_fns():
+    return (
+        top_k_renorm_prob
+        if top_k_renorm_prob is not None
+        else current_platform.get_eagle_verify_top_k_renorm_fn(),
+        top_p_renorm_prob
+        if top_p_renorm_prob is not None
+        else current_platform.get_eagle_verify_top_p_renorm_fn(),
+    )
+
+
 def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     """The support for eagle_sample's compact top-k branch under
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING, or None for the dense branch: every
@@ -1063,12 +1075,19 @@ def _tree_accept(
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
     else:
+        platform_sampling_fn = None
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
                 sampling_fn = partial(sampling_fn, block_verification=True)
-        else:
+        elif tree_speculative_sampling_target_only is not None:
             sampling_fn = tree_speculative_sampling_target_only
+        else:
+            platform_sampling_fn = (
+                current_platform.get_speculative_target_only_sampling_fn()
+            )
+            sampling_fn = platform_sampling_fn
+        renorm_k, renorm_p = _verify_renorm_fns()
 
         target_probs = sampling_softmax(
             next_token_logits,
@@ -1080,8 +1099,8 @@ def _tree_accept(
             target_probs,
             sampling_info,
             verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
+            renorm_k,
+            renorm_p,
         )
         if sampling_info.facts.need_min_p:
             target_probs = min_p_renorm_prob(
@@ -1094,6 +1113,8 @@ def _tree_accept(
         draft_probs = (
             verify_input.draft_probs
             if use_rejection_sampling
+            else None
+            if platform_sampling_fn is not None
             else torch.zeros_like(target_probs)
         )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
