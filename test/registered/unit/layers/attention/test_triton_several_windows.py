@@ -479,7 +479,7 @@ class TestTritonSeveralWindows(SeveralWindowsCase):
             store_dtype=_DTYPE,
         ).placement
         band = f"window_{draft_window}"
-        self.assertIn(band, placement.new_bands)
+        self.assertEqual(placement.own_bands((FullLifetime(),)), (band,))
         storage = _storage((), fused_draft=placement)
         target = _runner(storage, storage.allocator.get_kvcache(), model_window=None)
         self.assertEqual(target.runner_ids.window_sub_pools, ())

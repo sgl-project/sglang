@@ -35,13 +35,13 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     StateGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -116,7 +116,7 @@ def _draft_window(window):
                 lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+        lifetimes={"draft_swa": WindowLifetime(window=window)},
     )
 
 

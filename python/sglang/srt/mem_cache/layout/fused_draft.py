@@ -510,13 +510,6 @@ class RunnerLanes(msgspec.Struct, frozen=True, kw_only=True):
         return range(start, start + count)
 
 
-class DraftBand(msgspec.Struct, frozen=True, kw_only=True):
-    """A draft lifetime with no matching target band."""
-
-    kind: str
-    window: Optional[int] = None
-
-
 class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
     """Where every draft runner's layers live inside the host sub-pools.
 
@@ -530,10 +523,6 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
     # The declared draft parts, by host; ``regions`` is derived from them.
     parts: Dict[str, DraftPartDecl] = {}
     regions: Dict[str, DraftRegion] = {}
-    new_bands: Dict[str, DraftBand] = {}
-    # Target sub-pools that carry draft lanes under a name other than their
-    # host kind's (a window named by its length), by host kind.
-    hosted: Dict[str, str] = {}
     source: Optional[Tuple[str, Optional[str]]] = None
 
     def __post_init__(self):
@@ -557,35 +546,28 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
         return self.regions.get(host)
 
     def hosts(self) -> Tuple[str, ...]:
-        """The hosts carrying draft lanes: the registered host kinds that
-        carry lanes under their own names, in registry order; then the target
-        sub-pools that carry lanes under another name (`hosted`), in placement
-        order; then the draft's own bands."""
-        return (
-            tuple(h for h in _CANONICAL_HOSTS if h in self.regions)
-            + tuple(h for h in self.hosted if h in self.regions)
-            + tuple(
-                h
-                for h in self.new_bands
-                if h not in _CANONICAL_HOSTS and h in self.regions
-            )
+        """The hosts carrying draft lanes: the canonical sub-pools, in that
+        order; then the others (a window named by its length, or a band of the
+        draft's own), in placement order."""
+        return tuple(h for h in _CANONICAL_HOSTS if h in self.parts) + tuple(
+            h for h in self.parts if h not in _CANONICAL_HOSTS
+        )
+
+    def own_bands(self, target_lifetimes: Sequence[KVLifetime]) -> Tuple[str, ...]:
+        """The hosts whose part no target lifetime retains alike: the plan
+        stores each in a band of the draft's own."""
+        retentions = {lt.retention() for lt in target_lifetimes}
+        return tuple(
+            h for h, p in self.parts.items() if p.lifetime.retention() not in retentions
         )
 
     def lanes_for(self, runner: int, host: str) -> range:
         return self.runners[runner].range_for(host)
 
     @classmethod
-    def from_parts(
-        cls,
-        parts: Mapping[str, DraftPartDecl],
-        *,
-        new_bands: Optional[Mapping[str, DraftBand]] = None,
-        hosted: Optional[Mapping[str, str]] = None,
-        regions: Optional[Mapping[str, DraftRegion]] = None,
-    ) -> "FusedDraftPlacement":
+    def from_parts(cls, parts: Mapping[str, DraftPartDecl]) -> "FusedDraftPlacement":
         """Tile each host's region with the runners' lanes, in runner order.
-        Each region is the one its part occupies, unless ``regions`` gives an
-        equivalent one."""
+        Each region is the one its part occupies."""
         num_runners = {len(part.runner_layers) for part in parts.values()}
         assert len(num_runners) == 1, (
             "every draft part needs one layer tuple per runner; got "
@@ -603,11 +585,7 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             runners=tuple(RunnerLanes(ranges=r) for r in ranges),
             parts=dict(parts),
-            regions={
-                h: (regions or {}).get(h) or _region_for(p) for h, p in parts.items()
-            },
-            new_bands={} if new_bands is None else dict(new_bands),
-            hosted={} if hosted is None else dict(hosted),
+            regions={h: _region_for(p) for h, p in parts.items()},
         )
 
     @classmethod
@@ -616,33 +594,21 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
         *,
         counts: Mapping[str, Sequence[int]],
         regions: Mapping[str, DraftRegion],
-        new_bands: Optional[Mapping[str, DraftBand]] = None,
-        hosted: Optional[Mapping[str, str]] = None,
         lifetimes: Optional[Mapping[str, KVLifetime]] = None,
     ) -> "FusedDraftPlacement":
-        """A placement from each host's region and the runners' layer counts.
+        """A placement from each host's region geometry and the runners' layer
+        counts.
 
-        Each region is kept and declared as the draft part it holds, with
-        consecutive layer ids per runner. A host's lifetime comes from ``lifetimes``, else from
-        its draft band, else from its canonical sub-pool name."""
-        new_bands = {} if new_bands is None else dict(new_bands)
+        Each host declares the draft part its region holds, with consecutive
+        layer ids per runner; the placement's regions are derived from those
+        parts. A host's lifetime comes from ``lifetimes``, else from its
+        canonical sub-pool name."""
         lifetimes = {} if lifetimes is None else dict(lifetimes)
         parts = {}
         for host, per_runner in counts.items():
             assert host in regions, f"host {host!r} has layer counts but no region"
             region = regions[host]
-            band = new_bands.get(host)
-            lifetime = lifetimes.get(host)
-            if lifetime is None and band is not None:
-                lifetime = (
-                    WindowLifetime(window=band.window)
-                    if band.kind == LAYER_WINDOW
-                    else StateLifetime()
-                    if band.kind == LAYER_STATE
-                    else FullLifetime()
-                )
-            if lifetime is None:
-                lifetime = _named_lifetime(host)
+            lifetime = lifetimes.get(host) or _named_lifetime(host)
             assert lifetime is not None, (
                 f"host {host!r}: pass its lifetime; its name does not state one"
             )
@@ -653,9 +619,7 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
                 runner_layers=tuple(tuple(range(count)) for count in per_runner),
                 token_replicas=getattr(region, "token_replicas", 1),
             )
-        return cls.from_parts(
-            parts, new_bands=new_bands, hosted=hosted, regions=regions
-        )
+        return cls.from_parts(parts)
 
 
 def draft_swa_layer_ids(draft_model_config) -> Tuple[int, ...]:
@@ -827,9 +791,8 @@ def window_sharing_refusal(
         for w in ctx.target_windows
         if w is not None and w > 0
     )
-    bands = (
-        f" (draft-only: {sorted(placement.new_bands)})" if placement.new_bands else ""
-    )
+    own = sorted(placement.own_bands(ctx.target_lifetimes))
+    bands = f" (draft-only: {own})" if own else ""
     text = f"this draft would use {list(hosts)}{bands} because {'; '.join(reasons)}."
     if fixable_by_draft and target_has_window:
         text += (
@@ -901,8 +864,6 @@ def place_fused_draft(
             )
 
     parts = {}
-    new_bands = {}
-    hosted = {}
     for kind, layers in profile.kinds.items():
         if not any(runner_layers[kind]):
             continue
@@ -910,15 +871,10 @@ def place_fused_draft(
         lifetime = own
         if _sharing_refusal(kind, layers, ctx) is None:
             lifetime = shared_lifetime(ctx.target_lifetimes, own)
-            name = sub_pool_name(lifetime)
-            if kind == LAYER_WINDOW and name != window_sub_pool_name(None):
-                hosted[name] = window_sub_pool_name(None)
-        else:
-            # Distinct lifetimes retain and retire independently, even when
-            # their row geometry happens to match: a band of its own, named by
-            # its lifetime as the plan names a target's.
-            name = sub_pool_name(own)
-            new_bands[name] = DraftBand(kind=kind, window=layers.window)
+        # An unshared lifetime retains and retires independently, even when
+        # its row geometry happens to match: the plan gives it a band of its
+        # own, named by its lifetime as the plan names a target's.
+        name = sub_pool_name(lifetime)
         token_replicas = 1
         if kind in (LAYER_FULL, LAYER_WINDOW):
             if layers.dcp_size not in (1, ctx.dcp_size):
@@ -935,7 +891,5 @@ def place_fused_draft(
             token_replicas=token_replicas,
         )
     return FusedDraftDecision(
-        placement=FusedDraftPlacement.from_parts(
-            parts, new_bands=new_bands, hosted=hosted
-        ),
+        placement=FusedDraftPlacement.from_parts(parts),
     )

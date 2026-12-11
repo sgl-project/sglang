@@ -22,13 +22,14 @@ from sglang.srt.mem_cache.kv.decl import (
     StateLifetime,
     WindowLifetime,
     kv_layer_decls,
+    window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
-from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement, _holds
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -275,10 +276,12 @@ def arena_of(
     """An arena over hand-built sub-pool specs, as a plan of them lays it out:
     a state sub-pool's unit is one entry, every other one's a page."""
     for s in sub_pool_specs:
-        expected = None if fused_draft is None else fused_draft.region(s.name)
-        assert s.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.draft_region} does not match "
-            f"the fused draft placement's {expected}"
+        part = None if fused_draft is None else fused_draft.parts.get(s.name)
+        assert (s.draft_region is None) == (part is None) and (
+            part is None or _holds(s.draft_region, part)
+        ), (
+            f"sub-pool {s.name!r}: draft_region {s.draft_region} does not lay "
+            f"out the fused draft placement's part {part}"
         )
     bands = [
         ArenaBand(
@@ -1268,6 +1271,13 @@ def _draft_id_facts(bundle, pool) -> dict:
     return out
 
 
+def _draft_band_fact(lifetime) -> tuple:
+    """A draft-only band as (layer kind, window)."""
+    if isinstance(lifetime, WindowLifetime):
+        return ("window", lifetime.window)
+    return ("state" if isinstance(lifetime, StateLifetime) else "full", None)
+
+
 def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     """Plain data pinning every byte a target and its fused draft runners
     address, read off the built views (offsets from the arena's first byte,
@@ -1317,9 +1327,16 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
             "regions": {h: placement.region(h).lane_num for h in placement.hosts()},
             "runners": tuple(dict(sorted(r.ranges.items())) for r in placement.runners),
             "new_bands": {
-                n: (b.kind, b.window) for n, b in sorted(placement.new_bands.items())
+                n: _draft_band_fact(placement.parts[n].lifetime)
+                for n in sorted(plan.draft_only_names())
             },
-            "hosted": dict(sorted(placement.hosted.items())),
+            "hosted": {
+                n: "window"
+                for n, part in sorted(placement.parts.items())
+                if isinstance(part.lifetime, WindowLifetime)
+                and n not in plan.draft_only_names()
+                and n != window_sub_pool_name(None)
+            },
         }
         out["fused_entry_bytes"] = {
             h: plan.sub_pool(h).spec.entry_bytes() for h in placement.hosts()

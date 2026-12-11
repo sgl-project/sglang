@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -123,7 +124,6 @@ def _multi_window_state_allocator(
     from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
     from sglang.srt.mem_cache.layout.fused_draft import (
         DenseDraftRegion,
-        DraftBand,
         FusedDraftPlacement,
     )
 
@@ -138,7 +138,7 @@ def _multi_window_state_allocator(
                 store_dtype=torch.float16,
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+        lifetimes={"draft_swa": WindowLifetime(window=32)},
     )
     plan = plan_kv_storage(
         kv_layer_decls(

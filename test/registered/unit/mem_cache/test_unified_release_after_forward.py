@@ -29,9 +29,9 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import settle_pending_for_recovery
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -496,7 +496,7 @@ def _two_windows(*, state=True):
                 lane_num=1, head_num=1, head_dim=24, store_dtype=torch.bfloat16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=12)},
+        lifetimes={"draft_swa": WindowLifetime(window=12)},
     )
     return build_unified_bundle(
         UnifiedGeometry(
