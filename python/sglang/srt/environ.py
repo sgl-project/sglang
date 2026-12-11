@@ -1830,9 +1830,6 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
-    # MegaMoE nvfp4 (MiniMax-M3): route and stage the dispatch inputs in one
-    # launch instead of the top-k kernel, its padding mask and the pre-dispatch.
-    SGLANG_OPT_MEGAMOE_FUSED_ROUTING = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================

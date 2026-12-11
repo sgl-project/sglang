@@ -497,11 +497,13 @@ class MiniMaxM3MoE(nn.Module):
             self.shared_experts = None
 
         self.bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
-        # The fused MegaMoE routing switch and the checks that are fixed once the
-        # layer is built; _route_and_stage_mega_moe checks the rest per step.
+        # MegaMoE routes and stages its inputs in one launch wherever the layer
+        # allows it, else runs the top-k kernel, its padding mask and the
+        # pre-dispatch. None: allowed, pending the expert format, which is known
+        # once the weights are processed (the first MegaMoE forward resolves it).
+        # _route_and_stage_mega_moe checks the per-batch inputs.
         self.mega_moe_fused_routing = (
-            envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING.get()
-            and self._mega_moe_fused_routing_config_ok()
+            None if self._mega_moe_fused_routing_supported() else False
         )
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -579,6 +581,7 @@ class MiniMaxM3MoE(nn.Module):
         next_attn_mxfp8_layout: Optional[str] = None,
     ):
         from sglang.srt.layers.moe.mega_moe import (
+            _mega_moe_mma_type,
             is_mega_moe_experts_ready,
             run_mega_routed_experts,
         )
@@ -612,7 +615,12 @@ class MiniMaxM3MoE(nn.Module):
         staged_buf = None
         if num_tokens:
             router_logits = self._compute_router_logits(hidden_states)
-            if self.mega_moe_fused_routing and not trtllm_decode:
+            fused_routing = self.mega_moe_fused_routing
+            if fused_routing is None:
+                fused_routing = self.mega_moe_fused_routing = (
+                    _mega_moe_mma_type(self.experts) == "nvfp4xnvfp4"
+                )
+            if fused_routing and not trtllm_decode:
                 staged_buf = self._route_and_stage_mega_moe(
                     hidden_states, router_logits, forward_batch
                 )
@@ -754,14 +762,19 @@ class MiniMaxM3MoE(nn.Module):
 
     _fused_routing_logged = False
 
-    def _mega_moe_fused_routing_config_ok(self) -> bool:
-        """The fused routing checks that cannot change once the layer is built:
-        routing config, correction bias, EPLB, waterfill and routing simulation."""
+    def _mega_moe_fused_routing_supported(self) -> bool:
+        """Whether this layer can route and stage its MegaMoE inputs in one
+        launch, from what is fixed once it is built: SM10x (where the nvfp4
+        MegaMoE kernels run), a sigmoid + bias top-k the routing warp covers, and
+        no EPLB, expert dispatch, routed-experts capture or routing simulation."""
         from sglang.srt.layers.moe.topk import routing_simulation_enabled
 
         config = self.topk.topk_config
+        exec_config = get_exec()
         return not (
-            self.e_score_correction_bias is None
+            not get_moe_a2a_backend().is_megamoe()
+            or not get_platform().is_sm100
+            or self.e_score_correction_bias is None
             or config.scoring_func != "sigmoid"
             or not config.renormalize
             or config.use_grouped_topk
@@ -769,7 +782,15 @@ class MiniMaxM3MoE(nn.Module):
             or config.custom_routing_function is not None
             or config.torch_native
             or getattr(self.topk, "enable_waterfill", False)
-            or get_exec().moe.enable_eplb
+            or exec_config.moe.enable_eplb
+            or (
+                exec_config.moe.ep_dispatch_algorithm is not None
+                and not self.topk.is_draft
+            )
+            or (
+                config.allow_routed_experts_capture
+                and exec_config.features.enable_return_routed_experts
+            )
             or routing_simulation_enabled()
         )
 
@@ -779,37 +800,23 @@ class MiniMaxM3MoE(nn.Module):
         router_logits: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        """SGLANG_OPT_MEGAMOE_FUSED_ROUTING: select the top-k and stage the nvfp4
-        MegaMoE inputs in one launch, with the bytes of the top-k kernel, its
-        padding mask and the pre-dispatch. Returns the staged symmetric buffer,
-        or None, with nothing launched, where that path does not apply.
+        """Select the top-k and stage the nvfp4 MegaMoE inputs in one launch,
+        with the bytes of the top-k kernel, its padding mask and the
+        pre-dispatch. Returns the staged symmetric buffer, or None, with nothing
+        launched, where the batch's inputs are not covered.
 
-        Only called when self.mega_moe_fused_routing is set. The MMA type is set
-        when the weights are processed and the experts capturer after the model
-        loads, so those two are checked here, with the per-batch inputs. A forced
-        fused-op backend (SGLANG_FORCE_FUSED_OP_BACKEND, e.g. torch for a numerical
+        Only called when self.mega_moe_fused_routing holds. A forced fused-op
+        backend (SGLANG_FORCE_FUSED_OP_BACKEND, e.g. torch for a numerical
         bisect) keeps self.topk: TopK only marks itself torch-native once its
         forward_native has run, so the load-time check cannot see it."""
         from sglang.kernels.fused_op import get_fused_op_backend
         from sglang.kernels.ops.moe import megamoe_route_stage
-        from sglang.srt.layers.moe.mega_moe import (
-            _mega_moe_mma_type,
-            mega_moe_symm_buffer,
-        )
+        from sglang.srt.layers.moe.mega_moe import mega_moe_symm_buffer
         from sglang.srt.layers.moe.topk import resolve_routing_inputs
-        from sglang.srt.state_capturer.routed_experts import (
-            get_global_experts_capturer,
-        )
 
         if get_fused_op_backend() is not None:
             return None
         config = self.topk.topk_config
-        mma_type = _mega_moe_mma_type(self.experts)
-        if mma_type != "nvfp4xnvfp4" or (
-            config.allow_routed_experts_capture
-            and get_global_experts_capturer() is not None
-        ):
-            return None
         num_token_non_padded, dispatch_info = resolve_routing_inputs(
             layer_id=self.layer_id,
             is_draft=self.topk.is_draft,
@@ -826,7 +833,7 @@ class MiniMaxM3MoE(nn.Module):
             intermediate_size=self.config.intermediate_size,
             top_k=self.config.num_experts_per_tok,
             activation=self.experts._minimax_activation,
-            mma_type=mma_type,
+            mma_type="nvfp4xnvfp4",
         )
         megamoe_route_stage.route_and_stage_nvfp4(
             router_logits,
