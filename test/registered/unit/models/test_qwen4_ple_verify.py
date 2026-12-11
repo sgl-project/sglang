@@ -251,11 +251,9 @@ class TestQwen4ExpAbortedForward(CustomTestCase):
 
 class TestQwen4OnePassVerifyConvGate(CustomTestCase):
     def test_only_the_measured_tp1_shape_takes_the_one_pass_conv(self):
-        def uses(on_sm100=True, channels=8192, draft_tokens=4, tp_size=1):
-            spec = SimpleNamespace(speculative_num_draft_tokens=draft_tokens)
+        def uses(on_sm100=True, channels=8192, tp_size=1):
             with (
                 patch.object(qwen4_exp, "is_sm100_supported", lambda: on_sm100),
-                patch.object(qwen4_exp, "get_spec", lambda: spec),
                 patch.object(
                     qwen4_exp, "get_parallel", lambda: SimpleNamespace(tp_size=tp_size)
                 ),
@@ -268,7 +266,6 @@ class TestQwen4OnePassVerifyConvGate(CustomTestCase):
         for name, kwargs in (
             ("not SM100", dict(on_sm100=False)),
             ("other channels", dict(channels=4096)),
-            ("8 draft tokens", dict(draft_tokens=8)),
             ("TP2", dict(tp_size=2)),
         ):
             with self.subTest(name):

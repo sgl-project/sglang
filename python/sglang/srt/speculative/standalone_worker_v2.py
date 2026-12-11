@@ -91,7 +91,6 @@ class StandaloneDraftWorker(EagleDraftWorker):
             self.draft_runner.model,
             hidden_size=self.draft_runner.model_config.hidden_size,
             vocab_size=self.draft_runner.model_config.vocab_size,
-            draft_token_num=self.speculative_num_draft_tokens,
             tp_size=get_parallel().tp_size,
         )
         self.tree_mask_mode = default_tree_mask_mode()

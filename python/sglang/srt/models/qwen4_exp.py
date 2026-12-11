@@ -114,7 +114,6 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
     get_parallel,
-    get_spec,
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
@@ -600,12 +599,15 @@ def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
 
+# The one-pass verify conv is measured with this many draft tokens per request.
+_ONE_PASS_VERIFY_CONV_TOKENS = 4
+
+
 def _uses_one_pass_verify_conv(*, channels: int, kernel: int, dilation: int) -> bool:
-    # Measured on SM100/SM103 for Qwen4-35B-A3B at TP1, with 4 draft tokens.
+    # Measured on SM100/SM103 for Qwen4-35B-A3B at TP1.
     return (
         is_sm100_supported()
         and (channels, kernel, dilation) == (8192, 4, 3)
-        and get_spec().speculative_num_draft_tokens == 4
         and get_parallel().tp_size == 1
     )
 
@@ -1212,6 +1214,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
 
 class Qwen4ExpPLELayer(nn.Module):
+    _verify_conv_one_pass: bool = False
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -1667,7 +1671,9 @@ class Qwen4ExpPLELayer(nn.Module):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
-                    one_pass=self._verify_conv_one_pass,
+                    # An adaptive worker can switch widths between batches.
+                    one_pass=self._verify_conv_one_pass
+                    and batch.tokens_per_seq == _ONE_PASS_VERIFY_CONV_TOKENS,
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

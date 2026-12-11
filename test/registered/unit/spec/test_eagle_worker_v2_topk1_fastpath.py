@@ -235,8 +235,8 @@ class _InnerProcessorOnly(torch.nn.Module):
 
 
 class TestBf16DraftLogitsProcessor(CustomTestCase):
-    # The Qwen4-35B-A3B MTP draft at TP1: hidden 2048, vocab 248320, 4 draft tokens.
-    MEASURED = dict(hidden_size=2048, vocab_size=248320, draft_token_num=4, tp_size=1)
+    # The Qwen4-35B-A3B MTP draft at TP1: hidden 2048, vocab 248320.
+    MEASURED = dict(hidden_size=2048, vocab_size=248320, tp_size=1)
 
     def test_resolves_only_a_draft_level_processor(self):
         """BF16 draft logits need a draft-level processor (own or forwarded by property);
@@ -265,7 +265,6 @@ class TestBf16DraftLogitsProcessor(CustomTestCase):
             for name, change in (
                 ("other hidden size", dict(hidden_size=5120)),
                 ("other vocabulary", dict(vocab_size=151936)),
-                ("8 draft tokens", dict(draft_token_num=8)),
                 ("TP2", dict(tp_size=2)),
             ):
                 with self.subTest(name):

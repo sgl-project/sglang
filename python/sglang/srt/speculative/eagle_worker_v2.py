@@ -182,20 +182,22 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+# BF16 draft logits are measured with this many draft tokens per request.
+_BF16_DRAFT_LOGITS_TOKENS = 4
+
+
 def resolve_bf16_draft_logits_processor(
     model: torch.nn.Module,
     *,
     hidden_size: int,
     vocab_size: int,
-    draft_token_num: int,
     tp_size: int,
 ) -> Optional[LogitsProcessor]:
     """The draft's logits processor that keeps greedy top-1 logits in BF16; None keeps
     the float32 logits path."""
-    # Measured on SM100/SM103 for the Qwen4-35B-A3B MTP draft at TP1, 4 draft tokens.
+    # Measured on SM100/SM103 for the Qwen4-35B-A3B MTP draft at TP1.
     if not (
-        is_sm100_supported()
-        and (hidden_size, vocab_size, draft_token_num, tp_size) == (2048, 248320, 4, 1)
+        is_sm100_supported() and (hidden_size, vocab_size, tp_size) == (2048, 248320, 1)
     ):
         return None
     # A top-level submodule, or a wrapper's property forwarding its language model's.
@@ -286,7 +288,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_runner.model,
             hidden_size=self.draft_runner.model_config.hidden_size,
             vocab_size=self.draft_runner.model_config.vocab_size,
-            draft_token_num=self.speculative_num_draft_tokens,
             tp_size=get_parallel().tp_size,
         )
         self._init_dsa_index_share_state()
@@ -967,9 +968,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
+        # An adaptive worker can switch its width between steps.
         draft_logits_processor = (
             self._bf16_draft_logits_processor
-            if draft_tokens_topk1 is not None and fold is None
+            if draft_tokens_topk1 is not None
+            and fold is None
+            and self.speculative_num_draft_tokens == _BF16_DRAFT_LOGITS_TOKENS
             else None
         )
         if draft_logits_processor is not None:

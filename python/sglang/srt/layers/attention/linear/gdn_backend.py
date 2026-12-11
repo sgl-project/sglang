@@ -644,14 +644,20 @@ class GDNKernelDispatcher:
         )
 
 
+# The CUDA verify conv is measured and prewarmed with this many draft tokens.
+_CUDA_VERIFY_CONV_DRAFT_TOKENS = 4
+
+
 def _uses_cuda_verify_conv(
     *,
     draft_token_num: Optional[int],
     conv_dim: int,
     temporal_shape: tuple[int, ...],
     state_dtype: torch.dtype,
+    conv_dtype: torch.dtype,
 ) -> bool:
-    """The CUDA draft-window conv, measured with 4 draft tokens and a bf16 SSM state."""
+    """The CUDA draft-window conv, measured with 4 draft tokens and bf16 SSM and conv
+    states (the kernel takes only a bf16 conv state)."""
     from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
         is_measured_gdn_layout,
     )
@@ -660,8 +666,9 @@ def _uses_cuda_verify_conv(
     HV, V, K = temporal_shape[-3:]
     H = (conv_dim - HV * V) // (2 * K)
     return (
-        draft_token_num == 4
+        draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
         and state_dtype == torch.bfloat16
+        and conv_dtype == torch.bfloat16
         and is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
     )
 
@@ -738,6 +745,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             conv_dim=self.conv_states_shape[-2],
             temporal_shape=tuple(self.state_pool.mamba_cache.temporal.shape),
             state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            conv_dtype=self.state_pool.mamba_cache.conv[0].dtype,
         )
         if self._verify_conv_cuda:
             from sglang.kernels.ops.mamba.gdn_verify_conv import (
@@ -1643,7 +1651,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
             verify_conv_out = None
-            if self._verify_conv_cuda:
+            # An adaptive worker can switch widths; other widths keep the Triton conv.
+            if (
+                self._verify_conv_cuda
+                and draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+            ):
                 verify_conv_out = self._verify_conv_cuda_or_none(
                     layer=layer,
                     mixed_qkv=mixed_qkv,

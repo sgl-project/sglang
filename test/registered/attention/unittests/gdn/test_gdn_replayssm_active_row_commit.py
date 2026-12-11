@@ -95,6 +95,7 @@ class TestGDNReplaySSMActiveRowCommit(CustomTestCase):
                     ):
                         # Both commits compile with FP fusion, as served.
                         triton.knobs.language.default_fp_fusion = True
+                        triton.knobs.language.force_disable_fp_fusion = False
                         self.assertEqual(
                             _use_active_row_commit(c, d_cache, k_cache, h, hv, v, k),
                             active_rows,

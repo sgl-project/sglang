@@ -512,14 +512,20 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
         with _on_sm100(False):
             self.assertFalse(is_measured_gdn_layout(**_layout(_MEASURED)))
 
-    def test_cuda_verify_conv_needs_4_draft_tokens_and_a_bf16_state(self):
-        def uses(draft_token_num=4, layout=_MEASURED, state_dtype=torch.bfloat16):
+    def test_cuda_verify_conv_needs_4_draft_tokens_and_bf16_states(self):
+        def uses(
+            draft_token_num=4,
+            layout=_MEASURED,
+            state_dtype=torch.bfloat16,
+            conv_dtype=torch.bfloat16,
+        ):
             h, hv, k, v = layout
             return _uses_cuda_verify_conv(
                 draft_token_num=draft_token_num,
                 conv_dim=2 * h * k + hv * v,
                 temporal_shape=(30, 129, hv, v, k),
                 state_dtype=state_dtype,
+                conv_dtype=conv_dtype,
             )
 
         with _on_sm100():
@@ -527,6 +533,7 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
             self.assertFalse(uses(draft_token_num=8))
             self.assertFalse(uses(draft_token_num=None))
             self.assertFalse(uses(state_dtype=torch.float32))
+            self.assertFalse(uses(conv_dtype=torch.float32))
             for name, layout in _UNMEASURED:
                 with self.subTest(name):
                     self.assertFalse(uses(layout=layout))
@@ -546,6 +553,7 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
 
         with _on_sm100(), triton.knobs.language.scope():
             triton.knobs.language.default_fp_fusion = True
+            triton.knobs.language.force_disable_fp_fusion = False
             self.assertTrue(uses(pool()))
             self.assertFalse(uses(pool(torch.float16, torch.float16)))
             self.assertFalse(uses(pool(state_dtype=torch.float32)))
@@ -554,6 +562,9 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
             for name, layout in _UNMEASURED:
                 with self.subTest(name):
                     self.assertFalse(uses(pool(), layout))
+            triton.knobs.language.force_disable_fp_fusion = True
+            self.assertFalse(uses(pool()))
+            triton.knobs.language.force_disable_fp_fusion = False
             triton.knobs.language.default_fp_fusion = False
             self.assertFalse(uses(pool()))
 

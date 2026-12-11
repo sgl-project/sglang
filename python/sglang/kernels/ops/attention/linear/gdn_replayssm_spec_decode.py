@@ -76,6 +76,7 @@ def _use_active_row_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K) -> b
         and d_cache.shape[-2] == _ACTIVE_ROW_COMMIT_RING
         # The stock no-track fold is an FMA only through Triton's FP fusion.
         and triton.knobs.language.default_fp_fusion
+        and not triton.knobs.language.force_disable_fp_fusion
         # Active-row kernel tiling.
         and K >= 16
         and K == triton.next_power_of_2(K)
