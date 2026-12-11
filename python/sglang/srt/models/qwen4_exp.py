@@ -74,7 +74,10 @@ from sglang.srt.layers.ple_host_table import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
-from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedEmbeddingMethod,
+    register_gfx950_unquantized_gemm_shapes,
+)
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
@@ -113,10 +116,17 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import is_cuda, is_npu, logger
+from sglang.srt.utils import (
+    is_cuda,
+    is_gfx95_supported,
+    is_npu,
+    logger,
+)
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_use_aiter = use_aiter()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
@@ -124,6 +134,11 @@ if _is_npu:
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
+
+# Unquantized weights (N, K) whose decode / verify GEMMs take the row-major small-M
+# kernel on gfx950 where bf16_tiled_small_m_gemm.ROW_MAJOR tunes them: Qwen4-35B-A3B's
+# attention QKV, MoE router and GDN in_proj_qkvz (rows past the packed in_proj).
+_GFX950_ROWMAJOR_WEIGHTS = ((9216, 2048), (256, 2048), (12288, 2048))
 
 
 def _ple_table_is_fp8(
@@ -1945,16 +1960,18 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+        captured: Optional[AuxHiddenStateList] = None,
     ) -> torch.Tensor:
         # The read runs inside prepare and reaches the PLE batch through the
         # layer for the duration of that call.
-        if self.ple is None:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
         self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
         try:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         finally:
             self._ple_forward_batch = self._ple_batch = None
+        if captured is not None:
+            captured.capture(hidden_states)
+        return hidden_states
 
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -2043,7 +2060,10 @@ class Qwen4ExpLinearDecoderLayer(
         forward_batch = kwargs.get("forward_batch", None)
 
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2243,7 +2263,10 @@ class Qwen4ExpAttentionDecoderLayer(
         **kwargs: Any,
     ):
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2296,6 +2319,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         prefix: str = "",
         is_nextn: bool = False,
     ) -> None:
+        if _use_aiter and is_gfx95_supported():
+            register_gfx950_unquantized_gemm_shapes(
+                rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
+            )
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
@@ -2455,12 +2482,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
-        if not forward_batch.forward_mode.is_idle():
-            return hidden_states, hc_hidden_states
-
-        if len(aux_hidden_states) == 0:
-            return hidden_states
-        return hidden_states, aux_hidden_states
+        if forward_batch.forward_mode.is_idle():
+            hc_hidden_states = None
+        return hidden_states, hc_hidden_states, aux_hidden_states
 
 
 class Qwen4ExpVLModel(Qwen4ExpModel):
@@ -2515,15 +2539,17 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         )
         if isinstance(model_output, PPProxyTensors):
             return model_output
-        if isinstance(model_output, tuple):
-            hidden_states, self.last_hc_hidden_states = model_output
-            self.last_hc_hidden_states = self._captured_hc_hidden_states(
-                self.last_hc_hidden_states,
+        hidden_states, hc_hidden_states, aux_hidden_states = model_output
+        if hc_hidden_states is not None:
+            hc_hidden_states = self._captured_hc_hidden_states(
+                hc_hidden_states,
                 input_ids,
                 forward_batch,
             )
-            return hidden_states
-        return model_output
+        self.last_hc_hidden_states = hc_hidden_states
+        if self.layers_to_capture:
+            return hidden_states, aux_hidden_states
+        return hidden_states
 
 
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
@@ -2592,7 +2618,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         hc_hidden_states = self.model.last_hc_hidden_states
-        if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
+        if (
+            hc_hidden_states is not None
+            and not self.capture_aux_hidden_states
+            and isinstance(output, LogitsProcessorOutput)
+        ):
             output.hidden_states = hc_hidden_states
         return output
 

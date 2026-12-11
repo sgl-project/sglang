@@ -38,7 +38,10 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import (
+    get_grouped_matmul_swiglu_quant,
+    is_npu_arch35,
+)
 from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
@@ -166,24 +169,51 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = config.layer.w13_kernel
         kernel = config.layer.w2_kernel
-        self._fused_int8_swiglu_limit: Optional[float] = None
+        self._fused_int8_swiglu_op = None
         swiglu_limit = config.swiglu_limit
-        if (
-            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get()
-            and isinstance(w13_kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
-            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
-            and config.activation == "silu"
-            and config.is_gated
-            and config.gemm1_alpha is None
-            and config.gemm1_clamp_limit is None
-            and not config.use_tp_all_gather_activation
-            and (swiglu_limit is None or 0 < swiglu_limit < float("inf"))
-            # The W4A8 integration was validated with clipped SwiGLU.
-            and (
-                swiglu_limit is not None or isinstance(w13_kernel, NPUW8A8Int8MoEMethod)
-            )
+        int8_methods = (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
+        if envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() and isinstance(
+            w13_kernel, int8_methods
         ):
+            if not (
+                isinstance(kernel, int8_methods)
+                and config.activation == "silu"
+                and config.is_gated
+                and config.gemm1_alpha is None
+                and config.gemm1_clamp_limit is None
+                and not config.use_tp_all_gather_activation
+            ):
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires an INT8 "
+                    "GMM2 and gated SiLU without custom GEMM1 parameters or TP "
+                    f"activation all-gather. Got w2={type(kernel).__name__}, "
+                    f"{config.activation=}, {config.is_gated=}, {config.gemm1_alpha=}, "
+                    f"{config.gemm1_clamp_limit=}, {config.use_tp_all_gather_activation=}"
+                )
+            w4a8 = isinstance(w13_kernel, NPUW4A8Int8MoEMethod)
+            if swiglu_limit is None and w4a8:
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires swiglu_limit"
+                )
+            if swiglu_limit is not None and not 0 < swiglu_limit < float("inf"):
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires a finite positive "
+                    f"swiglu_limit when specified, got {swiglu_limit}"
+                )
+            self._fused_int8_swiglu_op = get_grouped_matmul_swiglu_quant(
+                require_w4a8=w4a8
+            )
+            if self._fused_int8_swiglu_op is None:
+                quantization = "W4A8" if w4a8 else "W8A8"
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires "
+                    f"grouped_matmul_swiglu_quant for {quantization}. Verify the worker "
+                    "is on Ascend A2/A3 and its sgl_kernel_npu wheel provides the "
+                    f"{quantization} operator."
+                )
             self._fused_int8_swiglu_limit = swiglu_limit or 0.0
+            self.activation = None
+            return
 
         # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
         # Leave the A5 MX and existing unclipped activation paths unchanged.
@@ -311,20 +341,20 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        fused_int8 = None
-        swiglu_limit = self._fused_int8_swiglu_limit
-        if swiglu_limit is not None:
-            fused_int8 = w13_kernel.try_apply_fused_gmm1_swiglu(
+        if self._fused_int8_swiglu_op is not None:
+            fused_output = w13_kernel.apply_fused_int8_gmm1_swiglu(
                 quant_info,
                 x,
                 expert_tokens,
                 pertoken_scale=runner_input.hidden_states_scale,
                 group_list_type=group_list_type,
-                swiglu_limit=swiglu_limit,
+                swiglu_limit=self._fused_int8_swiglu_limit,
+                fused_op=self._fused_int8_swiglu_op,
             )
-
-        if fused_int8 is not None:
-            hidden_states, pertoken_scale = fused_int8
+            if fused_output is None:
+                # This rank received no tokens but must still participate in combine.
+                return AscendRunnerOutput(x.new_empty(x.shape, dtype=original_dtype))
+            hidden_states, pertoken_scale = fused_output
         elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
@@ -539,6 +569,8 @@ def _pre_permute_alltoallv(
         .reshape(-1)
     )
     local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
+    if received.shape[0] == 0 and local_ids.numel() != 0:
+        raise RuntimeError("Empty AllToAllV receive requires all-zero expert counts")
 
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
         received_scale = _reshape_received_scale(received_scale)
@@ -627,6 +659,8 @@ def pre_permute_deepep_normal_to_ascend(
         topk_weights,
         num_recv_tokens_per_expert,
     ) = dispatch_output
+    if hidden_states.shape[0] == 0 and any(num_recv_tokens_per_expert):
+        raise RuntimeError("Empty DeepEP receive requires all-zero expert counts")
     group_list = torch.tensor(
         num_recv_tokens_per_expert,
         dtype=torch.int64,
