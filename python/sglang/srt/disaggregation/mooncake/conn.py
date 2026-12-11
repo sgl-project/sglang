@@ -2416,6 +2416,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_aux_ptrs: list[int],
         dst_aux_item_lens: Optional[List[int]],
     ):
+        # Prefill CP materializes global token order before the aux slot is
+        # filled, so every CP rank holds the same payload. Letting each rank
+        # send it repeats the same bytes cp_size times; rank 0 covers it.
+        # Cache layer split and page-sharded pools keep every owner sending.
+        if self._should_skip_cp_replicated_state_transfer():
+            return 0
+
         # TODO(shangming): Fix me when nvlink_transport of Mooncake is bug-free
         if (
             self.enable_custom_mem_pool and self.custom_mem_pool_type == "NVLINK"
