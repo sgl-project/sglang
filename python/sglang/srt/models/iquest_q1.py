@@ -1,5 +1,5 @@
 import logging
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 import triton
@@ -9,6 +9,7 @@ from transformers import PretrainedConfig
 from triton.language.extra import libdevice
 
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -567,6 +568,7 @@ class IQuestQ1Model(nn.Module):
             prefix=add_prefix("layers", prefix),
         )
         self.norm = IQuestQ1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.layers_to_capture: List[int] = []
 
     def forward(
         self,
@@ -574,16 +576,42 @@ class IQuestQ1Model(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if input_embeds is None:
             hidden_states = self.embed_tokens(input_ids)
         else:
             hidden_states = input_embeds
         residual_batch.start(forward_batch)
-        for layer in self.layers:
+        if not self.layers_to_capture:
+            for layer in self.layers:
+                hidden_states = layer(positions, hidden_states, forward_batch)
+            hidden_states = residual_batch.fold(hidden_states, forward_batch)
+            return self.norm(residual_batch.take_output(hidden_states, forward_batch))
+
+        aux_hidden_states = AuxHiddenStatePacker.for_batch(
+            forward_batch, len(self.layers_to_capture)
+        )
+        for layer_idx, layer in enumerate(self.layers):
+            if layer_idx in self.layers_to_capture:
+                # Layers >= 1 use _NORM_REPLACES_RESIDUAL on attn_boundary,
+                # which replaces stream.residual with attention_norm(layer_out).
+                # Capture the previous FFN boundary before entering this layer
+                # so aux states hold the pre-norm layer outputs.
+                if layer_idx == 0:
+                    aux_hidden_states.capture(hidden_states)
+                else:
+                    hidden_states, snap = self.layers[
+                        layer_idx - 1
+                    ].ffn_boundary.capture_output(hidden_states, forward_batch)
+                    aux_hidden_states.capture(snap, owned=True)
             hidden_states = layer(positions, hidden_states, forward_batch)
         hidden_states = residual_batch.fold(hidden_states, forward_batch)
-        return self.norm(residual_batch.take_output(hidden_states, forward_batch))
+        if len(self.layers) in self.layers_to_capture:
+            aux_hidden_states.capture(hidden_states)
+        hidden_states = self.norm(
+            residual_batch.take_output(hidden_states, forward_batch)
+        )
+        return hidden_states, aux_hidden_states.finalize()
 
 
 _FUSED_SHARD_LAYOUT = (
@@ -783,9 +811,59 @@ class IQuestQ1ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+
+    @property
+    def capture_aux_hidden_states(self) -> bool:
+        return bool(self.model.layers_to_capture)
+
+    def get_aux_hidden_states_width(self) -> int:
+        return len(self.model.layers_to_capture) * self.config.hidden_size
+
+    def _validate_aux_layer_ids(self, layer_ids: Sequence[int]) -> List[int]:
+        ids = [int(val) for val in layer_ids]
+        if not ids:
+            raise ValueError("Aux hidden-state capture requires non-empty layer_ids.")
+        num_layers = self.config.num_hidden_layers
+        out_of_range = [val for val in ids if val < 0 or val >= num_layers]
+        if out_of_range:
+            raise ValueError(
+                f"Aux capture layer_ids {out_of_range} out of range for "
+                f"IQuestQ1 with {num_layers} layers."
+            )
+        if len(set(ids)) != len(ids):
+            raise ValueError(
+                f"Aux capture layer_ids must not contain duplicates, got {ids}."
+            )
+        if ids != sorted(ids):
+            raise ValueError(
+                f"Aux capture layer_ids must be strictly increasing, got {ids}."
+            )
+        return [val + 1 for val in ids]
+
+    def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
+        if layer_ids is None:
+            num_layers = self.config.num_hidden_layers
+            if num_layers < 7:
+                raise ValueError(
+                    "Default EAGLE3 aux hidden-state capture requires at least 7 "
+                    f"layers, got {num_layers}; pass explicit layer_ids instead."
+                )
+            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
+            return
+        self.model.layers_to_capture = self._validate_aux_layer_ids(layer_ids)
+
+    def set_dflash_layers_to_capture(self, layer_ids: List[int]):
+        if layer_ids is None:
+            raise ValueError(
+                "DFLASH requires explicit layer_ids for aux hidden capture."
+            )
+        self.model.layers_to_capture = self._validate_aux_layer_ids(layer_ids)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
