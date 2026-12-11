@@ -252,6 +252,7 @@
     "registered/unit/lora/test_moe_lora_plan_tables.py",
     "registered/unit/lora/test_moe_lora_route_factory.py",
     "registered/unit/lora/test_moe_lora_stage_dispatch.py",
+    "registered/unit/lora/test_moe_lora_stage_slab.py",
     "registered/unit/lora/test_moe_lora_w4a16_selection.py",
     "registered/unit/lora/test_triton_dp_attention_unit.py",
     "registered/unit/managers/test_io_struct.py",
