@@ -20,6 +20,9 @@ from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
 )
 from sglang.kernels.ops.kvcache.hicache import (
+    transfer_hicache_all_layer_staged_lf_page_unified as jit_transfer_hicache_all_layer_staged_lf_page_unified,
+)
+from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_staged_lf_pf as jit_transfer_hicache_all_layer_staged_lf_pf,
 )
 from sglang.kernels.ops.kvcache.hicache import (
@@ -28,15 +31,21 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
-from sglang.srt.mem_cache.memory_pool import (
-    MHATokenToKOnlyPool,
-    MHATokenToKVPool,
-    MHATokenToKVPoolMXFP8,
+from sglang.kernels.ops.kvcache.hicache import (
+    transfer_hicache_one_layer_page_unified_lf as jit_transfer_hicache_one_layer_page_unified_lf,
 )
+from sglang.srt.mem_cache.device_pool_info import (
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+    KVBufferLayout,
+    KVScaleLayout,
+    MHABufferInfo,
+)
+from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
-    host_memory_budget_bytes,
+    host_memory_preflight,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -45,14 +54,14 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
-_is_mps = is_mps()
 if _is_cuda or _is_hip:
     from sgl_kernel.kvcacheio import (
         transfer_kv_all_layer,
@@ -68,53 +77,106 @@ if _is_cuda or _is_hip:
         transfer_kv_per_layer_pf_lf,
         transfer_kv_per_layer_ph_lf,
     )
+elif _is_xpu:
+    from sglang.srt.mem_cache.pool_host._kvcacheio import (
+        transfer_kv_all_layer,
+        transfer_kv_all_layer_direct_lf_pf,
+        transfer_kv_all_layer_lf_pf,
+        transfer_kv_all_layer_lf_ph,
+        transfer_kv_all_layer_mla_lf_pf,
+        transfer_kv_direct,
+        transfer_kv_per_layer,
+        transfer_kv_per_layer_direct_pf_lf,
+        transfer_kv_per_layer_mla,
+        transfer_kv_per_layer_mla_pf_lf,
+        transfer_kv_per_layer_pf_lf,
+        transfer_kv_per_layer_ph_lf,
+    )
 if _is_npu:
-    from sgl_kernel_npu.kvcacheio import TransferDirection, transfer_kv_dim_exchange
+    from sgl_kernel_npu.operators.mem_cache import (
+        transfer_kv_all_layer_kv_split_lf_pf,
+        transfer_kv_per_layer_kv_split_pf_lf,
+    )
 
 logger = logging.getLogger(__name__)
 
 
+# Small pages stage up to this many tokens per write-back round, within
+# _WRITE_BACK_STAGING_MAX_BYTES of K+V scratch. The scratch is GPU memory that
+# sits outside the KV budget unless post-capture KV sizing is on.
+_WRITE_BACK_STAGING_TOKENS = 4096
+_WRITE_BACK_STAGING_MAX_BYTES = 64 << 20
+
+
+def mha_bytes_per_token(buffer_info: MHABufferInfo, layer_num: int) -> int:
+    """K+V bytes of one token over ``layer_num`` layers: the staging row, and
+    the payload part of the host pool's size per token."""
+    return (
+        (buffer_info.head_dim + buffer_info.v_head_dim)
+        * buffer_info.head_num
+        * layer_num
+        * buffer_info.dtype.itemsize
+    )
+
+
+def write_back_staging_page_chunk(page_size: int, bytes_per_token: int) -> int:
+    """Pages per write-back staging round: 64 pages, or more for small pages
+    up to the token and byte caps, so page size 1 does not stage 64 tokens."""
+    tokens = min(
+        _WRITE_BACK_STAGING_TOKENS, _WRITE_BACK_STAGING_MAX_BYTES // bytes_per_token
+    )
+    return max(_WRITE_BACK_STAGING_PAGE_CHUNK, tokens // page_size)
+
+
 def prepare_mha_write_back_staging(
-    device_pool: MHATokenToKVPool,
+    buffer_info: MHABufferInfo,
     *,
     layer_num: int,
     page_size: int,
-    page_capacity: int = _WRITE_BACK_STAGING_PAGE_CHUNK,
-    retain: bool = True,
+    page_capacity: int | None = None,
+    staging: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """K/V scratch of the staged write-back, or None when it will not run.
+
+    ``page_capacity`` bounds it by the host pool's pages; None leaves only the
+    per-round chunk.
+    """
     if not (_is_cuda or _is_hip) or layer_num == 0:
         return None
-    head_num = device_pool.head_num
-    if device_pool.head_dim == device_pool.v_head_dim:
-        head_num = device_pool.row_dim // device_pool.head_dim
+    # The staged kernel reads whole packed device pages; strided rows (unified
+    # pool views) take the stride-aware copy and never touch this scratch.
     if not all(
-        can_use_write_back_jit_kernel(
-            element_size=head_num * dim * device_pool.store_dtype.itemsize
-        )
-        for dim in (device_pool.head_dim, device_pool.v_head_dim)
+        buffer.is_contiguous()
+        for buffer in (*buffer_info.buffers.k, *buffer_info.buffers.v)
     ):
         return None
-    token_capacity = min(page_capacity, _WRITE_BACK_STAGING_PAGE_CHUNK) * page_size
+    head_num = buffer_info.head_num
+    if not all(
+        can_use_write_back_jit_kernel(
+            element_size=head_num * dim * buffer_info.dtype.itemsize
+        )
+        for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
+    ):
+        return None
+    page_num = write_back_staging_page_chunk(
+        page_size, mha_bytes_per_token(buffer_info, layer_num)
+    )
+    if page_capacity is not None:
+        page_num = min(page_capacity, page_num)
+    token_capacity = page_num * page_size
     shapes = tuple(
         (token_capacity, layer_num, head_num, dim)
-        for dim in (device_pool.head_dim, device_pool.v_head_dim)
+        for dim in (buffer_info.head_dim, buffer_info.v_head_dim)
     )
-    staging = device_pool.hicache_write_back_staging
     if staging is None:
         staging = (
-            torch.empty(
-                shapes[0], dtype=device_pool.store_dtype, device=device_pool.device
-            ),
-            torch.empty(
-                shapes[1], dtype=device_pool.store_dtype, device=device_pool.device
-            ),
+            torch.empty(shapes[0], dtype=buffer_info.dtype, device=buffer_info.device),
+            torch.empty(shapes[1], dtype=buffer_info.dtype, device=buffer_info.device),
         )
-        if retain:
-            device_pool.hicache_write_back_staging = staging
     else:
         for buffer, shape in zip(staging, shapes):
             if (
-                buffer.dtype != device_pool.store_dtype
+                buffer.dtype != buffer_info.dtype
                 or tuple(buffer.shape[1:]) != shape[1:]
                 or buffer.shape[0] < shape[0]
             ):
@@ -122,15 +184,18 @@ def prepare_mha_write_back_staging(
     return staging
 
 
+def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
+    """HiCache moves whole pages, so an HND page [heads, page_size, dim] moves as
+    page_size rows of heads * dim, keeping the device byte order."""
+    if info.buffers.layout != KVBufferLayout.HND:
+        return buffer
+    return buffer.view(-1, buffer.shape[1], buffer.shape[3])
+
+
 class MHATokenToKVPoolHost(HostKVCache):
-    device_pool: MHATokenToKVPool
-    mtp_draft_device_pools: tuple[MHATokenToKVPool, ...] = ()
-
-    _transfer_device: torch.device
-
     def __init__(
         self,
-        device_pool: MHATokenToKVPool,
+        buffer_info: MHABufferInfo,
         host_to_device_ratio: float,
         host_size: int,
         page_size: int,
@@ -139,36 +204,91 @@ class MHATokenToKVPoolHost(HostKVCache):
         device: str = "cpu",
         allocator_type: str = "default",
         *,
-        mtp_draft_device_pools: Sequence[MHATokenToKVPool] = (),
+        device_capacity_tokens: int,
+        start_layer: int,
+        end_layer: int,
+        draft_buffer_infos: Sequence[MHABufferInfo] = (),
+        write_back_staging: torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | None = None,
         pool_label: str = "kv",
+        head_group_num: int = 1,
+        page_unified_layout: PageUnifiedLayout | None = None,
+        host_token_capacity: int | None = None,
+        io_backend: str = "kernel",
     ):
-        self.mtp_draft_device_pools = tuple(mtp_draft_device_pools)
-        self.target_layer_num = device_pool.layer_num
-        # Transfer buffers are captured below. The pool remains available for
-        # NPU transfer APIs and device layer ownership.
-        self.device_pool = device_pool
-        self._transfer_device = torch.device(device_pool.device)
-        self.dtype = device_pool.store_dtype
-        self.head_dim = device_pool.head_dim
-        self.v_head_dim = device_pool.v_head_dim
-        # Equal-width pools may store multiple attention rows per allocator token.
-        self.head_num = (
-            device_pool.row_dim // self.head_dim
-            if self.head_dim == self.v_head_dim
-            else device_pool.head_num
-        )
-        self.layer_num = self.target_layer_num + len(self.mtp_draft_device_pools)
-        # Scale-bearing subclasses need page coverage when computing token bytes.
+        self.io_backend = io_backend
+        if _is_xpu:
+            require_kvcacheio_ops(
+                pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
+            )
+        infos = (buffer_info, *draft_buffer_infos)
+        for info in infos:
+            if info.scales is not None and info.scales.layout not in (
+                KVScaleLayout.MXFP8_INTERLEAVED,
+                KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+            ):
+                raise ValueError(
+                    f"{pool_label}: MHA host transfers do not support "
+                    f"KV scale layout {info.scales.layout.value!r}."
+                )
+            info.validate()
+            # HND moves whole pages (see _transfer_rows); page_head and
+            # page_unified split host pages by head, HiSparse moves single tokens.
+            if info.buffers.layout == KVBufferLayout.HND and (
+                layout in ("page_head", "page_unified")
+                or isinstance(self, HiSparseHostPoolMixin)
+            ):
+                raise ValueError(
+                    f"{pool_label}: HiCache layout {layout!r} does not support "
+                    "the HND KV layout (SGLANG_USE_HND_KVCACHE)."
+                )
+            if info.transfer_buffers is None and (
+                info.buffers.k_data_ptrs is None or info.buffers.v_data_ptrs is None
+            ):
+                raise ValueError(
+                    f"{pool_label}: MHA host requires existing K/V pointer tables"
+                )
+        for depth, draft in enumerate(draft_buffer_infos):
+            if len(draft.buffers.k) != 1:
+                raise ValueError(
+                    f"{pool_label}: packed draft[{depth}] has {len(draft.buffers.k)} layers; expected 1"
+                )
+            target_geometry = (
+                buffer_info.head_num,
+                buffer_info.head_dim,
+                buffer_info.v_head_dim,
+                buffer_info.dtype,
+                buffer_info.device,
+            )
+            draft_geometry = (
+                draft.head_num,
+                draft.head_dim,
+                draft.v_head_dim,
+                draft.dtype,
+                draft.device,
+            )
+            if draft_geometry != target_geometry:
+                raise ValueError(
+                    f"{pool_label}: packed draft[{depth}] (heads, K width, V width, dtype, device)={draft_geometry}, expected {target_geometry}"
+                )
+        self.target_layer_num = len(buffer_info.buffers.k)
+        self._transfer_device = buffer_info.device
+        self.dtype = buffer_info.dtype
+        self.head_dim = buffer_info.head_dim
+        self.v_head_dim = buffer_info.v_head_dim
+        self.head_num = buffer_info.head_num
+        self.layer_num = self.target_layer_num + len(draft_buffer_infos)
+        self._buffer_infos = infos
+        self.head_group_num = head_group_num
         self.page_size = page_size
-        device_capacity = getattr(device_pool, "host_capacity_tokens", None)
+        self.page_unified_layout = page_unified_layout
         super().__init__(
             dtype=self.dtype,
-            device_capacity_tokens=(
-                device_pool.size if device_capacity is None else device_capacity
-            ),
+            device_capacity_tokens=device_capacity_tokens,
             size_per_token=self.get_size_per_token(),
-            start_layer=device_pool.start_layer,
-            end_layer=device_pool.end_layer,
+            start_layer=start_layer,
+            end_layer=end_layer,
             host_to_device_ratio=host_to_device_ratio,
             host_size=host_size,
             page_size=page_size,
@@ -177,25 +297,54 @@ class MHATokenToKVPoolHost(HostKVCache):
             device=device,
             allocator_type=allocator_type,
             pool_label=pool_label,
+            host_token_capacity=host_token_capacity,
         )
-        pools = (self.device_pool, *self.mtp_draft_device_pools)
-        self.device_k_buffers = tuple(b for pool in pools for b in pool.k_buffer)
-        self.device_v_buffers = tuple(b for pool in pools for b in pool.v_buffer)
-        self._initialize_transfer_views()
+        # HND host pages hold device page bytes: key them apart from NHD in L3.
+        if buffer_info.buffers.layout == KVBufferLayout.HND:
+            self.storage_format_tag = "hnd"
+        self.device_k_buffers = tuple(
+            _transfer_rows(b, info) for info in infos for b in info.buffers.k
+        )
+        self.device_v_buffers = tuple(
+            _transfer_rows(b, info) for info in infos for b in info.buffers.v
+        )
+        if buffer_info.transfer_buffers is None:
+            self.device_k_data_ptrs = (
+                torch.cat([info.buffers.k_data_ptrs for info in infos])
+                if draft_buffer_infos
+                else buffer_info.buffers.k_data_ptrs
+            )
+            self.device_v_data_ptrs = (
+                torch.cat([info.buffers.v_data_ptrs for info in infos])
+                if draft_buffer_infos
+                else buffer_info.buffers.v_data_ptrs
+            )
+        self._initialize_transfer_views(buffer_info, write_back_staging)
 
-    def _initialize_transfer_views(self) -> None:
+    def _initialize_transfer_views(self, buffer_info, write_back_staging) -> None:
         self.element_dim = self.head_num * self.head_dim
         self._init_device_row_stride((*self.device_k_buffers, *self.device_v_buffers))
         # The JIT HiCache kernels also build with hipcc (ROCm): the PTX-only
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
         # write-back kernel has a ROCm path, so enable them on HIP too. This
         # keeps the ROCm write-back path consistent with CUDA.
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size,
-            element_size=self.element_dim * self.dtype.itemsize,
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.can_use_jit = (
+            self.io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self.page_size,
+                element_size=self.element_dim * self.dtype.itemsize,
+            )
         )
 
-        if self.layout == "page_first":
+        if self.layout == "page_unified":
+            # No per-component per-layer view exists: a layer's K and V are
+            # interleaved inside each head group's block. The page_unified
+            # transfer kernels address the fused buffer directly instead.
+            self.k_data_refs = []
+            self.v_data_refs = []
+        elif self.layout in ("page_first", "page_first_direct"):
             # Transpose [page, layer, ...] -> [layer, page, ...] to get per-layer views
             # This swaps strides without copying data
             k_transposed = self.k_buffer.transpose(0, 1)
@@ -205,30 +354,26 @@ class MHATokenToKVPoolHost(HostKVCache):
         else:
             self.k_data_refs = [self.k_buffer[i] for i in range(self.layer_num)]
             self.v_data_refs = [self.v_buffer[i] for i in range(self.layer_num)]
-        self.k_data_ptrs = make_kernel_ptr_table(
-            self.k_data_refs,
-            self._transfer_device,
-            host_memory_registered=self.pin_memory,
-        )
-        self.v_data_ptrs = make_kernel_ptr_table(
-            self.v_data_refs,
-            self._transfer_device,
-            host_memory_registered=self.pin_memory,
-        )
-        if not _is_npu:
-            pools = (self.device_pool, *self.mtp_draft_device_pools)
-            self.device_k_data_ptrs = (
-                torch.cat([pool.k_data_ptrs for pool in pools])
-                if self.mtp_draft_device_pools
-                else self.device_pool.k_data_ptrs
+        self.k_data_ptrs = (
+            make_kernel_ptr_table(
+                self.k_data_refs,
+                self._transfer_device,
+                host_memory_registered=self.pin_memory,
             )
-            self.device_v_data_ptrs = (
-                torch.cat([pool.v_data_ptrs for pool in pools])
-                if self.mtp_draft_device_pools
-                else self.device_pool.v_data_ptrs
+            if self.k_data_refs
+            else None
+        )
+        self.v_data_ptrs = (
+            make_kernel_ptr_table(
+                self.v_data_refs,
+                self._transfer_device,
+                host_memory_registered=self.pin_memory,
             )
+            if self.v_data_refs
+            else None
+        )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
-        self._init_write_back_staging_buffers()
+        self._init_write_back_staging_buffers(buffer_info, write_back_staging)
 
     def get_size_per_token(self):
         return (
@@ -239,7 +384,9 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
 
     def get_hybrid_pool_buffer(self):
-        # Expose the K/V host tensors required for zero-copy I/O registration.
+        # Expose the host tensors required for zero-copy I/O registration.
+        if self.layout == "page_unified":
+            return [self.kv_buffer]
         return [self.k_buffer, self.v_buffer]
 
     def get_ksize_per_token(self):
@@ -268,6 +415,16 @@ class MHATokenToKVPoolHost(HostKVCache):
                 self.layer_num,
                 self.head_dim,
             )
+        elif self.layout == "page_unified":
+            self.page_unified_layout = self.page_unified_layout or PageUnifiedLayout(
+                page_size=self.page_size,
+                layer_num=self.layer_num,
+                head_num=self.head_num,
+                head_group_num=self.head_group_num,
+                head_dim=self.head_dim,
+                itemsize=self.dtype.itemsize,
+            )
+            dims = self.page_unified_layout.page_dims(self.page_num)
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
         self.token_stride_size = self.head_num * self.head_dim * self.dtype.itemsize
@@ -281,39 +438,48 @@ class MHATokenToKVPoolHost(HostKVCache):
             pin_memory=self.pin_memory,
             allocator=self.allocator,
             registration_granularity_bytes=(
-                self.page_size * self.layout_dim
+                # page_unified's block carries both components, so its page is
+                # twice page_size * layout_dim.
+                self.page_unified_layout.bytes_per_page
+                if self.layout == "page_unified"
+                else self.page_size * self.layout_dim
                 if self.layout in ("page_first", "page_first_direct")
                 else None
             ),
         )
         return buffer
 
-    def _init_write_back_staging_buffers(self):
+    def _init_write_back_staging_buffers(self, buffer_info, write_back_staging):
         self.staging_page_capacity = 0
         self.staging_token_capacity = 0
         self.staging_k_buffer = None
         self.staging_v_buffer = None
+        self.staging_buffer = None
         self.can_use_write_back_jit = False
-        # The staged kernel reads whole device pages, so it needs packed rows.
-        if (
-            self.layout != "page_first"
-            or not self.device_rows_packed
-            or not current_platform.capabilities.hicache_device_kernels
-        ):
+        if not current_platform.capabilities.hicache_device_kernels:
             return
-        page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        if self.layout == "page_unified":
+            self._require_packed_device_rows("page_unified staged write-back")
+            self._init_page_unified_staging(write_back_staging)
+            return
+        # The staged kernel reads whole device pages, so it needs packed rows.
+        if self.layout != "page_first" or not self.device_rows_packed:
+            return
         staging = prepare_mha_write_back_staging(
-            self.device_pool,
+            buffer_info,
             layer_num=self.layer_num,
             page_size=self.page_size,
-            page_capacity=page_capacity,
-            retain=False,
+            page_capacity=self.page_num,
+            staging=write_back_staging,
         )
         if staging is None:
             return
         self.can_use_write_back_jit = True
-        self.staging_page_capacity = page_capacity
-        self.staging_token_capacity = page_capacity * self.page_size
+        # Scratch prepared before KV sizing may cover more pages than remain.
+        self.staging_page_capacity = min(
+            self.page_num, staging[0].shape[0] // self.page_size
+        )
+        self.staging_token_capacity = self.staging_page_capacity * self.page_size
         self.staging_k_buffer, self.staging_v_buffer = (
             buffer[: self.staging_token_capacity] for buffer in staging
         )
@@ -326,6 +492,30 @@ class MHATokenToKVPoolHost(HostKVCache):
     def v_buffer(self):
         return self.kv_buffer[1]
 
+    if _is_xpu:
+        # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
+        # checked at construction; keep in step with their branches.
+        _kvcacheio_ops = {
+            "kernel": {
+                "layer_first": ("transfer_kv_per_layer", "transfer_kv_all_layer"),
+                "page_first": (
+                    "transfer_kv_per_layer_pf_lf",
+                    "transfer_kv_all_layer_lf_pf",
+                ),
+                "page_head": (
+                    "transfer_kv_per_layer_ph_lf",
+                    "transfer_kv_all_layer_lf_ph",
+                ),
+            },
+            "direct": {
+                "layer_first": ("transfer_kv_direct",),
+                "page_first_direct": (
+                    "transfer_kv_per_layer_direct_pf_lf",
+                    "transfer_kv_all_layer_direct_lf_pf",
+                ),
+            },
+        }
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -336,10 +526,9 @@ class MHATokenToKVPoolHost(HostKVCache):
         *,
         is_draft: bool = False,
     ):
-        if not is_draft and not self._is_device_layer_owned(device_pool, layer_id):
+        if not is_draft and not 0 <= layer_id < self.target_layer_num:
             return
-        # MTP draft layers do not participate in CP layer sharding.
-        host_layer_id = layer_id if is_draft else self._host_layer_index(layer_id)
+        host_layer_id = layer_id
 
         if io_backend != "kernel_ascend":
             device_k = self.device_k_buffers[layer_id]
@@ -359,7 +548,6 @@ class MHATokenToKVPoolHost(HostKVCache):
                         element_dim=self.element_dim,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_per_layer")
                     transfer_kv_per_layer(
                         src_k=self.k_buffer[host_layer_id],
                         dst_k=device_k,
@@ -368,6 +556,9 @@ class MHATokenToKVPoolHost(HostKVCache):
                         src_indices=host_indices,
                         dst_indices=device_indices,
                         item_size=self.token_stride_size,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_per_layer", device_is_src=False
+                        ),
                     )
             elif self.layout == "page_first":
                 if self.can_use_jit:
@@ -385,7 +576,6 @@ class MHATokenToKVPoolHost(HostKVCache):
                         element_dim=self.element_dim,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_per_layer_pf_lf")
                     transfer_kv_per_layer_pf_lf(
                         src_k=self.k_buffer,
                         dst_k=device_k,
@@ -396,7 +586,21 @@ class MHATokenToKVPoolHost(HostKVCache):
                         layer_id=host_layer_id,
                         item_size=self.token_stride_size,
                         src_layout_dim=self.layout_dim,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_per_layer_pf_lf", device_is_src=False
+                        ),
                     )
+            elif self.layout == "page_unified":
+                # Both directions read one byte order, so a loaded page is the
+                # page the write-back left, whichever side produced it.
+                jit_transfer_hicache_one_layer_page_unified_lf(
+                    device_k,
+                    device_v,
+                    self.kv_buffer,
+                    host_indices,
+                    device_indices,
+                    host_layer_id,
+                )
             elif self.layout == "page_head":
                 self._require_packed_device_rows("transfer_kv_per_layer_ph_lf")
                 transfer_kv_per_layer_ph_lf(
@@ -430,6 +634,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                     page_size=self.page_size,
                 )
             elif self.layout == "page_first_direct":
+                self._require_packed_device_rows("transfer_kv_per_layer_direct_pf_lf")
                 transfer_kv_per_layer_direct_pf_lf(
                     src_ptrs=[self.k_buffer, self.v_buffer],
                     dst_ptrs=[
@@ -445,33 +650,34 @@ class MHATokenToKVPoolHost(HostKVCache):
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
             if self.layout == "page_first_direct":
-                # Ascend-specific: transfer KV data for all layers when layer_id == 0
-                if host_layer_id == 0:
-                    for (
-                        device_k,
-                        device_v,
-                        host_k,
-                        host_v,
-                    ) in self._npu_transfer_buffers(device_pool):
-                        transfer_kv_dim_exchange(
-                            device_indices=device_indices,
-                            host_indices=host_indices,
-                            device_k=device_k,
-                            host_k=host_k,
-                            device_v=device_v,
-                            host_v=host_v,
-                            page_size=self.page_size,
-                            direction=TransferDirection.H2D,
-                        )
+                layer_start = 0
+                for device_k, device_v, host_k, host_v in self._npu_transfer_buffers():
+                    local_layer = host_layer_id - layer_start
+                    if not 0 <= local_layer < device_k.shape[0]:
+                        layer_start += device_k.shape[0]
+                        continue
+                    transfer_kv_per_layer_kv_split_pf_lf(
+                        device_indices=device_indices,
+                        host_indices=host_indices,
+                        device_k=device_k,
+                        host_k=host_k,
+                        device_v=device_v,
+                        host_v=host_v,
+                        page_size=self.page_size,
+                        device_layer_id=local_layer,
+                        host_layer_id=local_layer,
+                        impl="auto",
+                    )
+                    break
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
-    def _npu_transfer_buffers(self, target_device_pool):
+    def _npu_transfer_buffers(self):
         layer_start = 0
-        for pool in (target_device_pool, *self.mtp_draft_device_pools):
-            device_k, device_v = pool.get_hicache_transfer_buffers()
+        for info in self._buffer_infos:
+            device_k, device_v = info.transfer_buffers()
             layer_end = layer_start + device_k.shape[0]
             yield (
                 device_k,
@@ -508,7 +714,6 @@ class MHATokenToKVPoolHost(HostKVCache):
                         element_size=self.element_dim * self.dtype.itemsize,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_all_layer")
                     transfer_kv_all_layer(
                         src_k_layers=device_k_data_ptrs,
                         dst_k_layers=self.k_data_ptrs,
@@ -518,6 +723,9 @@ class MHATokenToKVPoolHost(HostKVCache):
                         dst_indices=host_indices,
                         item_size=self.token_stride_size,
                         num_layers=self.layer_num,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_all_layer", device_is_src=True
+                        ),
                     )
             elif self.layout == "page_first":
                 if self.can_use_write_back_jit:
@@ -548,7 +756,6 @@ class MHATokenToKVPoolHost(HostKVCache):
                         element_size=self.element_dim * self.dtype.itemsize,
                     )
                 else:
-                    self._require_packed_device_rows("transfer_kv_all_layer_lf_pf")
                     transfer_kv_all_layer_lf_pf(
                         src_k_layers=device_k_data_ptrs,
                         dst_k=self.k_buffer,
@@ -559,7 +766,19 @@ class MHATokenToKVPoolHost(HostKVCache):
                         item_size=self.token_stride_size,
                         dst_layout_dim=self.layout_dim,
                         num_layers=self.layer_num,
+                        **self._device_row_stride_kwargs(
+                            "transfer_kv_all_layer_lf_pf", device_is_src=True
+                        ),
                     )
+            elif self.layout == "page_unified":
+                jit_transfer_hicache_all_layer_staged_lf_page_unified(
+                    device_k_data_ptrs,
+                    device_v_data_ptrs,
+                    self._page_ids(device_indices),
+                    self._page_ids(host_indices),
+                    self.staging_buffer,
+                    self.kv_buffer,
+                )
             elif self.layout == "page_head":
                 self._require_packed_device_rows("transfer_kv_all_layer_lf_ph")
                 transfer_kv_all_layer_lf_ph(
@@ -587,6 +806,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                     page_size=self.page_size,
                 )
             elif self.layout == "page_first_direct":
+                self._require_packed_device_rows("transfer_kv_all_layer_direct_lf_pf")
                 transfer_kv_all_layer_direct_lf_pf(
                     src_ptrs=device_kv_buffers,
                     dst_ptrs=[self.k_buffer, self.v_buffer],
@@ -598,10 +818,8 @@ class MHATokenToKVPoolHost(HostKVCache):
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
             if self.layout == "page_first_direct":
-                for device_k, device_v, host_k, host_v in self._npu_transfer_buffers(
-                    device_pool
-                ):
-                    transfer_kv_dim_exchange(
+                for device_k, device_v, host_k, host_v in self._npu_transfer_buffers():
+                    transfer_kv_all_layer_kv_split_lf_pf(
                         device_indices=device_indices,
                         host_indices=host_indices,
                         device_k=device_k,
@@ -609,7 +827,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         device_v=device_v,
                         host_v=host_v,
                         page_size=self.page_size,
-                        direction=TransferDirection.D2H,
+                        impl="auto",
                     )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
@@ -617,7 +835,10 @@ class MHATokenToKVPoolHost(HostKVCache):
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
     def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
-        if self.layout == "layer_first":
+        if self.layout == "page_unified":
+            page_id = index // self.page_size
+            data_page = self.kv_buffer[page_id : page_id + 1]
+        elif self.layout == "layer_first":
             data_page = self.kv_buffer[:, :, index : index + self.page_size, :, :]
         elif self.layout == "page_first":
             data_page = self.kv_buffer[:, index : index + self.page_size, :, :, :]
@@ -639,7 +860,12 @@ class MHATokenToKVPoolHost(HostKVCache):
         ).flatten()
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        if self.layout == "layer_first":
+        if self.layout == "page_unified":
+            page_id = index // self.page_size
+            self.kv_buffer[page_id : page_id + 1] = data_page.reshape(
+                self.page_unified_layout.page_dims(1)
+            )
+        elif self.layout == "layer_first":
             self.kv_buffer[:, :, index : index + self.page_size, :, :] = (
                 data_page.reshape(
                     2,
@@ -724,6 +950,8 @@ class MHATokenToKVPoolHost(HostKVCache):
         """
         meta data for zero copy
         """
+        if self.layout == "page_unified":
+            return self._page_unified_buffer_meta(indices)
         assert len(indices) % self.page_size == 0
         ptr_list = []
         kv_buffer_data_ptr = self.kv_buffer.data_ptr()
@@ -810,19 +1038,44 @@ class MHATokenToKVPoolHost(HostKVCache):
 class MHATokenToKOnlyPoolHost(HostKVCache):
     """Host pool for MiniMax sparse index-K buffers (no index V)."""
 
-    device_pool: MHATokenToKOnlyPool
-
     def __init__(
         self,
-        device_pool: MHATokenToKOnlyPool,
+        buffer_info: IndexKeyBufferInfo,
         anchor_host: MHATokenToKVPoolHost,
         layout: str,
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        io_backend: str = "kernel",
     ):
+        buffer_info.validate()
+        if (
+            buffer_info.key_layout is not IndexKeyLayout.KEY_ROWS
+            or buffer_info.compress_ratio != 1
+            or buffer_info.page_size != anchor_host.page_size
+        ):
+            raise ValueError(
+                "K-only host requires uncompressed key-row index keys with "
+                f"page_size={anchor_host.page_size}, got "
+                f"key_layout={buffer_info.key_layout}, "
+                f"compress_ratio={buffer_info.compress_ratio}, "
+                f"page_size={buffer_info.page_size}"
+            )
+        first = buffer_info.buffers[0]
+        for layer, buffer in enumerate(buffer_info.buffers):
+            if buffer.shape[1:] != first.shape[1:] or buffer.dtype != first.dtype:
+                raise ValueError(
+                    f"K-only buffer[{layer}] has row_shape={tuple(buffer.shape[1:])}, "
+                    f"dtype={buffer.dtype}, expected {tuple(first.shape[1:])}, "
+                    f"{first.dtype}"
+                )
         self._destroyed = False
-        self.device_pool = device_pool
+        if _is_xpu:
+            require_kvcacheio_ops(
+                pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
+            )
+        self.device_k_buffers = buffer_info.buffers
+        self._transfer_device = first.device
         self.page_size = anchor_host.page_size
         self.layout = layout
         self.pin_memory = pin_memory
@@ -830,13 +1083,12 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         self.allocator = get_allocator_from_storage(allocator_type)
         # HostPoolGroup ANDs this over its pools; this pool skips HostKVCache.__init__
         self.can_use_write_back_jit = False
-        self.dtype = device_pool.store_dtype
-        self.start_layer = device_pool.start_layer
-        self.end_layer = device_pool.end_layer
-
-        self.head_num = device_pool.head_num
-        self.head_dim = device_pool.head_dim
-        self.layer_num = device_pool.layer_num
+        self.dtype = first.dtype
+        self.head_num, self.head_dim = first.shape[1:]
+        self.layer_num = len(self.device_k_buffers)
+        # PoolEntry maps model layers onto this compact host buffer axis.
+        self.start_layer = 0
+        self.end_layer = self.layer_num - 1
         self.element_dim = self.head_num * self.head_dim
         self.token_stride_size = self.element_dim * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
@@ -845,17 +1097,18 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         self.page_num = anchor_host.page_num
         self.size_per_token = self.get_size_per_token()
 
-        requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes(requested_bytes)
-        if requested_bytes > available_bytes:
+        allocation_bytes, available_bytes = host_memory_preflight(
+            self.get_mapping_lengths(), self.allocator, self._transfer_device
+        )
+        if allocation_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory for MiniMax index-K hierarchical cache. "
-                f"Requesting {requested_bytes / 1e9:.2f} GB but only have "
+                f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
         logger.info(
             "Allocating %.2f GB host memory for MiniMax sparse index-K (layout=%s).",
-            requested_bytes / 1e9,
+            allocation_bytes / 1e9,
             layout,
         )
 
@@ -863,13 +1116,19 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         self.lock = threading.RLock()
         self.clear()
 
-        self.can_use_jit = (_is_cuda or _is_hip) and can_use_hicache_jit_kernel(
-            page_size=self.page_size, element_size=self.token_stride_size
+        # Direct IO never calls the JIT kernels, so do not build them.
+        self.io_backend = io_backend
+        self.can_use_jit = (
+            io_backend == "kernel"
+            and (_is_cuda or _is_hip)
+            and can_use_hicache_jit_kernel(
+                page_size=self.page_size, element_size=self.token_stride_size
+            )
         )
         self.k_device_ptrs = torch.tensor(
-            [x.data_ptr() for x in self.device_pool.k_buffer],
+            [x.data_ptr() for x in self.device_k_buffers],
             dtype=torch.uint64,
-            device=self.device_pool.device,
+            device=self._transfer_device,
         )
         if self.layout == "page_first":
             transposed = self.k_buffer.transpose(0, 1)
@@ -880,7 +1139,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             self.k_data_refs = []
         self.k_data_ptrs = make_kernel_ptr_table(
             self.k_data_refs,
-            self.device_pool.device,
+            self._transfer_device,
             host_memory_registered=self.pin_memory,
         )
 
@@ -914,7 +1173,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             )
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
-        alloc_func = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
         self.k_buffer = alloc_func(
             dims,
             dtype=self.dtype,
@@ -931,6 +1190,27 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
     def get_hybrid_pool_buffer(self):
         return [self.k_buffer]
 
+    if _is_xpu:
+        # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
+        # checked at construction; keep in step with their branches.
+        # layer_first backs up one layer at a time.
+        _kvcacheio_ops = {
+            "kernel": {
+                "layer_first": ("transfer_kv_per_layer_mla",),
+                "page_first": (
+                    "transfer_kv_per_layer_mla_pf_lf",
+                    "transfer_kv_all_layer_mla_lf_pf",
+                ),
+            },
+            "direct": {
+                "layer_first": ("transfer_kv_direct",),
+                "page_first_direct": (
+                    "transfer_kv_per_layer_direct_pf_lf",
+                    "transfer_kv_all_layer_direct_lf_pf",
+                ),
+            },
+        }
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -946,7 +1226,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                 if self.can_use_jit:
                     jit_transfer_hicache_one_layer_mla(
                         page_size=self.page_size,
-                        cache_dst=device_pool.k_buffer[layer_id],
+                        cache_dst=self.device_k_buffers[layer_id],
                         cache_src=self.k_buffer[layer_id],
                         indices_dst=device_indices,
                         indices_src=host_indices,
@@ -955,7 +1235,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                 else:
                     transfer_kv_per_layer_mla(
                         src=self.k_buffer[layer_id],
-                        dst=device_pool.k_buffer[layer_id],
+                        dst=self.device_k_buffers[layer_id],
                         src_indices=host_indices,
                         dst_indices=device_indices,
                         item_size=self.token_stride_size,
@@ -964,7 +1244,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                 if self.can_use_jit:
                     jit_transfer_hicache_one_layer_mla(
                         page_size=self.page_size,
-                        cache_dst=device_pool.k_buffer[layer_id],
+                        cache_dst=self.device_k_buffers[layer_id],
                         cache_src=self.k_data_refs[layer_id],
                         indices_dst=device_indices,
                         indices_src=host_indices,
@@ -973,7 +1253,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                 else:
                     transfer_kv_per_layer_mla_pf_lf(
                         src=self.k_buffer,
-                        dst=device_pool.k_buffer[layer_id],
+                        dst=self.device_k_buffers[layer_id],
                         src_indices=host_indices,
                         dst_indices=device_indices,
                         layer_id=layer_id,
@@ -986,7 +1266,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             if self.layout == "layer_first":
                 transfer_kv_direct(
                     src_layers=[self.k_buffer[layer_id]],
-                    dst_layers=[device_pool.k_buffer[layer_id]],
+                    dst_layers=[self.device_k_buffers[layer_id]],
                     src_indices=host_indices,
                     dst_indices=device_indices,
                     page_size=self.page_size,
@@ -994,7 +1274,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             elif self.layout == "page_first_direct":
                 transfer_kv_per_layer_direct_pf_lf(
                     src_ptrs=[self.k_buffer],
-                    dst_ptrs=[device_pool.k_buffer[layer_id]],
+                    dst_ptrs=[self.device_k_buffers[layer_id]],
                     src_indices=host_indices,
                     dst_indices=device_indices,
                     layer_id=layer_id,
@@ -1015,7 +1295,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                         jit_transfer_hicache_one_layer_mla(
                             page_size=self.page_size,
                             cache_dst=self.k_buffer[layer_id],
-                            cache_src=device_pool.k_buffer[layer_id],
+                            cache_src=self.device_k_buffers[layer_id],
                             indices_dst=host_indices,
                             indices_src=device_indices,
                             element_dim=self.element_dim,
@@ -1023,7 +1303,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                 else:
                     for layer_id in range(self.layer_num):
                         transfer_kv_per_layer_mla(
-                            src=device_pool.k_buffer[layer_id],
+                            src=self.device_k_buffers[layer_id],
                             dst=self.k_buffer[layer_id],
                             src_indices=device_indices,
                             dst_indices=host_indices,
@@ -1056,7 +1336,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         elif io_backend == "direct":
             if self.layout == "layer_first":
                 transfer_kv_direct(
-                    src_layers=device_pool.k_buffer,
+                    src_layers=self.device_k_buffers,
                     dst_layers=self.k_data_refs,
                     src_indices=device_indices,
                     dst_indices=host_indices,
@@ -1064,7 +1344,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                 )
             elif self.layout == "page_first_direct":
                 transfer_kv_all_layer_direct_lf_pf(
-                    src_ptrs=device_pool.k_buffer,
+                    src_ptrs=self.device_k_buffers,
                     dst_ptrs=[self.k_buffer],
                     src_indices=device_indices,
                     dst_indices=host_indices,
@@ -1143,22 +1423,37 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         element_size_list = [element_size] * len(ptr_list)
         return ptr_list, element_size_list
 
+    def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
+        # Same layouts and per-page stride as get_page_buffer_meta.
+        if self.layout not in ("page_first", "page_first_direct"):
+            return False
+        stride = self.page_size * self.layout_dim
+        base_aligned = self.k_buffer.data_ptr() % page_size_bytes == 0
+        return base_aligned and stride % page_size_bytes == 0
+
 
 class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
     """Layer-first MHA host pool with page-granular HiSparse allocation."""
 
     def __init__(
         self,
-        device_pool: MHATokenToKVPool,
+        buffer_info: MHABufferInfo,
         host_to_device_ratio: float,
         page_size: int,
+        *,
+        device_capacity_tokens: int,
+        start_layer: int,
+        end_layer: int,
     ):
         super().__init__(
-            device_pool=device_pool,
+            buffer_info=buffer_info,
             host_to_device_ratio=host_to_device_ratio,
             host_size=0,
             page_size=page_size,
             layout="layer_first",
+            device_capacity_tokens=device_capacity_tokens,
+            start_layer=start_layer,
+            end_layer=end_layer,
         )
 
     def get_contiguous_buf_infos(self):
@@ -1229,6 +1524,11 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
     def get_ksize_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize
 
+    def get_mapping_lengths(self) -> list[int]:
+        kv_bytes = self.size * self.size_per_token
+        k_bytes = self.size * self.get_ksize_per_token()
+        return [k_bytes, kv_bytes - k_bytes]
+
     def init_kv_buffer(self):
         if self.layout == "page_first":
             k_dims = (self.size, self.layer_num, self.head_num, self.head_dim)
@@ -1297,6 +1597,24 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
             "Use a backend that does not use this interface (e.g. mooncake, simm)."
         )
 
+    if _is_xpu:
+        # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
+        # checked at construction; keep in step with their branches.
+        _kvcacheio_ops = {
+            "kernel": {
+                "page_first": (
+                    "transfer_kv_per_layer_mla_pf_lf",
+                    "transfer_kv_all_layer_mla_lf_pf",
+                ),
+            },
+            "direct": {
+                "page_first_direct": (
+                    "transfer_kv_per_layer_direct_pf_lf",
+                    "transfer_kv_all_layer_direct_lf_pf",
+                ),
+            },
+        }
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -1307,10 +1625,9 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         *,
         is_draft: bool = False,
     ):
-        if not is_draft and not self._is_device_layer_owned(device_pool, layer_id):
+        if not is_draft and not 0 <= layer_id < self.target_layer_num:
             return
-        # MTP draft layers do not participate in CP layer sharding.
-        host_layer_id = layer_id if is_draft else self._host_layer_index(layer_id)
+        host_layer_id = layer_id
 
         if io_backend != "kernel_ascend":
             device_k = self.device_k_buffers[layer_id]
@@ -1538,25 +1855,24 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         )
 
 
-def get_mha_host_pool_cls(device_pool: MHATokenToKVPool) -> type:
-    """Pick the right MHA host-pool class based on the device pool's K/V dims.
-
-    Returns ``MHATokenToKVPoolMXFP8Host`` for the block-scaled MXFP8 pool (its
-    UE8M0 scales must travel with the payload),
-    ``AsymmetricMHATokenToKVPoolHost`` when ``head_dim != v_head_dim``
-    (e.g. MiMo-V2), else the default ``MHATokenToKVPoolHost``.
-    """
-    if isinstance(device_pool, MHATokenToKVPoolMXFP8):
-        if device_pool.head_dim != device_pool.v_head_dim:
+def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
+    scale_layout = buffer_info.scales.layout if buffer_info.scales is not None else None
+    if scale_layout in (
+        KVScaleLayout.MXFP8_INTERLEAVED,
+        KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
+    ):
+        if buffer_info.head_dim != buffer_info.v_head_dim:
             raise NotImplementedError(
                 "MXFP8 HiCache does not support asymmetric K/V head dimensions yet."
             )
-
         from sglang.srt.mem_cache.pool_host.mha_mxfp8 import (
             MHATokenToKVPoolMXFP8Host,
+            NPUModelSlimMXFP8KDynamicVPerChannelHost,
         )
 
+        if scale_layout == KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL:
+            return NPUModelSlimMXFP8KDynamicVPerChannelHost
         return MHATokenToKVPoolMXFP8Host
-    if device_pool.head_dim != device_pool.v_head_dim:
+    if buffer_info.head_dim != buffer_info.v_head_dim:
         return AsymmetricMHATokenToKVPoolHost
     return MHATokenToKVPoolHost

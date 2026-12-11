@@ -2,13 +2,15 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from io import BytesIO
-from urllib.parse import unquote, urlparse
+from typing import BinaryIO
+from urllib.parse import unquote, unquote_to_bytes, urlparse
 
-import imageio
 import numpy as np
 import PIL.Image
 import PIL.ImageOps
@@ -16,7 +18,18 @@ import requests
 import torch
 from packaging import version
 
-from sglang.srt.utils.common import get_image_bytes as srt_get_image_bytes
+from sglang.kernels import get_kernel
+from sglang.multimodal_gen.runtime.utils.image_io import temporary_media_directory
+from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import (
+    MAX_DECODED_BYTES,
+    ByteBudget,
+    charge_base64,
+    charge_media_bytes,
+    check_decoded_bytes,
+)
+from sglang.srt.multimodal.media_io import get_image_bytes as srt_get_image_bytes
+from sglang.srt.multimodal.media_io import media_url_timeout, open_remote_media
 
 if version.parse(version.parse(PIL.__version__).base_version) >= version.parse("9.1.0"):
     PIL_INTERPOLATION = {
@@ -90,6 +103,86 @@ def normalize(images: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
     return 2.0 * images - 1.0
 
 
+def preprocess_image(
+    image: PIL.Image.Image,
+    *,
+    device: torch.device,
+    size: tuple[int, int] | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+) -> torch.Tensor:
+    """Pillow Lanczos resize, crop, and [-1, 1] normalization to [1, C, H, W].
+
+    Size is (width, height); crop is (top, left, height, width).
+    Non-RGB inputs and small images retain the CPU recipe.
+    """
+    width, height = size or image.size
+    if (
+        device.type != "cuda"
+        or torch.version.hip is not None
+        or envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
+        or image.mode != "RGB"
+        or max(image.width * image.height, width * height) < 256 * 256
+    ):
+        if size is not None:
+            image = image.resize(size, PIL.Image.Resampling.LANCZOS)
+        if crop is not None:
+            top, left, height, width = crop
+            image = image.crop((left, top, left + width, top + height))
+        return normalize(numpy_to_pt(pil_to_numpy(image))).to(device)
+
+    # upload compact pixels; the lookup table preserves the CPU FP32 rounding
+    pixels = torch.from_numpy(np.array(image)).to(device, non_blocking=True)
+    resize_rgb = get_kernel("mm.resize_rgb")
+    if crop == (0, 0, height, width):
+        crop = None
+    pixels = resize_rgb(
+        pixels,
+        height,
+        width,
+        filter="lanczos",
+        reference="pillow",
+        crop=crop,
+        mean=(0.5, 0.5, 0.5),
+        std=(0.5, 0.5, 0.5),
+    )
+    return pixels.unsqueeze(0).permute(0, 3, 1, 2)
+
+
+def call_with_sanitized_media_errors(
+    read: Callable, *args, invalid_input: str | None = None
+):
+    try:
+        return read(*args)
+    except requests.RequestException as exc:
+        # Requests errors can retain both the original URL and the prepared request.
+        category = next(
+            (
+                cls
+                for cls in (
+                    requests.Timeout,
+                    requests.TooManyRedirects,
+                    requests.HTTPError,
+                    requests.ConnectionError,
+                )
+                if isinstance(exc, cls)
+            ),
+            (
+                requests.exceptions.InvalidURL
+                if isinstance(exc, ValueError)
+                else requests.RequestException
+            ),
+        )
+        status = exc.response.status_code if exc.response is not None else None
+        detail = f" (HTTP {status})" if type(status) is int else ""
+        error = category(f"Media download failed: {category.__name__}{detail}.")
+    except ValueError:
+        if invalid_input is None:
+            raise
+        error = ValueError(invalid_input)
+    # Raise outside the handler so the outgoing error does not retain the HTTP error.
+    raise error from None
+
+
 # adapted from diffusers.utils import load_image
 def load_image(
     image: str | bytes | PIL.Image.Image,
@@ -107,10 +200,16 @@ def load_image(
     """
     if isinstance(image, (str, bytes)):
         if isinstance(image, str) and os.path.isfile(image):
+            charge_media_bytes(os.stat(image).st_size)
             image = PIL.Image.open(image)
         else:
             # in-memory loading path
-            image = PIL.Image.open(BytesIO(srt_get_image_bytes(image)))
+            data = call_with_sanitized_media_errors(
+                srt_get_image_bytes,
+                image,
+                invalid_input="Invalid or disallowed image source.",
+            )
+            image = PIL.Image.open(BytesIO(data))
     elif not isinstance(image, PIL.Image.Image):
         raise ValueError(
             "Incorrect format used for the image. Should be bytes, a URL, a local path, base64/data URL, or a PIL image."
@@ -126,12 +225,77 @@ def load_image(
     return image
 
 
+_VIDEO_DOWNLOAD_TIMEOUT_S = 60
+
+
+def download_video_to_stream(video: str, output: BinaryIO) -> None:
+    """Fetch a remote video into a caller-owned stream under the media URL policy.
+
+    ``open_remote_media`` checks every redirect hop, pins each connection to
+    the checked address, and bounds the body by the configured size cap; the
+    body is streamed instead of buffered in memory.
+    """
+    with open_remote_media(video, media_url_timeout(_VIDEO_DOWNLOAD_TIMEOUT_S)) as (
+        _,
+        chunks,
+    ):
+        for chunk in chunks:
+            output.write(chunk)
+
+
+@contextmanager
+def open_video_source(video: str) -> Iterator[BinaryIO]:
+    """A seekable stream over a client-supplied video, for PyAV to open.
+
+    FFmpeg never sees the client string, so it cannot pick a protocol
+    (``file:``, ``concat:``, ...) from it. Open the stream with
+    ``options={"protocol_whitelist": "data"}`` so a demuxer cannot fetch the
+    URLs a playlist names. Remote clips are fully staged under the download cap.
+    """
+    with ExitStack() as files:
+        try:
+            scheme = urlparse(video).scheme.lower()
+            if scheme in ("http", "https"):
+                # An explicitly configured scratch volume must not fall back to another disk.
+                root = os.environ.get("TMPDIR") or None
+                if root is not None and not os.path.isabs(root):
+                    raise ValueError("TMPDIR must be absolute")
+                stream = files.enter_context(tempfile.TemporaryFile(dir=root))
+                download_video_to_stream(video, stream)
+                stream.seek(0)
+            elif scheme == "data":
+                metadata, encoded = video.split(",", 1)
+                payload = unquote_to_bytes(encoded)
+                if metadata.lower().endswith(";base64"):
+                    encoded = b"".join(payload.split()).decode("ascii")
+                    charge_base64(encoded)
+                    payload = base64.b64decode(encoded, validate=True)
+                else:
+                    charge_media_bytes(len(payload))
+                stream = files.enter_context(BytesIO(payload))
+            elif not scheme or len(scheme) == 1:
+                stream = files.enter_context(open(video, "rb"))
+                charge_media_bytes(os.fstat(stream.fileno()).st_size)
+            else:
+                stream = None
+        except (ValueError, OSError) as exc:
+            # Both HTTP and filesystem exceptions may retain the original source.
+            category = type(exc).__name__
+        else:
+            if stream is None:
+                raise ValueError("Unsupported video path scheme")
+            yield stream
+            return
+        raise ValueError(f"Could not open video source ({category}).")
+
+
 # adapted from diffusers.utils import load_video
 def load_video(
     video: str,
     convert_method: (
         Callable[[list[PIL.Image.Image]], list[PIL.Image.Image]] | None
     ) = None,
+    max_frames: int | None = None,
 ) -> list[PIL.Image.Image]:
     """
     Loads `video` to a list of PIL Image.
@@ -141,68 +305,122 @@ def load_video(
         convert_method (Callable[[List[PIL.Image.Image]], List[PIL.Image.Image]], *optional*):
             A conversion method to apply to the video after loading it. When set to `None` the images will be converted
             to "RGB".
+        max_frames (`int`, *optional*):
+            Stop decoding after this many frames. Decoding is sequential, so a caller that only needs a prefix of a
+            long clip should pass it here instead of slicing the result; the frames returned are the same either way.
     Returns:
         `List[PIL.Image.Image]`:
             The video as a list of PIL images.
     """
-    is_url = video.startswith("http://") or video.startswith("https://")
-    is_file = os.path.isfile(video)
-    was_tempfile_created = False
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError(f"max_frames must be positive, got {max_frames}.")
+    pil_images = _read_video_source(video, max_frames)
+    return convert_method(pil_images) if convert_method is not None else pil_images
 
-    if not (is_url or is_file):
-        raise ValueError(
-            f"Incorrect path or URL. URLs must start with `http://` or `https://`, and {video} is not a valid path."
-        )
 
-    if is_url:
-        response = requests.get(video, stream=True)
-        if response.status_code != 200:
-            raise ValueError(
-                f"Failed to download video. Status code: {response.status_code}"
-            )
+@contextmanager
+def local_video_path(video: str) -> Iterator[str]:
+    """A local file for a client-supplied video: an http(s) URL is downloaded to
+    a temp file that lives for the ``with`` body; anything else is yielded as is."""
+    if not video.lower().startswith(("http://", "https://")):
+        if os.path.isfile(video):
+            charge_media_bytes(os.stat(video).st_size)
+        yield video
+        return
+    parsed_url = call_with_sanitized_media_errors(
+        urlparse, video, invalid_input="Invalid video URL."
+    )
+    file_name = os.path.basename(unquote(parsed_url.path))
+    # FFmpeg probes the content; a client-chosen suffix such as .m3u8
+    # would let it read the file as a playlist of further URLs.
+    suffix = ".gif" if file_name.lower().endswith(".gif") else ".mp4"
+    with temporary_media_directory() as temp_dir:
+        video_path = os.path.join(temp_dir, f"video{suffix}")
+        with open(video_path, "wb") as output:
+            call_with_sanitized_media_errors(download_video_to_stream, video, output)
+        yield video_path
 
-        parsed_url = urlparse(video)
-        file_name = os.path.basename(unquote(parsed_url.path))
 
-        suffix = os.path.splitext(file_name)[1] or ".mp4"
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
-            video_path = temp_file.name
-            video_data = response.iter_content(chunk_size=8192)
-            for chunk in video_data:
-                temp_file.write(chunk)
+def _read_video_source(video: str, max_frames: int | None) -> list[PIL.Image.Image]:
+    with local_video_path(video) as video_path:
+        if not os.path.isfile(video_path):
+            raise ValueError("Expected an existing video file or an HTTP(S) URL.")
+        return _read_video_frames(video_path, max_frames)
 
-        video = video_path
 
+def _read_video_frames(
+    video: str, max_frames: int | None = None
+) -> list[PIL.Image.Image]:
     pil_images = []
+    decoded = ByteBudget(MAX_DECODED_BYTES)
     if video.endswith(".gif"):
         gif = PIL.Image.open(video)
         try:
-            while True:
+            while max_frames is None or len(pil_images) < max_frames:
+                decoded.charge(gif.width * gif.height * len(gif.getbands()))
                 pil_images.append(gif.copy())
+                if max_frames is not None and len(pil_images) == max_frames:
+                    break
                 gif.seek(gif.tell() + 1)
         except EOFError:
             pass
+        finally:
+            gif.close()
 
     else:
-        try:
-            imageio.plugins.ffmpeg.get_exe()
-        except AttributeError:
-            raise AttributeError(
-                "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
-            ) from None
-
-        with imageio.get_reader(video) as reader:
-            # Read all frames
-            for frame in reader:
-                pil_images.append(PIL.Image.fromarray(frame))
-
-    if was_tempfile_created:
-        os.remove(video_path)
-
-    if convert_method is not None:
-        pil_images = convert_method(pil_images)
+        for frame in _iter_ffmpeg_frames(video, max_frames):
+            decoded.charge(frame.nbytes)
+            pil_images.append(PIL.Image.fromarray(frame))
 
     return pil_images
+
+
+def _iter_ffmpeg_frames(video: str, max_frames: int | None) -> Iterator[np.ndarray]:
+    import imageio
+
+    try:
+        imageio.plugins.ffmpeg.get_exe()
+    except AttributeError:
+        raise AttributeError(
+            "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
+        ) from None
+
+    with imageio.get_reader(video) as reader:
+        size = reader.get_meta_data().get("size")
+        if size:
+            check_decoded_bytes(size[0] * size[1] * 3)
+        # Closing the reader early stops the ffmpeg subprocess, so a prefix
+        # costs only the frames it needs.
+        for count, frame in enumerate(reader, start=1):
+            yield frame
+            if max_frames is not None and count >= max_frames:
+                break
+
+
+def iter_video_frames(
+    video: str, max_frames: int | None = None
+) -> Iterator[np.ndarray | PIL.Image.Image]:
+    """Yield the frames :func:`load_video` returns, one at a time as they decode.
+
+    A local non-GIF clip yields the decoder's ``uint8 [H, W, C]`` arrays, and URLs
+    and GIFs yield :func:`load_video`'s PIL images.
+    """
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError(f"max_frames must be positive, got {max_frames}.")
+    if video.endswith(".gif") or not os.path.isfile(video):
+        yield from load_video(video, max_frames=max_frames)
+        return
+    for frame in _iter_ffmpeg_frames(video, max_frames):
+        check_decoded_bytes(frame.nbytes)
+        yield np.asarray(frame)
+
+
+def rgb_hwc_uint8(frame: np.ndarray | PIL.Image.Image) -> np.ndarray:
+    if isinstance(frame, np.ndarray):
+        if frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3:
+            return frame
+        frame = PIL.Image.fromarray(frame)
+    return np.asarray(frame.convert("RGB"), dtype=np.uint8)
 
 
 def get_default_height_width(
@@ -257,32 +475,11 @@ def resize(
     image: PIL.Image.Image | np.ndarray | torch.Tensor,
     height: int,
     width: int,
-    resize_mode: str = "default",  # "default", "fill", "crop"
+    resize_mode: str = "default",  # only "default" is supported
     resample: str = "lanczos",
 ) -> PIL.Image.Image | np.ndarray | torch.Tensor:
-    """
-    Resize image.
-
-    Args:
-        image (`PIL.Image.Image`, `np.ndarray` or `torch.Tensor`):
-            The image input, can be a PIL image, numpy array or pytorch tensor.
-        height (`int`):
-            The height to resize to.
-        width (`int`):
-            The width to resize to.
-        resize_mode (`str`, *optional*, defaults to `default`):
-            The resize mode to use, can be one of `default` or `fill`. If `default`, will resize the image to fit
-            within the specified width and height, and it may not maintaining the original aspect ratio. If `fill`,
-            will resize the image to fit within the specified width and height, maintaining the aspect ratio, and
-            then center the image within the dimensions, filling empty with data from image. If `crop`, will resize
-            the image to fit within the specified width and height, maintaining the aspect ratio, and then center
-            the image within the dimensions, cropping the excess. Note that resize_mode `fill` and `crop` are only
-            supported for PIL image input.
-
-    Returns:
-        `PIL.Image.Image`, `np.ndarray` or `torch.Tensor`:
-            The resized image.
-    """
+    """Resize a PIL image to (width, height) with the given resample filter,
+    ignoring the aspect ratio. Only ``resize_mode="default"`` is supported."""
     if resize_mode != "default" and not isinstance(image, PIL.Image.Image):
         raise ValueError(
             f"Only PIL image input is supported for resize_mode {resize_mode}"

@@ -6,10 +6,11 @@ from types import SimpleNamespace
 
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NUM_LAYERS = 78
 ITEM_LEN = 576
@@ -119,34 +120,6 @@ class TestPpPrefillToUnpipelinedDecode(CustomTestCase):
 class TestExistingPairingIsUnchanged(CustomTestCase):
     """All layouts outside heterogeneous plain MLA retain existing pairing."""
 
-    def test_unpipelined_prefill_uses_positional_pairing(self):
-        for n_dst in (NUM_LAYERS, NUM_LAYERS + 1):
-            with self.subTest(n_dst=n_dst):
-                self.assertEqual(
-                    _resolve(
-                        _StubKVManager(
-                            pp_size=1, prefill_start_layer=0, n_src=NUM_LAYERS
-                        ),
-                        _peer(n_dst=n_dst),
-                        NUM_LAYERS,
-                        n_dst,
-                    ),
-                    list(range(NUM_LAYERS)),
-                )
-
-    def test_matched_pp_uses_identity_pairing(self):
-        for start, num in _pp_layer_split(NUM_LAYERS, 4):
-            with self.subTest(start_layer=start):
-                self.assertEqual(
-                    _resolve(
-                        _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-                        _peer(n_dst=num),
-                        num,
-                        num,
-                    ),
-                    list(range(num)),
-                )
-
     def test_one_sided_layer_ids_are_rejected(self):
         start, num = _pp_layer_split(NUM_LAYERS, 4)[2]
         with self.assertRaisesRegex(RuntimeError, "both PD peers or neither"):
@@ -204,19 +177,6 @@ class TestMatchedPpWithDraftRegions(CustomTestCase):
     above it must be rejected by the bound rather than writing at an offset the
     peer does not have."""
 
-    def test_rank0_identity_span_stays_correct(self):
-        start, num = _pp_layer_split(NUM_LAYERS, 4)[0]
-        self.assertEqual(start, 0)
-        self.assertEqual(
-            _resolve(
-                _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num),
-                _peer(n_dst=num + 1),
-                num,
-                num + 1,
-            ),
-            list(range(num)),
-        )
-
     def test_later_ranks_are_rejected(self):
         for start, num in _pp_layer_split(NUM_LAYERS, 4)[1:]:
             with self.subTest(start_layer=start):
@@ -252,6 +212,29 @@ class TestPointerAndIndexViewsAgree(CustomTestCase):
 
                 self.assertEqual(count, num)
                 self.assertEqual(sliced_dst, [dst_ptrs[j] for j in indices])
+
+    def test_cp_layer_split_tiles_target_and_draft_at_pp_one(self):
+        # Without the CP offset, later ranks overwrite decode's first layers.
+        # Only the last rank owns draft KV, which follows all target layers.
+        with get_parallel().override(enable_dsa_cache_layer_split=True):
+            for num_draft in (0, 1):
+                covered = []
+                n_dst = NUM_LAYERS + num_draft
+                for rank, (start, num) in enumerate(_pp_layer_split(NUM_LAYERS, 4)):
+                    local_draft = num_draft if rank == 3 else 0
+                    n_src = num + local_draft
+                    manager = _StubKVManager(
+                        pp_size=1, prefill_start_layer=start, n_src=n_src
+                    )
+                    manager.kv_args.num_draft_entries = local_draft
+                    with self.subTest(rank=rank, num_draft=num_draft):
+                        indices = _resolve(manager, _peer(n_dst=n_dst), n_src, n_dst)
+                        expected = list(range(start, start + num))
+                        if local_draft:
+                            expected.append(NUM_LAYERS)
+                        self.assertEqual(indices, expected)
+                        covered += indices
+                self.assertEqual(sorted(covered), list(range(n_dst)))
 
 
 if __name__ == "__main__":

@@ -1,101 +1,12 @@
+import re
 import sys
 from typing import Optional
 
 import pytest
 import torch
-import triton
-import triton.language as tl
 from sgl_kernel import merge_state_v2
 
-
-@triton.jit
-def merge_state_kernel(
-    output,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE] v_merged
-    output_lse,  # [NUM_TOKENS, NUM_HEADS] s_merged
-    prefix_output,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE] v_a
-    prefix_lse,  # [NUM_TOKENS, NUM_HEADS] s_a
-    suffix_output,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE] v_b
-    suffix_lse,  # [NUM_TOKENS, NUM_HEADS] s_b
-    HEAD_SIZE: tl.constexpr,
-    PADDED_HEAD_SIZE: tl.constexpr,
-    OUTPUT_LSE: tl.constexpr,
-):
-    token_idx = tl.program_id(0)
-    num_tokens = tl.num_programs(0)
-    head_idx = tl.program_id(1)
-    num_heads = tl.num_programs(1)
-
-    p_lse = tl.load(prefix_lse + token_idx * num_heads + head_idx)
-    s_lse = tl.load(suffix_lse + token_idx * num_heads + head_idx)
-    p_lse = float("-inf") if p_lse == float("inf") else p_lse
-    s_lse = float("-inf") if s_lse == float("inf") else s_lse
-
-    max_lse = tl.maximum(p_lse, s_lse)
-    p_lse = p_lse - max_lse
-    s_lse = s_lse - max_lse
-    out_se = tl.exp(p_lse) + tl.exp(s_lse)
-
-    if OUTPUT_LSE:
-        out_lse = tl.log(out_se) + max_lse
-        tl.store(output_lse + token_idx * num_heads + head_idx, out_lse)
-
-    head_arange = tl.arange(0, PADDED_HEAD_SIZE)
-    head_mask = head_arange < HEAD_SIZE
-    p_out = tl.load(
-        prefix_output
-        + token_idx * num_heads * HEAD_SIZE
-        + head_idx * HEAD_SIZE
-        + head_arange,
-        mask=head_mask,
-    )
-    s_out = tl.load(
-        suffix_output
-        + token_idx * num_heads * HEAD_SIZE
-        + head_idx * HEAD_SIZE
-        + head_arange,
-        mask=head_mask,
-    )
-
-    p_scale = tl.exp(p_lse) / out_se
-    s_scale = tl.exp(s_lse) / out_se
-    out = p_out * p_scale + s_out * s_scale
-    tl.store(
-        output + token_idx * num_heads * HEAD_SIZE + head_idx * HEAD_SIZE + head_arange,
-        out,
-        mask=head_mask,
-    )
-
-
-def merge_state_triton(
-    prefix_output: torch.Tensor,
-    prefix_lse: torch.Tensor,
-    suffix_output: torch.Tensor,
-    suffix_lse: torch.Tensor,
-    output: Optional[torch.Tensor] = None,
-    output_lse: Optional[torch.Tensor] = None,
-) -> None:
-    num_tokens = output.shape[0]
-    num_query_heads = output.shape[1]
-    head_size = output.shape[2]
-    padded_head_size = triton.next_power_of_2(head_size)
-    # Avoid creating new tensors if they are already provided
-    if output is None:
-        output = torch.empty_like(prefix_output)
-    if output_lse is None:
-        output_lse = torch.empty_like(prefix_lse)
-
-    merge_state_kernel[(num_tokens, num_query_heads)](
-        output,
-        output_lse,
-        prefix_output,
-        prefix_lse,
-        suffix_output,
-        suffix_lse,
-        head_size,
-        padded_head_size,
-        output_lse is not None,
-    )
-    return output, output_lse
+from sglang.kernels.ops.attention.merge_state import merge_state_triton
 
 
 # Naive PyTorch Implements of Merge Attn States
@@ -285,7 +196,7 @@ def test_merge_attn_states(
 
             avg_time = total_time / repeat_times
             return avg_time, output_fn, output_lse_fn
-        except Exception as e:
+        except Exception:
             return 0, output_fn, output_lse_fn
 
     # 0. Run the Torch kernel
@@ -375,6 +286,91 @@ def test_merge_attn_states(
         len(NUM_BATCH_TOKENS) * len(HEAD_SIZES) * len(NUM_QUERY_HEADS) * len(DTYPES)
     ):
         generate_markdown_table()
+
+
+def _merge_args(num_tokens=4, num_heads=8, head_size=128):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    v = torch.randn(
+        num_tokens, num_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    s = torch.randn(num_tokens, num_heads, dtype=torch.float32, device="cuda")
+    return v, s, v.clone(), s.clone()
+
+
+def test_merge_state_v2_rejects_sliced_output_without_writing():
+    args = _merge_args()
+    buf = torch.full((4, 16, 128), 99.0, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="v_merged must be contiguous"):
+        merge_state_v2(*args, v_merged=buf[:, :8, :])
+    torch.cuda.synchronize()
+    assert torch.all(buf == 99.0)
+
+
+def test_merge_state_v2_rejects_sliced_lse_output_without_writing():
+    args = _merge_args()
+    buf = torch.full((4, 16), 99.0, dtype=torch.float32, device="cuda")
+    with pytest.raises(RuntimeError, match="s_merged must be contiguous"):
+        merge_state_v2(*args, s_merged=buf[:, :8])
+    torch.cuda.synchronize()
+    assert torch.all(buf == 99.0)
+
+
+@pytest.mark.parametrize(
+    "name, shape, dtype, message",
+    [
+        ("v_merged", (4, 4, 128), torch.bfloat16, "v_merged.size(1) != v_a.size(1)"),
+        (
+            "v_merged",
+            (4, 8, 128),
+            torch.float16,
+            "CHECK_EQ(v_a.dtype(), v_merged.dtype())",
+        ),
+        ("s_merged", (4, 4), torch.float32, "s_merged.size(1) != s_a.size(1)"),
+        (
+            "s_merged",
+            (4, 8),
+            torch.float16,
+            "CHECK_EQ(s_merged.scalar_type(), at::ScalarType::Float)",
+        ),
+    ],
+)
+def test_merge_state_v2_rejects_bad_output(name, shape, dtype, message):
+    args = _merge_args()
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        merge_state_v2(*args, **{name: torch.empty(shape, dtype=dtype, device="cuda")})
+
+
+def test_merge_state_v2_rejects_mismatched_v_b_dtype():
+    v_a, s_a, v_b, s_b = _merge_args()
+    message = "CHECK_EQ(v_b.dtype(), v_merged.dtype())"
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        merge_state_v2(v_a, s_a, v_b.half(), s_b)
+
+
+def test_merge_state_v2_rejects_zero_head_size():
+    args = _merge_args(head_size=0)
+    with pytest.raises(RuntimeError, match="positive multiple of pack_size"):
+        merge_state_v2(*args)
+
+
+@pytest.mark.parametrize("name", ["v_a", "v_b", "v_merged"])
+def test_merge_state_v2_rejects_unaligned_view(name):
+    v_a, s_a, v_b, s_b = _merge_args()
+    kwargs = dict(v_a=v_a, s_a=s_a, v_b=v_b, s_b=s_b, v_merged=v_a.clone())
+    flat = torch.zeros(v_a.numel() + 1, dtype=v_a.dtype, device="cuda")
+    kwargs[name] = flat[1:].view_as(v_a)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        merge_state_v2(**kwargs)
+
+
+def test_merge_state_v2_empty_input():
+    args = _merge_args(num_tokens=0)
+    output, output_lse = merge_state_v2(*args)
+    assert output.shape == (0, 8, 128)
+    assert output_lse.shape == (0, 8)
+    torch.cuda.synchronize()
+    assert (torch.ones(1, device="cuda") + 1).item() == 2
 
 
 if __name__ == "__main__":

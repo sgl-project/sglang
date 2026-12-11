@@ -19,7 +19,9 @@ import multiprocessing as mp
 import signal
 import threading
 import time
+import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
 
@@ -27,15 +29,24 @@ import psutil
 import setproctitle
 import zmq
 
+from sglang.srt.elastic_ep.topology import (
+    attn_replica_size,
+    physical_ep_rank_to_dp_rank,
+    physical_ep_size_to_dp_size,
+    validate_matching_attention_topology,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
+    ElasticDrainClearReq,
     ElasticScaleUpdateReq,
     ProfileReq,
+    ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     sock_recv,
@@ -44,9 +55,10 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
+from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.req_time_stats import DPControllerReqTimeStats
 from sglang.srt.observability.startup_time import aggregate_scheduler_startup_times
@@ -59,6 +71,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    is_control_broadcast_local,
     publish,
 )
 from sglang.srt.server_args import (
@@ -67,24 +80,33 @@ from sglang.srt.server_args import (
     ServerArgs,
 )
 from sglang.srt.utils import numa_utils
-from sglang.srt.utils.common import (
-    configure_logger,
-    kill_itself_when_parent_died,
-    maybe_reindex_device_id,
-)
+from sglang.srt.utils.common import TypeBasedDispatcher
+from sglang.srt.utils.device import local_worker_gpu_id, maybe_reindex_device_id
+from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
     bind_port,
     get_zmq_socket,
     get_zmq_socket_on_host,
 )
+from sglang.srt.utils.process import kill_itself_when_parent_died
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import Watchdog
-from sglang.utils import TypeBasedDispatcher, get_exception_traceback
 
 logger = logging.getLogger(__name__)
 
 SCHEDULER_PIDS_ARG = "scheduler_pids"
+
+
+@dataclass(frozen=True)
+class WorkerPortHandshake:
+    worker_ports: list[int]
+    attn_tp_size: int
+    attn_cp_size: int
+
+
+class DPRoutingUnavailable(RuntimeError):
+    """No DP worker can take this request; the only failure the event loop absorbs."""
 
 
 class LoadBalanceMethod(Enum):
@@ -163,9 +185,14 @@ class DataParallelController:
 
         # Init inter-process communication
         self.context = zmq.Context(1 + get_parallel().num_dp_ranks)
+        self.send_to_tokenizer = None
         if get_parallel().node_rank == 0:
             self.recv_from_tokenizer = get_zmq_socket(
                 self.context, zmq.PULL, port_args.scheduler_input_ipc_name, False
+            )
+            # Lets an unroutable request be aborted back to its client.
+            self.send_to_tokenizer = get_zmq_socket(
+                self.context, zmq.PUSH, port_args.tokenizer_ipc_name, False
             )
 
         # Dispatch method
@@ -183,12 +210,22 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_TOKENS,
         )
 
-        self.launch_dp_size: int = get_parallel().num_dp_ranks
-        self.max_dp_size: int = (
-            get_parallel().max_ep_size or get_parallel().num_dp_ranks
-        )
+        parallel = get_parallel()
+        self.launch_dp_size: int = parallel.num_dp_ranks
+        self.attn_replica_size = attn_replica_size()
+        if (
+            get_exec().moe.elastic_ep_backend is not None
+            and parallel.max_ep_size is not None
+            and parallel.max_ep_size > parallel.tp_size
+        ):
+            self.max_dp_size = physical_ep_size_to_dp_size(
+                parallel.max_ep_size,
+                self.attn_replica_size,
+            )
+        else:
+            self.max_dp_size = parallel.num_dp_ranks
         assert self.max_dp_size >= self.launch_dp_size, (
-            f"--max-ep-size ({self.max_dp_size}) must be >= "
+            f"maximum DP size ({self.max_dp_size}) must be >= "
             f"--dp ({self.launch_dp_size})."
         )
 
@@ -205,14 +242,19 @@ class DataParallelController:
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()
+        self._scheduler_init_info_lock = threading.Lock()
+        self._scheduler_init_infos: list[dict] = []
 
         # Launch data parallel workers
         self.scheduler_procs = []
+        self.local_kv_hint_sources = []
         self.local_kv_event_sources = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
         self._active_count_cache: int = self.launch_dp_size
+        # Slots draining for a shrink: still sent control messages, but not requests.
+        self._draining_slots: set[int] = set()
 
         if get_parallel().attn_dp_enabled:
             self.launch_dp_attention_schedulers(server_args, port_args)
@@ -221,8 +263,9 @@ class DataParallelController:
             # within its own attn_tp_group instead of the full tp_group.
             # Otherwise fall back to the original behaviour: send to only the
             # first leader, which then broadcasts over the full tp_group.
-            local_ctrl = get_parallel().enable_dp_attention_local_control_broadcast
-            self.control_message_step = 1 if local_ctrl else get_parallel().tp_size
+            self.control_message_step = (
+                1 if is_control_broadcast_local() else get_parallel().tp_size
+            )
         else:
             self.launch_dp_schedulers(server_args, port_args)
             self.control_message_step = 1
@@ -239,33 +282,29 @@ class DataParallelController:
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("data_parallel_controller")
 
+    def _send_to_worker(self, slot: int, obj) -> None:
+        if slot not in self._draining_slots:
+            sock_send(self.workers[slot], obj)
+            return
+        # A retiree exits before the DPC learns it left, and a blocking send to its
+        # peerless PUSH socket would wedge this loop. A live peer never refuses
+        # (SNDHWM=0), so only a departed retiree's message is dropped.
+        try:
+            sock_send(self.workers[slot], obj, flags=zmq.NOBLOCK)
+        except zmq.Again:
+            logger.debug("[DPC] retiring slot %d has left; dropped %s", slot, type(obj))
+
     def send_to_all_workers(self, obj):
         for i, worker in enumerate(self.workers):
             if worker is not None and self.status[i]:
-                sock_send(worker, obj)
+                self._send_to_worker(i, obj)
 
     def send_control_message(self, obj):
         for i in self._active_workers[:: self.control_message_step]:
-            worker = self.workers[i]
-            if worker is not None:
-                sock_send(worker, obj)
+            if self.workers[i] is not None:
+                self._send_to_worker(i, obj)
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
-        if get_exec().moe.elastic_ep_backend is not None:
-            if len(ranks.status) != self.max_dp_size:
-                logger.warning(
-                    "[Elastic EP][DPC] active rank status len=%d != max_dp_size=%d; "
-                    "ignoring update",
-                    len(ranks.status),
-                    self.max_dp_size,
-                )
-                return
-            self.status = [
-                self.dp_active[i] and bool(ranks.status[i])
-                for i in range(self.max_dp_size)
-            ]
-            self._refresh_active_workers()
-            return
         if len(ranks.status) != self.max_dp_size:
             logger.warning(
                 "[DPC] update_active_ranks: status len=%d != max_dp_size=%d; "
@@ -274,7 +313,11 @@ class DataParallelController:
                 self.max_dp_size,
             )
             return
-        self.status = list(ranks.status)
+
+        self.status = [
+            self.dp_active[i] and bool(ranks.status[i]) for i in range(self.max_dp_size)
+        ]
+        self._refresh_active_workers()
 
     def add_elastic_workers(self, slot_offset: int, slot_count: int):
         """Activate a range of pre-bound worker slots."""
@@ -309,6 +352,43 @@ class DataParallelController:
             self._active_count_cache,
             self.max_dp_size,
         )
+
+    def remove_elastic_workers(self, slot_offset: int, slot_count: int):
+        """Deactivate retired slots, keeping ZMQ sockets bound for a later regrow."""
+        end = slot_offset + slot_count
+        if end > self.max_dp_size:
+            raise ValueError(
+                f"remove_elastic_workers: {slot_offset}+{slot_count} > {self.max_dp_size}"
+            )
+        for slot in range(slot_offset, end):
+            self.dp_active[slot] = self.status[slot] = False
+        self._refresh_active_workers()
+
+    def _dispatch_elastic_scale_request(self, obj: ScaleElasticEPReqInput) -> None:
+        """Forward so retirees start draining, then stop routing new work to them."""
+        self.send_control_message(obj)
+        if obj.new_ep_size < self._active_count_cache:
+            # Retirees are the contiguous tail of the active list.
+            self._draining_slots = {
+                slot for slot in self._active_workers if slot >= obj.new_ep_size
+            }
+
+    def _dispatch_elastic_scale_update(self, msg: ElasticScaleUpdateReq) -> None:
+        # Terminal either way: the slots are gone, or the shrink failed and they stay.
+        self._draining_slots = set()
+        # A failure reaches here only when ranks departed; it carries their slots.
+        if msg.direction == "shrink":
+            self.remove_elastic_workers(msg.slot_offset, msg.slot_count)
+        else:
+            self.add_elastic_workers(msg.slot_offset, msg.slot_count)
+
+    def _routable_workers(self) -> list[int]:
+        """Active workers that may receive new requests (excludes draining slots)."""
+        if not self._draining_slots:
+            return self._active_workers
+        return [
+            slot for slot in self._active_workers if slot not in self._draining_slots
+        ]
 
     def _refresh_active_workers(self) -> None:
         self._active_workers = [
@@ -361,14 +441,22 @@ class DataParallelController:
         )
         if has_user_request and self.refresh_load_budget_on_dispatch:
             self.refresh_load_budget()
-        for req in batch_req:
-            self.dispatching_with_trace(req, refresh_load_budget=False)
+        self._dispatch_batch_items(batch_req)
 
     def dispatch_batch_embedding(self, batch_req: BatchTokenizedEmbeddingReqInput):
         if self.refresh_load_budget_on_dispatch:
             self.refresh_load_budget()
+        self._dispatch_batch_items(batch_req)
+
+    def _dispatch_batch_items(self, batch_req) -> None:
+        # Per item: the batch has no rid to abort, and one unroutable item must not
+        # strand the rest.
         for req in batch_req:
-            self.dispatching_with_trace(req, refresh_load_budget=False)
+            try:
+                self.dispatching_with_trace(req, refresh_load_budget=False)
+            except DPRoutingUnavailable as exc:
+                logger.warning("[DPC] %s (%s)", exc, type(req).__name__)
+                self._abort_undispatchable(req, str(exc))
 
     def init_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
@@ -379,13 +467,13 @@ class DataParallelController:
                 (BatchTokenizedEmbeddingReqInput, self.dispatch_batch_embedding),
                 (BlockReqInput, self.send_to_all_workers),
                 (ProfileReq, self.send_to_all_workers),
+                # A scheduler ignores an abort for a rid it has not received yet,
+                # so every DP rank gets the abort on the socket its requests use.
+                (AbortReq, self.send_to_all_workers),
                 (ActiveRanksOutput, self.update_active_ranks),
-                (
-                    ElasticScaleUpdateReq,
-                    lambda msg: self.add_elastic_workers(
-                        msg.slot_offset, msg.slot_count
-                    ),
-                ),
+                (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
+                (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
+                (ScaleElasticEPReqInput, self._dispatch_elastic_scale_request),
             ]
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)
@@ -471,7 +559,7 @@ class DataParallelController:
         Returns:
             List of worker ports (same on all nodes after broadcast).
         """
-        is_joiner = get_exec().moe.is_ep_scale_joiner
+        is_joiner = get_exec().moe.is_ep_offset_joiner
         if get_parallel().dist_init_addr is None or is_joiner:
             na = NetworkAddress(
                 get_serving().host or "127.0.0.1",
@@ -489,7 +577,16 @@ class DataParallelController:
             )
         else:
             # Other nodes: Receive worker ports from node 0
-            return self._receive_ports_as_client(endpoint)
+            return self._receive_ports_as_client(endpoint).worker_ports
+
+    @staticmethod
+    def _make_worker_port_handshake(worker_ports: list[int]) -> WorkerPortHandshake:
+        parallel = get_parallel()
+        return WorkerPortHandshake(
+            worker_ports=worker_ports,
+            attn_tp_size=parallel.attn_tp_size,
+            attn_cp_size=parallel.attn_cp_size,
+        )
 
     def _broadcast_ports_as_server(
         self, endpoint: str, expected_clients: int, worker_ports: list[int]
@@ -497,6 +594,7 @@ class DataParallelController:
         """Broadcast worker ports to all client nodes."""
         logger.debug(f"Broadcasting worker ports to {expected_clients} client nodes")
         logger.debug(f"Worker ports: {worker_ports}")
+        handshake = self._make_worker_port_handshake(worker_ports)
 
         rep_socket = get_zmq_socket(self.context, zmq.REP, endpoint, True)
 
@@ -508,7 +606,7 @@ class DataParallelController:
                 logger.debug(f"Received handshake from node {client_rank}")
 
                 # Send worker ports to client
-                sock_send(rep_socket, wrap_as_pickle(worker_ports))
+                sock_send(rep_socket, wrap_as_pickle(handshake))
                 connected_clients += 1
                 logger.debug(
                     f"Sent worker ports to {connected_clients}/{expected_clients} nodes"
@@ -522,14 +620,14 @@ class DataParallelController:
             else:
                 threading.Thread(
                     target=self._reply_ports_as_server,
-                    args=(rep_socket, worker_ports),
+                    args=(rep_socket, handshake),
                     daemon=True,
                 ).start()
 
-    def _reply_ports_as_server(self, rep_socket: zmq.Socket, worker_ports: list[int]):
-        """Background thread: serve the pre-bound worker-port list to
-        late-arriving elastic joiners. Publishes port numbers only; the primary
-        keeps ownership of every socket."""
+    def _reply_ports_as_server(
+        self, rep_socket: zmq.Socket, handshake: WorkerPortHandshake
+    ):
+        """Serve pre-bound worker ports and topology to elastic joiners."""
         while True:
             try:
                 client_rank = sock_recv(rep_socket)
@@ -541,10 +639,10 @@ class DataParallelController:
             logger.debug(f"Received handshake from node {client_rank}")
 
             # Send worker ports to client
-            sock_send(rep_socket, wrap_as_pickle(worker_ports))
+            sock_send(rep_socket, wrap_as_pickle(handshake))
             logger.debug(f"Sent worker ports to node {client_rank}")
 
-    def _receive_ports_as_client(self, endpoint: str) -> list[int]:
+    def _receive_ports_as_client(self, endpoint: str) -> WorkerPortHandshake:
         """Receive worker ports from the server node."""
         logger.debug("Connecting to node 0 to receive worker ports")
         node_rank = get_parallel().node_rank
@@ -558,9 +656,13 @@ class DataParallelController:
             sock_send(req_socket, wrap_as_pickle(str(node_rank)))
 
             # Receive worker ports
-            worker_ports = sock_recv(req_socket)
-            logger.debug(f"Received {len(worker_ports)} worker ports from node 0")
-            return worker_ports
+            handshake = sock_recv(req_socket)
+            if not isinstance(handshake, WorkerPortHandshake):
+                raise RuntimeError("Invalid worker-port handshake from node 0")
+            logger.debug(
+                f"Received {len(handshake.worker_ports)} worker ports from node 0"
+            )
+            return handshake
         except zmq.Again:
             logger.error("Timeout waiting for worker ports from node 0")
             raise RuntimeError(
@@ -568,12 +670,6 @@ class DataParallelController:
             )
         finally:
             req_socket.close()
-
-    def _joiner_local_tp_span(self, server_args: ServerArgs) -> int:
-        return get_parallel().tp_size
-
-    def _joiner_slot_offset(self, server_args: ServerArgs) -> int:
-        return get_parallel().ep_join_rank_offset
 
     def launch_dp_attention_schedulers(
         self, server_args: ServerArgs, port_args: PortArgs
@@ -584,16 +680,35 @@ class DataParallelController:
             bind_host = NetworkAddress.parse(get_parallel().dist_init_addr).host
 
         worker_ports = []
-        if get_exec().moe.is_ep_scale_joiner:
-            # Scale joiners connect to their pre-bound primary worker sockets.
+        if get_exec().moe.is_ep_offset_joiner:
+            # Offset joiners connect to their pre-bound primary worker sockets.
             primary = NetworkAddress.parse(get_parallel().dist_init_addr)
             primary_endpoint = NetworkAddress(
                 primary.host, primary.port + DP_ATTENTION_HANDSHAKE_PORT_DELTA
             ).to_tcp()
-            all_ports = self._receive_ports_as_client(primary_endpoint)
-            offset = self._joiner_slot_offset(server_args)
-            local_tp_span = self._joiner_local_tp_span(server_args)
-            broadcasted_ports = all_ports[offset : offset + local_tp_span]
+            handshake = self._receive_ports_as_client(primary_endpoint)
+            parallel = get_parallel()
+            validate_matching_attention_topology(
+                primary_attn_tp_size=handshake.attn_tp_size,
+                primary_attn_cp_size=handshake.attn_cp_size,
+                joining_attn_tp_size=parallel.attn_tp_size,
+                joining_attn_cp_size=parallel.attn_cp_size,
+            )
+            primary_replica_size = handshake.attn_tp_size * handshake.attn_cp_size
+            offset = physical_ep_rank_to_dp_rank(
+                parallel.ep_join_rank_offset,
+                primary_replica_size,
+            )
+            broadcasted_ports = handshake.worker_ports[
+                offset : offset + parallel.num_dp_ranks
+            ]
+            if len(broadcasted_ports) != parallel.num_dp_ranks:
+                raise ValueError(
+                    "Primary has insufficient reserved attention-DP worker ports "
+                    f"for join offset {parallel.ep_join_rank_offset} "
+                    f"(requested {parallel.num_dp_ranks}, got "
+                    f"{len(broadcasted_ports)})."
+                )
         elif get_parallel().node_rank == 0:
             # Elastic primaries reserve sockets for the maximum DP size.
             bind_count = (
@@ -603,7 +718,7 @@ class DataParallelController:
             )
             for slot in range(bind_count):
                 worker_port, worker_socket = get_zmq_socket_on_host(
-                    self.context, zmq.PUSH, host=bind_host
+                    self.context, zmq.PUSH, host=bind_host, restrict_peers=True
                 )
                 worker_ports.append(worker_port)
                 self.workers[slot] = worker_socket
@@ -647,8 +762,8 @@ class DataParallelController:
 
         nnodes_per_tp_group = nnodes_per_pp_rank
         tp_size_per_node = get_parallel().tp_size // nnodes_per_tp_group
-        if get_exec().moe.is_ep_scale_joiner:
-            # Scale joiners enumerate their full local TP span.
+        if get_exec().moe.is_ep_offset_joiner:
+            # Offset joiners enumerate their full local TP span.
             tp_rank_range = range(get_parallel().tp_size)
             tp_size_per_node = get_parallel().tp_size
         else:
@@ -673,8 +788,7 @@ class DataParallelController:
                     rank_port_args = PortArgs.init_new(
                         server_args, dp_rank, worker_ports
                     )
-                    if get_exec().moe.is_ep_scale_joiner:
-                        # Scale-joiner outputs return through the primary tokenizer.
+                    if get_exec().moe.is_ep_offset_joiner:
                         primary_addr = NetworkAddress.parse(
                             get_parallel().dist_init_addr
                         )
@@ -690,11 +804,14 @@ class DataParallelController:
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
 
-                gpu_id = (
-                    get_device().base_gpu_id
-                    + base_gpu_id
-                    + ((pp_rank % pp_size_per_node) * tp_size_per_node)
-                    + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
+                gpu_id = local_worker_gpu_id(
+                    get_device().base_gpu_id,
+                    get_device().gpu_id_step,
+                    tp_size_per_node,
+                    tp_rank,
+                    pp_rank,
+                    pp_size_per_node,
+                    dp_gpu_offset=base_gpu_id,
                 )
                 # Derive the child's EP rank for its display label.
                 moe_ep_rank = (
@@ -709,9 +826,10 @@ class DataParallelController:
 
                 # Scheduler internals use local ranks; logs use global ranks.
                 offset = get_parallel().ep_join_rank_offset
+                dp_offset = physical_ep_rank_to_dp_rank(offset, self.attn_replica_size)
                 display_tp_rank = tp_rank + offset
                 display_moe_ep_rank = moe_ep_rank + offset
-                display_dp_rank = dp_rank + offset if dp_rank is not None else None
+                display_dp_rank = dp_rank + dp_offset if dp_rank is not None else None
 
                 with self.env_lock, maybe_reindex_device_id(gpu_id) as gpu_id:
                     scheduler_args = (
@@ -750,19 +868,55 @@ class DataParallelController:
             scheduler_info.append(scheduler_pipe_readers[i].recv())
 
         # Pure-DP TP groups launch concurrently. Their ready replies contain
-        # only publishers owned by schedulers on this node.
+        # only router sources owned by schedulers on this node.
+        hint_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_hint_sources", [])
+        ]
+        event_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_event_sources", [])
+        ]
         with self.env_lock:
-            self.local_kv_event_sources.extend(
-                source
-                for info in scheduler_info
-                for source in info.get("kv_event_sources", [])
+            # Only a storage backend owning a router source reports any.
+            self.local_kv_hint_sources.extend(hint_sources)
+            self.local_kv_event_sources.extend(event_sources)
+
+        self._record_scheduler_init_infos(scheduler_info)
+
+    def _record_scheduler_init_infos(self, infos: list[dict]) -> None:
+        with self._scheduler_init_info_lock:
+            self._scheduler_init_infos.extend(infos)
+            self.max_total_num_tokens = infos[0]["max_total_num_tokens"]
+            self.max_req_len = infos[0]["max_req_len"]
+            self.max_req_input_len = infos[0]["max_req_input_len"]
+            self.startup_time = aggregate_scheduler_startup_times(
+                info.get("startup_time") for info in self._scheduler_init_infos
             )
 
-        self.max_total_num_tokens = scheduler_info[0]["max_total_num_tokens"]
-        self.max_req_input_len = scheduler_info[0]["max_req_input_len"]
-        self.startup_time = aggregate_scheduler_startup_times(
-            info.get("startup_time") for info in scheduler_info
-        )
+    def get_init_info(self) -> dict:
+        """Build the parent handshake without dropping or choosing a replica layout."""
+        with self._scheduler_init_info_lock:
+            init_info = {
+                "max_total_num_tokens": self.max_total_num_tokens,
+                "max_req_len": self.max_req_len,
+                "max_req_input_len": self.max_req_input_len,
+                "startup_time": self.startup_time,
+            }
+            layout = merge_l3_layouts(
+                [
+                    info.get("hicache_object_layout")
+                    for info in self._scheduler_init_infos
+                ]
+            )
+            for info in self._scheduler_init_infos:
+                if info.get("router_l3_layout"):
+                    init_info["router_l3_layout"] = info["router_l3_layout"]
+        if layout is not None:
+            init_info["hicache_object_layout"] = layout
+        return init_info
 
     def dispatch_health_check(self, req: Req) -> None:
         # This policy routes by request metadata, not shared load-balancing state.
@@ -773,7 +927,8 @@ class DataParallelController:
         if self.maybe_external_dp_rank_routing(req):
             return
 
-        active = self._active_workers
+        # Not a retiring slot: its scheduler may exit before the DPC learns it left.
+        active = self._routable_workers()
         if not active:
             raise RuntimeError("No active DP workers are available for health checks.")
 
@@ -791,9 +946,10 @@ class DataParallelController:
                 rank < 0
                 or rank >= len(self.workers)
                 or rank not in self._active_workers
+                or rank in self._draining_slots
                 or self.workers[rank] is None
             ):
-                raise ValueError(f"DP rank {rank} is not active.")
+                raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
             sock_send(self.workers[rank], req)
             return True
@@ -803,58 +959,95 @@ class DataParallelController:
         if self.maybe_external_dp_rank_routing(req):
             return
 
-        active = self._active_workers
+        active = self._routable_workers()
         if not active:
-            raise RuntimeError("No active DP workers are available for routing.")
-        attempts = 0
-        while attempts < len(active):
-            slot = active[self.round_robin_counter % len(active)]
-            self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
-            if self.status[slot]:
-                logger.debug(f"Choose worker {slot}")
-                sock_send(self.workers[slot], req)
-                return
-            attempts += 1
-        raise RuntimeError(
-            f"Cannot route request: all {len(active)} active DP workers "
-            "are unavailable."
-        )
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+
+        slot = active[self.round_robin_counter % len(active)]
+        self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
+        logger.debug(f"Choose worker {slot}")
+        sock_send(self.workers[slot], req)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
 
-        assert req.bootstrap_room is not None, (
-            "req.bootstrap_room should not be None. Do not send requests directly to "
-            "prefill or decode instances; send to the router instead."
-        )
+        if req.bootstrap_room is None:
+            # No decode looks it up by room (the Rust frontend assigns none to a
+            # request sent straight to a PD server); the scheduler answers or rejects it.
+            self.round_robin_scheduler(req)
+            return
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[target_rank], req)
+        sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[target_worker], req)
+        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        estimated_tokens = len(req.input_ids)
+        # input_embeds requests carry input_ids=None.
+        estimated_tokens = (
+            len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
+        )
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[target_worker], req)
+        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+
+    def _redirect_if_draining(self, slot: int) -> int:
+        """Move a pick from the full worker set off a draining slot, round-robin."""
+        if slot not in self._draining_slots:
+            return slot
+        routable = self._routable_workers()
+        if not routable:
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+        chosen = routable[self.round_robin_counter % len(routable)]
+        self.round_robin_counter = (self.round_robin_counter + 1) % len(routable)
+        return chosen
+
+    def _abort_undispatchable(self, recv_req, message: str) -> None:
+        """Fail the request back to the tokenizer; dropped, its client waits forever."""
+        rid = getattr(recv_req, "rid", None)
+        if not rid or self.send_to_tokenizer is None:
+            return
+        try:
+            sock_send(self.send_to_tokenizer, AbortReq(rid=rid, abort_message=message))
+        except Exception:
+            logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
     def event_loop(self):
+        poller = zmq.Poller()
+        poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+        watchdog_timeout = get_device().soft_watchdog_timeout
+        poll_timeout_ms = 100
+        if watchdog_timeout is not None:
+            # Wake to feed the watchdog even when requests stop arriving.
+            poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
+
         while True:
+            self.soft_watchdog.feed()
+            if not poller.poll(poll_timeout_ms):
+                continue
             while True:
                 self.soft_watchdog.feed()
                 try:
                     recv_req = sock_recv(self.recv_from_tokenizer, flags=zmq.NOBLOCK)
                 except zmq.ZMQError:
                     break
-                self._request_dispatcher(recv_req)
+                try:
+                    self._request_dispatcher(recv_req)
+                except DPRoutingUnavailable as exc:
+                    # Per-request, e.g. a retired-slot pin; other errors still raise.
+                    logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
+                    self._abort_undispatchable(recv_req, str(exc))
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
@@ -907,20 +1100,22 @@ def run_data_parallel_controller_process(
         )
         init_info = {
             "status": "ready",
-            "max_total_num_tokens": controller.max_total_num_tokens,
-            "max_req_input_len": controller.max_req_input_len,
-            "startup_time": controller.startup_time,
+            **controller.get_init_info(),
             SCHEDULER_PIDS_ARG: scheduler_pids,
         }
-        if get_serving().grpc_port is not None and not (
-            get_serving().smg_grpc_mode or get_serving().grpc_mode
-        ):
+        if controller.local_kv_hint_sources:
+            init_info["kv_hint_sources"] = sorted(
+                controller.local_kv_hint_sources, key=lambda source: source["dp_rank"]
+            )
+        # Schedulers report raw event sources only for a storage backend that
+        # publishes its own residency.
+        if controller.local_kv_event_sources:
             init_info["kv_event_sources"] = sorted(
                 controller.local_kv_event_sources, key=lambda source: source["dp_rank"]
             )
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.
-        if get_parallel().node_rank == 0 and not get_exec().moe.is_ep_scale_joiner:
+        if get_parallel().node_rank == 0 and not get_exec().moe.is_ep_offset_joiner:
             controller.event_loop()
         if prelaunched_schedulers is not None:
             # The launcher owns these processes. Their pipes close when they exit.
@@ -931,6 +1126,7 @@ def run_data_parallel_controller_process(
                 f"Scheduler or DataParallelController {proc.pid} terminated with {proc.exitcode}"
             )
     except Exception:
-        traceback = get_exception_traceback()
-        logger.error(f"DataParallelController hit an exception: {traceback}")
+        logger.error(
+            f"DataParallelController hit an exception: {traceback.format_exc()}"
+        )
         parent_process.send_signal(signal.SIGQUIT)

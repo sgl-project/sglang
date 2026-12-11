@@ -23,7 +23,6 @@ class MpsPlatform(Platform):
     device_name: str = "mps"
     device_type: str = "mps"
     dispatch_key: str = "MPS"
-    device_control_env_var: str = "MPS_VISIBLE_DEVICES"
 
     @classmethod
     @lru_cache(maxsize=1)
@@ -54,25 +53,17 @@ class MpsPlatform(Platform):
     @classmethod
     @lru_cache(maxsize=1)
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-
-        return psutil.virtual_memory().total
-
-    @classmethod
-    def is_async_output_supported(cls, enforce_eager: bool | None) -> bool:
-        if enforce_eager:
-            logger.warning(
-                "To see benefits of async output processing, enable MPS "
-                "graph. Since, enforce-eager is enabled, async output "
-                "processor cannot be used"
-            )
-            return False
-        return True
+        limit = torch.mps.recommended_max_memory()
+        if limit <= 0:
+            raise RuntimeError("Metal reported a non-positive working-set limit")
+        return limit
 
     @classmethod
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:
-        return 0.0
+        # Driver allocation includes resident cached MPS buffers.
+        return float(torch.mps.driver_allocated_memory())
 
     @classmethod
     def get_available_gpu_memory(
@@ -86,8 +77,10 @@ class MpsPlatform(Platform):
         if empty_cache:
             torch.mps.empty_cache()
 
-        # For MPS, available memory is essentially the system available memory
-        free_memory = psutil.virtual_memory().available
+        headroom = (
+            torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
+        )
+        free_memory = min(psutil.virtual_memory().available, max(headroom, 0))
 
         if distributed:
             import torch.distributed as dist

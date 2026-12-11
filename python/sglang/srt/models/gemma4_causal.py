@@ -35,6 +35,7 @@ from sglang.kernels.ops.moe.gemma4_routing import (
 )
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
     append_stages,
@@ -53,29 +54,50 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.utils import reads_scoped_fused_shards
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbedding
-from sglang.srt.models.utils import (
-    create_fused_set_kv_buffer_arg,
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_lora,
+    get_parallel,
+    get_server_args,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
-from sglang.srt.utils import add_prefix, make_pp_layers
+from sglang.srt.utils import is_cpu
 
 logger = logging.getLogger(__name__)
+
+_is_cpu = is_cpu()
+if _is_cpu:
+    gemma_qkv_rmsnorm = torch.ops.sgl_kernel.gemma_qkv_rmsnorm_cpu
+    gemma_rmsnorm_residual_scalar = (
+        torch.ops.sgl_kernel.gemma_rmsnorm_residual_scalar_cpu
+    )
+    gemma_dual_rmsnorm_residual_scalar = (
+        torch.ops.sgl_kernel.gemma_dual_rmsnorm_residual_scalar_cpu
+    )
+    gemma4_fused_routing = torch.ops.sgl_kernel.gemma4_fused_routing_cpu
+    gemma_routing_post_topk = torch.ops.sgl_kernel.gemma_routing_post_topk_cpu
 
 
 # Aligned with HF's implementation, using sliding window inclusive with the last token
@@ -86,6 +108,25 @@ def get_attention_sliding_window_size(config):
 
 Gemma4MLP = Gemma3MLP
 Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
+
+
+class Gemma4GGUFEmbedding(VocabParallelEmbedding):
+    def __init__(self, num_embeddings, embedding_dim, embed_scale, quant_config):
+        super().__init__(num_embeddings, embedding_dim, quant_config=quant_config)
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids):
+        return super().forward(input_ids) * self.embed_scale
+
+
+def make_gemma4_embedding(
+    num_embeddings, embedding_dim, padding_idx, *, embed_scale, quant_config
+):
+    if quant_config is None or quant_config.get_name() != "gguf":
+        return Gemma4TextScaledWordEmbedding(
+            num_embeddings, embedding_dim, padding_idx, embed_scale=embed_scale
+        )
+    return Gemma4GGUFEmbedding(num_embeddings, embedding_dim, embed_scale, quant_config)
 
 
 def load_tied_lm_head(
@@ -195,7 +236,7 @@ class Gemma4Router(nn.Module):
             self.hidden_size,
             config.num_experts,
             bias=False,
-            quant_config=None,
+            quant_config=quant_config,
             prefix=add_prefix("proj", prefix),
         )
         self._scale_fused = False
@@ -240,6 +281,7 @@ class Gemma4MoE(nn.Module):
         self.layer_id = layer_id
         self.hidden_size = hidden_size
         self.num_experts = config.num_experts
+        parallel = get_parallel()
 
         # Per-expert output scale folded into routing weights so that
         # MoE's fused kernel computes: Σ_e (expert_e * w_e * scale_e)
@@ -257,7 +299,7 @@ class Gemma4MoE(nn.Module):
             # softmax(all)[topk] / sum(softmax(all)[topk]) = softmax(topk_logits),
             # so we softmax only the top-k logits (fewer kernel launches).
             if (
-                gating_output.is_cuda
+                (gating_output.is_cuda or _is_cpu)
                 and gating_output.dim() == 2
                 and gating_output.dtype
                 in (torch.float16, torch.bfloat16, torch.float32)
@@ -267,7 +309,7 @@ class Gemma4MoE(nn.Module):
             topk_logits, topk_ids = torch.topk(gating_output, k=topk, dim=-1)
 
             # Fused: softmax + per_expert_scale gather + mul + casts in one kernel
-            if topk_logits.is_cuda or topk_logits.is_xpu:
+            if _is_cpu or topk_logits.is_cuda or topk_logits.is_xpu:
                 return gemma_routing_post_topk(topk_logits, topk_ids, per_expert_scale)
 
             topk_weights = torch.nn.functional.softmax(topk_logits, dim=-1)
@@ -282,19 +324,40 @@ class Gemma4MoE(nn.Module):
             custom_routing_function=routing_function,
         )
 
-        experts_type = get_moe_impl_class(quant_config)
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=MoeExpertExecutorContext(
+                model_family="gemma4",
+                layer_id=layer_id,
+                num_experts=config.num_experts,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=config.top_k_experts,
+                activation=activation,
+                reduce_results=reduce_results,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                tp_size=parallel.tp_size,
+                moe_tp_size=parallel.moe_tp_size,
+                moe_ep_size=parallel.moe_ep_size,
+            ),
+        )
 
         self.experts = experts_type(
-            num_experts=config.num_experts + get_exec().moe.ep_num_redundant_experts,
+            num_experts=config.num_experts + num_redundant_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             layer_id=layer_id,
             top_k=config.top_k_experts,
             quant_config=quant_config,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             activation=activation,
             reduce_results=reduce_results,
         )
+        self.topk.bind_runner_backend(self.experts.runner_backend)
 
     def forward(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor
@@ -431,6 +494,7 @@ class Gemma4Attention(nn.Module):
             layer_id=(
                 self.kv_shared_layer_index if self.is_kv_shared_layer else self.layer_id
             ),
+            graph_layer_id=self.layer_id,
             logit_cap=0.0,
             sliding_window_size=self.sliding_window,
             quant_config=quant_config,
@@ -442,21 +506,22 @@ class Gemma4Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        output_tensor: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        """``output_tensor``: optional caller-owned storage for o_proj's result."""
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Fused Q/K/V RMSNorm: replaces three separate norm kernels with one.
-        # Preconditions for the fused path: tensors on CUDA or XPU (the kernel
-        # is pure Triton and lowers to both backends), q_norm/k_norm use the
+        # Preconditions for the fused path: q_norm/k_norm use the
         # standard norm*weight (scale_shift==0) and v_norm has weight=ones
         # (with_scale=False) — the canonical Gemma4 attention configuration.
         is_kv_shared = (
             self.is_kv_shared_layer and self.kv_shared_layer_index is not None
         )
         can_fuse_qkv_norm = (
-            (q.is_cuda or q.is_xpu)
+            (q.is_cuda or q.is_xpu or _is_cpu)
             and self.q_norm.scale_shift == 0.0
             and self.k_norm.scale_shift == 0.0
             and not self.v_norm.with_scale
@@ -508,22 +573,10 @@ class Gemma4Attention(nn.Module):
                 v = self.v_norm(v)
 
         # Apply rotary embedding
-        use_fused_kv = False
         if k is not None:
             k = k.flatten(-2, -1)
-            # Fuse RoPE + KV-cache write for non-SWA layers with bf16 cache
-            # DISABLED: causes accuracy regression in launch_server path
-            can_fuse = False
-            if can_fuse:
-                fused_arg = create_fused_set_kv_buffer_arg(
-                    value=v.flatten(-2, -1) if v.dim() == 3 else v,
-                    layer=self.attn,
-                    forward_batch=forward_batch,
-                )
-                use_fused_kv = True
-            else:
-                fused_arg = None
-            q, k = self.rotary_emb(positions, q, k, fused_set_kv_buffer_arg=fused_arg)
+            # Unfused with the KV-cache write: fusing it regressed accuracy.
+            q, k = self.rotary_emb(positions, q, k)
             k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
         else:
             # Rotary embedding requires a key input; use zeros since KV is shared from another layer
@@ -536,11 +589,13 @@ class Gemma4Attention(nn.Module):
             k,
             v,
             forward_batch=forward_batch,
-            save_kv_cache=not self.is_kv_shared_layer and not use_fused_kv,
+            save_kv_cache=not self.is_kv_shared_layer,
         )
         if attn_output.dim() == 3:
             attn_output = attn_output.flatten(-2, -1)
-        output, _ = self.o_proj(attn_output)
+        # pass output_tensor only when given: LoRA-wrapped layers do not take it
+        kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
+        output, _ = self.o_proj(attn_output, **kwargs)
 
         return output
 
@@ -771,7 +826,7 @@ class Gemma4DecoderLayer(nn.Module):
             # Fused: (rmsnorm(rmsnorm(h1,w1) + rmsnorm(h2,w2), w3) + residual) * scalar
             if (
                 not self.has_ple
-                and (hidden_states_1.is_cuda or hidden_states_1.is_xpu)
+                and (hidden_states_1.is_cuda or hidden_states_1.is_xpu or _is_cpu)
                 and hidden_states_1.dim() == 2
             ):
                 norm1 = self.post_feedforward_layernorm_1
@@ -804,7 +859,7 @@ class Gemma4DecoderLayer(nn.Module):
         if (
             not self.has_ple
             and self.moe is None
-            and (hidden_states.is_cuda or hidden_states.is_xpu)
+            and (hidden_states.is_cuda or hidden_states.is_xpu or _is_cpu)
             and hidden_states.dim() == 2
         ):
             # Fused: (post_ff_norm(h) + residual) * layer_scalar in one kernel
@@ -832,6 +887,27 @@ class Gemma4DecoderLayer(nn.Module):
 
             hidden_states = hidden_states * self.layer_scalar
         return hidden_states
+
+
+def _declare_k_eq_v_qkv_shards(
+    config: Gemma4TextConfig,
+    quant_config: Optional[QuantizationConfig],
+    layers_prefix: str,
+) -> None:
+    # K=V layers ship only q_proj and k_proj; load_weights copies K into V.
+    if not config.attention_k_eq_v:
+        return
+    if not reads_scoped_fused_shards(quant_config):
+        return
+    scoped = {}
+    for i, layer_type in enumerate(config.layer_types):
+        if layer_type == "full_attention":
+            attn = f"{layers_prefix}.{i}.self_attn"
+            scoped[f"{attn}.qkv_proj"] = [f"{attn}.q_proj", f"{attn}.k_proj"]
+    # Scoped keys first: AutoRound takes the first key found in the layer name.
+    quant_config.update_packed_modules_mapping(
+        {**scoped, **quant_config.packed_modules_mapping}
+    )
 
 
 class Gemma4TextModel(PreTrainedModel):
@@ -867,10 +943,10 @@ class Gemma4TextModel(PreTrainedModel):
         # non-first PP ranks (eager path produces correct output and
         # GSM8K ~0.92, cuda-graph path emits token soup).  Refuse the
         # combination until the runner becomes schema-aware; users can run
-        # PP + PLE eagerly with --disable-cuda-graph.
+        # PP + PLE eagerly with CUDA graphs disabled on both phases.
         if self.pp_group.world_size > 1 and self.hidden_size_per_layer_input > 0:
             sa = get_server_args()
-            if sa is not None and not get_exec().graph.disable_cuda_graph:
+            if sa is not None and not cuda_graph_fully_disabled():
                 raise ValueError(
                     "Pipeline parallelism is currently incompatible with "
                     "per-layer-input (PLE) embeddings under CUDA graph: "
@@ -878,16 +954,19 @@ class Gemma4TextModel(PreTrainedModel):
                     "{hidden_states, residual} and silently drops "
                     "per_layer_inputs, corrupting per-layer contributions on "
                     "non-first PP ranks. Workarounds: (a) pass "
-                    "--disable-cuda-graph to fall back to eager replay, or "
-                    "(b) use tensor parallelism (--tp-size) instead of PP."
+                    "--cuda-graph-backend-decode disabled "
+                    "--cuda-graph-backend-prefill disabled to fall back to "
+                    "eager execution, or (b) use tensor parallelism "
+                    "(--tp-size) instead of PP."
                 )
 
         if self.pp_group.is_first_rank:
-            self.embed_tokens = Gemma4TextScaledWordEmbedding(
+            self.embed_tokens = make_gemma4_embedding(
                 config.vocab_size,
                 config.hidden_size,
                 self.padding_idx,
                 embed_scale=self.config.hidden_size**0.5,  # embedded normalizer
+                quant_config=quant_config,
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -897,11 +976,12 @@ class Gemma4TextModel(PreTrainedModel):
             and self.hidden_size_per_layer_input
             and self.hidden_size_per_layer_input > 0
         ):
-            self.embed_tokens_per_layer = Gemma4TextScaledWordEmbedding(
+            self.embed_tokens_per_layer = make_gemma4_embedding(
                 self.vocab_size_per_layer_input,
                 config.num_hidden_layers * self.hidden_size_per_layer_input,
                 self.padding_idx,
                 embed_scale=self.hidden_size_per_layer_input**0.5,
+                quant_config=quant_config,
             )
 
             self.per_layer_model_projection = ReplicatedLinear(
@@ -927,6 +1007,7 @@ class Gemma4TextModel(PreTrainedModel):
             self.per_layer_input_scale = None
             self.per_layer_projection_scale = None
 
+        _declare_k_eq_v_qkv_shards(config, quant_config, add_prefix("layers", prefix))
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Gemma4DecoderLayer(
@@ -944,7 +1025,149 @@ class Gemma4TextModel(PreTrainedModel):
         else:
             self.norm = PPMissingLayer()
         self.layers_to_capture = []
+        self._ar_fusion = self._maybe_init_ar_fusion(config)
         self.post_init()
+
+    # Block-FP8 linears that take the fused site's pre-quantized (fp8, scales)
+    # input (see compressed_tensors_w8a8_fp8.apply_weights). The FlashInfer hybrid
+    # qualifies because it hands a pre-quantized (input_scale != None) call back to
+    # DeepGEMM, so on H20 -- where ``auto`` resolves to it -- enabling this fusion
+    # still works instead of being dropped.
+    _AR_FUSION_LINEARS = (
+        "deepgemm_w8a8_block_fp8_linear_with_fallback",
+        "flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback",
+        "triton_w8a8_block_fp8_linear",
+    )
+
+    @classmethod
+    def _ar_fusion_linear_reason(cls, layers) -> Optional[str]:
+        """Why a layer's qkv_proj or gate_up_proj cannot take the fused site's
+        output, or None when every consumer in ``layers`` can."""
+        for i, layer in enumerate(layers):
+            for name, proj in (
+                ("qkv_proj", layer.self_attn.qkv_proj),
+                ("gate_up_proj", layer.mlp.gate_up_proj),
+            ):
+                scheme = getattr(proj, "scheme", None)
+                linear = getattr(scheme, "w8a8_block_fp8_linear", None)
+                linear_name = getattr(getattr(linear, "func", linear), "__name__", "")
+                if linear_name not in cls._AR_FUSION_LINEARS:
+                    return (
+                        f"layer {i} {name}: block-FP8 linear "
+                        f"{linear_name or 'missing'} takes no pre-quantized input"
+                    )
+                # The fused site emits per-token-group scales, one per K/128
+                # columns; a [*, 32] weight layout would read them as K/32.
+                block = getattr(scheme, "weight_block_size", None)
+                if block is not None and list(block)[1] != 128:
+                    return (
+                        f"layer {i} {name}: weight scales are K/{list(block)[1]}, "
+                        f"the fused site produces K/128"
+                    )
+        return None
+
+    def _maybe_init_ar_fusion(
+        self, config
+    ) -> Optional["gemma4_ar_fusion.Gemma4ArFusion"]:
+        """The fused all-reduce sites (layers/communication/gemma4_ar_fusion.py)
+        when requested and this model fits them."""
+        if not gemma4_ar_fusion.requested():
+            return None
+        layers = self.layers[self.start_layer : self.end_layer]
+        dtype = layers[0].input_layernorm.weight.dtype
+        linear_reason = self._ar_fusion_linear_reason(layers)
+        reasons = [
+            why
+            for bad, why in (
+                (self.pp_group.world_size != 1, "pipeline parallel"),
+                (self.hidden_size_per_layer_input > 0, "per-layer embeddings"),
+                (Gemma4DecoderLayer._enable_moe_block(config), "MoE block"),
+                # the kernel reads bf16 residual rows and norm weights
+                (dtype != torch.bfloat16, f"dtype {dtype} (needs bfloat16)"),
+                # the adapter GEMMs take a bf16 tensor, not (fp8, scales)
+                (get_lora().enable_lora, "LoRA"),
+                (linear_reason is not None, linear_reason),
+            )
+            if bad
+        ]
+        if reasons:
+            logger.warning("SGLANG_GEMMA4_AR_FUSION=1 ignored: %s", ", ".join(reasons))
+            return None
+        return gemma4_ar_fusion.Gemma4ArFusion.create(
+            config.hidden_size, config.rms_norm_eps
+        )
+
+    def _ar_fusion_applies(
+        self, forward_batch, num_tokens, per_layer_inputs, pp_proxy_tensors
+    ) -> bool:
+        mode = forward_batch.forward_mode
+        return (
+            (mode in (ForwardMode.DECODE, ForwardMode.EXTEND) or mode.is_mixed())
+            and self._ar_fusion.applies(num_tokens)
+            and per_layer_inputs is None
+            and pp_proxy_tensors is None
+            and not self.layers_to_capture
+            and not get_forward().sp_active
+        )
+
+    def _forward_ar_fusion(
+        self, positions, forward_batch, input_embeds
+    ) -> torch.Tensor:
+        """The layer stack with every TP all-reduce + epilogue as one fused site.
+
+        This rank keeps only its own rows of the residual stream; each site
+        returns the next GEMM's FP8 input for all rows. o_proj and down_proj
+        write their partial sums straight into the site's symmetric buffer. Rounded
+        to bf16 where Hugging Face's layer rounds.
+        """
+        fusion = self._ar_fusion
+        kind = "decode" if forward_batch.forward_mode.is_decode() else "extend"
+        if kind not in fusion.used:
+            fusion.used.add(kind)
+            logger.info(
+                "gemma4 all-reduce fusion: first fused %s forward (%d tokens)",
+                kind,
+                input_embeds.shape[0],
+            )
+        num_tokens = input_embeds.shape[0]
+        row0, rows = fusion.rows(num_tokens)
+        # Safe to overwrite between sites: a site returns only after every rank
+        # has read this buffer (the kernel's closing barrier).
+        partial_out = fusion.partial_out(num_tokens)
+        residual = input_embeds[row0 : row0 + rows].clone()
+        x = self.layers[self.start_layer].input_layernorm(input_embeds)
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
+            h = layer.self_attn(
+                positions=positions,
+                hidden_states=x,
+                forward_batch=forward_batch,
+                output_tensor=partial_out,
+            )
+            x = fusion.site(
+                h,
+                residual,
+                layer.post_attention_layernorm.weight,
+                layer.pre_feedforward_layernorm.weight,
+                None,
+            )
+            h = layer.mlp(x, output_tensor=partial_out)
+            if idx + 1 < self.end_layer:
+                x = fusion.site(
+                    h,
+                    residual,
+                    layer.post_feedforward_layernorm.weight,
+                    self.layers[idx + 1].input_layernorm.weight,
+                    layer.layer_scalar,
+                )
+            else:
+                x = fusion.final(
+                    h,
+                    residual,
+                    layer.post_feedforward_layernorm.weight,
+                    layer.layer_scalar,
+                )
+        return self.norm(x)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -1031,17 +1254,20 @@ class Gemma4TextModel(PreTrainedModel):
         **kwargs,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]], PPProxyTensors]:
         if self.pp_group.is_first_rank:
-            if (input_ids is None) ^ (input_embeds is not None):
-                raise ValueError(
-                    "You must specify exactly one of input_ids or inputs_embeds"
-                )
-
-            if input_ids is not None:
+            if input_embeds is None:
+                if input_ids is None:
+                    raise ValueError("input_ids or input_embeds is required")
                 input_embeds = self.embed_tokens(input_ids)
+            # Prefill graphs supply embeddings and IDs for the per-layer table.
+            if per_layer_inputs is None and input_ids is not None:
                 per_layer_inputs = self.get_per_layer_inputs(input_ids)
             per_layer_inputs = self.project_per_layer_inputs(
                 input_embeds, per_layer_inputs
             )
+            if self._ar_fusion is not None and self._ar_fusion_applies(
+                forward_batch, input_embeds.shape[0], per_layer_inputs, pp_proxy_tensors
+            ):
+                return self._forward_ar_fusion(positions, forward_batch, input_embeds)
             hidden_states = input_embeds
             residual_batch.start(forward_batch)
         else:
@@ -1139,11 +1365,6 @@ class Gemma4ForCausalLM(PreTrainedModel):
         ],
     }
 
-    # Gemma does not apply LoRA to the embedding layer.
-    embedding_modules = {}
-    embedding_padding_modules = []
-    supports_lora = False
-
     def __init__(
         self,
         config: Gemma4TextConfig,
@@ -1190,19 +1411,26 @@ class Gemma4ForCausalLM(PreTrainedModel):
         # here when PP is active.
         if self.pp_group.world_size > 1:
             return
+        if isinstance(self.model.embed_tokens, Gemma4GGUFEmbedding):
+            # The head already shares the packed embedding module.
+            return
         super().tie_weights(*args, **kwargs)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
-
-    def get_embed_and_head(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.model.embed_tokens.weight, self.lm_head.weight
 
     def get_attention_sliding_window_size(self):
         return get_attention_sliding_window_size(self.config)
 
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
+
+    def get_dflash_noise_embedding_scale(self) -> float:
+        # DFlash drafts are trained on the raw embedding table (SpecForge, vLLM),
+        # while embed_tokens multiplies by sqrt(hidden_size) in forward. Read it
+        # from the config: under PP the draft sits on the last stage, where
+        # embed_tokens is a PPMissingLayer.
+        return 1.0 / self.config.hidden_size**0.5
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]):
         if layer_ids is None:
@@ -1464,9 +1692,6 @@ class Gemma4ForCausalLM(PreTrainedModel):
             return weight
         shard_size = (weight.shape[0] + tp_size - 1) // tp_size
         return weight[tp_rank * shard_size : (tp_rank + 1) * shard_size]
-
-    def get_embed(self):
-        return self._shard_weight(self.model.embed_tokens.weight)
 
     def get_embed_and_head(self, *, draft_embedding=None):
         if self.pp_group.world_size > 1:

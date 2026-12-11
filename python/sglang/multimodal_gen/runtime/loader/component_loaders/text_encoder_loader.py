@@ -1,3 +1,4 @@
+import gc
 import os
 import re
 from collections.abc import Generator
@@ -9,6 +10,7 @@ from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.multimodal_gen.configs.models import EncoderConfig
+from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.pipeline_configs.longcat_image import (
     LongCatImageEditPipelineConfig,
     LongCatImagePipelineConfig,
@@ -51,6 +53,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
 from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
@@ -109,7 +112,9 @@ from sglang.srt.model_loader.checkpoint_quantization import (
 
 logger = init_logger(__name__)
 
-_ONLINE_ENCODER_QUANTIZATIONS = frozenset({"fp8", "convrot_int8", "mxfp4"})
+_ONLINE_ENCODER_QUANTIZATIONS = frozenset(
+    {"fp8", "mxfp8", "convrot_int8", "mxfp4", "mxfp6", "a6w4"}
+)
 
 _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
     "T5EncoderModel": transformers.T5EncoderModel,
@@ -122,6 +127,57 @@ _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
     "MT5Model": transformers.MT5EncoderModel,
     "MT5ForConditionalGeneration": transformers.MT5EncoderModel,
 }
+
+
+def _drop_unread_encoder_layers(
+    model: nn.Module, output_layers: tuple[int, ...] | None
+) -> int:
+    """Drop the decoder layers that no read hidden state depends on.
+
+    ``hidden_states[k]`` is the input of layer ``k``. Layer ``max(k)`` is kept
+    too: the encoders append the final-normed output as the last hidden state,
+    so with only ``max(k)`` layers ``hidden_states[max(k)]`` would be normed.
+    Returns the number of layers dropped.
+    """
+    if not output_layers or min(output_layers) < 0:
+        return 0
+    # Same lookup as layerwise offload; skip unless exactly one stack matches.
+    named_modules = dict(model.named_modules())
+    stacks = [
+        named_modules[name]
+        for name in getattr(model, "layer_names", None) or ["layers"]
+        if isinstance(named_modules.get(name), nn.ModuleList)
+        and len(named_modules[name]) > 0
+    ]
+    if len(stacks) != 1:
+        return 0
+    layers = stacks[0]
+    keep = max(output_layers) + 1
+    num_dropped = max(0, len(layers) - keep)
+    del layers[keep:]
+    return num_dropped
+
+
+def _maybe_drop_unread_encoder_layers(
+    model: nn.Module, server_args: ServerArgs, component_name: str
+) -> None:
+    # Only the first text encoder: postprocess_text_funcs[0] reads its outputs.
+    if component_name != "text_encoder":
+        return
+    output_layers = getattr(
+        server_args.pipeline_config, "text_encoder_output_layers", None
+    )
+    num_dropped = _drop_unread_encoder_layers(model, output_layers)
+    if num_dropped:
+        # Each parameter's weight_loader is bound to its layer, so the dropped
+        # layers are reference cycles; free their weights now.
+        gc.collect()
+        logger.info(
+            "Dropped the last %d %s layers; the pipeline reads hidden states %s",
+            num_dropped,
+            component_name,
+            tuple(output_layers),
+        )
 
 
 def _delegate_quantized_checkpoint_to_transformers(
@@ -374,6 +430,19 @@ def _resolve_and_configure_encoder_quantization(
         ignored_layers,
     )
     return model_cls
+
+
+def _build_rope_caches_on(model: nn.Module, device: torch.device) -> None:
+    """Rebuild RoPE caches on ``device`` and keep them where they are.
+
+    CPU and CUDA ``cos``/``sin`` round some entries differently, so an encoder
+    constructed on CPU for offload would otherwise not match a resident one.
+    """
+    for module in model.modules():
+        if isinstance(module, RotaryEmbedding) and module.use_precomputed_cache:
+            with torch.device(device):
+                cache = module._compute_cos_sin_cache().to(module.dtype)
+            module.cos_sin_cache = cache.to(module.cos_sin_cache.device)
 
 
 def _require_quantized_encoder_layers(
@@ -717,6 +786,8 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             model = initialize_model(
                 model_cls, {"config": model_config}, param_dtype, model_device
             )
+            if component_starts_on_cpu and isinstance(model_config, Qwen3TextConfig):
+                _build_rope_caches_on(model, local_torch_device)
 
             if not isinstance(model, EncoderTensorParallelMixin):
                 raise TypeError(
@@ -750,10 +821,11 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     key_filter=model.should_materialize_checkpoint_weight,
                 )
             else:
+                # copy into the allocated parameters without a second GPU weight tensor
                 checkpoint_weights = self._get_all_weights(
                     model,
                     model_path,
-                    to_cpu=component_starts_on_cpu,
+                    to_cpu=True,
                 )
             if isinstance(quant_config, QuantoInt8Config):
                 checkpoint_weights = normalize_quanto_int8_weights(checkpoint_weights)
@@ -761,6 +833,17 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             self.validate_checkpoint_keys(
                 weights_to_load - loaded_weights, [], component_name
             )
+            _maybe_drop_unread_encoder_layers(model, server_args, component_name)
+
+            # process_weights_after_loading for unquantized linear
+            for _, module in model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is None or not isinstance(
+                    quant_method, UnquantizedLinearMethod
+                ):
+                    continue
+                if hasattr(quant_method, "process_weights_after_loading"):
+                    quant_method.process_weights_after_loading(module)
 
             if quant_config is not None and not isinstance(quant_config, GGUFConfig):
                 postprocess_device: torch.device | None = local_torch_device

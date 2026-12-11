@@ -13,11 +13,11 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
-)
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 COSMOS3_DEFAULT_GUIDANCE_SCALE = 4.0
 COSMOS3_EDGE_T2I_GUIDANCE_SCALE = 7.0
@@ -25,6 +25,9 @@ COSMOS3_EDGE_T2V_GUIDANCE_SCALE = 5.0
 COSMOS3_EDGE_T2V_WIDTH = 832
 COSMOS3_EDGE_T2V_HEIGHT = 480
 COSMOS3_EDGE_T2I_SIZE = 640
+# Spatial downsampling of the Wan VAE; Cosmos3LatentPreparationStage rejects
+# other sizes.
+COSMOS3_SIZE_MULTIPLE = 16
 
 # Image generation applies guidance only over a high-noise window; guiding the
 # low-noise steps degrades sample quality (Kynkaeaenniemi et al. 2024). Video
@@ -72,6 +75,9 @@ class Cosmos3SamplingParams(SamplingParams):
     pick the right resolution at request time in
     :meth:`_resolve_variant_defaults`.
     """
+
+    _explicit_fields: ClassVar[set[str] | None] = None
+    _request_size_model_name = "Cosmos3"
 
     height: int | None = None
     width: int | None = None
@@ -183,6 +189,9 @@ class Cosmos3SamplingParams(SamplingParams):
     # into physical units with ``action_normalization``.
     action_stats_path: str | None = None
     action_normalization: str = "quantile"
+
+    def is_explicit(self, name: str) -> bool:
+        return self._explicit_fields is not None and name in self._explicit_fields
 
     @classmethod
     def image_request_extra_fields(cls) -> frozenset[str]:
@@ -442,6 +451,11 @@ class Cosmos3SamplingParams(SamplingParams):
                     "'policy', 'forward_dynamics', or 'inverse_dynamics'."
                 )
             action_output = self.action_mode != "forward_dynamics"
+            if action_output and self.num_outputs_per_prompt > 1:
+                raise ValueError(
+                    "Cosmos3 policy and inverse-dynamics requests return one "
+                    "prediction per input; num_outputs_per_prompt must be 1"
+                )
 
         # Apply transfer per-hint defaults before the base resolves remaining
         # fields (e.g. flow_shift per mode), so an unset flow_shift can pick up
@@ -485,6 +499,17 @@ class Cosmos3SamplingParams(SamplingParams):
             self.return_frames = False
             self.output_file_name = None
             self.output_compression = 0
+
+    def _request_size_multiple(self, pipeline_config) -> int | None:
+        from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import (
+            Cosmos3Config,
+        )
+
+        # The simulation pipelines (Dreams, multiview, sim-auto) subclass
+        # Cosmos3Config and validate their own canvas.
+        if type(pipeline_config) is not Cosmos3Config:
+            return None
+        return COSMOS3_SIZE_MULTIPLE
 
     def _validate(self) -> None:
         super()._validate()
@@ -554,8 +579,7 @@ class Cosmos3SamplingParams(SamplingParams):
                     )
 
     def _set_output_file_name(self) -> None:
-        # Action outputs never need a visual filename. This also avoids hashing
-        # in-memory observation images while base visual adjustment is running.
+        # Action outputs do not need a visual filename.
         if self.action_mode in ("policy", "inverse_dynamics"):
             return
         # The pipeline config's ``task_type=TI2V`` drives ``data_type`` to

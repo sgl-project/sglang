@@ -8,14 +8,27 @@ import torch
 from diffusers.models.embeddings import Timesteps
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    is_plain_layer_norm,
     modulate_scale_shift,
+    residual_gate_add,
     tensors_equal,
+)
+from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
+    try_anima_gated_resnorm,
 )
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
-from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    _inference_cache,
+    conditioning_weights_epoch,
+)
+from sglang.multimodal_gen.runtime.distributed import get_tp_world_size, get_world_size
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_classifier_free_guidance_world_size,
+)
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     gather_seq,
     shard_like,
@@ -29,15 +42,29 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    DENOISING_LOOP_STATE,
+    get_forward_context,
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.common import layernorm_modulate_bitexact
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 
 
+_ANIMA_LN_MOD = BitExactFusionGate("Anima LayerNorm modulation", per_signature=True)
+_ANIMA_RESNORM = BitExactFusionGate(
+    "Anima gated residual LayerNorm", per_signature=True
+)
 _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
 
 
@@ -64,28 +91,25 @@ def _anima_rope(q, k, cos, sin):
         )
 
         if can_use_fused_rope_rotate_half_fp32(q, k, cos, sin):
-            sig = (q.device, q.dtype, q.shape)
-            verified = _ANIMA_ROPE.is_verified(sig)
-            if verified or not torch.cuda.is_current_stream_capturing():
-                try:
-                    out = fused_rope_rotate_half_fp32(q, k, cos, sin)
-                except Exception as exc:
-                    _ANIMA_ROPE.on_exception(exc, logger=logger)
-                else:
-                    if verified:
-                        return out
-                    return _ANIMA_ROPE.accept_or_fallback(
-                        out,
-                        _anima_rope_eager(q, k, cos, sin),
-                        sig=sig,
-                        equal=tensors_equal,
-                        logger=logger,
-                    )
+            return _ANIMA_ROPE.run(
+                lambda: fused_rope_rotate_half_fp32(q, k, cos, sin),
+                lambda: _anima_rope_eager(q, k, cos, sin),
+                sig=(q.device, q.dtype, q.shape),
+                equal=tensors_equal,
+                logger=logger,
+            )
     return _anima_rope_eager(q, k, cos, sin)
 
 
 def _is_anima_block(name, module):
     return is_module_list_entry_in(name, ("transformer_blocks",))
+
+
+def _anima_residual_add(residual, update, gate):
+    # Fuse in BCG warmup/capture; dispatch overhead outweighs the savings in eager.
+    if is_in_breakable_cuda_graph() and not torch.compiler.is_compiling():
+        return residual_gate_add(residual, update, gate)
+    return residual + gate * update
 
 
 class AnimaPatchEmbed(nn.Module):
@@ -163,29 +187,46 @@ class AnimaAdaLayerNorm(nn.Module):
             rank, (3 if gated else 2) * hidden_size, bias=False
         )
 
-    def forward(self, x, embedded_timestep, temb):
+    def project_modulation(self, embedded_timestep, temb):
         modulation = self.linear_1(torch.nn.functional.silu(embedded_timestep))[0]
         modulation = self.linear_2(modulation)[0]
         modulation = modulation + temb[..., : modulation.shape[-1]]
-        values = modulation.unsqueeze(1).chunk(3 if self.gated else 2, dim=-1)
+        return modulation.unsqueeze(1).chunk(3 if self.gated else 2, dim=-1)
+
+    def forward(self, x, embedded_timestep, temb, values=None):
+        if values is None:
+            values = self.project_modulation(embedded_timestep, temb)
+        shift, scale = values[:2]
+        if (
+            is_in_breakable_cuda_graph()
+            and not torch.compiler.is_compiling()
+            and x.is_contiguous()
+        ):
+            out = layernorm_modulate_bitexact(
+                _ANIMA_LN_MOD,
+                self.norm,
+                x,
+                scale.squeeze(1),
+                shift.squeeze(1),
+                lambda: self._modulate(x, scale, shift),
+                sig=(x.device, x.shape, scale.stride(0), self.norm.eps),
+            )
+        else:
+            out = self._modulate(x, scale, shift)
+        return (out, values[2]) if self.gated else out
+
+    def _modulate(self, x, scale, shift):
         norm_x = self.norm(x)
         if (
             norm_x.is_cuda
             and norm_x.dtype in (torch.float16, torch.bfloat16)
             and not torch.compiler.is_compiling()
         ):
-            # Batched chunk views are strided; only copy the small [B, D]
-            # modulation rows, never the [B, S, D] activation.
-            out = modulate_scale_shift(
-                norm_x,
-                values[1].squeeze(1).contiguous(),
-                values[0].squeeze(1).contiguous(),
+            # Batched chunk views are strided; only copy the small [B, D] rows.
+            return modulate_scale_shift(
+                norm_x, scale.squeeze(1).contiguous(), shift.squeeze(1).contiguous()
             )
-        else:
-            # Keep the original graph for torch.compile: the CUDA dispatch
-            # checks pointer alignment, which cannot be traced in a full graph.
-            out = norm_x * (1 + values[1]) + values[0]
-        return (out, values[2]) if self.gated else out
+        return norm_x * (1 + scale) + shift
 
 
 class AnimaAttention(nn.Module):
@@ -228,17 +269,25 @@ class AnimaAttention(nn.Module):
         self.attn = USPAttention(
             self.heads,
             self.head_dim,
+            global_num_heads=config.num_attention_heads,
             is_cross_attention=cross_attention,
             skip_sequence_parallel=cross_attention,
             prefix=prefix,
         )
 
+    def project_context_kv(self, context):
+        shape = (self.heads, self.head_dim)
+        k = self.to_k(context)[0].unflatten(-1, shape)
+        v = self.to_v(context)[0].unflatten(-1, shape)
+        return self.norm_k(k), v
+
     def forward(self, x, context=None, rope=None, attn_mask_meta=None):
-        context = x if context is None else context
         q = self.to_q(x)[0].unflatten(-1, (self.heads, self.head_dim))
-        k = self.to_k(context)[0].unflatten(-1, (self.heads, self.head_dim))
-        v = self.to_v(context)[0].unflatten(-1, (self.heads, self.head_dim))
-        q, k = self.norm_q(q), self.norm_k(k)
+        if isinstance(context, tuple):
+            k, v = context
+        else:
+            k, v = self.project_context_kv(x if context is None else context)
+        q = self.norm_q(q)
         if rope is not None:
             q, k = _anima_rope(q, k, *rope)
         out = self.attn(q, k, v, attn_mask_meta=attn_mask_meta).flatten(2)
@@ -277,6 +326,55 @@ class AnimaFeedForward(nn.Module):
         return self.net[2](x)[0]
 
 
+def _residual_then_norm(norm, residual, update, gate, embedded_timestep, temb, values):
+    def eager():
+        result = _anima_residual_add(residual, update, gate)
+        kwargs = {} if values is None else {"values": values}
+        x, next_gate = norm(result, embedded_timestep, temb, **kwargs)
+        return x, result, next_gate
+
+    # Cached modulations are available on resident eager CFG passes. Preserve
+    # module calls when a wrapper or hook observes either normalization.
+    if (
+        values is None
+        or torch.compiler.is_compiling()
+        or is_in_breakable_cuda_graph()
+        or torch.is_grad_enabled()
+        or norm.training
+        or not current_arch().is_sm(10, 3)
+        or type(norm) is not AnimaAdaLayerNorm
+        or not is_plain_layer_norm(norm.norm, 2048)
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or any(
+            "forward" in vars(module)
+            or module._forward_pre_hooks
+            or module._forward_hooks
+            for module in (norm, norm.norm)
+        )
+    ):
+        return eager()
+    shift, scale, next_gate = values
+    sig = (residual.device, residual.shape, norm.norm.eps)
+    if not _ANIMA_RESNORM.can_attempt(sig):
+        return eager()
+    try:
+        pair = try_anima_gated_resnorm(
+            residual, update, gate, scale, shift, norm.norm.eps
+        )
+    except Exception as exc:
+        _ANIMA_RESNORM.on_exception(exc, logger=logger)
+        return eager()
+    if pair is None:
+        return eager()
+    out = (*pair, next_gate)
+    if _ANIMA_RESNORM.is_verified(sig):
+        return out
+    return _ANIMA_RESNORM.accept_or_fallback(
+        out, eager(), sig=sig, equal=tensors_equal, logger=logger
+    )
+
+
 class AnimaTransformerBlock(nn.Module):
     def __init__(self, config, quant_config, prefix):
         super().__init__()
@@ -296,17 +394,29 @@ class AnimaTransformerBlock(nn.Module):
         temb,
         rope,
         attn_mask_meta=None,
+        modulations=None,
     ):
-        x, gate = self.norm1(hidden_states, embedded_timestep, temb)
-        hidden_states = hidden_states + gate * self.attn1(
-            x, rope=rope, attn_mask_meta=attn_mask_meta
+        kw = {} if modulations is None else {"values": modulations[0]}
+        x, gate = self.norm1(hidden_states, embedded_timestep, temb, **kw)
+        x, hidden_states, gate = _residual_then_norm(
+            self.norm2,
+            hidden_states,
+            self.attn1(x, rope=rope, attn_mask_meta=attn_mask_meta),
+            gate,
+            embedded_timestep,
+            temb,
+            None if modulations is None else modulations[1],
         )
-        x, gate = self.norm2(hidden_states, embedded_timestep, temb)
-        hidden_states = hidden_states + gate * self.attn2(
-            x, context=encoder_hidden_states
+        x, hidden_states, gate = _residual_then_norm(
+            self.norm3,
+            hidden_states,
+            self.attn2(x, context=encoder_hidden_states),
+            gate,
+            embedded_timestep,
+            temb,
+            None if modulations is None else modulations[2],
         )
-        x, gate = self.norm3(hidden_states, embedded_timestep, temb)
-        return hidden_states + gate * self.ff(x)
+        return _anima_residual_add(hidden_states, self.ff(x), gate)
 
 
 class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -330,6 +440,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         if arch.num_attention_heads % get_tp_world_size():
             raise ValueError("Anima attention heads must be divisible by TP size")
+        self._unquantized = quant_config is None
         self.hidden_size = arch.hidden_size
         self.num_attention_heads = arch.num_attention_heads
         self.num_channels_latents = arch.in_channels
@@ -350,8 +461,193 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         self.__post_init__()
 
+    def _step_modulations(self, timestep, embedded_timestep, temb):
+        if (
+            torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or is_in_breakable_cuda_graph()
+            or is_device_stream_capturing(embedded_timestep.device)
+            or self.layerwise_offload_managers
+            or type(self.time_embed) is not AnimaTimeEmbedding
+            or "forward" in vars(self.time_embed)
+            or not all(
+                type(block) is AnimaTransformerBlock and "forward" not in vars(block)
+                for block in self.transformer_blocks
+            )
+        ):
+            return None
+        ctx = get_forward_context()
+        req = ctx.forward_batch
+        if (
+            req is None
+            or not req.do_classifier_free_guidance
+            or get_classifier_free_guidance_world_size() != 1
+        ):
+            return None
+        norms = [
+            norm
+            for block in self.transformer_blocks
+            for norm in (block.norm1, block.norm2, block.norm3)
+        ] + [self.norm_out]
+        if not all(
+            type(norm) is AnimaAdaLayerNorm
+            and "forward" not in vars(norm)
+            and type(norm.linear_1) is ReplicatedLinear
+            and type(norm.linear_2) is ReplicatedLinear
+            for norm in norms
+        ):
+            return None
+        cached = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
+            "anima_modulations", {}
+        )
+        key = (ctx.current_timestep, embedded_timestep.device, embedded_timestep.dtype)
+        entry = cached.get(id(self))
+        if entry is not None and entry[0] is timestep and entry[1] == key:
+            return entry[2]
+        # CFG branches share this tensor. Retain it to prevent id reuse, and keep
+        # only the latest step; the denoising stage drops the state before decode.
+        values = self._shared_step_modulations(norms, embedded_timestep, temb)
+        if values is None:
+            values = [
+                norm.project_modulation(embedded_timestep, temb) for norm in norms
+            ]
+        cached[id(self)] = (timestep, key, values)
+        return values
+
+    def _shared_step_modulations(self, norms, embedded_timestep, temb):
+        if (
+            not self._unquantized
+            or type(embedded_timestep) is not torch.Tensor
+            or type(temb) is not torch.Tensor
+            or not embedded_timestep.is_cuda
+            or embedded_timestep.dtype != torch.bfloat16
+            or embedded_timestep.shape != (1, 2048)
+            or temb.shape != (1, 6144)
+            or temb.device != embedded_timestep.device
+            or temb.dtype != embedded_timestep.dtype
+            or embedded_timestep.requires_grad
+            or temb.requires_grad
+            or not embedded_timestep.is_contiguous()
+            or not temb.is_contiguous()
+            or torch.cuda.get_device_capability(embedded_timestep.device) != (10, 3)
+            or get_world_size() != 1
+        ):
+            return None
+        cache = _inference_cache(self)
+        # Each block norm projects shift, scale and gate. The output norm has no gate.
+        size = (3 * len(norms) - 1) * embedded_timestep.nbytes
+        if cache is None or size > cache.max_bytes:
+            return None
+        if (
+            nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+        ):
+            return None
+        for i, norm in enumerate(norms):
+            if norm.gated != (i < len(norms) - 1) or "project_modulation" in vars(norm):
+                return None
+            for linear in (norm.linear_1, norm.linear_2):
+                if (
+                    "forward" in vars(linear)
+                    or linear._forward_hooks
+                    or linear._forward_pre_hooks
+                ):
+                    return None
+
+        # Store one bounded tensor so a cache hit copies the table only once.
+        def project():
+            return torch.stack(
+                [
+                    part
+                    for norm in norms
+                    for part in norm.project_modulation(embedded_timestep, temb)
+                ]
+            )
+
+        # The two BF16 inputs have fixed widths. Hash their concatenated bytes
+        # in one device-to-host transfer per step.
+        key = torch.cat((embedded_timestep, temb), dim=-1)
+        table = cache.run(
+            self,
+            "anima_step_modulations",
+            (conditioning_weights_epoch(), key),
+            {},
+            project,
+            keep_on_device=True,
+        )
+        rows = table.unbind()
+        return [rows[i : i + 3] for i in range(0, len(rows), 3)]
+
+    def _text_kvs(self, source, context):
+        if (
+            not self._unquantized
+            or not context.is_cuda
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or is_in_breakable_cuda_graph()
+            or is_device_stream_capturing(context.device)
+            or self.layerwise_offload_managers
+        ):
+            return None
+        ctx = get_forward_context_or_none()
+        req = ctx.forward_batch if ctx is not None else None
+        if req is None or not all(
+            type(block) is AnimaTransformerBlock
+            and "forward" not in vars(block)
+            and type(block.attn2) is AnimaAttention
+            and "forward" not in vars(block.attn2)
+            and type(block.attn2.to_k) is ColumnParallelLinear
+            and type(block.attn2.to_v) is ColumnParallelLinear
+            for block in self.transformer_blocks
+        ):
+            return None
+        # Only the two fixed conditioning tensors live for the whole loop.
+        if getattr(req, "prompt_embeds", None) and source is req.prompt_embeds[0]:
+            branch = "positive"
+        elif (
+            getattr(req, "negative_prompt_embeds", None)
+            and source is req.negative_prompt_embeds[0]
+        ):
+            branch = "negative"
+        else:
+            return None
+        cache = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
+            "anima_kv", {}
+        )
+        key = (id(self), branch)
+        entry = cache.get(key)
+        if entry is None or entry[0] is not source or entry[1] != context.dtype:
+            tokens = math.prod(context.shape[:-1])
+            if (
+                req.do_classifier_free_guidance
+                and get_classifier_free_guidance_world_size() == 1
+            ):
+                tokens = sum(
+                    math.prod(embeds[0].shape[:-1])
+                    for embeds in (req.prompt_embeds, req.negative_prompt_embeds)
+                    if embeds
+                )
+            local_features = sum(
+                block.attn2.heads * block.attn2.head_dim
+                for block in self.transformer_blocks
+            )
+            cache_bytes = 2 * tokens * local_features * context.element_size()
+            free_bytes, _ = torch.cuda.mem_get_info(context.device)
+            # Leave at least three quarters of free memory for denoising.
+            kvs = None
+            if cache_bytes <= free_bytes // 4:
+                kvs = [
+                    block.attn2.project_context_kv(context)
+                    for block in self.transformer_blocks
+                ]
+            cache[key] = (source, context.dtype, kvs)
+            return kvs
+        return entry[2]
+
     def forward(self, hidden_states, encoder_hidden_states, timestep, **kwargs):
-        encoder_hidden_states = encoder_hidden_states.to(hidden_states.dtype)
+        source = encoder_hidden_states
+        encoder_hidden_states = source.to(hidden_states.dtype)
+        context_kvs = self._text_kvs(source, encoder_hidden_states)
         b, _, t, h, w = hidden_states.shape
         pt, ph, pw = self.config.patch_size
         if t % pt or h % ph or w % pw:
@@ -370,16 +666,24 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         temb, embedded_timestep = self.time_embed(
             timestep.to(hidden_states.dtype) / 1000, hidden_states.dtype
         )
-        for block in self.transformer_blocks:
+        modulations = self._step_modulations(timestep, embedded_timestep, temb)
+        for i, block in enumerate(self.transformer_blocks):
+            kw = (
+                {}
+                if modulations is None
+                else {"modulations": modulations[3 * i : 3 * i + 3]}
+            )
             hidden_states = block(
                 hidden_states,
-                encoder_hidden_states,
+                encoder_hidden_states if context_kvs is None else context_kvs[i],
                 embedded_timestep,
                 temb,
                 rope,
                 attn_mask_meta,
+                **kw,
             )
-        hidden_states = self.norm_out(hidden_states, embedded_timestep, temb)
+        kw = {} if modulations is None else {"values": modulations[-1]}
+        hidden_states = self.norm_out(hidden_states, embedded_timestep, temb, **kw)
         hidden_states = self.proj_out(hidden_states)[0]
         hidden_states = gather_seq(hidden_states, shard.orig_len)
         # checkpoint output ordering is (ph, pw, pt, c), unlike the input patches

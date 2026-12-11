@@ -12,12 +12,24 @@ on:
         description: 'Caller job key; used for partitions[suite] lookup and the suite name.'
         type: string
         required: true
+      gate:
+        description: 'check_changes output that gates the job in place of main_package / processor / server_args_docs / vlm; empty keeps those.'
+        type: string
+        default: ''
+      suites:
+        description: 'For a lane: comma list of the suites it draws from. compute_partitions.py reads it here, and partitions[self_name].suites names the ones that run.'
+        type: string
+        default: ''
+      test_group:
+        description: 'For a lane: group in scripts/ci/rerun_test_groups.json; only its files in the suites run.'
+        type: string
+        default: ''
       check_changes:
-        description: 'toJson(needs.check-changes.outputs). Read via fromJson(...).main_package / renderer / server_args_docs / continue_on_error / partition_model_sha.'
+        description: 'toJson(needs.check-changes.outputs). Read via fromJson(...).main_package / processor / server_args_docs / vlm / continue_on_error / partition_model_sha.'
         type: string
         required: true
       caller_inputs:
-        description: 'toJson(inputs) from pr-test.yml. Read via fromJson(...).git_ref / skip_pr_test_health_check / test_parallel_dispatch / run_all_tests.'
+        description: 'toJson(inputs) from pr-test.yml. Read via fromJson(...).git_ref / skip_pr_test_health_check / test_parallel_dispatch / run_all_tests / skip_cache_save.'
         type: string
         required: true
       partitions:
@@ -38,8 +50,10 @@ on:
 # CUDA-only entries it also sets, which have no consumer on a hosted CPU runner.
 env:
   SGLANG_IS_IN_CI: true
+  # Matches /rerun-test, which runs CPU tests with invariant checks on.
+  SGLANG_ENABLE_ASYNC_ASSERT: true
   SKIP_PR_TEST_HEALTH_CHECK: ${{ (fromJson(inputs.caller_inputs).skip_pr_test_health_check || fromJson(inputs.caller_inputs).test_parallel_dispatch || fromJson(inputs.caller_inputs).run_all_tests) && 'true' || 'false' }}
-  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   USE_VENV: false
 
 jobs:
@@ -48,8 +62,11 @@ jobs:
     # Gated here rather than on the caller so a main_package-less run still
     # emits a skipped entry for wait-for-jobs to match. The schedule /
     # parallel-dispatch / !failure() half stays on the caller, where the
-    # `needs` context it guards actually lives.
-    if: fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).renderer == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true'
+    # `needs` context it guards actually lives. A lane with no files to run
+    # has no partitions entry.
+    if: |
+      inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || fromJson(inputs.check_changes).vlm == 'true') ||
+      inputs.gate != '' && fromJson(inputs.check_changes)[inputs.gate] == 'true' && fromJson(inputs.partitions)[inputs.self_name] != null
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -73,7 +90,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ fromJson(inputs.caller_inputs).git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ fromJson(inputs.caller_inputs).git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -110,7 +131,7 @@ jobs:
         with:
           workspaces: rust
           shared-key: "sglang-grpc-cpu"
-          save-if: ${{ matrix.partition == 0 }}
+          save-if: ${{ matrix.partition == 0 && !fromJson(inputs.caller_inputs).skip_cache_save && github.event_name != 'pull_request_target' }}
 
       # uv pip targets a venv by default; setup-python has no venv — install into that interpreter (see UV_SYSTEM_PYTHON in https://docs.astral.sh/uv/guides/integration/github/)
       - name: Install dependencies
@@ -151,14 +172,26 @@ jobs:
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:
           CONTINUE_ON_ERROR_FLAG: ${{ fromJson(inputs.check_changes).continue_on_error == 'true' && '--continue-on-error' || '' }}
+          SUITES: ${{ fromJson(inputs.partitions)[inputs.self_name].suites || inputs.self_name }}
+          TEST_GROUP: ${{ inputs.test_group }}
         run: |
+          only_files=()
+          if [ -n "$TEST_GROUP" ]; then
+            python3 scripts/ci/rerun_groups.py "$TEST_GROUP" --output "$RUNNER_TEMP/test-group-files.txt"
+            only_files=(--only-file-list "$RUNNER_TEMP/test-group-files.txt")
+          fi
           cd test/
-          python3 run_suite.py --hw cpu --suite ${{ inputs.self_name }} --auto-partition-id ${{ matrix.partition }} --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} --partition-model-file /tmp/partition-model.json --fork-worker-batch-size 20 $CONTINUE_ON_ERROR_FLAG
+          # Preload the stack most tests import, so each forked child does not import it
+          # again: torch inductor (via modeling_llama) and the quantization registry with
+          # its kernel libraries. The fork worker skips these on a host with a CUDA driver.
+          python3 run_suite.py --hw cpu --suite "$SUITES" "${only_files[@]}" --auto-partition-id ${{ matrix.partition }} --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} --partition-model-file /tmp/partition-model.json --fork-worker-batch-size 20 --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils $CONTINUE_ON_ERROR_FLAG
 
-      # PRs save only what the base lacks; the implicit if: success() keeps a
-      # half-downloaded cache unpublished.
+      # skip_cache_save callers dispatch on main but test PR code (run-cpu-ci.yml): a save
+      # there would publish PR-written files under main's cache scope. The implicit
+      # if: success() keeps a half-downloaded cache unpublished.
       - name: Decide whether to save the HF cache
         id: hf_cache_save
+        if: ${{ !fromJson(inputs.caller_inputs).skip_cache_save && github.event_name != 'pull_request_target' }}
         run: |
           size=$(du -sb "$HF_HOME" 2>/dev/null | cut -f1)
           after=${size:-0}

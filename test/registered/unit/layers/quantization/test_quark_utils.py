@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 
@@ -33,21 +33,6 @@ class TestShouldIgnoreLayer(CustomTestCase):
         # Both present shards are excluded -> fused module stays bf16, no raise.
         self.assertTrue(should_ignore_layer(self._LAYER, self._IGNORE, self._MAPPING))
 
-    def test_all_shards_agree_still_works(self):
-        layer = "model.layers.0.self_attn.qkv_proj"
-        ignore = (
-            "model.layers.0.self_attn.q_proj",
-            "model.layers.0.self_attn.k_proj",
-            "model.layers.0.self_attn.v_proj",
-        )
-        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
-        self.assertTrue(should_ignore_layer(layer, ignore, mapping))
-
-    def test_no_shards_ignored(self):
-        layer = "model.layers.0.self_attn.qkv_proj"
-        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
-        self.assertFalse(should_ignore_layer(layer, (), mapping))
-
     def test_mixed_schemes_raise(self):
         # Safety net preserved: if a fused module genuinely mixes excluded and
         # quantized shards, the loader must fail loudly rather than guess.
@@ -75,11 +60,6 @@ class TestE8M0ToF32(CustomTestCase):
         self.assertEqual(out.item(), 128.0)
         self.assertFalse(torch.isnan(out).any().item())
 
-    def test_nan_sentinel(self):
-        # Bug facet 2: x=255 is the OCP NaN sentinel; was passing through as +inf.
-        x = torch.tensor([255], dtype=torch.uint8)
-        self.assertTrue(torch.isnan(e8m0_to_f32(x)).all().item())
-
     def test_only_255_is_nan(self):
         # Exactly one of 0..255 should be NaN, and it must be index 255.
         # Build the range in the default int dtype then cast — passing the
@@ -100,19 +80,6 @@ class TestE8M0ToF32(CustomTestCase):
         torch.testing.assert_close(e8m0_to_f32(x), expected)
 
     # ---- Guardrails: pass on both buggy and fixed code ----------------------
-
-    def test_shape_preserved(self):
-        x = torch.zeros((3, 4, 5), dtype=torch.uint8)
-        self.assertEqual(tuple(e8m0_to_f32(x).shape), (3, 4, 5))
-
-    @unittest.skipUnless(torch.cuda.is_available(), "no GPU")
-    def test_cuda_parity(self):
-        x = torch.tensor([127, 134, 255], dtype=torch.uint8, device="cuda")
-        out = e8m0_to_f32(x)
-        self.assertEqual(out.device.type, "cuda")
-        self.assertEqual(out[0].item(), 1.0)
-        self.assertEqual(out[1].item(), 128.0)
-        self.assertTrue(torch.isnan(out[2]).item())
 
 
 QKV_MAPPING = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}

@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention import qwen38_qsa_sm121_varlen
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
+from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_fast_topk,
@@ -30,13 +31,16 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QSAMTPSharedSparseIndices,
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.mem_cache_utils import routed
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
@@ -105,16 +109,16 @@ def test_qsa_chunk_prefill_accepts_fp8_cached_prefix():
     [((12, 0), True), ((12, 1), False), ((10, 0), False)],
 )
 def test_is_sm120_matches_exact_capability(monkeypatch, capability, expected):
-    from sglang.srt.utils import common
+    from sglang.srt.utils import device as device_utils
 
-    common.is_sm120.cache_clear()
-    monkeypatch.setattr(common, "is_cuda", lambda: True)
+    device_utils.is_sm120.cache_clear()
+    monkeypatch.setattr(device_utils, "is_cuda", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
 
     try:
-        assert common.is_sm120() is expected
+        assert device_utils.is_sm120() is expected
     finally:
-        common.is_sm120.cache_clear()
+        device_utils.is_sm120.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -122,16 +126,16 @@ def test_is_sm120_matches_exact_capability(monkeypatch, capability, expected):
     [((12, 1), True), ((12, 0), False), ((10, 0), False)],
 )
 def test_is_sm121_matches_exact_capability(monkeypatch, capability, expected):
-    from sglang.srt.utils import common
+    from sglang.srt.utils import device as device_utils
 
-    common.is_sm121.cache_clear()
-    monkeypatch.setattr(common, "is_cuda", lambda: True)
+    device_utils.is_sm121.cache_clear()
+    monkeypatch.setattr(device_utils, "is_cuda", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
 
     try:
-        assert common.is_sm121() is expected
+        assert device_utils.is_sm121() is expected
     finally:
-        common.is_sm121.cache_clear()
+        device_utils.is_sm121.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -149,8 +153,8 @@ def test_qsa_trtllm_sparse_decode_arch_gate(
     flashinfer_decode = ModuleType("flashinfer.decode")
     flashinfer_decode.trtllm_batch_decode_with_kv_cache = trtllm_decode_func
 
-    monkeypatch.setattr("sglang.srt.utils.is_sm100_supported", lambda: sm100)
-    monkeypatch.setattr("sglang.srt.utils.is_sm120", lambda: sm120)
+    monkeypatch.setattr(qsa_backend_module, "is_sm100_supported", lambda: sm100)
+    monkeypatch.setattr(qsa_backend_module, "is_sm120", lambda: sm120)
     monkeypatch.setitem(sys.modules, flashinfer_decode.__name__, flashinfer_decode)
 
     try:
@@ -160,13 +164,73 @@ def test_qsa_trtllm_sparse_decode_arch_gate(
         resolver.cache_clear()
 
 
-def test_qsa_sm121_resolves_kda_varlen_kernel(monkeypatch):
+def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
+    import sglang.kernels.ops.attention as attn_ops
+
     resolver = qsa_backend_module._resolve_flash_attn_varlen_func
     resolver.cache_clear()
+    kda_sentinel = object()
+    fallback_sentinel = object()
+    allow_kda = True
+    calls = []
+
+    def fake_can_use(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k):
+        calls.append(("can_use", max_seqlen_k))
+        return allow_kda
+
+    def fake_kda(*args, **kwargs):
+        calls.append("kda")
+        return kda_sentinel
+
+    def fake_fallback(*args, **kwargs):
+        calls.append("fallback")
+        return fallback_sentinel
+
+    flash_attn = ModuleType("flash_attn")
+    flash_attn.flash_attn_varlen_func = fake_fallback
+
     monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
+    monkeypatch.setattr("sglang.srt.utils.is_hip", lambda: False)
+    monkeypatch.setattr(attn_ops, "can_use_kda_qwen38_qsa_sm121", fake_can_use)
+    monkeypatch.setattr(attn_ops, "qwen38_qsa_sm121_varlen", fake_kda)
+    monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
 
     try:
-        assert resolver() is qwen38_qsa_sm121_varlen
+        fn = resolver()
+        assert (
+            fn(
+                q=None,
+                k=None,
+                v=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=1,
+                max_seqlen_k=2048,
+            )
+            is kda_sentinel
+        )
+        assert fn(None, None, None, None, None, 1, 2048) is kda_sentinel
+        allow_kda = False
+        assert (
+            fn(
+                q=None,
+                k=None,
+                v=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=1,
+                max_seqlen_k=2048,
+            )
+            is fallback_sentinel
+        )
+        assert calls == [
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "fallback",
+        ]
     finally:
         resolver.cache_clear()
 
@@ -354,6 +418,7 @@ def test_qsa_glue_builds_compressed_indexer(monkeypatch):
 
 
 def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
         HybridLinearAttnBackend,
     )
@@ -363,21 +428,23 @@ def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
         get_indexer_metadata=lambda layer_id, forward_batch: f"meta-{layer_id}",
         token_to_kv_pool=None,
         req_to_token_pool=None,
-        kv_index_translator=None,
+        runner_ids=None,
         needs_cpu_seq_lens=True,
     )
+    full.resolve = lambda forward_mode: full
     hybrid = HybridLinearAttnBackend(
         full_attn_backend=full,
         linear_attn_backend=SimpleNamespace(needs_cpu_seq_lens=True),
         full_attn_layers=[3],
     )
-    # Full-attention layers fetch through the hybrid wrapper directly.
-    assert get_qsa_indexer_metadata(hybrid, 3, object()) == "meta-3"
+    forward_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    # Full-attention layers fetch from the backend the hybrid wrapper resolves to.
+    assert get_qsa_indexer_metadata(hybrid, 3, forward_batch) == "meta-3"
     # A backend that provides no indexer metadata anywhere must surface an
     # explicit error instead of silently running without sparse selection.
-    empty = SimpleNamespace(get_indexer_metadata=lambda layer_id, batch: None)
+    empty = AttentionBackend()
     try:
-        get_qsa_indexer_metadata(empty, 3, object())
+        get_qsa_indexer_metadata(empty, 3, forward_batch)
     except RuntimeError as exc:
         assert "indexer metadata" in str(exc)
     else:
@@ -415,8 +482,8 @@ def _make_mtp_draft_batch(steps: int, seq_lens=(8, 16), loc_base: int = 40):
     )
     runner = SimpleNamespace(
         device="cpu",
-        token_to_kv_pool=pool,
-        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        token_to_kv_pool=routed(pool),
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=64),
         model_config=SimpleNamespace(
             context_len=64,
             hf_config=SimpleNamespace(indexer_compress_ratio=COMPRESS_RATIO),
@@ -427,7 +494,7 @@ def _make_mtp_draft_batch(steps: int, seq_lens=(8, 16), loc_base: int = 40):
     )
     full_out_cache_loc = loc_base + torch.arange(bs * steps, dtype=torch.int32)
     forward_batch = SimpleNamespace(
-        token_to_kv_pool=pool,
+        token_to_kv_pool=routed(pool),
         req_to_token_pool=runner.req_to_token_pool,
         batch_size=bs,
         req_pool_indices=torch.arange(bs, dtype=torch.int32),
@@ -438,6 +505,17 @@ def _make_mtp_draft_batch(steps: int, seq_lens=(8, 16), loc_base: int = 40):
         forward_mode=ForwardMode.DECODE,
     )
     return backend, forward_batch, pool
+
+
+@pytest.mark.parametrize("verify", [False, True], ids=["draft-extend", "target-verify"])
+def test_qsa_speculative_row_bound(verify):
+    from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+
+    # Draft-extend lengths already include four draft tokens: 16 + 4 = 20.
+    spec = SimpleNamespace(draft_token_num=4) if verify else EagleDraftExtendInput()
+    lengths = torch.tensor([8, 16] if verify else [12, 20], dtype=torch.int32)
+    batch = SimpleNamespace(seq_lens_cpu=lengths, spec_info=spec)
+    assert QwenSparseAttnBackend._speculative_max_row_length(batch, lengths) == 20
 
 
 def test_qsa_cuda_graph_pads_dynamic_draft_extend_rows():
@@ -473,9 +551,35 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
     assert row_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
+    # A captured graph keeps writing the scratch it was captured with; a larger
+    # eager batch must not hand that memory back to the allocator.
+    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend._fa2_scratch = {}
+    backend._fa2_graph_scratch = {}
+    args = (8, 256, torch.bfloat16, torch.device("cuda"))  # 16 MiB per buffer
+    backend._get_fa2_scratch(4096, *args, in_graph=True)  # warmup before capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        packed_k, packed_v = backend._get_fa2_scratch(4096, *args, in_graph=True)
+        packed_k.fill_(1)
+        packed_v.fill_(1)
+    shape = packed_k.shape
+    del packed_k, packed_v
+    backend._get_fa2_scratch(8192, *args, in_graph=False)
+    # Default caching allocator: if the captured pair was freed, its two 16 MiB
+    # blocks are the only free ones of that size, so these two take them.
+    others = [torch.zeros(shape, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert all(t.count_nonzero().item() == 0 for t in others)
+
+
 def test_qsa_target_verify_rejects_branching_speculation():
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
     backend.compress_ratio = 4
+    backend.token_to_kv_pool = SimpleNamespace(qsa_ring_size=8)
     try:
         backend._require_chain_speculation(
             ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=2)
@@ -484,18 +588,16 @@ def test_qsa_target_verify_rejects_branching_speculation():
         assert "topk=1" in str(exc)
     else:
         raise AssertionError("QSA target verification must reject tree branches")
-    # The pending-group ring keys state by position % ratio: a verify window
-    # wider than the ratio would collide within one forward.
     try:
         backend._require_chain_speculation(
-            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
+            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=6)
         )
     except NotImplementedError as exc:
-        assert "compress ratio" in str(exc)
+        assert "pending index-key ring" in str(exc)
     else:
-        raise AssertionError("QSA must reject draft windows wider than the ratio")
+        raise AssertionError("QSA must reject windows the pending ring cannot hold")
     backend._require_chain_speculation(
-        ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=4)
+        ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
     )
 
 
@@ -529,6 +631,24 @@ def test_qsa_mtp_cuda_graph_padding_stays_below_compression_boundary():
     ]
 
 
+def test_qsa_mtp_draft_decode_rows_keep_valid_entries_first():
+    # The packed K/V gather reads each row's valid entries as a prefix.
+    state = QSAMTPSharedSparseIndices(
+        layer_ids=[3], num_requests=3, token_topk=8, tail_width=4, device="cpu"
+    )
+    selection = torch.tensor(
+        [[0, 1, 2, -1, -1, -1, -1, -1], [9, 2, 5, 7, 0, 4, 1, 3]], dtype=torch.int32
+    )
+    state.capture(selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=3)
+
+    rows = state.lookup(torch.tensor([0, 2]), torch.tensor([4, 11]), layer_id=3)
+
+    assert rows.tolist() == [
+        [0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1],
+        [9, 2, 5, 7, 0, 4, 1, 3, 10, 11, -1, -1],
+    ]
+
+
 def test_qsa_indexer_ignores_dp_attention_token_padding():
     calls = {}
 
@@ -539,8 +659,10 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             compress_member_rows=None,
             decode_logical_positions=None,
             pending_ring_slots=None,
+            prefill_tp_layout=None,
             get_token_to_batch_idx=lambda: mapping,
-            get_prefill_mqa_inputs=lambda layer_id, logical_positions: (
+            prefill_max_row_keys=lambda *_: None,
+            get_prefill_mqa_inputs=lambda layer_id, logical_positions, query_sequence_ids=None: (
                 torch.empty(0, 1, 128),
                 torch.zeros(15, dtype=torch.int32),
                 torch.zeros(15, dtype=torch.int32),
@@ -549,6 +671,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
         )
         indexer = SimpleNamespace(
             layer_id=0,
+            index_n_heads=1,
             project_qk=lambda hidden, rope_positions, **kwargs: (
                 hidden.reshape(-1, 1, 2),
                 hidden.reshape(-1, 1, 2),
@@ -564,7 +687,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
                     rope_rows=rope.numel(),
                 )
             ),
-            select_prefill_tokens=lambda q, keys, starts, ends, logical, lengths: (
+            select_prefill_tokens=lambda q, keys, starts, ends, logical, lengths, **_: (
                 q.squeeze(1)
             ),
         )
@@ -608,7 +731,7 @@ def test_qsa_cuda_extend_ignores_dp_attention_padding(monkeypatch):
             pass
 
     pool = Pool()
-    backend.token_to_kv_pool = pool
+    backend.token_to_kv_pool = routed(pool)
     layer = SimpleNamespace(tp_q_head_num=1, head_dim=2, layer_id=0, scaling=1.0)
     topk = torch.zeros(15, 3, dtype=torch.int32, device="cuda")
 
@@ -618,7 +741,7 @@ def test_qsa_cuda_extend_ignores_dp_attention_padding(monkeypatch):
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
-            token_to_kv_pool=pool,
+            token_to_kv_pool=routed(pool),
             out_cache_loc=torch.arange(num_rows, dtype=torch.int32, device="cuda"),
             extend_seq_lens=torch.tensor([15], dtype=torch.int32, device="cuda"),
             extend_seq_lens_cpu=[15],
@@ -637,6 +760,7 @@ def test_qsa_cuda_extend_ignores_dp_attention_padding(monkeypatch):
 
 def _make_paged_extend_backend():
     metadata = SimpleNamespace(
+        is_cuda_graph=False,
         token_to_batch_idx=torch.zeros(3, dtype=torch.int32),
         sequence_lengths=torch.tensor([8], dtype=torch.int32),
         token_slot_table=torch.arange(16, dtype=torch.int32).reshape(1, 16),
@@ -656,7 +780,7 @@ def _make_paged_extend_backend():
 
     layer = SimpleNamespace(tp_q_head_num=1, head_dim=2, layer_id=0, scaling=1.0)
     pool = Pool()
-    backend.token_to_kv_pool = pool
+    backend.token_to_kv_pool = routed(pool)
     return backend, pool, layer
 
 
@@ -677,7 +801,7 @@ def test_qsa_paged_extend_trims_padding_rows_and_restores_output(monkeypatch):
         values = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
         batch = SimpleNamespace(
             forward_mode=mode,
-            token_to_kv_pool=pool,
+            token_to_kv_pool=routed(pool),
             out_cache_loc=torch.arange(num_rows, dtype=torch.int32),
         )
         return backend.forward_extend(
@@ -700,7 +824,7 @@ def test_qsa_paged_extend_trims_padding_rows_and_restores_output(monkeypatch):
     short_q = torch.zeros(2, 2, dtype=torch.float32)
     batch = SimpleNamespace(
         forward_mode=ForwardMode.TARGET_VERIFY,
-        token_to_kv_pool=pool,
+        token_to_kv_pool=routed(pool),
         out_cache_loc=torch.arange(2, dtype=torch.int32),
     )
     try:
@@ -737,8 +861,8 @@ def _make_qsa_runner_and_pool(num_reqs=4):
     )
     runner = SimpleNamespace(
         device="cpu",
-        token_to_kv_pool=pool,
-        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        token_to_kv_pool=routed(pool),
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=64),
         model_config=SimpleNamespace(
             context_len=64,
             hf_config=SimpleNamespace(indexer_compress_ratio=COMPRESS_RATIO),
@@ -750,7 +874,7 @@ def _make_qsa_runner_and_pool(num_reqs=4):
 def test_qsa_idle_metadata_builds_empty_rows():
     runner, pool, req_pool = _make_qsa_runner_and_pool()
     idle_batch = SimpleNamespace(
-        token_to_kv_pool=pool,
+        token_to_kv_pool=routed(pool),
         req_to_token_pool=req_pool,
         req_pool_indices=torch.empty(0, dtype=torch.int32),
         seq_lens=torch.empty(0, dtype=torch.int32),
@@ -785,7 +909,7 @@ def test_qsa_decode_requires_one_query_row_per_request():
     runner, pool, req_pool = _make_qsa_runner_and_pool()
     backend = QwenSparseAttnBackend(runner)
     forward_batch = SimpleNamespace(
-        token_to_kv_pool=pool,
+        token_to_kv_pool=routed(pool),
         req_to_token_pool=req_pool,
         req_pool_indices=torch.tensor([1, 3], dtype=torch.int32),
         seq_lens=torch.tensor([8, 16], dtype=torch.int32),
@@ -812,13 +936,14 @@ def test_qsa_extend_rope_matrix_uses_mrope_coordinates():
     flat = torch.arange(num_tokens, dtype=torch.int64)
     mrope = torch.stack([flat, flat + 100, flat + 200])
     forward_batch = SimpleNamespace(
-        token_to_kv_pool=pool,
+        token_to_kv_pool=routed(pool),
         req_to_token_pool=req_pool,
         req_pool_indices=torch.tensor([1], dtype=torch.int32),
         seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
         seq_lens_cpu=torch.tensor([num_tokens], dtype=torch.int32),
         forward_mode=ForwardMode.EXTEND,
         extend_seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+        extend_seq_lens_cpu=[num_tokens],
         extend_prefix_lens=torch.zeros(1, dtype=torch.int32),
         positions=flat,
         mrope_positions=mrope,
@@ -837,7 +962,7 @@ def test_qsa_speculative_pseudo_extend_is_rejected():
     backend = QwenSparseAttnBackend(runner)
     for original_mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2):
         forward_batch = SimpleNamespace(
-            token_to_kv_pool=pool,
+            token_to_kv_pool=routed(pool),
             req_to_token_pool=req_pool,
             req_pool_indices=torch.tensor([1], dtype=torch.int32),
             seq_lens=torch.tensor([10], dtype=torch.int32),
@@ -863,6 +988,7 @@ class _FakeQSAPool:
     qsa_index_head_dim = 128
     qsa_compressed_page_size = 64
     qsa_compress_ratio = COMPRESS_RATIO
+    qsa_ring_size = 2 * COMPRESS_RATIO
     qsa_token_topk = TOKEN_TOPK
     qsa_block_topk = BLOCK_TOPK
 
@@ -977,11 +1103,11 @@ class _DispatchIndexer:
         rows = hidden_states.shape[0]
         return torch.zeros(rows, 4, 128), torch.zeros(rows, 1, 128), False
 
-    def select_prefill_tokens(self, *args):
+    def select_prefill_tokens(self, *args, **kwargs):
         self.selected = "prefill"
         return torch.tensor([1])
 
-    def select_decode_tokens(self, *args, defer_expansion=False):
+    def select_decode_tokens(self, *args, defer_expansion=False, rows_per_request=1):
         self.selected = "decode"
         return torch.tensor([2])
 
@@ -992,11 +1118,12 @@ class _DispatchIndexer:
 
 
 class _DispatchMetadata:
-    token_to_kv_pool = None
+    token_to_kv_pool = SimpleNamespace(qsa_ring_size=COMPRESS_RATIO)
     out_cache_loc = None
     compress_member_rows = None
     decode_logical_positions = None
     pending_ring_slots = None
+    prefill_tp_layout = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
@@ -1013,7 +1140,11 @@ class _DispatchMetadata:
         )
 
     @staticmethod
-    def get_prefill_mqa_inputs(layer_id, positions):
+    def prefill_max_row_keys(*_):
+        return None
+
+    @staticmethod
+    def get_prefill_mqa_inputs(layer_id, positions, query_sequence_ids=None):
         return (
             torch.zeros(1, 1, 128),
             torch.zeros(1, dtype=torch.int32),
@@ -1040,6 +1171,177 @@ class _ForwardMode:
 
     def is_decode(self):
         return self.decode
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qsa_prefill_mqa_inputs_gather_all_compressed_keys_at_once(dtype):
+    """One launch packs every request's complete compressed keys, byte-equal
+    to the per-request index_select it replaces, without a host sync when the
+    host lengths are known."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    torch.manual_seed(11)
+    page, lengths = 64, [131, 3, 4096 + 7, 64, 257]
+    max_len = max(lengths)
+    pages_per_request = -(-max_len // page)
+    pages = torch.randperm(len(lengths) * pages_per_request * 2)[
+        : len(lengths) * pages_per_request
+    ].reshape(len(lengths), pages_per_request, 1)
+    # Page-aligned token slots, as the QSA allocator hands them out.
+    token_slot_table = (
+        (pages * page + torch.arange(page)).reshape(len(lengths), -1)[:, :max_len]
+    ).to(device="cuda", dtype=torch.int32)
+    capacity = int(token_slot_table.max()) // COMPRESS_RATIO + 1
+    compressed = torch.randn(capacity, 1, 128, device="cuda").to(dtype)
+    pool = SimpleNamespace(
+        get_qsa_compressed_k_buffer=lambda layer_id: compressed,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+    )
+    rows = torch.repeat_interleave(torch.arange(len(lengths)), 2).to(torch.int32)
+    positions = torch.tensor(
+        [p for n in lengths for p in (n - 2, n - 1)], device="cuda"
+    )
+    metadata = QSAIndexerMetadata(
+        sequence_lengths=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+        token_to_batch_idx=rows.cuda(),
+        token_slot_table=token_slot_table,
+        out_cache_loc=torch.empty(0, dtype=torch.int32, device="cuda"),
+        token_to_kv_pool=routed(pool),
+        compress_ratio=COMPRESS_RATIO,
+        block_topk=BLOCK_TOPK,
+        prefill_sequence_lengths_cpu=tuple(lengths),
+    )
+    metadata.get_prefill_mqa_inputs(0, positions)  # compile outside the check
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        keys, starts, ends, _ = metadata.get_prefill_mqa_inputs(0, positions)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    expected = torch.cat(
+        [
+            compressed.index_select(
+                0,
+                token_slot_table[i, : (n // COMPRESS_RATIO) * COMPRESS_RATIO].long()[
+                    ::COMPRESS_RATIO
+                ]
+                // COMPRESS_RATIO,
+            )
+            for i, n in enumerate(lengths)
+        ]
+    )
+    assert keys.dtype == dtype
+    assert torch.equal(keys.view(torch.uint8), expected.view(torch.uint8))
+    blocks = [n // COMPRESS_RATIO for n in lengths]
+    cu = [0, *accumulate(blocks)]
+    assert starts.tolist() == [cu[i] for i in rows.tolist()]
+    assert ends.tolist() == [
+        cu[i] + min((p + 1) // COMPRESS_RATIO, blocks[i])
+        for i, p in zip(rows.tolist(), positions.tolist())
+    ]
+
+
+@pytest.mark.parametrize("is_npu", [False, True])
+def test_qsa_extend_metadata_carries_host_sequence_lengths(monkeypatch, is_npu):
+    runner, pool, req_pool = _make_qsa_runner_and_pool()
+    runner.is_draft_worker = False
+    runner.model_config.get_total_num_kv_heads = lambda: 2
+    monkeypatch.setattr(qsa_backend_module, "_is_npu", is_npu)
+    monkeypatch.setattr(
+        qsa_backend_module,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_tp_size=8, attn_tp_rank=0, dcp_enabled=False),
+    )
+    backend = QwenSparseAttnBackend(runner)
+    backend.qsa_profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=TOKEN_TOPK, compress_ratio=4
+    )
+    forward_batch = SimpleNamespace(
+        token_to_kv_pool=routed(pool),
+        req_to_token_pool=req_pool,
+        req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 6], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([8, 6], dtype=torch.int32),
+        forward_mode=ForwardMode.EXTEND,
+        attn_cp_metadata=None,
+        extend_seq_lens=torch.tensor([4, 6], dtype=torch.int32),
+        extend_seq_lens_cpu=[4, 6],
+        extend_prefix_lens=torch.tensor([4, 0], dtype=torch.int32),
+        positions=torch.tensor([4, 5, 6, 7, 0, 1, 2, 3, 4, 5]),
+        mrope_positions=None,
+        input_ids=torch.zeros(10, dtype=torch.int32),
+        out_cache_loc=torch.arange(10, dtype=torch.int32),
+        _original_forward_mode=None,
+    )
+    backend.init_forward_metadata(forward_batch)
+    indexer = backend.forward_metadata.indexer_metadata
+    assert indexer.prefill_sequence_lengths_cpu == (8, 6)
+    assert (indexer.prefill_tp_layout is not None) == is_npu
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_qsa_extend_rows_take_the_host_lens_without_a_sync():
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        _extend_token_to_batch_idx,
+    )
+
+    lens = [4, 0, 7, 1]
+    device_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    want = _extend_token_to_batch_idx(device_lens, None, len(lens), "cuda")
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got = _extend_token_to_batch_idx(device_lens, lens, len(lens), "cuda")
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert torch.equal(got, want)
+    assert got.tolist() == [0] * 4 + [2] * 7 + [3]
+    # Host lens that do not line up with the device tensor keep the device read.
+    short = _extend_token_to_batch_idx(device_lens, lens[:2], len(lens), "cuda")
+    assert torch.equal(short, want)
+
+
+def test_qsa_mtp_extend_capture_seeds_last_rows_without_a_sync():
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QSAMTPSharedSparseIndices,
+        QwenSparseAttnBackend,
+        _extend_token_to_batch_idx,
+    )
+
+    lens, pool_ids, layer_id = [4, 0, 7, 1], [5, 2, 9, 3], 3
+    rows = sum(lens)
+    topk = torch.arange(rows * 6, dtype=torch.int32, device="cuda").view(rows, 6)
+    seqlens = torch.arange(100, 100 + rows, dtype=torch.int32, device="cuda")
+    row_map = _extend_token_to_batch_idx(
+        torch.tensor(lens, device="cuda"), lens, len(lens), "cuda"
+    )
+    metadata = SimpleNamespace(
+        is_cuda_graph=False,
+        req_pool_indices=torch.tensor(pool_ids, device="cuda"),
+        get_token_to_batch_idx=lambda: row_map,
+        get_seqlens_expanded=lambda: seqlens,
+    )
+    forward_batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_draft_extend_v2=lambda: False)
+    )
+    state = QSAMTPSharedSparseIndices(
+        layer_ids=[layer_id], num_requests=16, token_topk=6, tail_width=2, device="cuda"
+    )
+    backend = SimpleNamespace(_mtp_shared_sparse_indices=state)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        QwenSparseAttnBackend.capture_mtp_sparse_indices(
+            backend, topk, forward_batch, layer_id, metadata=metadata
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    # Each request with rows is seeded from its last row; the empty one is untouched.
+    for pool_id, last in ((5, 3), (9, 10), (3, 11)):
+        assert torch.equal(state.indices[0, pool_id, :6], topk[last])
+        assert state.captured_len[0, pool_id].item() == 100 + last
+    assert state.indices[0, 2].eq(0).all() and state.captured_len[0, 2].item() == 1
 
 
 def test_qsa_row_ranges_do_not_cross_sequences():
@@ -1258,6 +1560,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = 2 * ratio
         # compressed slots per full-KV page (page 64 tokens / ratio 4)
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
@@ -1289,7 +1592,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
                     (num_rows, 1), dtype=torch.int32, device=device
                 ),
                 out_cache_loc=torch.zeros(num_rows, dtype=torch.int64, device=device),
-                token_to_kv_pool=pool,
+                token_to_kv_pool=routed(pool),
                 compress_ratio=ratio,
                 block_topk=512,
                 req_pool_indices=torch.zeros(
@@ -1426,6 +1729,7 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = 2 * ratio
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
 
@@ -1446,7 +1750,7 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
                 (num_rows, 1), dtype=torch.int32, device=device
             ),
             out_cache_loc=torch.zeros(num_rows, dtype=torch.int64, device=device),
-            token_to_kv_pool=pool,
+            token_to_kv_pool=routed(pool),
             compress_ratio=ratio,
             block_topk=512,
             req_pool_indices=torch.zeros(num_rows, dtype=torch.int32, device=device),
@@ -1575,7 +1879,9 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
     )
 
     pages, ratio, full_page = 129, 4, 64
-    pool = SimpleNamespace(qsa_compress_ratio=ratio, qsa_compressed_page_size=16)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=ratio, qsa_ring_size=2 * ratio, qsa_compressed_page_size=16
+    )
     table = torch.arange(
         (bs + 2) * pages * full_page, dtype=torch.int32, device="cuda"
     ).reshape(bs + 2, -1)
@@ -1776,6 +2082,405 @@ def test_qsa_prefill_kv_packing(
     expected = reference(replay_ids)
     graph.replay()
     torch.testing.assert_close(attend(*captured), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("two_entries_per_request", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("head_dim,num_kv_heads,group_size", [(128, 2, 4), (256, 1, 6)])
+@pytest.mark.parametrize(
+    "query_lens,prefix_lens",
+    [
+        ([2, 7], [31, 19]),
+        ([17, 33], [23, 0]),
+        ([2049, 3], [7, 40]),
+        ([3, 2, 2], [1018, 128, 128]),
+        ([3, 2, 2], [253, 63, 62]),
+        ([3, 2, 2], [254, 63, 62]),
+        ([3, 2, 2], [8189, 2047, 2046]),
+        ([3, 2, 2], [8190, 2047, 2046]),
+    ],
+)
+def test_qsa_paged_prefill_matches_packed_context(
+    dtype,
+    head_dim,
+    num_kv_heads,
+    group_size,
+    query_lens,
+    prefix_lens,
+    strided,
+    two_entries_per_request,
+):
+    """Reading each selected token in place through the slot table is the
+    packed-context kernel bit for bit: same entries, same values, same tile.
+    Two entries per request is the prefill-CP geometry (zigzag prev blocks,
+    then next blocks, over one slot-table row per request)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    torch.manual_seed(42)
+    device = "cuda"
+    lens = [q + p for q, p in zip(query_lens, prefix_lens)]
+    request_ids = [3, 1, 0][: len(lens)]
+    replay_ids = [2, 0, 3][: len(lens)]
+    table_width = max(lens) + 11
+    pool_size = 16 * table_width
+    table = torch.randperm(pool_size, device=device).reshape(8, table_width * 2)[
+        ::2, ::2
+    ]
+    if strided:
+        table = table.to(torch.int32)
+    k = torch.randn(
+        pool_size, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16
+    ).to(dtype)
+    v = torch.randn_like(k.to(torch.bfloat16)).to(dtype)
+    if strided:
+        k_storage = torch.empty(
+            pool_size, num_kv_heads, head_dim * 2, device=device, dtype=dtype
+        )
+        v_storage = torch.empty_like(k_storage)
+        k = k_storage[..., ::2].copy_(k)
+        v = v_storage[..., ::2].copy_(v)
+
+    # Entries: (request, first query offset, query count). Prefill CP lists every
+    # request's first block, then every request's second block.
+    if two_entries_per_request:
+        halves = [count // 2 for count in query_lens]
+        entries = [(i, 0, h) for i, h in enumerate(halves)] + [
+            (i, h, count - h) for i, (h, count) in enumerate(zip(halves, query_lens))
+        ]
+    else:
+        entries = [(i, 0, count) for i, count in enumerate(query_lens)]
+    entry_rows = [count for _, _, count in entries]
+    total_q = sum(entry_rows)
+    q = torch.randn(
+        total_q,
+        num_kv_heads * group_size,
+        head_dim,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    cu_q = torch.tensor([0, *accumulate(entry_rows)], device=device, dtype=torch.int32)
+    kv_lens = torch.tensor(
+        [prefix_lens[i] + first + count for i, first, count in entries],
+        device=device,
+        dtype=torch.int32,
+    )
+    indices = torch.full((total_q, 32), -1, device=device, dtype=torch.int32)
+    row = 0
+    for i, first, count in entries:
+        for offset in range(first, first + count):
+            visible = prefix_lens[i] + offset + 1
+            selected = torch.randperm(visible, device=device)[:32]
+            indices[row, : selected.numel()] = selected
+            row += 1
+    request_base = [0, *accumulate(lens)][:-1]
+    cu_k = torch.tensor(
+        [request_base[i] for i, _, _ in entries], device=device, dtype=torch.int32
+    )
+
+    def packed_reference(ids):
+        # Keep the pool dtype: both kernels then convert FP8 in registers alike.
+        slots = torch.cat([table[ids[i], :n] for i, n in enumerate(lens)])
+        return sparse_gqa_fwd_interface_triton_ck(
+            q,
+            k.index_select(0, slots),
+            v.index_select(0, slots),
+            indices,
+            cu_q,
+            cu_k,
+            kv_lens,
+            head_dim**-0.5,
+        )
+
+    slot_table = table[torch.tensor(request_ids, device=device)]
+
+    def paged():
+        return sparse_gqa_paged_prefill_triton(
+            q,
+            k,
+            v,
+            slot_table,
+            indices,
+            cu_q,
+            kv_lens,
+            head_dim**-0.5,
+            max_q=max(entry_rows),
+        )
+
+    torch.testing.assert_close(paged(), packed_reference(request_ids), rtol=0, atol=0)
+    # No host sync: the launch replays from a graph with the table updated in place.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = paged()
+    slot_table.copy_(table[torch.tensor(replay_ids, device=device)])
+    graph.replay()
+    torch.testing.assert_close(captured, packed_reference(replay_ids), rtol=0, atol=0)
+
+
+def _qsa_prefix_case(cache_dtype, prefix_lens, extend_lens, *, heads=(4, 2), dim=64):
+    """A pool holding each request's cached prefix, random request slots, and
+    the new tokens' full-precision K/V (rounded to the cache on store)."""
+    device = "cuda"
+    num_q_heads, num_kv_heads = heads
+    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+    req_indices = [5, 2][: len(seq_lens)]
+    num_slots = 4 * sum(seq_lens) + 64
+    k_cache = torch.full(
+        (num_slots, num_kv_heads, dim), float("nan"), device=device
+    ).to(cache_dtype)
+    v_cache = torch.full_like(k_cache, float("nan"))
+    req_to_token = torch.zeros(8, max(seq_lens) + 9, dtype=torch.int32, device=device)
+    slots = torch.randperm(num_slots - 1, device=device)[: sum(seq_lens)] + 1
+    keys = torch.randn(sum(seq_lens), num_kv_heads, dim, device=device)
+    values = torch.randn_like(keys)
+    out_cache_loc, new_k, new_v, offset = [], [], [], 0
+    for i, (length, prefix) in enumerate(zip(seq_lens, prefix_lens)):
+        request = slots[offset : offset + length]
+        req_to_token[req_indices[i], :length] = request.to(torch.int32)
+        k_cache[request[:prefix]] = keys[offset : offset + prefix].to(cache_dtype)
+        v_cache[request[:prefix]] = values[offset : offset + prefix].to(cache_dtype)
+        out_cache_loc.append(request[prefix:])
+        new_k.append(keys[offset + prefix : offset + length].to(torch.bfloat16))
+        new_v.append(values[offset + prefix : offset + length].to(torch.bfloat16))
+        offset += length
+
+    def store(layer, loc, k, v):
+        k_cache[loc.long()] = k.reshape(-1, num_kv_heads, dim).to(cache_dtype)
+        v_cache[loc.long()] = v.reshape(-1, num_kv_heads, dim).to(cache_dtype)
+
+    pool = SimpleNamespace(
+        set_kv_buffer=store,
+        get_key_buffer=lambda layer_id: k_cache,
+        get_value_buffer=lambda layer_id: v_cache,
+    )
+    backend = QwenSparseAttnBackend()
+    backend.token_to_kv_pool = routed(pool)
+    backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+    rows = torch.tensor(req_indices, device=device)
+    backend.forward_metadata = SimpleNamespace(
+        token_slot_table=req_to_token[rows, : max(seq_lens)],
+        sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=num_q_heads,
+        tp_k_head_num=num_kv_heads,
+        tp_v_head_num=num_kv_heads,
+        head_dim=dim,
+        qk_head_dim=dim,
+        v_head_dim=dim,
+        scaling=dim**-0.5,
+    )
+    return SimpleNamespace(
+        backend=backend,
+        layer=layer,
+        seq_lens=seq_lens,
+        req_indices=req_indices,
+        out_cache_loc=torch.cat(out_cache_loc),
+        new_k=torch.cat(new_k),
+        new_v=torch.cat(new_v),
+        k_cache=k_cache,
+        v_cache=v_cache,
+        req_to_token=req_to_token,
+    )
+
+
+def _qsa_selection(positions, width=48):
+    """Per row, up to ``width`` distinct causal positions, -1 padded at the end."""
+    rows = []
+    for position in positions.tolist():
+        chosen = torch.randperm(position + 1)[:width].sort().values
+        rows.append(
+            torch.cat([chosen, torch.full((width - chosen.numel(),), -1)]).int()
+        )
+    return torch.stack(rows).cuda()
+
+
+def _qsa_float_reference(case, q, indices, row_requests):
+    """Attention over each row's selected tokens as stored in the pool."""
+    scale = case.layer.scaling
+    group = q.shape[1] // case.k_cache.shape[1]
+    out = torch.empty(q.shape, dtype=torch.float64, device=q.device)
+    for row, request in enumerate(row_requests):
+        selected = indices[row][indices[row] >= 0].long()
+        slots = case.req_to_token[case.req_indices[request], selected].long()
+        keys = case.k_cache[slots].double().repeat_interleave(group, dim=1)
+        values = case.v_cache[slots].double().repeat_interleave(group, dim=1)
+        scores = torch.einsum("hd,nhd->hn", q[row].double(), keys) * scale
+        out[row] = torch.einsum("hn,nhd->hd", scores.softmax(-1), values)
+    return out
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
+@pytest.mark.parametrize("use_metadata_slot_table", [True, False])
+def test_qsa_extend_reads_cached_prefix_in_place(
+    monkeypatch, cache_dtype, prefix_lens, use_metadata_slot_table
+):
+    """Non-CP extend with a cached prefix reads selected tokens straight from
+    the paged KV pool without packing the whole context; with bf16 K/V it
+    matches the packed fallback bit for bit."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    from unittest.mock import Mock
+
+    torch.manual_seed(11)
+    extend_lens = [40, 27]
+    case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)
+    if not use_metadata_slot_table:
+        case.backend.forward_metadata = None
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        token_to_kv_pool=case.backend.token_to_kv_pool,
+        seq_lens_cpu=case.seq_lens,
+        extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=extend_lens,
+        req_pool_indices=torch.tensor(
+            case.req_indices, dtype=torch.int32, device="cuda"
+        ),
+        out_cache_loc=case.out_cache_loc,
+    )
+    positions = torch.cat(
+        [torch.arange(p, p + e) for p, e in zip(prefix_lens, extend_lens)]
+    )
+    requests = torch.repeat_interleave(
+        torch.arange(len(extend_lens)), torch.tensor(extend_lens)
+    ).tolist()
+    q = torch.randn(sum(extend_lens), 4, 64, device="cuda", dtype=torch.bfloat16)
+    indices = _qsa_selection(positions)
+
+    paged_spy = Mock(wraps=qsa_backend_module.sparse_gqa_paged_prefill_triton)
+    pack_spy = Mock(wraps=qsa_backend_module.pack_qsa_prefill_kv)
+    monkeypatch.setattr(
+        qsa_backend_module, "sparse_gqa_paged_prefill_triton", paged_spy
+    )
+    monkeypatch.setattr(qsa_backend_module, "pack_qsa_prefill_kv", pack_spy)
+
+    actual = case.backend.forward_extend(
+        q.flatten(1),
+        case.new_k.flatten(1),
+        case.new_v.flatten(1),
+        case.layer,
+        batch,
+        save_kv_cache=True,
+        topk_indices=indices,
+    )
+    paged_spy.assert_called_once()
+    pack_spy.assert_not_called()
+
+    expected = _qsa_float_reference(case, q, indices, requests)
+    torch.testing.assert_close(
+        actual.double(), expected.flatten(1), rtol=2e-2, atol=2e-2
+    )
+    if cache_dtype == torch.bfloat16:
+        # Pool already holds the current chunk; save_kv_cache=False runs the
+        # packed fallback on identical K/V values and must agree bit for bit.
+        packed_out = case.backend.forward_extend(
+            q.flatten(1),
+            case.new_k.flatten(1),
+            case.new_v.flatten(1),
+            case.layer,
+            batch,
+            save_kv_cache=False,
+            topk_indices=indices,
+        )
+        pack_spy.assert_called_once()
+        torch.testing.assert_close(packed_out, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_qsa_cp_extend_reads_cached_prefix_in_place(
+    monkeypatch, cache_dtype, rank, prefix_lens, prefetch
+):
+    """Prefill CP with a cached prefix attends this rank's zigzag rows straight
+    off the pool (the gathered new tokens are stored first); with bf16 K/V it
+    matches the per-request pack it replaces bit for bit."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    from sglang.srt.layers.cp import base as cp_base
+    from sglang.srt.layers.cp import zigzag
+
+    torch.manual_seed(5 + rank)
+    extend_lens = [40, 27]
+    case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)
+    monkeypatch.setattr(
+        cp_base, "get_parallel", lambda: SimpleNamespace(attn_cp_rank=rank)
+    )
+    monkeypatch.setattr(zigzag, "get_device", lambda: SimpleNamespace(device="cuda"))
+    strategy = zigzag.ZigzagCPStrategy(cp_size=2)
+    meta = strategy.build_metadata(sum(extend_lens), case.seq_lens, extend_lens)
+    monkeypatch.setattr(qsa_backend_module, "get_cp_strategy", lambda: strategy)
+    batch = SimpleNamespace(
+        attn_cp_metadata=meta,
+        seq_lens_cpu=case.seq_lens,
+        extend_seq_lens_cpu=extend_lens,
+        req_pool_indices=torch.tensor(case.req_indices, device="cuda"),
+        out_cache_loc=case.out_cache_loc,
+    )
+    num_local = meta.total_q_prev_tokens + meta.total_q_next_tokens
+    local_rows = strategy.shard_hidden_states(
+        torch.arange(sum(extend_lens), device="cuda"), batch
+    )[:num_local]
+    positions = torch.cat(
+        [torch.arange(p, p + e) for p, e in zip(prefix_lens, extend_lens)]
+    ).cuda()[local_rows]
+    requests = torch.repeat_interleave(
+        torch.arange(len(extend_lens)), torch.tensor(extend_lens)
+    ).cuda()[local_rows]
+    full_kv = torch.cat([case.new_k.flatten(1), case.new_v.flatten(1)], dim=-1)
+    monkeypatch.setattr(
+        qsa_backend_module,
+        "cp_materialize_global_token_order",
+        lambda local, forward_batch: full_kv,
+    )
+    q = torch.randn(num_local, 4, 64, device="cuda", dtype=torch.bfloat16)
+    indices = _qsa_selection(positions.cpu())
+    local_k = case.new_k[local_rows]
+    local_v = case.new_v[local_rows]
+
+    side_stream = qsa_backend_module.get_stream("qsa_cp_kv")
+    release_waits = []
+    wait_stream = torch.cuda.Stream.wait_stream
+
+    def track_wait(stream, other):
+        if stream == side_stream:
+            release_waits.append(other)
+        return wait_stream(stream, other)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", track_wait)
+
+    def run(save_kv_cache):
+        if prefetch:
+            case.backend.prefetch_cp_kv(
+                case.layer, local_k.flatten(1), local_v.flatten(1), batch
+            )
+        release_waits.clear()
+        output = QwenSparseAttnBackend._forward_extend_cp(
+            case.backend,
+            q.flatten(1),
+            local_k.flatten(1),
+            local_v.flatten(1),
+            case.layer,
+            batch,
+            indices,
+            save_kv_cache,
+        )
+        assert case.backend._cp_kv_pending is None
+        assert release_waits == ([torch.cuda.current_stream()] if prefetch else [])
+        return output
+
+    actual = run(save_kv_cache=True)
+    expected = _qsa_float_reference(case, q, indices, requests.tolist())
+    torch.testing.assert_close(
+        actual.double(), expected.flatten(1), rtol=2e-2, atol=2e-2
+    )
+    if cache_dtype == torch.bfloat16:
+        # The pack path (still taken when the new K/V is not stored) reads the
+        # same values; the pool already holds this forward's tokens.
+        torch.testing.assert_close(run(save_kv_cache=False), actual, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("head_dim", [128, 256])

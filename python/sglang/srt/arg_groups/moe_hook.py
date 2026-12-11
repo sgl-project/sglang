@@ -7,6 +7,11 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.model_override_base import (
+    model_config_of,
+    resolved_view,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import (
     _a2a_backend_overrides,
     _a2a_ep_size,
@@ -17,9 +22,6 @@ from sglang.srt.arg_groups.overrides import (
     flashinfer_a2a_max_dispatch_tokens_per_rank,
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
-    model_config_of,
-    resolved_view,
-    resolving_view,
     run_post_process_pass,
 )
 from sglang.srt.configs.moe_model_registry import (
@@ -28,16 +30,47 @@ from sglang.srt.configs.moe_model_registry import (
 )
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils.common import (
-    get_bool_env_var,
-    is_gfx1250_supported,
-    is_sm100_supported,
-    parse_connector_type,
-)
+from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
+from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
 
 logger = logging.getLogger(__name__)
+
+
+def _flashinfer_a2a_topology_is_supported(
+    *,
+    architecture: str | None,
+    tp_size: int,
+    ep_size: int,
+    attn_dp_size: int,
+    attn_dp_enabled: bool,
+    attn_cp_size: int,
+    enable_layernorm_sp: bool,
+) -> bool:
+    """Return whether FlashInfer A2A has a rank-uniform source geometry.
+
+    The ordinary path obtains that geometry from DP attention. With attention
+    TP > 1 inside DP attention, each EP source sends
+    ``ceil(max DP group tokens / attn_tp_size)`` rows, which is rank-uniform as
+    well; attention CP would add sources the dispatcher does not count. Muse
+    prefill sequence parallelism instead assigns one uniform sequence shard to
+    every TP/EP rank, so its dedicated dispatch/combine lifecycle can safely use
+    the same TP4/EP4 or TP8/EP8 process group without enabling DP attention.
+    """
+    if attn_dp_enabled and attn_dp_size == tp_size:
+        return True
+    if attn_dp_size > 1 and attn_cp_size == 1:
+        return True
+    return (
+        architecture == "MuseSparkForConditionalGeneration"
+        and enable_layernorm_sp
+        and not attn_dp_enabled
+        and attn_dp_size == 1
+        and (tp_size, ep_size) in ((4, 4), (8, 8))
+    )
 
 
 def handle_moe_kernel_config(server_args: Any):
@@ -46,6 +79,20 @@ def handle_moe_kernel_config(server_args: Any):
     # the compatibility asserts and fusion writes stay below.
 
     cfg = resolving_view(server_args)
+
+    if cfg.paged_experts_enable_disk and not cfg.enable_paged_experts:
+        raise ValueError(
+            "The argument paged-experts-enable-disk requires --enable-paged-experts."
+        )
+    if cfg.paged_experts_host_memory_gb is not None:
+        if not cfg.enable_paged_experts:
+            raise ValueError(
+                "The argument paged-experts-host-memory-gb requires --enable-paged-experts."
+            )
+        if not 0 < cfg.paged_experts_host_memory_gb < float("inf"):
+            raise ValueError(
+                "--paged-experts-host-memory-gb must be a finite number greater than 0."
+            )
 
     run_post_process_pass(server_args, _moe_runner_backend_quant_constraints)
 
@@ -79,9 +126,10 @@ def handle_moe_kernel_config(server_args: Any):
         assert view.moe_a2a_backend in [
             "none",
             "deepep",
-            "flashinfer",
+            "flashinfer_nvlink_one_sided",
         ], (
-            f"flashinfer_cutedsl supports moe_a2a_backend='none', 'deepep', or 'flashinfer', "
+            "flashinfer_cutedsl supports moe_a2a_backend='none', 'deepep', or "
+            "'flashinfer_nvlink_one_sided', "
             f"got '{view.moe_a2a_backend}'."
         )
         if view.moe_a2a_backend == "deepep" and (
@@ -90,7 +138,7 @@ def handle_moe_kernel_config(server_args: Any):
         ):
             raise ValueError(
                 "flashinfer_cutedsl per-token NVFP4 activation requires "
-                "moe_a2a_backend='none' or 'flashinfer'."
+                "moe_a2a_backend='none' or 'flashinfer_nvlink_one_sided'."
             )
 
     if view.moe_runner_backend in ["flashinfer_trtllm", "experimental_sgl_trtllm"]:
@@ -114,9 +162,10 @@ def handle_moe_kernel_config(server_args: Any):
             "modelopt_fp4",
             "modelopt_mixed",
             "nvfp4_online",
+            "minimax_m3_nvfp4",
             None,
         ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', or bfloat16 (None)."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
         )
 
     # The runner-driven shared-experts fusion disables moved to the
@@ -185,6 +234,11 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
 
 def validate_flashinfer_megamoe_envs() -> None:
     combine_dtype = envs.SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE.get().strip().lower()
+    if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get() and combine_dtype != "bf16":
+        raise ValueError(
+            "FlashInfer MegaMOE NVFP4 W4A16 requires "
+            "SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE=bf16."
+        )
     if combine_dtype not in ("bf16", "mxfp8", "nvfp4"):
         raise ValueError(
             "SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE must be one of "
@@ -199,12 +253,28 @@ def validate_flashinfer_megamoe_envs() -> None:
             f"{combine_dtype!r} is incompatible with "
             "SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE=1."
         )
+    decode_tokens = envs.SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.get()
+    if decode_tokens < 0:
+        raise ValueError(
+            "SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK="
+            f"{decode_tokens} must be 0 (off) or positive."
+        )
+    # 0 derives the main capacity from resolved limits; the first MegaMoE layer
+    # build checks the decode capacity against that derived value.
+    max_tokens = envs.SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK.get()
+    if 0 < max_tokens <= decode_tokens:
+        raise ValueError(
+            "SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK="
+            f"{decode_tokens} must be below "
+            f"SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK={max_tokens}."
+        )
 
 
 def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     model_config = model_config_of(server_args)
     architectures = model_config.hf_config.architectures or []
     validated_architectures = (
+        "BeamForCausalLM",
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
@@ -215,6 +285,8 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         "NemotronHPuzzleForCausalLM",
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
+        "KimiK3ForConditionalGeneration",
+        "KimiK3LinearForCausalLM",
     )
     if not any(
         architecture in validated_architectures for architecture in architectures
@@ -228,16 +300,121 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     quantization = resolved_view(server_args).quantization
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
+        or (
+            quantization == "nvfp4_online"
+            and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+        )
         or model_config.is_fp4_experts
         or model_config.nvfp4_moe_meta is not None
     )
     if not supports_megamoe_quantization:
         raise ValueError(
             "FlashInfer MegaMOE currently supports only MXFP8, ModelOpt "
-            "NVFP4, FP4-expert, or hybrid NVFP4 MoE checkpoints; got "
+            "NVFP4, FP4-expert, hybrid NVFP4 MoE checkpoints, or nvfp4_online "
+            "with SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1; got "
             f"quantization={quantization!r}. Standard FP8 MoE checkpoints "
             "are not supported."
         )
+    # These are the configs whose MoE layers build ModelOptNvFp4FusedMoEMethod
+    # or its nvfp4_online subclass, the only path with a decode workspace.
+    uses_modelopt_nvfp4_moe = (
+        quantization in ("modelopt_fp4", "nvfp4_online")
+        or model_config.nvfp4_moe_meta is not None
+    )
+    if (
+        envs.SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.get() > 0
+        and not uses_modelopt_nvfp4_moe
+    ):
+        logger.warning(
+            "SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK is ignored: "
+            "FlashInfer MegaMOE builds the decode workspace only for ModelOpt "
+            "NVFP4 MoE layers, got quantization=%r.",
+            quantization,
+        )
+
+
+def validate_ascend_ops_config(view: Any) -> dict:
+    """Validate and report the configuration for the Ascend Ops backend."""
+    a2a_backend = view.moe_a2a_backend
+    draft_a2a_backend = view.speculative_moe_a2a_backend
+    main_uses_ascend_ops = a2a_backend == "ascend_ops"
+    draft_uses_ascend_ops = draft_a2a_backend == "ascend_ops"
+    ascend_ops_selected = main_uses_ascend_ops or draft_uses_ascend_ops
+    moe_ascend_ops_config = view.moe_ascend_ops_config
+
+    if moe_ascend_ops_config is not None and not ascend_ops_selected:
+        raise ValueError(
+            "--moe-ascend-ops-config requires the main or speculative MoE backend "
+            f"to be ascend_ops; got main={a2a_backend!r}, "
+            f"draft={draft_a2a_backend!r}."
+        )
+    if not ascend_ops_selected:
+        return {}
+
+    if not get_platform().is_npu:
+        raise ValueError(
+            "--moe-a2a-backend ascend_ops is only supported on NPU "
+            "for both the main and speculative draft model."
+        )
+    try:
+        parsed_moe_ascend_ops_config = AscendOpsConfig.from_json_str(
+            moe_ascend_ops_config
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
+        ) from exc
+    logger.info(
+        "ascend_ops MoE backend enabled for main=%s, draft=%s with "
+        "prefill=%s, decode=%s, low_latency comm_alg dispatch=%r combine=%r.",
+        main_uses_ascend_ops,
+        draft_uses_ascend_ops,
+        parsed_moe_ascend_ops_config.prefill,
+        parsed_moe_ascend_ops_config.decode,
+        parsed_moe_ascend_ops_config.ll_dispatch_alg,
+        parsed_moe_ascend_ops_config.ll_combine_alg,
+    )
+    return {}
+
+
+def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
+    """SM120 runs FP4-expert checkpoints on FlashInfer's cake MegaMOE kernel."""
+    cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    if (
+        resolved_view(server_args).quantization in ("mxfp8", "modelopt_fp4")
+        or not model_config.is_fp4_experts
+    ):
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 supports only FP4-expert (MXFP4) "
+            "checkpoints such as DeepSeek-V4-Flash."
+        )
+    if cfg.tp_size < 2:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 requires an expert-parallel size of at "
+            "least 2."
+        )
+    if cfg.enable_eplb:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 does not support --enable-eplb; static "
+            "expert placement (--init-expert-location, "
+            "--ep-num-redundant-experts) is supported."
+        )
+    if cfg.speculative_algorithm and cfg.speculative_moe_runner_backend is None:
+        raise ValueError(
+            "Speculative decoding is not validated with FlashInfer MegaMOE on "
+            "SM120: the default draft MoE runner (flashinfer_trtllm) is "
+            "SM100-only. Set --speculative-moe-runner-backend explicitly."
+        )
+    try:
+        from flashinfer.moe_ep import (  # noqa: F401
+            Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
+        )
+    except ImportError as e:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 requires a FlashInfer build with the "
+            "sm120_mxfp4_mxfp8_bf16_cake backend (flashinfer-ai/flashinfer#6346)."
+        ) from e
 
 
 def handle_a2a_moe(server_args: Any):
@@ -248,6 +425,14 @@ def handle_a2a_moe(server_args: Any):
 
     cfg = resolving_view(server_args)
 
+    # Check the requested backend before Waterfill's backend override. Waterfill
+    # currently supports DeepEP/MegaMOE only; otherwise the override below would
+    # hide an explicitly incompatible ascend_ops selection.
+    if cfg.enable_waterfill and cfg.moe_a2a_backend == "ascend_ops":
+        raise ValueError(
+            "--enable-waterfill is incompatible with --moe-a2a-backend ascend_ops."
+        )
+
     run_post_process_pass(server_args, _a2a_backend_overrides)
     run_post_process_pass(server_args, _a2a_ep_size)
 
@@ -255,6 +440,7 @@ def handle_a2a_moe(server_args: Any):
     # pipeline (arg_groups/overrides.py: _a2a_fusion_adjustments),
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _a2a_fusion_adjustments)
+    run_post_process_pass(server_args, validate_ascend_ops_config)
 
     a2a_backend = resolved_view(server_args).moe_a2a_backend
     if cfg.enable_waterfill:
@@ -263,17 +449,24 @@ def handle_a2a_moe(server_args: Any):
         )
         logger.info(f"Waterfill is enabled with moe_a2a_backend='{a2a_backend}'.")
 
-    if a2a_backend != "flashinfer" and cfg.flashinfer_a2a_dispatch_type not in (
-        None,
-        "auto",
+    if a2a_backend != "flashinfer_nvlink_one_sided" and (
+        cfg.flashinfer_a2a_dispatch_type not in (None, "auto")
     ):
         raise ValueError(
-            "--flashinfer-a2a-dispatch-type requires --moe-a2a-backend flashinfer."
+            "--flashinfer-a2a-dispatch-type requires "
+            "--moe-a2a-backend flashinfer_nvlink_one_sided."
         )
 
     if a2a_backend == "flashinfer_megamoe":
         validate_flashinfer_megamoe_model(server_args)
         validate_flashinfer_megamoe_envs()
+        if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
+            import torch
+
+            if model_config_of(server_args).dtype != torch.bfloat16:
+                raise ValueError(
+                    "FlashInfer MegaMOE NVFP4 W4A16 requires --dtype bfloat16."
+                )
         assert attn_dp_enabled_of(cfg) and cfg.attn_dp_size == cfg.tp_size, (
             "FlashInfer MegaMOE is only supported with --attn-dp-size equal to --tp-size"
         )
@@ -284,11 +477,39 @@ def handle_a2a_moe(server_args: Any):
         assert resolved_view(server_args).moe_runner_backend == "flashinfer_megamoe", (
             "FlashInfer MegaMOE a2a backend requires --moe-runner-backend flashinfer_megamoe"
         )
-        if not is_sm100_supported():
+        if get_platform().device_sm == 120:
+            validate_flashinfer_megamoe_sm120(server_args)
+            # The cake kernel joins the EP group's ncclComm through NCCL's
+            # Device API, which needs cuMem-backed NCCL buffers.
+            os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
+            if cfg.disaggregation_mode != "prefill":
+                logger.info(
+                    "FlashInfer MegaMOE on SM120 targets prefill; decode batches "
+                    "of a few requests per rank run slower than "
+                    "--moe-runner-backend flashinfer_mxfp4. Consider it for the "
+                    "prefill server of a PD-disaggregated deployment."
+                )
+        elif not is_sm100_supported():
             raise ValueError(
                 "FlashInfer MegaMOE currently requires an SM100-family "
-                "CUDA device for all supported quantization formats."
+                "CUDA device, or an SM120 device with an FP4-expert checkpoint."
             )
+        if cfg.nnodes == 1 and (
+            cfg.speculative_algorithm is None
+            or cfg.speculative_moe_a2a_backend in (None, "none")
+        ):
+            # An unset draft A2A backend defaults to none for this target.
+            # MegaMoE kernels use directly mapped peer memory. Avoid NVSHMEM's
+            # uninitialized proxy global-exit request; see
+            # https://github.com/NVIDIA/nvshmem/pull/110.
+            # Disable remote transports too: the local-only flag cannot disable
+            # a full transport proxy.
+            # Device-side global_exit and proxy timeout polling are unavailable
+            # with these defaults. Preserve explicit NVSHMEM configuration and
+            # exclude drafts with their own A2A backend: these are process-wide.
+            os.environ.setdefault("NVSHMEM_REMOTE_TRANSPORT", "none")
+            os.environ.setdefault("NVSHMEM_IB_ENABLE_IBGDA", "0")
+            os.environ.setdefault("NVSHMEM_DISABLE_LOCAL_ONLY_PROXY", "1")
         logger.info(
             "FlashInfer MegaMOE is enabled. The expert parallel size is "
             "adjusted to be the same as the tensor parallel size[%s].",
@@ -396,17 +617,23 @@ def handle_a2a_moe(server_args: Any):
     # The resolving view, not the field: `_a2a_backend_overrides` may have
     # moved this already (waterfill forces `deepep`).
     a2a_now = resolved_view(server_args).moe_a2a_backend
-    if (a2a_now == "none" and get_platform().is_npu) or a2a_now == "ascend_tp":
-        # FIXME (OrangeRedeng): for some reasons if pass "ascend_tp" accuracy drops to zero
-        declare_resolution(
-            server_args,
-            "_handle_a2a_moe",
-            moe_a2a_backend="none",
-        )
 
-    if a2a_now == "flashinfer":
-        assert attn_dp_enabled_of(cfg) and cfg.attn_dp_size == cfg.tp_size, (
-            "Flashinfer MoE A2A is only supported with --attn-dp-size equal to --tp-size"
+    if a2a_now == "flashinfer_nvlink_one_sided":
+        view = resolved_view(server_args)
+        architectures = model_config_of(server_args).hf_config.architectures
+        architecture = architectures[0] if architectures else None
+        assert _flashinfer_a2a_topology_is_supported(
+            architecture=architecture,
+            tp_size=cfg.tp_size,
+            ep_size=view.ep_size,
+            attn_dp_size=cfg.attn_dp_size,
+            attn_dp_enabled=attn_dp_enabled_of(cfg),
+            attn_cp_size=view.attn_cp_size,
+            enable_layernorm_sp=view.enable_layernorm_sp,
+        ), (
+            "Flashinfer MoE A2A requires DP attention (--attn-dp-size > 1) "
+            "without attention CP, except for Muse Spark TP4/EP4 or TP8/EP8 "
+            "prefill sequence parallelism."
         )
         if cfg.deepep_mode != "auto":
             logger.warning("--deepep-mode is ignored for Flashinfer MoE A2A")
@@ -546,7 +773,7 @@ def handle_a2a_moe(server_args: Any):
 
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
-    """Reject an explicit or inherited DeepEP v2 draft backend."""
+    """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
     view = resolved_view(server_args)
     draft_backend = view.speculative_moe_a2a_backend
     if draft_backend is None and view.speculative_algorithm:
@@ -556,10 +783,43 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
         if not algorithm.is_ngram():
             draft_backend = view.moe_a2a_backend
     if draft_backend == "deepep_v2":
+        arch = model_config_of(server_args).hf_config.architectures
+        if view.speculative_algorithm == "DSPARK" and arch == ["ErgoForCausalLM"]:
+            from sglang.srt.hf_transformers import get_config
+
+            d = get_config(
+                view.speculative_draft_model_path,
+                trust_remote_code=view.trust_remote_code,
+                revision=view.speculative_draft_model_revision,
+            )
+            ef = ("num_experts", "num_local_experts", "n_routed_experts")
+            if (
+                getattr(d, "architectures", None) == ["DSparkDraftModel"]
+                and getattr(d, "model_type", None) == "qwen3"
+                and not any(getattr(d, f, 0) for f in ef)
+            ):
+                return
         raise ValueError(
             "DeepEP v2 MoE is not validated as a speculative draft backend. "
             "Select another --speculative-moe-a2a-backend."
         )
+
+
+def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
+    """Keep the Ascend Ops target and speculative backends consistent."""
+    if view.moe_a2a_backend == "ascend_ops":
+        if view.speculative_moe_a2a_backend != "ascend_ops":
+            logger.info(
+                "The main MoE backend is ascend_ops; setting the speculative "
+                "draft MoE backend to ascend_ops."
+            )
+        return {"speculative_moe_a2a_backend": "ascend_ops"}
+
+    assert view.speculative_moe_a2a_backend != "ascend_ops", (
+        "The speculative draft MoE backend cannot be ascend_ops when the main "
+        f"MoE backend is {view.moe_a2a_backend!r}."
+    )
+    return {}
 
 
 def required_deepep_v2_prefill_tokens_per_rank(server_args: Any) -> int:
@@ -674,7 +934,7 @@ def validate_flashinfer_a2a_token_budget(server_args: Any) -> None:
     """Fail fast if the per-rank FlashInfer A2A workspace cannot hold the
     largest forward; at runtime the dispatcher asserts on the first such batch."""
     view = resolved_view(server_args)
-    if view.moe_a2a_backend != "flashinfer":
+    if view.moe_a2a_backend != "flashinfer_nvlink_one_sided":
         return
     if view.disaggregation_mode != "decode" and view.chunked_prefill_size <= 0:
         raise ValueError(
@@ -740,7 +1000,7 @@ def _mori_epv2_unsupported_reason(server_args: Any) -> str | None:
     # only known once cco is up, so init_mori_epv2_op checks that EP fits in it.
     if cfg.tp_size > 8 and not is_gfx1250_supported():
         return f"ep_size={cfg.tp_size} across hosts (EPv2 is validated within one host)"
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return "SGLANG_USE_AITER=0 (EPv2 experts run on the aiter MoE runner)"
     if get_bool_env_var("MORI_ENABLE_SDMA", "false"):
         return "MORI_ENABLE_SDMA=1 (SDMA is EPv1-only)"

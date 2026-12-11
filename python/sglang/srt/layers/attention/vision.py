@@ -3,20 +3,20 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-import warnings
 from functools import lru_cache, partial
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
-from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -26,7 +26,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     get_device_capability,
     is_cpu,
     is_cuda,
@@ -36,6 +35,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
@@ -49,10 +49,17 @@ _is_hip = is_hip()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
-if _is_cuda:
-    from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
+if _is_npu:
+    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
 
+if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+
+    # Resolved on first call: CUDA builds without FlashInfer must still import
+    # this module.
+    cudnn_batch_prefill_with_kv_cache = LazyImport(
+        "flashinfer.prefill", "cudnn_batch_prefill_with_kv_cache"
+    )
 
     def flash_attn_func(*args, ver: int = 3, **kwargs):
         if ver == 4:
@@ -70,14 +77,16 @@ if _is_cpu and _is_cpu_amx_available:
 if _is_musa:
     from flash_attn_interface import flash_attn_varlen_func
 
-if _is_npu:
-    import torch_npu
+    def flash_attn_func(*args, ver: int = 3, **kwargs):
+        # flash_attn_interface ships only the fa3-style varlen entry; the
+        # ver=4 caller (VisionFlash4Attention) is gated to CUDA.
+        return flash_attn_varlen_func(*args, **kwargs)
+
+
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
-from sglang.kernels.ops.attention.prefill_attention import (
-    context_attention_fwd,
-)
+from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
 from sglang.srt.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
@@ -93,13 +102,9 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
-from sglang.srt.utils import add_prefix
+from sglang.srt.layers.utils.common import add_prefix
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-
-ROTARY_EMBED_CLASSES = {
-    "normal": apply_rotary_pos_emb,
-}
+_use_aiter = use_aiter()
 
 # === Vision Encoder === #
 FLASHINFER_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
@@ -142,6 +147,11 @@ class VisionAttentionMetadata:
     seq_lens: torch.Tensor
     max_seqlen: int
 
+    # Cumulative sequence ends for Ascend FIA; excludes the leading zero.
+    # Read-only by convention; prepared once per vision forward on the CPU
+    # so per-block NPU->CPU copies of the same metadata can be skipped.
+    actual_seq_lengths_cpu: Optional[list[int]] = None
+
     # flashinfer_cudnn specific (optional)
     packed_indptrs: Optional[torch.Tensor] = None
     sequence_lengths: Optional[torch.Tensor] = None
@@ -153,6 +163,7 @@ def prepare_vision_attention_metadata(
     device: torch.device,
     *,
     max_seqlen: Optional[int] = None,
+    actual_seq_lengths_cpu: Optional[list[int]] = None,
     packed_indptrs: Optional[torch.Tensor] = None,
     sequence_lengths: Optional[torch.Tensor] = None,
     flashinfer_max_seqlen: Optional[int] = None,
@@ -167,6 +178,7 @@ def prepare_vision_attention_metadata(
         cu_seqlens=cu_seqlens,
         seq_lens=seq_lens,
         max_seqlen=max_seqlen,
+        actual_seq_lengths_cpu=actual_seq_lengths_cpu,
         packed_indptrs=packed_indptrs,
         sequence_lengths=sequence_lengths,
         flashinfer_max_seqlen=flashinfer_max_seqlen,
@@ -370,6 +382,54 @@ class VisionSdpaAttention(nn.Module):
 
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
+    def _maskless_seq_lens(
+        self, s: int, bsz: int, cu_seqlens: Optional[torch.Tensor]
+    ) -> Optional[List[int]]:
+        """Per-sequence lengths when the patch mask would be all-True or block-diagonal,
+        so one unmasked SDPA per sequence is equivalent; None when the mask is needed.
+        """
+        if (
+            cu_seqlens is None
+            or bsz != 1
+            or self.softmax_in_single_precision
+            or self.num_kv_heads != self.num_heads
+        ):
+            return None
+        cu = cu_seqlens.tolist()
+        if cu[0] != 0 or cu[-1] != s or (len(cu) > 2 and not self.flatten_batch):
+            return None
+        seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
+        return seq_lens or None
+
+    def _sdpa_per_sequence(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
+    ) -> torch.Tensor:
+        # [s, h, head_size] --> [1, h, s, head_size]
+        q, k, v = (
+            x.reshape(-1, self.num_heads, self.head_size).transpose(0, 1)[None]
+            for x in (q, k, v)
+        )
+        output = torch.cat(
+            [
+                F.scaled_dot_product_attention(
+                    qi,
+                    ki,
+                    vi,
+                    dropout_p=self.dropout,
+                    is_causal=False,
+                    scale=self.scale,
+                )
+                for qi, ki, vi in zip(
+                    q.split(seq_lens, dim=2),
+                    k.split(seq_lens, dim=2),
+                    v.split(seq_lens, dim=2),
+                )
+            ],
+            dim=2,
+        )
+        # [1, h, s, head_size] --> [s, h, head_size]
+        return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -392,6 +452,12 @@ class VisionSdpaAttention(nn.Module):
         assert q.dim() == 3, q.shape
 
         s = q.shape[0] // bsz
+
+        # A mask, even an all-True one, keeps SDPA off its flash kernels.
+        if attention_mask is None:
+            seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
+            if seq_lens is not None:
+                return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
 
         # [b, 1, s, s]
         if attention_mask is None:
@@ -479,14 +545,13 @@ class VisionTritonAttention(nn.Module):
             seq_lens = forward_metadata.seq_lens
             max_seqlen = forward_metadata.max_seqlen
             output = torch.empty_like(q)
-        elif envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
-            if "output_ws" not in kwargs:
+        elif isinstance(cu_seqlens, list):
+            # ViT CUDA graph runners pass [cu_seqlens, seq_lens, max_seqlen]; models
+            # without a runner keep passing tensors even when the graph env var is set.
+            output = kwargs.get("output_ws")
+            if output is None:
                 raise RuntimeError("output_ws should be prepared for cuda-graph mode")
 
-            if not isinstance(cu_seqlens, list):
-                raise RuntimeError("cuda-graph mode cu_seqlens should be a list")
-
-            output = kwargs["output_ws"]
             cu_seqlens_gpu = cu_seqlens[0]
             seq_lens = cu_seqlens[1]
             max_seqlen = cu_seqlens[2]
@@ -550,9 +615,9 @@ class VisionFlash3Attention(nn.Module):
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
-        elif envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
-            if not isinstance(cu_seqlens, list):
-                raise RuntimeError("cuda-graph mode cu_seqlens should be a list")
+        elif isinstance(cu_seqlens, list):
+            # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
+            # a runner keep passing tensors even when the graph env var is set.
             cu_seqlens_gpu = cu_seqlens[0]
             max_seqlen = cu_seqlens[1]
         else:
@@ -670,17 +735,17 @@ class VisionFlashInferAttention(nn.Module):
             packed_cu_seqlens = forward_metadata.packed_indptrs
             max_seqlen = forward_metadata.flashinfer_max_seqlen
         else:
-            if "sequence_lengths" not in kwargs:
+            sequence_lengths = kwargs.get("sequence_lengths")
+            if sequence_lengths is None:
                 raise RuntimeError(
                     "sequence_lengths should be prepared for vision flashinfer_cudnn attention backend"
                 )
-            if "max_seqlen" not in kwargs:
+            max_seqlen = kwargs.get("max_seqlen")
+            if max_seqlen is None:
                 raise RuntimeError(
                     "max_seqlen should be prepared for vision flashinfer_cudnn attention backend"
                 )
-            sequence_lengths = kwargs["sequence_lengths"]
             packed_cu_seqlens = cu_seqlens
-            max_seqlen = kwargs["max_seqlen"]
 
         # max_seqlen must be python int
         if isinstance(max_seqlen, torch.Tensor):
@@ -863,9 +928,14 @@ class VisionAscendAttention(nn.Module):
         if forward_metadata is not None:
             # TND fused attention expects cumulative seqlens (cu_seqlens[1:]),
             # not per-sequence lengths in forward_metadata.seq_lens.
-            cu = forward_metadata.cu_seqlens.to("cpu")
             output = torch.empty_like(q)
-            seq_len_arg = cu[1:].to(torch.int32)
+            if forward_metadata.actual_seq_lengths_cpu is not None:
+                # Prepared once per vision forward on the CPU; reuse it in
+                # every block instead of copying cu_seqlens back per block.
+                seq_len_arg = forward_metadata.actual_seq_lengths_cpu
+            else:
+                cu = forward_metadata.cu_seqlens.to("cpu")
+                seq_len_arg = cu[1:].to(torch.int32)
         elif envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
             if "output_ws" not in kwargs:
                 raise RuntimeError("output_ws should be prepared for npu-graph mode")
@@ -881,7 +951,8 @@ class VisionAscendAttention(nn.Module):
 
         scale_value = softmax_scale if softmax_scale is not None else head_size**-0.5
 
-        seq_len_arg = seq_len_arg.tolist()
+        if isinstance(seq_len_arg, torch.Tensor):
+            seq_len_arg = seq_len_arg.tolist()
 
         total_tokens = int(seq_len_arg[-1])
 
@@ -917,7 +988,7 @@ class VisionAscendAttention(nn.Module):
                 k = k[valid_indices]
                 v = v[valid_indices]
 
-        attn_output = torch_npu.npu_fused_infer_attention_score(
+        attn_output = fused_infer_attention_score(
             query=q,
             key=k,
             value=v,
@@ -960,6 +1031,7 @@ class VisionAMXAttention(nn.Module):
         cu_seqlens: torch.Tensor | SingletonCache | None,
         bsz: int,
         seq_len: int,
+        softmax_scale: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -990,6 +1062,7 @@ class VisionAMXAttention(nn.Module):
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
             causal=False,
+            sm_scale=softmax_scale,
         )
 
         return output
@@ -1061,6 +1134,39 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+def _apply_rotary_pos_emb_eager(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """`apply_rotary_pos_emb_native_eager`'s arithmetic, bit for bit, for the eager
+    rotary of this layer. A local copy, because the compiled rotary that text models
+    use traces the shared one."""
+    cos = cos.unsqueeze(1).float()
+    sin = sin.unsqueeze(1).float()
+    # q's float copy is freed before k's is made, so only one is alive at a time
+    return _rotate_in_float(q, cos, sin), _rotate_in_float(k, cos, sin)
+
+
+def _rotate_in_float(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    x_float = x.float()
+    # rotate_half's halves as one view op instead of two slices (head sizes are even)
+    first, second = x_float.chunk(2, dim=-1)
+    return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
+
+
+class VisionAttentionBackend(nn.Module):
+    """A caller-owned kernel passed to `VisionAttention` as `qkv_backend`.
+
+    VisionAttention calls `forward(q, k, v, cu_seqlens=, attention_mask=,
+    forward_metadata=)` with q/k/v as [tokens, head, head_size] and the caller's
+    `forward_metadata` as given; server args never replace it.
+    """
+
+    # True when forward reads q/k/v through strides, like STRIDED_QKV_BACKENDS.
+    accepts_strided_qkv: bool = False
+
+
 class VisionAttention(nn.Module):
     r"""
         Multi-headed attention without any cache, mostly used for multimodal transformers.
@@ -1071,6 +1177,9 @@ class VisionAttention(nn.Module):
         softmax_in_single_precision (bool, default to False):
             if ``True``, the softmax will be performed in single-precision
             Otherwise, it will be performed in half-precision
+        packed_input (bool, default to False): if ``True``, ``x`` is
+            ``[tokens, embed_dim]``; the projections run on it as given and
+            forward returns ``[tokens, embed_dim]``.
 
     """
 
@@ -1082,7 +1191,7 @@ class VisionAttention(nn.Module):
         use_qkv_parallel: bool,
         num_kv_heads: Optional[int] = None,
         head_dim: Optional[int] = None,
-        qkv_backend: Optional[str] = None,
+        qkv_backend: Optional[str | VisionAttentionBackend] = None,
         quant_config: Optional[QuantizationConfig] = None,
         dropout: float = 0.0,
         softmax_in_single_precision: bool = False,
@@ -1105,16 +1214,15 @@ class VisionAttention(nn.Module):
         workspace_buffer: Optional[torch.Tensor] = None,
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
+        eager_rotary: bool = False,
+        packed_input: bool = False,
         **kwargs,
     ):
         super().__init__()
-        if head_dim is None and "head_size" in kwargs:
-            head_dim = kwargs.pop("head_size")
-            warnings.warn(
-                "VisionAttention(head_size=...) is deprecated; use head_dim=...",
-                DeprecationWarning,
-                stacklevel=2,
-            )
+        self.eager_rotary = eager_rotary
+        # read once, as the models that build ViT CUDA graphs read it at init
+        self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        self.packed_input = packed_input
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
         self.dropout = dropout
@@ -1150,29 +1258,36 @@ class VisionAttention(nn.Module):
                 self.head_size, layer_norm_eps
             )
 
-        # Select attention backend via a unified method
-        _passed_backend = qkv_backend
-        qkv_backend = self._determine_attention_backend(_passed_backend)
-        if _passed_backend is None and get_mm().mm_attention_backend is None:
-            print_info_once(f"Multimodal attention backend not set. Use {qkv_backend}.")
-        print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
-
-        self.qkv_backend_name: str = qkv_backend
-
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
-        self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
-            head_dim=self.head_size,
-            num_heads=self.num_attention_heads_per_partition,
-            num_kv_heads=self.num_attention_kv_heads_per_partition,
-            dropout=dropout,
-            flatten_batch=flatten_batch,
-            softmax_in_single_precision=softmax_in_single_precision,
-            softmax_scale=softmax_scale,
-            use_data_parallel=use_data_parallel,
-            workspace_buffer=workspace_buffer,
-        )
+        self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
+        if self._caller_owned_backend:
+            self.qkv_backend_name: str = type(qkv_backend).__name__
+            self.qkv_backend = qkv_backend
+            backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
+        else:
+            _passed_backend = qkv_backend
+            qkv_backend = self._determine_attention_backend(_passed_backend)
+            if _passed_backend is None and get_mm().mm_attention_backend is None:
+                print_info_once(
+                    f"Multimodal attention backend not set. Use {qkv_backend}."
+                )
+            print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
+
+            self.qkv_backend_name = qkv_backend
+            backend_accepts_strided_qkv = qkv_backend in STRIDED_QKV_BACKENDS
+            self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
+                head_dim=self.head_size,
+                num_heads=self.num_attention_heads_per_partition,
+                num_kv_heads=self.num_attention_kv_heads_per_partition,
+                dropout=dropout,
+                flatten_batch=flatten_batch,
+                softmax_in_single_precision=softmax_in_single_precision,
+                softmax_scale=softmax_scale,
+                use_data_parallel=use_data_parallel,
+                workspace_buffer=workspace_buffer,
+            )
 
         self.use_qkv_parallel = use_qkv_parallel
         # `qkv_proj` writes q, k and v interleaved into a single buffer, so slicing
@@ -1184,10 +1299,13 @@ class VisionAttention(nn.Module):
         # model-supplied position embedding appliers, which reshape q/k freely.
         self.pass_strided_qkv = (
             use_qkv_parallel
-            and self.qkv_backend_name in STRIDED_QKV_BACKENDS
+            and backend_accepts_strided_qkv
             and not qk_normalization
             and customized_position_embedding_applier is None
         )
+        self._qkv_split_sizes = [self.q_size, self.kv_size, self.kv_size]
+        # q, k and v are equal thirds of the projection, so one view separates them
+        self._qkv_unbind = self.q_size == self.kv_size
         if use_qkv_parallel:
             self.qkv_proj = QKVParallelLinear(
                 hidden_size=embed_dim,
@@ -1232,6 +1350,8 @@ class VisionAttention(nn.Module):
         self.workspace_buffer = workspace_buffer
         self.aux_stream = aux_stream
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()] if aux_stream else []
+        # read once: forward runs per layer, and this setting is fixed for the server
+        self._rl_on_policy_target = self._uses_rl_on_policy_target()
 
         self.window_size = window_size
         if use_sink:
@@ -1247,6 +1367,37 @@ class VisionAttention(nn.Module):
         else:
             self.sinks = None
 
+        # Layers with nothing between the QKV-parallel projection and the backend
+        # but per-head qk-norm and rotary take `_forward_fast`: the same kernels,
+        # without `forward`'s per-call layout handling. Backends that read back to
+        # the host on every call keep main's code: sdpa (`cu_seqlens.tolist()`)
+        # and FlashInfer cuDNN (its bounds check).
+        self._fast_qkv_parallel = (
+            use_qkv_parallel
+            and not qk_normalization
+            and customized_position_embedding_applier is None
+            and self.sinks is None
+            and not self._rl_on_policy_target
+            and not isinstance(
+                self.qkv_backend, (VisionSdpaAttention, VisionFlashInferAttention)
+            )
+        )
+        assert self._fast_qkv_parallel or not (
+            packed_input or eager_rotary or self._caller_owned_backend
+        ), (
+            "packed_input, eager_rotary and a caller-owned backend need a QKV-parallel "
+            "layer without qk_normalization, a position embedding applier, sinks or "
+            "an RL on-policy target, and a backend other than sdpa or FlashInfer cuDNN"
+        )
+
+    @staticmethod
+    def _uses_rl_on_policy_target() -> bool:
+        # Diffusion also uses this layer, without publishing SRT execution settings.
+        return (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.rl_on_policy_target is not None
+        )
+
     def _init_qk_norm(
         self, norm_dim: int, eps: float, var_hidden_size: Optional[int] = None
     ):
@@ -1255,7 +1406,7 @@ class VisionAttention(nn.Module):
                 weight_dtype=torch.float32,
                 cast_x_before_out_mul=True,
             )
-            if get_exec().deterministic.rl_on_policy_target is not None
+            if self._uses_rl_on_policy_target()
             else {}
         )
         q_norm = RMSNorm(
@@ -1394,6 +1545,17 @@ class VisionAttention(nn.Module):
         Returns:
              [s, b, head * head_size]
         """
+        if self._fast_qkv_parallel:
+            return self._forward_fast(
+                x,
+                cu_seqlens,
+                position_embeddings,
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+                attention_mask,
+                forward_metadata,
+                kwargs,
+            )
         if x.dim() == 2:
             x = x.unsqueeze(0)
         assert x.dim() == 3, x.shape
@@ -1508,8 +1670,8 @@ class VisionAttention(nn.Module):
 
         # internvl
         if self.qk_normalization and not self.qk_normalization_by_head_size:
-            # jit kernel
-            if can_use_jit_qk_norm(self.head_size, q.dtype):
+            # The norm spans every head, so under TP it needs _apply_qk_norm's all-gather.
+            if self.tp_size == 1 and can_use_jit_qk_norm(self.head_size, q.dtype):
                 # q: [tokens, head, head_size]  ->  [tokens, embed_dim]
                 head_dim_for_norm = head * self.head_size
 
@@ -1571,4 +1733,90 @@ class VisionAttention(nn.Module):
             # [s, b, h * head_size] --> [b, s, h * head_size]
             output = output.view(bsz, s, -1)
 
+        return output
+
+    def _forward_fast(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: Optional[torch.Tensor],
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        rotary_pos_emb_cos: Optional[torch.Tensor],
+        rotary_pos_emb_sin: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        forward_metadata: Optional[VisionAttentionMetadata],
+        kwargs: dict,
+    ) -> torch.Tensor:
+        """`forward` for the layers `_fast_qkv_parallel` selects: the kernels
+        `forward` launches for them, without its per-call layout handling."""
+        if self.packed_input:
+            bsz, s = 1, x.shape[0]
+        else:
+            if x.dim() == 2:
+                x = x.unsqueeze(0)
+            bsz, s, _ = x.shape
+        tokens = bsz * s
+        head = self.num_attention_heads_per_partition
+        qkv, _ = self.qkv_proj(x)
+        if self._qkv_unbind:
+            # the views split_with_sizes + reshape would give, from one view op
+            q, k, v = qkv.view(tokens, 3, head, self.head_size).unbind(1)
+        else:
+            kv_head = self.num_attention_kv_heads_per_partition
+            q, k, v = qkv.split_with_sizes(self._qkv_split_sizes, dim=-1)
+            q = q.reshape(tokens, head, -1)
+            k = k.reshape(tokens, kv_head, -1)
+            v = v.reshape(tokens, kv_head, -1)
+        if not self.pass_strided_qkv:
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
+        if self.qk_normalization_by_head_size:
+            q, k = self._apply_qk_norm_head_size(q, k)
+
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+        else:
+            cos, sin = rotary_pos_emb_cos, rotary_pos_emb_sin
+        if cos is not None and sin is not None:
+            if cos.size(-1) * 2 == self.head_size:
+                cos = torch.cat([cos, cos], dim=-1)
+                sin = torch.cat([sin, sin], dim=-1)
+            # see forward for why ViT CUDA graphs take the eager rotary
+            rotary_fn = (
+                _apply_rotary_pos_emb_eager
+                if self._rotary_eager
+                else apply_rotary_pos_emb
+            )
+            q, k = rotary_fn(q, k, cos, sin)
+
+        if self._caller_owned_backend:
+            output = self.qkv_backend.forward(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+            )
+        else:
+            output = self.qkv_backend.forward(
+                q=q,
+                k=k,
+                v=v,
+                bsz=bsz,
+                seq_len=s,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+                sequence_lengths=kwargs.get("sequence_lengths"),
+                max_seqlen=kwargs.get("max_seqlen"),
+                output_ws=kwargs.get("output_ws"),
+                softmax_scale=self.softmax_scale,
+                window_size=(-1, -1),
+                s_aux=None,
+            )
+        if self.packed_input:
+            output, _ = self.proj(output.reshape(s, -1))
+        else:
+            output, _ = self.proj(output.reshape(bsz, s, -1))
         return output

@@ -143,6 +143,9 @@ async def _generate_loop(ws: WebSocket, session: GenerateSession):
     adapter = session.adapter
     if adapter is None:
         raise ValueError("realtime adapter is not initialized")
+    depth = int(getattr(adapter, "max_inflight_chunks", 1))
+    if depth > 1:
+        return await _generate_loop_pipelined(ws, session, depth)
 
     pending_send_task = None
     while not session.reached_max_chunks():
@@ -222,12 +225,12 @@ async def _generate_loop(ws: WebSocket, session: GenerateSession):
             )
             break
         except Exception as e:
-            if pending_send_task is not None:
-                pending_send_task.cancel()
-                await _await_realtime_task(pending_send_task)
             err_msg = str(e).splitlines()[0]
             logger.error("error during generate loop: %s", err_msg)
             try:
+                # finish any frame header/payload pair before reporting a generation error
+                if pending_send_task is not None:
+                    await pending_send_task
                 await write_error_msg(f"error during generate loop: {err_msg}", ws)
             except Exception as send_error:
                 logger.error(
@@ -245,6 +248,98 @@ async def _generate_loop(ws: WebSocket, session: GenerateSession):
         )
 
 
+async def _generate_loop_pipelined(
+    ws: WebSocket, session: GenerateSession, depth: int
+) -> None:
+    """Keep up to ``depth`` chunks queued; send results strictly in order."""
+    adapter = session.adapter
+    server_args = get_global_server_args()
+    slots = asyncio.Semaphore(depth)
+    submitted: asyncio.Queue = asyncio.Queue()
+    inflight: list[asyncio.Task] = []
+
+    async def produce() -> None:
+        while not session.submitted_max_chunks():
+            await slots.acquire()
+            await adapter.wait_for_next_chunk(session)
+            if session.submitted_max_chunks():
+                slots.release()
+                break
+            timer = RealtimeStageTimer()
+            chunk_started = time.perf_counter()
+            chunk = session.new_pipelined_chunk()
+            batch = adapter.prepare_next_request(session, server_args, chunk)
+            request_prepare_ms = timer.mark_ms()
+            task = asyncio.create_task(
+                process_generation_batch(async_scheduler_client, batch)
+            )
+            inflight.append(task)
+            await submitted.put(
+                (chunk, batch, task, timer, request_prepare_ms, chunk_started)
+            )
+        await submitted.put(None)
+
+    producer = asyncio.create_task(produce())
+    pending_send_task = None
+    try:
+        while True:
+            getter = asyncio.create_task(submitted.get())
+            done, _ = await asyncio.wait(
+                {getter, producer}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if getter not in done:
+                getter.cancel()
+                producer.result()  # surface a producer failure
+                continue
+            item = getter.result()
+            if item is None:
+                break
+            chunk, batch, task, timer, request_prepare_ms, chunk_started = item
+            _, result = await task
+            inflight.remove(task)
+            scheduler_forward_ms = timer.mark_ms()
+            adapter.on_chunk_complete(session, result)
+            slots.release()
+            if pending_send_task is not None:
+                await pending_send_task
+            pending_send_task = asyncio.create_task(
+                _send_output_and_log(
+                    ws,
+                    session,
+                    chunk,
+                    batch,
+                    result,
+                    request_prepare_ms,
+                    scheduler_forward_ms,
+                    chunk_started,
+                )
+            )
+        if pending_send_task is not None:
+            await pending_send_task
+        await producer
+        logger.info(
+            "generation reached max chunks, session_id=%s, max_chunks=%s",
+            session.id,
+            session.request.max_chunks if session.request is not None else None,
+        )
+    except (asyncio.CancelledError, WebSocketDisconnect):
+        logger.info("generation stopped, session_id=%s", session.id)
+    except Exception as e:
+        err_msg = str(e).splitlines()[0]
+        logger.error("error during generate loop: %s", err_msg)
+        try:
+            if pending_send_task is not None:
+                await pending_send_task
+            await write_error_msg(f"error during generate loop: {err_msg}", ws)
+        except Exception as send_error:
+            logger.error("error during sending complete msg: %s", send_error)
+    finally:
+        for task in (producer, pending_send_task, *inflight):
+            if task is not None and not task.done():
+                task.cancel()
+                await _await_realtime_task(task)
+
+
 async def _send_output_and_log(
     ws: WebSocket,
     session: GenerateSession,
@@ -258,12 +353,14 @@ async def _send_output_and_log(
     if session.adapter is None:
         raise ValueError("realtime adapter is not initialized")
     pace_wait_ms = await _wait_for_realtime_output_slot(session, batch, result)
-    send_stats = await session.adapter.send_output(
-        ws,
-        session,
-        result,
-        batch,
-    )
+    # frame headers and raw payloads must stay adjacent on the websocket
+    async with session.output_lock:
+        send_stats = await session.adapter.send_output(
+            ws,
+            session,
+            result,
+            batch,
+        )
     send_stats["pace_wait_ms"] = pace_wait_ms
     chunk_total_ms = (time.perf_counter() - chunk_started) * 1000
     _log_realtime_chunk_timing(
@@ -368,7 +465,8 @@ async def _listen_events(ws: WebSocket, session: GenerateSession):
         except Exception as e:
             event_kind = data.get("kind") if isinstance(data, dict) else None
             logger.warning("invalid event, kind=%s, error=%s", event_kind, e)
-            await write_error_msg("invalid event", ws)
+            async with session.output_lock:
+                await write_error_msg("invalid event", ws)
             continue
 
 
@@ -412,16 +510,17 @@ async def _cleanup_realtime_session(
         if task is None:
             continue
         await _await_realtime_task(task)
-    try:
-        await async_scheduler_client.forward(
-            ReleaseRealtimeSessionReq(session_id=session.id)
-        )
-    except Exception as e:
-        logger.warning(
-            "failed to release realtime session on scheduler, session_id=%s, error=%s",
-            session.id,
-            e,
-        )
+    if generate_task is not None:
+        try:
+            await async_scheduler_client.forward(
+                ReleaseRealtimeSessionReq(session_id=session.id)
+            )
+        except Exception as e:
+            logger.warning(
+                "failed to release realtime session on scheduler, session_id=%s, error=%s",
+                session.id,
+                e,
+            )
     if session.input_temp_dir is not None:
         shutil.rmtree(session.input_temp_dir, ignore_errors=True)
     session.dispose()
@@ -443,6 +542,8 @@ async def _wait_for_server_warmup(websocket: WebSocket) -> None:
     warmup_done = getattr(websocket.app.state, "server_warmup_done", None)
     if warmup_done is not None and not warmup_done.is_set():
         await warmup_done.wait()
+    if async_scheduler_client.failure_reason:
+        raise RuntimeError(async_scheduler_client.failure_reason)
 
 
 @router.websocket("/generate")
@@ -450,26 +551,27 @@ async def generate(websocket: WebSocket):
     """endpoint for creating a new realtime session"""
     await websocket.accept()
     await _wait_for_server_warmup(websocket)
-    if _ACTIVE_SESSION_IDS and not await _wait_for_active_session_slot():
-        logger.warning(
-            "reject realtime session because another session is active: %s",
-            sorted(_ACTIVE_SESSION_IDS),
-        )
-        try:
-            await write_error_msg(
-                "another realtime session is already active", websocket
-            )
-        finally:
-            await websocket.close(code=1008)
-        return
-
     session = GenerateSession()
-    _ACTIVE_SESSION_IDS.add(session.id)
     generate_task = None
     listen_task = None
     try:
         # receive new generate request
         await _listen_generate_request(websocket, session)
+
+        # only initialized sessions reserve the GPU slot; idle connections do not
+        if _ACTIVE_SESSION_IDS and not await _wait_for_active_session_slot():
+            logger.warning(
+                "reject realtime session because another session is active: %s",
+                sorted(_ACTIVE_SESSION_IDS),
+            )
+            try:
+                await write_error_msg(
+                    "another realtime session is already active", websocket
+                )
+            finally:
+                await websocket.close(code=1008)
+            return
+        _ACTIVE_SESSION_IDS.add(session.id)
 
         # continuously generate video chunk
         generate_task = asyncio.create_task(_generate_loop(websocket, session))

@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -29,11 +30,16 @@ def _parse_gemma4_value(value_str: str) -> object:
         return True
     if value_str == "false":
         return False
+    if value_str == "null":
+        return None
 
-    # Number (int or float)
+    # Number (int or float, including exponent notation)
     try:
-        if "." in value_str:
-            return float(value_str)
+        if "." in value_str or ("e" in value_str.lower() and "_" not in value_str):
+            number = float(value_str)
+            # An out-of-range literal such as 1e999 overflows to inf, which
+            # json.dumps would serialize as the invalid JSON token Infinity.
+            return number if math.isfinite(number) else value_str
         return int(value_str)
     except ValueError:
         pass
@@ -244,33 +250,39 @@ class Gemma4Detector(BaseFormatDetector):
         self.parsed_pos: int = 0
         self.is_inside_tool_call: bool = False
         self.current_func_name: Optional[str] = None
-        self._tool_indices: Optional[dict] = None
 
     @staticmethod
-    def _extract_tool_calls(text: str) -> list:
-        """Extract (func_name, args_str) pairs using brace-balanced parsing."""
+    def _extract_tool_calls(text: str) -> tuple[str, list[tuple[str, str]]]:
+        """Return text outside tool blocks and the parsed (name, arguments) pairs."""
+        normal_text = []
         results = []
         search_from = 0
         while True:
             start = text.find(TOOL_CALL_START, search_from)
             if start == -1:
+                normal_text.append(text[search_from:])
                 break
+            normal_text.append(text[search_from:start])
             end = text.find(TOOL_CALL_END, start)
-            if end == -1:
-                break
-            inner = text[start + len(TOOL_CALL_START) : end]
+            inner = text[
+                start + len(TOOL_CALL_START) : end if end != -1 else None
+            ].lstrip(" \n\t")
             if inner.startswith("call:"):
                 brace = inner.find("{")
                 if brace != -1:
                     func_name = inner[5:brace]
                     args_content = inner[brace + 1 :]
                     match_idx = _find_matching_brace(args_content)
-                    args_str = (
-                        args_content[:match_idx] if match_idx != -1 else args_content
-                    )
-                    results.append((func_name, args_str))
+                    if match_idx != -1:
+                        results.append((func_name, args_content[:match_idx]))
+                    elif end != -1:
+                        results.append((func_name, args_content))
+            # An unclosed block (output cut by max_tokens) is dropped from the text
+            # unless its arguments are complete, as streaming does.
+            if end == -1:
+                break
             search_from = end + len(TOOL_CALL_END)
-        return results
+        return "".join(normal_text), results
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
@@ -281,9 +293,9 @@ class Gemma4Detector(BaseFormatDetector):
 
         calls = []
         try:
-            matches = self._extract_tool_calls(text)
+            normal_text, matches = self._extract_tool_calls(text)
             if not matches:
-                return StreamingParseResult(normal_text=text)
+                return StreamingParseResult(normal_text=normal_text)
 
             tool_indices = self._get_tool_indices(tools)
             for func_name, args_str in matches:
@@ -295,10 +307,6 @@ class Gemma4Detector(BaseFormatDetector):
                         parameters=json.dumps(arguments, ensure_ascii=False),
                     )
                 )
-
-            # Content = text before first tool call
-            content_end = text.find(self.tool_call_start_token)
-            normal_text = text[:content_end] if content_end > 0 else ""
 
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
@@ -316,8 +324,6 @@ class Gemma4Detector(BaseFormatDetector):
 
         calls = []
         normal_text_chunks = []
-        if self._tool_indices is None:
-            self._tool_indices = self._get_tool_indices(tools)
 
         try:
             while True:
@@ -377,9 +383,7 @@ class Gemma4Detector(BaseFormatDetector):
 
                                 calls.append(
                                     ToolCallItem(
-                                        tool_index=self._tool_indices.get(
-                                            func_name, -1
-                                        ),
+                                        tool_index=self.current_tool_id,
                                         name=func_name,
                                         parameters="",
                                     )
@@ -408,9 +412,7 @@ class Gemma4Detector(BaseFormatDetector):
 
                             calls.append(
                                 ToolCallItem(
-                                    tool_index=self._tool_indices.get(
-                                        self.current_func_name, -1
-                                    ),
+                                    tool_index=self.current_tool_id,
                                     parameters=json.dumps(
                                         arguments, ensure_ascii=False
                                     ),
@@ -437,6 +439,12 @@ class Gemma4Detector(BaseFormatDetector):
 
         normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
         return StreamingParseResult(calls=calls, normal_text=normal_text)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release text held while waiting for a possible opening marker."""
+        text = "" if self.is_inside_tool_call else self._buffer
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
 
     def supports_structural_tag(self) -> bool:
         return False

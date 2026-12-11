@@ -1,8 +1,21 @@
-// Keep explicit model IDs aligned with multimodal_gen/registry.py. The unit
-// test for this component reports registry entries missing from the catalog.
+// List real Hugging Face repo IDs that resolve through the multimodal_gen
+// registry (hf_model_paths or a model detector in configs/pipeline_configs/*,
+// see registry.py). They may differ from the literal hf_model_paths entries.
 export const DiffusionModelCatalog = ({ category }) => {
   const MODEL_CATALOG = {
   image: [
+    {
+      name: "MiniMax-H3-Image",
+      modelIds: ["MiniMaxAI/MiniMax-H3-Image"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3-Image",
+      note: "Six-step PDD text-to-image and image editing.",
+    },
+    {
+      name: "MOSS-Image",
+      modelIds: ["OpenMOSS-Team/MOSS-Image-Base", "OpenMOSS-Team/MOSS-Image-SFT"],
+      cookbook: "/cookbook/diffusion/OpenMOSS/MOSS-Image",
+      note: "Base is the reference checkpoint; SFT checkpoint validation is pending.",
+    },
     {
       name: "HunyuanImage-3.0",
       modelIds: ["tencent/HunyuanImage-3.0", "tencent/HunyuanImage-3.0-Instruct"],
@@ -15,7 +28,11 @@ export const DiffusionModelCatalog = ({ category }) => {
     },
     {
       name: "Ming-Image",
-      modelIds: ["inclusionAI/Ming-Image-0.1-Design", "inclusionAI/Ming-Image-0.1-Design-Layer"],
+      modelIds: [
+        "inclusionAI/Ming-Image-0.1-Design",
+        "inclusionAI/Ming-Image-0.1-Design-Layer",
+        "inclusionAI/Ming-Image-0.2-Design-Layer",
+      ],
       cookbook: "/cookbook/diffusion/inclusionAI/Ming-Image",
     },
     {
@@ -30,6 +47,11 @@ export const DiffusionModelCatalog = ({ category }) => {
         "black-forest-labs/FLUX.2-klein-base-9B",
       ],
       cookbook: "/cookbook/diffusion/FLUX/FLUX",
+    },
+    {
+      name: "FLUX.3 Image",
+      modelIds: ["black-forest-labs/flux-3-image-klein", "black-forest-labs/flux-3-image-klein-base"],
+      cookbook: "/cookbook/diffusion/FLUX/FLUX.3",
     },
     {
       name: "Qwen-Image",
@@ -62,7 +84,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     },
     {
       name: "Krea-2",
-      modelIds: ["krea/Krea-2"],
+      modelIds: ["krea/Krea-2-Turbo", "krea/Krea-2-Raw"],
       cookbook: "/cookbook/diffusion/Krea/Krea-2",
     },
     {
@@ -80,9 +102,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "stabilityai/stable-diffusion-3-medium",
         "stabilityai/stable-diffusion-3-medium-diffusers",
         "stabilityai/stable-diffusion-3.5-medium",
-        "stabilityai/stable-diffusion-3.5-medium-diffusers",
         "stabilityai/stable-diffusion-3.5-large",
-        "stabilityai/stable-diffusion-3.5-large-diffusers",
       ],
     },
     {
@@ -99,6 +119,9 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Ideogram 4",
       modelIds: [
+        "ideogram-ai/Ideogram-4.6-dev",
+        "ideogram-ai/Ideogram-4.6-dev-fp8",
+        "ideogram-ai/Ideogram-4.6-dev-nf4",
         "ideogram-ai/ideogram-4-fp8",
         "ideogram-ai/ideogram-4-nf4",
         "Comfy-Org/Ideogram-4",
@@ -118,10 +141,12 @@ export const DiffusionModelCatalog = ({ category }) => {
         "FireRedTeam/FireRed-Image-Edit-1.0",
         "FireRedTeam/FireRed-Image-Edit-1.1",
       ],
+      cookbook: "/cookbook/diffusion/FireRed/FireRed-Image-Edit",
     },
     {
       name: "JoyAI-Image",
       modelIds: ["jdopensource/JoyAI-Image-Edit-Diffusers"],
+      cookbook: "/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
     },
     {
       name: "SenseNova-U1.5",
@@ -134,8 +159,15 @@ export const DiffusionModelCatalog = ({ category }) => {
       note: "Resolved by the GLM-Image family detector.",
     },
     {
+      name: "HiDream-O1-Image",
+      modelIds: ["HiDream-ai/HiDream-O1-Image"],
+      cookbook: "/cookbook/diffusion/HiDream/HiDream-O1-Image",
+      note: "Pixel-space unified transformer: no VAE, single monolithic role, sequence parallelism unsupported.",
+    },
+    {
       name: "Hunyuan3D 2",
       modelIds: ["tencent/Hunyuan3D-2"],
+      cookbook: "/cookbook/diffusion/Tencent/Hunyuan3D-2",
     },
   ],
   video: [
@@ -175,12 +207,16 @@ export const DiffusionModelCatalog = ({ category }) => {
         "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
         "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        "Wan-AI/Wan2.2-S2V-14B",
       ],
       cookbook: "/cookbook/diffusion/Wan/Wan2.2",
     },
     {
       name: "Wan-Animate-2",
-      modelIds: ["Wan-AI/Wan2.2-Animate-2-14B-Diffusers"],
+      modelIds: [
+        "Wan-AI/Wan2.2-Animate-2-14B-Diffusers",
+        "Wan-AI/Wan2.2-Animate-2-14B-Distilled-Diffusers",
+      ],
       cookbook: "/cookbook/diffusion/Wan/Wan-Animate-2",
     },
     {
@@ -234,9 +270,35 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#6-fasth3-8-step-distilled",
     },
     {
+      name: "FastH3 Omni",
+      modelIds: ["FastVideo/FastVideo-FastH3-Omni-8-Step-V1"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#fasth3-omni-ref2va-8-step-pdd",
+    },
+    {
+      name: "Pika H3 Flex",
+      modelIds: ["Pika-Labs/Pika-H3-Flex"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pika-h3-flex-six-step-adapters",
+    },
+    {
+      name: "pi-H3",
+      modelIds: ["Lakonik/pi-H3"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pi-h3-2-and-4-step-adapters-decoder-free-video",
+    },
+    {
       name: "VDN-H3",
       modelIds: ["OpenVDN/vdn-minimax-h3"],
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#7-vdn-h3-hybrid-attention-8-step-distill",
+    },
+    {
+      name: "Vidu S3",
+      modelIds: ["GensPI/Vidu-S3"],
+      cookbook: "/cookbook/diffusion/GensPI/Vidu-S3",
+      note: "Offline Avatar and Editing, Mini and Pro.",
+    },
+    {
+      name: "MAGI-2-preview",
+      modelIds: ["sand-ai/MAGI-2-preview"],
+      cookbook: "/cookbook/diffusion/MAGI/MAGI-2",
     },
     {
       name: "MOVA",
@@ -276,6 +338,11 @@ export const DiffusionModelCatalog = ({ category }) => {
   ],
   world: [
     {
+      name: "HY-Nomas",
+      modelIds: ["tencent/Hy-Nomas"],
+      cookbook: "/cookbook/diffusion/HY-Nomas/HY-Nomas",
+    },
+    {
       name: "Cosmos 3",
       modelIds: [
         "nvidia/Cosmos3-Nano",
@@ -288,9 +355,41 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/Cosmos/Cosmos3",
     },
     {
+      name: "Cosmos-Dreams (Cosmos3-Interactive)",
+      modelIds: ["nvidia/Cosmos3-Nano-Sim-Bimanual"],
+      cookbook:
+        "/cookbook/diffusion/Cosmos/Cosmos3#simulation-and-multiview-checkpoints",
+    },
+    {
+      name: "Cosmos-Dreams-Transfer",
+      modelIds: ["nvidia/Cosmos3-Nano-Sim-Transfer"],
+      cookbook:
+        "/cookbook/diffusion/Cosmos/Cosmos3#simulation-and-multiview-checkpoints",
+    },
+    {
+      name: "Cosmos3 Multiview-AV",
+      modelIds: ["nvidia/Cosmos3-Nano-Transfer-Auto"],
+      cookbook:
+        "/cookbook/diffusion/Cosmos/Cosmos3#simulation-and-multiview-checkpoints",
+    },
+    {
+      name: "Cosmos3 Sim-Auto",
+      modelIds: ["nvidia/Cosmos3-Nano-Sim-Auto"],
+      cookbook:
+        "/cookbook/diffusion/Cosmos/Cosmos3#simulation-and-multiview-checkpoints",
+    },
+    {
       name: "FLUX 3 Action",
       modelIds: ["black-forest-labs/flux-3-action-droid"],
-      cookbook: "/cookbook/vla/FLUX/FLUX-3-Action",
+      cookbook: "/cookbook/diffusion/FLUX/FLUX-3-Action",
+    },
+    {
+      name: "Praxis-1",
+      modelIds: [
+        "runwayml/praxis-1-droid-lerobot",
+        "runwayml/praxis-1-yam-lerobot",
+      ],
+      cookbook: "/cookbook/diffusion/Runway/Praxis-1",
     },
     {
       name: "LingBotWorld",
@@ -316,7 +415,21 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
-      cookbook: "/cookbook/vla/OpenPI/Pi0.5",
+      cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
+    },
+    {
+      name: "LingBot-VLA-2.0",
+      modelIds: ["robbyant/lingbot-vla-v2-6b", "robbyant/lingbot-vla-v2-6b-robotwin"],
+      cookbook: "/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
+    },
+    {
+      name: "Motubrain 2.0",
+      modelIds: [
+        "GensPI/Motubrain2.0-Base",
+        "GensPI/Motubrain2.0-Distill",
+        "GensPI/Motubrain2.0-Base-AgileX-Piper",
+      ],
+      cookbook: "/cookbook/diffusion/GensPI/Motubrain-2.0",
     },
   ],
   };

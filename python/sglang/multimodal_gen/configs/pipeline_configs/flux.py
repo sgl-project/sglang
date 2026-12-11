@@ -19,14 +19,15 @@ from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.vaes.flux import Flux2VAEConfig, FluxVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     ImagePipelineConfig,
-    ModelTaskType,
     pack_latents_2x2,
     shard_rotary_emb_for_sp,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
     clip_postprocess_text,
 )
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.utils.vision import preprocess_image
 
 
 def t5_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
@@ -38,6 +39,7 @@ class FluxPipelineConfig(ImagePipelineConfig):
     """Configuration for the FLUX pipeline."""
 
     embedded_cfg_scale: float = 3.5
+    light_decoder_arch: str | None = "taef1"
 
     task_type: ModelTaskType = ModelTaskType.T2I
 
@@ -124,6 +126,12 @@ class FluxPipelineConfig(ImagePipelineConfig):
 
     def prepare_sigmas(self, sigmas, num_inference_steps):
         return self._prepare_sigmas(sigmas, num_inference_steps)
+
+    def get_classifier_free_guidance_scale(self, batch, guidance_scale: float) -> float:
+        # true_cfg_scale is the CFG weight when given, as in diffusers FluxPipeline.
+        if batch.true_cfg_scale is not None:
+            return batch.true_cfg_scale
+        return guidance_scale
 
     def prepare_latent_shape(self, batch, batch_size, num_frames):
         height = 2 * (
@@ -253,7 +261,44 @@ class FluxPipelineConfig(ImagePipelineConfig):
             "pooled_projections": (
                 batch.pooled_embeds[0] if batch.pooled_embeds else None
             ),
-        }
+        } | self.prepare_control_residual_kwargs(batch, device, dtype)
+
+    def prepare_control_residual_kwargs(self, batch, device, dtype):
+        """Map ComfyUI ControlNet residuals in ``batch.extra`` to DiT kwargs.
+
+        Residuals arrive full-length on the sender's device and dtype; move
+        them to the compute dtype and shard them like the image latents.
+        """
+        control = (batch.extra or {}).get("comfyui_control")
+        if not control:
+            return {}
+
+        # Blocks that share one residual object share one prepared tensor.
+        prepared: dict[int, torch.Tensor] = {}
+
+        def prepare_one(residual):
+            residual = residual.to(device=device, dtype=dtype)
+            if batch.did_sp_shard_latents:
+                residual, _ = self.shard_latents_for_sp(batch, residual)
+            return residual
+
+        def prepare(residuals):
+            out = []
+            for residual in residuals:
+                if residual is not None:
+                    key = id(residual)
+                    if key not in prepared:
+                        prepared[key] = prepare_one(residual)
+                    residual = prepared[key]
+                out.append(residual)
+            return out
+
+        kwargs = {}
+        if control.get("input"):
+            kwargs["controlnet_block_samples"] = prepare(control["input"])
+        if control.get("output"):
+            kwargs["controlnet_single_block_samples"] = prepare(control["output"])
+        return kwargs
 
     def prepare_neg_cond_kwargs(self, batch, device, rotary_emb, dtype):
         """Build Flux negative-conditioning kwargs using T5 sequence lengths."""
@@ -351,6 +396,13 @@ def _patchify_latents(latents):
     return latents
 
 
+def flux2_vae_bn_stats(vae, like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    mean = vae.bn.running_mean.view(1, -1, 1, 1).to(like)
+    variance = vae.bn.running_var.view(1, -1, 1, 1)
+    std = torch.sqrt(variance + vae.config.arch_config.batch_norm_eps).to(like)
+    return mean, std
+
+
 def _unpatchify_latents(latents):
     batch_size, num_channels_latents, height, width = latents.shape
     latents = latents.reshape(
@@ -411,30 +463,30 @@ def _prepare_image_ids(
     return image_latent_ids
 
 
-def flux2_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
-    hidden_states_layers: list[int] = [10, 20, 30]
+# Text encoder hidden states that FLUX.2 reads (hidden_states[k] is the input
+# of decoder layer k). The loader drops the layers after these.
+FLUX2_TEXT_ENCODER_OUTPUT_LAYERS = (10, 20, 30)
+FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS = (9, 18, 27)
 
-    out = torch.stack([outputs.hidden_states[k] for k in hidden_states_layers], dim=1)
+
+def _stack_text_encoder_layers(
+    outputs: BaseEncoderOutput, layers: tuple[int, ...]
+) -> torch.Tensor:
+    out = torch.stack([outputs.hidden_states[k] for k in layers], dim=1)
     batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(
+    return out.permute(0, 2, 1, 3).reshape(
         batch_size, seq_len, num_channels * hidden_dim
     )
 
-    return prompt_embeds
+
+def flux2_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
+    return _stack_text_encoder_layers(outputs, FLUX2_TEXT_ENCODER_OUTPUT_LAYERS)
 
 
 def flux2_klein_postprocess_text(
     outputs: BaseEncoderOutput, _text_inputs
 ) -> torch.Tensor:
-    hidden_states_layers: list[int] = [9, 18, 27]
-
-    out = torch.stack([outputs.hidden_states[k] for k in hidden_states_layers], dim=1)
-    batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(
-        batch_size, seq_len, num_channels * hidden_dim
-    )
-
-    return prompt_embeds
+    return _stack_text_encoder_layers(outputs, FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS)
 
 
 # Copied from diffusers.pipelines.qwenimage.pipeline_qwenimage.QwenImagePipeline._pack_latents
@@ -448,6 +500,7 @@ def flux2_pack_latents(latents):
 @dataclass
 class Flux2PipelineConfig(FluxPipelineConfig):
     embedded_cfg_scale: float = 4.0
+    light_decoder_arch: str | None = "taef2"
 
     task_type: ModelTaskType = ModelTaskType.TI2I
 
@@ -465,6 +518,14 @@ class Flux2PipelineConfig(FluxPipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_postprocess_text,)
     )
+
+    # The hidden states postprocess_text_funcs reads; the loader drops the
+    # layers after them. A read-only property rather than a field, so a
+    # pipeline config file cannot change the pruning without the postprocess.
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_TEXT_ENCODER_OUTPUT_LAYERS
+
     vae_config: VAEConfig = field(default_factory=Flux2VAEConfig)
     text_encoder_extra_args: list[dict] = field(
         default_factory=lambda: [
@@ -552,10 +613,40 @@ class Flux2PipelineConfig(FluxPipelineConfig):
 
         return None
 
+    def output_size_condition_image(self, images):
+        # diffusers' Flux2 pipelines size the output from the first reference image.
+        return images[0]
+
+    def prepare_calculated_size(self, image):
+        # An image that needs no resize still sets the output size, as in diffusers.
+        return super().prepare_calculated_size(image) or (image.width, image.height)
+
     def preprocess_condition_image(
         self, image, target_width, target_height, vae_image_processor: VaeImageProcessor
     ):
         target_area = 1024 * 1024
+        if image.mode == "RGB":
+            width, height = image.size
+            size = None
+            if width * height > target_area:
+                scale = math.sqrt(target_area / (width * height))
+                width, height = int(width * scale), int(height * scale)
+                size = (width, height)
+            multiple = self.vae_config.arch_config.vae_scale_factor * 2
+            out_w, out_h = width // multiple * multiple, height // multiple * multiple
+            # Flux2 crops to the aligned canvas without a second resample
+            pixels = preprocess_image(
+                image,
+                device=get_local_torch_device(),
+                size=size,
+                crop=(
+                    (height - out_h) // 2,
+                    (width - out_w) // 2,
+                    out_h,
+                    out_w,
+                ),
+            )
+            return pixels, (out_w, out_h)
         img = image
         if image.width * image.height > target_area:
             resize_to_target_area = getattr(
@@ -761,6 +852,10 @@ class Flux2KleinPipelineConfig(Flux2PipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_klein_postprocess_text,)
     )
+
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS
 
     def tokenize_prompt(self, prompts: list[str], tokenizer, tok_kwargs) -> dict:
         if prompts and isinstance(prompts[0], list):

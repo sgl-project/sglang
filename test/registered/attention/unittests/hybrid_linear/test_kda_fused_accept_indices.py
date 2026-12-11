@@ -1,17 +1,17 @@
 """Padding-safety invariants of the KDA fused-accept verify index builder.
 
-``build_fused_accept_indices`` produces the slot-indexed ``[N, T]``
+``build_fused_accept_indices`` produces the request-row-indexed ``[N, T]``
 ``ssm_state_indices`` and the per-row ``num_accepted_tokens`` gather that
 flashinfer ``recurrent_kda`` consumes in fused-accept mode. The kernel's
-padding contract is: a row is inactive iff its raw slot index is negative.
-Padded sglang rows carry mamba slot ``-1``, so EVERY derived index
-``-1 * scratch_steps + step`` must stay negative for all
-``step < scratch_steps`` — an arithmetic reorder (e.g. adding the step before
+padding contract is: a row is inactive iff its raw index is negative. Padded
+sglang rows carry request row 0 (eager) or mamba slot ``-1`` (cuda graph), so
+EVERY derived index ``-1 * scratch_steps + step`` must stay negative for all
+``step < scratch_steps`` -- an arithmetic reorder (e.g. adding the step before
 the multiply) would silently activate padded rows and corrupt neighbor state.
-The nat gather must clamp padded slots in-bounds (their value is never
-consumed) and keep real slots' accept lengths intact.
+The nat gather must stay in-bounds and keep real rows' accept lengths intact;
+the kernel seeds from step ``nat - 1``, so nat is clamped to ``[1, T]``.
 
-CPU tensors only — the invariants are pure index arithmetic.
+CPU tensors only -- the invariants are pure index arithmetic.
 """
 
 import unittest
@@ -21,18 +21,23 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
     build_fused_accept_indices,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class TestBuildFusedAcceptIndices(CustomTestCase):
-    def test_real_slots_address_their_scratch_rows(self):
+    def test_real_rows_address_their_scratch_rows(self):
+        """Indices follow the request row, never the mamba slot, which can be
+        larger than the scratch (``--max-mamba-cache-size``)."""
         for scratch_steps, draft_token_num in ((4, 4), (8, 4), (33, 33)):
-            slots = torch.tensor([0, 3, 7], dtype=torch.int32)
-            pool = torch.arange(10, dtype=torch.int32) + 1  # accept len = slot + 1
+            rows = torch.tensor([1, 3, 7], dtype=torch.int64)
+            slots = torch.tensor([40, 12, 95], dtype=torch.int32)
+            pool = torch.tensor([1, 1, 2, 4, 1, 1, 1, 3], dtype=torch.int32)
             indices, nat = build_fused_accept_indices(
+                request_rows=rows,
                 slots=slots,
                 scratch_steps=scratch_steps,
                 draft_token_num=draft_token_num,
@@ -41,62 +46,65 @@ class TestBuildFusedAcceptIndices(CustomTestCase):
             self.assertEqual(indices.shape, (3, draft_token_num))
             self.assertEqual(indices.dtype, torch.int32)
             step = torch.arange(draft_token_num, dtype=torch.int32)
-            expected = slots[:, None] * scratch_steps + step[None, :]
+            expected = rows.to(torch.int32)[:, None] * scratch_steps + step[None, :]
             self.assertTrue(torch.equal(indices, expected))
             self.assertEqual(nat.dtype, torch.int32)
-            self.assertTrue(torch.equal(nat, slots + 1))
+            self.assertEqual(nat.tolist(), [1, 4, 3])
 
-    def test_padded_slot_rows_stay_fully_negative(self):
+    def test_padded_rows_stay_fully_negative(self):
+        """Both padding forms: graph replay (slot -1) and eager padding (request
+        row 0 with the reserved slot 0, which a slot-sign test misses)."""
         # T == scratch_steps is the tight case: the largest step must still
-        # land below zero for slot -1.
+        # land below zero.
         for scratch_steps, draft_token_num in ((4, 4), (8, 8), (8, 4), (33, 33)):
-            slots = torch.tensor([2, -1, 5, -1], dtype=torch.int32)
+            rows = torch.tensor([2, 0, 5, 3, 0], dtype=torch.int64)
+            slots = torch.tensor([9, -1, 11, -1, 0], dtype=torch.int32)
             pool = torch.full((8,), 3, dtype=torch.int32)
             indices, nat = build_fused_accept_indices(
+                request_rows=rows,
                 slots=slots,
                 scratch_steps=scratch_steps,
                 draft_token_num=draft_token_num,
                 accept_lens_pool=pool,
             )
-            padded_rows = indices[slots < 0]
+            padded = torch.tensor([False, True, False, True, True])
             self.assertTrue(
-                (padded_rows < 0).all(),
+                (indices[padded] < 0).all(),
                 f"padded row leaked a non-negative index "
-                f"({scratch_steps=}, {draft_token_num=}): {padded_rows.tolist()}",
+                f"({scratch_steps=}, {draft_token_num=}): {indices.tolist()}",
             )
-            real_rows = indices[slots >= 0]
-            self.assertTrue((real_rows >= 0).all())
-            # nat gather clamps padded slots in-bounds (value unused).
-            self.assertEqual(nat.shape[0], 4)
+            self.assertTrue((indices[~padded] >= 0).all())
+            self.assertEqual(nat.shape[0], 5)
 
-    def test_nat_gather_reads_pool_values(self):
-        slots = torch.tensor([1, 4, -1], dtype=torch.int32)
-        pool = torch.tensor([9, 2, 9, 9, 5, 9], dtype=torch.int32)
+    def test_nat_is_clamped_to_the_draft_window(self):
+        """The kernel seeds from step ``nat - 1`` of a ``[T]`` row; a stray
+        stored count must not index outside it."""
+        rows = torch.tensor([1, 2, 3, 0], dtype=torch.int64)
+        slots = torch.tensor([1, 2, 3, 0], dtype=torch.int32)
+        pool = torch.tensor([-5, 0, 2, 99], dtype=torch.int32)
         _, nat = build_fused_accept_indices(
+            request_rows=rows,
             slots=slots,
             scratch_steps=4,
             draft_token_num=4,
             accept_lens_pool=pool,
         )
-        self.assertEqual(nat[0].item(), 2)
-        self.assertEqual(nat[1].item(), 5)
-        # Padded row clamps to pool row 0; the value is never consumed but the
-        # gather itself must stay in-bounds.
-        self.assertEqual(nat[2].item(), 9)
+        self.assertEqual(nat.tolist(), [1, 2, 4, 1])
 
 
 class TestFusedAcceptPerForwardCache(CustomTestCase):
     """The verify indices are built once per forward and shared by every KDA
     layer. That sharing is only sound while the cache dies with the forward: a
     cache that outlived it would seed the next batch from the previous batch's
-    mamba slots, which is a silent wrong-state bug (no shape or index error).
+    request rows, which is a silent wrong-state bug (no shape or index error).
     """
 
     @staticmethod
-    def _build(slots, pool_values, draft_token_num=4, scratch_steps=4):
+    def _build(rows, pool_values, draft_token_num=4, scratch_steps=4):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         return build_fused_accept_indices(
-            slots=torch.tensor(slots, dtype=torch.int32, device=device),
+            request_rows=torch.tensor(rows, dtype=torch.int64, device=device),
+            slots=torch.tensor(rows, dtype=torch.int32, device=device),
             scratch_steps=scratch_steps,
             draft_token_num=draft_token_num,
             accept_lens_pool=torch.tensor(
@@ -115,7 +123,7 @@ class TestFusedAcceptPerForwardCache(CustomTestCase):
 
     def test_a_different_batch_builds_different_rows(self):
         """Guards the staleness mode: reusing a previous forward's tensor would
-        address the previous forward's slots, and the values must differ so the
+        address the previous forward's rows, and the values must differ so the
         cache-reset is observable rather than accidentally correct."""
         pool = [1] * 8
         pool[3], pool[5], pool[6] = 2, 4, 3

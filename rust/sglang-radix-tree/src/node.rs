@@ -14,11 +14,28 @@ use tch::Tensor;
 
 use crate::components::{ComponentType, FULL, NUM_COMPONENT_TYPES};
 
+const BIDIR_EXTRA_KEY_PREFIX: &str = "\x1fsglang_bidir:";
+const BIDIR_EXTRA_KEY_ESCAPE: &str = "\x1fsglang_bidir-";
+const BIDIR_EXTRA_KEY_ESCAPED_PREFIX: &str = "\x1fsglang_bidir-\x1fsglang_bidir";
+
+// Match Python's _external_extra_key_namespace byte for byte.
+pub(crate) fn external_extra_key_namespace(extra_key: Option<&str>) -> (bool, Option<&str>) {
+    match extra_key {
+        Some(key) if key.starts_with(BIDIR_EXTRA_KEY_PREFIX) => (true, Some(key)),
+        Some(key) if key.starts_with(BIDIR_EXTRA_KEY_ESCAPED_PREFIX) => {
+            (false, key.strip_prefix(BIDIR_EXTRA_KEY_ESCAPE))
+        }
+        other => (false, other),
+    }
+}
+
 /// The two independent dimensions that partition a radix tree.
 #[derive(Debug)]
 struct KeyNamespaceData {
     extra_key: Option<Arc<str>>,
     cache_salt: Option<Arc<str>>,
+    // Event metadata, excluded from namespace equality and hashing.
+    request_cache_salt: Option<Arc<str>>,
     hash: u64,
 }
 
@@ -30,10 +47,11 @@ struct KeyNamespaceData {
 pub struct KeyNamespace(Option<Arc<KeyNamespaceData>>);
 
 /// Borrowed namespace used by match/insert lookups without allocating.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct KeyNamespaceRef<'a> {
     pub extra_key: Option<&'a str>,
     pub cache_salt: Option<&'a str>,
+    request_cache_salt: Option<&'a str>,
     hash: u64,
 }
 
@@ -53,19 +71,46 @@ impl<'a> KeyNamespaceRef<'a> {
         Self {
             extra_key,
             cache_salt,
+            request_cache_salt: cache_salt,
             hash: key_namespace_hash(extra_key, cache_salt),
         }
     }
 
+    // Metadata-only annotations never create a distinct cache namespace.
+    pub fn with_request_cache_salt(mut self, value: Option<&'a str>) -> Self {
+        self.request_cache_salt = value.filter(|salt| !salt.is_empty());
+        self
+    }
+
+    pub fn request_cache_salt(self) -> Option<&'a str> {
+        self.request_cache_salt
+    }
+
     pub fn to_owned(self) -> KeyNamespace {
-        if self.extra_key.is_none() && self.cache_salt.is_none() {
+        if self.extra_key.is_none()
+            && self.cache_salt.is_none()
+            && self.request_cache_salt.is_none()
+        {
             return KeyNamespace::default();
         }
+        let cache_salt: Option<Arc<str>> = self.cache_salt.map(Into::into);
+        let request_cache_salt = if self.request_cache_salt == self.cache_salt {
+            cache_salt.clone()
+        } else {
+            self.request_cache_salt.map(Into::into)
+        };
         KeyNamespace(Some(Arc::new(KeyNamespaceData {
             extra_key: self.extra_key.map(Into::into),
-            cache_salt: self.cache_salt.map(Into::into),
+            cache_salt,
+            request_cache_salt,
             hash: self.hash,
         })))
+    }
+}
+
+impl Default for KeyNamespaceRef<'_> {
+    fn default() -> Self {
+        Self::new(None, None)
     }
 }
 
@@ -93,9 +138,18 @@ impl KeyNamespace {
             Some(namespace) => KeyNamespaceRef {
                 extra_key: namespace.extra_key.as_deref(),
                 cache_salt: namespace.cache_salt.as_deref(),
+                request_cache_salt: namespace.request_cache_salt.as_deref(),
                 hash: namespace.hash,
             },
             None => KeyNamespaceRef::default(),
+        }
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
         }
     }
 
@@ -113,6 +167,31 @@ impl KeyNamespace {
             .and_then(|namespace| namespace.cache_salt.clone())
     }
 
+    pub fn request_cache_salt(&self) -> Option<Arc<str>> {
+        self.0
+            .as_deref()
+            .and_then(|namespace| namespace.request_cache_salt.clone())
+    }
+
+    pub fn with_request_cache_salt(&self, value: Option<&str>) -> Self {
+        let value = value.filter(|salt| !salt.is_empty());
+        if self.as_ref().request_cache_salt() == value {
+            return self.clone();
+        }
+        let cache_salt = self.cache_salt_arc();
+        let request_cache_salt = if cache_salt.as_deref() == value {
+            cache_salt.clone()
+        } else {
+            value.map(Arc::from)
+        };
+        Self(Some(Arc::new(KeyNamespaceData {
+            extra_key: self.extra_key_arc(),
+            cache_salt,
+            request_cache_salt,
+            hash: self.as_ref().hash,
+        })))
+    }
+
     pub fn extra_key_arc(&self) -> Option<Arc<str>> {
         self.0
             .as_ref()
@@ -122,7 +201,7 @@ impl KeyNamespace {
 
 impl PartialEq for KeyNamespace {
     fn eq(&self, other: &Self) -> bool {
-        self.as_ref() == other.as_ref()
+        self.ptr_eq(other) || self.as_ref() == other.as_ref()
     }
 }
 
@@ -189,11 +268,17 @@ pub struct Node<K: ChildKeyType> {
     pub rotation_base: Option<i64>,
     /// The in-flight write-through backup's ack id.
     pub write_through_pending_id: Option<usize>,
+    /// Queued for its demote by the running write-back eviction walk.
+    pub write_back_queued: bool,
     /// Load-back anchor currently reading this node's Full host slots.
     /// Auxiliary transfers are protected by their component locks.
     pub load_back_pending_id: Option<NodeId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
+    /// state_cost eviction watermark at this state's last use; NaN before its first.
+    pub cost_stamp: f64,
+    /// Last computed prefill to rebuild this state from a shallower one.
+    pub cost_gain: f64,
     /// Tick stamped at construction.
     pub creation_counter: i64,
     /// Match hits accumulated for write-through and LFU decisions.
@@ -264,9 +349,18 @@ impl<K: ChildKeyType> Node<K> {
         self.has_value_(ValueSlotIdx::device(component_type))
     }
 
-    /// The component's device value length, or 0 when value-less.
+    /// Logical length of the stored device-index tensor, or 0 when absent.
     pub fn device_value_len(&self, component_type: ComponentType) -> usize {
         self.value_len_(ValueSlotIdx::device(component_type))
+    }
+
+    /// Allocator slots reclaimed on eviction; roots and absent device values contribute zero.
+    /// Ordinary backing uses logical length; released/shared backing needs its own accounting.
+    pub fn device_reclaimable_value_len(&self, component_type: ComponentType) -> usize {
+        if self.is_root() {
+            return 0;
+        }
+        self.device_value_len(component_type)
     }
 
     /// Set the component's device value; panics if already set.
@@ -381,6 +475,29 @@ impl<K: ChildKeyType> Node<K> {
         );
     }
 
+    /// Split a component whose data covers the whole path: the new parent
+    /// inherits both lock refcounts and takes the head of each value.
+    pub fn split_path_slots(
+        parent_node: &mut Node<K>,
+        child_node: &mut Node<K>,
+        component_type: ComponentType,
+        split_len: i64,
+    ) {
+        parent_node.copy_device_lock_ref(component_type, child_node);
+        parent_node.copy_host_lock_ref(component_type, child_node);
+        if child_node.has_device_value(component_type) {
+            Node::redistribute_child_device_value(
+                parent_node,
+                child_node,
+                component_type,
+                split_len,
+            );
+        }
+        if child_node.has_host_value(component_type) {
+            Node::redistribute_child_host_value(parent_node, child_node, component_type, split_len);
+        }
+    }
+
     /// Whether any component holds a device lock on this node.
     pub fn is_device_locked(&self) -> bool {
         self.values[..NUM_COMPONENT_TYPES]
@@ -417,8 +534,11 @@ impl<K: ChildKeyType> Node<K> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            cost_stamp: f64::NAN,
+            cost_gain: 0.0,
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,
@@ -444,8 +564,11 @@ impl<K: ChildKeyType> Node<K> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            cost_stamp: f64::NAN,
+            cost_gain: 0.0,
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,
@@ -756,6 +879,9 @@ pub enum TreeCoreRuntimeError {
     /// `resume_insert` called without a suspended insert.
     #[error("no in-flight insert")]
     NoInFlightInsert,
+    /// Overlap preparation must complete before incoming values can be consumed.
+    #[error("invalid insert overlap: {0}")]
+    InvalidInsertOverlap(&'static str),
     /// A `NodeIdx_` beyond the arena's bounds — never allocated. `size` is the
     /// arena's current slot count, so valid ids are `0..size`.
     #[error("node access out of bounds: id {id} not in [0, {size})")]
@@ -794,9 +920,6 @@ pub enum TreeCoreRuntimeError {
     #[cfg(any(test, feature = "inspection"))]
     #[error("{0}")]
     InspectionAssertion(String),
-    /// Direct external-cache linking does not support this tree component.
-    #[error("external cache linker does not support component {component_type:?}")]
-    ExternalCacheLinkerUnsupportedComponent { component_type: ComponentType },
     /// The existing device anchor must be on the restored endpoint's root path.
     #[error("node {until_node_id} is not an ancestor of node {from_node_id}")]
     ExternalCachePathNotAncestor {
@@ -821,6 +944,8 @@ pub enum TreeCoreRuntimeError {
 /// query a `HashMap` keyed by owned keys.
 pub trait ChildKeyType:
     Clone
+    + Send
+    + Sync
     + Eq
     + Hash
     + Default
@@ -829,7 +954,7 @@ pub trait ChildKeyType:
     + Borrow<[Self::Atom]>
     + From<Vec<Self::Atom>>
 {
-    type Atom: Copy + Eq + Hash + Send + Sync;
+    type Atom: Clone + Eq + Hash + Send + Sync;
 
     /// Whether this key represents overlapping token bigrams rather than
     /// individual tokens. This is type metadata, not per-node state.
@@ -839,12 +964,47 @@ pub trait ChildKeyType:
     /// through, so the unigram key never copies.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self>;
 
-    /// The atom's token ids as u32 storage-hash words.
-    fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u32>;
+    fn key_with_media<'a>(
+        token_ids: Cow<'a, Vec<i64>>,
+        boundaries: &[(usize, [u8; 32])],
+    ) -> Cow<'a, Self> {
+        assert!(
+            boundaries.is_empty(),
+            "this tree does not accept media identities"
+        );
+        Self::key_from(token_ids)
+    }
+
+    /// materialize a bounded raw-token slice directly into the owned key
+    fn owned_key_with_media(tokens: &[i64], boundaries: &[(usize, [u8; 32])]) -> Self {
+        Self::key_with_media(Cow::Owned(tokens.to_vec()), boundaries).into_owned()
+    }
+
+    /// a lookup view; ordinary keys retain their existing conversion path
+    fn query_key<'a>(
+        token_ids: &'a Vec<i64>,
+        boundaries: &'a [(usize, [u8; 32])],
+    ) -> impl KeyQuery<Self> + 'a
+    where
+        Self: 'a,
+    {
+        Self::key_with_media(Cow::Borrowed(token_ids), boundaries)
+    }
+
+    /// raw tokens and full identities in one radix atom, including both bigram endpoints
+    fn atom_tokens(atom: &Self::Atom) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)>;
+
+    /// The atom's token ids as non-negative storage-hash words.
+    fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u64>;
 
     /// The raw token ids spanned by `atoms`; the unigram view borrows, bigram
     /// atoms (overlapping by one) materialize.
     fn raw_token_ids(atoms: &[Self::Atom]) -> Cow<'_, [i64]>;
+
+    /// Sparse media histories in raw-token coordinates, including the slice's initial state.
+    fn media_boundaries(_atoms: &[Self::Atom]) -> Vec<(usize, [u8; 32])> {
+        Vec::new()
+    }
 
     /// Number of atoms in this key; an atom is one radix position — a token normally,
     /// a token pair for bigram/EAGLE keys.
@@ -918,9 +1078,115 @@ pub trait ChildKeyType:
     }
 }
 
-/// A token id as a u32 storage-hash word; token ids beyond u32 are rejected.
-fn hash_word(token_id: i64) -> u32 {
-    u32::try_from(token_id).expect("token id does not fit in uint32")
+/// a read-only query that can borrow raw inputs without expanding every media token
+pub trait KeyQuery<K: ChildKeyType>: Send + Sync {
+    fn query_len(&self) -> usize;
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [K::Atom]>;
+    fn common_prefix_len(&self, start: usize, other: &K, page_size: usize) -> usize;
+    /// snapshot the aligned insert key before the walk can suspend
+    fn owned_prefix(&self, length: usize) -> K;
+}
+
+impl<K: ChildKeyType> KeyQuery<K> for K {
+    fn query_len(&self) -> usize {
+        self.atom_len()
+    }
+
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [K::Atom]> {
+        Cow::Borrowed(self.page_at(start, page_size))
+    }
+
+    fn common_prefix_len(&self, start: usize, other: &K, page_size: usize) -> usize {
+        self.match_len(start, other, page_size)
+    }
+
+    fn owned_prefix(&self, length: usize) -> K {
+        K::from(self.as_ref()[..length].to_vec())
+    }
+}
+
+impl<K: ChildKeyType> KeyQuery<K> for Cow<'_, K> {
+    fn query_len(&self) -> usize {
+        self.as_ref().atom_len()
+    }
+
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [K::Atom]> {
+        Cow::Borrowed(self.as_ref().page_at(start, page_size))
+    }
+
+    fn common_prefix_len(&self, start: usize, other: &K, page_size: usize) -> usize {
+        self.as_ref().match_len(start, other, page_size)
+    }
+
+    fn owned_prefix(&self, length: usize) -> K {
+        self.as_ref().owned_prefix(length)
+    }
+}
+
+// the binding owns these snapshots for the entire lookup; no query reference is stored
+struct MediaKeyQuery<'a> {
+    tokens: &'a [i64],
+    boundaries: &'a [(usize, [u8; 32])],
+}
+
+impl<K: ChildKeyType> KeyQuery<K> for MediaKeyQuery<'_> {
+    fn query_len(&self) -> usize {
+        self.tokens.len().saturating_sub(usize::from(K::IS_BIGRAM))
+    }
+
+    fn owned_prefix(&self, length: usize) -> K {
+        let raw_len = if length == 0 {
+            0
+        } else {
+            length + usize::from(K::IS_BIGRAM)
+        };
+        K::owned_key_with_media(&self.tokens[..raw_len], self.boundaries)
+    }
+
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [K::Atom]> {
+        let end = start + page_size + usize::from(K::IS_BIGRAM);
+        let first = self
+            .boundaries
+            .partition_point(|(offset, _)| *offset <= start);
+        // carry the identity active at the page start, including pages inside a media span
+        let boundaries: Vec<_> = self.boundaries[first.saturating_sub(1)..]
+            .iter()
+            .take_while(|(offset, _)| *offset < end)
+            .map(|(offset, digest)| (offset.saturating_sub(start), *digest))
+            .collect();
+        let page = K::owned_key_with_media(&self.tokens[start..end], &boundaries);
+        Cow::Owned(page.as_ref().to_vec())
+    }
+
+    fn common_prefix_len(&self, start: usize, other: &K, page_size: usize) -> usize {
+        let remaining = self.tokens.len().saturating_sub(usize::from(K::IS_BIGRAM)) - start;
+        let mut boundary = self
+            .boundaries
+            .partition_point(|(offset, _)| *offset <= start);
+        let mut identity = boundary.checked_sub(1).map(|i| &self.boundaries[i].1);
+        let mut matched = 0;
+        // compare only the visited node; full 32-byte identities are never compressed
+        for (index, atom) in other.as_ref().iter().take(remaining).enumerate() {
+            let matches = K::atom_tokens(atom).enumerate().all(|(endpoint, stored)| {
+                let position = start + index + endpoint;
+                if boundary < self.boundaries.len() && self.boundaries[boundary].0 <= position {
+                    identity = Some(&self.boundaries[boundary].1);
+                    boundary += 1;
+                }
+                stored == (self.tokens[position], identity)
+            });
+            if !matches {
+                break;
+            }
+            matched += 1;
+        }
+        matched / page_size * page_size
+    }
+}
+
+/// Wide multimodal sentinels use the same non-negative int64 domain as tree keys.
+fn hash_word(token_id: i64) -> u64 {
+    u64::try_from(token_id).expect("token id must be a non-negative int64")
 }
 
 impl ChildKeyType for Vec<i64> {
@@ -931,7 +1197,11 @@ impl ChildKeyType for Vec<i64> {
         token_ids
     }
 
-    fn hash_words(atom: &i64) -> impl Iterator<Item = u32> {
+    fn atom_tokens(atom: &i64) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)> {
+        std::iter::once((*atom, None))
+    }
+
+    fn hash_words(atom: &i64) -> impl Iterator<Item = u64> {
         std::iter::once(hash_word(*atom))
     }
 
@@ -949,7 +1219,11 @@ impl ChildKeyType for Vec<(i64, i64)> {
         Cow::Owned(token_ids.windows(2).map(|w| (w[0], w[1])).collect())
     }
 
-    fn hash_words(atom: &(i64, i64)) -> impl Iterator<Item = u32> {
+    fn atom_tokens(atom: &(i64, i64)) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)> {
+        [(atom.0, None), (atom.1, None)].into_iter()
+    }
+
+    fn hash_words(atom: &(i64, i64)) -> impl Iterator<Item = u64> {
         [hash_word(atom.0), hash_word(atom.1)].into_iter()
     }
 
@@ -967,10 +1241,198 @@ impl ChildKeyType for Vec<(i64, i64)> {
 
 // Per-page hash chains.
 
+/// The full causal media identity is shared, never truncated into a token ID.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct MediaToken {
+    token: i64,
+    identity: Option<Arc<[u8; 32]>>,
+}
+
+// KV events still expose ordinary token ids; the full identity is in their block hashes.
+#[cfg(feature = "python-extension")]
+impl<'py> pyo3::IntoPyObject<'py> for MediaToken {
+    type Target = pyo3::types::PyInt;
+    type Output = pyo3::Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: pyo3::Python<'py>) -> Result<Self::Output, Self::Error> {
+        self.token.into_pyobject(py)
+    }
+}
+
+fn collect_media_boundaries<'a>(
+    tokens: impl Iterator<Item = &'a MediaToken>,
+) -> Vec<(usize, [u8; 32])> {
+    let mut previous = None;
+    let mut boundaries = Vec::new();
+    for (offset, token) in tokens.enumerate() {
+        if token.identity != previous {
+            if let Some(identity) = &token.identity {
+                boundaries.push((offset, **identity));
+            }
+            previous = token.identity.clone();
+        }
+    }
+    boundaries
+}
+
+impl MediaToken {
+    fn hash_words(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(hash_word(self.token)).chain(self.identity.iter().flat_map(|identity| {
+            // token IDs cannot occupy this tag, making the encoding unambiguous
+            std::iter::once(u64::MAX).chain(
+                identity
+                    .chunks_exact(8)
+                    .map(|word| u64::from_le_bytes(word.try_into().unwrap())),
+            )
+        }))
+    }
+}
+
+fn media_tokens(tokens: &[i64], boundaries: &[(usize, [u8; 32])]) -> Vec<MediaToken> {
+    let mut boundaries = boundaries.iter().peekable();
+    let mut identity = None;
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            if let Some((start, digest)) = boundaries.peek()
+                && *start == index
+            {
+                identity = Some(Arc::new(*digest));
+                boundaries.next();
+            }
+            MediaToken {
+                token: *token,
+                identity: identity.clone(),
+            }
+        })
+        .collect()
+}
+
+impl ChildKeyType for Vec<MediaToken> {
+    type Atom = MediaToken;
+    const IS_BIGRAM: bool = false;
+
+    fn query_key<'a>(
+        token_ids: &'a Vec<i64>,
+        boundaries: &'a [(usize, [u8; 32])],
+    ) -> impl KeyQuery<Self> + 'a
+    where
+        Self: 'a,
+    {
+        MediaKeyQuery {
+            tokens: token_ids,
+            boundaries,
+        }
+    }
+
+    fn atom_tokens(atom: &MediaToken) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)> {
+        std::iter::once((atom.token, atom.identity.as_deref()))
+    }
+
+    fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
+        Cow::Owned(media_tokens(&token_ids, &[]))
+    }
+
+    fn key_with_media<'a>(
+        token_ids: Cow<'a, Vec<i64>>,
+        boundaries: &[(usize, [u8; 32])],
+    ) -> Cow<'a, Self> {
+        Cow::Owned(media_tokens(&token_ids, boundaries))
+    }
+
+    fn owned_key_with_media(tokens: &[i64], boundaries: &[(usize, [u8; 32])]) -> Self {
+        media_tokens(tokens, boundaries)
+    }
+
+    fn hash_words(atom: &MediaToken) -> impl Iterator<Item = u64> {
+        atom.hash_words()
+    }
+
+    fn raw_token_ids(atoms: &[MediaToken]) -> Cow<'_, [i64]> {
+        Cow::Owned(atoms.iter().map(|atom| atom.token).collect())
+    }
+
+    fn media_boundaries(atoms: &[MediaToken]) -> Vec<(usize, [u8; 32])> {
+        collect_media_boundaries(atoms.iter())
+    }
+}
+
+impl ChildKeyType for Vec<(MediaToken, MediaToken)> {
+    type Atom = (MediaToken, MediaToken);
+    const IS_BIGRAM: bool = true;
+
+    fn query_key<'a>(
+        token_ids: &'a Vec<i64>,
+        boundaries: &'a [(usize, [u8; 32])],
+    ) -> impl KeyQuery<Self> + 'a
+    where
+        Self: 'a,
+    {
+        MediaKeyQuery {
+            tokens: token_ids,
+            boundaries,
+        }
+    }
+
+    fn atom_tokens(
+        atom: &(MediaToken, MediaToken),
+    ) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)> {
+        [
+            (atom.0.token, atom.0.identity.as_deref()),
+            (atom.1.token, atom.1.identity.as_deref()),
+        ]
+        .into_iter()
+    }
+
+    fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
+        Self::key_with_media(token_ids, &[])
+    }
+
+    fn key_with_media<'a>(
+        token_ids: Cow<'a, Vec<i64>>,
+        boundaries: &[(usize, [u8; 32])],
+    ) -> Cow<'a, Self> {
+        Cow::Owned(Self::owned_key_with_media(&token_ids, boundaries))
+    }
+
+    fn owned_key_with_media(tokens: &[i64], boundaries: &[(usize, [u8; 32])]) -> Self {
+        media_tokens(tokens, boundaries)
+            .windows(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect()
+    }
+
+    fn hash_words(atom: &(MediaToken, MediaToken)) -> impl Iterator<Item = u64> {
+        atom.0.hash_words().chain(atom.1.hash_words())
+    }
+
+    fn raw_token_ids(atoms: &[(MediaToken, MediaToken)]) -> Cow<'_, [i64]> {
+        let Some(first) = atoms.first() else {
+            return Cow::Owned(Vec::new());
+        };
+        Cow::Owned(
+            std::iter::once(first.0.token)
+                .chain(atoms.iter().map(|atom| atom.1.token))
+                .collect(),
+        )
+    }
+
+    fn media_boundaries(atoms: &[(MediaToken, MediaToken)]) -> Vec<(usize, [u8; 32])> {
+        collect_media_boundaries(
+            atoms
+                .iter()
+                .map(|atom| &atom.0)
+                .chain(atoms.last().map(|atom| &atom.1)),
+        )
+    }
+}
+
 pub(crate) const DIGEST_LEN: usize = 32;
 pub(crate) type HashDigest = [u8; DIGEST_LEN];
 
-/// SHA256(prior_digest || page atom words as little-endian u32 bytes).
+/// Preserve u32 page hashes; wide pages use a 0xff tag and little-endian u64 words.
 pub(crate) fn hash_page<K: ChildKeyType>(
     page: &[K::Atom],
     prior: Option<&HashDigest>,
@@ -979,9 +1441,21 @@ pub(crate) fn hash_page<K: ChildKeyType>(
     if let Some(prior) = prior {
         hasher.update(prior);
     }
+    let wide = page
+        .iter()
+        .flat_map(K::hash_words)
+        .any(|word| word > u32::MAX as u64);
+    if wide {
+        // match hash_binding.cpp; the tag makes the encoding length odd
+        hasher.update([0xff]);
+    }
     for atom in page {
         for word in K::hash_words(atom) {
-            hasher.update(word.to_le_bytes());
+            if wide {
+                hasher.update(word.to_le_bytes());
+            } else {
+                hasher.update((word as u32).to_le_bytes());
+            }
         }
     }
     hasher.finalize().into()
@@ -1166,6 +1640,11 @@ impl<K: ChildKeyType> NodeArena<K> {
         idx
     }
 
+    /// Whether the slot holds a live node.
+    pub fn is_allocated(&self, id: NodeIdx_) -> bool {
+        self.nodes.get(id.0).is_some_and(Option::is_some)
+    }
+
     /// Every live node id, in slot order.
     pub fn live_ids(&self) -> impl Iterator<Item = NodeIdx_> + '_ {
         self.nodes
@@ -1191,9 +1670,14 @@ impl<K: ChildKeyType> NodeArena<K> {
                 return None;
             }
             // Match Python's storage_namespace_seed byte for byte.
+            let (is_bidir, raw_extra_key) = external_extra_key_namespace(namespace.extra_key);
             let mut hasher = Sha256::new();
-            hasher.update(b"sglang-cache-namespace-v1");
-            for part in [namespace.extra_key, namespace.cache_salt] {
+            hasher.update(if is_bidir {
+                b"sglang-cache-namespace-bidir-v1".as_slice()
+            } else {
+                b"sglang-cache-namespace-v1".as_slice()
+            });
+            for part in [raw_extra_key, namespace.cache_salt] {
                 match part {
                     None => hasher.update([0u8]),
                     Some(part) => {
@@ -1480,7 +1964,7 @@ impl<K: ChildKeyType> NodeArena<K> {
         self.node(id).has_device_value(component_type)
     }
 
-    /// The node's device value length for the component, or 0 when value-less.
+    /// Logical length of the node's stored device-index tensor, or 0 when absent.
     pub fn device_value_len(&self, id: NodeIdx_, component_type: ComponentType) -> usize {
         self.node(id).device_value_len(component_type)
     }

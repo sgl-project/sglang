@@ -1,7 +1,9 @@
 """Unit tests for srt/parser/reasoning_parser.py"""
 
 import unittest
+from types import SimpleNamespace
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentTextPart
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
     BaseReasoningFormatDetector,
@@ -11,20 +13,20 @@ from sglang.srt.parser.reasoning_parser import (
     Gemma4Detector,
     Glm45Detector,
     GraniteThinkingDetector,
-    HunyuanDetector,
     InklingDetector,
     KimiDetector,
-    KimiK2Detector,
     Ling3Detector,
+    MistralDetector,
     Nemotron3Detector,
     Qwen3Detector,
+    Qwen4ReasoningDetector,
     ReasoningParser,
+    Step5Detector,
 )
-from sglang.srt.parser.reasoning_parser_names import REASONING_PARSER_NAMES
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestBaseReasoningFormatDetector(CustomTestCase):
@@ -245,74 +247,6 @@ class TestDeepSeekV4Detector(CustomTestCase):
         self.assertEqual(detector.reasoning_default, "explicit_thinking")
         self.assertTrue(detector.thinks_internally)
 
-    def test_dsml_block_is_routed_out_of_reasoning(self):
-        """A DSML block that starts a line inside reasoning is routed to
-        normal_text so the tool call detector sees it, even without </think>."""
-        detector = ReasoningParser(model_type="deepseek-v4").detector
-        self.assertEqual(detector.tool_start_token, "<｜DSML｜tool_calls>")
-        self.assertTrue(detector.tool_start_at_line_start)
-
-        result = detector.parse_streaming_increment(
-            '<think>pick a tool\n\n<｜DSML｜tool_calls><｜DSML｜invoke name="s">'
-        )
-        self.assertEqual(result.reasoning_text, "pick a tool\n\n")
-        self.assertTrue(result.normal_text.startswith("<｜DSML｜tool_calls>"))
-
-    def test_dsml_mention_mid_sentence_stays_in_reasoning(self):
-        """The system prompt shows the model the DSML tag, so it may talk about
-        it while thinking. A mid-sentence mention must not end the block."""
-        detector = ReasoningParser(model_type="deepseek-v4").detector
-
-        result = detector.parse_streaming_increment(
-            "<think>I'll output a <｜DSML｜tool_calls> block with JSON.</think>done"
-        )
-        self.assertEqual(
-            result.reasoning_text, "I'll output a <｜DSML｜tool_calls> block with JSON."
-        )
-        self.assertEqual(result.normal_text, "done")
-
-    def test_truncated_calls_opener_is_not_flushed_into_reasoning(self):
-        """A generation cut off mid-calls-opener (e.g. max_tokens before `>`)
-        must not surface the partial tag in reasoning_content."""
-        for model, partial in (
-            ("deepseek-v4", "<｜DSML｜tool_calls"),
-            ("deepseek-v41", "<｜DSML｜ calls"),
-        ):
-            with self.subTest(model=model):
-                text = "Choosing a tool\n\n" + partial
-                detector = ReasoningParser(
-                    model_type=model, force_reasoning=True
-                ).detector
-                streamed = detector.parse_streaming_increment(text)
-                flushed = detector.finish()
-                reasoning = (streamed.reasoning_text or "") + (
-                    flushed.reasoning_text or ""
-                )
-                normal = (streamed.normal_text or "") + (flushed.normal_text or "")
-                self.assertEqual(reasoning, "Choosing a tool\n\n")
-                self.assertEqual(normal, "")
-
-                result = ReasoningParser(
-                    model_type=model, force_reasoning=True
-                ).detector.detect_and_parse(text)
-                self.assertEqual(result.reasoning_text, "Choosing a tool\n\n")
-                self.assertFalse(result.normal_text)
-
-    def test_mid_sentence_partial_calls_opener_stays_in_reasoning(self):
-        """A partial calls opener that does not begin a line is a mention,
-        not a call, and must survive the EOS flush."""
-        detector = ReasoningParser(
-            model_type="deepseek-v4", force_reasoning=True
-        ).detector
-        text = "mentioning <｜DSML｜tool"
-
-        streamed = detector.parse_streaming_increment(text)
-        flushed = detector.finish()
-
-        self.assertEqual(
-            (streamed.reasoning_text or "") + (flushed.reasoning_text or ""), text
-        )
-
 
 class TestInklingDetector(CustomTestCase):
     def test_streaming_routes_blocks_across_all_string_boundaries(self):
@@ -510,6 +444,71 @@ class TestGlm45Detector(CustomTestCase):
         self.assertEqual(result.normal_text, "<tool_call>tool call")
 
 
+class TestStep5Detector(CustomTestCase):
+    def test_think_in_streamed_tool_arguments_stays_normal_text(self):
+        detector = Step5Detector()
+        chunks = ["plan", "<tool_call>", '{"code": "', "<think>", 'x"}', "</tool_call>"]
+        results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+        self.assertEqual("".join(r.reasoning_text for r in results), "plan")
+        self.assertEqual(
+            "".join(r.normal_text for r in results),
+            '<tool_call>{"code": "<think>x"}</tool_call>',
+        )
+
+    def test_continued_prefix_inside_a_tool_call_is_normal_text(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content="plan<tool_call>\n<function=write>\n<parameter=code>\n",
+        )
+        result = detector.parse_streaming_increment("print(1)\n</parameter>")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "print(1)\n</parameter>")
+
+    def test_continued_prefix_given_as_text_parts(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan"),
+                ChatCompletionMessageContentTextPart(type="text", text="<tool_call>\n"),
+            ],
+        )
+        result = detector.parse_streaming_increment("<function=write>")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "<function=write>")
+
+    def test_text_parts_join_like_the_rendered_prefix(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan<tool_"),
+                ChatCompletionMessageContentTextPart(type="text", text="call>"),
+            ],
+        )
+        result = detector.parse_streaming_increment("more reasoning")
+        self.assertEqual(result.reasoning_text, "more reasoning")
+        self.assertEqual(result.normal_text, "")
+
+    def test_closed_text_part_prefix_without_streaming(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan</think>")
+            ],
+        )
+        result = detector.detect_and_parse("Use <think> here.")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "Use <think> here.")
+
+    def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
+        result = Step5Detector().parse_streaming_increment(
+            'plan<tool_call>{"code": "<think>x"}</tool_call>'
+        )
+        self.assertEqual(result.reasoning_text, "plan")
+        self.assertEqual(
+            result.normal_text, '<tool_call>{"code": "<think>x"}</tool_call>'
+        )
+
+
 class TestLing3Detector(CustomTestCase):
     def setUp(self):
         self.detector = Ling3Detector()
@@ -564,48 +563,6 @@ class TestLing3Detector(CustomTestCase):
         result = self.detector.parse_streaming_increment("The answer is 42.")
         self.assertEqual(result.reasoning_text, "The answer is 42.")
         self.assertEqual(result.normal_text, "")
-
-
-class TestHunyuanDetector(CustomTestCase):
-    """Test cases for Hunyuan detector with tool interruption support."""
-
-    def setUp(self):
-        self.detector = HunyuanDetector()
-
-    def test_detect_and_parse_without_thinking(self):
-        """Test parsing without thinking tokens (no_think mode)."""
-        text = "Direct answer without thinking."
-        result = self.detector.detect_and_parse(text)
-        self.assertEqual(result.normal_text, text)
-        self.assertEqual(result.reasoning_text, "")
-
-    def test_reasoning_parser_integration(self):
-        """Test Hunyuan through ReasoningParser API."""
-        parser = ReasoningParser("hunyuan")
-        self.assertIsInstance(parser.detector, HunyuanDetector)
-
-        # Non-streaming
-        reasoning, normal = parser.parse_non_stream(
-            "<think>thinking<tool_calls><tool_call>func<tool_sep></tool_call></tool_calls>"
-        )
-        self.assertEqual(reasoning, "thinking")
-        self.assertIn("<tool_calls>", normal)
-
-    def test_reasoning_parser_streaming(self):
-        """Test Hunyuan streaming through ReasoningParser API."""
-        parser = ReasoningParser("hunyuan")
-        chunks = ["<think>", "reasoning", "<tool_calls>", "<tool_call>func"]
-        all_reasoning = ""
-        all_normal = ""
-        for chunk in chunks:
-            reasoning, normal = parser.parse_stream_chunk(chunk)
-            if reasoning:
-                all_reasoning += reasoning
-            if normal:
-                all_normal += normal
-
-        self.assertEqual(all_reasoning, "reasoning")
-        self.assertIn("<tool_calls>", all_normal)
 
 
 class TestNemotron3Detector(CustomTestCase):
@@ -723,20 +680,6 @@ class TestGemma4Detector(CustomTestCase):
     def setUp(self):
         self.detector = Gemma4Detector()
 
-    def test_detect_and_parse_complete_reasoning(self):
-        """Test parsing complete Gemma4 reasoning block (think_start_self_label is stripped)."""
-        text = "<|channel>thought\nLet me think about this<channel|>The answer is 42."
-        result = self.detector.detect_and_parse(text)
-        self.assertEqual(result.reasoning_text, "Let me think about this")
-        self.assertEqual(result.normal_text, "The answer is 42.")
-
-    def test_detect_and_parse_without_thinking(self):
-        """Test parsing without thinking (enable_thinking=False case)."""
-        text = "Direct answer without thinking."
-        result = self.detector.detect_and_parse(text)
-        self.assertEqual(result.normal_text, text)
-        self.assertEqual(result.reasoning_text, "")
-
     def test_streaming_end_token_mid_chunk(self):
         """Test end token arriving in the same chunk as reasoning content."""
         self.detector.parse_streaming_increment("<|channel>thought\n")
@@ -760,45 +703,101 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(result3.reasoning_text, "reasoning here")
 
 
+class TestQwen4ReasoningParser(CustomTestCase):
+    """Qwen4 prompts open the think block themselves, so only ``</think>`` splits
+    the output and thinking-off output is all answer."""
+
+    def test_registered_as_qwen4(self):
+        self.assertIsInstance(ReasoningParser("qwen4").detector, Qwen4ReasoningDetector)
+
+    # (thinking on, output, reasoning_content, content)
+    OUTPUTS = (
+        (
+            True,
+            "Let me think.\n</think>\n\nThe answer is 4.",
+            "Let me think.\n",
+            "\n\nThe answer is 4.",
+        ),
+        (True, "</think>The answer is 4.", "", "The answer is 4."),
+        (
+            True,
+            "I should consider using <tool_call> next.\n</think>Actually, no tool needed.",
+            "I should consider using <tool_call> next.\n",
+            "Actually, no tool needed.",
+        ),
+        (
+            True,
+            "The user asked about <think> tags.\n</think>Here is the answer.",
+            "The user asked about <think> tags.\n",
+            "Here is the answer.",
+        ),
+        (True, "<think>echoed opener</think>answer", "echoed opener", "answer"),
+        (
+            True,
+            "plan</think><tool_call>\n<function=f>\n</function>\n</tool_call>",
+            "plan",
+            "<tool_call>\n<function=f>\n</function>\n</tool_call>",
+        ),
+        (True, "cut off mid-thought </thi", "cut off mid-thought </thi", ""),
+        (True, "<thi", "<thi", ""),
+        (
+            False,
+            "In Qwen4, <think> opens reasoning and </think> closes it.",
+            "",
+            "In Qwen4, <think> opens reasoning and </think> closes it.",
+        ),
+        (
+            False,
+            "<think>not reasoning</think>answer",
+            "",
+            "<think>not reasoning</think>answer",
+        ),
+        (False, "The answer is 4.", "", "The answer is 4."),
+    )
+
+    @staticmethod
+    def _stream(parser, text, cuts):
+        reasoning, content = "", ""
+        pieces = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)])]
+        steps = [parser.parse_stream_chunk(piece) for piece in pieces]
+        for reasoning_text, normal_text in [*steps, parser.parse_stream_end()]:
+            reasoning += reasoning_text or ""
+            content += normal_text or ""
+        return reasoning, content
+
+    def test_output_splits_the_same_however_it_is_chunked(self):
+        """A <tool_call> or <think> written inside the thinking, or inside a
+        thinking-off answer, is text: it neither ends nor opens the reasoning,
+        whether the output arrives whole or in any chunks."""
+        for thinking, text, reasoning, content in self.OUTPUTS:
+            chunkings = [
+                [],
+                *(list(range(size, len(text), size)) for size in (1, 2, 3, 7)),
+                *([cut] for cut in range(1, len(text))),
+            ]
+            for stream_reasoning in (True, False):
+                with self.subTest(text=text, stream_reasoning=stream_reasoning):
+                    parser = ReasoningParser("qwen4", stream_reasoning, thinking)
+                    self.assertEqual(
+                        parser.parse_non_stream(text), (reasoning, content)
+                    )
+                    for cuts in chunkings:
+                        parser = ReasoningParser("qwen4", stream_reasoning, thinking)
+                        self.assertEqual(
+                            self._stream(parser, text, cuts), (reasoning, content), cuts
+                        )
+
+    def test_buffered_reasoning_is_sent_with_the_think_end(self):
+        """stream_reasoning=False sends no reasoning until the block closes."""
+        parser = ReasoningParser("qwen4", stream_reasoning=False, force_reasoning=True)
+        self.assertEqual(parser.parse_stream_chunk("step one, "), ("", ""))
+        self.assertEqual(
+            parser.parse_stream_chunk("step two</think>done"),
+            ("step one, step two", "done"),
+        )
+
+
 class TestReasoningParser(CustomTestCase):
-    def test_init_valid_model(self):
-        """Test initialization with valid model types."""
-        parser = ReasoningParser("deepseek-r1")
-        self.assertIsInstance(parser.detector, DeepSeekR1Detector)
-
-        parser = ReasoningParser("qwen3")
-        self.assertIsInstance(parser.detector, Qwen3Detector)
-
-        parser = ReasoningParser("kimi")
-        self.assertIsInstance(parser.detector, KimiDetector)
-
-        parser = ReasoningParser("kimi_k2")
-        self.assertIsInstance(parser.detector, KimiK2Detector)
-
-        parser = ReasoningParser("glm45")
-        self.assertIsInstance(parser.detector, Glm45Detector)
-
-        parser = ReasoningParser("ling3")
-        self.assertIsInstance(parser.detector, Ling3Detector)
-
-        parser = ReasoningParser("hunyuan")
-        self.assertIsInstance(parser.detector, HunyuanDetector)
-
-        parser = ReasoningParser("gemma4")
-        self.assertIsInstance(parser.detector, Gemma4Detector)
-
-    def test_init_invalid_model(self):
-        """Test initialization with invalid model type."""
-        with self.assertRaises(ValueError) as context:
-            ReasoningParser("invalid-model")
-        self.assertIn("Unsupported model type", str(context.exception))
-
-    def test_init_no_model(self):
-        """Test initialization without model type."""
-        with self.assertRaises(ValueError) as context:
-            ReasoningParser(None)
-        self.assertEqual(str(context.exception), "Model type must be specified")
-
     def test_parse_non_stream(self):
         """Test non-streaming parsing."""
         parser = ReasoningParser("qwen3")
@@ -857,24 +856,6 @@ class TestReasoningParser(CustomTestCase):
         reasoning, normal = parser.parse_stream_chunk("</think>answer")
         self.assertEqual(reasoning, "")  # Buffer cleared when end token processed
         self.assertEqual(normal, "answer")
-
-    def test_case_insensitive_model_type(self):
-        """Test case insensitive model type matching."""
-        parser1 = ReasoningParser("DeepSeek-R1")
-        parser2 = ReasoningParser("QWEN3")
-        parser3 = ReasoningParser("Kimi")
-
-        self.assertIsInstance(parser1.detector, DeepSeekR1Detector)
-        self.assertIsInstance(parser2.detector, Qwen3Detector)
-        self.assertIsInstance(parser3.detector, KimiDetector)
-
-    def test_stream_reasoning_parameter(self):
-        """Test stream_reasoning parameter is passed correctly."""
-        parser = ReasoningParser("qwen3", stream_reasoning=False)
-        self.assertFalse(parser.detector.stream_reasoning)
-
-        parser = ReasoningParser("qwen3", stream_reasoning=True)
-        self.assertTrue(parser.detector.stream_reasoning)
 
     def test_glm45_tool_interruption(self):
         """Test GLM45 tool interruption through ReasoningParser API."""
@@ -1081,6 +1062,110 @@ class TestBufferLossBugFix(CustomTestCase):
         self.assertTrue(detector.stripped_think_start)
 
 
+class TestMistralDetector(CustomTestCase):
+    """[THINK] is opened by the model, so reasoning is never forced, and every
+    block is reasoning regardless of how the stream is chunked."""
+
+    def _assert_parse(self, text, expected, **kwargs):
+        one_shot = MistralDetector(**kwargs).detect_and_parse(text)
+        self.assertEqual((one_shot.reasoning_text, one_shot.normal_text), expected)
+        chunkings = {
+            f"size={size}": [text[i : i + size] for i in range(0, len(text), size)]
+            for size in (1, 3, 7, 1000)
+        }
+        for stream_reasoning in (True, False):
+            for name, chunks in chunkings.items():
+                with self.subTest(stream_reasoning=stream_reasoning, chunks=name):
+                    detector = MistralDetector(
+                        stream_reasoning=stream_reasoning, **kwargs
+                    )
+                    reasoning = normal = ""
+                    for chunk in chunks:
+                        ret = detector.parse_streaming_increment(chunk)
+                        reasoning += ret.reasoning_text
+                        normal += ret.normal_text
+                    ret = detector.finish()
+                    self.assertEqual(
+                        (reasoning + ret.reasoning_text, normal + ret.normal_text),
+                        expected,
+                    )
+
+    def test_repeated_and_stray_markers_are_dropped(self):
+        self._assert_parse("[THINK][THINK]r[/THINK]a[/THINK]b", ("r", "ab"))
+
+    def test_unterminated_block_is_reasoning(self):
+        self._assert_parse("[THINK]still thinking [", ("still thinking [", ""))
+
+    def test_markers_in_tool_arguments_stay_arguments(self):
+        """Bug regression: [THINK]/[/THINK] inside a tool call's JSON strings were
+        parsed as reasoning, emptying the arguments; a block after the payload is
+        still reasoning."""
+        calls = (
+            '[TOOL_CALLS]echo[ARGS]{"text":"[THINK]literal[/THINK]"}',
+            '[TOOL_CALLS]a[ARGS]{"k[THINK]":"v\\"[/THINK]\\\\","n":[1,{"x":"}"}]}'
+            '[TOOL_CALLS]b[ARGS]{"t":"[THINK]"}',
+            '[TOOL_CALLS] [{"name":"echo","arguments":{"text":"a [THINK]b"}}]',
+            '[TOOL_CALLSecho[ARGS{"text":"[/THINK]"}',
+        )
+        for call in calls:
+            with self.subTest(call=call):
+                self._assert_parse(f"[THINK]checking[/THINK]{call}", ("checking", call))
+                self._assert_parse(
+                    f"{call}[THINK]more[/THINK]done", ("more", f"{call}done")
+                )
+
+    def test_tool_marker_text_outside_a_call_keeps_reasoning(self):
+        self._assert_parse(
+            "use [TOOL_CALLS] then [THINK]r[/THINK]a", ("r", "use [TOOL_CALLS] then a")
+        )
+
+    def test_continued_message_resumes_after_its_last_marker(self):
+        for prefix, expected in (
+            ("[THINK]a[/THINK]b[THINK]c", (" more", "answer")),
+            ("[THINK]a[/THINK]b", ("", " moreanswer")),
+        ):
+            with self.subTest(prefix=prefix):
+                self._assert_parse(
+                    " more[/THINK]answer",
+                    expected,
+                    continue_final_message=True,
+                    previous_content=prefix,
+                )
+
+    def test_think_markers_resolve_to_control_tokens(self):
+        """Bug regression: markers must resolve to control-token IDs; encoding the
+        marker text yields plain pieces the model never emits, so grammars never ran."""
+        control = {"[THINK]": 34, "[/THINK]": 35}
+        tokenizer = SimpleNamespace(
+            encode=lambda text, add_special_tokens=False: {
+                "[THINK]": [1091, 10339, 46300, 1093],
+                "[/THINK]": [40002, 10339, 46300, 1093],
+            }[text],
+            convert_tokens_to_ids=lambda token: control.get(token, 0),
+            convert_ids_to_tokens=lambda token_id: {
+                v: k for k, v in control.items()
+            }.get(token_id, "<unk>"),
+        )
+        detector = MistralDetector()
+        self.assertEqual(detector.get_think_end_token_ids(tokenizer), [35])
+        self.assertEqual(detector.get_optional_think_start_token_id(tokenizer), 34)
+
+        control.clear()
+        self.assertEqual(
+            detector.get_think_end_token_ids(tokenizer), [40002, 10339, 46300, 1093]
+        )
+        self.assertIsNone(detector.get_optional_think_start_token_id(tokenizer))
+
+    def test_reply_without_think_stays_content_when_forced(self):
+        """Bug regression: under forced reasoning, an answer that opens no [THINK]
+        block (e.g. a JSON response_format reply) must stay answer content."""
+        parser = ReasoningParser("mistral", force_reasoning=True)
+        self.assertEqual(
+            parser.parse_non_stream('{"a": [1, 2]}'), ("", '{"a": [1, 2]}')
+        )
+        self._assert_parse('{"a": [1, 2]}', ("", '{"a": [1, 2]}'), force_reasoning=True)
+
+
 class TestStreamingChunkSizeInvariance(CustomTestCase):
     """Accumulated (reasoning, normal) output must not depend on how the decode
     steps happen to batch tokens, and must match one-shot detect_and_parse.
@@ -1158,6 +1243,17 @@ class TestStreamingChunkSizeInvariance(CustomTestCase):
                         self._feed(DeepSeekR1Detector(), text, chunk_size), expected
                     )
 
+    def test_tool_start_before_think_end_ends_reasoning(self):
+        """A tool call opened inside the think block, with the think end after it,
+        must end reasoning at the tool marker at every chunk width and one-shot,
+        where the grammar also ends it; it must not turn into reasoning text."""
+        tool_call = '<tool_call>{"x":1}</tool_call>'
+        self._assert_invariant(
+            Qwen3Detector,
+            f"<think>thinking{tool_call}</think>answer",
+            ("thinking", f"{tool_call}</think>answer"),
+        )
+
     def test_text_before_think_token_is_chunk_dependent(self):
         """Accepted divergence, inherited from main: text before `<think>` lands
         in reasoning or content depending on where the chunk boundary falls."""
@@ -1175,74 +1271,6 @@ class TestStreamingChunkSizeInvariance(CustomTestCase):
         one_shot = Qwen3Detector().detect_and_parse(text)
         self.assertEqual(
             (one_shot.reasoning_text, one_shot.normal_text), ("lead<think>r", "tail")
-        )
-
-    def test_dsv4_reasoning_quoting_dsml_is_chunk_invariant(self):
-        """A mid-sentence mention of the DSML tag stays in reasoning at every
-        chunk width and in one-shot parsing. Reachable because the DSV4 system
-        prompt shows that marker to the model."""
-        text = f"<think>format is <{self.DSML}tool_calls></think>answer"
-        self._assert_invariant(
-            DeepSeekV4Detector, text, (f"format is <{self.DSML}tool_calls>", "answer")
-        )
-
-    def test_dsv4_reasoning_mentioning_dsml_then_real_block(self):
-        """Mention inside reasoning, then a real block after </think>: the
-        mention stays in reasoning and the block reaches normal_text intact."""
-        tool_call = (
-            f"<{self.DSML}tool_calls>\n"
-            f'<{self.DSML}invoke name="s"></{self.DSML}invoke>\n'
-            f"</{self.DSML}tool_calls>"
-        )
-        text = (
-            f"<think>I'll use a <{self.DSML}tool_calls> block.</think>\n\n{tool_call}"
-        )
-        self._assert_invariant(
-            DeepSeekV4Detector,
-            text,
-            (f"I'll use a <{self.DSML}tool_calls> block.", f"\n\n{tool_call}"),
-        )
-
-    def test_dsv4_tool_block_after_think_end(self):
-        tool_call = (
-            f"<{self.DSML}tool_calls>"
-            f'<{self.DSML}invoke name="s"></{self.DSML}invoke>'
-            f"</{self.DSML}tool_calls>"
-        )
-        self._assert_invariant(
-            DeepSeekV4Detector,
-            f"<think>my reasoning</think>{tool_call}",
-            ("my reasoning", tool_call),
-        )
-
-    def test_dsv4_tool_block_without_think_end(self):
-        """A DSML block starting a line directly after reasoning must still be
-        routed to normal_text so the tool call detector can see it, including
-        when the preceding newline streamed out in an earlier chunk."""
-        tool_call = (
-            f"<{self.DSML}tool_calls>"
-            f'<{self.DSML}invoke name="s"></{self.DSML}invoke>'
-            f"</{self.DSML}tool_calls>"
-        )
-        for chunk_size in self.CHUNK_SIZES:
-            with self.subTest(chunk_size=chunk_size):
-                self.assertEqual(
-                    self._feed(
-                        DeepSeekV4Detector(),
-                        f"<think>my reasoning\n\n{tool_call}",
-                        chunk_size,
-                    ),
-                    ("my reasoning\n\n", tool_call),
-                )
-
-    def test_dsv4_tool_block_mid_line_without_think_end_stays_in_reasoning(self):
-        """Accepted tradeoff: a block that neither follows </think> nor starts a
-        line is indistinguishable from a mention, so it is left in reasoning."""
-        tool_call = f"<{self.DSML}tool_calls></{self.DSML}tool_calls>"
-        self._assert_invariant(
-            DeepSeekV4Detector,
-            f"<think>my reasoning {tool_call}",
-            (f"my reasoning {tool_call}", ""),
         )
 
 
@@ -1273,169 +1301,8 @@ class TestGptOssDetector(CustomTestCase):
         self.assertIn("answer", all_normal)
 
 
-class TestMiniMaxAppendThinkDetector(CustomTestCase):
-    """Test cases for MiniMaxAppendThinkDetector."""
-
-    def setUp(self):
-        from sglang.srt.parser.reasoning_parser import MiniMaxAppendThinkDetector
-
-        self.detector = MiniMaxAppendThinkDetector()
-
-    def test_detect_and_parse_prepends_think(self):
-        """Test that detect_and_parse prepends <think> to the text."""
-        result = self.detector.detect_and_parse("Hello world")
-        self.assertEqual(result.normal_text, "<think>Hello world")
-
-    def test_streaming_first_chunk_prepends_think(self):
-        """Test that first streaming chunk gets <think> prepended."""
-        result = self.detector.parse_streaming_increment("First chunk")
-        self.assertEqual(result.normal_text, "<think>First chunk")
-
-    def test_streaming_second_chunk_no_prepend(self):
-        """Test that subsequent streaming chunks are passed through."""
-        self.detector.parse_streaming_increment("First")
-        result = self.detector.parse_streaming_increment("Second")
-        self.assertEqual(result.normal_text, "Second")
-
-
-class TestMiniMaxM3Detector(CustomTestCase):
-    """Test cases for MiniMaxM3Detector multi-turn stray-closer handling."""
-
-    def _detector(self, force_reasoning=False):
-        from sglang.srt.parser.reasoning_parser import MiniMaxM3Detector
-
-        return MiniMaxM3Detector(force_reasoning=force_reasoning)
-
-    def test_drops_leading_stray_close_non_stream(self):
-        """Non-thinking multi-turn reply opening with a stray </mm:think>."""
-        result = self._detector().detect_and_parse("</mm:think>The answer is 42.")
-        self.assertEqual(result.normal_text, "The answer is 42.")
-        self.assertEqual(result.reasoning_text or "", "")
-
-    def test_drops_leading_stray_close_with_whitespace(self):
-        result = self._detector().detect_and_parse("\n</mm:think>Hello")
-        self.assertEqual(result.normal_text, "Hello")
-
-    def test_plain_reply_untouched(self):
-        result = self._detector().detect_and_parse("Just a normal answer.")
-        self.assertEqual(result.normal_text, "Just a normal answer.")
-
-    def test_real_reasoning_block_non_stream(self):
-        result = self._detector().detect_and_parse(
-            "<mm:think>reasoning here</mm:think>final"
-        )
-        self.assertEqual(result.reasoning_text, "reasoning here")
-        self.assertEqual(result.normal_text, "final")
-
-    def test_thinking_mode_close_not_dropped(self):
-        """force_reasoning=True means the closer ends reasoning, not a stray drop."""
-        result = self._detector(force_reasoning=True).detect_and_parse(
-            "reasoning</mm:think>answer"
-        )
-        self.assertEqual(result.reasoning_text, "reasoning")
-        self.assertEqual(result.normal_text, "answer")
-
-    def test_drops_leading_stray_close_stream_single_token(self):
-        detector = self._detector()
-        first = detector.parse_streaming_increment("</mm:think>")
-        self.assertEqual(first.normal_text or "", "")
-        second = detector.parse_streaming_increment("The answer.")
-        self.assertEqual(second.normal_text, "The answer.")
-
-    def test_drops_leading_stray_close_stream_after_whitespace(self):
-        """A leading whitespace token before the atomic </mm:think> is buffered."""
-        detector = self._detector()
-        self.assertEqual(detector.parse_streaming_increment(" ").normal_text or "", "")
-        self.assertEqual(
-            detector.parse_streaming_increment("</mm:think>").normal_text or "", ""
-        )
-        self.assertEqual(
-            detector.parse_streaming_increment("Hello").normal_text, "Hello"
-        )
-
-    def test_plain_reply_stream_untouched(self):
-        detector = self._detector()
-        out = detector.parse_streaming_increment("Hello")
-        self.assertEqual(out.normal_text, "Hello")
-
-    def test_minimax_m3_model_type(self):
-        from sglang.srt.parser.reasoning_parser import MiniMaxM3Detector
-
-        parser = ReasoningParser("minimax-m3")
-        self.assertIsInstance(parser.detector, MiniMaxM3Detector)
-
-    def test_force_nonempty_content_via_chat_template_kwargs(self):
-        """force_nonempty_content must reach the M3 detector without a TypeError."""
-        from sglang.srt.entrypoints.openai.protocol import (
-            ChatCompletionMessageUserParam,
-            ChatCompletionRequest,
-        )
-
-        request = ChatCompletionRequest(
-            model="test",
-            messages=[ChatCompletionMessageUserParam(role="user", content="Hi")],
-            chat_template_kwargs={"force_nonempty_content": True},
-        )
-        parser = ReasoningParser("minimax-m3", request=request)
-        self.assertTrue(parser.detector._force_nonempty_content)
-
-    def test_force_nonempty_content_swaps_when_no_content(self):
-        from sglang.srt.parser.reasoning_parser import MiniMaxM3Detector
-
-        detector = MiniMaxM3Detector(force_reasoning=True, force_nonempty_content=True)
-        result = detector.detect_and_parse("only reasoning, no closer")
-        self.assertEqual(result.normal_text, "only reasoning, no closer")
-        self.assertEqual(result.reasoning_text or "", "")
-
-
 class TestReasoningParserAdvanced(CustomTestCase):
     """Additional tests for ReasoningParser init edge cases."""
-
-    def test_gpt_oss_model_type(self):
-        """Test that gpt-oss model type creates GptOssDetector."""
-        from sglang.srt.parser.reasoning_parser import GptOssDetector
-
-        parser = ReasoningParser("gpt-oss")
-        self.assertIsInstance(parser.detector, GptOssDetector)
-
-    def test_minimax_append_think_model_type(self):
-        """Test that minimax-append-think creates MiniMaxAppendThinkDetector."""
-        from sglang.srt.parser.reasoning_parser import MiniMaxAppendThinkDetector
-
-        parser = ReasoningParser("minimax-append-think")
-        self.assertIsInstance(parser.detector, MiniMaxAppendThinkDetector)
-
-    def test_qwen3_thinking_forces_reasoning(self):
-        """Test that qwen3-thinking model type forces reasoning mode."""
-        parser = ReasoningParser("qwen3-thinking")
-        self.assertTrue(parser.detector._in_reasoning)
-
-    def test_minimax_forces_reasoning(self):
-        """Test that minimax model type forces reasoning mode.
-
-        minimax maps to Qwen3Detector but ReasoningParser overrides
-        force_reasoning=True, unlike the default Qwen3Detector behavior.
-        """
-        parser = ReasoningParser("minimax")
-        self.assertIsInstance(parser.detector, Qwen3Detector)
-        self.assertTrue(parser.detector._in_reasoning)
-
-    def test_detector_map_aliases(self):
-        """Test that all DetectorMap alias keys create the correct detector type."""
-        # These are aliases that map to existing detector classes
-        alias_tests = {
-            "deepseek-v3": Qwen3Detector,
-            "step3": DeepSeekR1Detector,
-            "step3p5": DeepSeekR1Detector,
-            "interns1": Qwen3Detector,
-        }
-        for model_type, expected_class in alias_tests.items():
-            parser = ReasoningParser(model_type)
-            self.assertIsInstance(
-                parser.detector,
-                expected_class,
-                f"{model_type} should create {expected_class.__name__}",
-            )
 
     def test_continue_final_message_with_request(self):
         """Test continue_final_message passes previous content to detector."""
@@ -1600,22 +1467,6 @@ class TestGptOssDetectorToolCall(CustomTestCase):
         self.assertIn("done", all_normal)
 
 
-class TestPoolsideV1Registered(CustomTestCase):
-    """poolside_v1 (Laguna-XS.2) reuses the Qwen3 `<think>...</think>` envelope.
-    Request dispatch differs (Mimo-style explicit `enable_thinking=True`,
-    asserted in test_serving_chat.py), driven by
-    `reasoning_default = "explicit_enable_thinking"` on the detector."""
-
-    def test_registered_to_qwen3_subclass(self):
-        cls = ReasoningParser.DetectorMap["poolside_v1"]
-        self.assertTrue(issubclass(cls, Qwen3Detector))
-
-    def test_explicit_enable_thinking_default(self):
-        rp = ReasoningParser("poolside_v1", stream_reasoning=True)
-        self.assertEqual(rp.detector.reasoning_default, "explicit_enable_thinking")
-        self.assertTrue(rp.detector.thinks_internally)
-
-
 class TestCohereCommand4DetectorFinish(CustomTestCase):
     """finish() flush for Cohere's custom streaming state machine.
 
@@ -1776,15 +1627,6 @@ class TestGraniteThinkingDetector(CustomTestCase):
         reasoning, normal = parser.parse_non_stream("<think>truncated")
         self.assertEqual(reasoning, "")
         self.assertEqual(normal, "truncated")
-
-
-class TestReasoningParserNames(CustomTestCase):
-    def test_matches_registry(self):
-        # `server_args` builds the --reasoning-parser choices from this list to
-        # keep the registry, and its dependencies, out of argument parsing.
-        self.assertEqual(
-            sorted(REASONING_PARSER_NAMES), sorted(ReasoningParser.DetectorMap)
-        )
 
 
 if __name__ == "__main__":

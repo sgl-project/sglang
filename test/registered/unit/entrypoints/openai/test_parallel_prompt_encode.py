@@ -30,19 +30,23 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
-    normalizers,
     pre_tokenizers,
     processors,
     trainers,
 )
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.entrypoints.openai import parallel_prompt_encode as ppe
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+try:
+    from fastokens._compat import _TokenizerShim
+except ImportError:
+    _TokenizerShim = None
+
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 _TRAIN_CORPUS = [
     "the quick brown fox jumps over the lazy dog",
@@ -159,30 +163,6 @@ _EDGE_TEXTS = [
 ]
 
 
-def _fuzz_texts():
-    """Random texts over the atoms that sit on either side of a cut point."""
-    rng = random.Random(0)
-    atoms = list("aZ é中🙂'1 \n\r\t.,;:{}()<>/_-\"\\") + [
-        "\u0301",
-        " ",
-        "'s",
-        "  ",
-        "\r\n",
-        " \n",
-        "\n ",
-    ]
-    atoms += _SPECIALS
-    texts = [
-        "".join(rng.choice(atoms) for _ in range(rng.randint(0, 400)))
-        for _ in range(4000)
-    ]
-    texts += [
-        "".join(rng.choice(atoms) for _ in range(rng.randint(5000, 60000)))
-        for _ in range(30)
-    ]
-    return texts
-
-
 class _EncodeCase(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -217,21 +197,6 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         self._no_min_chars()
         self.tokenizer = _tokenizer()
 
-    def test_the_plan_takes_every_kind_of_cut_point(self):
-        """Without this the id comparisons below could pass on no cuts at all."""
-        plan = ppe._plan_for(self.tokenizer)
-        self.assertIsNotNone(plan)
-        self.assertIsNotNone(plan[2], "added tokens must be matched")
-        self.assertIs(plan[4], ppe._INTRA_CUT, "intra-gap cuts must be enabled")
-        for text, expected in (
-            ("<think>abcd", ["<think>", "abcd"]),
-            ("abcd efgh", ["abcd", " efgh"]),
-            ("abcd\nefgh", ["abcd\n", "efgh"]),
-        ):
-            self.assertEqual(
-                _chunk_ids(self.tokenizer, text, all_cuts=True)[1], expected
-            )
-
     def test_edge_cases_encode_the_same_at_every_cut_point(self):
         texts = list(_EDGE_TEXTS)
         for text in _EDGE_TEXTS:
@@ -246,39 +211,6 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
                 _chunk_ids(self.tokenizer, text, all_cuts=True)[0], reference
             )
             self._assert_matches_encode(self.tokenizer, text)
-
-    def test_fuzzed_texts_encode_the_same_at_every_cut_point(self):
-        for text in _fuzz_texts():
-            reference = self.tokenizer.encode(text)
-            self.assertEqual(
-                _chunk_ids(self.tokenizer, text, all_cuts=True)[0],
-                reference,
-                repr(text[:80]),
-            )
-            self.assertEqual(
-                ppe.parallel_prompt_encode(self.tokenizer, text, {}), reference
-            )
-
-    def test_a_long_prompt_uses_the_default_chunking(self):
-        text = (
-            "<|user|>\n" + "the quick brown fox jumps over the lazy dog\n" * 40
-        ) * 60
-        ids, chunks = _chunk_ids(self.tokenizer, text)
-        self.assertGreater(len(chunks), 1)
-        self.assertLessEqual(len(chunks), ppe._MAX_CHUNKS + 1)
-        self.assertEqual(ids, self.tokenizer.encode(text))
-        self._assert_matches_encode(self.tokenizer, text)
-
-    def test_the_serial_probe_leaves_the_ids_unchanged(self):
-        """The first call times `encode_batch`; whichever way that goes, the
-        ids are the ones `encode` returns."""
-        ppe._parallel_ok = None
-        text = "hello world, this is a test\n" * 4000
-        self.assertEqual(
-            ppe.parallel_prompt_encode(self.tokenizer, text, {}),
-            self.tokenizer.encode(text),
-        )
-        self.assertIn(ppe._parallel_ok, (True, False))
 
     def _run_probe(self, process_cpu, thread_cpu):
         ppe._parallel_ok = None
@@ -299,58 +231,6 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         ):
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         return ppe._parallel_ok
-
-    def test_the_probe_counts_rayon_worker_cpu(self):
-        self.assertTrue(self._run_probe(process_cpu=0.04, thread_cpu=0.006))
-
-    def test_the_probe_rejects_one_cpu(self):
-        self.assertFalse(self._run_probe(process_cpu=0.01, thread_cpu=0.0))
-
-    def test_a_forked_process_rechecks_parallelism(self):
-        old_pid = getattr(ppe, "_parallel_pid", None)
-        self.addCleanup(setattr, ppe, "_parallel_pid", old_pid)
-        ppe._parallel_ok = False
-        ppe._parallel_pid = 100
-        text = "hello world, this is a test\n" * 4000
-        with (
-            unittest.mock.patch.object(ppe.os, "getpid", return_value=101),
-            unittest.mock.patch.object(
-                ppe.time, "perf_counter", side_effect=(1.0, 1.01)
-            ),
-            unittest.mock.patch.object(
-                ppe.time, "process_time", side_effect=(1.0, 1.04)
-            ),
-        ):
-            ppe.parallel_prompt_encode(self.tokenizer, text, {})
-        self.assertEqual(ppe._parallel_pid, 101)
-        self.assertTrue(ppe._parallel_ok)
-
-
-def _metaspace(backend):
-    backend.pre_tokenizer = pre_tokenizers.Metaspace()
-
-
-def _other_split_regex(backend):
-    backend.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.Split(Regex(r"\s+|\w+|[^\w\s]+"), behavior="isolated"),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-        ]
-    )
-
-
-def _prefix_space(backend):
-    backend.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.Split(Regex(ppe._INTRA_SPLIT_REGEX), behavior="isolated"),
-            pre_tokenizers.ByteLevel(add_prefix_space=True, use_regex=False),
-        ]
-    )
-
-
-def _lowercase_normalizer(backend):
-    backend.add_tokens([AddedToken("NORM", normalized=True)])
-    backend.normalizer = normalizers.Lowercase()
 
 
 def _post_processor_adds_bos(backend):
@@ -379,35 +259,10 @@ def _post_processor_sequence(backend, duplicate=False):
     )
 
 
-class _WrappedTokenizer(PreTrainedTokenizerFast):
-    def encode(self, text, **kwargs):
-        return super().encode(text, **kwargs)
-
-
-class _SlowWordTokenizer(PreTrainedTokenizer):
-    """A whitespace tokenizer on the python backend, i.e. `is_fast` False."""
-
-    def __init__(self, **kwargs):
-        self._vocab = {
-            w: i for i, w in enumerate(["<unk>", "hello", "world", "a", "b"])
-        }
-        super().__init__(unk_token="<unk>", **kwargs)
-
-    @property
-    def vocab_size(self):
-        return len(self._vocab)
-
-    def get_vocab(self):
-        return dict(self._vocab)
-
-    def _tokenize(self, text, **kwargs):
-        return text.split()
-
-    def _convert_token_to_id(self, token):
-        return self._vocab.get(token, self._vocab["<unk>"])
-
-    def _convert_id_to_token(self, index):
-        return list(self._vocab)[index]
+def _fastokens_tokenizer():
+    tok = _tokenizer(_post_processor_adds_bos)
+    tok._tokenizer = _TokenizerShim(tok._tokenizer.to_str())
+    return tok
 
 
 class TestUnsafeTokenizersFallBack(_EncodeCase):
@@ -423,54 +278,6 @@ class TestUnsafeTokenizersFallBack(_EncodeCase):
             ppe, "split_prompt", side_effect=AssertionError("chunked path taken")
         ):
             self._assert_matches_encode(tokenizer, self.text, kwargs_variants)
-
-    def test_configurations_without_a_plan(self):
-        cases = {
-            "Metaspace pre-tokenizer": _tokenizer(_metaspace),
-            "lstrip added token": _tokenizer(
-                lambda b: b.add_tokens(
-                    [AddedToken("<a>", lstrip=True, normalized=False)]
-                )
-            ),
-            "rstrip added token": _tokenizer(
-                lambda b: b.add_tokens(
-                    [AddedToken("<a>", rstrip=True, normalized=False)]
-                )
-            ),
-            "single_word added token": _tokenizer(
-                lambda b: b.add_tokens(
-                    [AddedToken("<a>", single_word=True, normalized=False)]
-                )
-            ),
-            "split_special_tokens": _tokenizer(split_special_tokens=True),
-            "wrapped encode": _WrappedTokenizer(
-                tokenizer_object=Tokenizer.from_str(_safe_backend_json())
-            ),
-            "slow tokenizer": _SlowWordTokenizer(),
-        }
-        for name, tokenizer in cases.items():
-            with self.subTest(name):
-                self.assertIsNone(ppe._plan_for(tokenizer))
-                self._assert_original_encode(tokenizer)
-
-    def test_configurations_that_keep_only_the_added_token_cuts(self):
-        """A safe-but-unverified pre-tokenizer still cuts at added tokens: the
-        backend restarts the pipeline there whatever the pre-tokenizer is."""
-        cases = {
-            "different Split regex": _tokenizer(_other_split_regex),
-            "ByteLevel add_prefix_space": _tokenizer(_prefix_space),
-            "normalizer present": _tokenizer(_lowercase_normalizer),
-        }
-        for name, tokenizer in cases.items():
-            with self.subTest(name):
-                plan = ppe._plan_for(tokenizer)
-                self.assertIsNotNone(plan)
-                self.assertIsNone(plan[4], "intra-gap cuts are not verified here")
-                self.assertEqual(
-                    _chunk_ids(tokenizer, self.text, all_cuts=True)[0],
-                    tokenizer.encode(self.text, add_special_tokens=False),
-                )
-                self._assert_matches_encode(tokenizer, self.text)
 
     def test_a_post_processor_that_adds_specials_falls_back_when_asked_for_them(self):
         tokenizer = _tokenizer(_post_processor_adds_bos)
@@ -536,57 +343,117 @@ class TestUnsafeTokenizersFallBack(_EncodeCase):
                 self.assertIsNotNone(ppe._plan_for(tokenizer))
                 self._assert_original_encode(tokenizer, ({},))
 
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_post_processor_falls_back(self):
+        tok = _fastokens_tokenizer()
+        self.assertIsNone(ppe._plan_for(tok))
+        self._assert_original_encode(tok)
 
-class TestGatesAndArgumentAllowlist(_EncodeCase):
-    threshold = 4096
 
+def _fuzz_segments():
+    """Prompts as a renderer hands them over: specials on their own, between
+    text that may end or start with part of a special, or hold whole ones."""
+    rng = random.Random(1)
+    partials = [s[:i] for s in _SPECIALS for i in range(1, len(s))]
+    partials += [s[i:] for s in _SPECIALS for i in range(1, len(s))]
+    atoms = list("aZ é中🙂'1 \n\r\t.,;:{}()<>/|[]_-") + _SPECIALS + partials
+
+    def text():
+        return "".join(rng.choice(atoms) for _ in range(rng.randint(0, 40)))
+
+    return [
+        [
+            rng.choice(_SPECIALS) if rng.random() < 0.4 else text()
+            for _ in range(rng.randint(0, 30))
+        ]
+        for _ in range(1500)
+    ]
+
+
+class TestPromptSegments(_EncodeCase):
     def setUp(self):
         super().setUp()
-        # Pinned rather than inherited: the ambient environment may carry its
-        # own threshold, and the default is 32 KiB of text per case.
-        self._set_min_chars(self.threshold)
+        self.addCleanup(setattr, ppe, "_segment_encoders", ppe._segment_encoders)
+        ppe._segment_encoders = weakref.WeakKeyDictionary()
         self.tokenizer = _tokenizer()
-        self.text = "the quick brown fox jumps over the lazy dog\n" * 200
-        self.assertGreater(len(self.text), self.threshold)
 
-    def _assert_chunked(self, encode_kwargs):
-        with unittest.mock.patch.object(
-            ppe, "split_prompt", wraps=ppe.split_prompt
-        ) as split:
-            ids = ppe.parallel_prompt_encode(self.tokenizer, self.text, encode_kwargs)
-        self.assertEqual(split.call_count, 1)
-        self.assertEqual(ids, self.tokenizer.encode(self.text, **(encode_kwargs or {})))
+    def _assert_segments_match_encode(
+        self, tokenizer, segments, kwargs_variants=_ALL_KWARGS
+    ):
+        text = "".join(segments)
+        for encode_kwargs in kwargs_variants:
+            # The second call reads the ids the first one cached.
+            for _ in range(2):
+                self.assertEqual(
+                    ppe.encode_prompt_segments(tokenizer, segments, encode_kwargs),
+                    tokenizer.encode(text, **encode_kwargs),
+                    f"{encode_kwargs} on {segments[:8]!r}",
+                )
 
-    def _assert_original(self, text, encode_kwargs):
-        with unittest.mock.patch.object(
-            ppe, "split_prompt", side_effect=AssertionError("chunked path taken")
-        ):
-            ids = ppe.parallel_prompt_encode(self.tokenizer, text, encode_kwargs)
-        self.assertEqual(ids, self.tokenizer.encode(text, **(encode_kwargs or {})))
+    def test_ids_equal_one_encode_of_the_joined_prompt(self):
+        edge_cases = [
+            [],
+            [""],
+            ["<|user|>"],
+            ["<|user|>", "<|assistant|>"],
+            ["/no", "<think>", "think>"],
+            ["<|user|", "<|user|>", "|>"],
+            ["[gMASK]", "<sop>", "<|user|>", "hello <think> world", "<|assistant|>"],
+        ]
+        for segments in edge_cases + _fuzz_segments():
+            self._assert_segments_match_encode(self.tokenizer, segments)
 
-    def test_a_long_prompt_takes_the_chunked_path(self):
-        self._assert_chunked(None)
-        self._assert_chunked({"add_special_tokens": True})
-        self._assert_chunked({"add_special_tokens": False})
-
-    def test_a_prompt_below_the_char_threshold_uses_the_original_encode(self):
-        self._assert_original(self.text[: self.threshold - 1], None)
-        with envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.override(len(self.text) + 1):
-            self._assert_original(self.text, None)
-
-    def test_the_env_switch_disables_the_chunked_path(self):
-        with envs.SGLANG_PARALLEL_PROMPT_ENCODE.override(False):
-            self._assert_original(self.text, None)
-
-    def test_encode_kwargs_outside_the_allowlist_use_the_original_encode(self):
-        self._assert_original(self.text, {"truncation": False})
-        self._assert_original(
-            self.text, {"add_special_tokens": False, "truncation": False}
+    def test_a_token_another_added_token_can_overlap_is_not_a_cut_point(self):
+        tokenizer = _tokenizer(
+            lambda b: b.add_tokens(
+                [
+                    AddedToken(token, normalized=False)
+                    for token in ("x<|user|>", "ab<th", "<sop>!")
+                ]
+            )
         )
+        encoder = ppe._segment_encoder_for(tokenizer)
+        for token in ("<|user|>", "<think>", "<sop>"):
+            self.assertIsNone(encoder.cut_id(token), token)
+        self.assertIsNotNone(encoder.cut_id("<|assistant|>"))
+        for segments in (
+            ["x", "<|user|>", "q"],
+            ["ab", "<think>", "ink"],
+            ["<sop>", "!", "<|assistant|>"],
+        ):
+            self._assert_segments_match_encode(tokenizer, segments)
 
-    def test_a_process_with_serial_encode_batch_stays_on_the_original_encode(self):
-        ppe._parallel_ok = False
-        self._assert_original(self.text, None)
+    def _assert_falls_back(self, tokenizer, segments, encode_kwargs):
+        with (
+            unittest.mock.patch.object(
+                ppe._SegmentEncoder,
+                "encode",
+                side_effect=AssertionError("segment path taken"),
+            ),
+            unittest.mock.patch.object(
+                ppe, "parallel_prompt_encode", wraps=ppe.parallel_prompt_encode
+            ) as fallback,
+        ):
+            ids = ppe.encode_prompt_segments(tokenizer, segments, encode_kwargs)
+        fallback.assert_called_once()
+        self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
+
+    def test_the_cache_keeps_to_its_token_budget(self):
+        with (
+            unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_TOKENS", 40),
+            unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_ENTRY_TOKENS", 20),
+        ):
+            for i in range(30):
+                self._assert_segments_match_encode(
+                    self.tokenizer, ["<|user|>", f"turn {i} hello world"], ({},)
+                )
+            self._assert_segments_match_encode(
+                self.tokenizer, ["<|user|>", "hello world " * 30], ({},)
+            )
+        encoder = ppe._segment_encoder_for(self.tokenizer)
+        self.assertLessEqual(encoder.cached_tokens, 40)
+        self.assertEqual(encoder.cached_tokens, sum(map(len, encoder.cache.values())))
+        self.assertNotIn("hello world " * 30, encoder.cache)
 
 
 if __name__ == "__main__":

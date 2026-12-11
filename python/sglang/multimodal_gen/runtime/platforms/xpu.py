@@ -22,7 +22,6 @@ class XpuPlatform(Platform):
     device_name: str = "xpu"
     device_type: str = "xpu"
     dispatch_key: str = "XPU"
-    device_control_env_var: str = "ZE_AFFINITY_MASK"
 
     @classmethod
     def get_local_torch_device(cls) -> torch.device:
@@ -50,17 +49,6 @@ class XpuPlatform(Platform):
         """Get total memory of the Intel XPU device in bytes."""
         props = torch.xpu.get_device_properties(device_id)
         return props.total_memory
-
-    @classmethod
-    def is_async_output_supported(cls, enforce_eager: bool | None) -> bool:
-        """Check if async output is supported on Intel XPU."""
-        if enforce_eager:
-            logger.warning(
-                "To see benefits of async output processing, disable enforce-eager. "
-                "Since enforce-eager is enabled, async output processor cannot be used"
-            )
-            return False
-        return True
 
     @classmethod
     def get_current_memory_usage(
@@ -98,9 +86,18 @@ class XpuPlatform(Platform):
         if empty_cache:
             torch.xpu.empty_cache()
 
-        used_memory = torch.xpu.memory_allocated(device_id)
-        total_gpu_memory = torch.xpu.get_device_properties(device_id).total_memory
-        free_gpu_memory = total_gpu_memory - used_memory
+        total_memory = int(torch.xpu.get_device_properties(device_id).total_memory)
+        used_memory = int(torch.xpu.memory_allocated(device_id))
+        process_free = max(0, total_memory - used_memory)
+        try:
+            device_free, _ = torch.xpu.mem_get_info(device_id)
+            free_gpu_memory = min(int(device_free), process_free)
+        except (RuntimeError, AttributeError):
+            logger.warning(
+                "torch.xpu.mem_get_info() failed; falling back to "
+                "get_device_properties().total_memory - memory_allocated()."
+            )
+            free_gpu_memory = process_free
 
         if distributed:
             import torch.distributed as dist

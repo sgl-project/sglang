@@ -11,7 +11,11 @@ from typing import Optional, Tuple
 import msgspec
 import torch
 
-from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
+from sglang.srt.layers.attention.qsa.kernel import (
+    gather_qsa_compressed_keys,
+    qsa_fast_topk,
+)
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 
 
 def build_qsa_row_ranges(
@@ -91,14 +95,12 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     extend_rope_matrix: Optional[torch.Tensor] = None
     graph_ring_group_locs: Optional[torch.Tensor] = None
     defer_block_expansion: bool = False
-    # Scheduler lengths for the breakable prefill indexer.
+    # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
-
-    def get_token_slot_table(self) -> torch.Tensor:
-        return self.token_slot_table
 
     def get_seqlens_expanded(self) -> torch.Tensor:
         return self.get_seqlens_int32().index_select(
@@ -124,6 +126,21 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
             raise ValueError("QSA top-k transform requires row_starts and row_ends")
         return qsa_fast_topk(logits, row_starts, row_ends, topk=self.block_topk)
 
+    def prefill_max_row_keys(self, host_sequence_lengths=None) -> Optional[int]:
+        """Longest request's compressed-block count, from host lengths: the width
+        of request-relative prefill logits. Uses the prefill length tuple when set,
+        else ``host_sequence_lengths`` (the scheduler's ``seq_lens_cpu``; padding
+        entries only raise the bound). None when neither exists: reading the
+        device lengths would sync the host."""
+        lengths = self.prefill_sequence_lengths_cpu
+        if lengths is None:
+            lengths = host_sequence_lengths
+        if lengths is None or len(lengths) == 0:
+            return None
+        if isinstance(lengths, torch.Tensor):
+            return int(lengths.max()) // self.compress_ratio
+        return max(int(length) for length in lengths) // self.compress_ratio
+
     def get_prefill_mqa_inputs(
         self,
         layer_id: int,
@@ -139,31 +156,11 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         pool = self.token_to_kv_pool
         ratio = self.compress_ratio
         compressed_buffer = pool.get_qsa_compressed_k_buffer(layer_id)
-        parts = []
         sequence_lengths = self.sequence_lengths.to(torch.int32)
         sequence_lengths_list = self.prefill_sequence_lengths_cpu
         if sequence_lengths_list is None:
             sequence_lengths_list = sequence_lengths.tolist()
-        for sequence_id in range(len(sequence_lengths_list)):
-            complete_blocks = int(sequence_lengths_list[sequence_id]) // ratio
-            if complete_blocks == 0:
-                continue
-            # compressed slot = first raw slot // ratio; the allocator is page-aligned,
-            # so each group is contiguous in one page (see QSATokenToKVPool).
-            compressed_locs = (
-                self.token_slot_table[
-                    sequence_id, : complete_blocks * ratio : ratio
-                ].long()
-                // ratio
-            )
-            parts.append(compressed_buffer.index_select(0, compressed_locs))
-        compressed_keys = (
-            torch.cat(parts, dim=0)
-            if parts
-            else compressed_buffer.new_empty(
-                (0, pool.qsa_index_kv_heads, pool.qsa_index_head_dim)
-            )
-        )
+        complete_blocks = [int(length) // ratio for length in sequence_lengths_list]
         if query_sequence_ids is None:
             query_sequence_ids = self.token_to_batch_idx
         num_valid_tokens = query_sequence_ids.numel()
@@ -173,11 +170,19 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
                 f"positions={positions.numel()}, mapping={num_valid_tokens}"
             )
         positions = positions[:num_valid_tokens]
-        row_starts, row_ends, _ = build_qsa_row_ranges(
+        row_starts, row_ends, compressed_cu_seqlens = build_qsa_row_ranges(
             sequence_lengths,
             positions.to(sequence_lengths.device),
             query_sequence_ids.to(sequence_lengths.device),
             self.compress_ratio,
+        )
+        compressed_keys = gather_qsa_compressed_keys(
+            compressed_buffer,
+            self.token_slot_table,
+            compressed_cu_seqlens,
+            sum(complete_blocks),
+            max(complete_blocks, default=0),
+            ratio,
         )
         return compressed_keys, row_starts, row_ends, sequence_lengths
 
@@ -241,19 +246,20 @@ def build_pending_ring_slots(
     sequence_lengths: torch.Tensor,
     logical_positions: torch.Tensor,
     compress_ratio: int,
+    ring_size: int,
     is_extend: bool,
 ) -> torch.Tensor:
-    """Pending-ring slot ``req_pool_idx * ratio + position % ratio`` per token.
-    On extend, tokens before the pending tail dump into rows [0, ratio),
+    """Pending-ring slot ``req_pool_idx * ring_size + position % ring_size`` per token.
+    On extend, tokens before the pending tail dump into rows [0, ring_size),
     which no request owns (request slot 0 is never allocated); CUDA-graph safe."""
     rows = token_to_batch_idx.long()[: logical_positions.numel()]
     requests = req_pool_indices.long()[rows]
     positions = logical_positions.long()
-    slots = requests * compress_ratio + positions % compress_ratio
+    slots = requests * ring_size + positions % ring_size
     if is_extend:
         lengths = sequence_lengths.long()[rows]
         pending = positions >= (lengths // compress_ratio) * compress_ratio
-        slots = torch.where(pending, slots, positions % compress_ratio)
+        slots = torch.where(pending, slots, positions % ring_size)
     return slots
 
 
@@ -263,6 +269,7 @@ def build_group_ring_slots(
     group_end_positions: torch.Tensor,
     sequence_ids: torch.Tensor,
     compress_ratio: int,
+    ring_size: int,
 ) -> torch.Tensor:
     """Ring slots of a planned group's members, oldest first."""
     requests = req_pool_indices.long()[sequence_ids]
@@ -274,7 +281,7 @@ def build_group_ring_slots(
         dtype=torch.long,
     )
     positions = (group_end_positions[:, None] - offsets[None, :]).clamp_min(0)
-    return requests[:, None] * compress_ratio + positions % compress_ratio
+    return requests[:, None] * ring_size + positions % ring_size
 
 
 def build_rope_position_matrix(

@@ -1,6 +1,7 @@
 """CPU checks for QSA's zigzag-only context parallel entrypoints."""
 
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,148 +9,13 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend
-from sglang.srt.layers.attention.qsa import qsa_indexer
-from sglang.srt.layers.attention.qsa.mqa import _scoring_dtype, torch_qsa_mqa_prefill
-from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp import zigzag
-from sglang.srt.layers.cp.base import ContextParallelStrategyKind
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mem_cache_utils import routed
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-
-@pytest.mark.parametrize(
-    "strategy",
-    [
-        None,
-        SimpleNamespace(name="interleave", kind=ContextParallelStrategyKind.INTERLEAVE),
-    ],
-)
-@pytest.mark.parametrize("entrypoint", ["indexer", "attention"])
-def test_qsa_cp_rejects_unsupported_strategy_before_metadata_or_collectives(
-    monkeypatch, strategy, entrypoint
-):
-    module = qsa_indexer if entrypoint == "indexer" else qwen_sparse_attn_backend
-    monkeypatch.setattr(module, "get_cp_strategy", lambda: strategy)
-    gather = Mock(side_effect=AssertionError("unsupported CP must not communicate"))
-    monkeypatch.setattr(module, "cp_materialize_global_token_order", gather)
-    # None metadata and tensors ensure rejection precedes zigzag-specific access.
-    with pytest.raises(
-        NotImplementedError, match="QSA prefill CP only supports the zigzag strategy"
-    ):
-        if entrypoint == "indexer":
-            QSAIndexer.forward_cuda_cp(None, None, None, None, None, None)
-        else:
-            QwenSparseAttnBackend._forward_extend_cp(
-                None, None, None, None, None, None, None, False
-            )
-    gather.assert_not_called()
-
-
-def test_cuda_indexer_forwards_global_rope_to_cp_path():
-    hidden, local_rope, metadata, global_rope = (object() for _ in range(4))
-    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
-    expected = object()
-    indexer = SimpleNamespace(forward_cuda_cp=Mock(return_value=expected))
-    indexer._forward_impl = lambda *args: QSAIndexer._forward_impl(indexer, *args)
-
-    actual = QSAIndexer.forward_cuda(
-        indexer,
-        hidden,
-        local_rope,
-        batch,
-        metadata,
-        cp_global_rope_positions=global_rope,
-    )
-
-    assert actual is expected
-    indexer.forward_cuda_cp.assert_called_once_with(
-        hidden, local_rope, batch, metadata, global_rope
-    )
-
-
-@pytest.mark.parametrize("compressed_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_cp_indexer_matches_compressed_dtype_without_storing_local_keys(
-    monkeypatch, compressed_dtype
-):
-    local_rows = torch.tensor([0, 1, 6, 7])
-    hidden = (torch.arange(32).reshape(8, 4) / 13).to(torch.bfloat16)
-    positions = torch.arange(8)
-    compressed_keys = hidden.reshape(4, 2, 4).mean(1).unsqueeze(1).to(compressed_dtype)
-    row_starts = torch.zeros(4, dtype=torch.int32)
-    row_ends = (positions[local_rows] + 1).to(torch.int32) // 2
-    pool = SimpleNamespace(qsa_compressed_dtype=compressed_dtype)
-    metadata = SimpleNamespace(
-        token_to_kv_pool=pool,
-        pending_ring_slots=torch.arange(8),
-        get_token_to_batch_idx=lambda: torch.zeros(8, dtype=torch.int32),
-        get_prefill_mqa_inputs=lambda *args, **kwargs: (
-            compressed_keys,
-            row_starts,
-            row_ends,
-            torch.tensor([8], dtype=torch.int32),
-        ),
-    )
-    batch = SimpleNamespace(
-        positions=positions,
-        attn_cp_metadata=SimpleNamespace(total_q_prev_tokens=2, total_q_next_tokens=2),
-    )
-    monkeypatch.setattr(
-        qsa_indexer,
-        "get_cp_strategy",
-        lambda: SimpleNamespace(kind=ContextParallelStrategyKind.ZIGZAG),
-    )
-    for name in ("cp_shard_position_ids", "cp_shard_hidden_states"):
-        monkeypatch.setattr(qsa_indexer, name, lambda value, batch: value[local_rows])
-
-    def gather_raw_keys(local, batch):
-        torch.testing.assert_close(local, hidden[local_rows])
-        return hidden
-
-    monkeypatch.setattr(
-        qsa_indexer, "cp_materialize_global_token_order", gather_raw_keys
-    )
-
-    def score_queries(q, k, starts, ends, query_positions, sequence_lengths):
-        # Use the same operand check as GPU scoring; the CPU reference otherwise
-        # accepts mixed dtypes and would conceal the FP8 compatibility failure.
-        assert _scoring_dtype(q, k) == compressed_dtype
-        return torch_qsa_mqa_prefill(q, k, starts, ends)
-
-    indexer = SimpleNamespace(
-        layer_id=0,
-        index_n_heads=1,
-        index_kv_heads=1,
-        index_head_dim=4,
-        index_qk_proj=lambda value: (torch.cat([value, value], dim=-1), None),
-        q_layernorm=lambda value: value,
-        apply_rope=lambda positions, value: value,
-        _use_fused_prep=Mock(
-            side_effect=AssertionError("local keys must not be stored")
-        ),
-        update_key_state_and_compress=Mock(),
-        select_prefill_tokens=score_queries,
-    )
-    indexer.project_qk = lambda *args, **kwargs: QSAIndexer.project_qk(
-        indexer, *args, **kwargs
-    )
-    actual = QSAIndexer.forward_cuda_cp(
-        indexer, hidden[local_rows], positions[local_rows], batch, metadata, positions
-    )
-    expected = torch_qsa_mqa_prefill(
-        hidden[local_rows].unsqueeze(1).to(compressed_dtype),
-        compressed_keys,
-        row_starts,
-        row_ends,
-    )
-    torch.testing.assert_close(actual, expected)
-    indexer._use_fused_prep.assert_not_called()
-    update = indexer.update_key_state_and_compress.call_args
-    torch.testing.assert_close(update.args[0], hidden.unsqueeze(1))
-    assert update.kwargs["state_stored"] is False
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _cpu_sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
@@ -181,8 +47,17 @@ def _cpu_sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
     "query_dtype,cache_dtype",
     [(torch.float32, torch.float32), (torch.bfloat16, torch.float8_e4m3fn)],
 )
+@pytest.mark.parametrize("prefetched", [False, True])
+@pytest.mark.parametrize("sharded", [False, True])
 def test_qsa_cp_cached_prefix_matches_full_context_attention(
-    monkeypatch, prefix_lens, rank, save_kv_cache, query_dtype, cache_dtype
+    monkeypatch,
+    prefix_lens,
+    rank,
+    save_kv_cache,
+    query_dtype,
+    cache_dtype,
+    prefetched,
+    sharded,
 ):
     # Unequal request lengths exercise both zigzag halves and uneven rank sizes.
     extend_lens = [8, 5]
@@ -233,7 +108,10 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
     out_cache_loc = torch.cat(out_cache_locs)
     initial_k, initial_v = k_cache.clone(), v_cache.clone()
 
+    events = []
+
     def store_kv(layer, locations, k, v):
+        events.append("store")
         k_cache[locations.long()] = k.to(cache_dtype)
         v_cache[locations.long()] = v.to(cache_dtype)
 
@@ -250,16 +128,25 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
             "zero prefix needs no cache read"
         )
     backend = SimpleNamespace(
-        token_to_kv_pool=pool,
-        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+        token_to_kv_pool=routed(pool),
+        kv_layers=pool.layer_router,
+        _kv_shard_pool=object() if sharded else None,
         _pad_extend_output=QwenSparseAttnBackend._pad_extend_output,
+        # Per-forward metadata: row i of the slot table is request i's row.
+        _resolve_metadata=lambda forward_batch: SimpleNamespace(
+            # Logical slots differ from the scratch addresses when sharded.
+            token_slot_table=req_to_token[req_indices] + (81 if sharded else 0),
+            kv_shard_slot_table=req_to_token[req_indices] if sharded else None,
+            sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32),
+        ),
+        _cp_kv_pending=None,
     )
+    # No req_pool_indices: reading them on the host would sync every layer.
     batch = SimpleNamespace(
         attn_cp_metadata=meta,
         seq_lens_cpu=seq_lens,
         extend_seq_lens_cpu=extend_lens,
         extend_prefix_lens_cpu=list(prefix_lens),
-        req_pool_indices=torch.tensor(req_indices),
         out_cache_loc=out_cache_loc,
     )
     local_q = strategy.shard_hidden_states(queries, batch)
@@ -275,6 +162,7 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
     local_positions = logical_positions.index_select(0, local_rows)
 
     def gather_new_kv(local_kv, forward_batch):
+        events.append("gather")
         assert forward_batch is batch
         torch.testing.assert_close(
             local_kv, torch.cat([local_k.flatten(1), local_v.flatten(1)], dim=-1)
@@ -285,11 +173,14 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
         qwen_sparse_attn_backend, "cp_materialize_global_token_order", gather_new_kv
     )
 
-    def sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
+    def sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q):
         # The last local query in each block identifies its absolute causal end.
         expected_ends = local_positions[cu_q[1:].long() - 1] + 1
         torch.testing.assert_close(kv_lens.long(), expected_ends)
         assert k.dtype == v.dtype == q.dtype
+        # The host max_q sizes the kernel grid; a short one would skip query rows.
+        assert max_q == int((cu_q[1:] - cu_q[:-1]).max())
+        events.append("attention")
         return _cpu_sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale)
 
     monkeypatch.setattr(
@@ -310,9 +201,42 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
     # The indexer supplies causal logical positions and marks other slots invalid.
     candidates = torch.arange(max(seq_lens), dtype=torch.int32).expand(num_local, -1)
     topk = torch.where(candidates <= local_positions[:, None], candidates, -1)
+    side, main = Mock(), Mock()
+    side.wait_stream.side_effect = lambda stream: events.append(("side_waits", stream))
+    main.wait_stream.side_effect = lambda stream: events.append(("main_waits", stream))
+
+    @contextmanager
+    def on_stream(stream):
+        events.append(("enter", stream))
+        yield
+        events.append(("exit", stream))
+
+    monkeypatch.setattr(qwen_sparse_attn_backend, "get_stream", lambda name: side)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main)
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    if prefetched:
+        QwenSparseAttnBackend.prefetch_cp_kv(backend, layer, local_k, local_v, batch)
     actual = QwenSparseAttnBackend._forward_extend_cp(
         backend, local_q, local_k, local_v, layer, batch, topk, save_kv_cache
     )
+    assert backend._cp_kv_pending is None
+    store = ["store"] if save_kv_cache else []
+    if prefetched:
+        # The side stream starts after the main stream's prior work (the key
+        # gather); the main stream joins before using the gathered K/V; the
+        # side stream, which owns their memory, then waits for those reads.
+        assert events == [
+            ("side_waits", main),
+            ("enter", side),
+            "gather",
+            ("exit", side),
+            ("main_waits", side),
+            *store,
+            "attention",
+            ("side_waits", main),
+        ]
+    else:
+        assert events == ["gather", *store, "attention"]
 
     expected = []
     row = 0

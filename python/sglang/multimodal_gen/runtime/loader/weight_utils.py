@@ -9,10 +9,12 @@ import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
+from functools import partial
 from pathlib import Path
 
 import filelock
 import torch
+from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import safe_open
 from torch.distributed.tensor import DTensor
 from tqdm.auto import tqdm
@@ -30,6 +32,9 @@ from sglang.multimodal_gen.runtime.loader.weight_readers import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_readers.runai_streamer import (
     HAS_RUNAI_MODEL_STREAMER,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    on_device_or_cpu,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -53,9 +58,9 @@ def checkpoint_weights_iterator(
         )
         return
     if os.path.isfile(model_path):
-        files = [model_path] if model_path.endswith((".bin", ".pt")) else []
+        files = [model_path] if model_path.endswith((".bin", ".pt", ".pth")) else []
     else:
-        for suffix in ("*.bin", "*.pt"):
+        for suffix in ("*.bin", "*.pt", "*.pth"):
             files = filter_files_not_needed_for_inference(
                 sorted(str(path) for path in Path(model_path).glob(suffix))
             )
@@ -113,12 +118,6 @@ if HAS_RUNAI_MODEL_STREAMER:
 temp_dir = tempfile.gettempdir()
 
 
-class DisabledTqdm(tqdm):
-    def __init__(self, *args, **kwargs):
-        kwargs["disable"] = True
-        super().__init__(*args, **kwargs)
-
-
 def get_lock(model_name_or_path: str | Path, cache_dir: str | None = None):
     lock_dir = cache_dir or temp_dir
     model_name_or_path = str(model_name_or_path)
@@ -168,7 +167,7 @@ def _scan_safetensors_files(
     hf_weights_files: list[str],
 ) -> tuple[list[str], dict[str, set[str]]]:
     """Validate headers and detect cross-file duplicate keys in one pass."""
-    corrupted_files: list[str] = []
+    unreadable_files: list[str] = []
     key_to_file: dict[str, str] = {}
     duplicate_files_by_key: dict[str, set[str]] = defaultdict(set)
 
@@ -183,14 +182,14 @@ def _scan_safetensors_files(
                         duplicate_files_by_key[name].update((previous_file, st_file))
         except Exception as e:
             logger.error(
-                "Corrupted safetensors file detected: %s - %s: %s",
+                "Failed to read safetensors file: %s - %s: %s",
                 st_file,
                 type(e).__name__,
                 str(e),
             )
-            corrupted_files.append(st_file)
+            unreadable_files.append(st_file)
 
-    return corrupted_files, duplicate_files_by_key
+    return unreadable_files, duplicate_files_by_key
 
 
 def _raise_if_duplicate_safetensors_keys(
@@ -216,6 +215,17 @@ def _raise_if_duplicate_safetensors_keys(
     )
 
 
+def load_safetensors_file(
+    path: str | os.PathLike[str], *, device: torch.device | str
+) -> dict[str, torch.Tensor]:
+    tensors, move_to = on_device_or_cpu(
+        partial(safetensors_load_file, str(path)), device=str(device)
+    )
+    if move_to is not None:
+        tensors = {name: tensor.to(move_to) for name, tensor in tensors.items()}
+    return tensors
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     to_cpu: bool = True,
@@ -234,9 +244,6 @@ def safetensors_weights_iterator(
         device = str(checkpoint_device)
     else:
         device = "cpu" if to_cpu else str(get_local_torch_device())
-    # The caller may still pass the old boolean; map it onto a backend name so
-    # there is one place that decides, and it is the place that knows which
-    # backends can skip keys.
     requested = None
     if use_runai_model_streamer is not None:
         requested = (
@@ -257,36 +264,14 @@ def safetensors_weights_iterator(
         requested=requested, needs_key_filter=key_filter is not None
     )
 
-    # Validate files before loading
-    corrupted_files, duplicate_files_by_key = _scan_safetensors_files(hf_weights_files)
-
-    if corrupted_files:
-        # Delete corrupted files (both symlink and blob if applicable)
-        for file_path in corrupted_files:
-            try:
-                if os.path.islink(file_path):
-                    blob_path = os.path.realpath(file_path)
-                    os.remove(file_path)
-                    logger.info(
-                        "Removed corrupted symlink: %s", os.path.basename(file_path)
-                    )
-                    if os.path.exists(blob_path):
-                        os.remove(blob_path)
-                        logger.info(
-                            "Removed corrupted blob: %s", os.path.basename(blob_path)
-                        )
-                elif os.path.isfile(file_path):
-                    os.remove(file_path)
-                    logger.info(
-                        "Removed corrupted file: %s", os.path.basename(file_path)
-                    )
-            except Exception as e:
-                logger.warning("Failed to remove corrupted file %s: %s", file_path, e)
-
+    # validation must not modify checkpoints or shared cache blobs
+    unreadable_files, duplicate_files_by_key = _scan_safetensors_files(hf_weights_files)
+    if unreadable_files:
         raise RuntimeError(
-            f"Found {len(corrupted_files)} corrupted safetensors file(s). "
-            f"Files have been removed: {[os.path.basename(f) for f in corrupted_files]}. "
-            "Please retry - the files will be re-downloaded automatically."
+            f"Cannot read {len(unreadable_files)} safetensors file(s): "
+            f"{[os.path.basename(f) for f in unreadable_files]}. "
+            "Files were not modified. Check permissions and checkpoint integrity; "
+            "repair or re-download the checkpoint if needed."
         )
 
     _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
@@ -301,24 +286,22 @@ def safetensors_weights_iterator(
     )
 
 
-def _load_pt_file(bin_file: str, device: str) -> dict:
-    """Load a PyTorch checkpoint file, handling legacy tar format.
+def mmap_safetensors_to_device(
+    files: list[str],
+    device: torch.device,
+    *,
+    key_filter: Callable[[str], bool] | None = None,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Upload one CPU mapping at a time; the caller can adopt its device storage."""
+    for name, tensor in safetensors_weights_iterator(
+        files, to_cpu=True, key_filter=key_filter
+    ):
+        yield name, tensor.to(device)
 
-    PyTorch 2.6 changed the default of weights_only from False to True.
-    Legacy tar format files cannot be loaded with weights_only=True.
-    This function tries weights_only=True first, then falls back to False
-    for legacy tar format files from trusted sources (HuggingFace Hub).
-    """
-    try:
-        return torch.load(bin_file, map_location=device, weights_only=True)
-    except RuntimeError as e:
-        if "legacy .tar format" in str(e):
-            logger.warning(
-                "Loading %s with weights_only=False (legacy tar format)",
-                os.path.basename(bin_file),
-            )
-            return torch.load(bin_file, map_location=device, weights_only=False)
-        raise
+
+def _load_pt_file(bin_file: str, device: str) -> dict:
+    """Load a PyTorch checkpoint file with weights_only=True (no pickle execution)."""
+    return torch.load(bin_file, map_location=device, weights_only=True)
 
 
 def pt_weights_iterator(

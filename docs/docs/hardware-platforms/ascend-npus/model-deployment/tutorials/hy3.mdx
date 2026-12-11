@@ -13,15 +13,15 @@ parameters, developed by the Tencent Hy Team. It features 192 experts with top-8
 outperforms similar-size models and rivals flagship open-source models with 2–5× the parameters, with notable
 improvements in agentic workflows, long-context tasks, and production reliability.
 
-This document demonstrates the deployment of Hy3 on Ascend NPUs using SGLang, including single-node (Ascend A3 Series) and
-multi-node (Ascend A2 Series) PD mixed mode and speculative decoding.
+This document demonstrates the deployment of Hy3 on Ascend NPUs using SGLang, including single-node deployment and
+speculative decoding.
 
 ## Supported features
 
 | Feature                  | Example usage                                                                                                                          |
 |--------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
 | Tensor Parallelism       | `--tp-size 16`                                                                                                                         |
-| NPU Graph                | enabled by default; disable with `--disable-cuda-graph`;<br/>control range via `--cuda-graph-bs-decode`; e.g. `--cuda-graph-bs-decode 4 8 16 20 24 28 32 36 40` |
+| NPU Graph                | enabled by default; disable with `--disable-decode-cuda-graph --disable-prefill-cuda-graph`;<br/>control range via `--cuda-graph-bs-decode`; e.g. `--cuda-graph-bs-decode 4 8 16 20 24 28 32 36 40` |
 | Speculative Decoding     | `--speculative-algorithm EAGLE \`<br/>`--speculative-num-steps 2 \`<br/>`--speculative-eagle-topk 1 \`<br/>`--speculative-num-draft-tokens 3` |
 | Overlap Schedule         | `export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`                                                                                           |
 | Reasoning Mode           | `extra_body={"chat_template_kwargs": {"reasoning_effort": "high"}}` — deep chain-of-thought;<br/>`"reasoning_effort": "low"` — short thinking chain;<br/>`"reasoning_effort": "no_think"` — direct response, no thinking |
@@ -30,7 +30,7 @@ multi-node (Ascend A2 Series) PD mixed mode and speculative decoding.
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-descriptions).
+[Parameter Reference](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#parameter-reference).
 </Note>
 
 For feature compatibility and conflict information between features,
@@ -60,12 +60,12 @@ Hy3 has 295B total parameters. If you need to download model weights, check the 
 
 <Tip>
 The BF16 variant (597.60GB) can be deployed on 16 × 64GB of device memory (`--tp-size 16`), which corresponds to one full
-Ascend A3 Series node (8 cards × 2 dies) or two Ascend A2 Series nodes (8 cards × 1 die each).
+A3 Series node (8 cards × 2 dies).
 </Tip>
 
 It is recommended to download the model weights to a shared directory accessible from within the container.
 
-For the hardware specifications (memory per die, dies per card, and the difference between A2 Series and A3 Series),
+For the hardware specifications (memory per die and dies per card),
 see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 
 ## Installation
@@ -78,80 +78,44 @@ The dependencies required for the NPU runtime environment have been integrated i
 online platform. You can directly pull it.
 
 <Note>
-Both **stable releases** and **daily builds** are available. The following command is based on the stable release tag.
+Both **stable releases** and **daily builds** are available.
 For details, see
 [Docker image versions](/docs/hardware-platforms/ascend-npus/faq#8-docker-image-versions-stable-release-vs-daily-build).
 </Note>
 
-<Tabs>
-  <Tab title="Ascend A3 Series">
+The command requires
+[Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
+on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
 ```bash Command
-docker pull quay.io/ascend/sglang:cann9.0.0-a3-v0.5.16
+# ============================================================
+# Before running, update the following variables or use default values:
+#   NAME: container name
+# ============================================================
 
-docker run -itd --shm-size=64g --name ${NAME} \
+NAME=sglang-hy3
+
+# pull image
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+# create container
+docker run -itd --shm-size=64g --name "$NAME" \
 --privileged=true --net=host \
--v /var/queue_schedule:/var/queue_schedule \
+-e ASCEND_VISIBLE_DEVICES=0-15 \
 -v /etc/ascend_install.info:/etc/ascend_install.info \
 -v /usr/local/sbin:/usr/local/sbin \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
---device=/dev/davinci0:/dev/davinci0  \
---device=/dev/davinci1:/dev/davinci1  \
---device=/dev/davinci2:/dev/davinci2  \
---device=/dev/davinci3:/dev/davinci3  \
---device=/dev/davinci4:/dev/davinci4  \
---device=/dev/davinci5:/dev/davinci5  \
---device=/dev/davinci6:/dev/davinci6  \
---device=/dev/davinci7:/dev/davinci7  \
---device=/dev/davinci8:/dev/davinci8  \
---device=/dev/davinci9:/dev/davinci9  \
---device=/dev/davinci10:/dev/davinci10  \
---device=/dev/davinci11:/dev/davinci11  \
---device=/dev/davinci12:/dev/davinci12  \
---device=/dev/davinci13:/dev/davinci13  \
---device=/dev/davinci14:/dev/davinci14  \
---device=/dev/davinci15:/dev/davinci15  \
---device=/dev/davinci_manager:/dev/davinci_manager \
---device=/dev/hisi_hdc:/dev/hisi_hdc \
 --entrypoint=bash \
-quay.io/ascend/sglang:cann9.0.0-a3-v0.5.16
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+# enter container
+docker exec -it "$NAME" bash
 ```
-
-  </Tab>
-  <Tab title="Ascend A2 Series">
-
-```bash Command
-docker pull quay.io/ascend/sglang:cann9.0.0-910b-v0.5.16
-
-docker run -itd --shm-size=64g --name ${NAME} \
---privileged=true --net=host \
--v /var/queue_schedule:/var/queue_schedule \
--v /etc/ascend_install.info:/etc/ascend_install.info \
--v /usr/local/sbin:/usr/local/sbin \
--v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
--v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
---device=/dev/davinci0:/dev/davinci0  \
---device=/dev/davinci1:/dev/davinci1  \
---device=/dev/davinci2:/dev/davinci2  \
---device=/dev/davinci3:/dev/davinci3  \
---device=/dev/davinci4:/dev/davinci4  \
---device=/dev/davinci5:/dev/davinci5  \
---device=/dev/davinci6:/dev/davinci6  \
---device=/dev/davinci7:/dev/davinci7  \
---device=/dev/davinci_manager:/dev/davinci_manager \
---device=/dev/hisi_hdc:/dev/hisi_hdc \
---entrypoint=bash \
-quay.io/ascend/sglang:cann9.0.0-910b-v0.5.16
-```
-
-  </Tab>
-</Tabs>
 
 <Tip>
 - If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
   container, for example: `-v /path/to/models:/models`.
-- Replace `${NAME}` with your own container name or remove `--name` to use default name.
 - `--shm-size=64g` is recommended for 16-NPU deployments with large batch sizes.
 </Tip>
 
@@ -160,12 +124,24 @@ quay.io/ascend/sglang:cann9.0.0-910b-v0.5.16
 ### Single-node online deployment
 
 Single-node deployment completes both prefill and decode within the same node (PD mixed mode). Hy3 with 295B
-parameters requires all 16 logical NPUs on an Ascend A3 Series server (8 physical NPUs × 2 logical cores each, 64 GB HBM
+parameters requires all 16 logical NPUs on an A3 Series server (8 physical NPUs × 2 logical cores each, 64 GB HBM
 per logical NPU).
 
-Set the following environment variables before launching the server:
+Run the following script inside the container:
+
+<Note>
+The script keeps the 40-request limits and captures decode graphs up to batch size 40. If the server reports an
+out-of-memory error during graph capture (for example, an `HcclAllreduce` allocation failure at `bs=40`), apply the
+workaround in the [FAQ](#out-of-memory-error-during-graph-capture): cap
+`--prefill-max-requests` and `--max-running-requests` at 20 and set `--cuda-graph-bs-decode 4 8 16 20`.
+</Note>
 
 ```bash
+# ============================================================
+# Before running, update the following variable:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
 # Performance tuning
 export SGLANG_SET_CPU_AFFINITY=1
 echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
@@ -187,11 +163,7 @@ export GLOO_SOCKET_IFNAME=lo
 # SGLang settings
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-```
 
-Launch the server:
-
-```bash
 MODEL_PATH="/path/to/Hy3"
 
 python3 -m sglang.launch_server \
@@ -215,140 +187,98 @@ python3 -m sglang.launch_server \
     --speculative-num-draft-tokens 3
 ```
 
-### Multi-node PD mixed deployment on Ascend A2 Series
-
-Each Ascend A2 Series node provides 8 NPUs (64 GB HBM per NPU). Hy3 requires all 16 logical NPUs across
-**2 × Ascend A2 Series** nodes in PD mixed mode (prefill and decode are colocated on the same 2-node cluster).
-
-On each node, set the following environment variables before launching the server:
-
-```bash
-# ============================================================
-# Before running, update the following variables:
-#   HCCL_SOCKET_IFNAME: network interface name for HCCL (use `ifconfig` to find)
-#   GLOO_SOCKET_IFNAME: network interface name for Gloo
-# ============================================================
-
-# Performance tuning
-export SGLANG_SET_CPU_AFFINITY=1
-echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-sysctl -w vm.swappiness=0
-sysctl -w kernel.numa_balancing=0
-
-# CANN environment (adjust paths to match your installation)
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
-
-# Ascend NPU settings
-export ASCEND_USE_FIA=1
-export STREAMS_PER_DEVICE=32
-export HCCL_BUFFSIZE=3000
-export HCCL_OP_EXPANSION_MODE=AIV
-export HCCL_SOCKET_IFNAME=<network-interface>
-export GLOO_SOCKET_IFNAME=<network-interface>
-
-# SGLang settings
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-```
-
-Launch the server on both nodes by running the same script on each node. `NODE_IPS[0]` is the master node and must be
-reachable from the other node:
-
-```bash
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory (shared)
-#   NODE_IPS: IP addresses of the two nodes, e.g. ('10.0.0.1' '10.0.0.2')
-# ============================================================
-
-MODEL_PATH="/path/to/Hy3"
-NODE_IPS=('<node1-ip>' '<node2-ip>')
-
-for i in "${!NODE_IPS[@]}"; do
-    if [[ "$(hostname -I | awk '{print $1}')" == "${NODE_IPS[$i]}" ]]; then
-        python3 -m sglang.launch_server \
-            --model-path ${MODEL_PATH} \
-            --attention-backend ascend \
-            --reasoning-parser auto \
-            --tool-call-parser auto \
-            --device npu \
-            --tp-size 16 \
-            --nnodes 2 \
-            --dist-init-addr ${NODE_IPS[0]}:5000 \
-            --node-rank $i \
-            --host 0.0.0.0 \
-            --port 9999 \
-            --mem-fraction-static 0.84 \
-            --dtype bfloat16 \
-            --base-gpu-id 0 \
-            --prefill-max-requests 40 \
-            --max-running-requests 40 \
-            --cuda-graph-bs-decode 4 8 16 20 24 28 32 36 40 \
-            --speculative-algorithm EAGLE \
-            --speculative-num-steps 2 \
-            --speculative-eagle-topk 1 \
-            --speculative-num-draft-tokens 3
-        break
-    fi
-done
-```
-
-<Tip>
-- `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` must be set to the cluster network interface on both nodes. Do **not** use
-  `lo` for multi-node deployments.
-- Model weights must be accessible from both nodes, e.g. mounted from a shared directory.
-- Send requests only to the master node (`NODE_IPS[0]:9999`), not to the worker node.
-</Tip>
-
 ## Functional verification
 
-After the service is started, you can invoke the model by sending a prompt:
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model:
 
 ```shell
-# ============================================================
-# Before running, update the following variables:
-#   HOST: the server host address (e.g., localhost)
-#   PORT: the server port number (e.g., 9999)
-# ============================================================
-
-curl http://${HOST}:${PORT}/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "Hy3",
-        "messages": [{"role": "user", "content": "What is the capital of France?"}],
-        "max_tokens": 64,
-        "temperature": 0.9,
-        "extra_body": {"chat_template_kwargs": {"reasoning_effort": "no_think"}}
-    }'
+curl http://127.0.0.1:9999/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
 ```
 
-Expected result: an HTTP 200 response with `"Paris"` in the content field.
+Expected result: an HTTP 200 response with the generated text containing "Paris".
 
-To enable chain-of-thought reasoning for math or coding tasks, set `reasoning_effort` to `"high"`:
+For a direct response without a thinking chain, set `reasoning_effort` to `"no_think"` in `chat_template_kwargs`:
 
 ```shell
-curl http://${HOST}:${PORT}/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "Hy3",
-        "messages": [{"role": "user", "content": "Solve: if 3x + 7 = 22, what is x?"}],
-        "max_tokens": 8192,
-        "temperature": 0.9,
-        "extra_body": {"chat_template_kwargs": {"reasoning_effort": "high"}}
-    }'
+curl http://127.0.0.1:9999/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+    "max_tokens": 64,
+    "temperature": 0.9,
+    "chat_template_kwargs": {"reasoning_effort": "no_think"}
+  }'
+```
+
+To enable chain-of-thought reasoning for math or coding tasks, set `reasoning_effort` to `"high"` in
+`chat_template_kwargs`:
+
+```shell
+curl http://127.0.0.1:9999/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Solve: if 3x + 7 = 22, what is x?"}],
+    "max_tokens": 8192,
+    "temperature": 0.9,
+    "chat_template_kwargs": {"reasoning_effort": "high"}
+  }'
 ```
 
 The response will contain a `reasoning_content` field with the thinking process and a `content` field with the final
 answer.
 
-Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance), see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
+<Tip>
+The commands on this page assume the default service address `127.0.0.1:9999` from the launch command above. If you
+started the service with a different `--host` or `--port`, replace the address in these commands accordingly.
+</Tip>
+
+For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
 ## Accuracy evaluation
+
+A quick accuracy check on GSM8K with `sgl-eval`:
+
+```shell
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:9999/v1 \
+  --num-examples 10 --max-tokens 16384
+```
+
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command
+again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv)
+in the FAQ.
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
 ## Performance
+
+A quick performance benchmark with random input/output lengths:
+
+```shell
+python -m sglang.benchmark.serving \
+    --dataset-name random \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 9999 \
+    --max-concurrency 64 \
+    --num-prompts 64 \
+    --random-input-len 1000 \
+    --random-output-len 100 \
+    --random-range-ratio 1 \
+    --seed 1
+```
+
+<Note>
+`--backend sglang` targets `/generate`, so this measures raw text throughput without the chat template or reasoning parser. To benchmark the `/v1/chat/completions` path verified above, use `--backend sglang-oai-chat`.
+</Note>
 
 For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
@@ -356,9 +286,8 @@ For performance data and benchmark commands, see [Performance Testing on Ascend 
 
 ### Best practice configuration reference
 
-Hy3 has no standalone best practice page yet. The [Single-node online deployment](#single-node-online-deployment) and
-[Multi-node PD mixed deployment on Ascend A2 Series](#multi-node-pd-mixed-deployment-on-ascend-a2-series) sections above provide
-the ready-to-use scripts for the supported PD mixed cases.
+Hy3 has no standalone best practice page yet. The [Single-node online deployment](#single-node-online-deployment) section above provides
+the ready-to-use script for the supported PD mixed case.
 
 For the full catalog of optimization features and their parameter and compatibility details,
 see [Optimization on Ascend NPU](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning).
@@ -384,3 +313,27 @@ Use `no_think` for interactive or latency-sensitive applications to reduce outpu
 
 For common environment, installation, and general parameter issues, please refer to the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
 This section only covers model-specific issues.
+
+### Out-of-memory error during graph capture
+
+On an A3 Series node, each logical NPU has 64GB of HBM. With `--prefill-max-requests 40`, `--max-running-requests 40`,
+and decode graphs captured up to batch size 40, graph capture can exhaust the available memory at the largest batch
+size:
+
+```text
+Capture target verify NPU graph begin. backend=full, num_tokens_per_req=3, avail mem=6.14 GB
+Capturing batches (bs=40 avail_mem=5.73 GB):   0%| ...
+torch.OutOfMemoryError: ... current working operator name is HcclAllreduce.
+[PID: 4237] ... Resource_Error_Insufficient_Device_Memory(EL0019): Failed to allocate 6292504576 bytes device memory
+requested by the HCCL module.
+```
+
+In that case, cap both request limits and the decode-graph batch sizes at 20:
+
+```shell
+    --prefill-max-requests 20 \
+    --max-running-requests 20 \
+    --cuda-graph-bs-decode 4 8 16 20
+```
+
+Raise them again only after confirming the model still fits for your sequence lengths and concurrency.

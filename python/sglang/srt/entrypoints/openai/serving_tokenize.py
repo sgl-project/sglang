@@ -13,6 +13,9 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.hf_transformers.mistral_utils import (
+    uses_mistral_common_image_placeholders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +55,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
                 max_model_len = self.tokenizer_manager.model_config.context_len
 
             if request.messages is not None:
-                token_ids = self._tokenize_chat_request(request)
+                token_ids = await self._tokenize_chat_request(request)
                 tokens = token_ids
                 count = len(token_ids)
             elif isinstance(request.prompt, str):
@@ -89,7 +92,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
-    def _tokenize_chat_request(self, request: TokenizeRequest) -> List[int]:
+    async def _tokenize_chat_request(self, request: TokenizeRequest) -> List[int]:
         if self.chat_serving is None:
             raise ValueError("Chat template tokenization requires a template manager.")
 
@@ -97,13 +100,41 @@ class OpenAIServingTokenize(OpenAIServingBase):
         validation_error = self.chat_serving._validate_request(chat_request)
         if validation_error:
             raise ValueError(validation_error)
+        if chat_request._format_add_generation_prompt is not None:
+            if (
+                self.chat_serving.template_manager.chat_template_name is not None
+                or self.chat_serving.chat_encoding_spec is not None
+            ):
+                raise ValueError(
+                    "add_generation_prompt is supported only with a Jinja chat template."
+                )
+            if (
+                chat_request.continue_final_message
+                and not chat_request._format_add_generation_prompt
+            ):
+                raise ValueError(
+                    "continue_final_message needs add_generation_prompt to open the "
+                    "assistant turn."
+                )
 
+        self.chat_serving._prepare_reasoning_effort(chat_request)
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = self.chat_serving._process_messages(
             chat_request, is_multimodal
         )
 
         prompt_ids = processed_messages.prompt_ids
+        uses_image_placeholders = uses_mistral_common_image_placeholders(
+            uses_mistral_common=self.chat_serving._uses_mistral_common_tokenizer,
+            lossy_round_trip=self.chat_serving._prompt_text_round_trip_is_lossy,
+            image_data=processed_messages.image_data,
+            video_data=processed_messages.video_data,
+            audio_data=processed_messages.audio_data,
+        )
+        if uses_image_placeholders and isinstance(prompt_ids, list):
+            return await self._expand_image_placeholders(
+                prompt_ids, processed_messages.image_data
+            )
         if isinstance(prompt_ids, list) and (
             prompt_ids or not processed_messages.prompt
         ):
@@ -118,6 +149,21 @@ class OpenAIServingTokenize(OpenAIServingBase):
             )
 
         raise ValueError("Failed to render chat messages into token ids.")
+
+    async def _expand_image_placeholders(
+        self, prompt_ids: List[int], image_data
+    ) -> List[int]:
+        mm_processor = self.tokenizer_manager.mm_processor
+        if mm_processor is None:
+            raise ValueError(
+                "Image chat tokenization requires the multimodal processor."
+            )
+        mm_inputs = await mm_processor.process_mm_data_async(
+            image_data=image_data,
+            input_text=prompt_ids,
+            request_obj=None,
+        )
+        return mm_inputs.input_ids
 
 
 class OpenAIServingDetokenize(OpenAIServingBase):
@@ -149,6 +195,8 @@ class OpenAIServingDetokenize(OpenAIServingBase):
                     return self.create_error_response(
                         "Invalid input: 'tokens' must be a list of integers."
                     )
+                if (error := self._out_of_vocab_error(request.tokens)) is not None:
+                    return error
                 tokens_to_decode = [int(t) for t in request.tokens]
                 text = tokenizer.decode(
                     tokens_to_decode, skip_special_tokens=request.skip_special_tokens
@@ -165,6 +213,8 @@ class OpenAIServingDetokenize(OpenAIServingBase):
                         return self.create_error_response(
                             f"Invalid input: Sublist in 'tokens' must contain only integers. Found: {token_list}"
                         )
+                    if (error := self._out_of_vocab_error(token_list)) is not None:
+                        return error
                     decoded_text = tokenizer.decode(
                         [int(t) for t in token_list],
                         skip_special_tokens=request.skip_special_tokens,
@@ -192,3 +242,13 @@ class OpenAIServingDetokenize(OpenAIServingBase):
                 err_type="InternalServerError",
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
+
+    def _out_of_vocab_error(self, token_ids: List[int]) -> Optional[ErrorResponse]:
+        vocab_size = self.tokenizer_manager.model_config.vocab_size
+        for token_id in token_ids:
+            if token_id < 0 or token_id >= vocab_size:
+                return self.create_error_response(
+                    f"Invalid input: token id {token_id} is out of vocabulary; "
+                    f"valid range is [0, {vocab_size})."
+                )
+        return None

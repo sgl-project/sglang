@@ -28,22 +28,24 @@ from __future__ import annotations
 import logging
 from array import array
 from collections import deque
-from typing import TYPE_CHECKING, Optional
+from dataclasses import replace
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import msgspec
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HICACHE_WRITE_STAGING_POOL_FRACTION
+from sglang.srt.mem_cache.allocator.page_interleave import new_chain_rotation_base
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
-    EvictParams,
     InitLoadBackParams,
     InsertParams,
     InsertResult,
     MatchPrefixParams,
 )
+from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -51,9 +53,12 @@ from sglang.srt.mem_cache.hicache_storage import (
     SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
-from sglang.srt.mem_cache.unified_cache.cache_action import RebuildFullToSWAMapping
+from sglang.srt.mem_cache.storage_prefetch import (
+    StagedPrefetchPlan,
+    WindowLoadBackPlan,
+)
 from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
     ComponentType,
@@ -63,9 +68,11 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupState,
     NodeId,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
+from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
@@ -115,6 +122,8 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     intent); ``aux_xfers`` the staged transfers and riding sidecars; all are
     freed at the storage-write ack (host memory is never a cache tier).
     ``keys_by_pool`` are the keys the write stores, learned at the ack.
+    ``kv_event_metadata`` is captured at staging, while the node still
+    exists, for intents that make a page ready on a publishing shard.
     """
 
     intent: _UnifiedBackupIntent
@@ -123,6 +132,7 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     lock_params: DecLockRefParams
     occupied_units: int
     keys_by_pool: dict[PoolName, list[str]]
+    kv_event_metadata: Optional[dict] = None
 
 
 class _StagedPrefetch(msgspec.Struct):
@@ -141,15 +151,18 @@ class _StagedPrefetch(msgspec.Struct):
     aux_xfers: list[PoolTransfer]
     hash_values: list[str]
     operation_id: int
+    media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
     """A queued H2D load, registered after its prefix is inserted.
 
-    The full host bounce and redundant auxiliary device slots remain owned
-    here until the copy completes. ``load_transfers`` is the transfer list
-    submitted to H2D; ``aux_xfers`` retains the original staging owners and
-    ``load_contexts`` each component's part in the load.
+    The full host bounce, and any redundant device slots a component's load
+    context reports, remain owned here until the copy completes.
+    ``load_transfers`` is the transfer list submitted to H2D; ``aux_xfers``
+    retains the original staging owners and ``load_contexts`` each
+    component's part in the load.
     """
 
     request: CacheRequestHandle
@@ -164,6 +177,15 @@ class _OngoingBufferLoadBack(msgspec.Struct):
     load_contexts: list[BufferLoadBackContext]
 
 
+class _OwnershipCheck(msgspec.Struct):
+    """A load-back's slot-ownership comparison, run on the device and read
+    at the load-back's ack."""
+
+    mismatch: torch.Tensor
+    copied: torch.cuda.Event
+    violation: str
+
+
 class _AnchorLock(msgspec.Struct):
     """Pins a staged prefetch's FULL device anchor until consumption."""
 
@@ -176,6 +198,8 @@ def validate_buffer_only_stack(
     host_pool_group: HostPoolGroup,
     swa_component: Optional[SWAComponent],
     storage_prefetch_threshold: int = 256,
+    *,
+    further_window_components: Sequence[SWAComponent] = (),
 ) -> None:
     """Post-assembly buffer-mode fences.
 
@@ -202,50 +226,48 @@ def validate_buffer_only_stack(
                 f"pool={spec.pool_name}, host_slots={sidecar_size}, "
                 f"source={spec.indices_from_pool}, source_slots={source_size}."
             )
-    swa = swa_component
-    if swa is not None and swa._swa_kv_pool_host is None:
-        # Only reachable on SWA models with the unified_kv layout (SWA as
-        # a device-only ring): without a host pool the window can neither
-        # stage for writes nor fetch for load-backs.
-        raise ValueError(
-            "--hicache-host-memory-mode buffer_only on SWA models "
-            "requires an SWA host staging pool; the unified_kv layout "
-            "keeps SWA as a device-only ring."
-        )
-    if swa is not None and swa._swa_kv_pool_host is not None:
-        # Below two windows the pool cannot hold a staging write AND the
-        # loads-priority reserve (_aux_loads_margin floors at one
-        # window), so every window-carrying intent would be dropped as
-        # oversize and SWA storage coverage would silently be zero.
-        window_tokens = swa.full_window_pages * swa._swa_kv_pool_host.page_size
+    window_pools = []
+    for component in (swa_component, *further_window_components):
+        if component is None:
+            continue
+        pool = component._swa_kv_pool_host
+        if pool is None:
+            raise ValueError(
+                "--hicache-host-memory-mode buffer_only on SWA models "
+                "requires an SWA host staging pool; the unified_kv layout "
+                "keeps SWA as a device-only ring."
+            )
+        window_pools.append((pool, component.full_window_pages * pool.page_size))
+
+    for pool, window_tokens in window_pools:
+        # Every window needs a write bounce plus a loads-priority reserve.
+        # For a shared arena the reserve must hold all windows together.
         shared_domain = (
-            swa._swa_kv_pool_host.shared_allocation_domain
-            if isinstance(swa._swa_kv_pool_host, HostKVCache)
-            else None
+            pool.shared_allocation_domain if isinstance(pool, HostKVCache) else None
         )
         if shared_domain is not None:
-            full_host_pool = (
-                swa.cache.cache_controller.mem_pool_host.anchor_entry.host_pool
-            )
+            full_host_pool = host_pool_group.anchor_entry.host_pool
             min_full_tokens = _minimum_full_transfer_tokens(
                 full_host_pool, storage_prefetch_threshold
             )
-            one_transfer_bytes = (
-                window_tokens * swa._swa_kv_pool_host.size_per_token
-                + min_full_tokens * full_host_pool.size_per_token
-            )
-            one_transfer = [
-                (full_host_pool.pool_label, min_full_tokens),
-                (swa._swa_kv_pool_host.pool_label, window_tokens),
+            shared_pools = [
+                (host, tokens)
+                for host, tokens in [(full_host_pool, min_full_tokens), *window_pools]
+                if isinstance(host, HostKVCache)
+                and host.shared_allocation_domain is shared_domain
             ]
+            one_transfer_bytes = sum(
+                tokens * host.size_per_token for host, tokens in shared_pools
+            )
+            one_transfer = [(host.pool_label, tokens) for host, tokens in shared_pools]
             enough_capacity = shared_domain.can_fit_many_then(
                 one_transfer, one_transfer, empty=True
             )
             capacity = f"{shared_domain.capacity_bytes} shared bytes"
             requirement = f"{2 * one_transfer_bytes} shared bytes"
         else:
-            enough_capacity = swa._swa_kv_pool_host.size >= 2 * window_tokens
-            capacity = f"{swa._swa_kv_pool_host.size} SWA tokens"
+            enough_capacity = pool.size >= 2 * window_tokens
+            capacity = f"{pool.size} SWA tokens"
             requirement = f"{2 * window_tokens} SWA tokens"
         if not enough_capacity:
             raise ValueError(
@@ -275,22 +297,29 @@ class BufferModePipeline:
     def __init__(
         self,
         cache: UnifiedRadixCache,
-        swa_window_pages: int,
+        swa_component: Optional[SWAComponent],
         write_backlog_cap: int,
-        max_context_len: int = 0,
+        context_length: int = 0,
+        *,
+        further_window_components: Sequence[SWAComponent] = (),
     ):
         self._cache = cache
-        # SWA window size in KV pages when the SWA component stages through
-        # a host pool (0 = KV-only: no trailing window staged). Static after
-        # pool assembly.
-        self._swa_window_pages = swa_window_pages
+        self._swa_component = swa_component
+        # Window slots beyond the tree's first, each with its own host pool.
+        self._further_window_components = tuple(further_window_components)
+        self._swa_tail_only = envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.get()
         # Metadata-only pending-write backlog cap, measured in unique FULL
         # snapshot spans; beyond it new spans are dropped at admission.
         self.write_backlog_cap = write_backlog_cap
-        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 
         kvcache = cache.token_to_kv_pool_allocator.get_kvcache()
-        full_pool = kvcache.full_kv_pool if isinstance(kvcache, SWAKVPool) else kvcache
+        router = kvcache.layer_router
+        full_pool = (
+            router.view(IdSpaceKind.FULL)
+            if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
+            else kvcache
+        )
         # Clamp by admission headroom: pins must leave room for the largest
         # allowed request, else a queued hold can wedge admission permanently
         # (pool full, nothing retractable). No-headroom pools take no pins.
@@ -298,16 +327,16 @@ class BufferModePipeline:
             0,
             min(
                 int(envs.SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP.get() * full_pool.size),
-                full_pool.size - max_context_len,
+                full_pool.size - context_length,
             ),
         )
         if self.anchor_lock_cap_tokens == 0:
             logger.warning(
                 "BufferModePipeline anchor_lock_cap_tokens=0 (pool=%d, "
-                "max_context_len=%d): every prefetch launches with its splice "
+                "context_length=%d): every prefetch launches with its splice "
                 "base unpinned. Shrink --context-length or grow the KV pool.",
                 full_pool.size,
-                max_context_len,
+                context_length,
             )
         else:
             logger.info(
@@ -319,6 +348,9 @@ class BufferModePipeline:
     # Arbitrary: a deferral means the admission budget and the allocator disagree
     # about free slots, which waiting on decode rarely fixes.
     max_staged_admission_defers: int = 32
+    # Opt-in: a backup stores only the SWA window ending at its node, the one
+    # a prefetch ending there restores, instead of the node's every SWA page.
+    _swa_tail_only: bool = False
 
     def reset(self) -> None:
         # Load pipeline: hits awaiting a staging grant (park-and-retry),
@@ -328,10 +360,13 @@ class BufferModePipeline:
         self.pending_hit_allocs: deque = deque()
         self._staged_admission_defers: dict[CacheRequestHandle, int] = {}
         self._prefetch_prefix_ctx: dict[
-            CacheRequestHandle, tuple[list[int], Optional[str], Optional[str]]
+            CacheRequestHandle,
+            tuple[list[int], Optional[str], Optional[str], MediaPrefixIdentity],
         ] = {}
         self.staged_prefetches: dict[CacheRequestHandle, _StagedPrefetch] = {}
         self.ongoing_buffer_load_back: dict[int, _OngoingBufferLoadBack] = {}
+        # Device-side ownership checks of in-flight load-backs, by ack id.
+        self._ownership_checks: dict[int, _OwnershipCheck] = {}
         # FIFO intents (one per pool of a node) awaiting a D2H slot, and the
         # pools in flight per node (admission to storage ack).
         self.pending_write_queue: deque[_UnifiedBackupIntent] = deque()
@@ -351,6 +386,13 @@ class BufferModePipeline:
         self.anchor_locks: dict[CacheRequestHandle, _AnchorLock] = {}
         self.anchor_locked_tokens_ = 0
         self._anchor_lock_cap_skips = 0
+
+    def _swa_components(self):
+        return (
+            component
+            for component in (self._swa_component, *self._further_window_components)
+            if component is not None
+        )
 
     def _shared_host_domain(self):
         cc = self._cache.cache_controller
@@ -421,16 +463,16 @@ class BufferModePipeline:
     def _shared_load_reserve_requests(self) -> list[tuple[str, int]]:
         cc = self._cache.cache_controller
         anchor = cc.mem_pool_host.anchor_entry.host_pool
-        swa_entry = cc.mem_pool_host.entry_map.get(PoolName.SWA)
         min_full_tokens = _minimum_full_transfer_tokens(
             anchor, self._cache.prefetch_threshold
         )
         requests = [(anchor.pool_label, min_full_tokens)]
-        if swa_entry is not None and self._swa_window_pages:
+        for component in self._swa_components():
+            entry = cc.mem_pool_host.entry_map[component.pool_name]
             requests.append(
                 (
-                    swa_entry.host_pool.pool_label,
-                    self._swa_window_pages * swa_entry.host_pool.page_size,
+                    entry.host_pool.pool_label,
+                    component.full_window_pages * entry.host_pool.page_size,
                 )
             )
         return requests
@@ -447,6 +489,27 @@ class BufferModePipeline:
         here first; the pipeline pins the node only from D2H launch to ack."""
         return node_id in self.inflight_backup_pools
 
+    def order_parked_hits(
+        self, requests: Sequence[CacheRequestHandle]
+    ) -> CacheRequestHandle:
+        """Line the parked hits up in the order of ``requests``; a hit of none
+        of them goes first. Returns the request whose hit led the line: the
+        last drain could not commit it."""
+        head = self.pending_hit_allocs[0].handle
+        rank = {request: i for i, request in enumerate(requests)}
+        self.pending_hit_allocs = deque(
+            sorted(self.pending_hit_allocs, key=lambda op: rank.get(op.handle, -1))
+        )
+        return head
+
+    def holds_staging(self, request: CacheRequestHandle) -> bool:
+        """The request's prefetch holds host staging: its storage read is in
+        flight or staged."""
+        info = self._cache.ongoing_prefetch.get(request)
+        return request in self.staged_prefetches or (
+            info is not None and info.host_indices is not None
+        )
+
     def is_idle(self) -> bool:
         """No queued, staged, or in-flight buffer-mode work or anchor pins."""
         return not (
@@ -458,15 +521,6 @@ class BufferModePipeline:
             or self.ongoing_write_through
             or self.ongoing_backup
             or self.anchor_locks
-        )
-
-    def swa_transient_size(self) -> int:
-        """SWA destinations kept alive only until an in-flight H2D completes."""
-        return sum(
-            len(device_indices)
-            for load_back in self.ongoing_buffer_load_back.values()
-            for pool_name, device_indices in load_back.aux_device_releases
-            if pool_name == PoolName.SWA
         )
 
     # ---- backup pipeline (device -> staging -> storage) ----
@@ -492,11 +546,10 @@ class BufferModePipeline:
             state.parent_node_id, ()
         ):
             return True
-        if (
-            state.parent_last_hash is not None
-            and self._cache.storage_existence_cache.pool(PoolName.KV).contains(
-                state.parent_last_hash
-            )
+        # A head split off a node in flight has no in-flight entry of its own:
+        # its pages ride the original node's write.
+        if state.parent_last_hash is not None and self._pool_covered(
+            PoolName.KV, [state.parent_last_hash]
         ):
             return True
         return any(
@@ -531,16 +584,41 @@ class BufferModePipeline:
             return None
         return list(hash_values[-num_pages:])
 
+    def _swa_tail_pages(self, pool: PoolName) -> int:
+        """The pool's backup window; zero keeps every page."""
+        if self._swa_tail_only:
+            for component in self._swa_components():
+                if component.pool_name == pool:
+                    return component.full_window_pages
+        return 0
+
+    def _trim_swa_backup_transfer(
+        self, transfer: PoolTransfer, keys: list[str]
+    ) -> list[str]:
+        """Stage and store only the node's tail window; rows follow the keys."""
+        tail = self._swa_tail_pages(transfer.name)
+        if not tail or len(keys) <= tail:
+            return keys
+        entry = self._cache.cache_controller.mem_pool_host.entry_map[transfer.name]
+        page_size = entry.host_pool.page_size
+        rows = transfer.device_indices
+        assert rows is not None and len(rows) == len(keys) * page_size
+        transfer.device_indices = rows[-tail * page_size :]
+        transfer.keys = keys[-tail:]
+        transfer.hit_policy = PoolHitPolicy.TRAILING_PAGES
+        return transfer.keys
+
     def _backup_pool_keys(
         self, snapshot: BufferBackupSnapshot
     ) -> dict[PoolName, list[str]]:
         """Admission view of the keys a backup writes per pool: the KV chain,
-        each aux component's BACKUP_HOST transfers, component overrides on
-        top, every sidecar under its source's keys."""
+        each aux component's BACKUP_HOST transfers, pool overrides on
+        top, the SWA tail under tail-only backups, every sidecar under its
+        source's keys."""
         hash_values = snapshot.hash_values
         tree_core = self._cache.tree_core
         pool_keys: dict[PoolName, list[str]] = {PoolName.KV: list(hash_values)}
-        overrides = tree_core.buffer_backup_pool_keys(snapshot.node_id, hash_values)
+        overrides = self._backup_pool_key_overrides(snapshot)
         for ct in self._cache.components:
             # A component that names its pools' keys spares the transfer build.
             if ct == ComponentType.FULL or ct in overrides:
@@ -558,16 +636,28 @@ class BufferModePipeline:
                     pool_keys[pool] = list(keys)
                 else:
                     pool_keys.pop(pool, None)
+        for pool, keys in pool_keys.items():
+            tail = self._swa_tail_pages(pool)
+            if tail and len(keys) > tail:
+                pool_keys[pool] = keys[-tail:]
         for spec in self._cache.sidecar_pool_specs:
             source = pool_keys.get(spec.indices_from_pool)
             if source:
                 pool_keys[spec.pool_name] = list(source)
         return pool_keys
 
+    def _backup_pool_key_overrides(
+        self, snapshot: BufferBackupSnapshot
+    ) -> dict[ComponentType, dict[PoolName, list[str]]]:
+        """Return per-component pool keys used when admitting a backup."""
+        return self._cache.tree_core.buffer_backup_pool_keys(
+            snapshot.node_id, snapshot.hash_values
+        )
+
     @staticmethod
     def _pool_order(pool: PoolName) -> tuple[bool, str]:
         # KV first, then a fixed order: every rank must admit identically.
-        return (pool != PoolName.KV, pool.value)
+        return (pool != PoolName.KV, str(pool))
 
     def _write_intents(
         self, snapshot: BufferBackupSnapshot
@@ -635,8 +725,7 @@ class BufferModePipeline:
             self._queued_span_refs[span] = refs - 1
 
     def begin_insert_walk(self) -> None:
-        """Admit each node once per insert walk: the trigger chains every
-        unbacked ancestor, so a depth-d path is presented d(d+1)/2 times."""
+        """Admit each node once per insert walk, even if the walk's backups repeat it."""
         self._walk_admitted = set()
 
     def end_insert_walk(self) -> None:
@@ -729,19 +818,26 @@ class BufferModePipeline:
             need = len(t.keys) * entry.host_pool.page_size
             if entry.host_pool is anchor_pool:
                 anchor_need += need
-            elif need > entry.host_pool.size - self._aux_loads_margin(entry.host_pool):
+            elif need > entry.host_pool.size - self._aux_loads_margin(
+                t.name, entry.host_pool
+            ):
                 return True
         return anchor_need > cc.mem_pool_host.size
 
-    def _aux_loads_margin(self, host_pool) -> int:
+    def _aux_loads_margin(self, pool_name, host_pool) -> int:
         """Aux-pool tokens reserved for loads: at least one trailing window
         (prepare_prefetch allocates its window here and a failed alloc
         forfeits the whole prefetch), plus a 10% burst absorber mirroring
         live_cap."""
-        return max(
-            self._swa_window_pages * host_pool.page_size,
-            host_pool.size // 10,
+        window_pages = next(
+            (
+                component.full_window_pages
+                for component in self._swa_components()
+                if component.pool_name == pool_name
+            ),
+            0,
         )
+        return max(window_pages * host_pool.page_size, host_pool.size // 10)
 
     def _validate_backup_intent(
         self, intent: _UnifiedBackupIntent
@@ -935,7 +1031,7 @@ class BufferModePipeline:
     ) -> tuple[
         torch.Tensor, dict[ComponentType, list[PoolTransfer]], Optional[list[str]]
     ]:
-        """The node's D2H spec. A FULL component's BACKUP_HOST KV transfer
+        """The node's D2H spec. A FULL backup KV transfer
         replaces the KV rows (its keys name their pages); its other transfers
         ride as aux pools. A KV intent skips the other components' transfers."""
         tree_core = self._cache.tree_core
@@ -946,9 +1042,7 @@ class BufferModePipeline:
             comp_xfers = {}
         else:
             device_value, comp_xfers = tree_core.build_backup_spec(node_id)
-        full_xfers = tree_core.build_hicache_transfers(
-            ComponentType.FULL, node_id, CacheTransferPhase.BACKUP_HOST
-        )
+        full_xfers = self._full_backup_transfers(node_id)
         kv_keys = None
         aux: list[PoolTransfer] = []
         for transfer in full_xfers or ():
@@ -964,6 +1058,12 @@ class BufferModePipeline:
         if aux:
             comp_xfers[ComponentType.FULL] = aux
         return device_value, comp_xfers, kv_keys
+
+    def _full_backup_transfers(self, node_id: NodeId) -> Optional[list[PoolTransfer]]:
+        """Return FULL transfers that replace KV rows or add auxiliary pools."""
+        return self._cache.tree_core.build_hicache_transfers(
+            ComponentType.FULL, node_id, CacheTransferPhase.BACKUP_HOST
+        )
 
     def _launch_transfers(
         self, intent: _UnifiedBackupIntent
@@ -992,6 +1092,7 @@ class BufferModePipeline:
                     t_keys = self._transfer_keys(transfer, hash_values)
                     if not t_keys:
                         continue
+                    t_keys = self._trim_swa_backup_transfer(transfer, t_keys)
                     if transfer.keys is None:
                         transfer.keys = t_keys
                         transfer.hit_policy = PoolHitPolicy.TRAILING_PAGES
@@ -1033,11 +1134,18 @@ class BufferModePipeline:
         # One ack id per write: a node may have several pools in flight.
         self._backup_ack_seq += 1
         ack_id = -(1 << 40) - self._backup_ack_seq
+        shard_kwargs = {}
+        if self._kv_shard_host_pool() is not None:
+            # Logical-page KV sharding: staging slots take the node's page owners.
+            shard_kwargs["start_owner"] = cache.tree_core.rotation_phase_of(
+                snapshot.node_id
+            )
         host_indices = cc.write(
             device_value,
             node_id=ack_id,
             extra_pools=transfers or None,
             flush=False,
+            **shard_kwargs,
         )
         if host_indices is None:
             self._backup_ack_seq -= 1
@@ -1056,6 +1164,19 @@ class BufferModePipeline:
             lock_params=lock_params,
             occupied_units=occupied_units,
             keys_by_pool=keys_by_pool,
+            # Trailing-window writes (SWA, Mamba) skip identities: the writes that make
+            # a page ready, KV or an all-pages pool beside a logical KV, carry them.
+            kv_event_metadata=(
+                cache.storage_kv_event_metadata(snapshot.node_id)
+                if cache.builds_storage_kv_event_metadata
+                and (
+                    intent.pool == PoolName.KV
+                    or any(
+                        t.hit_policy != PoolHitPolicy.TRAILING_PAGES for t in transfers
+                    )
+                )
+                else None
+            ),
         )
         self.write_staged_tokens_ += occupied_units
         self._release_queued_span(intent)
@@ -1081,7 +1202,7 @@ class BufferModePipeline:
                 continue
             need = len(t.keys) * entry.host_pool.page_size
             headroom = entry.host_pool.available_size() - self._aux_loads_margin(
-                entry.host_pool
+                t.name, entry.host_pool
             )
             if need > headroom:
                 return True
@@ -1100,12 +1221,26 @@ class BufferModePipeline:
         hash_value = (
             list(entry.keys_by_pool[PoolName.KV]) if intent.pool == PoolName.KV else []
         )
+        prefix_keys = snapshot.prefix_keys
+        if intent.pool in {c.pool_name for c in self._swa_components()}:
+            keys = entry.keys_by_pool[intent.pool]
+            skipped_pages = len(snapshot.hash_values) - len(keys)
+            if skipped_pages > 0:
+                # A pool-only suffix starts after the omitted node pages.
+                prefix_keys = self._cache.cache_controller.extend_storage_prefix(
+                    prefix_keys, snapshot.hash_values[:skipped_pages]
+                )
+        # Passed only when present, keeping every other call shape.
+        event_kwargs = {}
+        if entry.kv_event_metadata is not None:
+            event_kwargs["kv_event_metadata"] = entry.kv_event_metadata
         operation_id = self._cache.cache_controller.write_storage(
             entry.host_indices,
             snapshot.key.token_ids,
             hash_value,
-            snapshot.prefix_keys,
+            prefix_keys,
             extra_pools=storage_xfers or None,
+            **event_kwargs,
         )
         self.ongoing_backup[operation_id] = entry
 
@@ -1139,17 +1274,23 @@ class BufferModePipeline:
             )
         return list(merged.values())
 
-    def finish_storage_write_ack(self, operation_id: int) -> None:
+    def finish_storage_write_ack(
+        self, operation_id: int, written_pages: Optional[int] = None
+    ) -> None:
         """Storage ack (rank-synced drain): free the staging and feed each
-        written pool's beliefs unconditionally, keeping admission
-        TP-deterministic under per-rank backend failures."""
+        carried pool's beliefs with the written prefix. ``written_pages`` is
+        the rank-agreed written prefix of the operation's KV chain (None: a
+        write with no KV evidence, every key counts); feeding the same prefix
+        on every rank keeps admission TP-deterministic under per-rank backend
+        failures. The in-flight marks are dropped for the whole span, so an
+        un-backed tail reads as absent until a later write-through covers it."""
         entry = self.ongoing_backup.pop(operation_id, None)
         if entry is None:
             return
         beliefs = self._cache.storage_existence_cache
         for pool, keys in entry.keys_by_pool.items():
             pool_beliefs = beliefs.pool(pool)
-            pool_beliefs.add(keys)
+            pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
             pool_beliefs.untrack_inflight(keys)
         self._free_staging_now(entry.host_indices, entry.aux_xfers)
         self.write_staged_tokens_ -= entry.occupied_units
@@ -1234,7 +1375,43 @@ class BufferModePipeline:
             allow_partial=False,
             min_tokens=cache.prefetch_threshold,
             evict_host=cache.evict_host,
+            start_owner=self._prefetch_start_owner(operation.handle),
         )
+
+    def _kv_shard_host_pool(self) -> Optional[PageInterleaveHostPool]:
+        host_pool = self._cache.cache_controller.mem_pool_host.anchor_entry.host_pool
+        return host_pool if isinstance(host_pool, PageInterleaveHostPool) else None
+
+    def _prefetch_start_owner(self, request: CacheRequestHandle) -> Optional[int]:
+        """Logical-page KV sharding: the owner class of the bounce's first page.
+        It continues the owner rotation of the device prefix the fetch extends
+        (UnifiedTreeNode.rotation_base); a new chain starts where
+        new_chain_rotation_base puts it, else on the least-full host class."""
+        host_pool = self._kv_shard_host_pool()
+        if host_pool is None:
+            return None
+        tree_core = self._cache.tree_core
+        prefix_tokens = self._prefetch_prefix_ctx[request][0]
+        matched_len, node_id, _ = tree_core.match_full_device_prefix(
+            self.prefetch_prefix_key(request)
+        )
+        base = tree_core.rotation_base_of(node_id) if matched_len else None
+        info = self._cache.ongoing_prefetch.get(request)
+        if base is None and (prefix_tokens or info is not None):
+            base = new_chain_rotation_base(prefix_tokens or info.prefetch_key.token_ids)
+        if base is None:
+            base = host_pool.least_full_class()
+        return base + len(prefix_tokens) // self._cache.page_size
+
+    def _staged_rotation_base(self, f: _StagedPrefetch) -> Optional[int]:
+        """Logical-page KV sharding: the chain rotation base the staged slots'
+        owners imply for the fetched span."""
+        host_pool = self._kv_shard_host_pool()
+        if host_pool is None or f.host_indices is None or not len(f.host_indices):
+            return None
+        first_owner = int(host_pool.placement.owner_of(f.host_indices[:1]))
+        first_page = f.matched_len // self._cache.page_size
+        return (first_owner - first_page) % host_pool.shard_size
 
     def _defer_prefetch_for_host_capacity(
         self, request: CacheRequestHandle, tokens: int
@@ -1288,7 +1465,9 @@ class BufferModePipeline:
         assert request not in self.anchor_locks, (
             f"prefetch anchor already locked: {request.rid}"
         )
-        prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
+        prefix_tokens, extra_key, cache_salt, media_identity = (
+            self._prefetch_prefix_ctx[request]
+        )
         matched_len = len(prefix_tokens)
         assert matched_len + remaining_full_tokens > 0, (
             f"empty prefetch span: {request.rid}"
@@ -1304,6 +1483,7 @@ class BufferModePipeline:
             extra_key=extra_key,
             is_bigram=cache.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(0, len(full_key_tokens)),
         )
         matched_full, anchor_node, anchor_tokens = (
             cache.tree_core.match_full_device_prefix(full_key)
@@ -1362,7 +1542,7 @@ class BufferModePipeline:
         info = self._cache.ongoing_prefetch.get(request)
         if info is None or span_tokens <= 0:
             return False
-        prefix_tokens, _, _ = self._prefetch_prefix_ctx[request]
+        prefix_tokens, _, _, media_identity = self._prefetch_prefix_ctx[request]
         span_key = info.prefetch_key
         full_tokens = array("q", prefix_tokens)
         full_tokens.extend(span_key[:span_tokens].token_ids)
@@ -1371,6 +1551,7 @@ class BufferModePipeline:
             extra_key=span_key.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=span_key.cache_salt,
+            media_identity=media_identity.slice(0, len(full_tokens)),
         )
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         return match.device_prefix_len >= len(key)
@@ -1381,6 +1562,7 @@ class BufferModePipeline:
         matched_prefix_tokens,
         extra_key: Optional[str] = None,
         cache_salt: Optional[str] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> None:
         """Record the device-matched prefix (and its tree-key namespace) at
         prefetch enqueue; consumed at staging commit to build the full-span
@@ -1389,22 +1571,30 @@ class BufferModePipeline:
             list(matched_prefix_tokens or []),
             extra_key,
             cache_salt,
+            media_identity,
         )
 
     def pop_prefix_ctx(self, request: CacheRequestHandle) -> None:
         self._prefetch_prefix_ctx.pop(request, None)
 
     def prefetch_prefix_key(self, request: CacheRequestHandle) -> RadixKey:
-        prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
+        prefix_tokens, extra_key, cache_salt, media_identity = (
+            self._prefetch_prefix_ctx[request]
+        )
         return RadixKey(
             array("q", prefix_tokens),
             extra_key=extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(0, len(prefix_tokens)),
         )
 
     def has_staged(self, request: CacheRequestHandle) -> bool:
         return request in self.staged_prefetches
+
+    def staged_prefix_end(self, request: CacheRequestHandle) -> int:
+        f = self.staged_prefetches.get(request)
+        return 0 if f is None else f.matched_len + f.num_tokens
 
     def prepare_staged_prefetch(self, req: Req) -> bool:
         """Rebuild the admission plan from this pass's joint component match."""
@@ -1415,9 +1605,13 @@ class BufferModePipeline:
                 self._clear_storage_hit(req)
             return True
         joint_len = req.prefix_len
-        if joint_len >= f.matched_len + f.num_tokens:
+        staged_end = f.matched_len + f.num_tokens
+        if joint_len >= staged_end or (
+            req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
+        ):
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
+            # A bidir state block matches only whole; drop a shorter staged prefix.
             self._resolve_device_covered(req)
             return True
         key = RadixKey(
@@ -1425,8 +1619,10 @@ class BufferModePipeline:
             extra_key=f.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=f.cache_salt,
+            media_identity=f.media_identity,
+            request_cache_salt=f.request_cache_salt,
         )
-        matched_len, node_id, _ = self._cache.tree_core.match_full_device_prefix(key)
+        matched_len, node_id = self._match_full_device_anchor(key)
         if matched_len < f.matched_len:
             logger.warning(
                 "HiCache staged prefetch deferred req=%s reason=shrunk "
@@ -1438,13 +1634,43 @@ class BufferModePipeline:
             )
             self._refetch_staged(f)
             return False
+        head_end = self._window_head_end(f)
+        if joint_len < head_end:
+            # Only the joint match vouches that the head is still resident: the
+            # hold pins FULL, not SWA.
+            logger.warning(
+                "HiCache staged prefetch deferred req=%s reason=window_head "
+                "joint=%d head_end=%d",
+                req.rid,
+                joint_len,
+                head_end,
+            )
+            self._refetch_staged(f)
+            return False
+        rotation_base = self._staged_rotation_base(f)
+        if (
+            rotation_base is not None
+            and matched_len > 0
+            and self._cache.tree_core.rotation_base_of(node_id) != rotation_base
+        ):
+            # Logical-page KV sharding: the device prefix is now a chain whose
+            # page owners the staged slots do not continue.
+            logger.warning(
+                "HiCache staged prefetch deferred req=%s reason=rotation "
+                "matched=%d tokens=%d",
+                req.rid,
+                matched_len,
+                f.num_tokens,
+            )
+            self._refetch_staged(f)
+            return False
         self._set_request_device_prefix(req, key, matched_len, node_id)
         plan = self._build_staged_prefetch_plan(f, key, matched_len)
         if plan is None:
             self._resolve_device_covered(req)
             return True
+        # Each window's host hit is read off the plan (`window_host_hit_lengths`).
         req.host_hit_length = plan.full_tokens
-        req.swa_host_hit_length = plan.swa_tokens
         req.mamba_host_hit_length = plan.mamba_slots
         # The device alone serves only this pass's joint match; the rest of the
         # span, fetched FULL or resident FULL the aux tail unlocks, is storage's.
@@ -1454,37 +1680,101 @@ class BufferModePipeline:
         req.staged_prefetch_plan = plan
         return True
 
+    def _match_full_device_anchor(self, key: RadixKey) -> tuple[int, NodeId]:
+        """The FULL-only device match of a staged key, with a node ending exactly
+        at it. Admission locks the SWA window ending at that node, and the plan
+        keeps the window's resident rows before the match end; when the match
+        ends inside a longer node, split it there as a joint match would, so the
+        reclaim and allocation that run before publication cannot strip them."""
+        tree_core = self._cache.tree_core
+        matched_len, node_id, node_end = tree_core.match_full_device_prefix(key)
+        if node_end > matched_len:
+            prefix = key[:matched_len]
+            self._cache.match_prefix(MatchPrefixParams(key=prefix))
+            matched_len, node_id, node_end = tree_core.match_full_device_prefix(prefix)
+            assert node_end == matched_len == len(prefix), (
+                f"FULL device anchor not split at {len(prefix)}: "
+                f"matched={matched_len} node_end={node_end}"
+            )
+        return matched_len, node_id
+
+    def _window_head_end(self, f: _StagedPrefetch) -> int:
+        span_end = f.matched_len + f.num_tokens
+        head_end = 0
+        for component in self._swa_components():
+            staged_tokens = sum(
+                len(t.host_indices)
+                for t in f.aux_xfers
+                if t.name == component.pool_name and t.host_indices is not None
+            )
+            if 0 < staged_tokens < component.full_window_pages * self._cache.page_size:
+                head_end = max(head_end, span_end - staged_tokens)
+        return head_end
+
     def _set_request_device_prefix(
         self, req: Req, key: RadixKey, matched_len: int, node_id: NodeId
     ) -> None:
         req.prefix_len = matched_len
         req.last_node = node_id
-        req.kv.cache_protected_len = matched_len
+        req.kv.protect_prefix(matched_len)
 
     def _build_staged_prefetch_plan(
         self, f: _StagedPrefetch, key: RadixKey, matched_len: int
     ) -> Optional[StagedPrefetchPlan]:
         full_tokens = max(0, f.matched_len + f.num_tokens - matched_len)
-        swa_tokens = sum(
-            len(t.host_indices)
-            for t in f.aux_xfers
-            if t.name == PoolName.SWA and t.host_indices is not None
-        )
+        span_end = f.matched_len + f.num_tokens
+        windows = {}
+        for component in self._swa_components():
+            staged_tokens = sum(
+                len(t.host_indices)
+                for t in f.aux_xfers
+                if t.name == component.pool_name and t.host_indices is not None
+            )
+            window_start = span_end - staged_tokens
+            repair_end = min(matched_len, span_end)
+            missing_ranges = (
+                self._cache.tree_core.swa_tombstone_ranges(
+                    key,
+                    window_start,
+                    repair_end,
+                    component_type=component.component_type,
+                )
+                if window_start < repair_end
+                else []
+            )
+            tail_start = max(matched_len, window_start)
+            if tail_start < span_end:
+                missing_ranges.append((tail_start, span_end))
+            windows[component.component_type] = WindowLoadBackPlan(
+                window_start, span_end, tuple(missing_ranges)
+            )
         mamba_slots = sum(
             len(t.host_indices)
             for t in f.aux_xfers
             if t.name == PoolName.MAMBA and t.host_indices is not None
         )
-        if full_tokens == 0 and swa_tokens == 0 and mamba_slots == 0:
+        if (
+            full_tokens == 0
+            and mamba_slots == 0
+            and not any(w.num_tokens for w in windows.values())
+        ):
             # The device already covers every pool's remaining demand.
             return None
         return StagedPrefetchPlan(
-            f.operation_id, key, matched_len, full_tokens, swa_tokens, mamba_slots
+            f.operation_id,
+            key,
+            matched_len,
+            full_tokens,
+            windows,
+            mamba_slots,
+            window_sub_pools={
+                ct: self._cache.window_sub_pool_of_slot(ct) for ct in windows
+            },
         )
 
     def _resolve_device_covered(self, req: Req) -> None:
         req.host_hit_length = 0
-        req.swa_host_hit_length = 0
+        req.matched_window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
         self._clear_storage_hit(req)
         self.release_staged_hold(req.cache_request_handle, reason="device_covered")
@@ -1539,6 +1829,9 @@ class BufferModePipeline:
             hash_value,
             aux_xfers,
             occupied_tokens,
+            media_identity=(
+                prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
+            ),
         )
         if staged is None:
             # Nothing usable fetched: recompute.
@@ -1576,6 +1869,7 @@ class BufferModePipeline:
         hash_values: list[str],
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> Optional[_StagedPrefetch]:
         has_aux = any(
             t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
@@ -1591,6 +1885,7 @@ class BufferModePipeline:
             ),
             extra_key=key.extra_key,
             cache_salt=key.cache_salt,
+            request_cache_salt=key.request_cache_salt,
             matched_len=len(prefix_tokens),
             num_tokens=num_tokens,
             occupied_tokens=occupied_tokens,
@@ -1598,6 +1893,9 @@ class BufferModePipeline:
             aux_xfers=aux_xfers,
             hash_values=hash_values[: num_tokens // self._cache.page_size],
             operation_id=info.operation.id,
+            media_identity=media_identity.slice(
+                0, len(prefix_tokens) + num_tokens + int(key.is_bigram)
+            ),
         )
 
     def defer_staged_admission(self, req: Req, pool: str) -> None:
@@ -1660,13 +1958,8 @@ class BufferModePipeline:
         assert plan is not None, f"staged prefetch was not planned for {req.rid}"
         assert f.operation_id == plan.operation_id
         assert (f.extra_key, f.cache_salt) == (req.extra_key, req.cache_salt)
-        assert (
-            req.host_hit_length,
-            req.swa_host_hit_length,
-            req.mamba_host_hit_length,
-        ) == (
+        assert (req.host_hit_length, req.mamba_host_hit_length) == (
             plan.full_tokens,
-            plan.swa_tokens,
             plan.mamba_slots,
         ), f"staged load-back budget changed for {req.rid}"
 
@@ -1682,17 +1975,32 @@ class BufferModePipeline:
         key = plan.key
         span_end = f.matched_len + f.num_tokens
         load_back_id = -(f.operation_id) - 1
-        # The full trailing-window aux transfer is independent of the shorter
-        # FULL suffix and may remain nonempty for an aux-only load.
+        # Preserve the complete bounce in f until ack; H2D uses only the rows
+        # admitted by the plan, including repairs inside the resident FULL prefix.
         load_xfers = list(f.aux_xfers)
-        staged_swa = next(
-            (
-                len(t.host_indices)
-                for t in load_xfers
-                if t.name == PoolName.SWA and t.host_indices is not None
-            ),
-            0,
-        )
+        for component in self._swa_components():
+            pool_name = component.pool_name
+            window = plan.windows[component.component_type]
+            if not window.missing_ranges:
+                load_xfers = [
+                    t
+                    for t in load_xfers
+                    if t.name != pool_name and t.indices_from_pool != pool_name
+                ]
+                continue
+            host_parts = [
+                slice(start - window.start, end - window.start)
+                for start, end in window.missing_ranges
+            ]
+            for i, transfer in enumerate(load_xfers):
+                if transfer.name != pool_name:
+                    continue
+                load_xfers[i] = replace(
+                    transfer,
+                    host_indices=torch.cat(
+                        [transfer.host_indices[part] for part in host_parts]
+                    ),
+                )
 
         state, failure_pool = self._allocate_and_queue_load_back(
             req, f, plan, load_back_id, load_xfers
@@ -1709,71 +2017,49 @@ class BufferModePipeline:
             request, credited_tokens=req.storage_hit_length
         )
 
-        swa_dev = next(
-            (
-                t.device_indices
-                for t in state.load_transfers
-                if t.name == PoolName.SWA
-                and t.device_indices is not None
-                and t.device_indices.numel() > 0
-            ),
-            None,
-        )
-        if swa_dev is not None:
-            # SWA loads into fresh reservations. Register the window's FULL->SWA
-            # translation now (attention reads through it); slots another request
-            # still holds are kept, and their redundant destinations freed at ack.
-            full_window = torch.cat([prefix_indices, device_indices])[-len(swa_dev) :]
-            allocator = cache.token_to_kv_pool_allocator
-            old_swa = allocator.translate_swa_indices_for_transfer(full_window)
-            missing = old_swa <= 0
-            window_start = span_end - len(swa_dev)
-            repair_end = min(splice_base, span_end)
-            tree_missing = torch.zeros_like(missing)
-            tail_start = max(splice_base, window_start)
-            tree_missing[tail_start - window_start :] = True
-            repair_ranges = []
-            if window_start < repair_end:
-                repair_ranges = cache.tree_core.swa_tombstone_ranges(
-                    key, window_start, repair_end
-                )
-                for repair_start, repair_end_ in repair_ranges:
-                    repair_slice = slice(
-                        repair_start - window_start, repair_end_ - window_start
-                    )
-                    tree_missing[repair_slice] = True
-            assert torch.equal(missing, tree_missing), (
-                "SWA tree and allocator residency disagree for restored window "
-                f"[{window_start}, {span_end})"
+        full_indices = torch.cat([prefix_indices, device_indices])
+        for component in self._swa_components():
+            pool_name = component.pool_name
+            window_dev = next(
+                (
+                    t.device_indices
+                    for t in state.load_transfers
+                    if t.name == pool_name
+                    and t.device_indices is not None
+                    and t.device_indices.numel() > 0
+                ),
+                None,
             )
-            for repair_start, repair_end_ in repair_ranges:
-                repair_slice = slice(
-                    repair_start - window_start, repair_end_ - window_start
-                )
-                for action in cache.tree_core.attach_swa_window(
-                    key,
-                    repair_start,
-                    repair_end_,
-                    swa_dev[repair_slice],
-                ):
-                    cache._apply_cache_action(action)
-            if bool(missing.any()):
-                cache._apply_cache_action(
-                    RebuildFullToSWAMapping(
-                        [full_window[missing]],
-                        [swa_dev[missing]],
-                    )
-                )
-            if bool((~missing).any()):
-                state.aux_device_releases.append((PoolName.SWA, swa_dev[~missing]))
+            if window_dev is None:
+                continue
+            ct = component.component_type
+            window = plan.windows[ct]
+            assert len(window_dev) == window.num_tokens
+            full_parts = []
+            offset = 0
+            for start, end in window.missing_ranges:
+                full_part = full_indices[start:end]
+                full_parts.append(full_part)
+                if end <= splice_base:
+                    for action in cache.tree_core.attach_swa_window(
+                        key,
+                        start,
+                        end,
+                        window_dev[offset : offset + end - start],
+                        component_type=ct,
+                    ):
+                        cache._apply_cache_action(action)
+                offset += end - start
+            component.restore_buffer_mapping(torch.cat(full_parts), window_dev)
+        cache.name_loaded_window_rows_by_owner(state.load_transfers)
 
+        shard_kwargs = {}
+        rotation_base = self._staged_rotation_base(f)
+        if rotation_base is not None:
+            # Logical-page KV sharding: the loaded prefix keeps its slots' owners.
+            shard_kwargs["rotation_base"] = rotation_base
         insert_result = self._insert_loaded_prefix(
-            state,
-            req,
-            plan,
-            prefix_indices=prefix_indices,
-            span_end=span_end,
-            staged_swa=staged_swa,
+            state, req, plan, prefix_indices=prefix_indices, **shard_kwargs
         )
         self.ongoing_buffer_load_back[load_back_id] = state
         match = cache.match_prefix(MatchPrefixParams(key=key))
@@ -1781,40 +2067,65 @@ class BufferModePipeline:
             splice_base:span_end
         ]
         self.release_anchor_lock(request)
-        owned = match.device_prefix_len >= span_end and torch.equal(
-            canonical, device_indices
+        violation = (
+            "HiCache buffer load-back ownership violation "
+            f"req={f.request.rid}: "
+            f"insert prefix_len={insert_result.prefix_len} "
+            f"expected={splice_base}, matched={match.device_prefix_len} "
+            f"span_end={span_end} splice_base={splice_base}; "
+            f"the load-back's H2D may target freed slots"
         )
-        if not owned:
-            # Fail-stop: the insert freed or replaced slots the in-flight H2D
-            # still targets; continuing risks silent KV corruption.
-            raise RuntimeError(
-                "HiCache buffer load-back ownership violation "
-                f"req={f.request.rid}: "
-                f"insert prefix_len={insert_result.prefix_len} "
-                f"expected={splice_base}, matched={match.device_prefix_len} "
-                f"span_end={span_end} splice_base={splice_base}; "
-                f"in-flight H2D targets freed slots"
-            )
+        # Fail-stop before any H2D runs unless the insert appended the whole span.
+        if (
+            insert_result.prefix_len != splice_base
+            or match.device_prefix_len < span_end
+            or len(canonical) != len(device_indices)
+        ):
+            raise RuntimeError(violation)
+        self._check_ownership(load_back_id, canonical, device_indices, violation)
         return len(canonical), match.last_device_node
+
+    def _check_ownership(
+        self,
+        load_back_id: int,
+        canonical: torch.Tensor,
+        device_indices: torch.Tensor,
+        violation: str,
+    ) -> None:
+        """Compare the published rows with the H2D destinations, on CUDA with
+        pinned memory without waiting: the load-back's ack reads the result."""
+        if not device_indices.is_cuda:
+            if not torch.equal(canonical, device_indices):
+                raise RuntimeError(violation)
+            return
+        mismatch = async_d2h((canonical != device_indices).any())
+        copied = torch.cuda.Event()
+        # The H2D waits on start_loading's start_event, recorded later on this stream.
+        copied.record()
+        self._ownership_checks[load_back_id] = _OwnershipCheck(
+            mismatch, copied, violation
+        )
+
+    def _verify_ownership(self, load_back_id: int) -> None:
+        check = self._ownership_checks.pop(load_back_id, None)
+        if check is None:
+            return
+        check.copied.synchronize()
+        if check.mismatch.item():
+            raise RuntimeError(check.violation)
 
     def _ensure_full_capacity(self, load_tokens: int) -> bool:
         # Evict-before-alloc (mirrors _load_back_transfers): the budget gate
         # counts evictable pages, but cc.load draws from free slots only.
         cache = self._cache
-        if cache.supports_swa():
-            avail = cache.token_to_kv_pool_allocator.full_available_size()
-        else:
-            avail = cache.token_to_kv_pool_allocator.available_size()
-        if avail < load_tokens:
-            needed = load_tokens - avail
-            cache.evict_for_alloc(EvictParams(num_tokens=needed))
+        allocator = cache.token_to_kv_pool_allocator
+
+        def available() -> int:
             if cache.supports_swa():
-                avail = cache.token_to_kv_pool_allocator.full_available_size()
-            else:
-                avail = cache.token_to_kv_pool_allocator.available_size()
-            if avail < load_tokens:
-                return False
-        return True
+                return allocator.full_available_size()
+            return allocator.available_size()
+
+        return owner_rows_ready(cache, allocator, load_tokens, available)
 
     def _allocate_and_queue_load_back(
         self,
@@ -1871,8 +2182,7 @@ class BufferModePipeline:
         plan: StagedPrefetchPlan,
         *,
         prefix_indices: torch.Tensor,
-        span_end: int,
-        staged_swa: int,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
         # Publish via a plain insert under the admission lock choreography;
         # the caller's request lock then pins the span (load_back pattern).
@@ -1887,8 +2197,9 @@ class BufferModePipeline:
                 value=torch.cat([prefix_indices, state.device_indices]),
                 prev_prefix_len=plan.device_prefix_len,
                 component_evicted_seqlens={
-                    ComponentType.SWA: (span_end - staged_swa) if staged_swa else 0
+                    ct: window.start for ct, window in plan.windows.items()
                 },
+                rotation_base=rotation_base,
                 **insert_fields,
             )
         )
@@ -1906,6 +2217,7 @@ class BufferModePipeline:
         f = self.ongoing_buffer_load_back.pop(ack_id, None)
         if f is None:
             return False
+        self._verify_ownership(ack_id)
         cache = self._cache
         cc = cache.cache_controller
 
@@ -1925,25 +2237,13 @@ class BufferModePipeline:
         return True
 
     def _free_completed_load_back_buffers(self, f: _OngoingBufferLoadBack) -> None:
-        cache = self._cache
-        cc = cache.cache_controller
+        cc = self._cache.cache_controller
         # The H2D consumed the bounce buffers; free them outright.
         self._free_staging_now(f.host_indices, f.aux_xfers)
         for pool_name, device_indices in f.aux_device_releases:
             entry = cc.mem_pool_host.entry_map[pool_name]
-            from sglang.srt.mem_cache.allocator.unified_hybrid_swa import (
-                UnifiedSWAAllocatorBase,
-            )
-
-            allocator = cache.token_to_kv_pool_allocator
-            if pool_name == PoolName.SWA and isinstance(
-                allocator, UnifiedSWAAllocatorBase
-            ):
-                # H2D has completed; these redundant slots are no longer pending.
-                allocator.swa_attn_allocator.free_physical(device_indices)
-            else:
-                free_fn = entry.device_free_fn or entry.device_pool.free
-                free_fn(device_indices)
+            free_fn = entry.device_free_fn or entry.device_pool.free
+            free_fn(device_indices)
 
     def release_staged_hold(
         self, request: CacheRequestHandle, reason: Optional[str] = None
