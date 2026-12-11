@@ -4028,9 +4028,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             )
             if not (argmax_on_shard or sparse_on_shard):
-                logits_output.replace_next_token_logits(
-                    target_lp.finish_deferred_gather(logits_output.next_token_logits)
-                )
+                target_lp.materialize_deferred_logits(logits_output)
 
         logits, info = verify.adjust(
             logits_output,

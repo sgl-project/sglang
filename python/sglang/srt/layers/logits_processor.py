@@ -1723,6 +1723,15 @@ class LogitsProcessor(nn.Module):
             self._logits_gatherer(logits)[:, : self.vocab_size].float()
         )
 
+    def materialize_deferred_logits(
+        self, logits_output: LogitsProcessorOutput
+    ) -> torch.Tensor:
+        """Gather a deferred verify shard onto ``logits_output`` and clear its layout."""
+        assert logits_output.next_token_logits is not None
+        full = self.finish_deferred_gather(logits_output.next_token_logits)
+        logits_output.replace_next_token_logits(full)
+        return full
+
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
         the lowest vocab index, as ``torch.argmax`` over the gathered row does."""

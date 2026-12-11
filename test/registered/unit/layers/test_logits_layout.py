@@ -189,12 +189,12 @@ class TestLogitsLayout(CustomTestCase):
                 lp.deferred_local_argmax(torch.ones((2, 8)))
             self.assertEqual(seen, {"valid_width": 5, "col_offset": 8})
 
-    def test_to_full_edge_cases_and_plugin_round_verify_adapter(self):
+    def test_to_full_edge_cases_and_binding_deferred_gather(self):
         from sglang.srt.distributed.device_communicators.vocab_exchange import (
             gather_full_logits,
         )
         from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
-            RoundVerify,
+            DFlashBinding,
         )
 
         # Full layout does not mutate caller's FP32 buffer in place when masking.
@@ -205,26 +205,35 @@ class TestLogitsLayout(CustomTestCase):
         self.assertTrue(torch.isneginf(masked[:, 8:]).all().item())
         self.assertTrue(torch.equal(full_buf, torch.full((2, 10), 2.5)))
 
-        # Out-of-tree plugin adapter clears stale vocab layout if full logits were
-        # written directly onto logits_output.next_token_logits.
-        stale_out = LogitsProcessorOutput(
-            next_token_logits=full_buf,
-            next_token_logits_layout=LogitsLayout(
-                kind="vocab",
-                group="tp",
-                vocab=VocabSlice(start=0, valid=5, vocab_size=10),
-                softcap=20.0,
-            ),
-        )
-        seen_layout = []
+        # DFlashBinding.finish_deferred_gather materializes through LogitsProcessor
+        # and atomically clears next_token_logits_layout so RoundVerify.adjust never
+        # sees a stale vocab layout.
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=10))
+            lp.valid_vocab_size = 8
+            lp._logits_gatherer = lambda x: torch.full(
+                (2, 10), 2.5, dtype=torch.bfloat16
+            )
+            shard_out = LogitsProcessorOutput(
+                next_token_logits=torch.ones((2, 5), dtype=torch.bfloat16),
+                next_token_logits_layout=LogitsLayout(
+                    kind="vocab",
+                    group="tp",
+                    vocab=VocabSlice(start=0, valid=5, vocab_size=10),
+                    valid_vocab_size=8,
+                ),
+            )
+            binding = DFlashBinding(
+                SimpleNamespace(_target_logits_processor=lp), frozenset()
+            )
+            got = binding.finish_deferred_gather(shard_out)
+            self.assertIs(got, shard_out.next_token_logits)
+            self.assertIsNone(shard_out.next_token_logits_layout)
+            self.assertTrue(torch.equal(got[:, :8], torch.full((2, 8), 2.5)))
+            self.assertTrue(torch.isneginf(got[:, 8:]).all().item())
 
-        def fake_adjust(logits_output, *, host_tree, barrier):
-            seen_layout.append(logits_output.next_token_logits_layout)
-            return logits_output.next_token_logits, None
-
-        RoundVerify(SimpleNamespace(adjust=fake_adjust)).adjust(stale_out)
-        self.assertEqual(seen_layout, [None])
-        self.assertIsNone(stale_out.next_token_logits_layout)
+            # Calling finish_deferred_gather again on full logits is a no-op.
+            self.assertIs(binding.finish_deferred_gather(shard_out), got)
 
         # softcap=0.0 is treated as disabled in gather_full_logits (no div-by-zero NaN).
         s0, s1 = torch.ones((2, 5)), torch.full((2, 5), 2.0)
