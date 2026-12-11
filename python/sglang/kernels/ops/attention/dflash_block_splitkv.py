@@ -11,6 +11,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import (
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+)
+
 
 @triton.jit
 def _partials(
@@ -35,6 +41,8 @@ def _partials(
     VEH: tl.constexpr,
     KBH: tl.constexpr,
     VBH: tl.constexpr,
+    KBP: tl.constexpr,
+    VBP: tl.constexpr,
     KVH: tl.constexpr,
     KS,
     VS,
@@ -44,6 +52,7 @@ def _partials(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     qb, seq = tl.program_id(0), tl.program_id(1)
     kvh, split = tl.program_id(2) // SPLITS, tl.program_id(2) % SPLITS
@@ -78,11 +87,13 @@ def _partials(
         pos = block * BN + col
         valid = pos < prefix
         loc = tl.load(INDICES + kstart + pos, valid, other=0).to(tl.int64)
+        k_rows = paged_row_offset(loc, KBP, KBS, PAGE_SIZE)
+        v_rows = paged_row_offset(loc, VBP, VBS, PAGE_SIZE)
         k = tl.load(
-            KB + loc[None, :] * KBS + kvh * KBH + d[:, None], valid[None, :], other=0.0
+            KB + k_rows[None, :] + kvh * KBH + d[:, None], valid[None, :], other=0.0
         )
         v = tl.load(
-            VB + loc[:, None] * VBS + kvh * VBH + d[None, :], valid[:, None], other=0.0
+            VB + v_rows[:, None] + kvh * VBH + d[None, :], valid[:, None], other=0.0
         )
         score = tl.dot(q.to(k.dtype), k) * (SCALE * 1.4426950408889634) * KS
         allowed = valid_q[:, None] & valid[None, :]
@@ -171,8 +182,9 @@ def dflash_block_splitkv(
         and q.shape[1:] == (8 * kvh, 128)
         and ke.shape == ve.shape == (q.shape[0], kvh, 128)
         and kb.dtype == vb.dtype == torch.float8_e4m3fn
-        and kb.ndim == vb.ndim == 3
-        and kb.shape[1:] == vb.shape[1:] == (kvh, 128)
+        and kb.ndim in (3, 4)
+        and vb.ndim in (3, 4)
+        and kb.shape[-2:] == vb.shape[-2:] == (kvh, 128)
         and q.shape[0] == (cuq.numel() - 1) * 8
         and cuk.numel() == cuq.numel()
         and splits in (8, 16, 32)
@@ -181,8 +193,11 @@ def dflash_block_splitkv(
         and all(t.stride(-1) == 1 for t in (q, ke, ve, kb, vb))
     ):
         raise ValueError(
-            "DFlash split-KV requires flat 8Q/8 heads per KV head/1-2 KV/HD128 mixed BF16/FP8 tensors"
+            "DFlash split-KV requires 8Q/8 heads per KV head/1-2 KV/HD128 mixed BF16/FP8 tensors"
         )
+    page_size = kernel_page_size(kb, vb)
+    kb_page_stride, kb_row_stride = page_and_row_stride(kb, page_size)
+    vb_page_stride, vb_row_stride = page_and_row_stride(vb, page_size)
     rows = q.shape[0] * q.shape[1]
     part = torch.empty((rows, splits, 128), device=q.device, dtype=torch.float32)
     maximum = torch.empty((rows, splits), device=q.device, dtype=torch.float32)
@@ -207,12 +222,14 @@ def dflash_block_splitkv(
         q.stride(1),
         ke.stride(0),
         ve.stride(0),
-        kb.stride(0),
-        vb.stride(0),
+        kb_row_stride,
+        vb_row_stride,
         ke.stride(1),
         ve.stride(1),
-        kb.stride(1),
-        vb.stride(1),
+        kb.stride(-2),
+        vb.stride(-2),
+        kb_page_stride,
+        vb_page_stride,
         kvh,
         kscale,
         vscale,
@@ -222,6 +239,7 @@ def dflash_block_splitkv(
         window_left,
         block_m,
         block_n,
+        page_size,
         num_warps=4,
         num_stages=1,
         matrix_instr_nonkdim=16,

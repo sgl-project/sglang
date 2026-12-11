@@ -1,5 +1,5 @@
-"""The Triton decode, extend and verify kernels read a KV row wherever its view
-puts it.
+"""The Triton decode, extend, verify and draft kernels and the DLLM pack read a
+KV row wherever its view puts it.
 
 The same rows as a flat buffer, as the K and V columns of (page, token)-major
 entries, and as the K and V regions of (page, layer)-major pages must give
@@ -9,7 +9,10 @@ bit-identical attention: only the address of a row differs between them.
 import pytest
 import torch
 
+from sglang.kernels.ops.attention import dflash_draft_swa_verify
+from sglang.kernels.ops.attention import extend_attention as extend_module
 from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
+from sglang.kernels.ops.attention.dllm_kv_pack import pack_prefix_current
 from sglang.kernels.ops.attention.extend_attention import (
     extend_attention_fwd,
     extend_attention_fwd_unified,
@@ -20,10 +23,11 @@ from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
 from sglang.kernels.ops.kvcache.paged_rows import kernel_page_size
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=70, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=80, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=120, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _DEVICE, _DTYPE = "cuda", torch.bfloat16
+_IS_HIP = torch.version.hip is not None
 _PAGE, _PAGES, _H_KV, _D = 16, 12, 2, 64
 _TOKENS = _PAGE * _PAGES
 
@@ -31,11 +35,12 @@ _TOKENS = _PAGE * _PAGES
 def _placements(k_rows: torch.Tensor, v_rows: torch.Tensor) -> dict:
     """``(k, v)`` views of the same ``[tokens, heads, dim]`` rows, by placement."""
     k_row, v_row = k_rows[0].numel(), v_rows[0].numel()
-    entries = torch.zeros(_TOKENS, k_row + v_row + 16, dtype=_DTYPE, device=_DEVICE)
+    dtype = k_rows.dtype
+    entries = torch.zeros(_TOKENS, k_row + v_row + 16, dtype=dtype, device=_DEVICE)
     entries[:, :k_row] = k_rows.view(_TOKENS, k_row)
     entries[:, k_row : k_row + v_row] = v_rows.view(_TOKENS, v_row)
     k_region, v_region = _PAGE * k_row, _PAGE * v_row
-    pages = torch.zeros(_PAGES, k_region + v_region + 64, dtype=_DTYPE, device=_DEVICE)
+    pages = torch.zeros(_PAGES, k_region + v_region + 64, dtype=dtype, device=_DEVICE)
     pages[:, :k_region] = k_rows.view(_PAGES, k_region)
     pages[:, k_region : k_region + v_region] = v_rows.view(_PAGES, v_region)
     return {
@@ -240,5 +245,199 @@ def test_verify_reads_every_placement_bit_identically(case: str):
         )
         assert served, "the verify kernel declined a placement it reads"
         return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+def test_dflash_draft_window_verify_reads_every_placement_bit_identically():
+    k_rows, v_rows, gen = _kv_rows(seed=13)
+    # A window shorter than the longest prefix: its keys start mid-prefix.
+    prefix_lens, num_draft_per_req, window = [37, 70, 5], 4, 40
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    num_draft = len(prefix_lens) * num_draft_per_req
+    qo_indptr = torch.arange(
+        0, num_draft + 1, num_draft_per_req, dtype=torch.int32, device=_DEVICE
+    )
+    h_q = 4 * _H_KV
+    q = torch.randn(num_draft, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+    k_draft = torch.randn(num_draft, _H_KV, _D, generator=gen, device=_DEVICE)
+    v_draft = torch.randn(num_draft, _H_KV, _D, generator=gen, device=_DEVICE)
+    k_draft, v_draft = k_draft.to(_DTYPE), v_draft.to(_DTYPE)
+
+    def run(k, v):
+        assert dflash_draft_swa_verify.can_handle(
+            q,
+            k_draft,
+            v_draft,
+            k,
+            v,
+            qo_indptr,
+            num_draft_per_req,
+            causal=True,
+            sinks=None,
+            logit_cap=0.0,
+            xai_temperature_len=None,
+            score_mod=None,
+        ), "the draft window verify kernel declined a placement it reads"
+        o = torch.zeros(num_draft, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+        dflash_draft_swa_verify.draft_swa_verify_fwd(
+            q,
+            k_draft,
+            v_draft,
+            o,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            num_draft_per_req,
+            _D**-0.5,
+            window,
+        )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+@pytest.mark.skipif(not _IS_HIP, reason="the kernel launches with AMD-only options")
+def test_dflash_block_splitkv_reads_every_placement_bit_identically(monkeypatch):
+    # The DFlash draft block shape: 8 query rows x 8 heads per KV head, head dim
+    # 128, non-causal, over an FP8 prefix.
+    gen = torch.Generator(device=_DEVICE).manual_seed(17)
+
+    def randn(*shape, dtype=_DTYPE):
+        return torch.randn(*shape, generator=gen, device=_DEVICE).to(dtype)
+
+    h_kv, d, rows = _H_KV, 128, 8
+    k_rows = randn(_TOKENS, h_kv, d, dtype=torch.float8_e4m3fn)
+    v_rows = randn(_TOKENS, h_kv, d, dtype=torch.float8_e4m3fn)
+    prefix_lens = [37, 70, 5]
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    num_q = len(prefix_lens) * rows
+    qo_indptr = torch.arange(0, num_q + 1, rows, dtype=torch.int32, device=_DEVICE)
+    q = randn(num_q, 8 * h_kv, d)
+    k_block, v_block = randn(num_q, h_kv, d), randn(num_q, h_kv, d)
+
+    splitkv, launches = extend_module.dflash_block_splitkv, []
+
+    def recording_splitkv(*args, **kwargs):
+        launches.append(args)
+        return splitkv(*args, **kwargs)
+
+    monkeypatch.setattr(extend_module, "_use_dflash_block_splitkv", True)
+    monkeypatch.setattr(extend_module, "dflash_block_splitkv", recording_splitkv)
+
+    def run(k, v):
+        o = torch.zeros(num_q, 8 * h_kv, d, dtype=_DTYPE, device=_DEVICE)
+        before = len(launches)
+        extend_attention_fwd(
+            q,
+            k_block,
+            v_block,
+            o,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            False,
+            None,
+            rows,
+            1.0,
+            1.0,
+            page_size=_PAGE,
+        )
+        assert len(launches) == before + 1, "extend left the DFlash split-KV path"
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+def test_dllm_pack_reads_every_placement_bit_identically():
+    k_rows, v_rows, gen = _kv_rows(seed=19)
+    prefix_lens, current_lens = [20, 0, 33], [9, 14, 1]
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    qo_indptr = torch.zeros(len(current_lens) + 1, dtype=torch.int32, device=_DEVICE)
+    qo_indptr[1:] = torch.cumsum(torch.tensor(current_lens, device=_DEVICE), 0)
+    num_current = sum(current_lens)
+    k_current = torch.randn(num_current, _H_KV, _D, generator=gen, device=_DEVICE)
+    v_current = torch.randn(num_current, _H_KV, _D, generator=gen, device=_DEVICE)
+    k_current, v_current = k_current.to(_DTYPE), v_current.to(_DTYPE)
+    max_length = max(p + c for p, c in zip(prefix_lens, current_lens))
+
+    def run(k, v):
+        dense = torch.zeros(
+            2, sum(prefix_lens) + num_current, _H_KV, _D, dtype=_DTYPE, device=_DEVICE
+        )
+        cu_seqlens = torch.zeros_like(qo_indptr)
+        pack_prefix_current(
+            k_current,
+            v_current,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            dense[0],
+            dense[1],
+            cu_seqlens,
+            max_length,
+        )
+        return dense
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+@pytest.mark.skipif(not _IS_HIP, reason="Inkling2's relative-bias kernels are ROCm's")
+@pytest.mark.parametrize("kernel", ["rel_extend", "rel_verify"])
+def test_inkling2_relative_bias_reads_every_placement_bit_identically(kernel: str):
+    from sglang.kernels.ops.attention import inkling2_attn_hip
+
+    k_rows, v_rows, gen = _kv_rows(seed=23)
+    if kernel == "rel_extend":
+        attention, prefix_lens, extend_lens = (
+            inkling2_attn_hip.rel_extend_attention,
+            [20, 0, 33],
+            [9, 14, 1],
+        )
+    else:
+        attention, prefix_lens, extend_lens = (
+            inkling2_attn_hip.rel_verify_attention,
+            [37, 70, 5],
+            [4, 4, 4],
+        )
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32, device=_DEVICE)
+    qo_indptr[1:] = torch.cumsum(torch.tensor(extend_lens, device=_DEVICE), 0)
+    num_extend, h_q = sum(extend_lens), 4 * _H_KV
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=gen, device=_DEVICE).to(_DTYPE)
+
+    q = randn(num_extend, h_q, _D)
+    k_extend, v_extend = randn(num_extend, _H_KV, _D), randn(num_extend, _H_KV, _D)
+    rel_bias = randn(num_extend, h_q, 32)
+
+    def run(k, v):
+        o = torch.zeros(num_extend, h_q, _D, dtype=torch.float32, device=_DEVICE)
+        lse = torch.zeros(num_extend, h_q, dtype=torch.float32, device=_DEVICE)
+        attention(
+            q,
+            k_extend,
+            v_extend,
+            k,
+            v,
+            rel_bias,
+            o,
+            lse,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            max(extend_lens),
+            _D**-0.5,
+            page_size=_PAGE,
+        )
+        return torch.cat([o.flatten(), lse.flatten()])
 
     _assert_all_equal(_run_each_placement(k_rows, v_rows, run))

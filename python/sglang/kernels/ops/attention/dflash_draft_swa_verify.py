@@ -14,6 +14,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import (
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+)
 from sglang.srt.utils import is_gfx1250_supported, is_hip
 
 _IS_HIP = is_hip()
@@ -32,8 +37,8 @@ def _draft_swa_stage1(
     stride_kht,
     stride_vt,
     stride_vht,
-    K_Buffer,  # [slots, Hkv, D]
-    V_Buffer,  # [slots, Hkv, Dv]
+    K_Buffer,  # [slots, Hkv, D], or [pages, PAGE_SIZE, Hkv, D]
+    V_Buffer,  # [slots, Hkv, Dv], or [pages, PAGE_SIZE, Hkv, Dv]
     qo_indptr,
     kv_indptr,
     kv_indices,
@@ -46,6 +51,8 @@ def _draft_swa_stage1(
     stride_kh,
     stride_vbs,
     stride_vh,
+    stride_kpage,
+    stride_vpage,
     stride_ob,
     stride_oh,
     stride_os,
@@ -61,6 +68,7 @@ def _draft_swa_stage1(
     DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     LB: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     b = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -144,13 +152,9 @@ def _draft_swa_stage1(
             offs_n = start_n + tl.arange(0, BLOCK_N)
             mask_n = offs_n < n_hi
             loc = tl.load(kv_indices + kv_start + offs_n, mask=mask_n, other=0)
-            # int64: an int32 slot times a 32-bit stride can pass 2**31.
-            loc = loc.to(tl.int64)
+            k_rows = paged_row_offset(loc, stride_kpage, stride_kbs, PAGE_SIZE)
             k = tl.load(
-                K_Buffer
-                + loc[None, :] * stride_kbs
-                + kvh * stride_kh
-                + offs_d[:, None],
+                K_Buffer + k_rows[None, :] + kvh * stride_kh + offs_d[:, None],
                 mask=mask_n[None, :],
                 other=0.0,
             )
@@ -159,11 +163,9 @@ def _draft_swa_stage1(
             if SLIDING_WINDOW > 0:
                 vis = vis & ((P + row_l)[:, None] <= offs_n[None, :] + SLIDING_WINDOW)
             qk = tl.where(vis, qk, float("-inf"))
+            v_rows = paged_row_offset(loc, stride_vpage, stride_vbs, PAGE_SIZE)
             v = tl.load(
-                V_Buffer
-                + loc[:, None] * stride_vbs
-                + kvh * stride_vh
-                + offs_dv[None, :],
+                V_Buffer + v_rows[:, None] + kvh * stride_vh + offs_dv[None, :],
                 mask=mask_n[:, None],
                 other=0.0,
             )
@@ -294,12 +296,15 @@ def can_handle(
         return False
     if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
         return False
+    # [slots, Hkv, D] or [pages, page_size, Hkv, D] caches.
+    if k_buffer.dim() not in (3, 4) or v_buffer.dim() not in (3, 4):
+        return False
     hq, hkv, d, dv = q.shape[1], k.shape[1], q.shape[2], v.shape[2]
     if hkv == 0 or hq % hkv:
         return False
-    if k.shape[2] != d or k_buffer.shape[2] != d or v_buffer.shape[2] != dv:
+    if k.shape[2] != d or k_buffer.shape[-1] != d or v_buffer.shape[-1] != dv:
         return False
-    if k_buffer.shape[1] != hkv or v_buffer.shape[1] != hkv:
+    if k_buffer.shape[-2] != hkv or v_buffer.shape[-2] != hkv:
         return False
     if d not in (64, 128, 256) or dv not in (64, 128, 256):
         return False
@@ -338,7 +343,8 @@ def draft_swa_verify_fwd(
     num_warps=4,
 ):
     """q: [T, Hq, D]; k/v: [T, Hkv, D] (may be strided column slices);
-    o: [T, Hq, Dv] output. kv_indptr/kv_indices describe the (window) prefix.
+    o: [T, Hq, Dv] output; k_buffer/v_buffer: [slots, Hkv, D] or
+    [pages, page_size, Hkv, D]. kv_indptr/kv_indices describe the (window) prefix.
     """
     bs = qo_indptr.shape[0] - 1
     hq, hkv, d, dv = q.shape[1], k.shape[1], q.shape[2], v.shape[2]
@@ -355,6 +361,9 @@ def draft_swa_verify_fwd(
         if sliding_window_size and sliding_window_size > 0
         else 0
     )
+    page_size = kernel_page_size(k_buffer, v_buffer)
+    k_page_stride, k_row_stride = page_and_row_stride(k_buffer, page_size)
+    v_page_stride, v_row_stride = page_and_row_stride(v_buffer, page_size)
     _draft_swa_stage1[(bs, hkv, n_splits + 1)](
         q,
         k,
@@ -373,10 +382,12 @@ def draft_swa_verify_fwd(
         sm_scale,
         q.stride(0),
         q.stride(1),
-        k_buffer.stride(0),
-        k_buffer.stride(1),
-        v_buffer.stride(0),
-        v_buffer.stride(1),
+        k_row_stride,
+        k_buffer.stride(-2),
+        v_row_stride,
+        v_buffer.stride(-2),
+        k_page_stride,
+        v_page_stride,
         att_out.stride(0),
         att_out.stride(1),
         att_out.stride(2),
@@ -392,6 +403,7 @@ def draft_swa_verify_fwd(
         DV=dv,
         BLOCK_N=block_n,
         LB=max(16, l_pad),
+        PAGE_SIZE=page_size,
         num_warps=num_warps,
         num_stages=1,
         **_AMD_KW,

@@ -64,6 +64,14 @@ class WaveAttnBackend(AttentionBackend):
 
         super().__init__()
 
+        key_rows = model_runner.token_to_kv_pool.get_key_buffer(0)
+        if key_rows.dim() != 3:
+            raise NotImplementedError(
+                "The wave attention backend reads KV rows as [slots, heads, dim]; "
+                f"this pool keeps them as {tuple(key_rows.shape)} (an HND pool, "
+                "SGLANG_USE_HND_KVCACHE). Choose another --attention-backend."
+            )
+
         # Set unique cache dir for each process to avoid cache write races
         import wave_lang.kernel.wave.cache as cache
 

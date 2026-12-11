@@ -243,7 +243,7 @@ def rel_extend_attention(
     page_size=1,
 ):
     """q (tokens, heads, d); k_ext / v_ext (tokens, kv_heads, d); k_buf / v_buf the
-    paged cache (slots, kv_heads, d), viewed as (pages, page_size, kv_heads, d);
+    cache (slots, kv_heads, d) or (pages, page_size, kv_heads, d), read as the latter;
     rel_bias (tokens, heads, extent); o (tokens, heads, d); lse (tokens, heads), FP32."""
     tokens, heads, d = q.shape
     kv_heads = k_ext.shape[1]

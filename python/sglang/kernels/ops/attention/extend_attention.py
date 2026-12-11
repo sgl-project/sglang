@@ -1046,7 +1046,8 @@ def extend_attention_fwd(
         and (sliding_window_size < 0 or sliding_window_size >= 8)
         and q_extend.dtype == k_extend.dtype == v_extend.dtype == torch.bfloat16
         and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
-        and k_buffer.ndim == v_buffer.ndim == 3
+        and k_buffer.ndim in (3, 4)
+        and v_buffer.ndim in (3, 4)
         and o_extend.is_contiguous()
         and custom_mask is None
         and sinks is None
