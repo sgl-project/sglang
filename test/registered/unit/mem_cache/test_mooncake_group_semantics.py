@@ -19,9 +19,14 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+_UNSET = object()
+
+
 class ReplicateConfigWithGroupIds:
     def __init__(self):
         self.group_ids = None
+        self.replica_num = 1
+        self.dfs_replica_num = 0
 
 
 class ReplicateConfigWithoutGroupIds:
@@ -39,6 +44,12 @@ class ReplicateConfigWithClassGroupIdsAndRequiredInit:
 
     def __init__(self, required):
         self.group_ids = required
+
+
+class ReplicateConfigWithoutDfsReplica:
+    def __init__(self):
+        self.group_ids = None
+        self.replica_num = 1
 
 
 def _fake_mooncake_modules(fake_store_cls, replicate_config_cls):
@@ -89,20 +100,34 @@ def _fake_store_class():
 
         def __init__(self):
             self.setup_calls = []
+            self.setup_dummy_calls = []
             self.batch_put_calls = []
             self.batch_exist_calls = []
+            self.put_calls = []
+            self.has_memory_segment = True
             self.existing_keys = set()
             self.objects = {}
             type(self).instances.append(self)
 
         def setup(self, *args, **kwargs):
             self.setup_calls.append((args, kwargs))
+            self.has_memory_segment = args[2] > 0
+            return 0
+
+        def setup_dummy(self, *args, **kwargs):
+            self.setup_dummy_calls.append((args, kwargs))
             return 0
 
         def register_buffer(self, *args, **kwargs):
             return 0
 
         def put(self, key, value, *args):
+            if len(args) > 1 or (args and args[0] is None):
+                raise TypeError("put expects an omitted config or a ReplicateConfig")
+            self.put_calls.append((key, value, args))
+            replica_num = args[0].replica_num if args else 1
+            if replica_num > 0 and not self.has_memory_segment:
+                return -1
             self.objects[key] = value
             return 0
 
@@ -214,6 +239,11 @@ class FakeMultiBufferPool:
 def _make_config(
     *,
     enable_group_semantics=True,
+    replica_num=1,
+    dfs_replica_num=0,
+    tenant_id="default",
+    enable_ssd_offload=None,
+    ssd_offload_path=None,
     extra_backend_tag=None,
     model_name=None,
     is_mla_model=False,
@@ -222,11 +252,21 @@ def _make_config(
     tp_size=1,
     tp_lcm_size=None,
 ):
+    if enable_ssd_offload is None:
+        enable_ssd_offload = dfs_replica_num > 0
+    if ssd_offload_path is None and dfs_replica_num > 0:
+        ssd_offload_path = "/tmp"
+
     extra_config = {
         "master_server_address": "127.0.0.1:50051",
         "check_server": False,
         "global_segment_size": 1024 * 1024,
         "enable_group_semantics": enable_group_semantics,
+        "replica_num": replica_num,
+        "dfs_replica_num": dfs_replica_num,
+        "tenant_id": tenant_id,
+        "enable_ssd_offload": enable_ssd_offload,
+        "ssd_offload_path": ssd_offload_path,
     }
     if extra_backend_tag is not None:
         extra_config["extra_backend_tag"] = extra_backend_tag
@@ -252,6 +292,12 @@ def _make_store(
     *,
     enable_group_semantics=True,
     replicate_config_cls=ReplicateConfigWithGroupIds,
+    replica_num=1,
+    dfs_replica_num=0,
+    tenant_id="default",
+    enable_ssd_offload=None,
+    ssd_offload_path=None,
+    storage_backend_descriptor="distributed_storage_backend",
     extra_backend_tag=None,
     model_name=None,
     is_mla_model=False,
@@ -260,10 +306,17 @@ def _make_store(
     tp_size=1,
     tp_lcm_size=None,
     storage_config=None,
+    global_segment_size=1024 * 1024,
+    local_buffer_size=_UNSET,
 ):
     fake_store_cls = _fake_store_class()
     cfg = storage_config or _make_config(
         enable_group_semantics=enable_group_semantics,
+        replica_num=replica_num,
+        dfs_replica_num=dfs_replica_num,
+        tenant_id=tenant_id,
+        enable_ssd_offload=enable_ssd_offload,
+        ssd_offload_path=ssd_offload_path,
         extra_backend_tag=extra_backend_tag,
         model_name=model_name,
         is_mla_model=is_mla_model,
@@ -273,18 +326,27 @@ def _make_store(
         tp_lcm_size=tp_lcm_size,
     )
 
-    with patch.dict(
-        "sys.modules",
-        {
-            **_fake_mooncake_modules(fake_store_cls, replicate_config_cls),
-            **_fake_host_pool_modules(),
-        },
-    ):
-        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-            MooncakeStore,
-        )
+    if storage_config is None:
+        cfg.extra_config["global_segment_size"] = global_segment_size
+    if local_buffer_size is not _UNSET:
+        cfg.extra_config["local_buffer_size"] = local_buffer_size
 
-        store = MooncakeStore(cfg)
+    with patch.dict(
+        "os.environ",
+        {"MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": storage_backend_descriptor},
+    ):
+        with patch.dict(
+            "sys.modules",
+            {
+                **_fake_mooncake_modules(fake_store_cls, replicate_config_cls),
+                **_fake_host_pool_modules(),
+            },
+        ):
+            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+                MooncakeStore,
+            )
+
+            store = MooncakeStore(cfg)
 
     return store, fake_store_cls.instances[-1]
 
@@ -450,6 +512,243 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         ]
         self.assertEqual(len(set(prefixes)), len(variants))
 
+    def test_default_local_buffer_size_is_preserved(self):
+        _, fake_store = _make_store()
+        self.assertEqual(fake_store.setup_calls[0][0][3], 16 * 1024 * 1024)
+
+    def test_local_buffer_size_is_forwarded_without_rank_division(self):
+        for value, expected in (
+            (64 * 1024 * 1024, 64 * 1024 * 1024),
+            ("67108864", 64 * 1024 * 1024),
+            (" 2GB ", 2 * 1024**3),
+        ):
+            with self.subTest(value=value):
+                _, fake_store = _make_store(local_buffer_size=value, tp_size=2)
+                self.assertEqual(fake_store.setup_calls[0][0][3], expected)
+
+    def test_zero_local_buffer_size_skips_warmup_without_dfs(self):
+        for value in (0, "0gb"):
+            with self.subTest(value=value):
+                _, fake_store = _make_store(local_buffer_size=value)
+                self.assertEqual(fake_store.setup_calls[0][0][3], 0)
+                self.assertEqual(fake_store.put_calls, [])
+
+    def test_embedded_dfs_replica_requires_positive_local_buffer_size(self):
+        for value in (0, "0gb"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "positive local_buffer_size"):
+                    _make_store(dfs_replica_num=1, local_buffer_size=value)
+
+    def test_invalid_local_buffer_size_fails_before_setup(self):
+        for value in (-1, True, 1.5, None, "-1gb", "1.5gb", "invalid"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "local_buffer_size"):
+                    _make_store(local_buffer_size=value)
+
+    def test_standalone_dummy_forwards_dfs_replica_and_local_buffer_size(self):
+        fake_store_cls = _fake_store_class()
+        with patch.dict(
+            "sys.modules",
+            {
+                **_fake_mooncake_modules(fake_store_cls, ReplicateConfigWithGroupIds),
+                **_fake_host_pool_modules(),
+            },
+        ):
+            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+                MooncakeHostTensorAllocator,
+                MooncakeStore,
+            )
+
+            mem_pool = types.SimpleNamespace(
+                allocator=MooncakeHostTensorAllocator.__new__(
+                    MooncakeHostTensorAllocator
+                ),
+                kv_buffer=torch.empty((64,), dtype=torch.uint8),
+            )
+            cfg = _make_config(
+                replica_num=0,
+                dfs_replica_num=1,
+                enable_ssd_offload=False,
+                ssd_offload_path=None,
+            )
+            cfg.extra_config.update(
+                {
+                    "standalone_storage": True,
+                    "client_server_address": "127.0.0.1:50052",
+                    "local_buffer_size": "1gb",
+                }
+            )
+            MooncakeStore(cfg, mem_pool=mem_pool)
+
+        fake_store = fake_store_cls.instances[-1]
+        self.assertEqual(len(fake_store.setup_dummy_calls), 1)
+        dummy_args = fake_store.setup_dummy_calls[0][0]
+        self.assertEqual(dummy_args[0], 64)
+        self.assertEqual(dummy_args[1], 1024**3)
+        self.assertEqual(dummy_args[2], "127.0.0.1:50052")
+        warmup_config = fake_store.put_calls[0][2][0]
+        self.assertEqual(warmup_config.replica_num, 0)
+        self.assertEqual(warmup_config.dfs_replica_num, 1)
+
+    def test_default_warmup_uses_two_arg_put(self):
+        _, fake_store = _make_store()
+
+        self.assertEqual(len(fake_store.put_calls), 1)
+        self.assertEqual(fake_store.put_calls[0][2], ())
+
+    def test_custom_warmup_uses_request_scoped_replica_config(self):
+        store, fake_store = _make_store(replica_num=2, dfs_replica_num=1)
+        warmup_config = fake_store.put_calls[0][2][0]
+        self.assertEqual(warmup_config.replica_num, 2)
+        self.assertEqual(warmup_config.dfs_replica_num, 1)
+        self.assertIsNone(warmup_config.group_ids)
+
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+        store.batch_set_v1(["page0"], torch.tensor([0]))
+        write_config = fake_store.batch_put_calls[0]["args"][0]
+        self.assertIsNot(warmup_config, write_config)
+        self.assertIsNone(warmup_config.group_ids)
+
+    def test_dfs_only_initializes_and_writes_without_memory_segments(self):
+        store, fake_store = _make_store(
+            replica_num=0, dfs_replica_num=1, global_segment_size=0
+        )
+        self.assertFalse(fake_store.has_memory_segment)
+        warmup_config = fake_store.put_calls[0][2][0]
+        self.assertEqual(warmup_config.replica_num, 0)
+        self.assertEqual(warmup_config.dfs_replica_num, 1)
+
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+        self.assertEqual(store.batch_set_v1(["page0"], torch.tensor([0])), [True])
+        write_config = fake_store.batch_put_calls[0]["args"][0]
+        self.assertEqual(write_config.replica_num, 0)
+        self.assertEqual(write_config.dfs_replica_num, 1)
+
+    def test_dfs_replica_config_is_forwarded(self):
+        store, fake_store = _make_store(
+            enable_group_semantics=False,
+            replica_num=1,
+            dfs_replica_num=1,
+        )
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+
+        result = store.batch_set_v1(["page0"], torch.tensor([0]))
+
+        self.assertEqual(result, [True])
+        call = fake_store.batch_put_calls[0]
+        self.assertEqual(len(call["args"]), 1)
+        self.assertEqual(call["args"][0].replica_num, 1)
+        self.assertEqual(call["args"][0].dfs_replica_num, 1)
+
+    def test_replica_config_composes_with_group_semantics(self):
+        store, fake_store = _make_store(replica_num=2, dfs_replica_num=1)
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+
+        result = store.batch_set_v1(["page0"], torch.tensor([0]))
+
+        self.assertEqual(result, [True])
+        config = fake_store.batch_put_calls[0]["args"][0]
+        self.assertEqual(config.replica_num, 2)
+        self.assertEqual(config.dfs_replica_num, 1)
+        self.assertEqual(
+            config.group_ids,
+            ["sglang-hicache:page0", "sglang-hicache:page0"],
+        )
+
+    def test_replica_config_is_request_scoped(self):
+        store, fake_store = _make_store(dfs_replica_num=1)
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+
+        store.batch_set_v1(["page0"], torch.tensor([0]))
+        store.batch_set_v1(["page1"], torch.tensor([1]))
+
+        first_config = fake_store.batch_put_calls[0]["args"][0]
+        second_config = fake_store.batch_put_calls[1]["args"][0]
+        self.assertIsNot(first_config, second_config)
+        self.assertEqual(
+            first_config.group_ids,
+            ["sglang-hicache:page0", "sglang-hicache:page0"],
+        )
+        self.assertEqual(
+            second_config.group_ids,
+            ["sglang-hicache:page1", "sglang-hicache:page1"],
+        )
+
+    def test_dfs_replica_config_is_forwarded_to_multi_buffer_put(self):
+        store, fake_store = _make_store(
+            enable_group_semantics=False,
+            dfs_replica_num=1,
+            is_mla_model=True,
+        )
+        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
+
+        result = store.batch_set_v2(
+            [
+                PoolTransfer(
+                    name=PoolName.DEEPSEEK_V4_C4,
+                    keys=["page0"],
+                    host_indices=torch.tensor([0]),
+                )
+            ]
+        )
+
+        self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [True])
+        call = fake_store.batch_put_calls[0]
+        self.assertEqual(call["method"], "batch_put_from_multi_buffers")
+        self.assertEqual(call["args"][0].dfs_replica_num, 1)
+
+    def test_invalid_replica_counts_fail_during_initialization(self):
+        with self.assertRaisesRegex(ValueError, "at least one memory or DFS replica"):
+            _make_store(replica_num=0)
+
+        with self.assertRaisesRegex(ValueError, "replica_num must be non-negative"):
+            _make_store(replica_num=-1, dfs_replica_num=1)
+
+        with self.assertRaisesRegex(ValueError, "dfs_replica_num must be 0 or 1"):
+            _make_store(dfs_replica_num=2)
+
+    def test_non_integer_replica_counts_fail_during_initialization(self):
+        for field, value in (
+            ("replica_num", 1.5),
+            ("dfs_replica_num", 0.5),
+            ("replica_num", True),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(ValueError, f"{field} must be an integer"):
+                    _make_store(**{field: value})
+
+    def test_dfs_replica_rejects_non_default_tenant(self):
+        with self.assertRaisesRegex(
+            ValueError, "DFS replicas currently require tenant_id='default'"
+        ):
+            _make_store(dfs_replica_num=1, tenant_id="tenant-a")
+
+    def test_embedded_dfs_replica_requires_ssd_offload(self):
+        with self.assertRaisesRegex(ValueError, "enable_ssd_offload=true"):
+            _make_store(dfs_replica_num=1, enable_ssd_offload=False)
+
+    def test_embedded_dfs_replica_requires_distributed_backend(self):
+        with self.assertRaisesRegex(
+            ValueError, "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"
+        ):
+            _make_store(
+                dfs_replica_num=1,
+                storage_backend_descriptor="bucket_storage_backend",
+            )
+
+    def test_embedded_dfs_replica_requires_absolute_storage_path(self):
+        for path in ("", "relative/path", 123):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "absolute ssd_offload_path"):
+                    _make_store(dfs_replica_num=1, ssd_offload_path=path)
+
+    def test_dfs_replica_requires_new_mooncake(self):
+        with self.assertRaisesRegex(RuntimeError, "dfs_replica_num"):
+            _make_store(
+                replicate_config_cls=ReplicateConfigWithoutDfsReplica,
+                dfs_replica_num=1,
+            )
+
     def test_dcp_logical_batches_groups_and_pp_isolation(self):
         base = replace(
             _make_config(is_mla_model=True, tp_size=4),
@@ -530,6 +829,39 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [True, True])
         config = fake_store.batch_put_calls[0]["args"][0]
         self.assertEqual(config.session_ids, ["session-a", "session-a"])
+
+    def test_v2_put_composes_replica_config_with_session_ids(self):
+        class ReplicateConfigWithReplicaAndSessionIds(ReplicateConfigWithGroupIds):
+            def __init__(self):
+                super().__init__()
+                self.session_ids = None
+
+        store, fake_store = _make_store(
+            enable_group_semantics=True,
+            replicate_config_cls=ReplicateConfigWithReplicaAndSessionIds,
+            replica_num=2,
+            dfs_replica_num=1,
+            is_mla_model=True,
+        )
+        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
+
+        result = store.batch_set_v2(
+            [
+                PoolTransfer(
+                    name=PoolName.DEEPSEEK_V4_C4,
+                    keys=["page0"],
+                    host_indices=torch.tensor([0]),
+                )
+            ],
+            HiCacheStorageExtraInfo(extra_info={"session_id": "session-a"}),
+        )
+
+        self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [True])
+        config = fake_store.batch_put_calls[0]["args"][0]
+        self.assertEqual(config.replica_num, 2)
+        self.assertEqual(config.dfs_replica_num, 1)
+        self.assertEqual(config.group_ids, ["sglang-hicache:page0"])
+        self.assertEqual(config.session_ids, ["session-a"])
 
     def test_v2_mixed_hits_build_metadata_only_for_missing_pages(self):
         """Pages already in the store must not have buffer metadata built for them."""
