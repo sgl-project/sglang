@@ -3,7 +3,7 @@
 A Mooncake (L3) fetch after flush_cache has emptied the device and host tiers
 must reproduce the golden greedy continuation over COMPARE_TOKENS. This file runs
 the host (L2) reload and the direct io backend; the kernel io backend's L3
-restore runs per PR in test_hicache_xpu_storage.py.
+restore runs per PR in test_hicache_xpu_storage_mooncake_mla.py.
 
 Mooncake runs over TCP, so no RDMA NIC is needed; HiCache hands it host-pool
 pages, so the transfer engine never touches XPU memory.

@@ -69,6 +69,12 @@ def l3_image_missing_reason() -> Optional[str]:
         has_store = importlib.util.find_spec("mooncake._store") is not None
     except ModuleNotFoundError:
         has_store = False
+    except (ImportError, OSError) as e:
+        # find_spec imports the mooncake package first; one that is installed but
+        # fails to load is a broken image, not an old one, so fail, never skip.
+        raise RuntimeError(
+            f"mooncake is installed but fails to import in XPU CI: {e!r}"
+        ) from e
     if has_store:
         return None
     return (

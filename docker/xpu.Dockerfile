@@ -230,7 +230,9 @@ RUN export PKG_CONFIG_PATH=${ABSEIL_PREFIX}/lib/pkgconfig:${UCX_INSTALL_DIR}/lib
     pip install --no-cache-dir --no-deps build/src/bindings/python/nixl-meta/nixl-*-py3-none-any.whl && \
     xargs -r pip uninstall -y < /tmp/nixl-build-only.txt && \
     cd / && rm -rf /tmp/nixl /tmp/nixl-build-only.txt
-RUN python -c "import nixl; nixl.nixl_agent('agent1')"
+# The HiCache L3 tests need the POSIX plugin; fail the build, not the test run,
+# if it did not build or load.
+RUN python -c "import nixl; a = nixl.nixl_agent('agent1'); assert 'POSIX' in a.get_plugin_list(), a.get_plugin_list()"
 
 # The PD tests launch sgl-router between the prefill and decode servers, built
 # from the same clone as the sglang install above.
