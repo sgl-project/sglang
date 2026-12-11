@@ -56,13 +56,60 @@ def set_prometheus_multiproc_dir():
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
 
+def _make_threaded_metrics_app(registry):
+    """Like prometheus_client.make_asgi_app, but bakes the output in a worker thread.
+
+    Building the multiprocess exposition (mmap merge, text, gzip) takes tens of
+    milliseconds; on the event loop it stalls every streaming response for that
+    long on each scrape.
+    """
+    import asyncio
+    from urllib.parse import parse_qs
+
+    from prometheus_client.exposition import _bake_output
+
+    async def metrics_app(scope, receive, send):
+        assert scope.get("type") == "http"
+        params = parse_qs(scope.get("query_string", b"").decode("utf8"))
+
+        def header(name):
+            return ",".join(
+                v.decode("utf8")
+                for k, v in scope.get("headers")
+                if k.decode("utf8").lower() == name
+            )
+
+        status, out_headers, output = await asyncio.to_thread(
+            _bake_output,
+            registry,
+            header("accept"),
+            header("accept-encoding"),
+            params,
+            False,
+        )
+        payload = await receive()
+        if payload.get("type") == "http.request":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": int(status.split(" ")[0]),
+                    "headers": [
+                        tuple(x.encode("utf8") for x in h) for h in out_headers
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": output})
+
+    return metrics_app
+
+
 def add_prometheus_middleware(app):
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
+    from prometheus_client import CollectorRegistry, multiprocess
 
     registry = CollectorRegistry()
     multiprocess.MultiProcessCollector(registry)
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
+    metrics_route = Mount("/metrics", _make_threaded_metrics_app(registry))
 
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
