@@ -997,3 +997,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             available_size = from_cp_sharded(available_size)
         evictable_size = self.evictable_size()
         return f"Available tokens: {available_size + evictable_size} ({available_size=} + {evictable_size=})\n"
+
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        """Seconds since the most recently evicted GPU KV page was last accessed."""
+        return None
