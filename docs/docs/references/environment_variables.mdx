@@ -1990,6 +1990,11 @@ SGLang supports various environment variables that can be used to configure its 
   </thead>
   <tbody>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_AITER_FP8_PREFILL_Q</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Opt in to static unit-scale FP8 Q on eligible generic AITER unified prefill/extend with FP8 KV; validate model accuracy first.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_AITER_AG</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4. Set to <code>false</code> to send all-gathers to RCCL.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
@@ -2086,6 +2091,26 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
   </tbody>
 </table>
+
+### Static FP8 Q for unified prefill
+
+`SGLANG_ENABLE_AITER_FP8_PREFILL_Q` is a HIP-only opt-in (default `false`) for target-model `EXTEND` and `MIXED` batches using generic AITER unified attention over an FP8 KV cache. Eligible single-sequence and multi-sequence calls both use the option. Wider heads and nonzero softcap are eligible on supported HIP architectures using that route. Draft backends are excluded even when their initial prefill uses `EXTEND` or `MIXED`; `TARGET_VERIFY`, `DRAFT_EXTEND_V2` and diffusion extend retain their existing Q policy. MLA, vectorized 5D caches and CK prefill are unaffected. Muse models keep their dynamic Q policy even when specialized dispatch is unavailable and they fall back to generic attention.
+
+Enable both the unified route and the option before starting your server:
+
+```bash
+SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_ENABLE_AITER_FP8_PREFILL_Q=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2 --attention-backend aiter --kv-cache-dtype fp8_e4m3 --page-size 64
+```
+
+To roll back, restart with `SGLANG_ENABLE_AITER_FP8_PREFILL_Q=0`. The option is read once at backend construction; changing the environment of an existing backend does not change its decision. If the configured backend cannot use it, the server logs one startup explanation.
+
+The saturated quantizer uses the backend's fixed unit Q scale, matching its existing decode policy. It does not consume checkpoint-provided Q scales such as a layer's `q_scale_float`. Calibrated K/V scales remain separate. Unit-scale Q saturates at 448 for e4m3fn and 240 for e4m3fnuz, and small values lose precision or underflow. You must validate accuracy with both short and long contexts, including attention sinks and sliding-window layers, before opting in; there is no runtime accuracy check. Other models and architectures, including softcap models, need their own task validation.
+
+In the tested AITER revision, eligible gfx1250 2D prefill shapes with Gluon available select the Gluon kernel when FP8 Q and KV dtypes match; BF16 Q with FP8 KV selects Triton 2D. Softcap, query bias, ALiBi or unequal Q/V head dimensions prevent this Gluon route. The option therefore changes the kernel implementation as well as enabling FP8-by-FP8 QK instead of upcasting K for BF16 Q. For a strided QKV slice, preparation also adds a contiguous copy and a quantizer launch. The measured contribution of the kernel switch remains unprofiled.
+
+On gpt-oss-120b/gfx1250, TP2 with FP8 KV and a single 64k prefill budget, sampled comparisons averaged about one fewer correct GSM8K answer out of 256 when enabled; a small 32k RULER2 sample had one fewer correct example, within observed rerun variation. These samples do not establish accuracy for your model or context lengths.
+
+On gpt-oss-120b/gfx1250, TP2 with FP8 KV, 32k input and a 16k prefill budget, sampled batch-1 and batch-8 workloads had about 27-28% lower warm TTFT. The first long request after startup can be much slower; this option does not add a long-context startup warmup, so include a representative long prefill in workload warmup and measure first and warm requests separately.
 
 ## NPU (Ascend)
 
