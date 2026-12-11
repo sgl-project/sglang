@@ -37,6 +37,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     parse_cuda_graph_backend_arg,
     parse_cuda_graph_config_arg,
 )
+from sglang.srt.sampling.watermarking.config import DEFAULT_MAX_CONTEXTS
 from sglang.srt.utils.common import human_readable_int
 
 
@@ -104,7 +105,7 @@ class ExecFeatures(msgspec.Struct):
         Optional[str],
         "Watermark settings as a JSON file path or an inline JSON object with "
         "optional default_enabled and enforce_all fields; gumbel reads key, key_b, "
-        "context_window, mixing_probability, and max_probability; synthid reads "
+        "context_window, max_contexts, mixing_probability, and max_probability; synthid reads "
         "keys, ngram_len, num_candidates, context_history_size, and "
         "skip_first_ngram_calls.",
     ] = None
@@ -120,6 +121,10 @@ class ExecFeatures(msgspec.Struct):
         int,
         Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
     ] = 4
+    watermark_max_contexts: A[
+        int,
+        Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
+    ] = DEFAULT_MAX_CONTEXTS
     watermark_mixing_probability: A[
         float,
         Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
