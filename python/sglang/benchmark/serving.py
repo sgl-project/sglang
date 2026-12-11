@@ -94,6 +94,11 @@ class RequestFuncInput:
     extra_request_body: Dict[str, Any]
     timestamp: Optional[float] = None
     routing_key: Optional[str] = None
+    # perf_counter() instant at which the arrival schedule released this request,
+    # i.e. before the --max-concurrency semaphore can delay its dispatch. Unlike
+    # ``timestamp`` (a dataset trace offset in ms), this is a client clock reading.
+    # Optional: callers that do not set it keep the previous behaviour.
+    arrival_time: Optional[float] = None
 
 
 @dataclass
@@ -115,6 +120,10 @@ class RequestFuncOutput:
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
     spec_cap_lens_histogram: List[int] = field(default_factory=list)
+    # Client-side queueing in seconds: dispatch (concurrency permit acquired)
+    # minus arrival. Additive only -- ``ttft``, ``latency`` and ``itl`` keep their
+    # dispatch-referenced meaning. None when no arrival time was recorded.
+    queue_time: Optional[float] = None
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
@@ -1087,6 +1096,13 @@ class BenchmarkMetrics:
     max_output_tokens_per_s: float = 0.0
     max_concurrent_requests: int = 0
 
+    # Client-side queue time (arrival -> dispatch, ms). Additive: TTFT/E2E/ITL
+    # above stay dispatch-referenced. Zero when no arrival time was recorded.
+    mean_queue_time_ms: float = 0.0
+    median_queue_time_ms: float = 0.0
+    p99_queue_time_ms: float = 0.0
+    max_queue_time_ms: float = 0.0
+
 
 async def get_request(
     input_requests: List[DatasetRow],
@@ -1152,6 +1168,7 @@ def calculate_metrics(
     ttfts: List[float] = []
     e2e_latencies: List[float] = []
     retokenized_itls: List[float] = []
+    queue_times: List[float] = []
 
     use_retokenized_itl = (
         accept_length is not None
@@ -1187,6 +1204,8 @@ def calculate_metrics(
             ttfts.append(outputs[i].ttft)
 
             e2e_latencies.append(outputs[i].latency)
+            if outputs[i].queue_time is not None:
+                queue_times.append(outputs[i].queue_time)
 
             completed += 1
         else:
@@ -1308,6 +1327,10 @@ def calculate_metrics(
         concurrency=np.sum(e2e_latencies) / dur_s,
         max_output_tokens_per_s=max_output_tokens_per_s,
         max_concurrent_requests=max_concurrent_requests,
+        mean_queue_time_ms=np.mean(queue_times or 0) * 1000,
+        median_queue_time_ms=np.median(queue_times or 0) * 1000,
+        p99_queue_time_ms=np.percentile(queue_times or 0, 99) * 1000,
+        max_queue_time_ms=np.max(queue_times or 0) * 1000,
     )
 
     return metrics, output_lens
@@ -1447,9 +1470,29 @@ async def benchmark(
 
     async def limited_request_func(request_func_input, pbar):
         if semaphore is None:
-            return await request_func(request_func_input=request_func_input, pbar=pbar)
-        async with semaphore:
-            return await request_func(request_func_input=request_func_input, pbar=pbar)
+            dispatch_time = time.perf_counter()
+            output = await request_func(
+                request_func_input=request_func_input, pbar=pbar
+            )
+        else:
+            async with semaphore:
+                # Dispatch starts only once the permit is held. The wait above is
+                # client-side queueing, which no dispatch-referenced metric covers.
+                dispatch_time = time.perf_counter()
+                output = await request_func(
+                    request_func_input=request_func_input, pbar=pbar
+                )
+        arrival_time = request_func_input.arrival_time
+        if arrival_time is not None:
+            queue_time = dispatch_time - arrival_time
+            if isinstance(output, list):
+                # Multi-turn holds one permit across rounds, so the queueing is
+                # attributed to the first round; later rounds are not re-queued.
+                if output:
+                    output[0].queue_time = queue_time
+            else:
+                output.queue_time = queue_time
+        return output
 
     # Warmup
     print(f"Starting warmup with {warmup_requests} sequences...")
@@ -1602,6 +1645,9 @@ async def benchmark(
     pbar = None if disable_tqdm else tqdm(total=pbar_total)
     benchmark_requests: List[DatasetRow] = []
     async for request in request_generator:
+        # Arrival = the instant the open-loop schedule releases this request,
+        # before --max-concurrency can meter its dispatch.
+        arrival_time = time.perf_counter()
         benchmark_requests.append(request)
         if lora_names is not None and len(lora_names) != 0:
             if lora_request_distribution == "uniform":
@@ -1633,6 +1679,7 @@ async def benchmark(
             extra_request_body=merged_extra_body,
             timestamp=request.timestamp,
             routing_key=request.routing_key,
+            arrival_time=arrival_time,
         )
 
         tasks.append(
@@ -1768,6 +1815,33 @@ async def benchmark(
             )
         )
     print("{:<40} {:<10.2f}".format("Concurrency:", metrics.concurrency))
+    if any(output.queue_time is not None for output in outputs):
+        print(
+            "{s:{c}^{n}}".format(
+                s="Client Queue Time (arrival -> dispatch)", n=50, c="-"
+            )
+        )
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Mean queue time (ms):", metrics.mean_queue_time_ms
+            )
+        )
+        print(
+            "{:<40} {:<10.2f}".format(
+                "Median queue time (ms):", metrics.median_queue_time_ms
+            )
+        )
+        print(
+            "{:<40} {:<10.2f}".format("P99 queue time (ms):", metrics.p99_queue_time_ms)
+        )
+        print(
+            "{:<40} {:<10.2f}".format("Max queue time (ms):", metrics.max_queue_time_ms)
+        )
+        if max_concurrency and metrics.max_queue_time_ms > 0:
+            print(
+                "Note: TTFT/E2E/ITL above are dispatch-referenced and exclude this "
+                "queue time; --max-concurrency meters dispatch, not arrivals."
+            )
     if accept_length:
         print("{:<40} {:<10.2f}".format("Accept length:", accept_length))
     if goodput:
@@ -1926,6 +2000,10 @@ async def benchmark(
             "accept_length": accept_length,
             "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
             "max_concurrent_requests": metrics.max_concurrent_requests,
+            "mean_queue_time_ms": metrics.mean_queue_time_ms,
+            "median_queue_time_ms": metrics.median_queue_time_ms,
+            "p99_queue_time_ms": metrics.p99_queue_time_ms,
+            "max_queue_time_ms": metrics.max_queue_time_ms,
         }
 
         if goodput:
@@ -1967,6 +2045,7 @@ async def benchmark(
         "input_lens": [output.prompt_len for output in outputs],
         "output_lens": output_lens,
         "ttfts": [output.ttft for output in outputs],
+        "queue_times": [output.queue_time for output in outputs],
         "itls": [output.itl for output in outputs],
         "generated_texts": [output.generated_text for output in outputs],
         "errors": [output.error for output in outputs],
