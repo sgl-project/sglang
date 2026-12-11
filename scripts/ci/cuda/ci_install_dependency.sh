@@ -667,10 +667,12 @@ install_sglang() {
     if [ -n "${RUNNER_NAME:-}" ]; then
         editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
     fi
-    # The extra index keeps the cu134 torch build in scope for pip, which
-    # ignores the pyproject's [tool.uv.sources] entry for torch.
+    # The extra indexes keep the cu134 torch and the +cu134 kernel packages in scope
+    # for pip, which ignores the pyproject's [tool.uv.sources]; PyPI carries the
+    # kernels' CUDA 13.2 builds.
     UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
-        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}" \
+        --extra-index-url "https://docs.sglang.ai/whl/${CU_VERSION}/"
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -728,6 +730,27 @@ if missing:
 EOF
 }
 
+# PyPI carries the CUDA 13.2 builds of the kernel packages (matching PyPI's default
+# torch); CI tests the +${CU_VERSION} builds from the sglang wheel index.
+install_cuda_tagged_kernel_packages() {
+    local packages=(sgl-deep-gemm sgl-deep-ep sgl-flash-mla)
+    # sgl-fa3 publishes only an x86_64 wheel; the pyproject installs it only there.
+    if [ "$ARCH" != "aarch64" ] && [ "$ARCH" != "arm64" ]; then
+        packages+=(sgl-fa3)
+    fi
+    local package pinned wanted
+    for package in "${packages[@]}"; do
+        pinned=$(grep -Po -m1 "(?<=\"${package}==)[0-9A-Za-z\.\-]+" python/pyproject.toml)
+        wanted="${pinned}+${CU_VERSION}"
+        # No reject-local: CI builds none of these locally.
+        if installed_wheel_ok "${package}" "${wanted}"; then
+            echo "${package}==${wanted} already installed, keeping it"
+        else
+            $PIP_CMD install "${package}==${pinned}" --index-url "https://docs.sglang.ai/whl/${CU_VERSION}/" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
+        fi
+    done
+}
+
 install_sglang_kernel() {
     SGL_KERNEL_VERSION_FROM_KERNEL=$(grep -Po '(?<=^version = ")[^"]*' python/sglang/kernels/aot/pyproject.toml)
     SGL_KERNEL_VERSION_FROM_SRT=$(grep -Po -m1 '(?<=sglang-kernel==)[0-9A-Za-z\.\-]+' python/pyproject.toml)
@@ -771,13 +794,7 @@ install_sglang_kernel() {
     else
         echo "CUSTOM_BUILD_SGL_KERNEL=true: keeping freshly built sgl-kernel wheel."
     fi
-    SGL_DEEP_GEMM_VERSION=$(grep -Po -m1 '(?<=sgl-deep-gemm==)[0-9A-Za-z\.\-]+' python/pyproject.toml)
-    # No reject-local: nothing builds sgl-deep-gemm locally.
-    if installed_wheel_ok sgl-deep-gemm "${SGL_DEEP_GEMM_VERSION}"; then
-        echo "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION} already installed, keeping it"
-    else
-        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
-    fi
+    install_cuda_tagged_kernel_packages
 
     mark_step_done "${FUNCNAME[0]}"
 }
