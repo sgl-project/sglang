@@ -1,6 +1,5 @@
-"""ROCm host-pool budgets: the amdgpu driver pins host memory only up to its TTM
-page limit, and hipHostMalloc'd pools only up to the GTT left free, past which
-hipHostMalloc fails while RAM is still free. Off gfx950 only the GTT bound applies."""
+"""On gfx950, the TTM page limit bounds pinned host memory.
+On any ROCm GPU, free GTT also bounds pools with known GTT backing."""
 
 from __future__ import annotations
 
@@ -31,7 +30,7 @@ def rocm_pinnable_share_bytes(
 ) -> Optional[int]:
     """A local rank's share of the host memory the amdgpu driver pins through
     ``allocator``: the TTM page limit on gfx950 (half of RAM by default) and the
-    free GTT when the memory is hipHostMalloc'd. None when neither is visible."""
+    free GTT when the memory has known GTT backing. None when neither is visible."""
     limits = []
     if is_gfx95_supported():
         limits.append(_ttm_limit_bytes())
@@ -110,4 +109,5 @@ def clamp_mamba_pool(
         pool.get_mapping_lengths(),
         pool.allocator,
         pool._buffer_device,
+        pin_memory=pool.pin_memory,
     )
