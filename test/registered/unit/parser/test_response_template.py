@@ -30,10 +30,6 @@ from sglang.srt.parser.response_template import (
     GRAMMAR_FROM_START,
     ResponseTemplateReasoningDetector,
     ResponseTemplateToolDetector,
-    configure_response_template_request,
-    resolve_response_template,
-    tool_close_token_ids,
-    validate_response_template_for_serving,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -151,6 +147,24 @@ TRANSFORM_EACH_RESPONSE_TEMPLATE = {
     },
 }
 
+REASONING_CONTENT_JOIN_TEMPLATE = {
+    "start_anchor": "<assistant>",
+    "fields": {
+        "reasoning_content": {
+            "open": "<think>",
+            "close": "</think>",
+            "repeats": True,
+            "join": "",
+        },
+        "content": {
+            "open": "<answer>",
+            "close": "</answer>",
+            "repeats": True,
+            "join": "",
+        },
+    },
+}
+
 
 def _tool(name: str = "get_weather") -> Tool:
     return Tool(
@@ -197,71 +211,6 @@ def _collect_tool_stream(detector, chunks):
         for _, call in sorted(calls.items())
     ]
     return "".join(result.normal_text for result in results), parsed_calls
-
-
-class TestResponseTemplateLoading(CustomTestCase):
-    def test_loads_response_template_from_tokenizer_config(self):
-        tokenizer = SimpleNamespace(
-            init_kwargs={"response_template": GEMMA4_RESPONSE_TEMPLATE}
-        )
-
-        self.assertEqual(
-            resolve_response_template(tokenizer),
-            GEMMA4_RESPONSE_TEMPLATE,
-        )
-        explicit = copy.deepcopy(GEMMA4_RESPONSE_TEMPLATE)
-        self.assertIs(resolve_response_template(tokenizer, explicit), explicit)
-
-    def test_rejects_unsupported_semantic_fields(self):
-        template = {
-            "start_anchor": "<assistant>",
-            "fields": {
-                "content": {"content": "text"},
-                "citations": {
-                    "open": "<citation>",
-                    "close": "</citation>",
-                    "content": "text",
-                },
-            },
-        }
-
-        with self.assertRaisesRegex(ValueError, "unsupported semantic fields"):
-            validate_response_template_for_serving(template)
-
-        for field_name, update in (
-            ("content", {"content": "json"}),
-            ("thinking", {"transform": "{content}"}),
-        ):
-            with self.subTest(field=field_name, update=update):
-                template = copy.deepcopy(GEMMA4_RESPONSE_TEMPLATE)
-                template["fields"][field_name].update(update)
-                with self.assertRaisesRegex(ValueError, "cannot be streamed"):
-                    validate_response_template_for_serving(template)
-
-    def test_checkpoint_metadata_takes_precedence_over_subclass_fallback(self):
-        class FallbackDetector(ResponseTemplateToolDetector):
-            response_template = XML_TOOL_TEMPLATE
-
-        tokenizer = SimpleNamespace(response_template=GEMMA4_RESPONSE_TEMPLATE)
-        self.assertIs(
-            FallbackDetector(tokenizer=tokenizer).response_template,
-            GEMMA4_RESPONSE_TEMPLATE,
-        )
-        self.assertIs(FallbackDetector().response_template, XML_TOOL_TEMPLATE)
-        # Present metadata is validated even when empty; only absent metadata falls back.
-        with self.assertRaisesRegex(ValueError, "non-empty dict"):
-            FallbackDetector(tokenizer=SimpleNamespace(response_template={}))
-
-    def test_tool_detector_requires_tool_calls_field(self):
-        template = copy.deepcopy(GEMMA4_RESPONSE_TEMPLATE)
-        del template["fields"]["tool_calls"]
-        tokenizer = SimpleNamespace(response_template=template)
-
-        with self.assertRaisesRegex(ValueError, "no 'tool_calls' field"):
-            ResponseTemplateToolDetector(response_template=template)
-        self.assertEqual(
-            tool_close_token_ids("response_template", tokenizer), frozenset()
-        )
 
 
 class TestGemma4ResponseTemplateParity(CustomTestCase):
@@ -437,6 +386,56 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
 
 
 class TestResponseTemplateAdapters(CustomTestCase):
+    def test_reasoning_close_pattern_exposes_consumed_and_lookahead_markers(self):
+        """Qwen3.6-27B consumes </think> but gives <tool_call> to the tool parser."""
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        tokenizer = SimpleNamespace(
+            get_added_vocab=lambda: vocab,
+            encode=lambda text, **_: [vocab[text]] if text in vocab else [],
+        )
+        template = copy.deepcopy(REASONING_CONTENT_JOIN_TEMPLATE)
+        field = template["fields"]["reasoning_content"]
+        del field["close"]
+        for pattern, end, ahead in (
+            ("</think>|(?=<tool_call>)", [248069], 248058),
+            ("(?=<tool_call>)|</think>", [248069], 248058),
+            ("</think>", [248069], None),
+            ("</think>|(?=<unregistered>)", [], None),
+            (r"</think>\s*|(?=<tool_call>)", [], None),
+            ("</think>(?=<tool_call>)", [], None),
+            ("(?=<tool_call>)", [], None),
+        ):
+            with self.subTest(pattern=pattern):
+                field["close_pattern"] = pattern
+                detector = ResponseTemplateReasoningDetector(
+                    tokenizer=tokenizer, response_template=template
+                )
+                self.assertEqual(detector.get_think_end_token_ids(tokenizer), end)
+                self.assertEqual(detector.get_think_end_lookahead_id(tokenizer), ahead)
+                if ahead is not None:
+                    self.assertEqual(detector.tool_start_token, "<tool_call>")
+
+    def test_repeated_regions_join_in_streaming_and_nonstreaming(self):
+        text = (
+            "<think>first</think><think>second</think>"
+            "<answer>one</answer><answer>two</answer>"
+        )
+        detector = ResponseTemplateReasoningDetector(
+            response_template=REASONING_CONTENT_JOIN_TEMPLATE,
+            prefix="<assistant>",
+        )
+        parsed = detector.detect_and_parse(text)
+        self.assertEqual(parsed.reasoning_text, "firstsecond")
+        self.assertEqual(parsed.normal_text, "onetwo")
+
+        streamed = [detector.parse_streaming_increment(char) for char in text]
+        streamed.append(detector.finish())
+
+        self.assertEqual(
+            "".join(result.reasoning_text for result in streamed), "firstsecond"
+        )
+        self.assertEqual("".join(result.normal_text for result in streamed), "onetwo")
+
     def test_parser_prefix_request_state_is_private(self):
         requests = (
             ChatCompletionRequest(messages=[]),
@@ -459,27 +458,6 @@ class TestResponseTemplateAdapters(CustomTestCase):
                     request.model_copy()._response_parser_grammar_start,
                     GRAMMAR_AFTER_REASONING,
                 )
-
-    def test_adapters_use_checkpoint_metadata(self):
-        tokenizer = SimpleNamespace(response_template=GEMMA4_RESPONSE_TEMPLATE)
-        reasoning = ReasoningParser(
-            model_type="response_template",
-            tokenizer=tokenizer,
-            prefix=PREFIX,
-        )
-        tools = FunctionCallParser(
-            tools=[_tool()],
-            tool_call_parser="response_template",
-            tokenizer=tokenizer,
-            prefix=PREFIX,
-        )
-
-        reasoning_text, tool_wire = reasoning.parse_non_stream(THINKING + TOOL_CALL)
-        normal_text, calls = tools.parse_non_stream(tool_wire)
-
-        self.assertEqual(reasoning_text, "I should check the weather.")
-        self.assertEqual(normal_text, "")
-        self.assertEqual(_call_values(calls), [("get_weather", TOOL_CALL_ARGUMENTS)])
 
     def test_empty_thinking_prefill_routes_generated_content(self):
         detector = ResponseTemplateReasoningDetector(
@@ -544,16 +522,6 @@ class TestResponseTemplateAdapters(CustomTestCase):
         parsed = detector.parse_streaming_increment("b> tail<turn|>")
 
         self.assertEqual(parsed.normal_text, "b> tail")
-
-    def test_parser_config_disables_generated_special_token_spacing(self):
-        request = ChatCompletionRequest(messages=[])
-
-        configure_response_template_request(request)
-        sampling_params = request.to_sampling_params([], {})
-
-        self.assertFalse(sampling_params["skip_special_tokens"])
-        self.assertFalse(sampling_params["spaces_between_special_tokens"])
-        self.assertFalse(sampling_params["no_stop_trim"])
 
     def test_output_grammar_output_is_passed_through_verbatim(self):
         """JSON-schema output passes through unchanged from where its grammar
@@ -1216,21 +1184,6 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 )
                 self.assertEqual(end_calls, [])
                 self.assertEqual(parser.detector.incomplete_tool_call_indices, {1})
-
-    def test_tool_close_token_ids(self):
-        tokenizer = SimpleNamespace(
-            response_template=XML_TOOL_TEMPLATE,
-            encode=lambda text, add_special_tokens: {"<|call|>": [7]}[text],
-        )
-
-        self.assertEqual(
-            tool_close_token_ids("response_template", tokenizer), frozenset({7})
-        )
-        self.assertEqual(tool_close_token_ids("qwen", tokenizer), frozenset())
-        self.assertEqual(
-            tool_close_token_ids("response_template", SimpleNamespace()),
-            frozenset(),
-        )
 
     def test_unknown_tool_is_dropped_when_forwarding_is_disabled(self):
         detector = ResponseTemplateToolDetector(

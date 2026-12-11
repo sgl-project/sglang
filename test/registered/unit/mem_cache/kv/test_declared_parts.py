@@ -21,11 +21,13 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
-    DerivedPartDecl,
+    FullLifetime,
     MHAGeometry,
     StateGeometry,
+    StateLifetime,
     StateReplay,
     TensorPartDecl,
+    WindowLifetime,
     kv_layer_decls,
     with_state_ple,
     with_state_replay,
@@ -90,7 +92,6 @@ class _StateRequestKV(_RequestKV):
 def _build(
     *,
     extra=(),
-    derived=(),
     state=False,
     gamma=None,
     replay=None,
@@ -145,7 +146,6 @@ def _build(
         decls,
         page_size=4,
         speculative_num_draft_tokens=gamma,
-        derived_parts=derived,
         fused_draft=fused_draft,
     )
     inputs = KVSizingInputs(
@@ -291,7 +291,8 @@ class TestDeclaredParts(CustomTestCase):
         from unittest.mock import patch
 
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
             InsertParams,
@@ -416,7 +417,8 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_decode_retires_each_declared_window(self):
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
@@ -525,7 +527,8 @@ class TestDeclaredParts(CustomTestCase):
         window is due, and the prefill shield holds every window's rows below
         it, not only the first window's."""
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
@@ -672,73 +675,6 @@ class TestDeclaredParts(CustomTestCase):
                 cfg._unified_config_from_budget(1 << 20).max_total_num_tokens, 0
             )
 
-    def test_kda_spec_replay_keeps_pd_state_entries_alike(self):
-        from unittest.mock import patch
-
-        from sglang.srt.configs.mamba_utils import (
-            KimiLinearCacheParams,
-            KimiLinearStateShape,
-            Mamba2StateDType,
-        )
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-        from sglang.srt.runtime_context import get_context
-
-        setup_allocator_context()
-        params = KimiLinearCacheParams(
-            shape=KimiLinearStateShape.create(
-                tp_world_size=1, num_heads=2, head_dim=4, num_k_heads=2, head_k_dim=4
-            ),
-            dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32),
-            layers=[1],
-        )
-        cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
-        cfg.mambaish_config = SimpleNamespace(
-            mamba2_cache_params=params, full_attention_layer_ids=[0]
-        )
-        cfg.is_hybrid_swa = False
-        cfg.use_mla_backend = True
-        cfg.model_config = SimpleNamespace(
-            kv_lora_rank=8,
-            qk_rope_head_dim=8,
-            hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"]),
-        )
-        cfg.kv_cache_dtype = torch.bfloat16
-        cfg.layer_info = SimpleNamespace(start_layer=0, end_layer=2)
-        cfg.hybrid_gdn_config = None
-        cfg.hybrid_kda_config = cfg.mambaish_config
-
-        def plan_for(*, mode, replay_spec):
-            with (
-                patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator.mamba_cache_chunk_size",
-                    return_value=4,
-                ),
-                get_context().override_server_args(
-                    enable_linear_replayssm_spec=replay_spec,
-                    disaggregation_mode=mode,
-                    speculative_algorithm="DFLASH" if replay_spec else None,
-                ),
-            ):
-                return plan_kv_storage(cfg._kv_layer_decls(), page_size=4)
-
-        # A PD prefill server runs no verify, so it declares no ring; its decode
-        # peer does. The ring is request memory, so the state entries they
-        # transfer are laid out alike.
-        prefill = plan_for(mode="prefill", replay_spec=False)
-        decode = plan_for(mode="decode", replay_spec=True)
-        (request,) = decode.requests()
-        self.assertIn("mamba.replayssm_rawv", {p.name for p in request.geometry.parts})
-        self.assertFalse(prefill.requests())
-        sent = prefill.sub_pool("mamba").spec
-        received = decode.sub_pool("mamba").spec
-        self.assertEqual(received.entry_bytes(), sent.entry_bytes())
-        self.assertEqual(received.entry_layout().offsets, sent.entry_layout().offsets)
-        self.assertEqual(
-            [(e.sub_pool, e.part, e.state_type) for e in decode.wire_entries()],
-            [(e.sub_pool, e.part, e.state_type) for e in prefill.wire_entries()],
-        )
-        self.assertNotIn(request.name, {e.sub_pool for e in decode.wire_entries()})
-
     def test_window_shares_do_not_limit_shared_arena_borrowing(self):
         """A long FULL history may borrow bytes released by its short window,
         also when a token limit sized the FULL target: it does not cap FULL."""
@@ -872,57 +808,6 @@ class TestDeclaredParts(CustomTestCase):
                 pointers, lengths, _ = view.get_contiguous_buf_infos()
                 regions.update(zip(pointers, lengths))
             self.assertEqual(regions, {(arena.raw.data_ptr(), prefix)})
-
-    def test_ordinary_conv_state_does_not_require_replay_head_geometry(self):
-        """Inkling must construct storage without GDN-only metadata when replay is off."""
-        from sglang.srt.configs.inkling import (
-            InklingConvCacheParams,
-            InklingConvStateShape,
-        )
-        from sglang.srt.mem_cache.kv.decl import StateLifetime
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-
-        setup_allocator_context()
-        params = InklingConvCacheParams(
-            layers=[1],
-            shape=InklingConvStateShape(conv=[(3, 8)], temporal=(1, 1, 1)),
-        )
-        cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
-        cfg.mambaish_config = SimpleNamespace(
-            mamba2_cache_params=params, full_attention_layer_ids=[0]
-        )
-        cfg.is_hybrid_swa = False
-        cfg.use_mla_backend = True
-        cfg.model_config = SimpleNamespace(
-            kv_lora_rank=8,
-            qk_rope_head_dim=4,
-            hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"]),
-        )
-        cfg.kv_cache_dtype = torch.bfloat16
-        cfg.layer_info = SimpleNamespace(start_layer=0, end_layer=2)
-        cfg.hybrid_gdn_config = cfg.hybrid_kda_config = None
-        decls = cfg._kv_layer_decls()
-        state = next(
-            part.geometry
-            for layer in decls
-            for part in layer.parts
-            if isinstance(part.lifetime, StateLifetime)
-        )
-        self.assertIsNone(state.replay)
-        self.assertEqual(state.conv_state_shapes, ((3, 8),))
-        self.assertEqual(state.temporal_state_shape, (1, 1, 1))
-        plan = plan_kv_storage(decls, page_size=4)
-        sized = size_plan(
-            plan,
-            KVSizingInputs(
-                budget_bytes=65536,
-                max_running_requests=2,
-                context_len=64,
-                req_to_token_row_width=64,
-                alignment=1,
-            ),
-        )
-        self.assertGreater(sized.max_running_requests, 0)
 
     def test_reserved_request_backing_is_not_allocatable_capacity(self):
         """Capped concurrency must satisfy idle accounting even with larger backing."""
@@ -1164,37 +1049,6 @@ class TestDeclaredParts(CustomTestCase):
         self.assertLess(smaller.total_bytes, sized.total_bytes)
         self.assertLessEqual(smaller.full_tokens, sized.full_tokens)
         self.assertLessEqual(smaller.max_running_requests, sized.max_running_requests)
-
-    def test_derived_extent_is_in_the_total_budget(self):
-        _, plan, _ = _build(
-            derived=(
-                DerivedPartDecl(
-                    sub_pool="full",
-                    part=TensorPartDecl(
-                        name="compressed", shape=(32, 8), dtype=torch.float32
-                    ),
-                ),
-            )
-        )
-        inp = KVSizingInputs(
-            budget_bytes=1 << 20,
-            context_len=64,
-            req_to_token_row_width=64,
-            max_running_requests=3,
-            alignment=256,
-        )
-        sized = size_plan(plan, inp)
-        self.assertLessEqual(sized.total_bytes + sized.fixed_bytes, inp.budget_bytes)
-        page_bytes = plan.owner().unit * plan.owner().spec.entry_bytes()
-        blob = plan.derived_parts[0].part.row_bytes
-        self.assertEqual(sized.fixed[-1].bytes, sized.total_bytes // page_bytes * blob)
-        next_cost = (
-            sized.total_bytes
-            + 256
-            + sized.fixed[0].bytes
-            + (sized.total_bytes + 256) // page_bytes * blob
-        )
-        self.assertGreater(next_cost, inp.budget_bytes)
 
     def test_state_target_does_not_cap_the_state_band(self):
         storage, _, sized = _build(state=True)
@@ -1592,7 +1446,7 @@ class TestDeclaredParts(CustomTestCase):
                 # the forward resolved it, the row is rebound to another unit,
                 # which a commit reading the live table would pick up.
                 ring_ids = runner.runner_ids.request_ids()
-                resolved = forward_slots.ring
+                resolved = forward_slots.request_units
                 self.assertNotIn(int(resolved[0]), (row, int(physical_active[0])))
                 storage.release_rows([row])
                 spare = row + 1
@@ -1668,90 +1522,6 @@ class TestDeclaredParts(CustomTestCase):
                     check_dtype=False,
                 )
 
-    def test_direct_kda_commit_uses_the_resolved_ring_rows(self):
-        """DSPARK and DFLASH commit KDA through the hybrid backend directly: it
-        writes the ring rows the forward resolved, not what the request table
-        names when the commit runs."""
-        from unittest.mock import patch
-
-        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-            HybridLinearAttnBackend,
-        )
-        from sglang.srt.layers.attention.mamba.mamba2_metadata import (
-            ForwardStateSlots,
-        )
-
-        storage, plan, _ = _build(
-            state=True,
-            gamma=4,
-            replay=StateReplay(
-                decode=False, speculative=True, is_kda=True, cache_len=8, key_heads=1
-            ),
-        )
-        a = storage.allocator
-        a.state.bind_routes(a.get_kvcache().layer_router)
-        (request,) = plan.requests()
-        ring_ids = a.request_id_spaces()[request.name]
-        (row,) = storage.take_rows(1)
-        resolved = ring_ids.ids(torch.tensor([row]))
-        slots = a.alloc_state_slots(1)
-        working = a.mamba_allocator.ids.translate(slots)
-        forward_slots = ForwardStateSlots(working, None, resolved)
-        # The row is rebound to another unit before the commit runs.
-        storage.release_rows([row])
-        self.assertTrue(a.alloc_request_rows(torch.tensor([row + 1])))
-        self.assertEqual(storage.take_rows(1), [row])
-        self.assertFalse(torch.equal(ring_ids.ids(torch.tensor([row])), resolved))
-
-        hybrid = object.__new__(HybridLinearAttnBackend)
-        hybrid.linear_attn_backend = SimpleNamespace(state_pool=a.state.pool)
-        with patch(
-            "sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode."
-            "commit_kda_replayssm_after_verify"
-        ) as commit:
-            hybrid.update_mamba_state_after_mtp_verify(
-                torch.tensor([1]),
-                None,
-                None,
-                None,
-                req_pool_indices=torch.tensor([row]),
-                state_slots=forward_slots,
-            )
-        kwargs = commit.call_args.kwargs
-        torch.testing.assert_close(kwargs["ring_indices"], resolved, check_dtype=False)
-        torch.testing.assert_close(
-            kwargs["state_batch_indices"], working, check_dtype=False
-        )
-
-    def test_gdn_replay_spec_declares_parts_for_every_algorithm(self):
-        from sglang.srt.configs.qwen3_next import Qwen3NextConfig
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-        from sglang.srt.runtime_context import get_exec, get_spec
-
-        setup_allocator_context()
-        cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
-        cfg.hybrid_kda_config = None
-        hf = Qwen3NextConfig(full_attention_interval=2, num_hidden_layers=2)
-        cfg.mambaish_config = cfg.hybrid_gdn_config = hf
-        cfg.is_hybrid_swa = False
-        cfg.use_mla_backend = True
-        cfg.model_config = SimpleNamespace(
-            kv_lora_rank=8,
-            qk_rope_head_dim=4,
-            hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"]),
-        )
-        cfg.kv_cache_dtype = torch.bfloat16
-        cfg.layer_info = SimpleNamespace(start_layer=0, end_layer=2)
-        for algorithm in ("DFLASH", "DSPARK", "EAGLE"):
-            with (
-                self.subTest(algorithm=algorithm),
-                get_exec().mamba.override(enable_linear_replayssm_spec=True),
-                get_spec().override(
-                    speculative_algorithm=algorithm, speculative_num_draft_tokens=4
-                ),
-            ):
-                self.assertEqual(len(cfg._kv_layer_decls()), 2)
-
     def test_full_cap_is_enforced_on_live_allocations(self):
         storage, _, _ = _build()
         owner = storage.allocator.full_attn_allocator
@@ -1762,68 +1532,6 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(owner.allocated_count(), 12)
         self.assertIsNotNone(storage.allocator.alloc(4))
         self.assertIsNone(storage.allocator.alloc(4))
-
-    def test_ple_views_reset_and_checkpoint_the_same_entry(self):
-        storage, plan, _ = _build(state=True, gamma=3, ple=True)
-        state = storage.allocator.state
-        conv, ngram = state.short_conv_pool, state.ngram_pool
-        self.assertTrue(conv.enabled and ngram.enabled)
-        self.assertIs(conv.conv_state, state.pool.extra_views["short_conv"])
-        self.assertIs(ngram.context, state.pool.extra_views["ngram"])
-        ids = torch.tensor([3, 5])
-        state.pool.clear_slots(ids)
-        self.assertTrue(torch.all(ngram.get_context(ids) == 17))
-        conv.layer_cache(2)[3].fill_(29)
-        ngram.set_context(torch.tensor([3]), torch.tensor([[1, 2, 3]]))
-        state.pool.copy_from(torch.tensor([3]), torch.tensor([7]))
-        saved = state.pool.get_cpu_copy(torch.tensor([7]))
-        state.pool.clear_slots(torch.tensor([7]))
-        state.pool.load_cpu_copy(saved, torch.tensor([7]))
-        self.assertTrue(torch.all(conv.layer_cache(2)[7] == 29))
-        torch.testing.assert_close(
-            ngram.get_context(torch.tensor([7])), torch.tensor([[1, 2, 3]])
-        )
-        self.assertEqual(conv.layer_intermediate_cache(2).shape, (4, 3, 3, 4))
-        self.assertTrue(torch.all(ngram.intermediate_context == 17))
-        self.assertEqual(len(plan.scratch), 4)
-
-    def test_gdn_spec_ring_is_request_memory(self):
-        """The GDN speculative ring and its cursors form the request sub-pool: a
-        float of the chain the prefix tree, host stores and PD peers never see,
-        and no state slot (so no checkpoint) carries them."""
-        storage, plan, _ = _build(state=True, gamma=3, replay=_GDN_SPEC_REPLAY)
-        view = storage.view("mamba")
-        self.assertIsNone(view.mamba_cache.intermediate_ssm)
-        (request,) = plan.requests()
-        self.assertEqual(request.spec.grow_direction, "float")
-        self.assertEqual(
-            {p.name for p in request.geometry.parts},
-            {
-                f"mamba.{name}"
-                for name in (
-                    "replayssm_d",
-                    "replayssm_k",
-                    "replayssm_g",
-                    "replayssm_rawv",
-                    "replayssm_rawk",
-                    "replayssm_spec_write_pos",
-                    "replayssm_cache_base",
-                    "replayssm_is_flush",
-                )
-            },
-        )
-        self.assertNotIn(request.name, storage.sub_pool_names())
-        self.assertNotIn(request, plan.drive_order())
-        self.assertNotIn(request.name, {e.sub_pool for e in plan.wire_entries()})
-        self.assertTrue(view.replayssm_request_ring)
-        self.assertEqual(view._checkpoint_extra_buffers, ())
-        self.assertNotIn(
-            "replayssm_d", {p.name for p in plan.sub_pool("mamba").spec.extra_parts}
-        )
-        # The cursors sit one per unit in the request entries.
-        entry = request.spec.entry_bytes()
-        self.assertEqual(view.replayssm_spec_write_pos.stride(0) * 4, entry)
-        self.assertEqual(view.replayssm_is_flush.stride(0), entry)
 
     def test_decode_replay_records_and_cursor_move_together(self):
         """The decode ring and its cursor lag the slot's state, so they are the
@@ -1868,28 +1576,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         self.assertEqual((resumed.token_start, resumed.token_boundary), (12, 23))
         torch.testing.assert_close(resumed.unit_ids, expected[2:])
-
-    def test_scratch_is_allocated_and_priced_from_the_plan(self):
-        storage, plan, sized = _build(state=True, gamma=3)
-        state = storage.view("mamba")
-        scratch = storage.scratch
-        self.assertEqual(
-            scratch.nbytes,
-            sum(t.bytes for t in sized.fixed if t.name != "request_table"),
-        )
-        self.assertEqual(set(scratch.tensors), {d.part.name for d in plan.scratch})
-        self.assertIs(
-            state.mamba_cache.intermediate_ssm,
-            scratch.tensors["mamba.intermediate_ssm"],
-        )
-        self.assertEqual(state.mamba_cache.intermediate_ssm.shape, (2, 4, 3, 1, 4, 8))
-        self.assertIs(
-            state.mamba_cache.intermediate_conv_window[0],
-            scratch.tensors["mamba.intermediate_conv_window.0"],
-        )
-        self.assertEqual(
-            state.get_device_pool_infos()[0].buffer_info.extra_checkpoint_buffers, ()
-        )
 
     def test_owner_only_plan_allocates_reuses_and_checkpoints_pages(self):
         setup_allocator_context()
@@ -2063,10 +1749,11 @@ class TestDeclaredParts(CustomTestCase):
                         ),
                         num_runners=1,
                         ctx=PlacementContext(
-                            host_names=("full", "window_16", "mamba")
-                            if target_state
-                            else ("full", "window_16"),
-                            target_windows=(16,),
+                            target_lifetimes=(
+                                FullLifetime(),
+                                WindowLifetime(window=16),
+                            )
+                            + ((StateLifetime(),) if target_state else ()),
                         ),
                         store_dtype=torch.bfloat16,
                     ).placement
@@ -2145,7 +1832,7 @@ class TestDeclaredParts(CustomTestCase):
                             a.free_full(ids[:16])
                             a.free(ids[16:])
                         else:
-                            from sglang.srt.managers.schedule_batch import ReqKvInfo
+                            from sglang.srt.managers.req import ReqKvInfo
 
                             storage.requests.req_to_token[0, :32] = ids
                             kv = ReqKvInfo(req_pool_idx=0)
@@ -2388,7 +2075,7 @@ class TestDeclaredParts(CustomTestCase):
                     cache.dec_lock_ref(node, receipt.to_dec_params())
 
     def test_host_match_keeps_each_window_restore_length(self):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
         from sglang.srt.mem_cache.base_prefix_cache import MatchResult
         from sglang.srt.mem_cache.storage_prefetch import (
             StagedPrefetchPlan,
@@ -2621,6 +2308,7 @@ class TestDeclaredParts(CustomTestCase):
             supports_mamba=lambda: False,
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             evict_for_alloc=lambda *args, **kwargs: EvictResult(),
         )
@@ -2996,7 +2684,11 @@ class TestDeclaredParts(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", "window_16", "mamba"), target_windows=(16,)
+                target_lifetimes=(
+                    FullLifetime(),
+                    WindowLifetime(window=16),
+                    StateLifetime(),
+                )
             ),
             store_dtype=torch.bfloat16,
         ).placement
@@ -3315,7 +3007,10 @@ class TestDeclaredParts(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=factor),
+                    ctx=PlacementContext(
+                        target_lifetimes=(FullLifetime(), StateLifetime()),
+                        dcp_size=factor,
+                    ),
                     store_dtype=torch.bfloat16,
                 ).placement
                 storage, plan, _ = _build(
@@ -3421,7 +3116,9 @@ class TestDeclaredParts(CustomTestCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full", "window_16")),
+            ctx=PlacementContext(
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=16))
+            ),
             store_dtype=torch.bfloat16,
         ).placement
         storage, plan, _ = _build(fused_draft=placement)
@@ -3769,35 +3466,6 @@ class TestDeclaredParts(CustomTestCase):
                         )
                         self.assertEqual(storage.accounting_violations(), [])
 
-    def test_runtime_budget_adapter_returns_the_declared_plan_sizes(self):
-        from unittest.mock import patch
-
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-
-        _, plan, _ = _build(state=True)
-        cfg = SimpleNamespace(
-            _unified_plan=plan,
-            _unified_sized=None,
-            _unified_window_and_state=lambda: (False, True),
-            _unified_pre_alloc_rows=lambda **kwargs: 0,
-            _apply_token_constraints=lambda tokens: tokens,
-            model_config=SimpleNamespace(context_len=64, sliding_window_size=None),
-            attn_dp_size=1,
-        )
-        from sglang.srt.runtime_context import get_schedule
-
-        with (
-            get_schedule().override(max_running_requests=3),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_req_to_token_row_width",
-                side_effect=lambda context_len: context_len + 4,
-            ),
-        ):
-            config = KVCacheConfigurator._unified_config_from_budget(cfg, 1 << 20)
-        self.assertEqual(config.max_total_num_tokens, cfg._unified_sized.full_tokens)
-        self.assertEqual(config.unified_total_bytes, cfg._unified_sized.total_bytes)
-        self.assertGreater(config.max_running_requests, 0)
-
     def test_state_slot_strategy_sizes_floor_and_acquisition_together(self):
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 
@@ -3809,6 +3477,11 @@ class TestDeclaredParts(CustomTestCase):
                 StateSlotStrategy(
                     extra_buffer=True, overlap=True, lazy=True, skip_decode_lock=True
                 ),
+                3,
+                1,
+            ),
+            (
+                StateSlotStrategy(extra_buffer=True, overlap=True, lazy=True),
                 4,
                 1,
             ),
@@ -3855,7 +3528,7 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 self.assertEqual(storage.requests.size, sized.max_running_requests)
 
-    def test_retraction_carries_whole_entries_and_derived_pages(self):
+    def test_retraction_carries_whole_entries(self):
         from unittest.mock import patch
 
         from torch.utils._python_dispatch import TorchDispatchMode
@@ -3904,17 +3577,6 @@ class TestDeclaredParts(CustomTestCase):
                 storage, _, _ = _build(
                     state=with_state,
                     fused_draft=placement,
-                    derived=(
-                        DerivedPartDecl(
-                            sub_pool="full",
-                            part=TensorPartDecl(
-                                name="index",
-                                shape=(528,),
-                                dtype=torch.uint8,
-                                layer_ids=(0,),
-                            ),
-                        ),
-                    ),
                 )
                 allocator = storage.allocator
                 source = allocator.alloc(16)
@@ -3930,11 +3592,6 @@ class TestDeclaredParts(CustomTestCase):
                     value = n + 17
                     allocator.arena.entries(band.sub_pool_name)[physical] = value
                     original[band.sub_pool_name] = value
-                blob = allocator.arena.page_parts["full"].tensors["index"]
-                src_pages = allocator.full_attn_allocator.ids.virtual_to_physical[
-                    source[::4] // 4
-                ]
-                blob[:, src_pages] = 83
                 with (
                     patch(
                         "sglang.srt.mem_cache.kv.memory.snapshot._COPY_CHUNK_BYTES",
@@ -3979,10 +3636,6 @@ class TestDeclaredParts(CustomTestCase):
                             == original[band.sub_pool_name]
                         )
                     )
-                pages = allocator.full_attn_allocator.ids.virtual_to_physical[
-                    destination[::4] // 4
-                ]
-                self.assertTrue(torch.all(blob[:, pages] == 83))
 
     def test_retraction_carries_request_units(self):
         """A retracted request's request-sub-pool unit is backed up by its row
@@ -4003,66 +3656,6 @@ class TestDeclaredParts(CustomTestCase):
         self.assertTrue(torch.all(entries[unit] == 0))
         allocator.load_cpu_copy(saved, destination, req_pool_index=other)
         self.assertTrue(torch.all(entries[unit] == 97))
-
-    def test_sparse_page_regions(self):
-        # Packed DSA pages put all 128-byte keys before the 4-byte scales;
-        # QSA pages contain two compressed K rows. Neither is token-interleaved.
-        dsa = TensorPartDecl(
-            name="index", shape=(4 * (128 + 4),), dtype=torch.uint8, layer_ids=(0, 4)
-        )
-        qsa = TensorPartDecl(
-            name="compressed",
-            shape=(2, 2, 8),
-            dtype=torch.bfloat16,
-            layer_ids=(0, 4),
-            slice_axis=1,
-        )
-        storage, plan, sized = _build(
-            derived=(
-                DerivedPartDecl(sub_pool="full", part=dsa, wire="dsa"),
-                DerivedPartDecl(sub_pool="full", part=qsa, wire="qsa_compressed"),
-            ),
-        )
-        wires = plan.wire_entries()
-        self.assertEqual(
-            [e.state_type for e in wires],
-            ["swa", "dsa", "qsa_compressed"],
-        )
-        self.assertEqual(storage.regions("full", part="dsa").item_lens, (528, 528))
-        region = storage.regions("full", part="qsa_compressed")
-        self.assertEqual(region.item_lens, (64, 64))
-        self.assertEqual(region.layer_ids, (0, 4))
-        self.assertEqual(region.dim_per_tensor, (2, 2))
-        self.assertEqual(region.slice_outer_counts, (2, 2))
-        arena = storage.allocator.arena
-        for tensor in arena.page_parts["full"].tensors.values():
-            tensor[:, 3].fill_(7)
-        arena.move_units("full", torch.tensor([9]), torch.tensor([3]))
-        for tensor in arena.page_parts["full"].tensors.values():
-            self.assertTrue(torch.all(tensor[:, 9] == 7))
-
-    def test_derived_page_blobs_move_with_physical_pages(self):
-        part = TensorPartDecl(
-            name="compressed_k", shape=(2, 8), dtype=torch.float32, layer_ids=(0,)
-        )
-        storage, plan, sized = _build(
-            derived=(DerivedPartDecl(sub_pool="full", part=part),)
-        )
-        arena = storage.allocator.arena
-        memory = arena.page_parts["full"]
-        blob = memory.tensors[part.name]
-        self.assertEqual(blob[0, 0].stride(), (8, 1))
-        self.assertEqual(memory.rows, arena.extent_entries("full") // plan.page_size)
-        self.assertEqual(
-            memory.nbytes,
-            sum(t.bytes for t in sized.fixed if t.name != "request_table"),
-        )
-        blob[:, 3].fill_(29)
-        arena.move_units("full", torch.tensor([7]), torch.tensor([3]))
-        self.assertTrue(torch.all(blob[:, 7] == 29))
-        arena.zero_units("full", torch.tensor([7]))
-        self.assertTrue(torch.all(blob[:, 7] == 0))
-        self.assertTrue(torch.all(blob[:, 3] == 29))
 
 
 if __name__ == "__main__":

@@ -15,10 +15,11 @@
 
 from __future__ import annotations
 
+import enum
 import itertools
 import logging
 import weakref
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
 import torch
@@ -26,6 +27,9 @@ import torch
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.shared_context_attention_variable_width import (
+        VariableWidthBeamAttentionMetadata,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
@@ -51,6 +55,53 @@ class BeamAttentionMetadata(msgspec.Struct):
 
 def enabled() -> bool:
     return envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()
+
+
+class SharedContextKernel(enum.Enum):
+    DEFAULT = "default"
+    SPLIT_KV = "split_kv"
+    VARIABLE_WIDTH = "variable_width"
+    VARIABLE_WIDTH_STREAM_K = "variable_width_stream_k"
+
+    @property
+    def variable_width(self) -> bool:
+        return self in (
+            SharedContextKernel.VARIABLE_WIDTH,
+            SharedContextKernel.VARIABLE_WIDTH_STREAM_K,
+        )
+
+
+def selected_kernel() -> SharedContextKernel:
+    value = envs.SGLANG_BEAM_SHARED_CONTEXT_KERNEL.get()
+    try:
+        return SharedContextKernel(value)
+    except ValueError:
+        choices = ", ".join(kernel.value for kernel in SharedContextKernel)
+        raise ValueError(
+            f"SGLANG_BEAM_SHARED_CONTEXT_KERNEL is {value!r}; expected one of {choices}."
+        ) from None
+
+
+def resolve_attention_kernel() -> Callable:
+    """The kernel the attention backend runs for every bucket, picked at its startup."""
+    if selected_kernel() is SharedContextKernel.SPLIT_KV:
+        from sglang.kernels.ops.attention.beam_shared_context_split_kv import (
+            shared_context_attention_split_kv,
+        )
+
+        return shared_context_attention_split_kv
+    from sglang.kernels.ops.attention.beam_shared_context import (
+        shared_context_attention,
+    )
+
+    return shared_context_attention
+
+
+def has_shared_context(forward_batch: ForwardBatch) -> bool:
+    return (
+        forward_batch.beam is not None
+        and forward_batch.beam.attention_metadata is not None
+    )
 
 
 def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
@@ -110,7 +161,7 @@ def _metadata_tensor(values, dtype, device):
 def build_metadata(
     batch: ScheduleBatch,
     model_runner: ModelRunner,
-) -> Optional[BeamAttentionMetadata]:
+) -> Optional[BeamAttentionMetadata | VariableWidthBeamAttentionMetadata]:
     if batch.beam_tail is None or not batch.forward_mode.is_decode() or not enabled():
         return None
     if not supports_shared_context(model_runner):
@@ -118,6 +169,12 @@ def build_metadata(
     entries = batch.beam_tail.entries
     if not entries or batch.seq_lens_cpu is None:
         return None
+    if selected_kernel().variable_width:
+        from sglang.srt.beam_search import shared_context_attention_variable_width
+
+        return shared_context_attention_variable_width.build_metadata(
+            batch, model_runner
+        )
 
     widths = [entry.end - entry.start + 1 for entry in entries]
     if any(width <= 1 for width in widths):
@@ -218,6 +275,7 @@ def forward(
     layer: RadixAttention,
     forward_batch: ForwardBatch,
     kv_layers: KVLayerRouter,
+    shared_context_kernel: Callable,  # from resolve_attention_kernel()
 ) -> Optional[torch.Tensor]:
     if forward_batch.beam is None:
         return None
@@ -234,12 +292,8 @@ def forward(
     head_dim = layer.head_dim
     flat_q = q.contiguous().view(metadata.num_rows, q_heads, head_dim)
     output = torch.empty_like(flat_q)
-    from sglang.kernels.ops.attention.beam_shared_context import (
-        shared_context_attention,
-    )
-
     for bucket in metadata.buckets:
-        shared_context_attention(
+        shared_context_kernel(
             flat_q,
             k_buffer,
             v_buffer,

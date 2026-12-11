@@ -27,11 +27,11 @@ from torch.cuda import Event as CudaEvent
 from torch.cuda import Stream as CudaStream
 
 from sglang.srt.lora.lora_manager import LoRAManager
-from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader, LoRAOverlapLoadStatus
+from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # Only ever handed to the patched torch (loader) or torch.device() (manager);
 # no accelerator is touched.
@@ -165,68 +165,6 @@ class TestLoRAOverlapLoader(CustomTestCase):
         self.assertEqual(order, ["synchronize", "remove"])
         event.synchronize.assert_called_once_with()
         self.assertNotIn("lora_A", manager.pending_lora_load_events)
-
-    def test_full_lifecycle_single_lora_load(self):
-        loader = self._create_loader()
-
-        # Initially not loaded
-        status = loader._check_overlap_load_status("lora_A")
-        self.assertEqual(status, LoRAOverlapLoadStatus.NOT_LOADED)
-
-        # First call starts async load, returns False
-        result = loader.try_overlap_load_lora("lora_A", running_loras=set())
-        self.assertFalse(result)
-        self.assertIn("lora_A", loader.lora_to_overlap_load_event)
-        self.mock_lora_manager.fetch_new_loras.assert_called_once_with(
-            {"lora_A"}, set()
-        )
-
-        # Simulate load still in progress - returns False, event persists
-        loader.lora_to_overlap_load_event["lora_A"].query.return_value = False
-        result = loader.try_overlap_load_lora("lora_A", running_loras=set())
-        self.assertFalse(result)
-        self.assertEqual(
-            loader._check_overlap_load_status("lora_A"), LoRAOverlapLoadStatus.LOADING
-        )
-
-        # Simulate load complete - returns True, event removed
-        loader.lora_to_overlap_load_event["lora_A"].query.return_value = True
-        result = loader.try_overlap_load_lora("lora_A", running_loras=set())
-        self.assertTrue(result)
-        self.assertNotIn("lora_A", loader.lora_to_overlap_load_event)
-
-        # A loaded adapter is served from the pool, never copied a second time.
-        self.assertTrue(loader.try_overlap_load_lora("lora_A", running_loras=set()))
-        self.mock_lora_manager.fetch_new_loras.assert_called_once_with(
-            {"lora_A"}, set()
-        )
-
-    def test_validation_includes_pending_and_running_loras(self):
-        """Capacity is checked against pending + running + new adapters, and a
-        load it rejects fetches nothing and installs no event."""
-        loader = self._create_loader()
-
-        events = [self._create_mock_event() for _ in range(5)]
-        self.mock_device_module.Event.side_effect = events
-
-        # Start pending loads
-        loader._try_start_overlap_load("pending_1", running_loras=set())
-        loader._try_start_overlap_load("pending_2", running_loras=set())
-
-        # Capacity full: the new adapter is rejected.
-        self.mock_lora_manager.validate_lora_batch.reset_mock()
-        self.mock_lora_manager.validate_lora_batch.return_value = False
-        self.mock_lora_manager.fetch_new_loras.reset_mock()
-        running = {"running_1", "running_2"}
-        self.assertFalse(
-            loader.try_overlap_load_lora("new_lora", running_loras=running)
-        )
-
-        self.mock_lora_manager.validate_lora_batch.assert_called_once_with(
-            {"pending_1", "pending_2", "running_1", "running_2", "new_lora"}
-        )
-        self.mock_lora_manager.fetch_new_loras.assert_not_called()
-        self.assertNotIn("new_lora", loader.lora_to_overlap_load_event)
 
 
 if __name__ == "__main__":

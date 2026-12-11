@@ -44,7 +44,7 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )

@@ -2,27 +2,28 @@ name: Build and Push CI Docker Images
 
 # Publishes docker/ci.Dockerfile, the job container for externally managed CUDA
 # runners, to its own repo: lmsysorg/sglang-ci:<gpu family> plus a dated
-# nightly-<gpu family>-<date>-<sha> tag. Nightly builds the scheduled defaults.
+# nightly-<gpu family>-<date>-<sha> tag. Nightly builds the scheduled defaults:
+# blackwell for both amd64 (B200, B300, RTX 5090) and arm64 (GB300).
 
 on:
   workflow_dispatch:
     inputs:
       gpu_family:
-        description: "blackwell (B200, B300, GB300) or hopper (H100, H200)"
+        description: "blackwell (B200, B300, GB300, RTX 5090) or hopper (H100, H200)"
         required: false
         type: choice
         options: [blackwell, hopper]
         default: blackwell
       arches:
-        description: "Comma-separated architectures: arm64, amd64. Empty builds the family's default: arm64 for blackwell (GB300), amd64 for hopper."
+        description: "Comma-separated architectures: arm64, amd64. Empty builds the family's default: amd64 and arm64 for blackwell, amd64 for hopper."
         required: false
         default: ""
       cu_version:
-        description: "CU_VERSION the install script uses; keep in step with the fleet. Empty uses cu130."
+        description: "CU_VERSION the install script uses; keep in step with the fleet. Empty uses cu134."
         required: false
         default: ""
       cuda_version:
-        description: "CUDA base image version. Empty uses 13.0.3."
+        description: "CUDA base image version. Empty uses 13.4.1."
         required: false
         default: ""
       tag:
@@ -71,10 +72,11 @@ jobs:
           CUDA_VERSION: ${{ inputs.cuda_version }}
         run: |
           set -euo pipefail
-          CU_VERSION="${CU_VERSION:-cu130}"
-          CUDA_VERSION="${CUDA_VERSION:-13.0.3}"
+          CU_VERSION="${CU_VERSION:-cu134}"
+          CUDA_VERSION="${CUDA_VERSION:-13.4.1}"
           case "${GPU_FAMILY}" in
-            blackwell) IS_BLACKWELL=1 DEFAULT_ARCHES=arm64 ;;
+            # Sorted, comma-separated, as ARCHES is normalized below.
+            blackwell) IS_BLACKWELL=1 DEFAULT_ARCHES=amd64,arm64 ;;
             hopper) IS_BLACKWELL=0 DEFAULT_ARCHES=amd64 ;;
           esac
           ARCHES=$(printf '%s' "${ARCHES:-${DEFAULT_ARCHES}}" | tr ',' '\n' | tr -d ' ' | sed '/^$/d' | sort -u | paste -sd, -)

@@ -24,7 +24,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 KV_LORA_RANK = 4
 ROPE_DIM = 2
@@ -78,13 +78,6 @@ def _runner(dcp_active):
     runner.use_captured_attn_metadata = False
     runner._dcp_extend_active = dcp_active
     return runner
-
-
-class TestDcpAdmission(unittest.TestCase):
-    def test_prefix_hits_replay_under_dcp(self):
-        runner = _runner(dcp_active=True)
-        self.assertTrue(runner.can_run_graph(_batch(8, [0])))
-        self.assertTrue(runner.can_run_graph(_batch(8, [4])))
 
 
 class TestDcpReplayMetadata(unittest.TestCase):

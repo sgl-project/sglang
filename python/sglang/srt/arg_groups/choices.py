@@ -81,7 +81,6 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "int8",
     "nvfp4",
     "fp4_mx_block16",
-    "fp4_e4m3_block16",
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
@@ -283,6 +282,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "cutedsl",
     "flashinfer",
     "flashkda",
+    "flydsl",
     "nvidia_kda",
     "ptx_kda",
     "helion",

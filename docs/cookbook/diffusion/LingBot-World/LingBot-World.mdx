@@ -4,6 +4,8 @@ description: "Serve LingBot World realtime camera-controlled video world models 
 metatags:
     description: "Serve LingBot World realtime camera-controlled video world models with SGLang-diffusion."
 tag: REALTIME
+modalities: [video]
+use_cases: [robotics]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

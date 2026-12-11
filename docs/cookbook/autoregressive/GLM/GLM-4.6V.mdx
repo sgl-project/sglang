@@ -2,6 +2,7 @@
 title: GLM-4.6V
 metatags:
     description: "Deploy GLM-4.6V vision-language model with SGLang - native function calling, 128K context, multimodal document understanding and frontend replication."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

@@ -19,6 +19,7 @@ export const config = {
         { id: "ep4", label: "EP4", showWhen: (s) => s.hw === "b300" },
         { id: "ep8", label: "EP8", showWhen: (s) => s.hw === "h200" },
         { id: "dp2", label: "ATTN DP2" },
+        { id: "main", label: "TP4 (SGLang main)", showWhen: (s) => s.hw === "b300" },
       ],
     },
   ],
@@ -31,8 +32,8 @@ export const config = {
       options: [
         { id: "fp8", label: "FP8", subtitle: "Step-5-Preview" },
         { id: "nvfp4", label: "NVFP4", subtitle: "Step-5-Preview-NVFP4",
-          disabled: (s) => s.hw === "h200",
-          disableReason: "The NVFP4 checkpoint needs Blackwell: its routed experts run on FlashInfer FP4 MoE kernels." },
+          disabled: (s) => s.hw === "h200" || s.parallel === "main",
+          disableReason: "The NVFP4 checkpoint needs Blackwell and the preview image: its routed experts run on FlashInfer FP4 MoE kernels." },
       ],
     },
     {
@@ -43,8 +44,8 @@ export const config = {
         { id: "trtllm", label: "FlashInfer TRT-LLM", showWhen: (s) => s.hw === "b300" },
         { id: "megamoe", label: "MegaMoE", showWhen: (s) => s.hw === "b300",
           flags: ["--moe-a2a-backend megamoe"],
-          disabled: (s) => s.quant === "nvfp4",
-          disableReason: "MegaMoE supports the FP8 checkpoint only. Pick FP8 in the Model row to use MegaMoE." },
+          disabled: (s) => s.quant === "nvfp4" || s.parallel === "main",
+          disableReason: "MegaMoE supports the FP8 checkpoint on the preview image only." },
         { id: "triton", label: "Triton", showWhen: (s) => s.hw === "h200" },
       ],
     },
@@ -55,6 +56,8 @@ export const config = {
       options: [
         { id: "off", label: "Off" },
         { id: "on", label: "On (host memory)",
+          disabled: (s) => s.parallel === "main",
+          disableReason: "HiCache needs the preview image.",
           flags: (s) => (s.hw === "b300" && s.parallel === "dp2"
             ? ["--enable-hierarchical-cache", "--hicache-ratio 1.5"]
             : ["--enable-hierarchical-cache", "--hicache-ratio 3.5"]),
@@ -71,7 +74,9 @@ export const config = {
         { id: "fp8", label: "FP8",
           stripPrefixes: ["--kv-cache-dtype"], flags: ["--kv-cache-dtype fp8_e4m3"],
           soft: true,
-          softReason: "FP8 KV applies to full-attention layers only and is lossy; re-verify accuracy on your workload." },
+          softReason: "FP8 KV applies to full-attention layers only and is lossy; re-verify accuracy on your workload.",
+          disabled: (s) => s.parallel === "main",
+          disableReason: "FP8 KV cache needs the preview image." },
       ],
     },
     {
@@ -79,7 +84,9 @@ export const config = {
       title: "Spec Decode",
       default: "mtp",
       options: [
-        { id: "mtp", label: "MTP" },
+        { id: "mtp", label: "MTP",
+          disabled: (s) => s.parallel === "main",
+          disableReason: "MTP needs the preview image." },
         { id: "off", label: "Off",
           stripPrefixes: ["--speculative-algorithm", "--speculative-num-steps", "--speculative-eagle-topk",
                           "--speculative-num-draft-tokens", "--enable-multi-layer-eagle"] },
@@ -109,6 +116,8 @@ export const config = {
     h200: "lmsysorg/sglang:step-5-preview",
   },
 
+  runModes: (s) => (s.parallel === "main" ? ["python"] : ["docker"]),
+
   github: {
     cookbookModel: "stepfun-ai/Step-5-Preview",
   },
@@ -123,6 +132,7 @@ export const config = {
     },
 
     pdDisagg: {
+      showWhen: (base) => base.parallel !== "main",
       modes: [
         { id: "off",     label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -146,6 +156,7 @@ export const config = {
     },
 
     hicache: {
+      showWhen: (base) => base.hicache === "on",
       backends: [
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
@@ -305,6 +316,25 @@ export const config = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
         "--enable-multi-layer-eagle",
+        "--reasoning-parser step5",
+        "--tool-call-parser step5",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b300", parallel: "main" },
+      nnodes: 1,
+      verificationStatus: "verified",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--language-model-only",
+        "--page-size 64",
+        "--kv-cache-dtype bfloat16",
+        "--chunked-prefill-size 16384",
+        "--max-running-requests 64",
         "--reasoning-parser step5",
         "--tool-call-parser step5",
         "--host {{HOST_IP}}",

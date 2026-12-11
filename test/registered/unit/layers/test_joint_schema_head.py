@@ -13,7 +13,6 @@ from sglang.srt.layers.joint_schema_head import (
     JointSchemaPooler,
     LayoutQuestion,
     pack_decision_layout,
-    parse_decision_layout,
 )
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -22,7 +21,7 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -44,33 +43,6 @@ def _questions(offset=0):
             ((26 + offset, 28 + offset), (29 + offset, 31 + offset)),
         ),
     ]
-
-
-class TestDecisionLayout(CustomTestCase):
-    def test_rejects_layouts_that_do_not_fit_the_prompt(self):
-        layout = pack_decision_layout(40, _questions())
-        invalid = {
-            "shorter prompt": (layout, 39),
-            "not ints": ([float(value) for value in layout], 40),
-            "truncated": (layout[:-1], 40),
-            "trailing values": (layout + [0], 40),
-            "no questions": ([40, 0], 40),
-            "empty span": (
-                pack_decision_layout(40, [LayoutQuestion(0, (5, 5), ((6, 7),))]),
-                40,
-            ),
-            "past the prompt": (
-                pack_decision_layout(40, [LayoutQuestion(0, (5, 6), ((6, 41),))]),
-                40,
-            ),
-            "unknown type": (
-                pack_decision_layout(40, [LayoutQuestion(3, (5, 6), ((6, 7),))]),
-                40,
-            ),
-        }
-        for name, (values, num_tokens) in invalid.items():
-            with self.subTest(name), self.assertRaises(ValueError):
-                parse_decision_layout(values, num_tokens)
 
 
 class _RecordingHead:

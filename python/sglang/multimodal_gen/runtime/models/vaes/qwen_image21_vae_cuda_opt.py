@@ -262,7 +262,7 @@ class FusedUpsample2xConv(nn.Sequential):
         self.register_buffer("_sgl_folded", None, persistent=False)
         self._sgl_folded_key = None
 
-    def _folded_weight(self, conv: nn.Conv2d) -> torch.Tensor:
+    def _folded_weight(self, conv: nn.Conv2d, pad_output: bool = False) -> torch.Tensor:
         weight = conv.weight
         key = (
             weight.data_ptr(),
@@ -270,9 +270,15 @@ class FusedUpsample2xConv(nn.Sequential):
             weight.dtype,
             weight.device,
             weight.is_contiguous(memory_format=torch.channels_last),
+            pad_output,
         )
         if self._sgl_folded is None or self._sgl_folded_key != key:
-            self._sgl_folded = fold_upsample2x_conv2d_weight(conv)
+            folded = fold_upsample2x_conv2d_weight(conv)
+            if pad_output:
+                folded = F.pad(folded, (0, 0, 0, 0, 0, 32)).contiguous(
+                    memory_format=torch.channels_last
+                )
+            self._sgl_folded = folded
             self._sgl_folded_key = key
         return self._sgl_folded
 
@@ -298,8 +304,24 @@ class FusedUpsample2xConv(nn.Sequential):
                 conv.dilation,
                 conv.groups,
             )
-        folded = self._folded_weight(conv)
-        return F.conv_transpose2d(x, folded, bias, stride=2, padding=1)
+        # SM103 selects a faster cuDNN engine for 320 output channels.
+        pad_output = (
+            self._sgl_gate.high
+            and not with_bias
+            and x.shape == (1, 288, 512, 512)
+            and conv.out_channels == 288
+            and x.dtype == torch.bfloat16
+            and x.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+            and x.is_contiguous(memory_format=torch.channels_last)
+            and torch.cuda.get_device_capability(x.device) == (10, 3)
+        )
+        folded = self._folded_weight(conv, pad_output)
+        output = F.conv_transpose2d(x, folded, bias, stride=2, padding=1)
+        if pad_output:
+            # The shortcut reads channel strides and writes the dense result.
+            return output[:, : conv.out_channels]
+        return output
 
 
 def _foldable_resample(module, upsample_cls) -> bool:

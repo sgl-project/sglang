@@ -76,6 +76,10 @@ class Spec(msgspec.Struct):
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",
     ] = 2048
+    speculative_dfly_block_size: A[
+        Optional[int],
+        "DFLY only. Block size (verify window length: the bonus token plus the drafts). Sets --speculative-num-draft-tokens. Omit to read it from the checkpoint config, else 6.",
+    ] = None
     speculative_dspark_block_size: A[
         Optional[int],
         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
@@ -185,11 +189,10 @@ class Spec(msgspec.Struct):
         bool,
         Arg(
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
-            "window + verify-block rows. Off unless "
-            "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1; then on for an "
-            "all-sliding-window MLA draft on trtllm_mla / cutedsl_mla, and for an "
-            "all-sliding-window MHA draft on trtllm_mha / fa4. Under PD, set it on "
-            "both roles.",
+            "window + verify-block rows. On for an all-sliding-window MLA draft on "
+            "trtllm_mla / cutedsl_mla, and for an all-sliding-window MHA draft on "
+            "trtllm_mha / fa3 / fa4, unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. "
+            "Under PD, both roles must resolve it the same way.",
             no_cli=True,
             resolvable=True,
         ),
@@ -205,6 +208,12 @@ class Spec(msgspec.Struct):
             choices=MOE_RUNNER_BACKEND_CHOICES,
             resolvable=True,
         ),
+    ] = None
+    # Recorded by the speculative hook: a draft backend the user passed, or the
+    # target's explicit one the draft inherits unchanged.
+    _speculative_moe_runner_backend_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
     ] = None
     speculative_moe_a2a_backend: A[
         Optional[str],

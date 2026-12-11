@@ -18,10 +18,15 @@ from sglang.srt.models.qwen4_exp import (
     Qwen4ExpPLELayer,
 )
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_xpu_ci(est_time=45, suite="extra-test-1-gpu-xpu")
+register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _accelerator = torch.accelerator.current_accelerator()
 DEVICE = _accelerator.type if _accelerator is not None else None
@@ -161,7 +166,7 @@ def test_qwen4_ple_pinned_gather_empty_input():
     torch.version.cuda is None, reason="exact-size pinning is CUDA-only"
 )
 def test_qwen4_ple_pinned_table_bypasses_rounding_host_allocator():
-    from sglang.srt.models.qwen4_exp_ple_table import allocate_ple_host_table
+    from sglang.srt.layers.ple_host_table import allocate_ple_host_table
 
     def torch_pinned_bytes():
         return torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
@@ -264,7 +269,7 @@ def test_qwen4_ple_offload_avoids_device_table(single_rank_runtime_context):
 
 
 def _file_backend_supported() -> bool:
-    from sglang.srt.models.qwen4_exp_ple_table import device_reads_pageable_memory
+    from sglang.srt.layers.ple_host_table import device_reads_pageable_memory
 
     return (
         torch.cuda.is_available()

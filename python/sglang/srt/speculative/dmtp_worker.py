@@ -4,12 +4,8 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.layers.moe.utils import (
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
-)
+from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.lora.layers import unwrap_lora_layer
-from sglang.srt.models.dflash import candidate_topk
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -18,12 +14,11 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_worker_v2 import (
     DFlashWorkerV2,
-    _is_all_greedy,
     _SelectorDraftSampler,
 )
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
 from sglang.srt.speculative.eagle_megakernel import (
     STOCK_EAGLE_DRAFT_RUNTIME,
     EagleDraftRuntime,
@@ -33,6 +28,7 @@ from sglang.srt.speculative.spec_utils import draft_tp_context
 logger = logging.getLogger(__name__)
 
 
+@in_draft_model_scope
 def _tail_lattice(draft_model, hidden_states, t1):
     pred_hidden = hidden_states[:, 1:-1]
     bs, num_pred = pred_hidden.shape[:2]
@@ -50,15 +46,16 @@ def _tail_lattice(draft_model, hidden_states, t1):
 
 class _DMTPSelectorDraftSampler(_SelectorDraftSampler):
     def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+        super().__init__(**{**kwargs, "fused_select": None})
         self.tail_uniforms = torch.empty(
             (self.max_bs, self.block_size - 2),
             dtype=torch.float32,
             device=self.uniforms.device,
         )
 
-    def __call__(self, hidden_states, input_ids):
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.block_size
+        self._resolve_rows(bs, req_pool_indices)
         block_ids = input_ids.view(bs, self.block_size)
         candidate_ids, scores = _tail_lattice(
             self.draft_model,
@@ -239,6 +236,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             or get_spec().speculative_dflash_draft_kv_ring
             or self._runtime is not None
             or self._verify_planner is not None
+            or self._acceptance_estimator is not None
         ):
             raise ValueError(
                 "DMTP needs a DFlash2 selector draft with a T1 residual, on the "
@@ -250,8 +248,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         with (
             get_spec().override(**self._mtp_spec),
             draft_tp_context(self._mtp.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
         ):
             yield
 
@@ -340,18 +337,16 @@ class DMTPWorkerV2(DFlashWorkerV2):
         self._t1_q = state.q.index_select(0, rows)
         self._t1_residual = state.residual.index_select(0, rows)
         block_ids[:, 1].copy_(self._t1)
+        sampler = self._draft_sampler
+        bs = rows.shape[0]
+        if sampler is not None and bs <= sampler.max_bs:
+            sampler.candidate_out[:bs, 0].copy_(self._t1_candidate_ids)
+            sampler.q_out[:bs, 0].copy_(self._t1_q)
 
     def _condition_draft_embeds(self, input_embeds):
         bs = self._t1.shape[0]
         input_embeds.view(bs, self.block_size, -1)[:, 1].add_(self._t1_residual)
         return input_embeds
-
-    def _stage_draft_sampler(self, *, bs, sampling_info):
-        super()._stage_draft_sampler(bs=bs, sampling_info=sampling_info)
-        sampler = self._draft_sampler
-        if sampler is not None and bs <= sampler.max_bs:
-            sampler.candidate_out[:bs, 0].copy_(self._t1_candidate_ids)
-            sampler.q_out[:bs, 0].copy_(self._t1_q)
 
     def _propose_selector_block(
         self, *, draft_logits_output, bs, lm_head, anchor_token_ids, sampling_info
@@ -370,7 +365,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             temperatures=temperatures,
             greedy_mask=greedy_mask,
         )
-        if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
+        if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
             self._selector_sample = (
                 torch.cat((self._t1_candidate_ids[:, None], candidate_ids), dim=1),
                 torch.cat((self._t1_q[:, None], q_rows), dim=1),
@@ -378,14 +373,14 @@ class DMTPWorkerV2(DFlashWorkerV2):
         return torch.cat((self._t1[:, None], tokens), dim=1)
 
     def _sampling_params(self, bs, sampling_info):
-        if _is_all_greedy(sampling_info) or not self._selector_sampling_enabled:
+        if sampling_info.facts.all_greedy or not self._selector_sampling_enabled:
             return (
                 torch.ones(bs, dtype=torch.float32, device=self.device),
                 torch.ones(bs, dtype=torch.bool, device=self.device),
             )
         return (
             sampling_info.temperatures.view(-1).float().clamp_min(1e-5),
-            resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=self.device),
+            (sampling_info.top_ks <= 1).view(-1),
         )
 
     @contextmanager

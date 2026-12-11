@@ -21,7 +21,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 H, K, V = 4, 128, 128
 
@@ -90,17 +90,22 @@ class TestFlashInferKDAPrefillDtBias(CustomTestCase):
         dt_bias = torch.arange(H * K, dtype=torch.float32).view(H, K)
         inputs = _make_inputs(num_tokens=6, seq_lens=[6])
 
-        out = kernel.extend(
-            inputs.pop("q"),
-            inputs.pop("k"),
-            inputs.pop("v"),
-            inputs.pop("g"),
-            inputs.pop("beta"),
-            A_log=torch.zeros(H),
-            dt_bias=dt_bias,
-            lower_bound=-5.0,
-            **inputs,
-        )
+        with patch(
+            "sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill"
+            ".flashinfer_kda_min_engine_seqs",
+            return_value=1,
+        ):
+            out = kernel.extend(
+                inputs.pop("q"),
+                inputs.pop("k"),
+                inputs.pop("v"),
+                inputs.pop("g"),
+                inputs.pop("beta"),
+                A_log=torch.zeros(H),
+                dt_bias=dt_bias,
+                lower_bound=-5.0,
+                **inputs,
+            )
 
         self.assertEqual(out.shape, (1, 6, H, V))
         self.assertEqual(fake.dt_bias.shape, (H * K,))

@@ -8,6 +8,7 @@ mod abort_hook;
 mod drain;
 mod error;
 pub(crate) mod fanout;
+pub(crate) mod flat_top_logprobs;
 mod frame;
 mod metrics;
 mod peer;

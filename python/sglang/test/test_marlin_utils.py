@@ -283,3 +283,57 @@ def make_mxfp4_weight_and_ref(
     weight_ref = weight_ref * scale_fp.repeat_interleave(group_size, 1)
 
     return fp4_weight, scales, weight_ref
+
+
+def _run_single_gemm(
+    fn,
+    a,
+    c,
+    qweight,
+    scales,
+    zeros,
+    g_idx,
+    sort_indices,
+    workspace,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    topk_weights,
+    quant_type,
+    block_size_m,
+    topk,
+    size_m,
+    size_n,
+    size_k,
+    mul_topk_weights,
+    is_k_full,
+    use_atomic_add,
+):
+    return fn(
+        a,
+        c,
+        qweight,
+        None,  # b_bias
+        scales,
+        None,  # global_scale
+        zeros,
+        g_idx,
+        sort_indices,
+        workspace,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        moe_block_size=block_size_m,
+        top_k=topk,
+        mul_topk_weights=mul_topk_weights,
+        is_ep=False,
+        b_q_type=quant_type,
+        size_m=size_m,
+        size_n=size_n,
+        size_k=size_k,
+        is_k_full=is_k_full,
+        use_atomic_add=use_atomic_add,
+        use_fp32_reduce=True,
+        is_zp_float=False,
+    )

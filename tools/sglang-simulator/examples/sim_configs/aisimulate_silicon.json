@@ -12,9 +12,6 @@
     "database_mode": "SILICON"
   },
   "scheduler": {
-    "tp_size": 1,
-    "ep_size": 1,
-    "dp_size": 1,
     "backend_name": "sglang",
     "backend_version": "0.5.10"
   }

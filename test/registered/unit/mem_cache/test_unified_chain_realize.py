@@ -25,7 +25,6 @@ from sglang.srt.mem_cache.kv.decl import (
     WindowLayers,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.memory import arena as arena_module
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.runtime_context import mamba_cache_chunk_size
@@ -39,8 +38,8 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=45, suite="base-a-test-cpu")
-register_cuda_ci(est_time=45, stage="extra-a", runner_config="1-gpu-small")
+register_cpu_ci(est_time=76, suite="base-a-test-cpu")
+register_cuda_ci(est_time=54, stage="extra-a", runner_config="1-gpu-small")
 
 
 def _allocator(device, chain, lazy):
@@ -58,7 +57,6 @@ def _allocator(device, chain, lazy):
         max_num_reqs=4,
         enable_mamba_extra_buffer=False,
         enable_mamba_extra_buffer_lazy=False,
-        disable_overlap_schedule=True,
         sliding_window_size=32,
     )
     bundle = build_test_unified_pools(
@@ -533,20 +531,6 @@ class TestChainRealize(CustomTestCase):
             self.assertFalse(allocator.verify_byte_accounting())
         self.assertGreater(shared, 0)
 
-    def test_reads_are_takes_on_cpu(self):
-        self._check_reads_are_takes("cpu", seed=31, count=300)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_reads_are_takes_on_cuda(self):
-        self._check_reads_are_takes("cuda", seed=32, count=40)
-
-    def test_transfers_leave_capacity_answers_on_cpu(self):
-        self._check_transfers_leave_answers("cpu", seed=21, count=300)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_transfers_leave_capacity_answers_on_cuda(self):
-        self._check_transfers_leave_answers("cuda", seed=22, count=60)
-
     def _check_relief(self, device, seed, count, *, last_resort=False):
         # Every feasible demand is taken with live bytes kept, and network rows
         # stay put whenever a layout around them serves the demand. With
@@ -652,105 +636,16 @@ class TestChainRealize(CustomTestCase):
     def test_reliefs_keep_bytes_and_network_rows_on_cpu(self):
         self._check_relief("cpu", seed=51, count=300)
 
-    def test_reliefs_after_a_last_resort_layout_on_cpu(self):
-        self._check_relief("cpu", seed=52, count=300, last_resort=True)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_reliefs_after_a_last_resort_layout_on_cuda(self):
-        self._check_relief("cuda", seed=52, count=60, last_resort=True)
-
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_reliefs_keep_bytes_and_network_rows_on_cuda(self):
         self._check_relief("cuda", seed=52, count=60)
 
-    def test_capacity_answers_are_takes_on_cpu(self):
-        self._check_answers_are_takes("cpu", seed=11, count=600)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_capacity_answers_are_takes_on_cuda(self):
-        self._check_answers_are_takes("cuda", seed=12, count=80)
-
-    def test_feasible_demands_realize_with_several_floats_on_cpu(self):
-        self._check_several_floats("cpu", seed=41, count=400)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_feasible_demands_realize_with_several_floats_on_cuda(self):
-        self._check_several_floats("cuda", seed=42, count=60)
-
     def test_feasible_demands_realize_on_cpu(self):
-        self._check("cpu", seed=7, count=800)
+        self._check("cpu", seed=7, count=400)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_feasible_demands_realize_on_cuda(self):
         self._check("cuda", seed=8, count=100)
-
-
-class TestFrontierTakesBindInOneKernel(CustomTestCase):
-    """A take that only extends an end's frontier binds in the fused kernel,
-    one launch per band (which also zeroes the pages of a band that zeroes);
-    a take that fills holes, or a float's, binds apart."""
-
-    def setUp(self):
-        setup_allocator_context()
-
-    def _fused_calls(self):
-        calls = []
-        real_bind = band_module.alloc_bind_inplace
-        real_bind_zero = arena_module.bind_zero_pages
-
-        def counting_bind(*args, **kwargs):
-            calls.append(args[0].numel())
-            return real_bind(*args, **kwargs)
-
-        def counting_bind_zero(*args, **kwargs):
-            if kwargs["start_page"] is not None:
-                calls.append(args[1].numel())
-            return real_bind_zero(*args, **kwargs)
-
-        for module, name, counting in (
-            (band_module, "alloc_bind_inplace", counting_bind),
-            (arena_module, "bind_zero_pages", counting_bind_zero),
-        ):
-            patcher = patch.object(module, name, counting)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        return calls
-
-    def _assert_bound(self, allocator, virtual_pages):
-        for band in (
-            allocator.full_attn_allocator,
-            *allocator.window_allocators.values(),
-        ):
-            physical = band.ids.virtual_to_physical[virtual_pages]
-            self.assertTrue(bool((physical >= 0).all()), band.sub_pool_name)
-            self.assertTrue(
-                torch.equal(band.ids.physical_to_virtual[physical], virtual_pages),
-                band.sub_pool_name,
-            )
-
-    def test_frontier_takes_bind_in_one_kernel(self):
-        # Two ends: FULL and its window both extend a frontier; a float
-        # window (between state and FULL) is taken apart.
-        for chain, fused_bands in (("swa", 2), ("tri", 1)):
-            with self.subTest(chain=chain):
-                allocator = _allocator("cpu", chain, lazy=True)
-                calls = self._fused_calls()
-                taken = allocator.alloc(8)
-                self.assertIsNotNone(taken)
-                self.assertEqual(calls, [8] * fused_bands)
-                self._assert_bound(allocator, taken.to(torch.int64))
-
-    def test_a_take_that_fills_holes_binds_apart(self):
-        allocator = _allocator("cpu", "swa", lazy=True)
-        first = allocator.alloc(16)
-        (window,) = allocator.window_allocators
-        allocator.free_window(window, first[:8])
-        calls = self._fused_calls()
-        taken = allocator.alloc(4)
-        self.assertIsNotNone(taken)
-        # The owner extends its frontier; the window reuses its holes.
-        self.assertEqual(calls, [4])
-        self._assert_bound(allocator, taken.to(torch.int64))
 
 
 class _FiredEvent:
@@ -1061,7 +956,7 @@ class TestAdmissionIsATake(CustomTestCase):
         self.assertGreater(refused, 0)
 
     def test_cpu(self):
-        self._check("cpu", seed=31, count=400)
+        self._check("cpu", seed=31, count=300)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda(self):

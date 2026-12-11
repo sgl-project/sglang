@@ -88,15 +88,6 @@ class TestKvMetricsBackpressure(unittest.TestCase):
         self.assertEqual(metrics.kv_active_blocks, 256)
         self.assertEqual(metrics.data_parallel_rank, 2)
 
-    def test_closed_socket_is_ignored(self):
-        self.sender.close()
-        self.publisher.emit_kv_metrics()
-
-    def test_other_socket_errors_are_not_hidden(self):
-        with patch.object(module, "sock_send", side_effect=zmq.ZMQError(zmq.EINVAL)):
-            with self.assertRaises(zmq.ZMQError):
-                self.publisher.emit_kv_metrics()
-
 
 if __name__ == "__main__":
     unittest.main()

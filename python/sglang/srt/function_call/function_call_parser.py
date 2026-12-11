@@ -23,6 +23,7 @@ from sglang.srt.function_call.deepseekv31_detector import DeepSeekV31Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.dots_detector import DotsToolDetector
+from sglang.srt.function_call.ergo_detector import ErgoDetector
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
 from sglang.srt.function_call.gemma4_detector import Gemma4Detector
 from sglang.srt.function_call.gigachat3_detector import GigaChat3Detector
@@ -95,6 +96,7 @@ class FunctionCallParser:
         "glm": Glm4MoeDetector,
         "glm47": Glm47MoeDetector,
         "flint": Glm47MoeDetector,
+        "ergo": ErgoDetector,
         "gpt-oss": GptOssDetector,
         "granite_toolcall_parser": GraniteToolCallDetector,
         "k2_horizon": K2V3Detector,
@@ -115,6 +117,7 @@ class FunctionCallParser:
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
+        "step5": Qwen3CoderDetector,
         "xing4_0": Xing4_0Detector,
         "minimax-m2": MinimaxM2Detector,
         "minimax-m3": MinimaxM3Detector,
@@ -236,7 +239,7 @@ class FunctionCallParser:
             return full_text, []
 
     def parse_stream_segments(
-        self, chunk_text: str
+        self, chunk_text: str, *, finished: bool = False
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
@@ -245,10 +248,10 @@ class FunctionCallParser:
         """
         if not self.tools and not self.detector.parses_without_tools():
             return [(chunk_text, [])]
-        return [
-            (result.normal_text, result.calls)
-            for result in self.detector.parse_streaming_segments(chunk_text, self.tools)
-        ]
+        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if finished:
+            results.extend(self.detector.finish_streaming_segments(self.tools))
+        return [(result.normal_text, result.calls) for result in results]
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
@@ -367,6 +370,7 @@ class FunctionCallParser:
         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
         parallel_tool_calls: bool = True,
         thinking_mode: bool = False,
+        allow_auto_structural_tag: bool = True,
     ) -> Optional[ToolCallConstraint]:
         """
         Returns the appropriate structure constraint for tool calls based on the tool_choice.
@@ -426,7 +430,11 @@ class FunctionCallParser:
                     ),
                 )
             # Highest priority: model-native structural_tag when available.
-            if tool_choice == "auto" and not should_constrain_auto:
+            if (
+                allow_auto_structural_tag
+                and tool_choice == "auto"
+                and not should_constrain_auto
+            ):
                 structural_tag = self.detector.get_auto_tool_call_structural_tag(
                     tools=self.tools,
                     thinking_mode=thinking_mode,

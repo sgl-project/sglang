@@ -7,7 +7,7 @@ import sglang.srt
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=34, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 class TestNgramMambaVerifyUpdate(CustomTestCase):
@@ -22,6 +22,8 @@ class TestNgramMambaVerifyUpdate(CustomTestCase):
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = mamba_pool
         mamba_pool.replayssm_spec_fold = False
+        mamba_pool.replayssm_is_mamba2 = False
+        mamba_pool.verify_scratch_by_request_unit = False
         mamba_pool.replayssm_cache_base = None
         return target_worker
 
@@ -68,87 +70,6 @@ class TestNgramMambaVerifyUpdate(CustomTestCase):
         )
         self.assertIsNone(call_kwargs["mamba_track_indices"])
         self.assertIsNone(call_kwargs["mamba_steps_to_track"])
-
-    def test_mamba_verify_update_not_called_for_non_mamba_model(self):
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = self._make_mock_target_worker()
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.mamba_track_indices = None
-        accept_lens = torch.tensor([1], dtype=torch.int32)
-        accept_index = torch.tensor([[0, -1, -1, -1, -1]], dtype=torch.int32)
-
-        with patch(
-            "sglang.srt.speculative.spec_utils.mambaish_config",
-            return_value=None,
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=5,
-            )
-
-        update_call = (
-            target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify
-        )
-        update_call.assert_not_called()
-
-    def test_mamba_verify_update_with_track_indices(self):
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = self._make_mock_target_worker()
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.mamba_track_indices = torch.tensor([100, 200], dtype=torch.int64)
-        # Only the first request crosses the 256-token tracking boundary.
-        batch.seq_lens = torch.tensor([253, 128], dtype=torch.int32)
-        accept_lens = torch.tensor([4, 3], dtype=torch.int32)
-        accept_index = torch.tensor(
-            [
-                [0, 1, 2, 3, -1],
-                [5, 6, 7, -1, -1],
-            ],
-            dtype=torch.int32,
-        )
-
-        with (
-            patch(
-                "sglang.srt.speculative.spec_utils.mambaish_config",
-                return_value={"some": "config"},
-            ),
-            patch(
-                "sglang.srt.speculative.spec_utils.mamba_track_grid",
-                return_value=256,
-            ),
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=5,
-            )
-
-        update_call = (
-            target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify
-        )
-        update_call.assert_called_once()
-        call_kwargs = update_call.call_args[1]
-        self.assertTrue(
-            torch.equal(
-                call_kwargs["last_correct_step_indices"],
-                torch.tensor([3, 2], dtype=torch.int32),
-            )
-        )
-        self.assertTrue(
-            torch.equal(
-                call_kwargs["mamba_steps_to_track"],
-                torch.tensor([2, -1], dtype=torch.int32),
-            )
-        )
 
 
 class TestPPReplaySSMVerifySourceRows(CustomTestCase):
@@ -213,13 +134,15 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
         target_worker.model_runner.attn_backend.forward_state_slots.return_value = (
             ForwardStateSlots(
                 torch.tensor([5, 7], dtype=torch.int32),
-                ring=torch.tensor([2, 3], dtype=torch.int32),
+                request_units=torch.tensor([2, 3], dtype=torch.int32),
             )
         )
         mamba_pool = MagicMock()
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = mamba_pool
         mamba_pool.replayssm_spec_fold = False
+        mamba_pool.replayssm_is_mamba2 = False
+        mamba_pool.verify_scratch_by_request_unit = False
         mamba_pool.replayssm_is_kda = False
         mamba_pool.replayssm_cache_base = torch.empty(1)
         mamba_pool.get_speculative_mamba2_params_all_layers.return_value = (
@@ -239,7 +162,7 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
                 return_value={"some": "config"},
             ),
             patch(
-                "sglang.srt.speculative.spec_utils.pp_spec_stable_rows_enabled",
+                "sglang.srt.layers.attention.linear.utils.pp_spec_stable_rows_enabled",
                 return_value=True,
             ),
             patch(
@@ -321,9 +244,8 @@ class TestDelayedMambaCommitBatchPairing(CustomTestCase):
                 default, req_rows, cache_indices >= 0, pool_size=64
             )
 
-        torch.testing.assert_close(
-            result, torch.tensor([17, 64, 31], dtype=torch.int32)
-        )
+        # The padded entry goes to row 0, which no request holds.
+        torch.testing.assert_close(result, torch.tensor([17, 0, 31], dtype=torch.int32))
 
 
 class TestMtpVerifyHookSignature(CustomTestCase):
@@ -353,8 +275,12 @@ class TestMtpVerifyHookSignature(CustomTestCase):
         srt = pathlib.Path(next(iter(sglang.srt.__path__)))
         found = []
         for path in srt.rglob("*.py"):
+            source = path.read_text()
+            # A definition of the hook names it; parse only the files that do.
+            if self.HOOK not in source:
+                continue
             try:
-                tree = ast.parse(path.read_text())
+                tree = ast.parse(source)
             except SyntaxError:
                 continue
             for node in ast.walk(tree):

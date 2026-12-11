@@ -7,8 +7,8 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
-from sglang.kernels.ops.quantization.fp4_compressed_kv import fp4_quant_blocks
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP4_AMAX_FLOOR
 
 
@@ -50,7 +50,26 @@ def rope_tail_fake_quant_fp4_row(
     v = tl.where(in_tail, rot, v)
 
     # ---- FP4 round-trip, with a separate scale format for compressed KV.
-    q, scale = fp4_quant_blocks(v, D, BLK, AMAX_FLOOR, COMPRESSED_KV)
+    vb = tl.reshape(v, (D // BLK, BLK))
+    amax = tl.max(tl.abs(vb), axis=1)
+    if COMPRESSED_KV:
+        scale = tl.minimum(tl.maximum(amax * (1.0 / 6.0), 2.0**-9), 448.0)
+        scale = scale.to(tl.float8e4nv).to(tl.float32)
+        s = tl.div_rn(vb, scale[:, None])
+    else:
+        amax = tl.maximum(amax, AMAX_FLOOR) * (1.0 / 6.0)
+        # ceil_pow2 on the IEEE bits, exact at powers of two
+        bits = amax.to(tl.int32, bitcast=True)
+        expo = ((bits >> 23) & 0xFF) - 127
+        expo = expo + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        scale = ((expo + 127) << 23).to(tl.float32, bitcast=True)
+        s = vb / scale[:, None]
+    s = tl.minimum(tl.maximum(s, -6.0), 6.0)
+    mag = tl.abs(s)
+    step = tl.where(mag < 2.0, 0.5, tl.where(mag < 4.0, 1.0, 2.0))
+    # torch.round is round-half-to-even; torch.sign(0) is 0
+    sgn = tl.where(s > 0, 1.0, tl.where(s < 0, -1.0, 0.0))
+    q = libdevice.rint(mag / step) * step * sgn
     return tl.reshape(q * scale[:, None], (D,))
 
 
@@ -97,7 +116,7 @@ def _rope_tail_fake_quant_fp4_kernel(
 
 def rope_tail_fake_quant_fp4(
     x: torch.Tensor,
-    freqs: Optional[torch.Tensor],
+    freqs: torch.Tensor,
     rope_dim: int,
     inverse: bool = False,
     block_size: int = 32,
@@ -108,8 +127,7 @@ def rope_tail_fake_quant_fp4(
     """RoPE and FP4 round-trip: per-16 E4M3 for compressed KV, per-32 UE8M0 otherwise.
 
     x: [T, ..., D] contiguous in the last dim; freqs: complex [T, rope_dim // 2], or with
-    positions ([T] int) the whole table that row t reads at positions[t]; None with
-    rope_dim 0 for the round-trip alone.
+    positions ([T] int) the whole table that row t reads at positions[t].
     """
     x = x.contiguous()
     if compressed_kv:
@@ -123,11 +141,7 @@ def rope_tail_fake_quant_fp4(
     if rows == 0:
         return out
     rows_per_token = rows // x.shape[0]
-    if freqs is None:
-        assert rope_dim == 0 and positions is None
-        f_real = x2
-    else:
-        f_real = torch.view_as_real(freqs.contiguous()).contiguous()
+    f_real = torch.view_as_real(freqs.contiguous()).contiguous()
     if positions is not None:
         assert positions.dim() == 1 and positions.shape[0] == x.shape[0], (
             positions.shape,

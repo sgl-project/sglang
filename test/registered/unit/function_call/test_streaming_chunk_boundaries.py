@@ -533,6 +533,7 @@ SAMPLES = {
         suffix="\n<｜tool_calls_end｜>",
     ),
     "step3p5": _QWEN3_CODER,
+    "step5": _QWEN3_CODER,
     # arcee-ai/Trinity-Mini
     "trinity": Sample(calls=_HERMES.calls, separator="\n"),
     # XingChen-AGI/Xing4.0-29B-A4B
@@ -550,6 +551,7 @@ SAMPLES["gigachat4"] = SAMPLES["gigachat35"]
 
 # Parsers that cannot be driven from a fixed sample, with the reason.
 NOT_COVERED = {
+    "ergo": "Grammar-only detector; CONTROL token IDs are parsed in serving_ergo.py",
     "gigachat3": "the chat template renders only one tool call per message",
     "response_template": (
         "built from a per-model response template; chunking is covered in "

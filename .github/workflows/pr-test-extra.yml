@@ -7,14 +7,8 @@ name: PR Test Extra
 # `_pr-test-stage.yml` and `_pr-test-check-changes.yml` from pr-test.yml.
 
 on:
-  # No `labeled` trigger: a label event would join the concurrency group and
-  # cancel the run in progress. Adding `run-ci-nv-extra` after a push takes a
-  # rerun (/run-extra-ci nv, or a manual rerun), which the live label
-  # gate in pr-gate.yml then passes.
-  # Workflow file from the base branch, never the PR.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
       force_continue_on_error:
@@ -61,7 +55,8 @@ env:
   SGLANG_JIT_DEEPGEMM_FAST_WARMUP: true
   SKIP_PR_TEST_HEALTH_CHECK: ${{ (inputs.skip_pr_test_health_check == true || inputs.run_all_tests == true) && 'true' || 'false' }}
   PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
-  USE_VENV: false
+  # Trial branch: each job installs into its own /tmp venv (deleted after the job), so torch 2.15 never lands in the runners' shared env.
+  USE_VENV: "1"
 
 # Read-only for every job that runs PR code; called workflows inherit it.
 permissions:

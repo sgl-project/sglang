@@ -9,6 +9,8 @@ the denoising stage converts the predicted clean image into a flow velocity, and
 decoding is a pure unpatchify.
 """
 
+from dataclasses import replace
+
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
@@ -16,6 +18,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HIDREAM_O1_NEG_COND_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -45,6 +49,8 @@ HIDREAM_O1_TMS_TOKEN = "<|tms_token|>"
 HIDREAM_O1_NOISE_SCALE = 8.0
 # Sigma floor so the clean-image -> velocity conversion never divides by zero.
 HIDREAM_O1_T_EPS = 0.001
+# Keep the reference attention for the noise-dominated part of the trajectory.
+HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA = 0.5
 # Image mrope positions start at a fixed offset instead of continuing the text
 # positions, so the grid does not shift when the prompt length changes.
 HIDREAM_O1_MROPE_FIX_POINT = 4096
@@ -129,14 +135,16 @@ def build_hidream_o1_attention_mask(
     full attention so it can read the whole image.
     """
     seq_len = text_len + image_len
-    mask = torch.triu(
-        torch.full(
-            (1, seq_len, seq_len), torch.finfo(dtype).min, dtype=dtype, device=device
-        ),
-        diagonal=1,
-    )
-    mask[:, text_len - 1 :, :] = 0
-    return mask.unsqueeze(1)
+    # Efficient CUDA SDPA repacks every layer's additive bias unless its row
+    # stride is a multiple of eight. Keep its zero-padded layout for BF16.
+    row_stride = seq_len
+    if device.type == "cuda" and dtype == torch.bfloat16:
+        row_stride += -seq_len % 8
+    mask = torch.zeros((1, 1, seq_len, row_stride), dtype=dtype, device=device)
+    # Only these rows contain masked keys. The unused backing columns stay zero.
+    causal_rows = mask[:, :, : text_len - 1, :seq_len]
+    causal_rows.fill_(torch.finfo(dtype).min).triu_(diagonal=1)
+    return mask[..., :seq_len]
 
 
 class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
@@ -332,6 +340,24 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
         return result
 
 
+def _attention_schedule(
+    policy: CFGPolicy, sigmas: list[float]
+) -> tuple[CFGPolicy, ...]:
+    # Reuse both policies for the lifetime of this request. IDs and positions
+    # remain live inputs for every conditional and unconditional forward.
+    compact = replace(
+        policy,
+        branches=[
+            replace(branch, kwargs={**branch.kwargs, "attention_mask": None})
+            for branch in policy.branches
+        ],
+    )
+    return tuple(
+        compact if sigma <= HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA else policy
+        for sigma in sigmas
+    )
+
+
 class HiDreamO1ImageDenoisingStage(DenoisingStage):
     """Denoising loop for a model that predicts the clean image, not the noise.
 
@@ -343,6 +369,103 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     non-linear CFG post-processing knobs stay off, which the before-denoising
     stage enforces.
     """
+
+    def _prepare_denoising_loop(
+        self, batch: Req, server_args: ServerArgs
+    ) -> DenoisingContext:
+        ctx = super()._prepare_denoising_loop(batch, server_args)
+        params = batch.sampling_params
+        if (
+            params.quality == "high"
+            and params.attention_backend_override is None
+            and params.skip_softmax_params is None
+            and ctx.target_dtype == torch.bfloat16
+            and ctx.latents.device.type == "cuda"
+            and torch.cuda.get_device_capability(ctx.latents.device) == (10, 0)
+        ):
+            # The final scheduler sigma is the terminal value, without a DiT call.
+            ctx.extra["attention_schedule"] = _attention_schedule(
+                ctx.cfg_policy, batch.sigmas[: len(ctx.timesteps)]
+            )
+        return ctx
+
+    def _bcg_run(self, runner, call_kwargs: dict, current_model):
+        batch = get_forward_context().forward_batch
+        input_ids = call_kwargs["input_ids"]
+        if input_ids.size(0) != 1 or batch.sampling_params.quality != "lossless":
+            return current_model(**call_kwargs)
+
+        # The mask and mRoPE are a pure function of the *exact* text length and
+        # patch grid. Keep both grid axes in the key: transposed images can have
+        # the same number of patches and different mRoPE coordinates.
+        patch_size = current_model.patch_size
+        grid = (batch.height // patch_size, batch.width // patch_size)
+        inputs = {
+            "hidden_states": call_kwargs["hidden_states"],
+            "timestep": call_kwargs["timestep"],
+            "input_ids": input_ids,
+            "position_ids": call_kwargs["position_ids"],
+            "attention_mask": call_kwargs["attention_mask"],
+            "image_grid": grid,
+        }
+        if batch.is_warmup:
+            self._capture_text_lengths(runner, inputs, batch)
+
+        entry = runner.entries.get(runner._signature(inputs))
+        if (
+            entry is None
+            and batch.is_warmup
+            and runner.max_entries
+            and len(runner.entries) >= runner.max_entries
+        ):
+            # Leave the graphs for earlier buckets and grids resident. The
+            # runner would otherwise capture this warmup branch and evict one.
+            return current_model(**call_kwargs)
+        if entry is not None:
+            # Replaying a different prompt of this length only changes token
+            # ids, timestep and latents. Point the runner at its own immutable
+            # buffers so copy_ is a no-op for the O(S^2) mask and position ids.
+            inputs["position_ids"] = entry.static_kwargs["position_ids"]
+            inputs["attention_mask"] = entry.static_kwargs["attention_mask"]
+        return runner(**inputs)
+
+    def _capture_text_lengths(self, runner, inputs: dict, batch: Req) -> None:
+        if not self.server_args.bcg_text_buckets or batch.extra.get(
+            "_hidream_bcg_lengths_warmed"
+        ):
+            return
+        batch.extra["_hidream_bcg_lengths_warmed"] = True
+        current_length = inputs["input_ids"].size(-1)
+        for length in self.server_args.resolved_bcg_text_buckets():
+            if runner.max_entries and len(runner.entries) >= runner.max_entries:
+                break
+            if length != current_length:
+                runner.capture(**self._graph_inputs_for_length(inputs, length))
+
+    @staticmethod
+    def _graph_inputs_for_length(inputs: dict, text_len: int) -> dict:
+        ids = inputs["input_ids"]
+        h_patches, w_patches = inputs["image_grid"]
+        # Embeddings are live input on replay. Preserve the single final
+        # timestep token while recording a representative prompt of this size.
+        warm_ids = ids.new_zeros((1, text_len))
+        warm_ids[:, -1:] = ids[:, -1:]
+        return dict(
+            inputs,
+            input_ids=warm_ids,
+            position_ids=build_hidream_o1_position_ids(
+                text_len=text_len,
+                h_patches=h_patches,
+                w_patches=w_patches,
+                device=ids.device,
+            ),
+            attention_mask=build_hidream_o1_attention_mask(
+                text_len=text_len,
+                image_len=h_patches * w_patches,
+                dtype=inputs["attention_mask"].dtype,
+                device=ids.device,
+            ),
+        )
 
     def _run_denoising_step(
         self,
@@ -364,6 +487,8 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         # opposite to the scheduler's timestep (1000 -> 0).
         flow_position = (1.0 - sigma).reshape(-1).expand(ctx.latents.shape[0])
 
+        schedule = ctx.extra.get("attention_schedule")
+        cfg_policy = ctx.cfg_policy if schedule is None else schedule[step.step_index]
         with maybe_nvtx_range("predict_noise", use_nvtx):
             x_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
@@ -374,7 +499,7 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
                 attn_metadata=step.attn_metadata,
                 target_dtype=ctx.target_dtype,
                 current_guidance_scale=step.current_guidance_scale,
-                cfg_policy=ctx.cfg_policy,
+                cfg_policy=cfg_policy,
                 cfg_gate_state=ctx.extra.get("cfg_gate_state"),
                 server_args=server_args,
                 guidance=ctx.guidance,

@@ -3490,6 +3490,15 @@ def is_layerwise_offloaded_module(module: torch.nn.Module) -> bool:
     )
 
 
+def streams_layers_every_forward(module: torch.nn.Module) -> bool:
+    """True if at least one layer is copied from host memory on every forward,
+    i.e. the module is layerwise offloaded and not every layer is resident."""
+    return isinstance(module, LayerwiseOffloadableModuleMixin) and any(
+        manager.enabled and manager.resident_layers < manager.num_layers
+        for manager in module.layerwise_offload_managers
+    )
+
+
 def is_resident_layerwise_module(module: torch.nn.Module) -> bool:
     """True if the module keeps a resident DiT layer set beyond the streaming
     prefetch window.
@@ -3533,6 +3542,10 @@ def get_layerwise_offload_component_names_for_pipeline(
     select_dit_group = LAYERWISE_OFFLOAD_DIT_GROUP in selected_component_names
     selected_pipeline_component_names: list[str] = []
     for component_name, module in modules.items():
+        # A component can be absent (e.g. the refiner on the preview-only tier)
+        # while its slot stays in the module dict; there is nothing to stream.
+        if module is None:
+            continue
         if layerwise_component_matches_any_selection(
             component_name, explicit_component_names
         ):
@@ -3595,12 +3608,15 @@ def configure_layerwise_offload_modules(
             )
         ]
     else:
-        selected_pipeline_component_names = (
-            get_layerwise_offload_component_names_for_pipeline(
+        required_resident = getattr(server_args, "_required_resident_components", ())
+        selected_pipeline_component_names = [
+            component_name
+            for component_name in get_layerwise_offload_component_names_for_pipeline(
                 modules,
                 normalized_component_names,
             )
-        )
+            if component_name not in required_resident
+        ]
 
     if (
         warn_missing
@@ -3694,6 +3710,7 @@ def configure_layerwise_offload_modules(
                     model_path,
                     backend=getattr(server_args, "backend", None),
                     model_id=getattr(server_args, "model_id", None),
+                    revision=getattr(server_args, "revision", None),
                 )
                 if model_info is not None:
                     sampling_cls = model_info.sampling_param_cls

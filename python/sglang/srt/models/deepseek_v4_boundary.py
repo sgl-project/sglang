@@ -519,6 +519,7 @@ class MoeTransport(MoeRowTransport):
             forward_batch,
             call.input_ids,
             call.input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
             use_cp=cp,
             moe_gather=not cp

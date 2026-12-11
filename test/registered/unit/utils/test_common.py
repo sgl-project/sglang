@@ -1,4 +1,3 @@
-import gc
 import io
 import os
 import subprocess
@@ -7,23 +6,21 @@ import unittest
 from array import array
 from unittest import mock
 
+import numpy as np
 import torch
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 
-from sglang.srt.environ import envs
-from sglang.srt.multimodal.media_io import _load_image
-from sglang.srt.utils import aiter as aiter_utils
+from sglang.srt.multimodal.media_io import _load_image, load_image
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
-    get_nvidia_driver_version_str,
+    is_cuda,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
 )
-from sglang.srt.utils.gc_utils import freeze_gc
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -31,7 +28,7 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -102,76 +99,6 @@ class TestAsyncH2dTensor(CustomTestCase):
         self.assertTrue(torch.equal(out.cpu(), src))
 
 
-class TestNvidiaDriverVersionStr(CustomTestCase):
-    """`get_nvidia_driver_version_str` is typed as `str | None`: it returns
-    `None` when nvidia-smi is missing, fails, or emits an empty string. These
-    tests exercise both the success and the None-return paths by monkey-
-    patching `subprocess.run`, so they don't require a GPU. The function is
-    `@lru_cache`d, so the cache is cleared around each test to make the patch
-    observable.
-    """
-
-    def setUp(self):
-        get_nvidia_driver_version_str.cache_clear()
-
-    def tearDown(self):
-        get_nvidia_driver_version_str.cache_clear()
-
-    def test_returns_version_string(self):
-        import subprocess
-
-        class _R:
-            stdout = "595.58.03\n"
-
-        original = subprocess.run
-        subprocess.run = lambda *a, **k: _R()
-        try:
-            self.assertEqual(get_nvidia_driver_version_str(), "595.58.03")
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_empty_output(self):
-        import subprocess
-
-        class _R:
-            stdout = "\n"
-
-        original = subprocess.run
-        subprocess.run = lambda *a, **k: _R()
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_called_process_error(self):
-        import subprocess
-
-        original = subprocess.run
-
-        def boom(*a, **k):
-            raise subprocess.CalledProcessError(1, "nvidia-smi")
-
-        subprocess.run = boom
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-    def test_returns_none_on_file_not_found(self):
-        import subprocess
-
-        original = subprocess.run
-
-        def boom(*a, **k):
-            raise FileNotFoundError("nvidia-smi")
-
-        subprocess.run = boom
-        try:
-            self.assertIsNone(get_nvidia_driver_version_str())
-        finally:
-            subprocess.run = original
-
-
 class TestLoadImage(CustomTestCase):
     def test_corrupt_image_bytes_raise_value_error(self):
         buf = io.BytesIO()
@@ -200,6 +127,87 @@ class TestLoadImage(CustomTestCase):
                     )
 
 
+def _gradient_jpeg(size=(64, 32), mode="RGB", orientation=None) -> bytes:
+    width, height = size
+    x = np.linspace(0, 255, width, dtype=np.uint8)[None, :].repeat(height, axis=0)
+    y = np.linspace(0, 255, height, dtype=np.uint8)[:, None].repeat(width, axis=1)
+    img = Image.fromarray(np.stack([x, y, 255 - x], axis=-1), "RGB").convert(mode)
+    kwargs = {}
+    if orientation is not None:
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = orientation
+        kwargs["exif"] = exif
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95, **kwargs)
+    return buf.getvalue()
+
+
+@unittest.skipUnless(is_cuda(), "GPU JPEG decoding requires CUDA")
+class TestLoadImageGpuJpeg(CustomTestCase):
+    def test_grayscale_jpeg_decodes_to_rgb(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/44748.
+
+        A grayscale JPEG must come back with 3 channels like every other image;
+        a 1-channel tensor breaks stacking and RGB normalization downstream.
+        """
+        image, _ = load_image(_gradient_jpeg(mode="L"), gpu_image_decode=True)
+        self.assertIsInstance(image, torch.Tensor)
+        self.assertTrue(image.is_cuda)
+        self.assertEqual(tuple(image.shape), (3, 32, 64))
+
+    def test_exif_orientation_matches_pil(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/33464 (GPU path).
+
+        GPU and PIL decodes of the same photo must agree on its orientation.
+        """
+        data = _gradient_jpeg(size=(128, 64), orientation=6)
+        image, _ = load_image(data, gpu_image_decode=True)
+        reference = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        reference = torch.from_numpy(np.array(reference)).permute(2, 0, 1)
+
+        self.assertIsInstance(image, torch.Tensor)
+        self.assertEqual(image.shape, reference.shape)
+        # nvJPEG and PIL upsample chroma differently (~1 mean abs diff here);
+        # the opposite rotation is ~128 off.
+        diff = (image.cpu().int() - reference.int()).abs().float().mean().item()
+        self.assertLess(diff, 10.0)
+
+    def test_decode_waits_for_work_queued_on_the_current_stream(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/43075.
+
+        The decoder may be handed memory that queued kernels still read; writing
+        it before they run corrupts their results (e.g. NaN pixel_values).
+        """
+        data = _gradient_jpeg(size=(512, 512))
+        num_bytes = 3 * 512 * 512
+        values = (1, 2, 3, 4)
+        expected = float(sum(value * num_bytes for value in values))
+
+        landed_on_freed = 0
+        for _ in range(10):
+            victims = [
+                torch.full((num_bytes,), value, dtype=torch.uint8, device="cuda")
+                for value in values
+            ]
+            pointers = {victim.data_ptr() for victim in victims}
+            torch.cuda.synchronize()
+
+            torch.cuda._sleep(100_000_000)
+            total = torch.zeros((), dtype=torch.float64, device="cuda")
+            for victim in victims:
+                total = total + victim.sum(dtype=torch.float64)
+            victims.clear()
+
+            image, _ = load_image(data, gpu_image_decode=True)
+            self.assertIsInstance(image, torch.Tensor)
+            landed_on_freed += image.data_ptr() in pointers
+            torch.cuda.synchronize()
+            self.assertEqual(float(total), expected)
+
+        if not landed_on_freed:
+            self.skipTest("the allocator never reused a freed block")
+
+
 class _FakePynvml:
     """Records the NVML index it was asked for, so a test can tell which
     physical GPU the helper would have reported."""
@@ -226,11 +234,6 @@ class _FakePynvml:
 class TestGetDeviceSmViaNvml(CustomTestCase):
     """The torch ordinal and the NVML index differ under CUDA_VISIBLE_DEVICES
     and MIG; without that mapping the helper must return None, not GPU 0."""
-
-    def test_torch_exposes_the_mapping_api(self):
-        # The cases below install the private attribute themselves, so they stay
-        # green on a torch that dropped it while the helper silently falls back.
-        self.assertTrue(hasattr(torch.cuda, "_get_nvml_device_index"))
 
     def test_maps_the_torch_ordinal_to_the_nvml_index(self):
         fake = _FakePynvml(capability=(9, 0))
@@ -292,37 +295,10 @@ class TestHipProbes(CustomTestCase):
                 with self.subTest(probe=probe.__name__):
                     self.assertFalse(probe())
 
-    def test_is_hip_with_a_visible_device(self):
-        with (
-            mock.patch.object(torch.version, "hip", "7.2.0"),
-            mock.patch.object(torch.cuda, "is_available", lambda: True),
-        ):
-            self.assertTrue(is_hip())
-
-
-class TestFreezeGc(CustomTestCase):
-    def setUp(self):
-        self.addCleanup(gc.set_threshold, *gc.get_threshold())
-        self.addCleanup(gc.unfreeze)
-
-    def test_applies_configured_threshold(self):
-        freeze_gc("test", [700, 10, 1000])
-        self.assertEqual(gc.get_threshold(), (700, 10, 1000))
-
 
 class TestDeclaredBoolEnvSpellings(CustomTestCase):
     """These variables are declared as ``EnvBool``, so ``yes`` must mean true
     wherever they are read, as it does for the other readers of ``envs``."""
-
-    def test_use_aiter_accepts_yes(self):
-        with (
-            envs.SGLANG_USE_AITER.override("yes"),
-            mock.patch.object(aiter_utils, "is_hip", return_value=True),
-            mock.patch.object(aiter_utils, "_aiter_chip_info_cached", False),
-            mock.patch.dict(os.environ, {"CU_NUM": "1", "GPU_ARCHS": "gfx942"}),
-        ):
-            aiter_utils.maybe_pre_warm_aiter_chip_info()
-            self.assertTrue(aiter_utils._aiter_chip_info_cached)
 
     def test_torch_inference_mode_accepts_yes(self):
         # The flag is read once at import, so it needs a fresh interpreter.

@@ -61,9 +61,9 @@ SGLang supports parsing reasoning content out from "normal" content for reasonin
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>[Kimi K2 Thinking](https://huggingface.co/moonshotai/Kimi-K2-Thinking)</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`◁think▷` … `◁/think▷`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`<think>` … `</think>`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`kimi_k2`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Uses special thinking delimiters. Also requires `--tool-call-parser kimi_k2` for tool use.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Also requires `--tool-call-parser kimi_k2` for tool use. The older `kimi` parser handles the `◁think▷` … `◁/think▷` format.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>[GPT OSS](https://huggingface.co/openai/gpt-oss-120b)</td>
@@ -91,7 +91,7 @@ SGLang supports parsing reasoning content out from "normal" content for reasonin
 - Qwen3-Thinking (e.g., Qwen3-235B-A22B-Thinking-2507): Use `qwen3` or `qwen3-thinking` parser, always thinks
 
 **Kimi K2:**
-- Kimi K2 Thinking: Uses special `◁think▷` and `◁/think▷` tags. For agentic tool use, also specify `--tool-call-parser kimi_k2`.
+- Kimi K2 Thinking: Uses `<think>` and `</think>` tags with `--reasoning-parser kimi_k2`. For agentic tool use, also specify `--tool-call-parser kimi_k2`. The `◁think▷` and `◁/think▷` tags belong to the older `kimi` parser.
 
 **GPT OSS:**
 - GPT OSS: Uses special `<|channel|>analysis<|message|>` and `<|end|>` tags

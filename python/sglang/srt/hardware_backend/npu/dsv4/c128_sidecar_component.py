@@ -39,7 +39,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
         ComponentAction,
@@ -179,12 +179,10 @@ class C128SidecarComponent(TreeComponent):
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
-        """Publish the prefetched C128 pages onto the inserted leaf.
+        """Publish each prefetched C128 page at its block endpoint.
 
         All-or-nothing on the block verdict so every TP rank ends with the same
-        tree. The whole span lands on one node: the load-back and match paths
-        both concatenate host values leaf->root, so keeping the span's pages
-        together preserves their order.
+        tree.
         """
         if not transfers:
             return
@@ -205,25 +203,33 @@ class C128SidecarComponent(TreeComponent):
             and insert_result.inserted_host_node is not None
             else None
         )
+        group_tokens = self._group_tokens()
+        start = self._node_depth(anchor)
         if target is None or blocks_required == 0 or loaded_blocks < blocks_required:
             cache_actions.append(
                 FreeComponentHostSlot([host_indices], component_type=ct)
             )
             return
-        cd = target.component_data[ct]
-        if cd.host_value is None:
-            # Publish the fetched slots on the node and refresh eviction state.
-            cd.host_value = host_indices[: blocks_required * kernel_page_size].clone()
-            host_lru = self.tree_core.host_lru_lists[ct]
-            if cd.value is None and not host_lru.in_list(target):
-                host_lru.insert_mru(target)
-            self.tree_core._update_evictable_leaf_sets(target)
-            if target.parent is not None:
-                self.tree_core._update_evictable_leaf_sets(target.parent)
-        else:
-            cache_actions.append(
-                FreeComponentHostSlot([host_indices], component_type=ct)
-            )
+        # The staged pages still cover the original span, even when insert_host
+        # found that another request had already published part of its prefix.
+        duplicates = []
+        host_lru = self.tree_core.host_lru_lists[ct]
+        node = target
+        for block in range(blocks_required, 0, -1):
+            boundary = start + block * group_tokens
+            node = self._ensure_boundary_node(node, boundary, cache_actions)
+            page = host_indices[
+                (block - 1) * kernel_page_size : block * kernel_page_size
+            ]
+            cd = node.component_data[ct]
+            if cd.host_value is not None:
+                duplicates.append(page)
+                continue
+            cd.host_value = page.clone()
+            if cd.value is None and not host_lru.in_list(node):
+                host_lru.insert_mru(node)
+        if duplicates:
+            cache_actions.append(FreeComponentHostSlot(duplicates, component_type=ct))
 
     def create_match_validator(
         self, match_device_only: bool = False
@@ -465,6 +471,14 @@ class C128SidecarComponent(TreeComponent):
             for page_ids in action.indices:
                 self.allocator.release_c128_pages(page_ids)
             return
+        if isinstance(action, FreeComponentHostSlot):
+            self.cache.cache_controller.append_host_mem_release(
+                extra_pools=[
+                    PoolTransfer(name=self.pool_name, host_indices=indices)
+                    for indices in action.host_indices
+                ]
+            )
+            return
         raise AssertionError(
             f"C128SidecarComponent: unhandled action {type(action).__name__}"
         )
@@ -490,18 +504,15 @@ class C128SidecarComponent(TreeComponent):
             # pin it anyway.
             if cd.host_value is None and not self.tree_core.is_write_back:
                 return result
+            result.set_lock_uuid(self.component_type, None, lock_host=True)
             cd.host_lock_ref += 1
             self.tree_core._update_evictable_leaf_sets(node)
         return result
 
     def release_component_lock(self, node, params, lock_host=False) -> None:
-        if lock_host:
+        if lock_host and self.component_type in params.component_host_lock_uuids:
             cd = node.component_data[self.component_type]
-            if cd.host_lock_ref == 0:
-                return
-            # Mirror of `acquire`. write_back uses a pure counter.
-            if cd.host_value is None and not self.tree_core.is_write_back:
-                return
+            assert cd.host_lock_ref > 0
             cd.host_lock_ref -= 1
             self.tree_core._update_evictable_leaf_sets(node)
 

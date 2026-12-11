@@ -15,9 +15,9 @@ from sglang.test.kits.spec_server_kits import (
     SpecFeatureKit,
     SpecPerfKit,
 )
-from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base, EagleLlama2Base
+from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base
 
-register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=420, stage="extra-a", runner_config="1-gpu-large")
 
 
 class TestEagle3Perf(Eagle3Base, SpecPerfKit):
@@ -25,19 +25,6 @@ class TestEagle3Perf(Eagle3Base, SpecPerfKit):
 
     disable_overlap = False
     env_overrides = ((envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY, 1),)
-
-
-class TestEagleLlama2Retract(EagleLlama2Base, SpecAccuracyKit, SpecFeatureKit):
-    """Retract under a small KV budget; must not leak."""
-
-    extra_args = ("--max-total-tokens", 4500)  # small KV to trigger retract
-    env_overrides = (
-        (envs.SGLANG_TEST_RETRACT, True),
-        (envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY, 1),
-    )
-    # Forced retract every few steps; 100 nodes still retract hundreds of times.
-    radix_num_nodes = 100
-    radix_seed = 0
 
 
 class TestEagle3Topk16V2Retract(Eagle3Base, SpecAccuracyKit, SpecFeatureKit):

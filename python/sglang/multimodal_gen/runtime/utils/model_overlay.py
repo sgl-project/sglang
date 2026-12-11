@@ -68,6 +68,11 @@ BUILTIN_MODEL_OVERLAY_REGISTRY: dict[str, dict[str, Any]] = {
         "overlay_revision": "2d8d5e4d81d2ad0ba4b0bbcf7049231bfbe3e9c2",
         "source_revision": "3ff166447d5edb1406107ab8370c42000ce173e4",
     },
+    "Lakonik/pi-H3": {
+        "overlay_repo_id": "Niehen6174/pi-H3-overlay",
+        "overlay_revision": "b3a0e7fd604b449e8f7a5cd4621eecc0cc3d7e5d",
+        "source_revision": "4a864589b0fac3d14768f932c930c4dcf1a17b56",
+    },
 }
 
 
@@ -386,6 +391,7 @@ def ensure_overlay_source_dir_complete(
 def resolve_direct_overlay_repo(
     model_name_or_path: str,
     *,
+    revision: str | None = None,
     hf_hub_download_fn: Callable[..., str],
     snapshot_download_fn: Callable[..., str] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
@@ -408,6 +414,7 @@ def resolve_direct_overlay_repo(
         manifest_path = hf_hub_download_fn(
             repo_id=model_name_or_path,
             filename="_overlay/overlay_manifest.json",
+            **({"revision": revision} if revision else {}),
         )
         overlay_dir = os.path.dirname(os.path.dirname(manifest_path))
     except (
@@ -426,7 +433,10 @@ def resolve_direct_overlay_repo(
         try:
             overlay_dir = download_overlay_metadata(
                 model_name_or_path,
-                {"overlay_repo_id": model_name_or_path},
+                {
+                    "overlay_repo_id": model_name_or_path,
+                    "overlay_revision": revision or "main",
+                },
                 snapshot_download_fn=snapshot_download_fn,
             )
         except Exception:
@@ -447,7 +457,7 @@ def resolve_direct_overlay_repo(
         )
     overlay_spec = {
         "overlay_repo_id": model_name_or_path,
-        "overlay_revision": "main",
+        "overlay_revision": revision or "main",
     }
     return overlay_spec, overlay_dir, manifest
 
@@ -694,6 +704,7 @@ def materialize_overlay_model(
 def maybe_load_overlay_model_index(
     model_name_or_path: str,
     *,
+    revision: str | None = None,
     snapshot_download_fn: Callable[..., str],
     hf_hub_download_fn: Callable[..., str],
 ) -> dict[str, Any] | None:
@@ -715,6 +726,7 @@ def maybe_load_overlay_model_index(
 
     direct_overlay = resolve_direct_overlay_repo(
         model_name_or_path,
+        revision=revision,
         hf_hub_download_fn=hf_hub_download_fn,
         snapshot_download_fn=snapshot_download_fn,
     )
@@ -728,6 +740,7 @@ def maybe_load_overlay_model_index(
 def maybe_resolve_overlay_model_path(
     model_name_or_path: str,
     *,
+    revision: str | None = None,
     local_dir: str | None,
     download: bool,
     allow_patterns: list[str] | None,
@@ -795,6 +808,7 @@ def maybe_resolve_overlay_model_path(
 
     direct_overlay = resolve_direct_overlay_repo(
         model_name_or_path,
+        revision=revision,
         hf_hub_download_fn=hf_hub_download_fn,
         snapshot_download_fn=snapshot_download_fn,
     )

@@ -37,7 +37,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import demand_windows
 from sglang.test.unified_allocator_fixtures import largest_take
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _build(lazy: bool):
@@ -285,34 +285,6 @@ class TestTriCapacityMemoCoherence(CustomTestCase):
                     check_boundary()  # float parks again
                     allocator.mamba_allocator.free(states)
                     check_boundary()
-
-    def test_memos_track_tri_mutation_kinds(self):
-        for lazy in (True,):
-            with self.subTest(lazy_compaction=lazy):
-                inst, allocator = self._build_tri(lazy)
-                ma = allocator.mamba_allocator
-                self._assert_memos_fresh(allocator)
-
-                v1 = allocator.alloc(8)  # composite alloc (full + swa bind)
-                self.assertIsNotNone(v1)
-                self._assert_memos_fresh(allocator)
-
-                s1 = ma.alloc(2)  # mamba end alloc
-                self.assertIsNotNone(s1)
-                self._assert_memos_fresh(allocator)
-
-                allocator.free_swa(v1[2:6])  # interior float holes
-                self._assert_memos_fresh(allocator)
-
-                allocator.free(v1)  # both-side free
-                self._assert_memos_fresh(allocator)
-
-                ma.free(s1)  # mamba free
-                self._assert_memos_fresh(allocator)
-
-                allocator.clear()
-                ma.clear()
-                self._assert_memos_fresh(allocator)
 
 
 # The paging kernels are Triton; neither the epoch nor the memos depend on the

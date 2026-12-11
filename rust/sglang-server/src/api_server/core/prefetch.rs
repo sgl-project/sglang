@@ -2,12 +2,10 @@
 //!
 //! The MM worker pool is fixed, core-pinned CPU capacity: a slow image host — or
 //! a file on a hanging network mount — must never occupy it, and a request's
-//! images must download concurrently, not in `n * REQUEST_TIMEOUT`. Remote and
-//! inline sources resolve through `sglang-mm`'s `fetch_bytes_budgeted` (one
-//! owner for proxy/timeout/cap semantics); trusted local files skip the remote
-//! per-source cap but share the whole-request budget. An external processor
-//! may check a request's media first, serve sources it already holds, and
-//! resolve URI schemes of its own (see [`MmProcessor::fetch_media`]).
+//! images must download concurrently. Built-in sources use the server's media
+//! policy and one whole-request byte budget. External processors may validate
+//! requests and resolve their own URI schemes.
+//!
 //! Resolved bytes ride out-of-band as
 //! [`crate::message::request::MmData::prefetched`], which
 //! [`crate::multi_modality::payload::resolve_media_work`] swaps back in.
@@ -21,14 +19,13 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use sglang_mm::common::fetch::{ByteBudget, fetch_bytes_budgeted, fetch_local_file_budgeted};
-use sglang_mm::driver::MAX_REQUEST_BYTES;
+use sglang_mm::common::fetch::{ByteBudget, MediaPolicy, fetch_with_policy};
 use tokio::sync::Semaphore;
 
 use crate::api_server::core::metrics::observe_fetch_slot_wait;
 use crate::message::request::{GenerateRequest, MmData, ProcessorFetch};
 use crate::multi_modality::encoded::MmModality;
-use crate::multi_modality::payload::io_sources;
+use crate::multi_modality::payload::{effective_byte_limit, io_sources};
 use crate::multi_modality::worker::{MediaError, MmProcessor};
 
 /// Global bound on concurrent blocking media fetches across all in-flight
@@ -48,8 +45,9 @@ static PERMITS: LazyLock<Arc<Semaphore>> =
 /// (`TokenizerManager._validate_mm_limits`). Unset means no per-modality limit,
 /// as in Python. Python has no fixed item cap, and neither does this.
 ///
-/// [`MAX_REQUEST_BYTES`] is enforced while fetching, here rather than in
-/// `sglang_mm::driver::process`, where every source would already be resident.
+/// The global [`sglang_mm::driver::max_request_bytes`] or a lower processor
+/// limit is enforced while fetching. In `sglang_mm::driver::process` every
+/// source would already be resident.
 /// It bounds buffered media bytes regardless of the item count. The driver
 /// keeps its own byte check as the backstop for callers without a prefetch
 /// layer.
@@ -57,11 +55,14 @@ pub async fn prefetch_all(
     requests: &mut [GenerateRequest],
     modality_limits: &[(String, usize)],
     processor: Option<&Arc<dyn MmProcessor>>,
+    policy: &MediaPolicy,
 ) -> Result<(), MediaError> {
     // The per-modality limits and the processor's check reject before a
     // single byte is fetched.
-    let plan = |mm: &Option<Box<MmData>>| -> Result<Vec<(String, MmModality)>, MediaError> {
-        let Some(mm) = mm.as_deref() else {
+    let plan = |mm: Option<&MmData>,
+                ids: Option<&[i64]>|
+     -> Result<Vec<(String, MmModality)>, MediaError> {
+        let Some(mm) = mm else {
             return Ok(Vec::new());
         };
         let modalities = [
@@ -86,7 +87,9 @@ pub async fn prefetch_all(
             }
         }
         if let Some(processor) = processor {
-            processor.check_media(mm).map_err(MediaError::Client)?;
+            processor
+                .check_media_with_prompt(mm, ids)
+                .map_err(MediaError::Client)?;
         }
         Ok(modalities
             .iter()
@@ -99,12 +102,13 @@ pub async fn prefetch_all(
     };
     let plans = requests
         .iter()
-        .map(|r| plan(&r.mm))
+        .map(|r| plan(r.mm.as_deref(), r.input_ids.as_deref()))
         .collect::<Result<Vec<_>, MediaError>>()?;
+    let byte_limit = effective_byte_limit(processor.and_then(|p| p.media_byte_limit()))?;
     let fetches = plans.into_iter().map(|sources| async {
         let started = Instant::now();
         let fetched =
-            fetch_ordered(sources, MAX_REQUEST_BYTES, processor.cloned(), &PERMITS).await?;
+            fetch_ordered(sources, byte_limit, processor.cloned(), &PERMITS, policy).await?;
         Ok::<_, MediaError>((fetched, started.elapsed()))
     });
     let fetched = futures::future::try_join_all(fetches).await?;
@@ -137,25 +141,26 @@ fn modality_name(modality: MmModality) -> &'static str {
     }
 }
 
-/// Resolve one request's sources concurrently (blocking fetches bounded by
-/// `permits`), in order. All inputs share `total_bytes`; trusted local files
-/// skip only the remote per-source cap, matching Python's URL-only security
-/// limit. Overflow rejects before or during I/O and `try_join_all` drops the
-/// rest, so queued sources never start. The processor, when there is one,
-/// sees each source first: a source it holds resolves without a permit, and
-/// its deadline fails a fetch that is not done in time, queued or running.
+/// Fetch sources in request order with shared byte and concurrency limits.
+/// A processor's deadline covers both queue time and blocking I/O.
 async fn fetch_ordered(
     sources: Vec<(String, MmModality)>,
     total_bytes: u64,
     processor: Option<Arc<dyn MmProcessor>>,
     permits: &Arc<Semaphore>,
+    policy: &MediaPolicy,
 ) -> Result<Vec<Fetched>, MediaError> {
     let budget = Arc::new(ByteBudget::new(total_bytes));
     futures::future::try_join_all(sources.into_iter().map(|(src, modality)| {
         let budget = Arc::clone(&budget);
+        let builtin = src.starts_with('/')
+            || src.starts_with("file://")
+            || src.starts_with("http://")
+            || src.starts_with("https://");
+        let policy = policy.clone();
         let processor = processor.clone();
         async move {
-            if let Some(processor) = &processor {
+            if !builtin && let Some(processor) = &processor {
                 let started = Instant::now();
                 if let Some(bytes) = processor.cached_media(&src, modality, &budget) {
                     return Ok(Fetched {
@@ -177,7 +182,7 @@ async fn fetch_ordered(
             // core set (see `on_thread_start` in `runtime::start`) — off the
             // CPU-bound stages, and mostly I/O-parked, so sharing is fine.
             let fetch = run_blocking_bounded(Arc::clone(permits), move || {
-                if let Some(processor) = processor {
+                if !builtin && let Some(processor) = processor {
                     let started = Instant::now();
                     if let Some(bytes) = processor.fetch_media(&src, modality, &budget)? {
                         let by_processor = ProcessorFetch {
@@ -191,10 +196,8 @@ async fn fetch_ordered(
                         });
                     }
                 }
-                let fetched = if src.starts_with('/') || src.starts_with("file://") {
-                    fetch_local_file_budgeted(&src, &budget)
-                } else if src.starts_with("http://") || src.starts_with("https://") {
-                    fetch_bytes_budgeted(&src, &budget)
+                let fetched = if builtin {
+                    fetch_with_policy(&src, &budget, &policy)
                 } else {
                     Err(format!("media fetch: unsupported URI: {src}"))
                 };
@@ -257,6 +260,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_policy() -> MediaPolicy {
+        MediaPolicy {
+            domains: vec!["127.0.0.1".into()],
+            ..Default::default()
+        }
+    }
     use crate::message::multimodal::MmItem;
 
     fn src(s: impl Into<String>) -> MmItem {
@@ -271,7 +281,8 @@ mod tests {
             .into_iter()
             .map(|source| (source, MmModality::Image))
             .collect();
-        let fetched = fetch_ordered(sources, total_bytes, None, &PERMITS).await?;
+        let fetched =
+            fetch_ordered(sources, total_bytes, None, &PERMITS, &fixture_policy()).await?;
         Ok(fetched.into_iter().map(|source| source.bytes).collect())
     }
 
@@ -331,7 +342,9 @@ mod tests {
             })),
             ..Default::default()
         }];
-        prefetch_all(&mut requests, &[], None).await.unwrap();
+        prefetch_all(&mut requests, &[], None, &fixture_policy())
+            .await
+            .unwrap();
         std::fs::remove_dir_all(base).ok();
         let fetched = &requests[0].mm.as_ref().unwrap().prefetched;
         assert_eq!(
@@ -356,7 +369,9 @@ mod tests {
             ]),
             GenerateRequest::default(),
         ];
-        prefetch_all(&mut requests, &[], None).await.unwrap();
+        prefetch_all(&mut requests, &[], None, &fixture_policy())
+            .await
+            .unwrap();
         std::fs::remove_file(&path).ok();
         let fetched = &requests[0].mm.as_ref().unwrap().prefetched;
         // The one-shot server answers in accept order, so contents may swap
@@ -370,7 +385,10 @@ mod tests {
     #[tokio::test]
     async fn failed_download_rejects() {
         let mut requests = vec![mm_request(vec![src("http://127.0.0.1:1/nope.png")])];
-        let err = prefetch_all(&mut requests, &[], None).await.err().unwrap();
+        let err = prefetch_all(&mut requests, &[], None, &fixture_policy())
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(&err, MediaError::Client(message) if message.contains("media fetch")),
             "{err:?}"
@@ -446,7 +464,7 @@ mod tests {
             })),
             ..Default::default()
         }];
-        prefetch_all(&mut requests, &[], Some(&processor))
+        prefetch_all(&mut requests, &[], Some(&processor), &fixture_policy())
             .await
             .unwrap();
         std::fs::remove_file(&path).ok();
@@ -487,14 +505,14 @@ mod tests {
             ("custom://a", None, unsupported("custom://a")),
         ] {
             let mut requests = vec![mm_request(vec![src(source)])];
-            let err = prefetch_all(&mut requests, &[], processor)
+            let err = prefetch_all(&mut requests, &[], processor, &fixture_policy())
                 .await
                 .err()
                 .unwrap();
             assert_eq!(err, expected, "{source}");
         }
         let mut requests = vec![mm_request(vec![src("custom://panic")])];
-        let err = prefetch_all(&mut requests, &[], Some(&processor))
+        let err = prefetch_all(&mut requests, &[], Some(&processor), &fixture_policy())
             .await
             .err()
             .unwrap();
@@ -512,7 +530,7 @@ mod tests {
             })),
             ..Default::default()
         }];
-        let err = prefetch_all(&mut requests, &[], Some(&processor))
+        let err = prefetch_all(&mut requests, &[], Some(&processor), &fixture_policy())
             .await
             .err()
             .unwrap();
@@ -607,8 +625,14 @@ mod tests {
             let permits = Arc::clone(&permits);
             tokio::spawn(async move {
                 let sources = vec![(source, MmModality::Image)];
-                let fetched =
-                    fetch_ordered(sources, MAX_REQUEST_BYTES, Some(processor), &permits).await?;
+                let fetched = fetch_ordered(
+                    sources,
+                    u64::MAX,
+                    Some(processor),
+                    &permits,
+                    &fixture_policy(),
+                )
+                .await?;
                 Ok::<_, MediaError>(fetched.into_iter().map(|f| f.bytes).collect::<Vec<_>>())
             })
         };
@@ -664,7 +688,7 @@ mod tests {
         let mut requests = vec![mm_request(
             (0..n).map(|_| src(path.display().to_string())).collect(),
         )];
-        let fetched = prefetch_all(&mut requests, &[], None).await;
+        let fetched = prefetch_all(&mut requests, &[], None, &fixture_policy()).await;
         std::fs::remove_file(&path).ok();
         fetched.unwrap();
         assert_eq!(requests[0].mm.as_ref().unwrap().prefetched.len(), n);
@@ -703,7 +727,7 @@ mod tests {
             ),
         ] {
             let mut requests = vec![request()];
-            let err = prefetch_all(&mut requests, &limits, None)
+            let err = prefetch_all(&mut requests, &limits, None, &fixture_policy())
                 .await
                 .err()
                 .unwrap();
@@ -713,14 +737,105 @@ mod tests {
 
         // At the limit the request passes the count check and reaches fetching.
         let mut requests = vec![request()];
-        let err = prefetch_all(&mut requests, &owned(&[("image", 2)]), None)
-            .await
-            .err()
-            .unwrap();
+        let err = prefetch_all(
+            &mut requests,
+            &owned(&[("image", 2)]),
+            None,
+            &fixture_policy(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(
             matches!(&err, MediaError::Client(message) if message.contains("media fetch")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn native_audio_checks_supplied_ids_before_fetching_a_plain_ref() {
+        use crate::message::config::MmSpec;
+        use crate::multi_modality::worker::MmContext;
+
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        // Each fetch consumes the next response. The refused prompt must consume neither.
+        let addr = serve(vec![b"first".to_vec(), b"second".to_vec()]);
+        let request = |input_ids: Option<Vec<i64>>| GenerateRequest {
+            text: input_ids.is_none().then(|| "text prompt".into()),
+            input_ids,
+            mm: Some(Box::new(MmData {
+                audio_data: vec![MmItem::Ref {
+                    url: format!("http://{addr}/audio.wav"),
+                    hints: Default::default(),
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut invalid = [request(Some(vec![7]))];
+        let error = prefetch_all(&mut invalid, &[], Some(&ctx.processor), &fixture_policy())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MediaError::Client(message) if message.contains("placeholder")));
+
+        for (ids, expected) in [(Some(vec![1, 2, 3]), &b"first"[..]), (None, &b"second"[..])] {
+            let mut valid = [request(ids)];
+            prefetch_all(&mut valid, &[], Some(&ctx.processor), &fixture_policy())
+                .await
+                .unwrap();
+            assert_eq!(valid[0].mm.as_ref().unwrap().prefetched, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_audio_budget_caps_unfinished_stream_without_content_length() {
+        use crate::message::config::MmSpec;
+        use crate::multi_modality::worker::MmContext;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        const CAP: usize = 64;
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, CAP, 480_000), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() <= 2 {
+                    break;
+                }
+            }
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            stream.write_all(&[0u8; CAP + 1]).await.unwrap();
+            // The response never ends. Buffering the entire body before
+            // checking the limit would hang until the test's deadline.
+            std::future::pending::<()>().await;
+        });
+        let mut requests = [GenerateRequest {
+            mm: Some(Box::new(MmData {
+                audio_data: vec![src(format!("http://{addr}/audio.wav"))],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prefetch_all(&mut requests, &[], Some(&ctx.processor), &fixture_policy()),
+        )
+        .await;
+        server.abort();
+        let error = result
+            .expect("prefetch waited for the whole body")
+            .unwrap_err();
+        assert!(
+            matches!(error, MediaError::Client(message) if message.contains("request media byte budget"))
+        );
+        assert!(requests[0].mm.as_ref().unwrap().prefetched.is_empty());
     }
 
     /// Sources legal alone but collectively over the limit are rejected while
@@ -748,7 +863,7 @@ mod tests {
             format!("http://{addr}/a.png"),
             format!("http://{addr}/b.png"),
         ];
-        let fetched = fetch_for_test(sources, MAX_REQUEST_BYTES).await.unwrap();
+        let fetched = fetch_for_test(sources, u64::MAX).await.unwrap();
         assert_eq!(fetched.iter().map(|b| b.len()).sum::<usize>(), 8192);
     }
 
