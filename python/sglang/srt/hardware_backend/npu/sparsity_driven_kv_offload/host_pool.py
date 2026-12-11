@@ -149,7 +149,7 @@ class HostKVPool:
         """Enqueue byte-addressed MF sparse copies on the current NPU stream."""
         if source_rows.numel() == 0:
             return
-        from sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata import (
+        from sgl_kernel_npu.operators.mem_cache.copy_rows_metadata import (
             copy_rows_metadata,
         )
 

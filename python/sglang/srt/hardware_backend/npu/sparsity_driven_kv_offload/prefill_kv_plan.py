@@ -34,7 +34,7 @@ class FusedPrefillPlan(msgspec.Struct):
 
 
 def make_fused_prefill_plan(batch, manager, *, prepared=None, current_valid=None):
-    from sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata import prefill_plan
+    from sgl_kernel_npu.operators.mem_cache.prefill_plan import prefill_plan
 
     _, total = (
         prepare_prefill_gather_rows(
