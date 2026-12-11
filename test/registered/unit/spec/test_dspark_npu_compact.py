@@ -488,6 +488,7 @@ class TestNpuCompactExecution(CustomTestCase):
                 can_run_cuda_graph=False,
                 logits_output=SimpleNamespace(
                     next_token_logits=logits,
+                    next_token_logits_vocab_shard=None,
                     hidden_states=torch.stack(
                         [ids, forward_batch.positions], dim=1
                     ).float(),
