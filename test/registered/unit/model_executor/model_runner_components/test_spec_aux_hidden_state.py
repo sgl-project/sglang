@@ -10,6 +10,7 @@ from sglang.srt.layers.aux_hidden_states import (
     pack_aux_hidden_states,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -40,13 +41,16 @@ def test_draft_kv_budget_matches_attention_sharding(
     draft.is_draft_model = True
     draft.dtype = torch.bfloat16
     draft.head_dim = draft.v_head_dim = 128
-    with published_topology(
-        tp_size=8,
-        attn_dp_size=attn_dp_size,
-        attn_cp_size=attn_cp_size,
-        kv_cache_dtype="nvfp4",
-        speculative_draft_kv_cache_dtype=draft_dtype,
-        speculative_draft_attention_backend="trtllm_mha",
+    with (
+        override_platform(has_flashinfer=True),
+        published_topology(
+            tp_size=8,
+            attn_dp_size=attn_dp_size,
+            attn_cp_size=attn_cp_size,
+            kv_cache_dtype="nvfp4",
+            speculative_draft_kv_cache_dtype=draft_dtype,
+            speculative_draft_attention_backend="trtllm_mha",
+        ),
     ):
         assert (
             resolve_dflash_draft_cell_size(
