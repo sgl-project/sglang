@@ -107,20 +107,26 @@ def parse_args():
     return parser.parse_args()
 
 
-def _random_content(num_tokens: int, anchor_id: int, lo: int = 10, hi: int = 30000):
-    """Random content token ids that never collide with the anchor id."""
-    ids = [random.randint(lo, hi) for _ in range(num_tokens)]
-    return [t + 1 if t == anchor_id else t for t in ids]
+def _content_token_ids(tokenizer, anchor_id: int) -> list[int]:
+    excluded_ids = set(tokenizer.all_special_ids)
+    excluded_ids.add(anchor_id)
+    vocab_ids = set(tokenizer.get_vocab().values())
+    return sorted(vocab_ids - excluded_ids)
 
 
-def _build_setwise_request(args, anchor_id: int, n_candidates: int):
+def _build_setwise_request(
+    *,
+    query_tokens: int,
+    item_tokens: int,
+    anchor_id: int,
+    n_candidates: int,
+    content_token_ids: list[int],
+):
     """One setwise request: shared query prefix + ONE item with N anchors."""
-    query_ids = (
-        _random_content(args.query_tokens, anchor_id) if args.query_tokens else []
-    )
+    query_ids = random.choices(content_token_ids, k=query_tokens)
     item_ids: List[int] = []
     for _ in range(n_candidates):
-        item_ids.extend(_random_content(args.item_tokens, anchor_id))
+        item_ids.extend(random.choices(content_token_ids, k=item_tokens))
         item_ids.append(anchor_id)
     return query_ids, [item_ids]
 
@@ -132,12 +138,17 @@ def _percentile(sorted_vals: List[float], pct: float) -> float:
     return sorted_vals[k]
 
 
-async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
-    # Pre-build requests so generation cost is outside the timed section.
-    requests = [
-        _build_setwise_request(args, anchor_id, n)
-        for _ in range(args.num_requests + args.warmup)
-    ]
+async def _run_set_size(
+    *,
+    engine,
+    requests: list[tuple[list[int], list[list[int]]]],
+    anchor_id: int,
+    n: int,
+    warmup: int,
+    concurrency: int,
+    apply_softmax: bool,
+    return_pooled_hidden_states: bool,
+) -> Optional[dict]:
     prompt_tokens = len(requests[0][0]) + len(requests[0][1][0])
 
     async def _one(query_ids, items):
@@ -146,8 +157,8 @@ async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
             query=query_ids,
             items=items,
             score_extraction_token_id=anchor_id,
-            apply_softmax=args.apply_softmax,
-            return_pooled_hidden_states=args.return_pooled_hidden_states,
+            apply_softmax=apply_softmax,
+            return_pooled_hidden_states=return_pooled_hidden_states,
         )
         # Setwise scores are nested (one [Ni x num_labels] matrix per item) and
         # this harness sends exactly one item, so the per-candidate row count is
@@ -155,18 +166,18 @@ async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
         return time.perf_counter() - t0, len(res.scores[0]) if res.scores else 0
 
     # Warmup (also validates the row count == N).
-    for q, it in requests[: args.warmup]:
+    for q, it in requests[:warmup]:
         _, rows = await _one(q, it)
         if rows != n:
             print(f"[warn] set_size={n}: expected {n} score rows, got {rows}")
 
-    sem = asyncio.Semaphore(args.concurrency)
+    sem = asyncio.Semaphore(concurrency)
 
     async def _guarded(q, it):
         async with sem:
             return await _one(q, it)
 
-    timed = requests[args.warmup :]
+    timed = requests[warmup:]
     wall_start = time.perf_counter()
     results = await asyncio.gather(*(_guarded(q, it) for q, it in timed))
     wall = time.perf_counter() - wall_start
@@ -177,7 +188,7 @@ async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
         "set_size": n,
         "prompt_tokens": prompt_tokens,
         "requests": n_req,
-        "concurrency": args.concurrency,
+        "concurrency": concurrency,
         "avg_ms": statistics.mean(latencies_ms),
         "p50_ms": _percentile(latencies_ms, 50),
         "p95_ms": _percentile(latencies_ms, 95),
@@ -221,6 +232,9 @@ async def main():
             f"score_extraction_token {args.score_extraction_token!r} did not resolve "
             f"to a dedicated token id."
         )
+    content_token_ids = _content_token_ids(tokenizer, anchor_id)
+    if not content_token_ids and (args.query_tokens > 0 or args.item_tokens > 0):
+        raise ValueError("The tokenizer has no non-special content tokens available.")
 
     from sglang.srt.entrypoints.engine import Engine
 
@@ -246,7 +260,27 @@ async def main():
     rows = []
     try:
         for n in args.set_sizes:
-            row = await _run_set_size(engine, args, anchor_id, n)
+            # Build requests before the timed section.
+            requests = [
+                _build_setwise_request(
+                    query_tokens=args.query_tokens,
+                    item_tokens=args.item_tokens,
+                    anchor_id=anchor_id,
+                    n_candidates=n,
+                    content_token_ids=content_token_ids,
+                )
+                for _ in range(args.num_requests + args.warmup)
+            ]
+            row = await _run_set_size(
+                engine=engine,
+                requests=requests,
+                anchor_id=anchor_id,
+                n=n,
+                warmup=args.warmup,
+                concurrency=args.concurrency,
+                apply_softmax=args.apply_softmax,
+                return_pooled_hidden_states=args.return_pooled_hidden_states,
+            )
             if row is not None:
                 rows.append(row)
                 print(
