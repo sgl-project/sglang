@@ -1,3 +1,4 @@
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier, Event, get_ident, local
@@ -98,3 +99,7 @@ def test_join_drains_builds_before_propagating_error(cuda):
             joining.result(timeout=5)
     assert drained.is_set()
     warmup.join()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

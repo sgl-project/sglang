@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -51,3 +52,7 @@ def test_scheduler_joins_after_weights_and_before_kv_sizing_and_capture(overlap)
         call.attention(),
         call.capture(),
     ]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
