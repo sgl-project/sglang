@@ -1,4 +1,4 @@
-"""DWDP for Kimi-K3 dense projections (``--kda-dwdp-size N``).
+"""DWDP for Kimi-K3 dense projections (``--dense-dwdp-size N``).
 
 Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
 gathered into a rotating slot by copy-engine peer pulls before it runs.
@@ -13,12 +13,12 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.distributed.utils import get_group_rank_size
-from sglang.srt.layers.communication.kda_dwdp.layout import (
+from sglang.srt.layers.communication.dense_dwdp.layout import (
     UnitLayout,
     shard_group_layout,
 )
-from sglang.srt.layers.communication.kda_dwdp.prefetch import SlotPrefetcher
-from sglang.srt.layers.communication.kda_dwdp.store import ShardStore
+from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
+from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 NUM_SLOTS = 2
 
 _ONLINE_UPDATE_ERROR = (
-    "Online weight updates are not supported with --kda-dwdp-size: the sharded "
+    "Online weight updates are not supported with --dense-dwdp-size: the sharded "
     "dense projections live in per-rank shards that are loaded once at "
-    "startup and gathered into reused slots. Restart without --kda-dwdp-size to "
+    "startup and gathered into reused slots. Restart without --dense-dwdp-size to "
     "allow online updates."
 )
 
@@ -131,7 +131,7 @@ class DwdpWeights:
         if len(self._candidates) != len(self.layers):
             missing = [l for l in self.layers if l not in self._candidates]
             logger.info(
-                "KDA DWDP %s: skipping family (layers %s not registered)",
+                "Dense DWDP %s: skipping family (layers %s not registered)",
                 self.name,
                 missing[:4],
             )
@@ -143,7 +143,7 @@ class DwdpWeights:
             for li in self.layers[1:]
         ):
             logger.info(
-                "KDA DWDP %s: skipping family (projection layout differs across layers)",
+                "Dense DWDP %s: skipping family (projection layout differs across layers)",
                 self.name,
             )
             return
@@ -173,7 +173,7 @@ class DwdpWeights:
 
         if skipped:
             logger.info(
-                "KDA DWDP %s: skipping %s (quantized, incompatible shape, or mixed dtype)",
+                "Dense DWDP %s: skipping %s (quantized, incompatible shape, or mixed dtype)",
                 self.name,
                 ", ".join(skipped),
             )
@@ -201,7 +201,7 @@ class DwdpWeights:
                 proj.quant_method, UnquantizedLinearMethod
             ):
                 raise ValueError(
-                    f"--kda-dwdp-size shards unquantized weights only: layer "
+                    f"--dense-dwdp-size shards unquantized weights only: layer "
                     f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
                 )
             blocks = self._proj_blocks(proj, kind)
@@ -314,7 +314,7 @@ class DwdpWeights:
             for spec in layout.specs
         )
         logger.info(
-            "KDA DWDP %s: group rank %d of %d, %d layers: shard %.2f GB + %d slots "
+            "Dense DWDP %s: group rank %d of %d, %d layers: shard %.2f GB + %d slots "
             "%.2f GB per rank instead of %.2f GB replicated",
             self.name,
             self._group_rank,
@@ -364,7 +364,7 @@ class DwdpWeights:
         self._prefetch.wait_issued()
 
 
-class KdaDwdp:
+class DenseDwdp:
     """The DWDP weight families of one Kimi-K3 model, and its per-layer hooks."""
 
     def __init__(
