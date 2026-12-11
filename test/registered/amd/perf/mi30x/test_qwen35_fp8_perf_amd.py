@@ -85,7 +85,7 @@ class TestNightlyQwen35Fp8Performance(unittest.TestCase):
                 "--attention-backend",
                 "aiter",
                 "--mem-fraction-static",
-                "0.8",
+                "0.68",
                 "--model-loader-extra-config",
                 '{"enable_multithread_load": true}',
                 "--watchdog-timeout",

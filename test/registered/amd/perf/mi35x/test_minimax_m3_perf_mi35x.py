@@ -80,7 +80,7 @@ class TestNightlyMiniMaxM3PerformanceMI35x(unittest.TestCase):
                 "--chunked-prefill-size",
                 "8192",
                 "--mem-fraction-static",
-                "0.80",
+                "0.68",
                 "--cuda-graph-max-bs-decode",
                 str(MAX_BATCH_SIZE),
                 "--max-running-requests",

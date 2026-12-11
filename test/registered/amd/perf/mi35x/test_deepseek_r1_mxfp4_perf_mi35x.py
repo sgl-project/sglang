@@ -85,7 +85,7 @@ class TestDeepseekR1MXFP4PerfMI35x(unittest.TestCase):
                     "131072",
                     "--disable-radix-cache",
                     "--mem-fraction-static",
-                    "0.85",
+                    "0.72",
                 ],
             },
         ]

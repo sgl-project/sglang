@@ -84,7 +84,7 @@ class TestDeepseekR1MXFP4KvFp8PerfMI35x(unittest.TestCase):
                     "131072",
                     "--disable-radix-cache",
                     "--mem-fraction-static",
-                    "0.85",
+                    "0.72",
                     "--kv-cache-dtype",
                     "fp8_e4m3",
                 ],

@@ -69,7 +69,7 @@ def get_kimi_k27_code_mxfp4_models() -> List[ModelConfig]:
         "aiter",
         "--disable-radix-cache",
         "--mem-fraction-static",
-        "0.90",
+        "0.77",
         "--kv-cache-dtype",
         "fp8_e4m3",
         "--trust-remote-code",

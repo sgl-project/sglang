@@ -102,7 +102,7 @@ class TestNightlyDeepseekV32MTPPerformance(unittest.TestCase):
                 "--speculative-num-draft-tokens",
                 "4",
                 "--mem-fraction-static",
-                "0.7",
+                "0.59",
                 "--model-loader-extra-config",
                 '{"enable_multithread_load": true}',
                 "--watchdog-timeout",

@@ -72,7 +72,7 @@ def get_kimi_k25_mxfp4_models() -> List[ModelConfig]:
         "131072",
         "--disable-radix-cache",
         "--mem-fraction-static",
-        "0.8",
+        "0.68",
         "--max-running-requests",
         "64",
         "--trust-remote-code",

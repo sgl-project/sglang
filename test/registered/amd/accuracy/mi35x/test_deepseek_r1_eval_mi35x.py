@@ -79,7 +79,7 @@ MI35X_DEEPSEEK_R1_MODELS = [
             "131072",
             "--disable-radix-cache",
             "--mem-fraction-static",
-            "0.85",
+            "0.72",
             "--trust-remote-code",
             "--watchdog-timeout",
             "1200",  # 20 minutes for weight loading

@@ -66,7 +66,7 @@ MI35X_QWEN3_MOE_MODELS = [
             "--max-running-requests",
             "128",
             "--mem-fraction-static",
-            "0.8",
+            "0.68",
             "--trust-remote-code",
         ],
         # ServerArgs routes the unquantized Qwen3 MoE runner to triton on ROCm with

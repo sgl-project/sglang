@@ -79,7 +79,7 @@ class TestQwen35Fp8PerfMI35x(unittest.TestCase):
                 "--attention-backend",
                 "aiter",
                 "--mem-fraction-static",
-                "0.8",
+                "0.68",
                 "--model-loader-extra-config",
                 '{"enable_multithread_load": true}',
                 "--watchdog-timeout",

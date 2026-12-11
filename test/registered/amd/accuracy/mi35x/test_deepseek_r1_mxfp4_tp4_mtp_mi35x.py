@@ -148,7 +148,7 @@ class TestDeepSeekR1MXFP4TP4MTPMI35x(unittest.TestCase):
                 "4",
                 "--trust-remote-code",
                 "--mem-fraction-static",
-                "0.9",
+                "0.77",
                 "--chunked-prefill-size",
                 "131072",
                 "--attention-backend",

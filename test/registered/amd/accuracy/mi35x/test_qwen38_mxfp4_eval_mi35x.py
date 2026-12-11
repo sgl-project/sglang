@@ -99,7 +99,7 @@ SERVER_ARGS = [
     "--chunked-prefill-size",
     "16384",
     "--mem-fraction-static",
-    "0.9",
+    "0.77",
     "--trust-remote-code",
     "--model-loader-extra-config",
     '{"enable_multithread_load": true}',

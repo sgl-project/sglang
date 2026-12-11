@@ -122,7 +122,7 @@ class TestGrok2EvalMI35x(unittest.TestCase):
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.85",
+            "0.72",
             "--tokenizer-path",
             GROK2_TOKENIZER_PATH,
             "--trust-remote-code",

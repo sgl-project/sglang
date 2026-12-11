@@ -86,7 +86,7 @@ class TestNightlyGrok2Performance(unittest.TestCase):
                 "--quantization",
                 "fp8",
                 "--mem-fraction-static",
-                "0.85",
+                "0.72",
                 "--tokenizer-path",
                 GROK2_TOKENIZER_PATH,
                 "--attention-backend",

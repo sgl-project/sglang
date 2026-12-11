@@ -134,7 +134,7 @@ class TestDeepSeekR1MXFP4TP4MI35x(unittest.TestCase):
                 "131072",
                 "--disable-radix-cache",
                 "--mem-fraction-static",
-                "0.85",
+                "0.72",
                 "--trust-remote-code",
                 "--kv-cache-dtype",
                 "fp8_e4m3",

@@ -56,7 +56,7 @@ class TestDeepseekV32TC(CustomTestCase):
             "--chunked-prefill-size",
             "131072",
             "--mem-fraction-static",
-            "0.70",
+            "0.59",
             "--cuda-graph-max-bs-decode",
             "8",
             "--enable-torch-compile",

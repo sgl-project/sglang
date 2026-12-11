@@ -156,7 +156,7 @@ class NixlTransferEngineBase(PDDisaggregationServerBase):
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.8",
+            "0.68",
         ] + list(cls.extra_decode_args)
         decode_args += cls.transfer_backend + cls.rdma_devices
         cls.process_decode = popen_launch_pd_server(

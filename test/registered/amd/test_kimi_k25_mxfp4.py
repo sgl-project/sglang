@@ -55,7 +55,7 @@ class TestKimiK25MXFP4(CustomTestCase):
             "131072",
             "--disable-radix-cache",
             "--mem-fraction-static",
-            "0.8",
+            "0.68",
             "--max-running-requests",
             "64",
             "--trust-remote-code",

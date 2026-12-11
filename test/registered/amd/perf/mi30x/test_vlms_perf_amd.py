@@ -32,7 +32,7 @@ RESULT_DIR = "performance_results_vlms_amd"
 MODEL_DEFAULTS = [
     ModelLaunchSettings(
         "Qwen/Qwen2.5-VL-7B-Instruct",
-        extra_args=["--mem-fraction-static=0.7"],
+        extra_args=["--mem-fraction-static=0.59"],
     ),
     ModelLaunchSettings(
         "Qwen/Qwen3-VL-30B-A3B-Instruct",
