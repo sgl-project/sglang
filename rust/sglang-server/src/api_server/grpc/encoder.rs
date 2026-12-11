@@ -12,6 +12,7 @@ use std::{
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
+    types::PyList,
 };
 use sglang_api_types::api::v1::{
     EncodeRequest, EncodeResponse,
@@ -25,6 +26,7 @@ use crate::utils::sock::bind_tcp_listener;
 
 const MIB: usize = 1024 * 1024;
 const HANDOFF_BUDGET_EXHAUSTED: &str = "encoder handoff budget exhausted";
+const MISSING_PART_INPUT: &str = "rid and nonempty media sources are required";
 
 #[pyclass]
 struct EncodePart {
@@ -42,9 +44,11 @@ struct EncodePart {
 
 #[pymethods]
 impl EncodePart {
-    fn take_sources(&mut self) -> Vec<String> {
+    fn take_sources<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        // Consume the Rust source buffers before releasing their budget.
+        let sources = PyList::new(py, std::mem::take(&mut self.sources));
         drop(self.pending.take());
-        std::mem::take(&mut self.sources)
+        sources
     }
 }
 
@@ -95,25 +99,25 @@ impl EncoderService for Encoder {
                 "media.modality must be image, video, or audio",
             ));
         }
-        if req.rid.is_empty()
-            || media.sources.is_empty()
-            || media.sources.iter().any(String::is_empty)
-        {
-            return Err(Status::invalid_argument(
-                "rid and nonempty media sources are required",
-            ));
-        }
         if req.part_idx >= count {
             return Err(Status::invalid_argument(
                 "part_idx must be less than num_parts",
             ));
         }
+        if req.rid.is_empty() || media.sources.is_empty() {
+            return Err(Status::invalid_argument(MISSING_PART_INPUT));
+        }
         // Bound decoded media waiting for Python. Charge at least one unit per
         // part to bound the queue even when sources are short URLs.
-        let bytes = req.rid.capacity()
+        let mut bytes = req.rid.capacity()
             + media.modality.capacity()
-            + media.sources.capacity() * std::mem::size_of::<String>()
-            + media.sources.iter().map(String::capacity).sum::<usize>();
+            + media.sources.capacity() * std::mem::size_of::<String>();
+        for source in &media.sources {
+            if source.is_empty() {
+                return Err(Status::invalid_argument(MISSING_PART_INPUT));
+            }
+            bytes += source.capacity();
+        }
         let units = bytes.div_ceil(MIB).max(1);
         if units > self.pending_mib as usize {
             return Err(Status::invalid_argument(format!(

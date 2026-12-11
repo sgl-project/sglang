@@ -156,6 +156,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         for request in (
             self.request(rid="r"),
             self._image(("",)),
+            self._image(("A", "")),
             self._image(num_parts=0),
             self._image(part_idx=1),
             self.request(media=video),

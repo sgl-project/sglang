@@ -40,6 +40,7 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
 from sglang.srt.managers.io_struct import unwrap_from_pickle
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -251,10 +252,8 @@ class TestEncoderLifespan(CustomTestCase):
                 patch.object(
                     http_server, "dp_dispatcher", dispatcher if dp_mode else None
                 ),
-                patch.object(
-                    http_server,
-                    "get_serving",
-                    return_value=SimpleNamespace(host="127.0.0.1", grpc_port=grpc_port),
+                get_context().override_server_args(
+                    host="127.0.0.1", grpc_port=grpc_port
                 ),
             ):
                 async with http_server._lifespan(app):
@@ -336,8 +335,6 @@ class TestEncoderCacheIdentity(CustomTestCase):
                 self.assertEqual(combine.call_count, 2)
             forward.assert_called_once()
             self.assertEqual(len(encoder.mm_cache), 1)
-
-        from sglang.srt.runtime_context import get_context
 
         override = get_context().override_server_args(enable_prefix_mm_cache=True)
         override.install()
