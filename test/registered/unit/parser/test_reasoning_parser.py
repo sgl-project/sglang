@@ -676,6 +676,31 @@ class TestApertus2509DetectorForceNonempty(CustomTestCase):
         self.assertEqual(result.normal_text, "answer")
 
 
+class TestApertus2509DetectorStreamReasoningOff(CustomTestCase):
+    def test_reasoning_before_tool_call_survives_stream_end(self):
+        """With stream_reasoning=False, reasoning before an inner tool call is not
+        lost when the stream ends before <|inner_suffix|>."""
+        tool = '<|tools_prefix|>[{"get_weather": {"city": "Paris"}}]<|tools_suffix|>'
+        for tail in ("", "Then summarize"):
+            with self.subTest(tail=tail):
+                chunks = ["<|inner_prefix|>", "I should check the weather.", tool]
+                if tail:
+                    chunks.append(tail)
+                expected = Apertus2509Detector(stream_reasoning=False).detect_and_parse(
+                    "".join(chunks)
+                )
+
+                detector = Apertus2509Detector(stream_reasoning=False)
+                results = [detector.parse_streaming_increment(c) for c in chunks]
+                results.append(detector.finish())
+                reasoning = "".join(r.reasoning_text for r in results)
+                normal = "".join(r.normal_text for r in results)
+
+                self.assertEqual(reasoning, expected.reasoning_text)
+                self.assertEqual(normal, expected.normal_text)
+                self.assertEqual(reasoning, "I should check the weather." + tail)
+
+
 class TestGemma4Detector(CustomTestCase):
     def setUp(self):
         self.detector = Gemma4Detector()

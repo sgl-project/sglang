@@ -2261,6 +2261,15 @@ class Apertus2509Detector(BaseReasoningFormatDetector):
             self._in_inner_tool = True
             continue
 
+    def finish(self) -> StreamingParseResult:
+        # With stream_reasoning=False, reasoning before an inner tool call waits in
+        # _reasoning_acc for <|inner_suffix|>. Flush it if the stream ends first.
+        pending, self._reasoning_acc = self._reasoning_acc, ""
+        ret = super().finish()
+        if pending:
+            ret.reasoning_text = pending + ret.reasoning_text
+        return ret
+
 
 class CohereCommand4Detector(BaseReasoningFormatDetector):
     """Detector for Cohere Command4 / Command-A family (incl. cohere2_moe and
