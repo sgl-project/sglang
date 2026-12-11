@@ -340,7 +340,9 @@ class SoftmaxTemp:
     def execute(cls, *args, **kwargs) -> torch.Tensor:
         if not inputs_on_cuda(*args, **kwargs):
             return cls.torch(*args, **kwargs)
-        if _flashinfer_softmax is not None:
+        if _flashinfer_softmax is not None and (
+            is_hip() or not _deterministic_inference_enabled()
+        ):
             return cls.flashinfer(*args, **kwargs)
         return cls.triton(*args, **kwargs)
 
@@ -385,6 +387,17 @@ class SoftmaxTemp:
             temperatures=temperatures,
             rows_per_request=rows_per_request,
         )
+
+
+def _deterministic_inference_enabled() -> bool:
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    # FlashInfer can change its reduction with the batch size. The NVIDIA
+    # Triton path reduces each row independently with fixed tiling.
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def softmax_temp(
