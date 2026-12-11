@@ -617,6 +617,9 @@ def run_mega_routed_experts(
     )
 
     if _device_sm == 90 and experts._mega_moe_sm90_fi_nvfp4:
+        assert combine_epilogue is None, (
+            "SM90 MegaMoE does not support combine_epilogue"
+        )
         from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
             get_sm90_fi_nvfp4_symm_buffer,
             run_sm90_fi_nvfp4_mega_routed,
