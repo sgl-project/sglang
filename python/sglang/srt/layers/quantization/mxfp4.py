@@ -364,15 +364,12 @@ class Mxfp4Config(QuantizationConfig):
         return self.is_checkpoint_mxfp4_serialized
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper):
-        if not _is_sail:
-            return
-        # Match mixed-precision lists to the runtime module names before allocation.
-        if self.ignored_layers:
-            self.ignored_layers = hf_to_sglang_mapper.apply_list(self.ignored_layers)
-        if self.fp8_channelwise_layers:
-            self.fp8_channelwise_layers = hf_to_sglang_mapper.apply_list(
-                self.fp8_channelwise_layers
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                apply_weight_name_mapper,
             )
+
+            apply_weight_name_mapper(self, hf_to_sglang_mapper)
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

@@ -530,6 +530,10 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         """Let platforms trim fixed-Q padding using real metadata; preserve the layout by default."""
         return q, forward_batch.batch_size
 
+    def _restore_extend_output(self, output, num_total_tokens):
+        """Preserve the native output layout unless a platform trimmed the query."""
+        return output
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -613,11 +617,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                     causal=True,
                 )
             output = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-            if output.shape[0] < num_total_tokens:
-                output = torch.nn.functional.pad(
-                    output, (0, 0, 0, num_total_tokens - output.shape[0])
-                )
-            return output
+            return self._restore_extend_output(output, num_total_tokens)
 
 
 class FlashMLAMultiStepDraftBackend:

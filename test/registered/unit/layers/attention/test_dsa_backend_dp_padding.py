@@ -72,6 +72,69 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
 
 
 class TestDSABackendDPPadding(CustomTestCase):
+    def test_flashmla_padding_hooks_keep_native_layout_and_restore_sail_rows(self):
+        from sglang.srt.hardware_backend.sail.attention.flashmla_backend import (
+            SailFlashMLABackend,
+        )
+        from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2):
+            for dflash in (False, True):
+                for real_bs in (0, 2, 3):
+                    with self.subTest(mode=mode, dflash=dflash, real_bs=real_bs):
+                        window = 4 if dflash and mode.is_target_verify() else 6
+                        q = torch.arange(3 * window * 8).reshape(3 * window, 8)
+                        batch = SimpleNamespace(
+                            batch_size=3,
+                            forward_mode=mode,
+                            spec_algorithm=SimpleNamespace(
+                                is_dflash_family=lambda: dflash
+                            ),
+                            spec_info=SimpleNamespace(draft_token_num=4),
+                        )
+                        backend = SimpleNamespace(
+                            num_draft_tokens=6,
+                            forward_metadata=SimpleNamespace(
+                                block_kv_indices=torch.empty(real_bs, 2)
+                            ),
+                        )
+                        native_q, native_bs = FlashMLABackend._trim_extend_query(
+                            backend, q, batch
+                        )
+                        self.assertIs(native_q, q)
+                        self.assertEqual(native_bs, 3)
+                        trimmed, bs = SailFlashMLABackend._trim_extend_query(
+                            backend, q, batch
+                        )
+                        self.assertEqual(bs, real_bs)
+                        torch.testing.assert_close(trimmed, q[: real_bs * window])
+                        self.assertIs(
+                            FlashMLABackend._restore_extend_output(
+                                backend, trimmed, len(q)
+                            ),
+                            trimmed,
+                        )
+                        restored = SailFlashMLABackend._restore_extend_output(
+                            backend, trimmed, len(q)
+                        )
+                        self.assertEqual(restored.shape, q.shape)
+                        torch.testing.assert_close(restored[: len(trimmed)], trimmed)
+                        self.assertTrue(torch.all(restored[len(trimmed) :] == 0))
+
+    def test_dflash_backend_policy_is_lazy_and_platform_specific(self):
+        from sglang.srt.arg_groups.choices import (
+            DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+            dflash_mla_only_draft_backends,
+        )
+
+        self.assertEqual(
+            dflash_mla_only_draft_backends(is_sail=False),
+            DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+        )
+        self.assertEqual(
+            dflash_mla_only_draft_backends(is_sail=True), ("flashmla", "triton")
+        )
+
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
             patch(

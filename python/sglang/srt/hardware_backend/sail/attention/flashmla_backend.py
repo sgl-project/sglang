@@ -214,6 +214,13 @@ class SailFlashMLABackend(FlashMLABackend):
             return q[: real_bs * window], real_bs
         return q, forward_batch.batch_size
 
+    def _restore_extend_output(self, output, num_total_tokens):
+        if output.shape[0] < num_total_tokens:
+            return torch.nn.functional.pad(
+                output, (0, 0, 0, num_total_tokens - output.shape[0])
+            )
+        return output
+
     def set_draft_kv_ring(self, ring):
         self._draft_kv_ring = ring
         self._dflash_window_index_cache = None

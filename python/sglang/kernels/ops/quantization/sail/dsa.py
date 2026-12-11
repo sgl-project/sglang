@@ -7,6 +7,29 @@ import triton.language as tl
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 
+@cache_once
+def per_token_quant_fp8_module(dtype):
+    from sglang.kernels.jit.utils.compile.toolchain import toolkit_home
+
+    cuda_cflags = ["--use_fast_math", "-DSGL_PER_TOKEN_QUANT_SAIL"]
+    include_paths = []
+    if torch.cuda.get_device_capability()[0] >= 9:
+        cccl = toolkit_home() / "include" / "cccl"
+        if (cccl / "cuda" / "ptx").is_file():
+            cuda_cflags.append("-DSGL_PER_TOKEN_QUANT_SAIL_BULK")
+            include_paths.append(str(cccl))
+    args = make_cpp_args(dtype)
+    return load_jit(
+        "per_token_quant_fp8",
+        "fast_math",
+        *args,
+        cuda_files=["sail/per_token_quant_fp8.cuh"],
+        cuda_wrappers=[("per_token_quant_fp8", f"per_token_quant_fp8<{args}>")],
+        extra_cuda_cflags=cuda_cflags,
+        extra_include_paths=include_paths,
+    )
+
+
 @triton.jit
 def _mxfp4_quant(
     x,

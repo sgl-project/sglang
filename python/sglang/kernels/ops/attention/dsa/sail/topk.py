@@ -167,6 +167,28 @@ def topk_prefill_bf16(
     )
 
 
+def dcp_all_visible(global_lens, page_table, topk, page_size, dcp_size):
+    """Generate all-visible SAIL DCP slots without evaluating MQA logits."""
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2
+
+    span = page_size * dcp_size
+    rows = global_lens.shape[0]
+    scores = torch.zeros((rows, topk), dtype=torch.float32, device=global_lens.device)
+    out = torch.empty((rows, topk), dtype=torch.int32, device=global_lens.device)
+    if rows == 0:
+        return out
+    topk_transform_packed_v2(
+        scores,
+        global_lens.to(torch.int32),
+        page_table,
+        out,
+        span,
+        row_starts=torch.zeros(rows, dtype=torch.int32, device=global_lens.device),
+        deterministic=True,
+    )
+    return out
+
+
 MAX_TOPK = 4096
 
 

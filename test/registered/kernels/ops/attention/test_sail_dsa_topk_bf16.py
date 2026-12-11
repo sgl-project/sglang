@@ -493,5 +493,63 @@ class TestSailBF16Candidates(CustomTestCase):
         self.assertTrue(torch.all(result[3] == -1))
 
 
+@pytest.mark.parametrize("rows", [0, 3])
+def test_sail_dcp_all_visible_preserves_slot_mapping(rows):
+    from sglang.kernels.ops.attention.dsa.sail.topk import dcp_all_visible
+
+    lengths = torch.tensor([0, 17, 20], dtype=torch.int32, device="cuda")[:rows]
+    table = torch.tensor([[7, 3], [4, 9], [2, 5]], dtype=torch.int32, device="cuda")[
+        :rows
+    ]
+    output = dcp_all_visible(lengths, table, 512, 8, 2)
+    assert output.shape == (rows, 512)
+    for row in range(rows):
+        count = int(lengths[row])
+        logical = torch.arange(count, device="cuda")
+        expected = table[row, logical // 16] * 16 + logical % 16
+        torch.testing.assert_close(
+            output[row, :count].sort().values, expected.int().sort().values
+        )
+        assert (output[row, count:] == -1).all()
+
+
+def test_sail_dcp_occupancy_hook_uses_the_vendor_kernel():
+    from sglang.srt.hardware_backend.sail.attention import dcp_push_combine_num_blocks
+    from sglang.srt.runtime_context import get_platform
+
+    if not get_platform().is_sail:
+        pytest.skip("Requires the SAIL compiler")
+    for world_size in (2, 4, 8):
+        blocks = dcp_push_combine_num_blocks(world_size)
+        assert isinstance(blocks, int) and blocks > 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_sail_fp8_empty_dispatch_survives_module_isolation(dtype):
+    from sglang.kernels.jit.utils.common import is_sail_runtime
+    from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    if not is_sail_runtime() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("Requires a SAIL device with FP8 support")
+    x = torch.empty(0, 1024, dtype=dtype, device="cuda")
+    q = torch.full((4, 1024), 1, dtype=torch.float8_e4m3fn, device="cuda")
+    s = torch.full((4, 1), 2, dtype=torch.float32, device="cuda")
+    assert sgl_per_token_quant_fp8(x, q, s) is None
+    allocated_q, allocated_s = sglang_per_token_group_quant_fp8(x, 1024)
+    assert allocated_q.shape == (0, 1024) and allocated_q.dtype == q.dtype
+    assert allocated_s.shape == (0, 1) and allocated_s.dtype == s.dtype
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sgl_per_token_quant_fp8(x, q, s)
+    q.fill_(3)
+    s.fill_(4)
+    for _ in range(2):
+        graph.replay()
+        assert (q.float() == 3).all() and (s == 4).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

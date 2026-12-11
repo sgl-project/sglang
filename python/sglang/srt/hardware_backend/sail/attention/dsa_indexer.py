@@ -421,8 +421,8 @@ class SailIndexer(Indexer):
 
     def _k_only_topk(self, metadata, forward_batch, device):
         if _index_k_dcp()[0] > 1 and forward_batch.forward_mode.is_decode_or_idle():
+            from sglang.kernels.ops.attention.dsa.sail.topk import dcp_all_visible
             from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
-                dcp_all_visible,
                 dcp_localize_compact,
             )
 
@@ -431,6 +431,7 @@ class SailIndexer(Indexer):
                 metadata.get_page_table_64(),
                 self.index_topk,
                 get_token_to_kv_pool().page_size,
+                get_parallel().attn_dcp_size,
             )
             out_len = metadata.attn_metadata.dcp_topk_length
             assert out_len is not None

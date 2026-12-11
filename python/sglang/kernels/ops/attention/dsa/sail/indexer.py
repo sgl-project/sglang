@@ -2,7 +2,35 @@ from __future__ import annotations
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
+
+
+@cache_once
+def _dcp_push_combine_occupancy_module(world_size):
+    args = make_cpp_args(world_size, is_arch_support_pdl())
+    return load_jit(
+        "sail_dsa_dcp_push_combine_occupancy",
+        *args,
+        cuda_files=["sail/dsa_dcp_push_combine.cuh"],
+        cuda_wrappers=[
+            (
+                "max_active_blocks",
+                f"SailDcpPushCombineKernel<{args}>::max_active_blocks",
+            )
+        ],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def dcp_push_combine_max_active_blocks(world_size, device_id):
+    return int(
+        _dcp_push_combine_occupancy_module(world_size).max_active_blocks(device_id)
+    )
 
 
 @cache_once

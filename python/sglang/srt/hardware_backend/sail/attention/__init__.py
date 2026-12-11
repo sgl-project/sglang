@@ -51,9 +51,11 @@ def prepare_mla_dcp_lse(lse):
 def dcp_push_combine_num_blocks(world_size):
     import torch
 
-    from sglang.kernels.ops.attention import dcp_push_combine
+    from sglang.kernels.ops.attention.dsa.sail.indexer import (
+        dcp_push_combine_max_active_blocks,
+    )
 
-    return dcp_push_combine.max_active_blocks(world_size, torch.cuda.current_device())
+    return dcp_push_combine_max_active_blocks(world_size, torch.cuda.current_device())
 
 
 def dcp_push_combine_required(model):
