@@ -25,7 +25,6 @@ import hashlib
 import logging
 import random
 import time
-from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
@@ -101,6 +100,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
     kv_private_window_tokens,
@@ -1254,15 +1254,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)
-        prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
-        prefix_align = (
-            self.kv_manager.kv_args.page_size * prefill_info.dcp_size
-            if prefill_info is not None
-            and prefill_info.dcp_size > self.kv_manager.dcp_size
-            else 1
-        )
         return self._build_decode_prefix_match(
-            req, result, max_prefix_len=max_prefix_len, prefix_align=prefix_align
+            req, result, max_prefix_len=max_prefix_len
         )
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
@@ -1976,7 +1969,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.lock = None
                 break
 
-            if window_allocatable_tokens is not None:
+            # Admission includes evictable pages; allocation needs them physically
+            # free. A decode radix cache reclaims full-attention pages too.
+            if window_allocatable_tokens is not None or (
+                get_disagg().disaggregation_decode_enable_radix_cache
+                and not self.scheduler.enable_hisparse
+            ):
                 reclaim_error = self._reclaim_prealloc_capacity(
                     self._prealloc_demand(
                         decode_req.req,
@@ -2002,6 +2000,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.output_streamer.stream_output(
                         [decode_req.req], decode_req.req.return_logprob
                     )
+                    # Tell prefill before dropping the receiver.
+                    decode_req.kv_receiver.abort()
                     decode_req.kv_receiver.clear()
                     decode_req.kv_receiver = None
                     failed_reqs.append(decode_req)
@@ -3147,44 +3147,39 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self.scheduler.enable_hisparse
         )
         counts_from_zero = self._budgets_count_from_zero()
-        # Evict cached entries if the pool doesn't have enough free pages.
-        if (
-            get_disagg().disaggregation_decode_enable_radix_cache
-            and not counts_from_zero
-            and self._radix_full_available() < required_alloc_tokens
-        ):
-            result = self.tree_cache.evict_for_alloc(
-                KVDemand(full_tokens=required_alloc_tokens)
-            )
-            if self._radix_full_available() < required_alloc_tokens:
-                logger.warning(
-                    f"Eviction insufficient: needed {required_alloc_tokens} tokens, "
-                    f"available {self._radix_full_available()} "
-                    f"after evicting {result.num_tokens_evicted} tokens. "
-                    f"evictable_size={self._radix_full_evictable()}, "
-                    f"protected_size={self._radix_full_protected()}, "
-                    f"fill_len={fill_len}, prefix_len={prefix_len}, "
-                    f"total_prefix_len={total_prefix_len}, delta_len={delta_len}, "
-                    f"page_size={self.token_to_kv_pool_allocator.page_size}, "
-                    f"req={req.rid}"
+        # Admission includes evictable pages; allocation needs free pages.
+        # Every admission path has already reclaimed what it credited, so this
+        # is a safety net for a shortfall that appeared since, e.g. state taken
+        # from a shared memory. Each path reclaims and logs at most once here.
+        if get_disagg().disaggregation_decode_enable_radix_cache:
+            if swa_pages_charged or counts_from_zero:
+                # Reclaims the take's whole demand: the window, then the full side.
+                reclaim_error = self._reclaim_prealloc_capacity(
+                    self._prealloc_demand(
+                        req,
+                        ceil_align(required_alloc_tokens, allocator.page_size),
+                        reserved=False,
+                    ),
+                    req.rid,
                 )
-
-        if get_disagg().disaggregation_decode_enable_radix_cache and (
-            swa_pages_charged or counts_from_zero
-        ):
-            # Admission includes evictable pages; allocation needs free pages.
-            # Separate-pool resumes skip the caller's unified-only reclaim. A
-            # shared memory reclaims the take's whole demand here.
-            reclaim_error = self._reclaim_prealloc_capacity(
-                self._prealloc_demand(
-                    req,
-                    ceil_align(required_alloc_tokens, allocator.page_size),
-                    reserved=False,
-                ),
-                req.rid,
-            )
-            if reclaim_error is not None:
-                logger.warning("%s", reclaim_error)
+                if reclaim_error is not None:
+                    logger.warning("%s", reclaim_error)
+            elif self._radix_full_available() < required_alloc_tokens:
+                result = self.tree_cache.evict_for_alloc(
+                    KVDemand(full_tokens=required_alloc_tokens)
+                )
+                if self._radix_full_available() < required_alloc_tokens:
+                    logger.warning(
+                        f"Eviction insufficient: needed {required_alloc_tokens} tokens, "
+                        f"available {self._radix_full_available()} "
+                        f"after evicting {result.num_tokens_evicted} tokens. "
+                        f"evictable_size={self._radix_full_evictable()}, "
+                        f"protected_size={self._radix_full_protected()}, "
+                        f"fill_len={fill_len}, prefix_len={prefix_len}, "
+                        f"total_prefix_len={total_prefix_len}, delta_len={delta_len}, "
+                        f"page_size={self.token_to_kv_pool_allocator.page_size}, "
+                        f"req={req.rid}"
+                    )
 
         if self.scheduler.enable_hisparse:
             # HiSparse is incompatible with decode-side L1 radix cache. Keep
@@ -4247,7 +4242,6 @@ class SchedulerDisaggregationDecodeMixin:
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
-        self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
@@ -4262,9 +4256,9 @@ class SchedulerDisaggregationDecodeMixin:
             return no_span
 
         def pop_and_process():
-            tmp_batch, tmp_result = self.result_queue.popleft()
-            with span("process_result", tmp_batch.forward_iter):
-                self.process_batch_result(tmp_batch, tmp_result)
+            step = self.inflight_steps.popleft()
+            with span("process_result", step.batch.forward_iter):
+                self.process_batch_result(step.batch, step.result)
 
         while True:
             if self.gracefully_exit:
@@ -4312,7 +4306,7 @@ class SchedulerDisaggregationDecodeMixin:
                     self._preallocate_new_requests()
                 with span("queue_result", batch.forward_iter):
                     self._apply_war_barrier()
-                    self.result_queue.append((batch.copy(), batch_result))
+                    self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 if prealloc_deferred:
                     self._preallocate_new_requests()
@@ -4546,7 +4540,9 @@ class SchedulerDisaggregationDecodeMixin:
 
         if self.enable_priority_scheduling:
             self.waiting_queue.reorder(
-                self.policy.calc_priority(self.waiting_queue, running_batch)
+                self.schedule_planner.calc_priority(
+                    self.waiting_queue, running_batch.reqs
+                )
             )
 
         host_restore = get_disagg().disaggregation_decode_host_receive_threshold < 1
