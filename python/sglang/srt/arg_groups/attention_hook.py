@@ -734,7 +734,7 @@ def _use_flashinfer_batch_invariant_attention(server_args: Any) -> bool:
     )
 
     return use_flashinfer_batch_invariant_attention(
-        view, model_config_of(server_args), warn=True
+        view, model_config_of(server_args), log=True
     )
 
 

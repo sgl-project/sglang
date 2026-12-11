@@ -32,10 +32,6 @@ class TestFlashinferBatchInvariantDeterministic(TestDeterministicBase):
     def get_server_args(cls):
         return [*COMMON_SERVER_ARGS, "--attention-backend", "flashinfer"]
 
-    @classmethod
-    def get_server_env(cls):
-        return {"SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION": "1"}
-
     def test_radix_cache(self):
         self.run_test_mode("radix_cache", n_trials=1)
 

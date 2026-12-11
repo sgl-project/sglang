@@ -30,7 +30,7 @@ _CUDA_GRAPH_WRAPPERS = (
 )
 
 _OPT_OUT_HINT = (
-    "Unset SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION to use the fixed-split "
+    "Set SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION=0 to use the fixed-split "
     "FA2 deterministic path."
 )
 
@@ -47,15 +47,7 @@ def flashinfer_unsupported_reason() -> Optional[str]:
     except ImportError:
         capabilities = None
     cuda_graph_wrappers = getattr(capabilities, "ATTENTION_CUDA_GRAPH_WRAPPERS", ())
-    # FlashInfer builds that publish the custom-mask list also have the kernels
-    # for one-token KV pages, the layout of the default --page-size.
-    has_one_token_page_kernels = hasattr(
-        capabilities, "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS"
-    )
-    if (
-        not all(name in cuda_graph_wrappers for name in _CUDA_GRAPH_WRAPPERS)
-        or not has_one_token_page_kernels
-    ):
+    if not all(name in cuda_graph_wrappers for name in _CUDA_GRAPH_WRAPPERS):
         return (
             f"FlashInfer {flashinfer.__version__} has no batch-invariant attention "
             "with CUDA graph support"
@@ -116,7 +108,7 @@ def use_flashinfer_batch_invariant_attention(
     model_config: ModelConfig,
     *,
     backends: Optional[tuple] = None,
-    warn: bool = False,
+    log: bool = False,
 ) -> bool:
     """`backends` is the resolved (prefill, decode) pair. Pass it when `cfg` is
     the raw server arguments, whose backend fields are None until resolved."""
@@ -126,11 +118,10 @@ def use_flashinfer_batch_invariant_attention(
         return False
     reason = _static_unsupported_reason(cfg, model_config, backends)
     if reason is not None:
-        if warn:
-            logger.warning(
-                "SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION is set but FlashInfer "
-                f"batch-invariant attention is not used: {reason}. Deterministic "
-                "inference keeps the fixed-split FA2 path."
+        if log:
+            logger.info(
+                f"FlashInfer batch-invariant attention is not used: {reason}. "
+                "Deterministic inference keeps the fixed-split FA2 path."
             )
         return False
     return True

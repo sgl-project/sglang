@@ -80,7 +80,10 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
                     )
                 )
 
-    def test_off_unless_opted_in_and_deterministic(self):
+    def test_on_by_default(self):
+        self.assertTrue(envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get())
+
+    def test_off_when_opted_out_or_not_deterministic(self):
         self.assertFalse(self.use(enabled=False))
         self.assertFalse(self.use(_cfg(enable_deterministic_inference=False)))
 
@@ -153,25 +156,14 @@ class TestFlashInferCapability(CustomTestCase):
 
     def test_supported_with_both_paged_wrappers_under_cuda_graphs(self):
         self.assertIsNone(
-            self.reason(
-                dict(
-                    ATTENTION_CUDA_GRAPH_WRAPPERS=(_DECODE, _PAGED_PREFILL),
-                    ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS=(_PAGED_PREFILL,),
-                )
-            )
+            self.reason(dict(ATTENTION_CUDA_GRAPH_WRAPPERS=(_DECODE, _PAGED_PREFILL)))
         )
 
     def test_unsupported_without_the_capability_lists(self):
         cases = {
             "no module": None,
             "no lists": {},
-            "decode only": dict(
-                ATTENTION_CUDA_GRAPH_WRAPPERS=(_DECODE,),
-                ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS=(),
-            ),
-            "no one-token page kernels": dict(
-                ATTENTION_CUDA_GRAPH_WRAPPERS=(_DECODE, _PAGED_PREFILL)
-            ),
+            "decode only": dict(ATTENTION_CUDA_GRAPH_WRAPPERS=(_DECODE,)),
         }
         for name, capabilities in cases.items():
             with self.subTest(name):

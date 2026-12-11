@@ -2226,7 +2226,12 @@ class FlashInferIndicesUpdaterDecode:
             seq_lens_cpu,
             self.attn_backend.kv_page_size,
             self.kv_indptr[0],
-            wrapper._paged_kv_indices_buf if wrapper.is_cuda_graph_enabled else None,
+            # A CUDA graph wrapper reads the buffer it was created with.
+            (
+                self.attn_backend.cuda_graph_kv_indices[0]
+                if wrapper.is_cuda_graph_enabled
+                else None
+            ),
         )
         plan_kwargs = dict(self.attn_backend.decode_plan_kwargs)
         if (
