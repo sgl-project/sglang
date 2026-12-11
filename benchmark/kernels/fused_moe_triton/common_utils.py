@@ -310,6 +310,16 @@ def save_configs(
         f.write("\n")
 
 
+def get_config_n(
+    shard_intermediate_size: int, is_gated: bool, use_int4_w4a16: bool
+) -> int:
+    """The N that serving looks MoE configs up by: w2.shape[2], the intermediate
+    size after the activation (half of w1's rows when gated), counted in stored
+    elements, so int4_w4a16 packs two weights per byte and halves it."""
+    n = shard_intermediate_size // 2 if is_gated else shard_intermediate_size
+    return n // 2 if use_int4_w4a16 else n
+
+
 def get_config_filename(
     num_experts: int,
     shard_intermediate_size: int,
@@ -332,13 +342,9 @@ def get_config_filename(
         use_int4_w4a16=use_int4_w4a16,
     )
 
-    # NOTE(woosuk): The current naming convention uses w2.shape[2], which
-    # is the intermediate size after silu_and_mul.
-    N = shard_intermediate_size // 2 if is_gated else shard_intermediate_size
-
     filename = get_config_file_name(
         num_experts,
-        N,
+        get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
         dtype_str,
         block_shape,
         per_channel_quant,
