@@ -180,10 +180,13 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_PERFLL_HOST_OUT_POOL": "1",
         "SGLANG_Q35MF_SPEC_RELAY_BYPASS": "1",
     }),
+    # The aggregated single-GPU server (PD prefill matched the scored runs without pins).
+    ((_TP1,), {
+        "SGLANG_FLASHINFER_TACTIC_PIN_FILE": _MOE_TACTIC_PIN_FILE,
+    }),
     # Single-GPU servers that run prefill.
     ((_TP1, _PREFILL), {
         "SGLANG_ENABLE_GDN_PREFILL_FUSED_STATE_COPY": "1",
-        "SGLANG_FLASHINFER_TACTIC_PIN_FILE": _MOE_TACTIC_PIN_FILE,
         "SGLANG_ENABLE_GDN_PREFILL_FUSED_TRACK": "1",
         "SGLANG_FUSED_QK_NORM_ROPE_ROWS": "1",
         "SGLANG_GDN_PREFILL_CONV_RETILE": "1",
