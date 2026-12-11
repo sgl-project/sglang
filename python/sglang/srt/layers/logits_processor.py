@@ -412,6 +412,10 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
+    # Model forward already pruned hidden_states down to the rows that need
+    # logits / LAST capture (e.g. single-layer MTP KV-only fast path).
+    rows_already_pruned: bool = False
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -909,6 +913,16 @@ class LogitsProcessor(nn.Module):
         pruned_states_before_norm: Optional[torch.Tensor] = None
         aux_pruned_states = None
         token_to_seq_idx = []
+
+        if getattr(logits_metadata, "rows_already_pruned", False):
+            return (
+                hidden_states,
+                hidden_states_before_norm,
+                aux_hidden_states,
+                None,
+                None,
+                [],
+            )
 
         if (
             logits_metadata.forward_mode.is_decode_or_idle()

@@ -27,6 +27,7 @@ from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profil
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
+    gather_qsa_1d_metadata,
     qsa_sparse_attention,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
@@ -1698,6 +1699,164 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.to(dtype)
         return fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
 
+    @staticmethod
+    def _select_paged_metadata(
+        metadata: QwenSparseAttnMetadata,
+        selected_rows: torch.Tensor,
+        *,
+        include_logical_positions: bool = True,
+    ) -> QwenSparseAttnMetadata:
+        """Restrict 1-row-per-token paged metadata to ``selected_rows``."""
+        total_rows = metadata.sequence_lengths.numel()
+        if metadata.token_to_batch_idx.numel() != total_rows:
+            raise ValueError(
+                "QSA paged metadata must have one row per token: "
+                f"seq_lens={total_rows}, mapping={metadata.token_to_batch_idx.numel()}"
+            )
+        select_rows = selected_rows.to(
+            device=metadata.sequence_lengths.device, dtype=torch.long
+        )
+        num_selected = select_rows.numel()
+        if not 0 < num_selected <= total_rows:
+            raise ValueError(
+                "QSA selected_rows count out of range: "
+                f"selected={num_selected}, total={total_rows}"
+            )
+        indexer = metadata.indexer_metadata
+        logical_pos_src = (
+            indexer.decode_logical_positions if include_logical_positions else None
+        )
+        req_src = metadata.row_req_pool_indices
+        sequence_lengths, row_req_pool_indices, decode_logical_positions = (
+            gather_qsa_1d_metadata(
+                metadata.sequence_lengths,
+                req_src,
+                select_rows,
+                third=logical_pos_src,
+            )
+        )
+        token_to_batch_idx = metadata.token_to_batch_idx[:num_selected]
+        token_slot_table = (
+            metadata.token_slot_table[:num_selected]
+            if metadata.is_cuda_graph
+            else metadata.token_slot_table.index_select(0, select_rows)
+        )
+        if indexer.req_pool_indices is None:
+            indexer_req_pool_indices = None
+        elif req_src is not None and (
+            indexer.req_pool_indices is req_src
+            or (
+                indexer.req_pool_indices.data_ptr() == req_src.data_ptr()
+                and indexer.req_pool_indices.shape == req_src.shape
+                and indexer.req_pool_indices.stride() == req_src.stride()
+                and indexer.req_pool_indices.dtype == req_src.dtype
+            )
+        ):
+            indexer_req_pool_indices = row_req_pool_indices
+        else:
+            indexer_req_pool_indices = indexer.req_pool_indices.index_select(
+                0, select_rows
+            )
+        selected_indexer = msgspec.structs.replace(
+            indexer,
+            sequence_lengths=sequence_lengths,
+            token_to_batch_idx=token_to_batch_idx,
+            token_slot_table=token_slot_table,
+            req_pool_indices=indexer_req_pool_indices,
+            decode_logical_positions=decode_logical_positions,
+        )
+        return msgspec.structs.replace(
+            metadata,
+            sequence_lengths=sequence_lengths,
+            token_to_batch_idx=token_to_batch_idx,
+            token_slot_table=token_slot_table,
+            indexer_metadata=selected_indexer,
+            row_req_pool_indices=row_req_pool_indices,
+            fa2_valid_counts=(
+                metadata.fa2_valid_counts[:num_selected]
+                if metadata.fa2_valid_counts is not None
+                else None
+            ),
+            fa2_cu_seqlens_k=(
+                metadata.fa2_cu_seqlens_k[: num_selected + 1]
+                if metadata.fa2_cu_seqlens_k is not None
+                else None
+            ),
+            fa2_cu_seqlens_q=(
+                metadata.fa2_cu_seqlens_q[: num_selected + 1]
+                if metadata.fa2_cu_seqlens_q is not None
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _select_extend_metadata(
+        metadata: QwenSparseAttnMetadata,
+        forward_batch,
+        selected_rows: torch.Tensor,
+    ) -> QwenSparseAttnMetadata:
+        """Build 1-row-per-selected-token paged metadata from an extend batch."""
+        if metadata.is_cuda_graph:
+            raise ValueError(
+                "QSA selected_rows in extend mode does not support CUDA graph metadata"
+            )
+        total_tokens = metadata.token_to_batch_idx.numel()
+        select_rows = selected_rows.to(
+            device=metadata.sequence_lengths.device, dtype=torch.long
+        )
+        num_selected = select_rows.numel()
+        if not 0 < num_selected <= total_tokens:
+            raise ValueError(
+                "QSA selected_rows count out of range: "
+                f"selected={num_selected}, total={total_tokens}"
+            )
+        seq_ids = metadata.token_to_batch_idx.long().index_select(0, select_rows)
+        max_seq_lens = metadata.sequence_lengths.to(torch.int32).index_select(
+            0, seq_ids
+        )
+        positions = forward_batch.positions
+        if positions is None:
+            raise ValueError("QSA selected_rows in extend mode requires positions")
+        if positions.ndim == 2:
+            positions = positions[0]
+        positions = positions.flatten()
+        if positions.numel() < total_tokens:
+            raise ValueError(
+                "QSA extend positions are shorter than the request mapping: "
+                f"positions={positions.numel()}, mapping={total_tokens}"
+            )
+        logical_positions = positions.to(
+            device=max_seq_lens.device, dtype=torch.int32
+        ).index_select(0, select_rows)
+        sequence_lengths = (logical_positions + 1).clamp(min=1).minimum(max_seq_lens)
+        token_to_batch_idx = torch.arange(
+            num_selected, device=sequence_lengths.device, dtype=torch.int32
+        )
+        row_req_pool_indices = (
+            metadata.row_req_pool_indices.index_select(0, seq_ids)
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices.to(
+                device=sequence_lengths.device
+            ).index_select(0, seq_ids)
+        )
+        token_slot_table = metadata.token_slot_table.index_select(0, seq_ids)
+        selected_indexer = msgspec.structs.replace(
+            metadata.indexer_metadata,
+            sequence_lengths=sequence_lengths,
+            token_to_batch_idx=token_to_batch_idx,
+            token_slot_table=token_slot_table,
+            req_pool_indices=row_req_pool_indices,
+            decode_logical_positions=logical_positions,
+        )
+        return msgspec.structs.replace(
+            metadata,
+            sequence_lengths=sequence_lengths,
+            token_to_batch_idx=token_to_batch_idx,
+            token_slot_table=token_slot_table,
+            indexer_metadata=selected_indexer,
+            row_req_pool_indices=row_req_pool_indices,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1708,10 +1867,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
         output_gate: Optional[torch.Tensor] = None,
+        selected_rows: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         output = self._forward_extend(
-            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            save_kv_cache,
+            topk_indices,
+            selected_rows=selected_rows,
+            **kwargs,
         )
         return self._finish_output(output, q.dtype, output_gate)
 
@@ -1724,6 +1892,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        selected_rows: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -1731,15 +1900,24 @@ class QwenSparseAttnBackend(AttentionBackend):
         if getattr(
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
+            if selected_rows is not None:
+                raise ValueError(
+                    "QSA selected_rows is not supported with prefill context parallelism"
+                )
             return self._forward_extend_cp(
                 q, k, v, layer, forward_batch, topk_indices, save_kv_cache
             )
-        if save_kv_cache:
-            fused_output = self._try_fused_kv_attention(
-                q, k, v, layer, forward_batch, topk_indices
+        if selected_rows is not None and self._kv_shard_pool is not None:
+            raise ValueError(
+                "QSA selected_rows is not supported with KV-sharded extend"
             )
-            if fused_output is not None:
-                return fused_output
+        if save_kv_cache:
+            if selected_rows is None:
+                fused_output = self._try_fused_kv_attention(
+                    q, k, v, layer, forward_batch, topk_indices
+                )
+                if fused_output is not None:
+                    return fused_output
             self.kv_layers.layer(layer.layer_id).store(
                 layer, forward_batch.out_cache_loc, k, v
             )
@@ -1754,6 +1932,45 @@ class QwenSparseAttnBackend(AttentionBackend):
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
         q = q[:num_valid_rows]
+        if selected_rows is not None:
+            if selected_rows.ndim != 1:
+                raise ValueError(
+                    "QSA selected_rows must be 1D, "
+                    f"got shape={tuple(selected_rows.shape)}"
+                )
+            if (
+                selected_rows.numel() != num_output_rows
+                or selected_rows.numel() != num_valid_rows
+            ):
+                raise ValueError(
+                    "QSA selected_rows must match query and top-k row counts: "
+                    f"selected={selected_rows.numel()}, query={num_output_rows}, "
+                    f"topk={num_valid_rows}"
+                )
+            speculative_paged = self._is_speculative_paged_mode(
+                forward_batch.forward_mode
+            )
+            if not save_kv_cache and not speculative_paged:
+                raise ValueError(
+                    "QSA selected_rows in extend mode requires save_kv_cache=True"
+                )
+            if num_valid_rows == 0:
+                return q.reshape(0, -1)
+            metadata = self._resolve_metadata(forward_batch)
+            selected_metadata = (
+                self._select_paged_metadata(
+                    metadata,
+                    selected_rows,
+                    include_logical_positions=self._uses_block_indices(topk_indices),
+                )
+                if speculative_paged
+                else self._select_extend_metadata(
+                    metadata, forward_batch, selected_rows
+                )
+            )
+            return self._forward_paged_attention(
+                q, layer, forward_batch, topk_indices, metadata=selected_metadata
+            )
         if self._is_speculative_paged_mode(forward_batch.forward_mode):
             output = self._forward_paged_attention(
                 q, layer, forward_batch, topk_indices
@@ -2347,6 +2564,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
+        metadata: Optional[QwenSparseAttnMetadata] = None,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
         fp4_kv = self._fp4_kv(layer.layer_id)
@@ -2356,7 +2574,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = None
         else:
             k_buffer, v_buffer, kv_scales = fp4_kv
-        metadata = self._resolve_metadata(forward_batch)
+        if metadata is None:
+            metadata = self._resolve_metadata(forward_batch)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
             slots = self._logical_to_physical(topk_indices, metadata)

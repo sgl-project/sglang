@@ -10,6 +10,8 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
+    gather_qsa_decode_select_metadata,
+    gather_qsa_rows,
     qsa_fast_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
@@ -668,6 +670,24 @@ class QSAIndexer(MultiPlatformOp):
             ),
         )
 
+    @staticmethod
+    def _normalize_query_select_index(
+        query_select_index: torch.Tensor,
+        num_rows: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if query_select_index.ndim != 1:
+            raise ValueError(
+                "QSA query_select_index must be 1D, "
+                f"got shape={tuple(query_select_index.shape)}"
+            )
+        if query_select_index.numel() > num_rows:
+            raise ValueError(
+                "QSA query_select_index exceeds available rows: "
+                f"selected={query_select_index.numel()}, rows={num_rows}"
+            )
+        return query_select_index.to(device=device, dtype=torch.long)
+
     def _forward_impl(
         self,
         hidden_states: torch.Tensor,
@@ -675,10 +695,15 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        query_select_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
         """
+        if query_select_index is not None and cp_global_rope_positions is not None:
+            raise ValueError(
+                "QSA query_select_index is not supported with prefill context parallelism"
+            )
         forward_mode = forward_batch.forward_mode
         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
         is_draft_extend = getattr(forward_mode, "is_draft_extend_v2", lambda: False)()
@@ -769,6 +794,21 @@ class QSAIndexer(MultiPlatformOp):
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
+            seq_lens_i32 = indexer_metadata.get_seqlens_int32()
+            if query_select_index is not None:
+                select_rows = self._normalize_query_select_index(
+                    query_select_index, q.shape[0], q.device
+                )
+                q = gather_qsa_rows(q, select_rows)
+                page_table, compressed_lengths, logical_positions, seq_lens_i32 = (
+                    gather_qsa_decode_select_metadata(
+                        page_table,
+                        compressed_lengths,
+                        logical_positions,
+                        seq_lens_i32,
+                        select_rows,
+                    )
+                )
             return self.select_decode_tokens(
                 q,
                 compressed_cache,
@@ -776,14 +816,31 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_lengths,
                 max_model_len,
                 logical_positions,
-                indexer_metadata.get_seqlens_int32(),
+                seq_lens_i32,
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
             )
 
-        compressed_keys, row_starts, row_ends, sequence_lengths = (
-            indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
-        )
         query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
+        if query_select_index is not None:
+            select_rows = self._normalize_query_select_index(
+                query_select_index, q.shape[0], q.device
+            )
+            q = q.index_select(0, select_rows)
+            logical_positions = logical_positions.index_select(0, select_rows)
+            query_sequence_ids = query_sequence_ids.index_select(0, select_rows)
+        if q.shape[0] == 0:
+            return torch.empty(
+                (0, self.token_topk + self.compress_ratio - 1),
+                dtype=torch.int32,
+                device=q.device,
+            )
+        compressed_keys, row_starts, row_ends, sequence_lengths = (
+            indexer_metadata.get_prefill_mqa_inputs(
+                self.layer_id,
+                logical_positions,
+                query_sequence_ids=query_sequence_ids,
+            )
+        )
         row_sequence_lengths = sequence_lengths.index_select(
             0, query_sequence_ids.long()
         )
@@ -806,13 +863,23 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        query_select_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if query_select_index is None:
+            return self._forward_impl(
+                hidden_states,
+                positions,
+                forward_batch,
+                indexer_metadata,
+                cp_global_rope_positions,
+            )
         return self._forward_impl(
             hidden_states,
             positions,
             forward_batch,
             indexer_metadata,
             cp_global_rope_positions,
+            query_select_index=query_select_index,
         )
 
     def forward_xpu(
@@ -821,9 +888,18 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        query_select_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if query_select_index is None:
+            return self._forward_impl(
+                hidden_states, positions, forward_batch, indexer_metadata
+            )
         return self._forward_impl(
-            hidden_states, positions, forward_batch, indexer_metadata
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            query_select_index=query_select_index,
         )
 
     def forward_npu(
@@ -832,9 +908,18 @@ class QSAIndexer(MultiPlatformOp):
         positions: torch.Tensor,
         forward_batch,
         indexer_metadata,
+        query_select_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if query_select_index is None:
+            return self._forward_impl(
+                hidden_states, positions, forward_batch, indexer_metadata
+            )
         return self._forward_impl(
-            hidden_states, positions, forward_batch, indexer_metadata
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            query_select_index=query_select_index,
         )
 
 
