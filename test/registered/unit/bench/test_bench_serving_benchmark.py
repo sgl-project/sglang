@@ -68,21 +68,30 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.output_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.output_dir.cleanup)
 
-    def _run(self, rows, backend, use_trace_timestamps=False):
+    def _run(
+        self,
+        rows,
+        backend,
+        use_trace_timestamps=False,
+        *,
+        goodput=None,
+        disable_stream=True,
+        extra_request_body=None,
+    ):
         set_global_args(
             Namespace(
                 backend=backend,
                 dataset_name="custom",
                 num_prompts=len(rows),
                 warmup_requests=0,
-                disable_stream=True,
+                disable_stream=disable_stream,
                 disable_ignore_eos=True,
                 print_requests=False,
                 tokenizer="",
                 header=None,
                 cache_report=False,
                 plot_throughput=False,
-                goodput=None,
+                goodput=goodput,
                 sharegpt_output_len=None,
                 random_input_len=None,
                 random_output_len=None,
@@ -106,12 +115,47 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 lora_names=None,
                 lora_request_distribution=None,
                 lora_zipf_alpha=None,
-                extra_request_body={},
+                extra_request_body=extra_request_body or {},
                 profile=False,
                 warmup_requests=0,
                 use_trace_timestamps=use_trace_timestamps,
             )
         )
+
+
+class TestBenchServingGoodput(_BenchmarkRunTestCase):
+    def test_token_slos_require_every_request_to_stream(self):
+        """A full JSON response has no first-token or inter-token timestamps."""
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=3)
+        nonstream_row = DatasetRow(
+            prompt="q", prompt_len=1, output_len=3, extra_request_body={"stream": False}
+        )
+        for metric, disable, body, rows in (
+            ("tpot", True, {}, [row]),
+            ("ttft", False, {"stream": False}, [row]),
+            ("tpot", False, {"stream": True}, [row, nonstream_row]),
+        ):
+            with self.subTest(metric=metric, disable=disable, body=body):
+                with self.assertRaisesRegex(ValueError, "streaming.*e2el"):
+                    self._run(
+                        rows,
+                        "vllm-chat",
+                        goodput=[(metric, 1)],
+                        disable_stream=disable,
+                        extra_request_body=body,
+                    )
+        self.assertEqual(self.server.arrivals, [])
+
+    def test_nonstream_row_still_reports_end_to_end_goodput(self):
+        """A row can request JSON even when streaming is the client default."""
+        row = DatasetRow(
+            prompt="p", prompt_len=1, output_len=1, extra_request_body={"stream": False}
+        )
+        result = self._run(
+            [row], "vllm-chat", goodput=[("e2el", 60000)], disable_stream=False
+        )
+        self.assertEqual(result["generated_texts"], ["hi"])
+        self.assertEqual(result["slo_attainment"], 1.0)
 
 
 class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
