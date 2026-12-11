@@ -374,9 +374,8 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
         if replay_only and wants_tactics:
             raise RuntimeError(
                 "--flashinfer-autotune-mode replay requires FlashInfer's managed "
-                "autotune store, which is unavailable for this layout or GPU "
-                "(supported on SM90/SM100 single-node deployments without PP or "
-                "elastic EP). Use --flashinfer-autotune-mode tune or off."
+                "autotune store, which is unavailable for this layout or GPU. "
+                "Use --flashinfer-autotune-mode tune or off."
             )
         return
     # Else the store would serve tuned tactics to a process that declines them.
@@ -403,15 +402,18 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
 
 
 def log_flashinfer_replay_no_lookups(model_runner: ModelRunner) -> None:
-    """Warn when replay mode observed zero lookups across startup capture."""
+    """Warn when replay mode observed zero lookups across target startup capture."""
     mr = model_runner
-    if not is_flashinfer_autotune_replay_only() or mr.device != "cuda":
+    # Speculative draft runners capture their own graphs later in the spec worker,
+    # outside capture_cuda_graphs(), so skipping them avoids a false warning.
+    if (
+        not is_flashinfer_autotune_replay_only()
+        or mr.device != "cuda"
+        or mr.is_draft_worker
+    ):
         return
     root = _process_managed_cache_root(mr)
-    if root is None or not (
-        should_run_flashinfer_autotune(mr)
-        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
-    ):
+    if root is None or not should_run_flashinfer_autotune(mr):
         return
     logger.warning(
         "FlashInfer autotune replay mode: no lookups were observed during "
