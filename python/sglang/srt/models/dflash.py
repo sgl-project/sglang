@@ -2116,7 +2116,12 @@ class CandidateSelector(nn.Module):
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        w = self.hidden_projection.weight
+        flat = hidden_states.view(-1, hidden_states.shape[-1]) if hidden_states.is_contiguous() else None
+        if _TRITON_DRAFT_GEMM and flat is not None and draft_splitk_applies(flat, w):
+            hidden = draft_splitk(flat, w).view(*hidden_states.shape[:-1], w.shape[0])
+        else:
+            hidden = self.hidden_projection(hidden_states)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)

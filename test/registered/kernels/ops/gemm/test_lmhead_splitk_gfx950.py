@@ -54,7 +54,7 @@ def test_rejects():
     )
 
 
-@pytest.mark.parametrize("n,k", [(1280, 8192), (1024, 40960)])
+@pytest.mark.parametrize("n,k", [(1280, 8192), (1024, 40960), (256, 8192)])
 @pytest.mark.parametrize("rows", [1, 3, 8, 13, 24, 33, 48])
 def test_draft_splitk_matches_fp32_reference(n, k, rows):
     """The DFlash draft's decode GEMMs on their measured tiles (DRAFT_SPLITK), BF16 out, into a row block of a larger

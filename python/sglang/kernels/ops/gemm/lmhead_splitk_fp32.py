@@ -189,8 +189,13 @@ def lmhead_fp32(
 # gfx950, BF16 out: (N, K) -> ((last row count, (BN, BK, SK, warps, stages, BM)), ...) for the DFlash draft's decode
 # GEMMs, CUDA-graph timed on MI355X against hipBLASLt torch.mm (tlx_ports/blas2/cmp_rm_sk.py, best of 64 tiles per
 # row count): the context KV projection [1280, 8192] (a slice of the fused QKV weight) 5.7-9.3 vs 9.4-13.3 us at
-# 1..64 rows, and the TP8 context fc slice [1024, 40960] 13.7-21.1 vs 16.4-23.6 us at 1..48 rows (hipBLASLt from 64).
+# 1..64 rows, the TP8 context fc slice [1024, 40960] 13.7-21.1 vs 16.4-23.6 us at 1..48 rows (hipBLASLt from 64),
+# and the DFlash2 selector's hidden projection [256, 8192] (inside the verify graph) 4.5-5.3 vs 6.5-9.3 us at 8..64.
 DRAFT_SPLITK = {
+    (256, 8192): (
+        (32, (16, 256, 16, 4, 2, 16)),
+        (64, (64, 256, 16, 4, 3, 16)),
+    ),
     (1280, 8192): (
         (1, (128, 256, 16, 8, 2, 16)),
         (2, (64, 256, 8, 4, 3, 16)),
