@@ -2912,7 +2912,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             cache_k: torch.Tensor,
             cache_v: torch.Tensor,
         ) -> None:
-            attn = self.draft_model.layers[layer_idx].self_attn.attn
+            layer_attn = self.draft_model.layers[layer_idx].self_attn
+            v_scale = getattr(layer_attn, "v_scale", None)
+            if v_scale is not None and not math.isclose(float(v_scale), 1.0):
+                cache_v = cache_v * v_scale
+            attn = layer_attn.attn
             if ctx_cache_loc_2d is not None and commit_lens is not None:
                 token_to_kv_pool.layer_router.layer(attn.layer_id).store_prefix(
                     attn,
