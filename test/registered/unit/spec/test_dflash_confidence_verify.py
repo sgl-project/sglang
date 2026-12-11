@@ -15,7 +15,7 @@ from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 from sglang.srt.speculative.dspark_components import dspark_planner
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=19, suite="base-a-test-cpu")
 
 
 def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
@@ -117,7 +117,7 @@ def _patch_planner_context(monkeypatch):
         dspark_planner,
         "get_schedule",
         lambda: types.SimpleNamespace(
-            disable_overlap_schedule=False, max_running_requests=4
+            launches_before_result=True, max_running_requests=4
         ),
     )
     monkeypatch.setattr(dspark_planner, "is_dp_attention_enabled", lambda: False)

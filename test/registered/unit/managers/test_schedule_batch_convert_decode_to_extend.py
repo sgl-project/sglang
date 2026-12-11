@@ -24,7 +24,7 @@ from sglang.srt.model_executor.encoder_swa_replay import (  # noqa: E402
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeReq:
@@ -54,7 +54,6 @@ def _make_converted_batch(*, rows, output_lag, extra_rows=0):
     seq_lens = [seq_len for _, seq_len in rows]
     batch = ScheduleBatch(reqs=reqs)
     batch.forward_mode = ForwardMode.DECODE
-    batch.enable_overlap = True
     # A beam tail appends rows after the reqs-aligned ones; mimic it by
     # repeating the last row, which is what append_beam_tail does.
     tail = [seq_lens[-1]] * extra_rows
@@ -112,7 +111,6 @@ class TestConvertDecodeToExtendGeometry(CustomTestCase):
         reqs = [_FakeReq(num_prompt_tokens=6, num_output_tokens=1) for _ in range(2)]
         batch = ScheduleBatch(reqs=reqs)
         batch.forward_mode = ForwardMode.DECODE
-        batch.enable_overlap = True
         batch.seq_lens_cpu = torch.tensor([8, 97], dtype=torch.int64)
         batch.req_pool_indices = torch.tensor([3, 4])
         # Left by the prefill that placed the first request.
@@ -131,7 +129,6 @@ class TestConvertDecodeToExtendGeometry(CustomTestCase):
         reqs = [_FakeReq(num_prompt_tokens=6, num_output_tokens=1) for _ in range(3)]
         batch = ScheduleBatch(reqs=reqs)
         batch.forward_mode = ForwardMode.DECODE
-        batch.enable_overlap = True
         batch.seq_lens_cpu = torch.tensor([8, 8], dtype=torch.int64)
         with self.assertRaises(ValueError):
             batch.convert_decode_to_extend()
