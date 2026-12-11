@@ -125,7 +125,7 @@ jobs:
               - "python/sglang/media_input/**/!(*.md)"
               - "python/sglang/kernels/ops/mm/**/!(*.md)"
               # Shared media not yet moved into media_input; drop each entry with its move.
-              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
+              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing,serving_preprocessing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
             main_package:
               - ".github/workflows/pr-test.yml"
