@@ -2112,6 +2112,8 @@ class Envs:
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     # The default syncs only the startup memory probes: ranks compute every per-step
     # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
+    # MI35x TP ranks also split 1-ULP greedy ties in the draft and target logits, so the
+    # AMD master syncs the greedy accept too
     SGLANG_SPEC_TP_SYNC = EnvStr(
         lambda: (
             "all"
