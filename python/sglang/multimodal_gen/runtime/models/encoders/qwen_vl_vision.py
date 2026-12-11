@@ -131,15 +131,17 @@ def _vision_qkv_backend(
     prefix: str,
     model_name: str,
 ) -> str | VisionAttentionBackend:
+    dtype = torch.get_default_dtype()
     if (
         full_attention
+        and dtype in (torch.float16, torch.bfloat16)
         and current_platform.is_hopper()
         and not _attn_backend_requested()
     ):
         # H200: FA3 is 1.2-1.9x faster on whole images of 2352-23808 tokens (6 us slower
         # at 784); FA2 varlen is 1.5-1.8x faster on Qwen2.5-VL windows, which stay below.
         return "fa3"
-    backend = get_attn_backend(head_dim, torch.get_default_dtype())
+    backend = get_attn_backend(head_dim, dtype)
     if backend.supports_packed_varlen():
         return _PackedVarlenAttention(
             backend.get_impl_cls()(

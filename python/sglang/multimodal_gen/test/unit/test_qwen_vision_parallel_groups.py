@@ -171,7 +171,10 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
         with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
             sdpa = get_attn_backend(4, torch.float32)
         chosen = {}
-        with patch.object(qwen_vl_vision, "get_attn_backend", return_value=sdpa):
+        with (
+            patch.object(qwen_vl_vision, "get_attn_backend", return_value=sdpa),
+            patch.object(torch, "get_default_dtype", return_value=torch.bfloat16),
+        ):
             for hopper in (True, False):
                 with patch.object(
                     qwen_vl_vision.current_platform, "is_hopper", return_value=hopper
@@ -189,10 +192,19 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                         chosen[hopper, "forced"] = qwen_vl_vision._vision_qkv_backend(
                             full_attention=True, **kwargs
                         )
+                    with patch.object(
+                        torch, "get_default_dtype", return_value=torch.float32
+                    ):
+                        chosen[hopper, "fp32"] = qwen_vl_vision._vision_qkv_backend(
+                            full_attention=True, **kwargs
+                        )
         self.assertEqual(chosen[True, True], "fa3")
         for key in ((True, False), (False, True), (False, False)):
             self.assertIsInstance(chosen[key], qwen_vl_vision._PackedVarlenAttention)
         for hopper in (True, False):
+            self.assertIsInstance(
+                chosen[hopper, "fp32"], qwen_vl_vision._PackedVarlenAttention
+            )
             self.assertIsInstance(
                 chosen[hopper, "forced"], qwen_vl_vision._PackedVarlenAttention
             )
