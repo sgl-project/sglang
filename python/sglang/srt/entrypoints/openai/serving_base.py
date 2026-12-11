@@ -215,6 +215,32 @@ class OpenAIServingBase(ABC):
         )
         return ORJSONResponse(content=error.model_dump(), status_code=status_code)
 
+    def _error_response_from_first_chunk(
+        self, first_chunk: str
+    ) -> Optional[ORJSONResponse]:
+        """Turn an error event in the first SSE chunk into a plain HTTP error.
+
+        A request can be aborted before producing any token (e.g. rejected by
+        ``--max-queued-requests`` or ``SGLANG_REQ_WAITING_TIMEOUT``). The stream
+        generator reports this as an SSE error event, which would otherwise be
+        sent with HTTP 200. Since the response headers have not been sent yet,
+        return the real status code so clients and load balancers can retry.
+        """
+        if not first_chunk.startswith('data: {"error"'):
+            return None
+        try:
+            error = json.loads(first_chunk[len("data: ") :])["error"]
+            status_code = int(error["code"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        if not 400 <= status_code < 600:
+            return None
+        return self.create_error_response(
+            message=error.get("message", ""),
+            err_type=error.get("type", "BadRequestError"),
+            status_code=status_code,
+        )
+
     def create_streaming_error_response(
         self,
         message: str,
