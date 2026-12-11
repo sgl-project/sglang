@@ -25,8 +25,6 @@ def norm_silu_conv(x, norm, conv, cond=None):
         and isinstance(norm, TemporalIsolatedGroupNorm)
         and x.is_cuda
         and torch.version.hip is None
-        # TODO(#50713): Enable MUSA once fused SiLU + padding matches PyTorch
-        # elementwise for FP16, BF16, and FP32.
         and not (hasattr(torch.version, "musa") and torch.version.musa is not None)
         and not torch.is_grad_enabled()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)

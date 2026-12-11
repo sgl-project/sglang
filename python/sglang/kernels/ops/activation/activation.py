@@ -17,20 +17,20 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
     from sglang.srt.hardware_backend.musa.kernels.activation import (
-        _TorchActivationModule,
+        TorchActivationModule,
     )
 
 
 @cache_once
 def activation_module(
     dtype: torch.dtype, *, fast_math: bool
-) -> Module | _TorchActivationModule:
+) -> Module | TorchActivationModule:
     if is_musa():
         from sglang.srt.hardware_backend.musa.kernels.activation import (
-            _TorchActivationModule,
+            TorchActivationModule,
         )
 
-        return _TorchActivationModule(dtype, fast_math=fast_math)
+        return TorchActivationModule(dtype, fast_math=fast_math)
     args = make_cpp_args(dtype, is_arch_support_pdl(), fast_math)
     return load_jit(
         "activation",

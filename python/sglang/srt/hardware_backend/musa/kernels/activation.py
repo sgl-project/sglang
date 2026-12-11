@@ -1,7 +1,7 @@
 import torch
 
 
-class _TorchActivationModule:
+class TorchActivationModule:
     def __init__(self, dtype: torch.dtype, *, fast_math: bool):
         self.dtype = dtype
         self.fast_math = fast_math
