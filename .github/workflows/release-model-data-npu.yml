@@ -112,6 +112,7 @@ jobs:
       router_size: 1
       prefill_decode_deployment: 'separation'
       run_test_timeout_minutes: 2160
+      job_timeout_minutes: 2220
       # workflow_dispatch defaults the image; pull_request runs have no inputs,
       # so fall back to the a3 image here as well.
       image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B064' }}

@@ -95,6 +95,11 @@ on:
         type: number
         default: 300
         description: "Wall-clock budget of the Run test step. A full DeepSWE sweep needs many hours; keep the default for single-case runs."
+      job_timeout_minutes:
+        required: false
+        type: number
+        default: 360
+        description: "Wall-clock budget of the whole e2e job; keep it above run_test_timeout_minutes so teardown still runs."
 
 concurrency:
   group: ascend-nightly-multi-node-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.test_config_name }}
@@ -105,7 +110,7 @@ jobs:
     name: ${{ inputs.test_config_name }}
     runs-on: ${{ inputs.runner }}
     # Outlive the Run test step so teardown and artifact collection still run.
-    timeout-minutes: ${{ inputs.run_test_timeout_minutes + 60 }}
+    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/sglang:main-x86
       env:
