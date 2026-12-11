@@ -69,8 +69,42 @@ CALL = (
     '<parameter=tags>\n["a", "b"]\n</parameter>\n'
     "</function>\n</tool_call>"
 )
-EXPECTED = {"title": "Home", "where": {"x": 1.5, "y": 2}, "count": 7, "tags": ["a", "b"]}
+EXPECTED = {
+    "title": "Home",
+    "where": {"x": 1.5, "y": 2},
+    "count": 7,
+    "tags": ["a", "b"],
+}
 PARSERS = ("qwen3_coder", "step3p5", "step5", "nanbeige", "granite_toolcall_parser")
+
+# Same param shapes as TOOLS, but typed inline instead of through ``$ref``, to
+# check the fix does not disturb plain (non-``$ref``) schema type inference.
+PLAIN_TOOLS = [
+    Tool(
+        type="function",
+        function=Function(
+            name="place",
+            strict=True,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "where": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                        },
+                        "required": ["x", "y"],
+                    },
+                    "count": {"type": "integer"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["title", "where", "count", "tags"],
+            },
+        ),
+    )
+]
 
 
 class TestRefTypedParametersMatchTheGrammar(unittest.TestCase):
@@ -104,6 +138,14 @@ class TestRefTypedParametersMatchTheGrammar(unittest.TestCase):
                     _, calls = parser.parse_stream_chunk(line)
                     arguments += "".join(c.parameters or "" for c in calls)
                 self.assertEqual(json.loads(arguments), EXPECTED)
+
+    def test_plain_parameters_are_still_converted_correctly(self):
+        for parser_name in PARSERS:
+            with self.subTest(parser=parser_name):
+                parser = FunctionCallParser(PLAIN_TOOLS, parser_name, tool_choice=NAMED)
+                _, calls = parser.parse_non_stream(CALL)
+                self.assertEqual([c.name for c in calls], ["place"])
+                self.assertEqual(json.loads(calls[0].parameters), EXPECTED)
 
 
 if __name__ == "__main__":
