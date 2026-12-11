@@ -75,6 +75,16 @@ def handle_pd_role_switch(
             old_role=old_role,
             new_role=new_role,
         )
+    # A failed request may have left the live queues while its destination
+    # pages are still held for a remote write to drain.
+    if (
+        scheduler.disaggregation_mode == DisaggregationMode.DECODE
+        and scheduler.disagg_decode_transfer_queue.has_pending_deferred_releases()
+    ):
+        return _fail(
+            "instance is not idle; decode KV releases are still pending",
+            safe_to_restore=True,
+        )
     if not scheduler.is_fully_idle():
         return _fail(
             "instance is not idle; drain all requests before switching",

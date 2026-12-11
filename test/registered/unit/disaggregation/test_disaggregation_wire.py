@@ -44,6 +44,7 @@ from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
     MooncakeKVManager,
+    MooncakeKVReceiver,
     PeerBuffers,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
@@ -400,8 +401,11 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.transport = MooncakeTransport(engine=Mock())
         manager._peers = {}
 
-        def register(dst_item_len):
+        manager.engine = Mock()
+
+        def register(dst_item_len, refresh=False):
             info = SimpleNamespace(
+                refresh_rkeys=refresh,
                 mooncake_session_id="decode",
                 dst_kv_ptrs=[],
                 staging_base_ptr=0,
@@ -429,6 +433,17 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertFalse(manager.state_strides_validated)
         self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
         self.assertIs(manager.decode_kv_args_table["decode"], bad)
+        manager.engine.refresh_peer_registration.assert_not_called()
+        manager.engine.refresh_peer_registration.side_effect = RuntimeError(
+            "unavailable"
+        )
+        _, rejection = register(32, refresh=True)
+        self.assertIn("unavailable", rejection)
+        self.assertEqual(manager.state_layout_rejections["decode"], rejection)
+        manager.engine.refresh_peer_registration.side_effect = None
+        _, rejection = register(32, refresh=True)
+        self.assertIsNone(rejection)
+        self.assertFalse(manager.state_layout_rejections)
 
     def test_mooncake_dflash_tp_mismatch_allows_dcp_collapsed_mla_draft(self):
         for collapsed in (False, True):
@@ -601,6 +616,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.transport = MooncakeTransport(engine=Mock())
                 manager._peers = {}
                 info = SimpleNamespace(
+                    refresh_rkeys=False,
                     mooncake_session_id="decode",
                     dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
                     dst_state_data_ptrs=[],
@@ -683,6 +699,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.transport = MooncakeTransport(engine=Mock())
                 manager._peers = {}
                 info = SimpleNamespace(
+                    refresh_rkeys=False,
                     mooncake_session_id="decode",
                     dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
                     dst_state_data_ptrs=[],
@@ -2628,12 +2645,21 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         return manager
 
     def test_registration_carries_draft_entry_count(self):
-        msg = self._manager(2).build_receiver_registration_message()
+        manager = self._manager(2)
+        msg = manager.build_receiver_registration_message()
 
         info = mooncake_legacy.parse_register(msg)
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+        self.assertEqual(msg[24], b"0")
+        self.assertFalse(info.refresh_rkeys)
+        self.assertFalse(mooncake_legacy.parse_register(msg[:24]).refresh_rkeys)
+        self.assertFalse(mooncake_legacy.parse_register(msg + [b"1"]).refresh_rkeys)
+        manager._refresh_rkeys = True
+        rebuilt = manager.build_receiver_registration_message()
+        self.assertEqual(rebuilt[24], b"1")
+        self.assertTrue(mooncake_legacy.parse_register(rebuilt).refresh_rkeys)
 
 
 def _wire_type_name(kind):
@@ -2731,6 +2757,30 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 self.assertEqual(info.dst_state_data_ptrs, [[0x4000, 0x5000]])
                 self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
                 self.assertEqual(info.staging is not None, staging)
+
+    def test_v2_registration_carries_rkey_refresh(self):
+        manager = self._manager()
+        version = WireVersion(header_ver=1, transport_ver=2)
+        for refresh in (False, True):
+            manager._refresh_rkeys = refresh
+            frames = manager.build_registration_frames(version=version)
+            info = manager._parse_prefill_inbound(frames)
+            self.assertIs(info.refresh_rkeys, refresh)
+            self.assertEqual(
+                manager.peer_wire_version(info.endpoint, info.dst_port), version
+            )
+
+    def test_rebuilt_decode_rejects_tv1_registration(self):
+        manager = self._manager()
+        manager._refresh_rkeys = True
+        manager.record_failure = Mock()
+        manager.update_status = Mock()
+        receiver = object.__new__(MooncakeKVReceiver)
+        receiver.kv_mgr = manager
+        receiver.prefill_info = SimpleNamespace(header_ver=1, transport_ver=1)
+        receiver.bootstrap_room = 7
+        self.assertFalse(receiver._register_kv_args())
+        manager.update_status.assert_called_once_with(7, KVPoll.Failed)
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()
