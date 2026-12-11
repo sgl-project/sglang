@@ -4142,9 +4142,13 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay needs kv_source_layer_ids"
             )
             last_source = max(config.kv_source_layer_ids)
-            self.tail_writes_source_kv = True
+            self.tail_writes_source_kv = (
+                self.start_layer <= last_source < self.end_layer
+            )
             self.late_layer_start = (
-                last_source if self.tail_writes_source_kv else last_source + 1
+                max(last_source, self.start_layer)
+                if self.end_layer > last_source
+                else None
             )
             if self.tail_writes_source_kv:
                 assert self.layers[last_source].engram is None, (
@@ -4165,7 +4169,7 @@ class DeepseekV4Model(nn.Module):
                 0,
                 1,
             }, f"late layers must not compress on their own, got ratios {late_ratios}"
-            assert getattr(config, "num_hash_layers", 0) <= self.late_layer_start, (
+            assert getattr(config, "num_hash_layers", 0) <= last_source, (
                 "decoder SWA bounded replay needs hash routing before the late layers"
             )
         # Only vision routing reads token IDs in the late layers.
@@ -4763,7 +4767,12 @@ class DeepseekV4Model(nn.Module):
             else torch.empty(0, dtype=torch.int64, device=req_to_token.device)
         )
 
-    def _export_pp_state(self, tensors: dict, forward_batch: ForwardBatch) -> None:
+    def _export_pp_state(
+        self,
+        tensors: dict,
+        forward_batch: ForwardBatch,
+        tail: Optional[LateLayerTail] = None,
+    ) -> None:
         next_layer = self.end_layer
         ratio = self.config.compress_ratios[next_layer]
         if ratio not in (1, 2):
@@ -4784,7 +4793,12 @@ class DeepseekV4Model(nn.Module):
                     ).items()
                 }
             )
-        metadata = get_attn_backend().forward_metadata
+        backend = get_attn_backend()
+        if tail is not None:
+            tensors["pp_late_layer_tail"] = True
+            metadata = backend.tail_forward_metadata
+        else:
+            metadata = backend.forward_metadata
         if next_layer not in self.config.index_source_layer_ids:
             raw = metadata.core_metadata.sparse_raw_indices(ratio)
             if raw is not None:
@@ -4816,7 +4830,12 @@ class DeepseekV4Model(nn.Module):
                     if name.startswith("pp_source_") and name != "pp_source_layer"
                 },
             )
-        metadata = get_attn_backend().forward_metadata
+        backend = get_attn_backend()
+        metadata = (
+            backend.tail_forward_metadata
+            if tensors.get("pp_late_layer_tail", False)
+            else backend.forward_metadata
+        )
         core = metadata.core_metadata
         for ratio in (1, 2):
             raw = tensors.get(f"pp_raw_indices_{ratio}")
@@ -4831,7 +4850,11 @@ class DeepseekV4Model(nn.Module):
         blocks = tensors.get("pp_candidate_blocks")
         if blocks is None:
             return
-        rows_per_request = list(forward_batch.extend_seq_lens_cpu)
+        rows_per_request = list(
+            metadata.late_layer_tail.extend_seq_lens_cpu
+            if tensors.get("pp_late_layer_tail", False)
+            else forward_batch.extend_seq_lens_cpu
+        )
         if "pp_candidate_dtype" in tensors:
             from sglang.srt.layers.attention.dsv4.metadata import (
                 expand_index_page_table,
@@ -5066,8 +5089,16 @@ class DeepseekV4Model(nn.Module):
             tensors = {"hidden_states": hidden_states.flatten(1)}
             if last_pre is not None:
                 tensors["prev_pre"] = last_pre
+            if tail is not None:
+                # Preserve PP's full-extend activation layout. The next rank
+                # selects the same tail rows from its locally built metadata.
+                for name in ("hidden_states", "prev_pre"):
+                    if name in tensors:
+                        tensors[name] = _scatter_tail_rows(
+                            tail, tensors[name], input_ids.shape[0], zero=True
+                        )
             if self.config.model_type == "deepseek_v41":
-                self._export_pp_state(tensors, forward_batch)
+                self._export_pp_state(tensors, forward_batch, tail)
             return PPProxyTensors(tensors)
 
         pre_hc_head = hidden_states.flatten(1)

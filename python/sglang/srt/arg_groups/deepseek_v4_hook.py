@@ -339,9 +339,8 @@ def validate_deepseek_v41_pp(cfg) -> None:
         ("DP attention", attn_dp_enabled_of(cfg)),
         ("speculative decoding", cfg.speculative_algorithm is not None),
         (
-            "bounded SWA replay",
-            cfg.enable_encoder_swa_bounded_replay
-            or cfg.enable_decoder_swa_bounded_replay,
+            "encoder bounded SWA replay",
+            cfg.enable_encoder_swa_bounded_replay,
         ),
         ("prefix caching", not cfg.disable_radix_cache),
         (
@@ -498,7 +497,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             ),
         ),
     )
-    incompatible += (("pipeline parallelism", cfg.pp_size > 1),)
     if cfg.enable_decoder_swa_bounded_replay:
         for feature, unsupported in incompatible:
             if unsupported:
