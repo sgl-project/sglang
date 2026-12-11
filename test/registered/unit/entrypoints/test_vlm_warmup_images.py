@@ -2,11 +2,17 @@
 
 import base64
 import io
+import logging
+import re
 import sys
+from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jinja2
 import pytest
+import requests
 from PIL import Image
 
 from sglang.srt.entrypoints import http_server
@@ -66,36 +72,19 @@ def test_a_data_parallel_encoder_is_warmed_with_one_image_per_rank(
     "architecture",
     ["Qwen3VLForConditionalGeneration", "KimiK3ForConditionalGeneration"],
 )
-def test_warmup_images_are_distinct_at_the_model_warmup_size(architecture):
-    """The encoder encodes identical images once, on one rank."""
-    model_info = {"architectures": [architecture]}
-    urls = http_server._vlm_warmup_image_urls(model_info, image_count=4)
-
-    base = http_server._get_vlm_warmup_image_base64(model_info)
-    assert urls[0] == _PREFIX + base
-    images = [_image(url) for url in urls]
-    assert {image.size for image in images} == {images[0].size}
-    assert len({image.tobytes() for image in images}) == 4
-
-
-@pytest.mark.parametrize(
-    "image_count, status_codes, expected",
-    [
-        # Too long for the context, or more images than the model's mode takes.
-        (4, [200, 400], True),
-        # The one-image warmup fails the startup as before.
-        (1, [400], False),
-        (4, [500], False),
-    ],
-)
-def test_only_a_rejected_multi_image_warmup_is_retried_with_one_image(
-    image_count, status_codes, expected
+def test_coverage_images_are_new_and_distinct_at_the_startup_warmup_size(
+    architecture,
 ):
-    """A server that accepts the one-image warmup must start."""
-    vlm_warmup = {"image_data": ["data:image/png;base64,"] * image_count}
-    assert (
-        http_server._narrows_rejected_vlm_warmup(vlm_warmup, status_codes) is expected
-    )
+    """The prefix cache serves an image the startup warmup sent, and identical
+    images are encoded once: either leaves an encoder rank cold."""
+    model_info = {"architectures": [architecture]}
+    (startup_url,) = http_server._vlm_startup_warmup_image_urls(model_info)
+    urls = http_server._vlm_coverage_warmup_image_urls(model_info, image_count=4)
+
+    assert startup_url == _PREFIX + http_server._get_vlm_warmup_image_base64(model_info)
+    images = [_image(url) for url in [startup_url, *urls]]
+    assert {image.size for image in images} == {images[0].size}
+    assert len({image.tobytes() for image in images}) == 5
 
 
 @pytest.mark.parametrize(
@@ -120,6 +109,155 @@ def test_vlm_warmup_is_pinned_to_every_dp_replica_but_not_to_attention_dp_ranks(
         ),
     ):
         assert http_server._vlm_warmup_dp_ranks() == expected
+
+
+class _ServingChat:
+    max_images = None
+
+    def __init__(self, tokenizer_manager, template_manager):
+        pass
+
+    def _convert_to_internal_request(self, request):
+        images = [part for part in request.messages[0].content if part.type != "text"]
+        if self.max_images is not None and len(images) > self.max_images:
+            raise jinja2.TemplateError("This model takes one image per message.")
+        return SimpleNamespace(text="<image>Describe the image.", input_ids=None), None
+
+
+class _OneImageServingChat(_ServingChat):
+    max_images = 1
+
+
+def _coverage_patches(
+    stack,
+    *,
+    attn_tp_size,
+    image_limit,
+    num_dp_ranks,
+    post,
+    serving_chat_class=_ServingChat,
+):
+    for name, value in {
+        "_global_state": SimpleNamespace(
+            scheduler_info={"mm_encoder_data_parallel": True},
+            tokenizer_manager=SimpleNamespace(
+                serving_chat_class=serving_chat_class, served_model_name="warmup"
+            ),
+            template_manager=None,
+        ),
+        "get_mm": lambda: SimpleNamespace(limit_mm_data_per_request=image_limit),
+        "get_parallel": lambda: SimpleNamespace(
+            attn_tp_size=attn_tp_size, num_dp_ranks=num_dp_ranks, attn_dp_enabled=False
+        ),
+        "get_disagg": lambda: SimpleNamespace(disaggregation_mode="null"),
+        "get_serving": lambda: SimpleNamespace(tokenizer_worker_num=1),
+    }.items():
+        stack.enter_context(patch.object(http_server, name, value))
+    stack.enter_context(patch.object(http_server.requests, "post", post))
+
+
+def _send_coverage_warmup():
+    http_server._send_vlm_coverage_warmup(
+        model_info={"architectures": ["Qwen3VLForConditionalGeneration"]},
+        url="http://127.0.0.1:30000",
+        headers={},
+        ssl_verify=True,
+        timeout=600,
+    )
+
+
+def _queue_full(url, json, **kwargs):
+    return SimpleNamespace(status_code=503, text="The request queue is full.")
+
+
+def _unreachable(url, json, **kwargs):
+    raise requests.exceptions.ConnectionError("Connection refused")
+
+
+@pytest.mark.parametrize(
+    "serving_chat_class, post, failure",
+    [
+        # Two images through a template that takes one: nothing is sent.
+        (_OneImageServingChat, None, "takes one image"),
+        # A full request queue (--max-queued-requests).
+        (_ServingChat, _queue_full, "HTTP 503"),
+        (_ServingChat, _unreachable, "Connection refused"),
+    ],
+)
+def test_a_failed_coverage_warmup_only_warns(serving_chat_class, post, failure, caplog):
+    """Every server that starts with the one-image warmup must start: the warmup of
+    the remaining encoder ranks logs its failure and returns."""
+    with ExitStack() as stack:
+        _coverage_patches(
+            stack,
+            attn_tp_size=2,
+            image_limit=None,
+            num_dp_ranks=1,
+            post=post,
+            serving_chat_class=serving_chat_class,
+        )
+        with caplog.at_level(logging.WARNING, logger=http_server.logger.name):
+            _send_coverage_warmup()
+    assert failure in caplog.text
+
+
+@pytest.mark.parametrize(
+    "attn_tp_size, image_limit, num_dp_ranks, expected",
+    [
+        (2, None, 1, [(None, 2)]),
+        # The one-image warmup already reached the only encoder rank it can use.
+        (2, {"image": 1}, 1, []),
+        (1, None, 1, []),
+        (1, None, 2, [(0, 1), (1, 1)]),
+    ],
+)
+def test_the_coverage_warmup_reaches_only_the_ranks_the_one_image_warmup_missed(
+    attn_tp_size, image_limit, num_dp_ranks, expected
+):
+    """One image per data-parallel encoder rank, on each DP replica."""
+    posted = []
+
+    def post(url, json, **kwargs):
+        posted.append((json.get("routed_dp_rank"), len(json["image_data"])))
+        return SimpleNamespace(status_code=200, text="")
+
+    with ExitStack() as stack:
+        _coverage_patches(
+            stack,
+            attn_tp_size=attn_tp_size,
+            image_limit=image_limit,
+            num_dp_ranks=num_dp_ranks,
+            post=post,
+        )
+        _send_coverage_warmup()
+    assert sorted(posted, key=str) == expected
+
+
+def test_one_tokenizer_worker_sends_the_coverage_warmup(tmp_path):
+    """Each tokenizer worker runs the warmup; a coverage warmup from every one of
+    them could overflow a small request queue."""
+    serving = SimpleNamespace(tokenizer_worker_num=2, port=30000)
+    with (
+        patch.object(http_server, "get_serving", return_value=serving),
+        patch.object(http_server, "get_main_process_id", return_value=123),
+        patch.object(http_server.tempfile, "gettempdir", return_value=str(tmp_path)),
+    ):
+        assert http_server._claims_vlm_coverage_warmup()
+        assert not http_server._claims_vlm_coverage_warmup()
+
+
+def test_every_data_parallel_encoder_model_sets_use_data_parallel():
+    """The warmup reads a model's ``use_data_parallel``: a model that kept the flag
+    under another name was warmed with one image and left its other ranks cold."""
+    models = Path(http_server.__file__).parents[1] / "models"
+    readers = [
+        path
+        for path in sorted(models.glob("*.py"))
+        if "mm_enable_dp_encoder" in path.read_text()
+    ]
+    assert readers
+    switch = re.compile(r"self\.use_data_parallel = get_mm\(\)\.mm_enable_dp_encoder\b")
+    assert [path.name for path in readers if not switch.search(path.read_text())] == []
 
 
 if __name__ == "__main__":
