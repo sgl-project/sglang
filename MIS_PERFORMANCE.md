@@ -1,12 +1,11 @@
 # Faster multi-item scoring on Hopper
 
-`--enable-mis` now selects the faster Gated Delta Network (GDN) prefill path by
-default on compatible Hopper GPUs. No extra opt-in is needed. The automatic
-selection covers the measured configuration: FP16 activations, an FP32
-recurrent-state pool with 16 local value heads, and 128-wide key and value heads.
-Unsupported configurations retain their normal backend; deterministic inference
-and an explicit `--linear-attn-prefill-backend triton` keep the Triton recurrence.
-Full attention, candidate visibility, model weights, and scoring APIs are unchanged.
+`--enable-mis` uses gather-free branch convolution and the fused FP16
+gate/up projection plus SwiGLU on eligible Hopper Qwen3.5-0.8B workloads. The
+default Gated Delta Network (GDN) recurrence remains Triton to preserve
+candidate order. Full attention, candidate visibility, model weights, and
+scoring APIs are unchanged. Other models, shapes and precision modes retain
+their normal implementations.
 
 ## What changed and why it helps
 
@@ -19,33 +18,46 @@ Full attention, candidate visibility, model weights, and scoring APIs are unchan
   only valid tiles and no longer gathers candidate inputs or clones a separate
   convolution cache for each sibling. It preserves the original state-cache
   rounding when reading that query history.
-- **Use the fused Hopper GDN recurrence.** The query writes its recurrent state
-  once. Each candidate reads the shared state by index and skips the final
-  state write, so candidates neither copy the state nor overwrite one another.
+- **Fuse the gate/up projection and SwiGLU.** The Triton kernel applies SwiGLU
+  inside the GEMM epilogue for large unquantized FP16 MIS prefills (at least
+  1,024 rows, with TP=1 and deterministic inference off). It preserves the
+  FP16 rounding boundary before the gate and avoids materializing the
+  intermediate activations.
 
 ## Measured impact
 
-Synthetic Qwen3.5-0.8B scoring replay, FP16, 50 candidates and about 5,100
-tokens per request, three CUDA MPS replicas on one H200, 180 offered req/s.
-These are completed requests per second, not offered load. The baseline ran for
-75 seconds and the two implementation variants ran for 60 seconds each.
+Synthetic Qwen3.5-0.8B scoring replay: FP16, 50 candidates and about 5,100 tokens
+per request, three CUDA MPS replicas on one H200, and 180 offered req/s.
+Throughput counts completed requests. The two 60-second runs used identical
+traffic and MPS settings.
 
-| Variant | Completed req/s | p99 latency |
+| Variant | Completed req/s | p99 |
 |---|---:|---:|
-| Triton baseline | 60.26 | 1.80 s |
-| Gather-free convolution with Triton recurrence | 62.99 (+4.5%) | 1.70 s |
-| Gather-free convolution with Hopper FlashInfer recurrence | 72.15 (+19.7%) | 1.51 s |
+| Original Triton MIS baseline | 60.33 | 1.77 s |
+| Ranking-preserving default | 64.48 (+6.9%) | 1.68 s |
 
-The Triton variant matched the sampled warmup scores bit-for-bit. FlashInfer
-changes floating-point accumulation: the maximum sampled absolute score
-difference was 0.00270. The top candidate and top-10 membership were unchanged
-in the sampled runs, but some lower-ranked candidates moved. Use the explicit
-Triton override when exact score parity matters.
+A separate serving trace confirmed both kernels dispatched: 18 gather-free
+convolutions and 24 fused SwiGLU GEMMs for one 50-candidate request.
 
-An experimental stack reached 78.74 req/s. Its fused MLP, score-row pruning,
-scatter/RMSNorm fusion, and MPS thread cap are not part of this default. The
-published backend changes do not alter the replica count or require an MPS
-tuning change. Neither variant reached the 2x throughput target.
+### Ranking parity
+
+The branch was checked against the original Triton baseline on 128 seeded
+requests in waves of 1, 3 and 5. Ranking compares the full list by descending
+positive-label score, with ties broken by input order. Score closeness counts
+both label scores within `atol=1e-4, rtol=1e-3` of the baseline.
+
+| Variant | Requests with changed order | Scores within tolerance |
+|---|---:|---:|
+| Gather-free convolution | 0 / 128 | 100%, bit-identical |
+| Gather-free convolution + Triton SwiGLU GEMM (default) | 0 / 128 | 100%, bit-identical |
+| Final MLP on score rows only | 47 / 128 | 98.23% |
+| Indexed FlashInfer GDN recurrence | 106 / 128 | 71.67% |
+| 78.74 req/s experimental stack | 110 / 128 | 71.94% |
+
+Final-score-row pruning and the experimental stack are not enabled. The
+indexed FlashInfer recurrence remains available via
+`--linear-attn-prefill-backend flashinfer`, but it is not selected
+automatically for MIS. The runtime does not set an MPS thread cap.
 
 ## QKVZ projection and convolution experiment
 
@@ -77,4 +89,14 @@ CUDA_VISIBLE_DEVICES=0 python test/manual/kernels/gemm/bench_mis_qkvz_conv.py \
 ```
 
 The CPU checks cover empty and short queries, sibling isolation, and ragged
-tile tails. The prototype is not dispatched during serving.
+tile tails. On H200, all 16 batch/tile combinations matched both outputs
+bit-for-bit, but the best fused latency was slower at every batch size:
+
+| Requests | Tokens | cuBLAS + convolution | Best fused |
+|---|---:|---:|---:|
+| 1 | 5,073 | 0.179 ms | 0.336 ms |
+| 2 | 10,343 | 0.360 ms | 0.703 ms |
+| 3 | 15,510 | 0.647 ms | 1.064 ms |
+| 5 | 25,989 | 0.916 ms | 1.807 ms |
+
+The prototype is not dispatched during serving.

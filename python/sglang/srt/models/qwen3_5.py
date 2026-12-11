@@ -1145,6 +1145,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return output
 
 
+def _use_hopper_mis_mlp(config: Qwen3_5TextConfig, is_nextn: bool) -> bool:
+    exec_config = get_exec()
+    return (
+        exec_config.features.enable_mis
+        and not exec_config.deterministic.enable_deterministic_inference
+        and not is_nextn
+        and config.model_type == "qwen3_5_text"
+        and config.hidden_size == 1024
+        and config.intermediate_size == 3584
+        and get_parallel().tp_size == 1
+        and _is_cuda
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
+
+
 class Qwen3_5LinearDecoderLayer(nn.Module):
     """Qwen3.5 Decoder Layer with Linear Attention (GatedDeltaNet)."""
 
@@ -1163,6 +1178,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         self.layer_id = layer_id
+        self._use_hopper_mis_mlp = _use_hopper_mis_mlp(config, is_nextn)
 
         self.linear_attn = Qwen3_5GatedDeltaNet(
             config, layer_id, quant_config, alt_stream, prefix
@@ -1255,6 +1271,13 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                     forward_batch,
                     defer_finalize=ffn_exit.defer_moe_finalize,
                 )
+            elif (
+                self._use_hopper_mis_mlp
+                and type(self.mlp) is Qwen2MoeMLP
+                and forward_batch.is_prefill_only
+                and forward_batch.multi_item_delimiter_indices is not None
+            ):
+                hidden_states = self.mlp(hidden_states, fuse_hopper_mis=True)
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states)
@@ -1303,6 +1326,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
+        self._use_hopper_mis_mlp = _use_hopper_mis_mlp(config, is_nextn)
         self.attn_tp_rank = get_parallel().attn_tp_rank
         self.attn_tp_size = get_parallel().attn_tp_size
         self.refreshes_rope_cos_sin = _refreshes_rope_cos_sin(
@@ -1733,6 +1757,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                     forward_batch,
                     defer_finalize=ffn_exit.defer_moe_finalize,
                 )
+            elif (
+                self._use_hopper_mis_mlp
+                and type(self.mlp) is Qwen2MoeMLP
+                and forward_batch.is_prefill_only
+                and forward_batch.multi_item_delimiter_indices is not None
+            ):
+                hidden_states = self.mlp(hidden_states, fuse_hopper_mis=True)
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states)
