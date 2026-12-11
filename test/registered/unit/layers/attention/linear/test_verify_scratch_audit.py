@@ -38,7 +38,6 @@ def _backend():
             torch.zeros(i + 1, dtype=torch.int32) for i in range(_BS)
         ],
         forward_metadata=SimpleNamespace(
-            # Slots whose bytes sit past the audited units and their guards.
             mamba_cache_indices=torch.tensor([17, 18, 19], dtype=torch.int32)
         ),
     )
@@ -72,33 +71,33 @@ class TestVerifyScratchAudit(CustomTestCase):
 
     def test_a_writer_at_each_requests_unit_passes(self):
         pool, backend = self._audit(_at_units)
-        # The static rows and the audited entries are restored.
+        # The static rows are restored and the audited units poisoned again.
         self.assertTrue((backend.request_units_list[_BS - 1] == -1).all())
         self.assertTrue((backend.verify_scratch_rows_list[_BS - 1] == 0).all())
         for part in audit._scratch_parts(pool):
-            self.assertEqual(int(part.abs().sum()), 0)
+            self.assertFalse(audit._written(part[:, 4:16]).any())
 
     def test_a_writer_that_rolls_its_committed_state_passes(self):
-        """Verify rolls the committed conv window in place; each run starts
-        from the same committed state."""
+        """Verify rolls the committed conv window at its slots in place; the
+        audit gives the requests their own zeroed slots for each run."""
         pool, backend = _pool(), _backend()
         parts = audit._scratch_parts(pool)
         conv = pool.mamba_cache.conv[0]
-        slots = backend.forward_metadata.mamba_cache_indices.long()
+        state_slots = backend.forward_metadata.mamba_cache_indices
 
         def run_once():
             rows = backend.verify_scratch_rows_list[_BS - 1]
+            slots = state_slots.long()
+            self.assertEqual(len(set(slots.tolist())), _BS)
             conv[:, slots] += 1
             for i, unit in enumerate(rows.tolist()):
                 for part in parts:
                     part[:, unit] = conv[:, slots[i]].flatten()[0] + i
 
-        before = conv[:, slots].clone()
         audit.audit_request_scratch(
             [backend], pool, _BS, run_once, pool._arena.sink_bytes
         )
-        # Only the priming run's roll stays, as a warmup step's would.
-        self.assertTrue(torch.equal(conv[:, slots], before + 1))
+        self.assertEqual(state_slots.tolist(), [17, 18, 19])
 
     def test_faulty_writers_fail(self):
         cases = {
