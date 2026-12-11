@@ -146,6 +146,26 @@ def handle_context_parallelism(server_args: Any):
             "Aiter allreduce fusion is not supported with context parallelism"
         )
 
+    # Must run here: the DP and CP widths are final only after DWDP and the
+    # model's prefill-CP overrides.
+    if cfg.dcp_size > 1:
+        attn_tp_size = derive_attn_tp_size(
+            tp_size=cfg.tp_size,
+            attn_cp_size=view.attn_cp_size,
+            attn_dp_size=view.attn_dp_size,
+        )
+        # DCP groups are contiguous dcp_size chunks of the TP group, so one
+        # that does not divide attention TP spans ranks holding other tokens.
+        if attn_tp_size % cfg.dcp_size != 0:
+            raise ValueError(
+                "Decode context parallelism must nest inside one attention-TP "
+                "group: the attention TP size must be evenly divisible by "
+                "--dcp-size / --decode-context-parallel-size, but got "
+                f"attn_tp_size={attn_tp_size} and dcp_size={cfg.dcp_size} "
+                f"(tp_size={cfg.tp_size}, attn_dp_size={view.attn_dp_size}, "
+                f"attn_cp_size={view.attn_cp_size})."
+            )
+
     if cfg.moe_dp_size > 1:
         # The tp_size is the world size, not the real tensor parallel size
         assert cfg.tp_size % cfg.moe_dp_size == 0, (
@@ -228,6 +248,33 @@ def handle_shared_experts_tp(server_args: Any):
             "--shared-experts-tp-size requires an expert-parallel all-to-all "
             "backend (deepep, megamoe, mooncake, ascend_fuseep or mori)."
         )
+
+
+def handle_lm_head_vp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.lm_head_vp_size
+    if size == 1:
+        return
+    if size < 1 or cfg.tp_size % size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must be a positive number that divides "
+            f"the TP size ({cfg.tp_size})."
+        )
+    # GPUs serving one attention DP replica.
+    replica_size = cfg.tp_size // cfg.attn_dp_size
+    if replica_size % size != 0 and size % replica_size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of "
+            f"TP size / attention DP size ({replica_size})."
+        )
+    # TODO(kpham-sgl): Extend VP to other architectures by picking the group in ParallelLMHead.
+    model_arch = (
+        None
+        if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+        else model_config_of(server_args).hf_config.architectures[0]
+    )
+    if model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")
 
 
 _KDA_DWDP_LOAD_FORMATS_REFUSED = (

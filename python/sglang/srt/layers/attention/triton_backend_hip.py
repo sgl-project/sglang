@@ -17,9 +17,9 @@ from sglang.kernels.ops.attention.metadata_hip import (
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.model_config import is_dspark_draft
+from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
-from sglang.srt.runtime_context import get_model
 from sglang.srt.utils import is_gfx95_supported
 
 _DECODE_SPLIT_MIN_TOKENS = 32
@@ -36,11 +36,11 @@ def _windows_every_layer(hf_config) -> bool:
 def is_minimax_m31_dspark_draft(hf_config) -> bool:
     """The DSpark draft of an M3.1 target (NVFP4 or Quark MXFP4); the MXFP8 M3 base
     target shares its arch."""
-    # is_dspark_draft first, so other models never call get_model() here.
+    # is_dspark_draft first, so other models never read the target's method here.
     return (
         is_dspark_draft(hf_config)
         and hf_config.architectures[0] == "DSparkMiniMaxDraftModel"
-        and get_model().quantization in ("minimax_m3_nvfp4", "quark")
+        and target_model_quantization() in ("minimax_m3_nvfp4", "quark")
     )
 
 
@@ -332,6 +332,7 @@ def takes_rel_extend(backend, rel_bias, sinks, layer):
     return (
         rel_bias is not None
         and backend.forward_metadata.custom_mask is None
+        and backend.forward_metadata.block_boundaries is None
         and sinks is None
         and backend.dllm_attention is None
         and layer.k_scale is None
@@ -521,6 +522,7 @@ def takes_draft_block(
         and sinks is None
         and not logits_soft_cap
         and backend.forward_metadata.custom_mask is None
+        and backend.forward_metadata.block_boundaries is None
         and backend.dllm_attention is None
         and layer.k_scale is None
         and sliding_window_size < 0
