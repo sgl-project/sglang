@@ -33,7 +33,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 import msgspec
 import zmq
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import NetworkAddress
@@ -274,7 +274,8 @@ class KVCacheEvent(
     scopes the whole request, including leading text, to its media identities.
     Routers must also honor that scope when estimating reusable prefixes.
 
-    ``EventBatch`` stays a positional array ``[ts, events, attn_dp_rank]``.
+    ``EventBatch`` stays a positional array ``[ts, events, attn_dp_rank]``; a
+    publisher with a snapshot endpoint appends ``publisher_id`` to live batches.
     """
 
 
@@ -406,6 +407,13 @@ class KVEventBatch(EventBatch):
     events: list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
 
 
+class _KVEventBatchWithId(KVEventBatch):
+    """A live batch of a publisher with a snapshot endpoint: the batch, then
+    the publisher id as a fourth element."""
+
+    publisher_id: bytes = b""
+
+
 class EventPublisher(ABC):
     """
     Lightweight publisher for EventBatch batches with
@@ -489,6 +497,9 @@ class KVSnapshotHeader(
     cursor: int
     index: int
     total: int
+    # The id this publisher's live batches carry; a snapshot applies to the
+    # live stream only when the two match.
+    publisher_id: bytes
 
 
 class _SnapshotChunks:
@@ -519,7 +530,7 @@ class _SnapshotChunks:
         pack: msgspec.msgpack.Encoder,
     ) -> None:
         self._pieces = pieces
-        self._fields = fields  # status, cursor
+        self._fields = fields  # status, cursor, publisher_id
         self._ts = ts
         self._rank = rank
         self._pack = pack
@@ -829,7 +840,11 @@ class ZmqEventPublisher(EventPublisher):
         a ``KVSnapshotHeader`` and a ``KVEventBatch`` of stores, parents
         before children. Like a replay it is sent a bounded number of
         messages per publishing step, so a large cache does not stall live
-        publication.
+        publication. With a snapshot endpoint, every live batch carries a
+        fourth element, ``[ts, events, attn_dp_rank, publisher_id]``: 16
+        random bytes fixed for the life of the publisher, also in the
+        snapshot header, so a subscriber can tell a restarted publisher from
+        a gap in the stream.
     buffer_steps:
         Number of past batches to keep for replay.
     hwm:
@@ -862,6 +877,7 @@ class ZmqEventPublisher(EventPublisher):
     _local_snapshot_endpoint: Optional[str] = None
     _shadow: Optional[KVCacheShadow] = None
     _last_seq: int = -1
+    _publisher_id: Optional[bytes] = None
 
     def __init__(
         self,
@@ -906,6 +922,9 @@ class ZmqEventPublisher(EventPublisher):
         # in arrival order.
         self._waiting_snapshots: OrderedDict[bytes, float] = OrderedDict()
         self._last_seq = -1
+        self._publisher_id: Optional[bytes] = (
+            None if snapshot_endpoint is None else os.urandom(16)
+        )
         self._hwm = hwm
         self._socket_setup()
         self._snapshot_socket_setup()
@@ -1152,7 +1171,9 @@ class ZmqEventPublisher(EventPublisher):
                     "the engine restarts"
                 )
                 self._shadow = None
-        return _encode_batch(self._pack, batch.ts, pieces, batch.attn_dp_rank)
+        return _encode_batch(
+            self._pack, batch.ts, pieces, batch.attn_dp_rank, self._publisher_id
+        )
 
     def _service_snapshot(self) -> None:
         """Advance bounded snapshot work without blocking live publication."""
@@ -1248,6 +1269,7 @@ class ZmqEventPublisher(EventPublisher):
             {
                 "status": status,
                 "cursor": cursor,
+                "publisher_id": self._publisher_id,
             },
             time.time(),
             self._dp_rank,
@@ -1415,6 +1437,18 @@ class KVEventsConfig(BaseModel):
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
+    @model_validator(mode="after")
+    def _check_snapshot_format(self) -> "KVEventsConfig":
+        # With a snapshot endpoint every batch carries a publisher id as a
+        # fourth element, which Dynamo's positional decoder rejects.
+        if self.format == "dynamo" and self.snapshot_endpoint is not None:
+            raise ValueError(
+                'snapshot_endpoint cannot be used with "format": "dynamo": '
+                "it adds a publisher id to every batch, which the Dynamo "
+                "decoder rejects"
+            )
+        return self
+
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
         """Parse the CLI value for the event publisher config."""
@@ -1464,12 +1498,22 @@ def _encode_batch(
     ts: float,
     pieces: list[bytes],
     attn_dp_rank: Optional[int],
+    publisher_id: Optional[bytes] = None,
 ) -> bytes:
     """msgpack bytes of a batch whose events are already encoded.
 
     Equal to encoding the ``KVEventBatch`` in one call: each piece goes in as
     a ``msgspec.Raw``. Events are encoded one by one so the same bytes serve
-    the live frame and the snapshot.
+    the live frame and the snapshot. A given ``publisher_id`` follows as a
+    fourth element.
     """
     events: list[Any] = [msgspec.Raw(piece) for piece in pieces]
-    return pack.encode(KVEventBatch(ts=ts, events=events, attn_dp_rank=attn_dp_rank))
+    if publisher_id is None:
+        return pack.encode(
+            KVEventBatch(ts=ts, events=events, attn_dp_rank=attn_dp_rank)
+        )
+    return pack.encode(
+        _KVEventBatchWithId(
+            ts=ts, events=events, attn_dp_rank=attn_dp_rank, publisher_id=publisher_id
+        )
+    )
