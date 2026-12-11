@@ -936,8 +936,9 @@ at::Tensor fused_experts_cpu(
     const int64_t cache_size_per_thread = std::max(
         int64_t(get_cache_blocks<int8_t>(2 * BLOCK_N * K)) * 2 * BLOCK_N * K,
         int64_t(get_cache_blocks<int8_t>(BLOCK_N * N)) * BLOCK_N * N);
-    buffer_size_nbytes += M * topk * 2 * N * 2 + std::max(M * K, M * topk * N) + M * topk * sizeof(float) +
-                          num_threads * cache_size_per_thread;
+    // m_size <= M, so M <= 4 never takes the brgemm path that needs the dequant cache.
+    const int64_t dqB_nbytes = can_use_brgemm<int8_t>(M) ? num_threads * cache_size_per_thread : 0;
+    buffer_size_nbytes += M * topk * 2 * N * 2 + std::max(M * K, M * topk * N) + M * topk * sizeof(float) + dqB_nbytes;
   }
   auto buffer2 = at::empty({buffer_size_nbytes}, hidden_states.options().dtype(at::kChar));
 
