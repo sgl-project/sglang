@@ -37,7 +37,7 @@
 #define CUDA_VERSION 0
 #endif
 #endif
-#elif defined(USE_ROCM)
+#else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
