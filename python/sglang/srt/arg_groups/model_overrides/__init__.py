@@ -46,6 +46,7 @@ from sglang.srt.arg_groups.model_overrides import nemotron35_reranker  # noqa: F
 from sglang.srt.arg_groups.model_overrides import nemotron_decision  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron_h  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron_labs_diffusion  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import olmicro  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import olmo2  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import qwen3_5  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import qwen3_moe  # noqa: F401
