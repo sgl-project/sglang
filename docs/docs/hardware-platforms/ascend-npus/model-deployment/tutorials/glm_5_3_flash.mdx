@@ -104,7 +104,7 @@ For image tags, see [Docker image versions](/docs/hardware-platforms/ascend-npus
 
 IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060"
 NAME=sglang-glm53-flash-a3
-MODEL_DIR=/path/to/model-weights
+MODEL_DIR=/path/to/GLM-5.3-Flash-w8a8
 
 # pull image
 docker pull "$IMAGE"
@@ -138,7 +138,7 @@ docker exec -it "$NAME" bash
 
 IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060"
 NAME=sglang-glm53-flash-950
-MODEL_DIR=/path/to/model-weights
+MODEL_DIR=/path/to/GLM-5.3-Flash-w8a8-mxfp8
 
 # pull image
 docker pull "$IMAGE"
@@ -183,17 +183,19 @@ Replace `MODEL_PATH` with the checkpoint directory inside the container.
 ```shell
 # ============================================================
 # Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
+#   MODEL_PATH: path to the GLM-5.3-Flash-w8a8 checkpoint directory
 # ============================================================
 
-MODEL_PATH=/path/to/model-weights
+MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
 
 export HCCL_BUFFSIZE=1536
-unset ASCEND_LAUNCH_BLOCKING
+export TORCH_TRANSFER_TO_NPU=1
+export TORCHINDUCTOR_NPU_BACKEND=ascendc
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
@@ -218,6 +220,7 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --watchdog-timeout 9000 \
+    --mamba-track-interval 512 \
     --host 127.0.0.1 --port 8810
 ```
 
@@ -230,20 +233,20 @@ Replace `MODEL_PATH` with the checkpoint directory inside the container.
 ```shell
 # ============================================================
 # Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
+#   MODEL_PATH: path to the GLM-5.3-Flash-w8a8-mxfp8 checkpoint directory
 # ============================================================
 
-MODEL_PATH=/path/to/model-weights
+MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8-mxfp8
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
 source /usr/local/memfabric_hybrid/set_env.sh
 
 export ASCEND_USE_FIA=1
-export SGLANG_NPU_PROFILING=0
-unset ASCEND_LAUNCH_BLOCKING
 export HCCL_BUFFSIZE=256
+export TORCH_TRANSFER_TO_NPU=1
+export TORCHINDUCTOR_NPU_BACKEND=ascendc
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
@@ -268,6 +271,7 @@ python3 -m sglang.launch_server \
     --speculative-num-draft-tokens 5 \
     --watchdog-timeout 1200 \
     --cuda-graph-bs-decode 1 8 64 \
+    --mamba-track-interval 512 \
     --host 127.0.0.1 --port 8810
 ```
 
@@ -292,14 +296,14 @@ Run the CPU tuning commands with the required host privileges.
 ```shell
 # ============================================================
 # Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
+#   MODEL_PATH: path to the GLM-5.3-Flash-w8a8 checkpoint directory
 #   PREFILL_IP: prefill node IP address
 #   DECODE_IP: decode node IP address
 #   HCCL_SOCKET_IFNAME: network interface name for HCCL
 #   GLOO_SOCKET_IFNAME: network interface name for Gloo
 # ============================================================
 
-MODEL_PATH=/path/to/model-weights
+MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8
 PREFILL_IP="<your prefill ip>"
 DECODE_IP="<your decode ip>"
 
@@ -311,7 +315,6 @@ export SGLANG_SET_CPU_AFFINITY=1
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
 
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32
@@ -413,22 +416,19 @@ with four steps and five draft tokens. The nodes must be able to communicate ove
 ```shell
 # ============================================================
 # Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
+#   MODEL_PATH: path to the GLM-5.3-Flash-w8a8-mxfp8 checkpoint directory
 #   PREFILL_IP: prefill node IP address
 #   DECODE_IP: decode node IP address
 # ============================================================
 
-MODEL_PATH=/path/to/model-weights
+MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8-mxfp8
 PREFILL_IP="<your prefill ip>"
 DECODE_IP="<your decode ip>"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
 source /usr/local/memfabric_hybrid/set_env.sh
 
 export ASCEND_USE_FIA=1
-export SGLANG_NPU_PROFILING=0
 export HCCL_BUFFSIZE=256
 export ASCEND_MF_STORE_URL="tcp://${PREFILL_IP}:24670"
 export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
@@ -513,48 +513,105 @@ sgl-router \
 
 ## Functional verification
 
-After the service starts, send a prompt to verify inference. For mixed deployment, run the command inside the
-container with `HOST=127.0.0.1` and `PORT=8810`. For PD disaggregation, use the router IP address and `PORT=8000`.
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model:
+
+```shell
+curl http://127.0.0.1:8810/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "GLM-5.3-Flash",
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
+```
+
+Expected result: an HTTP 200 response with the generated text containing "Paris".
+
+<Tip>
+The commands on this page assume `127.0.0.1:8810`, the address of the single-node mixed deployment above. If you started
+the service with a different `--host` or `--port`, replace the address accordingly. For PD disaggregation, send the
+requests to the router host and port 8000 instead.
+</Tip>
+
+The following example sends a text + image request.
+
+<Note>
+The server downloads the image referenced by `image_url` itself when the request arrives, so the machine running the
+service must be able to reach that URL. If it has no internet access, replace the URL with a local image path or any
+URL reachable from the server.
+</Note>
+
+```shell
+curl http://127.0.0.1:8810/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "GLM-5.3-Flash",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "image_url", "image_url": {"url": "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"}},
+          {"type": "text", "text": "Describe this image."}
+        ]
+      }
+    ]
+  }'
+```
+
+Expected result: an HTTP 200 response with a description of the image.
+
+For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
+
+## Accuracy evaluation
+
+A quick accuracy check on GSM8K with `sgl-eval`:
+
+```shell
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:8810/v1 \
+  --num-examples 10 --max-tokens 16384
+```
+
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command
+again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv)
+in the FAQ.
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
+
+## Performance
+
+When serving multimodal input, the benchmark uses the multimodal image dataset:
 
 ```shell
 # ============================================================
 # Before running, update the following variables:
-#   HOST: server or router host address
-#   PORT: 8810 for mixed deployment; 8000 for the router
+#   MODEL_PATH: local path to the model weights (tokenizer source for the benchmark);
+#               on 950PR/DT Series use GLM-5.3-Flash-w8a8-mxfp8
 # ============================================================
 
-HOST=127.0.0.1
-PORT=8810
+MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8
 
-curl "http://${HOST}:${PORT}/generate" \
-    -H "Content-Type: application/json" \
-    -d '{
-        "text": "What is the capital of France?",
-        "sampling_params": {
-            "max_new_tokens": 64,
-            "temperature": 0
-        }
-    }'
+python -m sglang.benchmark.serving \
+    --dataset-name image \
+    --backend sglang-oai-chat \
+    --model "${MODEL_PATH}" \
+    --host 127.0.0.1 \
+    --port 8810 \
+    --image-count 2 \
+    --image-resolution 720p \
+    --random-input-len 128 \
+    --random-output-len 1024 \
+    --max-concurrency 8 \
+    --num-prompts 8
 ```
 
-Check for an HTTP 200 response with the generated answer; the response text should name Paris. Once the server prints
-`The server is fired up and ready to roll!`, it is ready to accept requests.
-For Health Check, Generate, Chat Completions, and port usage examples, see
-[Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
-
-## Accuracy evaluation
-
-For evaluation methods and datasets, see
-[Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
-
-## Performance
-
-For benchmark methods and metric definitions, see
-[Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
-
-For a generated shared-prefix benchmark workload, use approximately 128K input tokens and 1K output tokens.
+For a generated shared-prefix text workload, use approximately 128k input tokens and 1k output tokens.
 For mixed deployment, use the worker host and port 8810. For PD disaggregation, use the router host and port 8000.
-Set both `--model` and `--tokenizer` to the checkpoint path and use `--served-model-name GLM-5.3-Flash`.
+
+For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
 ## Best practices
 
