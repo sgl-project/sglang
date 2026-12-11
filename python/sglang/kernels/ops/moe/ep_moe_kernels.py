@@ -388,6 +388,7 @@ def _silu_and_mul_post_quant_kernel(
     SCALE_UE8M0: tl.constexpr,
     GEMM1_ALPHA: tl.constexpr,
     GEMM1_CLAMP_LIMIT: tl.constexpr,
+    HAS_GEMM1_CLAMP_LIMIT: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -432,6 +433,9 @@ def _silu_and_mul_post_quant_kernel(
             gate_up = gate * tl.sigmoid(gate * GEMM1_ALPHA) * (up + 1)
         else:
             gate = gate / (1 + tl.exp(-gate))
+            if HAS_GEMM1_CLAMP_LIMIT:
+                gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
+                up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
             gate = gate.to(input_ptr.dtype.element_ty)
             gate_up = up * gate
 
@@ -677,10 +681,11 @@ def silu_and_mul_masked_post_quant_fwd(
     quant_group_size: int,
     masked_m: torch.Tensor,
     scale_ue8m0: bool = False,
-    gemm1_alpha: float = 0.0,
-    gemm1_clamp_limit: float = 0.0,
+    gemm1_alpha: Optional[float] = 0.0,
+    gemm1_clamp_limit: Optional[float] = None,
     num_real_tokens: Optional[int] = None,
     topk: Optional[int] = None,
+    post_silu_clamp: bool = False,
 ):
     """Masked (EP-MoE) fused silu_and_mul + per-token-group fp8 quant.
 
@@ -698,6 +703,9 @@ def silu_and_mul_masked_post_quant_fwd(
 
     ``gemm1_alpha > 0`` switches the activation to the gpt-oss swiglu
     ``min(gate, limit) * sigmoid(alpha * gate) * (clamp(up, +-limit) + 1)``.
+    ``post_silu_clamp`` opts plain SiLU into clamping the activated gate
+    and the up projection before multiplication. Explicit nonpositive alpha
+    values retain their existing unclamped SiLU behavior by default.
     """
 
     assert input.is_contiguous()
@@ -713,6 +721,7 @@ def silu_and_mul_masked_post_quant_fwd(
     finfo = torch.finfo(torch.float8_e4m3fn)
     fp8_max = finfo.max
     fp8_min = -fp8_max
+    has_gemm1_clamp_limit = post_silu_clamp and gemm1_clamp_limit is not None
     gemm1_alpha = gemm1_alpha if gemm1_alpha is not None else 0.0
     gemm1_clamp_limit = gemm1_clamp_limit if gemm1_clamp_limit is not None else 0.0
 
@@ -748,6 +757,7 @@ def silu_and_mul_masked_post_quant_fwd(
             BLOCK_N=BLOCK_N,
             GEMM1_ALPHA=gemm1_alpha,
             GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
+            HAS_GEMM1_CLAMP_LIMIT=has_gemm1_clamp_limit,
             E_PADDED=triton.next_power_of_2(E),
             num_warps=1,
         )
@@ -797,6 +807,7 @@ def silu_and_mul_masked_post_quant_fwd(
         SCALE_UE8M0=scale_ue8m0,
         GEMM1_ALPHA=gemm1_alpha,
         GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
+        HAS_GEMM1_CLAMP_LIMIT=has_gemm1_clamp_limit,
     )
     return
 
@@ -1046,6 +1057,7 @@ def _silu_and_mul_post_quant_packed_kernel(
     BLOCK_N: tl.constexpr,  # == 4 * QUANT_GROUP_SIZE (one packed int32 per block)
     GEMM1_ALPHA: tl.constexpr,
     GEMM1_CLAMP_LIMIT: tl.constexpr,
+    HAS_GEMM1_CLAMP_LIMIT: tl.constexpr,
     E_PADDED: tl.constexpr,
 ):
     # Flat work dim rides axis 0 (x): num_real_tokens*topk can exceed the 65535 grid.y/z limit.
@@ -1083,6 +1095,9 @@ def _silu_and_mul_post_quant_packed_kernel(
         gate_up = gate * tl.sigmoid(gate * GEMM1_ALPHA) * (up + 1)
     else:
         gate = gate / (1 + tl.exp(-gate))
+        if HAS_GEMM1_CLAMP_LIMIT:
+            gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
+            up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
         gate = gate.to(input_ptr.dtype.element_ty)
         gate_up = up * gate
 
@@ -1126,6 +1141,7 @@ def _silu_and_mul_kernel(
     size_n,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
+    GEMM1_CLAMP_LIMIT: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -1158,6 +1174,9 @@ def _silu_and_mul_kernel(
             other=0.0,
         ).to(tl.float32)
         gate = gate / (1 + tl.exp(-gate))
+        if GEMM1_CLAMP_LIMIT is not None:
+            gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
+            up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
         gate_up = up * gate
         # Compute SiLU in fp32 for better precision, then cast back to the
         # input dtype.
@@ -1173,6 +1192,7 @@ def silu_and_mul_masked_fwd(
     input: torch.Tensor,
     output: torch.Tensor,
     masked_m: torch.Tensor,
+    gemm1_clamp_limit: Optional[float] = None,
 ):
     """
     input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
@@ -1217,9 +1237,201 @@ def silu_and_mul_masked_fwd(
         size_n,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
+        GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
         num_warps=num_warps,
     )
     return output
+
+
+@triton.jit
+def _relu2_masked_kernel(
+    inp, s0, s1, masked_m, n, BLOCK_N: tl.constexpr, NUM_STAGE: tl.constexpr
+):
+    eid, tid, bid = tl.program_id(2), tl.program_id(1), tl.program_id(0)
+    ntok, step = tl.load(masked_m + eid), tl.num_programs(1)
+    offs = bid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs < n
+    base = inp + eid * tl.cast(s0, tl.int64) + offs
+    s1 = tl.cast(s1, tl.int64)
+    for t in tl.range(tid, ntok, step, num_stages=NUM_STAGE):
+        x = tl.maximum(tl.load(base + t * s1, mask=mask, other=0.0).to(tl.float32), 0.0)
+        tl.store(base + t * s1, (x * x).to(inp.dtype.element_ty), mask=mask)
+
+
+def relu2_masked_fwd_(input: torch.Tensor, masked_m: torch.Tensor) -> torch.Tensor:
+    assert input.is_contiguous() and input.dtype == torch.bfloat16
+    assert input.ndim == 3 and input.shape[0] == masked_m.shape[0]
+    n = input.shape[-1]
+    grid = (triton.cdiv(n, 128), 64 if len(masked_m) < 4 else 32, len(masked_m))
+    _relu2_masked_kernel[grid](
+        input, input.stride(0), input.stride(1), masked_m, n, 128, 4, num_warps=4
+    )
+    return input
+
+
+_FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+@triton.jit
+def _fp8_quant_expert_rows_kernel(
+    inp,
+    s_in0,
+    s_in1,
+    out,
+    s_out0,
+    s_out1,
+    sc_ptr,
+    s_sc0,
+    s_sc1,
+    s_sc2,
+    masked_m,
+    n,
+    fp8_max,
+    GS: tl.constexpr,
+    BN: tl.constexpr,
+    NS: tl.constexpr,
+    UE8M0: tl.constexpr,
+):
+    eid, tid, hb = tl.program_id(2), tl.program_id(1), tl.program_id(0)
+    ntok, step = tl.load(masked_m + eid), tl.num_programs(1)
+    NG: tl.constexpr = BN // GS
+    offs = hb * BN + tl.arange(0, BN)
+    mask = offs < n
+    in_base = inp + eid * tl.cast(s_in0, tl.int64) + offs
+    out_base = out + eid * tl.cast(s_out0, tl.int64) + offs
+    s_in1, s_out1 = tl.cast(s_in1, tl.int64), tl.cast(s_out1, tl.int64)
+    sc_col = hb * (NG // 4 if UE8M0 else NG)
+    sc_base = sc_ptr + eid * tl.cast(s_sc0, tl.int64) + sc_col * s_sc2
+    for t in tl.range(tid, ntok, step, num_stages=NS):
+        r = tl.load(in_base + t * s_in1, mask=mask, other=0.0).to(tl.float32)
+        x = tl.maximum(r, 0.0)
+        x_2d = tl.reshape((x * x).to(tl.bfloat16).to(tl.float32), (NG, GS))
+        amax = tl.maximum(tl.max(tl.abs(x_2d), axis=1), 1e-10)
+        if UE8M0:
+            bits = (amax * tl.div_rn(1.0, fp8_max)).to(tl.int32, bitcast=True)
+            exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        else:
+            b = (tl.div_rn(fp8_max, amax).to(tl.int32, bitcast=True) >> 23) << 23
+            mul = b.to(tl.float32, bitcast=True)
+        q = tl.reshape(
+            tl.clamp(x_2d * tl.reshape(mul, (NG, 1)), -fp8_max, fp8_max), (BN,)
+        )
+        tl.store(out_base + t * s_out1, q.to(out.dtype.element_ty), mask=mask)
+        sc_row = sc_base + t * s_sc1
+        if UE8M0:
+            w = tl.reshape(exp, (NG // 4, 4)) << (tl.arange(0, 4)[None, :] * 8)
+            tl.store(sc_row + tl.arange(0, NG // 4) * s_sc2, tl.sum(w, axis=1))
+        else:
+            tl.store(sc_row + tl.arange(0, NG) * s_sc2, tl.div_rn(1.0, mul))
+
+
+def relu2_masked_post_quant(x, *, masked_m, group_size, scale_tma_aligned, scale_ue8m0):
+    from sglang.kernels.ops.quantization import fp8_kernel as _fk
+
+    assert x.ndim == 3 and x.is_contiguous() and x.shape[2] % group_size == 0
+    ne, m, n = x.shape
+    out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    mk_kw = {"group_size": group_size, "column_major_scales": scale_tma_aligned}
+    mk_kw |= {"scale_tma_aligned": scale_tma_aligned, "scale_ue8m0": scale_ue8m0}
+    out_sc = _fk.create_per_token_group_quant_fp8_output_scale(
+        x_shape=x.shape, device=x.device, **mk_kw
+    )
+    if m == 0 or ne == 0:
+        return out, out_sc
+    gpb = max(1, 512 // group_size)
+    while gpb > 1 and (n // group_size) % gpb:
+        gpb //= 2
+    if scale_ue8m0 and gpb % 4:
+        raise ValueError(f"packed UE8M0 scales need N % {4 * group_size} == 0")
+    bn = group_size * gpb
+    bpe = min(triton.cdiv(m, 8), 1024) if ne == 1 else (64 if ne < 4 else 32)
+    args = (x, *x.stride()[:2], out, *out.stride()[:2], out_sc, *out_sc.stride())
+    kargs = (*args, masked_m, n, _FP8_E4M3_MAX, group_size, bn, 2, scale_ue8m0)
+    grid = (triton.cdiv(n, bn), min(bpe, m), ne)
+    _fp8_quant_expert_rows_kernel[grid](*kargs, num_warps=4)
+    return out, out_sc
+
+
+@triton.jit
+def _expert_rms_norm_inplace_kernel(
+    out, ids, scales, eps, H: tl.constexpr, N_EXP: tl.constexpr, BLOCK_H: tl.constexpr
+):
+    route, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
+    cmask, exp = cols < H, tl.load(ids + route)
+    local = (exp >= 0) & (exp < N_EXP)
+    mask = cmask & local
+    x = tl.load(out + route * H + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+    s = tl.load(scales + exp * H + cols, mask=mask, other=0.0).to(tl.float32)
+    # Rounded to bf16 on store before fp32 route weighting in the next kernel.
+    tl.store(out + route * H + cols, tl.where(local, x * rstd * s, 0.0), mask=cmask)
+
+
+@triton.jit
+def _weighted_route_sum_kernel(
+    inp, weights, out, H: tl.constexpr, TOPK: tl.constexpr, BLOCK_H: tl.constexpr
+):
+    tok, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
+    cmask, acc = cols < H, tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in range(TOPK):
+        r = tok * TOPK + slot
+        v = tl.load(inp + r * H + cols, mask=cmask, other=0.0).to(tl.float32)
+        acc += v * tl.load(weights + r).to(tl.float32)
+    tl.store(out + tok * H + cols, acc, mask=cmask)
+
+
+def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
+    nt, topk, h = eo.shape
+    assert ids.shape == (nt, topk) == rw.shape and sc.ndim == 2 and sc.shape[1] == h
+    assert eo.is_contiguous()
+    out = torch.empty((nt, h), dtype=eo.dtype, device=eo.device)
+    if nt == 0:
+        return out
+    bh = triton.next_power_of_2(h)
+    nw, ids, sc = 16 if bh >= 4096 else 8, ids.contiguous(), sc.contiguous()
+    a1 = (eo, ids, sc, eps, h, sc.shape[0], bh)
+    _expert_rms_norm_inplace_kernel[(nt * topk,)](*a1, num_warps=nw)
+    _weighted_route_sum_kernel[(nt,)](
+        eo, rw.contiguous(), out, h, topk, bh, num_warps=nw
+    )
+    return out
+
+
+@triton.jit
+def _expert_rms_norm_masked_inplace_kernel(
+    o, e, sc, w, sm, eps, cap, H: tl.constexpr, A: tl.constexpr, BH: tl.constexpr
+):
+    tp, tps, exp = tl.program_id(0), tl.num_programs(0), tl.program_id(1)
+    prev = tl.load(e + exp - 1, mask=exp > 0, other=0).to(tl.int32)
+    row0 = tl.cdiv(prev, A) * A
+    ntok = tl.maximum(0, tl.minimum(tl.load(e + exp).to(tl.int32) - row0, cap))
+    row0, sm, cols = row0.to(tl.int64), tl.cast(sm, tl.int64), tl.arange(0, BH)
+    mask, base = cols < H, o + row0 * sm
+    s = tl.load(sc + exp * H + cols, mask=mask, other=0.0).to(tl.float32)
+    for tok in tl.range(tp, ntok, tps):
+        offs = base + tok * sm + cols
+        v = tl.load(offs, mask=mask, other=0.0).to(tl.float32)
+        n = (v * tl.rsqrt(tl.sum(v * v, axis=0) / H + eps) * s).to(tl.bfloat16)
+        rw = tl.load(w + row0 + tok).to(tl.float32)
+        tl.store(offs, n.to(tl.float32) * rw, mask=mask)
+
+
+def expert_rmsnorm_masked_inplace(
+    eo, ee, sc, eps, *, alignment, token_programs, route_weights
+):
+    cap, h, ne, rw = *eo.shape, ee.shape[0], route_weights
+    assert eo.dtype == torch.bfloat16 and eo.is_contiguous()
+    if alignment < 1 or ee.ndim != 1 or not ee.is_contiguous():
+        raise ValueError("expert ends must be contiguous; alignment must be >= 1")
+    assert sc.shape == (ne, h) and sc.dtype == torch.float32 and sc.is_contiguous()
+    assert rw.shape == (cap,) and rw.dtype == torch.float32 and rw.is_contiguous()
+    if cap == 0:
+        return eo
+    bh, nw = triton.next_power_of_2(h), 16 if h > 2048 else 8
+    a2 = (eo, ee, sc, rw, eo.stride(0), eps, cap, h, alignment, bh)
+    _expert_rms_norm_masked_inplace_kernel[(token_programs, ne)](*a2, num_warps=nw)
+    return eo
 
 
 @triton.jit
