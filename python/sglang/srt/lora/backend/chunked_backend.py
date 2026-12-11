@@ -24,6 +24,10 @@ from sglang.srt.lora.utils import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_lora
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import (
+    async_h2d_tensor,
+    is_pin_memory_available,
+)
 
 
 class ChunkedSgmvLoRABackend(BaseLoRABackend):
@@ -47,6 +51,16 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
     ):
         super().__init__(max_loras_per_batch, device)
         self.max_chunk_size = get_lora().max_lora_chunk_size
+        # Safe default when validate_lora_targets is never called.
+        self.has_lm_head_lora = True
+
+    def validate_lora_targets(
+        self,
+        base_model: torch.nn.Module,
+        target_modules: set[str],
+    ) -> None:
+        super().validate_lora_targets(base_model, target_modules)
+        self.has_lm_head_lora = "lm_head" in target_modules
 
     def run_lora_a_embedding(
         self,
@@ -211,10 +225,10 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         """Build per-request cumulative token boundaries on CPU (pinned)."""
         bs = forward_batch.batch_size
         if forward_batch.forward_mode.is_decode():
-            indptr = torch.arange(bs + 1, dtype=torch.int32, pin_memory=True)
+            indptr = torch.arange(bs + 1, dtype=torch.int32)
         else:
             seg_lens = generate_sequence_lengths(forward_batch, device="cpu")
-            indptr = torch.zeros(bs + 1, dtype=torch.int32, pin_memory=True)
+            indptr = torch.zeros(bs + 1, dtype=torch.int32)
             torch.cumsum(seg_lens, dim=0, out=indptr[1:])
         return indptr
 
@@ -294,18 +308,11 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         )
         num_segments = len(seg_weight_indices)
 
-        lora_ranks_tensor = torch.tensor(
-            lora_ranks, dtype=torch.int32, pin_memory=True, device="cpu"
-        )
-        scalings_tensor = torch.tensor(
-            scalings, dtype=torch.float, pin_memory=True, device="cpu"
-        )
-
         bs = forward_batch.batch_size
-        req_wi_tensor = torch.tensor(
-            weight_indices, dtype=torch.int32, pin_memory=True, device="cpu"
-        )
         req_seg_indptr_cpu = self._build_req_seg_indptr(forward_batch)
+        pin = is_pin_memory_available(self.device)
+        eager = not (use_cuda_graph or use_prefill_cuda_graph)
+
         max_num_segments = 0
         has_unused_cuda_graph_segments = False
 
@@ -318,34 +325,42 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
             batch_info.max_len = chunk_size
             max_num_segments = batch_info.weight_indices.shape[0]
             has_unused_cuda_graph_segments = num_segments < max_num_segments
-        elif not use_cuda_graph:
+        elif eager:
+            # Pack all 7 metadata slices into ONE contiguous pinned int32
+            # staging buffer so eager issues 1 async H2D instead of 7.
+            parts = [
+                torch.tensor(lora_ranks, dtype=torch.int32),
+                torch.tensor(scalings, dtype=torch.float).view(torch.int32),
+                seg_weight_indices,
+                seg_indptr,
+                permutation,
+                req_seg_indptr_cpu,
+                torch.tensor(weight_indices, dtype=torch.int32),
+            ]
+            staged = torch.empty(
+                sum(p.numel() for p in parts), dtype=torch.int32, pin_memory=pin
+            )
+            bounds = []
+            offset = 0
+            for part in parts:
+                part = part.reshape(-1)
+                staged[offset : offset + part.numel()].copy_(part)
+                bounds.append((offset, offset + part.numel()))
+                offset += part.numel()
+            dev_staged = async_h2d_tensor(staged, self.device)
             batch_info = LoRABatchInfo(
                 bs=bs,
                 num_segments=num_segments,
                 max_len=chunk_size,
                 use_cuda_graph=False,
-                seg_indptr=torch.empty(
-                    (num_segments + 1,), dtype=torch.int32, device=self.device
-                ),
-                weight_indices=torch.empty(
-                    (num_segments,), dtype=torch.int32, device=self.device
-                ),
-                lora_ranks=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.int32, device=self.device
-                ),
-                scalings=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.float, device=self.device
-                ),
-                permutation=torch.empty(
-                    (len(permutation),), dtype=torch.int32, device=self.device
-                ),
+                seg_indptr=dev_staged[bounds[3][0] : bounds[3][1]],
+                weight_indices=dev_staged[bounds[2][0] : bounds[2][1]],
+                lora_ranks=dev_staged[bounds[0][0] : bounds[0][1]],
+                scalings=dev_staged[bounds[1][0] : bounds[1][1]].view(torch.float),
+                permutation=dev_staged[bounds[4][0] : bounds[4][1]],
                 seg_lens=None,
-                req_seg_indptr=torch.empty(
-                    (bs + 1,), dtype=torch.int32, device=self.device
-                ),
-                req_weight_indices=torch.empty(
-                    (bs,), dtype=torch.int32, device=self.device
-                ),
+                req_seg_indptr=dev_staged[bounds[5][0] : bounds[5][1]],
+                req_weight_indices=dev_staged[bounds[6][0] : bounds[6][1]],
             )
         else:
             batch_info = self.cuda_graph_batch_info
@@ -355,26 +370,49 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
             max_num_segments = batch_info.weight_indices.shape[0]
             has_unused_cuda_graph_segments = num_segments < max_num_segments
 
-        # Copy to device asynchronously
-        batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
-            lora_ranks_tensor, non_blocking=True
-        )
-        batch_info.scalings[: self.max_loras_per_batch].copy_(
-            scalings_tensor, non_blocking=True
-        )
-        batch_info.weight_indices[:num_segments].copy_(
-            seg_weight_indices, non_blocking=True
-        )
-        if has_unused_cuda_graph_segments:
-            batch_info.weight_indices[num_segments:max_num_segments].zero_()
-        batch_info.seg_indptr[: num_segments + 1].copy_(seg_indptr, non_blocking=True)
-        if has_unused_cuda_graph_segments:
-            batch_info.seg_indptr[num_segments + 1 : max_num_segments + 1].fill_(
-                int(seg_indptr[-1])
+        if not eager:
+            lora_ranks_tensor = torch.tensor(
+                lora_ranks, dtype=torch.int32, pin_memory=pin, device="cpu"
             )
-        batch_info.permutation[: len(permutation)].copy_(permutation, non_blocking=True)
-        batch_info.req_seg_indptr[: bs + 1].copy_(req_seg_indptr_cpu, non_blocking=True)
-        batch_info.req_weight_indices[:bs].copy_(req_wi_tensor, non_blocking=True)
+            scalings_tensor = torch.tensor(
+                scalings, dtype=torch.float, pin_memory=pin, device="cpu"
+            )
+            req_wi_tensor = torch.tensor(
+                weight_indices, dtype=torch.int32, pin_memory=pin, device="cpu"
+            )
+            if pin:
+                seg_weight_indices = seg_weight_indices.pin_memory()
+                seg_indptr = seg_indptr.pin_memory()
+                permutation = permutation.pin_memory()
+                req_seg_indptr_cpu = req_seg_indptr_cpu.pin_memory()
+            # Same-dtype copies from pinned CPU tensors: avoids cross-dtype
+            # int64->int32 GPU temp alloc / implicit sync.
+            batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
+                lora_ranks_tensor, non_blocking=pin
+            )
+            batch_info.scalings[: self.max_loras_per_batch].copy_(
+                scalings_tensor, non_blocking=pin
+            )
+            batch_info.weight_indices[:num_segments].copy_(
+                seg_weight_indices, non_blocking=pin
+            )
+            if has_unused_cuda_graph_segments:
+                batch_info.weight_indices[num_segments:max_num_segments].zero_()
+            batch_info.seg_indptr[: num_segments + 1].copy_(
+                seg_indptr, non_blocking=pin
+            )
+            if has_unused_cuda_graph_segments:
+                batch_info.seg_indptr[num_segments + 1 : max_num_segments + 1].fill_(
+                    int(seg_indptr[-1])
+                )
+            batch_info.permutation[: len(permutation)].copy_(
+                permutation, non_blocking=pin
+            )
+            batch_info.req_seg_indptr[: bs + 1].copy_(
+                req_seg_indptr_cpu, non_blocking=pin
+            )
+            batch_info.req_weight_indices[:bs].copy_(req_wi_tensor, non_blocking=pin)
+
         if use_prefill_cuda_graph:
             # Captured MoE kernels read every request slot; keep the tail empty.
             batch_info.req_seg_indptr[bs + 1 :].fill_(int(req_seg_indptr_cpu[-1]))
@@ -383,9 +421,15 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         batch_info = self._add_moe_lora_info(forward_batch, batch_info)
 
         self.batch_info = batch_info
-        self.lm_head_batch_info, self.lm_head_pass_batch_infos = (
-            self._prepare_lm_head_batch_info(forward_batch, weight_indices, batch_info)
-        )
+        if self.has_lm_head_lora:
+            self.lm_head_batch_info, self.lm_head_pass_batch_infos = (
+                self._prepare_lm_head_batch_info(
+                    forward_batch, weight_indices, batch_info
+                )
+            )
+        else:
+            self.lm_head_batch_info = None
+            self.lm_head_pass_batch_infos = None
 
     def _prepare_lm_head_batch_info(
         self,
@@ -498,13 +542,11 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
             row_weight_indices = torch.repeat_interleave(
                 seq_weight_indices, seg_lens_cpu
             )
-            permutation = torch.empty(
-                (len(row_weight_indices),), dtype=torch.long, pin_memory=True
-            )
+            permutation = torch.empty((len(row_weight_indices),), dtype=torch.long)
             torch.argsort(row_weight_indices, stable=True, out=permutation)
             weights_reordered = row_weight_indices[permutation]
 
-            return permutation, weights_reordered
+            return permutation.to(torch.int32), weights_reordered
 
     def _get_segments_info(self, weights_reordered: torch.Tensor, chunk_size: int):
         """
@@ -559,13 +601,9 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
 
             seg_lens = torch.tensor(seg_lens_list, dtype=torch.int32)
 
-            weight_indices_list = torch.tensor(
-                weight_indices_list, dtype=torch.int32, pin_memory=True
-            )
+            weight_indices_list = torch.tensor(weight_indices_list, dtype=torch.int32)
 
-            seg_indptr = torch.empty(
-                (len(seg_lens) + 1,), dtype=torch.int32, pin_memory=True
-            )
+            seg_indptr = torch.empty((len(seg_lens) + 1,), dtype=torch.int32)
             seg_indptr[0] = 0
             seg_indptr[1:] = torch.cumsum(seg_lens, dim=0)
 

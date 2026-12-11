@@ -450,5 +450,124 @@ def test_expand_row_offset_past_int32():
     assert (out[-1] == 1).all()
 
 
+def test_prepare_lora_batch_zero_sync_and_exact_metadata():
+    """Decode-graph and eager-extend batch prep must issue no CUDA stream syncs
+    and produce exact int32 permutation and segment metadata."""
+
+    class MockForwardBatch:
+        def __init__(self, batch_size, mode, extend_lens=None):
+            self.batch_size = batch_size
+            self.forward_mode = mode
+            self.return_logprob = False
+            if extend_lens is not None:
+                self.extend_num_tokens = sum(extend_lens)
+                self.extend_seq_lens_cpu = extend_lens
+                self.extend_seq_lens = torch.tensor(extend_lens, dtype=torch.int32)
+
+    lora_ranks = [8, 4, 8, 0, 8]
+    scalings = [1.0, 0.5, 0.25, 0.0, 2.0]
+
+    with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
+        dec_backend = ChunkedSgmvLoRABackend(
+            max_loras_per_batch=NUM_LORAS,
+            device=torch.device("cuda"),
+            server_args=server_args,
+        )
+        dec_backend.init_decode_cuda_graph_batch_info(
+            max_bs_in_cuda_graph=BS, num_tokens_per_req=1
+        )
+        dec_backend.validate_lora_targets(None, {"qkv_proj", "o_proj"})
+
+        ext_backend = ChunkedSgmvLoRABackend(
+            max_loras_per_batch=NUM_LORAS,
+            device=torch.device("cuda"),
+            server_args=server_args,
+        )
+        ext_backend.validate_lora_targets(None, {"qkv_proj", "o_proj"})
+
+        dec_wi = [2, 0, 1, 2, 0, 1]
+        ext_wi = [1, 0, 1]
+        ext_lens = [3, 2, 4]
+
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            dec_backend.prepare_lora_batch(
+                forward_batch=MockForwardBatch(len(dec_wi), ForwardMode.DECODE),
+                weight_indices=dec_wi,
+                lora_ranks=lora_ranks,
+                scalings=scalings,
+                use_cuda_graph=True,
+            )
+            ext_backend.prepare_lora_batch(
+                forward_batch=MockForwardBatch(
+                    len(ext_wi), ForwardMode.EXTEND, ext_lens
+                ),
+                weight_indices=ext_wi,
+                lora_ranks=lora_ranks,
+                scalings=scalings,
+                use_cuda_graph=False,
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
+
+        dec_info = dec_backend.batch_info
+        assert dec_info.permutation.dtype == torch.int32
+        assert dec_info.lora_ranks[:NUM_LORAS].cpu().tolist() == lora_ranks
+        torch.testing.assert_close(
+            dec_info.scalings[:NUM_LORAS].cpu(),
+            torch.tensor(scalings, dtype=torch.float),
+        )
+        assert dec_info.permutation[: len(dec_wi)].cpu().tolist() == [1, 4, 2, 5, 0, 3]
+        assert dec_info.weight_indices[:3].cpu().tolist() == [0, 1, 2]
+        assert dec_info.seg_indptr[:4].cpu().tolist() == [0, 2, 4, 6]
+        assert dec_info.req_seg_indptr[: len(dec_wi) + 1].cpu().tolist() == list(
+            range(len(dec_wi) + 1)
+        )
+        assert dec_info.req_weight_indices[: len(dec_wi)].cpu().tolist() == dec_wi
+
+        ext_info = ext_backend.batch_info
+        assert ext_info.permutation.dtype == torch.int32
+        assert ext_info.permutation.cpu().tolist() == [3, 4, 0, 1, 2, 5, 6, 7, 8]
+        assert ext_info.weight_indices.cpu().tolist() == [0, 1]
+        assert ext_info.seg_indptr.cpu().tolist() == [0, 2, 9]
+        assert ext_info.req_seg_indptr.cpu().tolist() == [0, 3, 5, 9]
+        assert ext_info.req_weight_indices.cpu().tolist() == ext_wi
+
+
+def test_validate_lora_targets_gates_lm_head_batch_info():
+    """Skip lm_head batch metadata when no adapter targets lm_head."""
+    with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
+        backend = ChunkedSgmvLoRABackend(
+            max_loras_per_batch=NUM_LORAS,
+            device=torch.device("cuda"),
+            server_args=server_args,
+        )
+        assert backend.has_lm_head_lora is True
+        backend.validate_lora_targets(None, {"qkv_proj"})
+        assert backend.has_lm_head_lora is False
+
+        class MockForwardBatch:
+            batch_size = 2
+            forward_mode = ForwardMode.DECODE
+            return_logprob = True
+
+        with patch.object(backend, "_prepare_lm_head_batch_info") as mock_lm:
+            backend.prepare_lora_batch(
+                forward_batch=MockForwardBatch(),
+                weight_indices=[0, 1],
+                lora_ranks=[8] * NUM_LORAS,
+                scalings=[1.0] * NUM_LORAS,
+                use_cuda_graph=False,
+            )
+            mock_lm.assert_not_called()
+        assert backend.lm_head_batch_info is None
+        assert backend.lm_head_pass_batch_infos is None
+
+        backend.validate_lora_targets(None, {"qkv_proj", "lm_head"})
+        assert backend.has_lm_head_lora is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
