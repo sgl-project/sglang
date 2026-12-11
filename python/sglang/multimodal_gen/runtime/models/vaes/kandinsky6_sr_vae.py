@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.autoencoders.vae import DecoderOutput
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.kandinsky6_sr import (
     Kandinsky6SRVAEArchConfig,
     Kandinsky6SRVAEConfig,
@@ -37,6 +38,12 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     should_run_spatial_shard_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+_K6_CHANNEL_NORM = BitExactFusionGate(
+    "Kandinsky 6 VSR channel norm", per_signature=True
+)
 
 # pixel frames per segment after the extra causal first frame
 _SEGMENT_FRAMES = 16
@@ -68,6 +75,35 @@ class _K6RMSNorm(WanRMS_norm):
     """Wan RMS norm with the reference's unconditional fp32 reduction."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self.channel_first
+            and isinstance(self.bias, (int, float))
+            and self.bias == 0
+        ):
+            from sglang.kernels.ops.diffusion.norm.channel_rmsnorm_preserve_reduction import (
+                can_use_channel_rmsnorm,
+                channel_rmsnorm_preserve_reduction,
+            )
+
+            if can_use_channel_rmsnorm(x, self.gamma):
+                return _K6_CHANNEL_NORM.run(
+                    lambda: channel_rmsnorm_preserve_reduction(
+                        x, self.gamma, self.scale, propagate_nan=True
+                    ),
+                    lambda: self._reference(x),
+                    sig=(x.device, x.dtype),
+                    equal=lambda fused, eager: torch.equal(
+                        fused.view(torch.int16), eager.view(torch.int16)
+                    ),
+                    logger=logger,
+                )
+
+        return self._reference(x)
+
+    def _reference(self, x: torch.Tensor) -> torch.Tensor:
         normed = F.normalize(x.float(), dim=1).to(x.dtype)
         return normed * self.scale * self.gamma + self.bias
 
@@ -224,12 +260,15 @@ class _ResnetBlock3D(nn.Module):
             self.nin_shortcut = _ChunkedConv3d(in_channels, out_channels, kernel_size=1)
 
     def forward(
-        self, x: torch.Tensor, cache: _SegmentCache, zq: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        cache: _SegmentCache,
+        conditioning: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        h = self.norm1(x) if zq is None else self.norm1(x, zq, cache)
+        h = self.norm1(x) if conditioning is None else self.norm1(x, conditioning)
         h = F.silu(h, inplace=True)
         h = self.conv1(h, cache)
-        h = self.norm2(h) if zq is None else self.norm2(h, zq, cache)
+        h = self.norm2(h) if conditioning is None else self.norm2(h, conditioning)
         h = F.silu(h, inplace=True)
         h = self.conv2(h, cache)
         if hasattr(self, "nin_shortcut"):
@@ -252,9 +291,23 @@ def _chunked_interpolate_nearest(
     )
 
 
+def _resize_decoder_condition(
+    zq: torch.Tensor, size: tuple[int, int, int], first: bool
+) -> torch.Tensor:
+    """Resize the current temporal segment's latent for one decoder resolution."""
+    if not first:
+        return _chunked_interpolate_nearest(zq, size)
+    frames, height, width = size
+    # The causal first latent frame maps to exactly one pixel frame.
+    first_frame = _chunked_interpolate_nearest(zq[:, :, :1], (1, height, width))
+    if zq.size(2) == 1:
+        return first_frame
+    remaining = _chunked_interpolate_nearest(zq[:, :, 1:], (frames - 1, height, width))
+    return torch.cat([first_frame, remaining], dim=2)
+
+
 class _SpatialNorm3D(nn.Module):
-    """RMS norm modulated by the latent: ``norm(f) * conv_y(zq) + conv_b(zq)`` with ``zq``
-    nearest-resized to ``f``."""
+    """RMS norm modulated by the segment latent at the current decoder resolution."""
 
     def __init__(self, f_channels: int, zq_channels: int) -> None:
         super().__init__()
@@ -262,24 +315,17 @@ class _SpatialNorm3D(nn.Module):
         self.conv_y = _ChunkedConv3d(zq_channels, f_channels, kernel_size=1)
         self.conv_b = _ChunkedConv3d(zq_channels, f_channels, kernel_size=1)
 
-    def forward(
-        self, f: torch.Tensor, zq: torch.Tensor, cache: _SegmentCache
-    ) -> torch.Tensor:
-        frames, height, width = f.shape[-3:]
-        if cache.first:
-            # The causal first latent frame maps to exactly one pixel frame; the rest cover the
-            # remaining frames.
-            zq_first = _chunked_interpolate_nearest(zq[:, :, :1], (1, height, width))
-            if zq.size(2) > 1:
-                zq_rest = _chunked_interpolate_nearest(
-                    zq[:, :, 1:], (frames - 1, height, width)
-                )
-                zq = torch.cat([zq_first, zq_rest], dim=2)
-            else:
-                zq = zq_first
-        else:
-            zq = _chunked_interpolate_nearest(zq, (frames, height, width))
+    def forward(self, f: torch.Tensor, zq: torch.Tensor) -> torch.Tensor:
         norm_f = self.norm_layer(f)
+        if _can_tile_spatial_modulation(norm_f):
+            from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
+                spatial_affine_,
+            )
+
+            # Consume each projection before allocating the next full-size field.
+            spatial_affine_(norm_f, self.conv_y(zq), add=False)
+            spatial_affine_(norm_f, self.conv_b(zq), add=True)
+            return norm_f
         norm_f.mul_(self.conv_y(zq))
         norm_f.add_(self.conv_b(zq))
         return norm_f
@@ -365,6 +411,25 @@ class _PXSUpsample(nn.Module):
         x = _chunked_interpolate_nearest(x, (frames, height * 2, width * 2))
         x.add_(self.spatial_conv(x))
         return self.linear(x)
+
+
+def _can_tile_spatial_modulation(residual: torch.Tensor) -> bool:
+    if (
+        not residual.is_cuda
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or residual.dtype != torch.bfloat16
+        or residual.shape[0] != 1
+        or not residual.is_contiguous()
+        or residual.numel() == 0
+    ):
+        return False
+    from sglang.kernels.arch import current_arch
+
+    return current_arch().is_sm(10, 0) and (
+        not torch.distributed.is_initialized()
+        or torch.distributed.get_world_size() == 1
+    )
 
 
 def _level_module(**children: nn.Module) -> nn.Module:
@@ -469,13 +534,18 @@ class _Decoder3D(nn.Module):
 
     def forward(self, z: torch.Tensor, cache: _SegmentCache) -> torch.Tensor:
         h = self.conv_in(z, cache)
-        h = self.mid.block_2(self.mid.block_1(h, cache, z), cache, z)
+        conditioning = _resize_decoder_condition(z, h.shape[-3:], cache.first)
+        h = self.mid.block_1(h, cache, conditioning)
+        h = self.mid.block_2(h, cache, conditioning)
         for up in reversed(self.up):
             for block in up.block:
-                h = block(h, cache, z)
+                h = block(h, cache, conditioning)
             if hasattr(up, "upsample"):
+                # Do not retain the previous size while the upsampler allocates its output.
+                del conditioning
                 h = up.upsample(h, cache)
-        return self.conv_out(_silu(self.norm_out(h, z, cache)), cache)
+                conditioning = _resize_decoder_condition(z, h.shape[-3:], cache.first)
+        return self.conv_out(_silu(self.norm_out(h, conditioning)), cache)
 
 
 # constructor fields; resolution and training-only metadata do not affect the architecture

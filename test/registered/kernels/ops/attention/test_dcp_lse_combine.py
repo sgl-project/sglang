@@ -16,7 +16,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-large-amd")
 
 
@@ -254,6 +254,7 @@ class TestLSEBaseByBackend(CustomTestCase):
 
         self.assertTrue(is_mla_dcp_lse_base_on_e("flashmla"))
         self.assertTrue(is_mla_dcp_lse_base_on_e("cutedsl_mla"))
+        self.assertTrue(is_mla_dcp_lse_base_on_e("fa3"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("flashinfer_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("trtllm_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e(None))

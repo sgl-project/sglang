@@ -103,6 +103,16 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 f"{cfg.disaggregation_transfer_backend!r}."
             )
 
+    if cfg.disaggregation_decode_radix_cache_prompt_only and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_radix_cache
+    ):
+        raise ValueError(
+            "--disaggregation-decode-radix-cache-prompt-only requires "
+            "--disaggregation-mode decode and "
+            "--disaggregation-decode-enable-radix-cache"
+        )
+
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
             if cfg.enable_hisparse:
@@ -219,12 +229,14 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
-    if cfg.disaggregation_transfer_backend != "mooncake":
-        unsupported.append("transfer backends other than Mooncake")
+    if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
+        unsupported.append("transfer backends other than Mooncake and NIXL")
     if cfg.attn_cp_size != 1:
         unsupported.append("attention context parallelism")
     if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
         unsupported.append("decode pipeline parallelism")
+    if cfg.disaggregation_transfer_backend == "nixl" and cfg.pp_size != 1:
+        unsupported.append("pipeline parallelism with NIXL")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:

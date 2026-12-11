@@ -1,14 +1,12 @@
 """Finished responses remain scheduler-owned while external work completes."""
 
 from array import array
-from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -16,6 +14,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
@@ -33,7 +32,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 from sglang.test.test_utils import published_topology
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +50,6 @@ def _req(rid, return_logprob=False):
 
 def _scheduler():
     scheduler = object.__new__(Scheduler)
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     empty_request_lists(scheduler)
     scheduler.collect_inflight_reqs = lambda: set()
     scheduler.ipc_channels = Mock()
@@ -191,7 +189,7 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.pause_state = PauseState()
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
-    scheduler.result_queue = deque()
+    scheduler.inflight_steps = InflightSteps()
     scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
     scheduler.enable_hierarchical_cache = False
     scheduler.enable_lmcache = False
@@ -210,7 +208,6 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler = MagicMock()
     scheduler.output_streamer = _scheduler().output_streamer
     scheduler.deferred_responses = DeferredResponses(
-        disaggregation_mode=DisaggregationMode.NULL,
         output_streamer=scheduler.output_streamer,
         request_retirer=leaving_retirer(),
         send_abort=None,
@@ -220,7 +217,6 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler._last_stall_publish_ts = float("inf")
     scheduler.enable_hicache_storage = False
     scheduler.enable_lmcache = False
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.enable_hisparse = True  # skips the pool accounting checks
 
     def poll():

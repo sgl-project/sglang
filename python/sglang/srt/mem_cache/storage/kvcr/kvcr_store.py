@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.storage.kvcr.endpoints import (
     control_address,
     rank_endpoint,
     rank_offset,
+    require_routable_host,
 )
 from sglang.srt.mem_cache.storage.kvcr.hints import (
     fetch_hint,
@@ -49,6 +50,8 @@ from sglang.srt.mem_cache.storage.kvcr.host_layout import (
     resume_boundaries,
     storage_namespace,
 )
+from sglang.srt.mem_cache.storage.kvcr.inventory import KVCRInventory
+from sglang.srt.mem_cache.storage.kvcr.telemetry import IntervalStats, TelemetryLog
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -107,11 +110,14 @@ _EXTRA_CONFIG_KEYS = frozenset(
         "control_host",
         "control_port",
         "enable_remote_hint",
+        "enable_telemetry",
         "extra_backend_tag",
+        "fetch_hinted_trailing",
         "local_dram_bytes",
         "local_dram_pool_pages",
         "nixl_listen_port",
         "operation_timeout_ms",
+        "publish_inventory",
         "share_replicated_kv",
         "startup_timeout_seconds",
     }
@@ -229,9 +235,16 @@ class KVCRStore(HiCacheStorage):
         if unknown:
             logger.warning("KVCR ignores unknown extra-config keys: %s", unknown)
         self._remote_hint = _bool_option(self._extra, "enable_remote_hint")
+        self._fetch_hinted_trailing = _bool_option(
+            self._extra, "fetch_hinted_trailing", default=True
+        )
+        self._enable_telemetry = _bool_option(self._extra, "enable_telemetry")
+        self._telemetry = None
         if self._remote_hint and get_parallel().nnodes > 1:
             # Peers reach shard k at shard 0's advertised host, port + k.
-            raise ValueError("KVCR enable_remote_hint requires --nnodes 1")
+            raise ValueError(
+                "KVCR enable_remote_hint (and publish_inventory) requires --nnodes 1"
+            )
         self._shared = self._share_replicated(storage_config)
         # The controller elects the writer from the config it holds; with CP=1
         # (required to share) KVCR's own config does not renumber it.
@@ -305,6 +318,8 @@ class KVCRStore(HiCacheStorage):
         if type(nixl_base_port) is not int or not 0 < nixl_base_port <= 65535:
             raise ValueError("KVCR nixl_listen_port must be a valid integer port")
         self._nixl_port = nixl_base_port + offset
+        # Telemetry lines name the rank by this port offset.
+        self._rank = offset
         # Both ranges add the same offset to their base; DP replicas up to this
         # one span (dp_rank + 1) strides, so the bases must be that far apart.
         span = (self.config.dp_rank + 1) * dp_stride
@@ -327,6 +342,32 @@ class KVCRStore(HiCacheStorage):
             if self._needs_control()
             else _IDLE_POLL_MAX_SECONDS_WITHOUT_PEERS
         )
+        # Publish this shard's DRAM residency as KV events (ownership "kvcr")
+        # for an external KV state agent, e.g. Dynamo's.
+        self.publishes_kv_events = _bool_option(self._extra, "publish_inventory")
+        if self.publishes_kv_events:
+            if not self._remote_hint or "control_advertise_host" not in self._extra:
+                raise ValueError(
+                    "KVCR publish_inventory requires enable_remote_hint and an "
+                    "explicit control_advertise_host"
+                )
+            # The state agent subscribes to the events on this host.
+            require_routable_host(self._control[0])
+        # Only shards whose events the reducer joins keep an inventory: with
+        # share_replicated_kv that is the writer alone. Every rank still reports
+        # publishes_kv_events, so all take the same sync and drain path.
+        self._inventory = (
+            KVCRInventory()
+            if self.publishes_kv_events and (not self._shared or self._writer)
+            else None
+        )
+        # Each attention TP x CP rank stores its own shard (no PP, no DCP), and a
+        # page is advertised once every shard holds it. Shared replicated pools
+        # live on the first shard alone; the others are its replicas.
+        self.kv_event_shard = self._offset
+        self.kv_event_shard_count = (
+            1 if self._shared else self.config.tp_size * self.config.attn_cp_size
+        )
         # External hints name the source replica's first shard; a rank reads
         # its shared pools from that replica's first shard too.
         self._source_offset = 0 if self._shared else self._offset
@@ -337,6 +378,8 @@ class KVCRStore(HiCacheStorage):
         # The control listener and the NIXL port, held from the attach until
         # KVCR binds them at start (_reserve_ports).
         self._listener = self._nixl_hold = None
+        # Set once advertised; fixed for this backend's (and engine's) lifetime.
+        self._cache_owner_id = None
         self.register_mem_pool_host(mem_pool_host)
 
     def _share_replicated(self, storage_config) -> bool:
@@ -401,11 +444,34 @@ class KVCRStore(HiCacheStorage):
         ):
             return None
         host, port = self._control
-        return {
+        source = {
             "dp_rank": int(self.config.dp_rank),
             "capabilities": ["router_hint"],
             "source_control_endpoint": f"tcp://{host}:{port}",
         }
+        if self.publishes_kv_events:
+            source["capabilities"].append("kvcr_inventory")
+            source["cache_owner_id"] = self._owner_id()
+        return source
+
+    def _owner_id(self) -> str:
+        """Dynamo CacheOwnerId: <ns[:32]>:<ns[32:]>/<16 zeros>/<incarnation>.
+
+        The indexer domain is the 64-hex storage namespace, so engines that
+        can serve each other's pages share it; the cluster field is fixed.
+        KVCR's DRAM is process-local: the incarnation is this process's agent
+        UUID, so a new engine never inherits retained residency.
+        """
+        with self._lock:
+            if self._cache_owner_id is None:
+                if not self._layouts:
+                    raise ValueError("KVCR has no registered physical host pools")
+                namespace = self._namespaces()[1]
+                self._cache_owner_id = (
+                    f"{namespace[:32]}:{namespace[32:]}/{'0' * 16}/"
+                    f"{self._agent_name.rsplit('-', 1)[-1]}"
+                )
+            return self._cache_owner_id
 
     def register_mem_pool_host(self, mem_pool_host):
         self.mem_pool_host = mem_pool_host
@@ -426,9 +492,19 @@ class KVCRStore(HiCacheStorage):
                 raise ValueError(
                     "KVCR host pools must be registered before the first IO"
                 )
+            if self._cache_owner_id is not None:
+                # The advertised owner names the namespace of these pools.
+                raise ValueError("KVCR host pools must be registered before discovery")
             layout = describe_pool(name, host_pool)
             if name in _MHA_DRAFT_POOLS and isinstance(host_pool, MHATokenToKVPoolHost):
                 # Its heads are this rank's (should_backup writes it everywhere).
+                if self._shared and self.publishes_kv_events:
+                    # Only the writer's residency is published, which says
+                    # nothing of the other ranks' own draft pages.
+                    raise ValueError(
+                        "KVCR share_replicated_kv with publish_inventory does "
+                        f"not support an MHA {name} pool yet"
+                    )
                 self._rank_local_pools.add(name)
             if self._pools_attached:
                 # A late sidecar shrinks every pool's share: fail its
@@ -571,6 +647,12 @@ class KVCRStore(HiCacheStorage):
         self._warn_unmatched_pool_pages()
         operation_timeout_ms, abandon_timeout_ms = self._timeouts()
         self._namespace, self._shared_namespace = self._namespaces()
+        if self._inventory is not None:
+            # Only the writer's pages are advertised (kv_event_shard_count).
+            self._inventory.configure(
+                self._shared_namespace,
+                [name for name in self._layouts if name not in _TRAILING_POOLS],
+            )
         port = self._control[1]
         layouts, regions, plans = [], [], []
         pool_pages = self._pool_pages()
@@ -637,6 +719,7 @@ class KVCRStore(HiCacheStorage):
                         startup_timeout_seconds=self._extra.get(
                             "startup_timeout_seconds"
                         ),
+                        enable_telemetry=self._enable_telemetry,
                     ),
                     bindings=KVCRBindings(
                         request_pin=self._pinning.request_pin,
@@ -645,6 +728,14 @@ class KVCRStore(HiCacheStorage):
                         framework_control=channel,
                         key_adapter=StorageKeyAdapter(),
                         on_resilience_event=self._resilience_event,
+                        inventory_sink=(
+                            self._record_inventory
+                            if self._inventory is not None
+                            else None
+                        ),
+                        stats_factory=(
+                            IntervalStats if self._enable_telemetry else None
+                        ),
                     ),
                     backend_configs=KVCRBackendConfigs(
                         framework_regions=regions,
@@ -669,6 +760,8 @@ class KVCRStore(HiCacheStorage):
                 os._exit(1)
             self._maps = mappings
             resources.pop_all()
+        if self._enable_telemetry:
+            self._telemetry = TelemetryLog(self._rank)
         # Peer source operations also need the public main-side poll while this
         # worker is idle. Polling only from a local read/write strands source
         # pin/refusal and lease-release callbacks until another request arrives.
@@ -707,6 +800,8 @@ class KVCRStore(HiCacheStorage):
             # peer, including this replica's other ranks, then misses here.
             # 0.2.0 reports it only as this RuntimeError message (from
             # dangling_ops.check_source_progress); re-check it on a KVCR bump.
+            # With publish_inventory the router keeps hinting this worker's
+            # still-advertised residency, so restart it.
             logger.error("KVCR stopped serving peers until restart: %s", error)
             return
         logger.warning("KVCR resilience event: %s", error)
@@ -836,10 +931,43 @@ class KVCRStore(HiCacheStorage):
             with self._completion:
                 busy = bool(self._drain_completed())
                 self._completion.notify_all()
+                if self._telemetry is not None:
+                    self._telemetry.maybe_log(self._runner)
             wait = (
                 _POLL_INTERVAL_SECONDS if busy else min(wait * 2, self._idle_poll_max)
             )
             self._stop_poll.wait(wait)
+
+    def _record_inventory(self, event):
+        # KVCR calls its sink from deposit/deliver/poll_completed, which run
+        # under self._lock. Only its local DRAM tier ("DRAM") is advertised.
+        if event.tier.value == "DRAM":
+            self._inventory.update(event)
+
+    def pending_kv_events(self):
+        # Called every scheduler step. A racy length is fine: events appended
+        # after this read are drained at the next step.
+        return len(self._inventory.events) if self._inventory is not None else 0
+
+    def take_kv_events(self):
+        # Lock-free: storage threads may hold self._lock across native calls,
+        # and this runs on the scheduler thread before a collective gather.
+        return self._inventory.take() if self._inventory is not None else []
+
+    @contextmanager
+    def _inventory_operation(self, extra_info, blocks):
+        """Hold the IO's page identities while it may change residency."""
+        if self._inventory is None:
+            yield
+            return
+        extra = (extra_info.extra_info if extra_info is not None else None) or {}
+        retained = self._inventory.register(
+            extra.get("kv_event_metadata") or {}, blocks
+        )
+        try:
+            yield
+        finally:
+            self._inventory.release(retained)
 
     def _io(self, transfers, *, is_set, extra_info):
         from kvcr.types import MemoryRef
@@ -879,11 +1007,12 @@ class KVCRStore(HiCacheStorage):
             if not blocks:
                 return {name: [True] * len(group) for name, group in groups.items()}
             # _wait releases the condition's recursive lock while sleeping.
-            if is_set:
-                # Writes carry no kv_hints; deposits are always local.
-                result = self._wait(self._runner.deposit(blocks))
-            else:
-                result = self._deliver(blocks, pages, shared, extra_info)
+            with self._inventory_operation(extra_info, blocks):
+                if is_set:
+                    # Writes carry no kv_hints; deposits are always local.
+                    result = self._wait(self._runner.deposit(blocks))
+                else:
+                    result = self._deliver(blocks, pages, shared, extra_info)
         return {
             name: [
                 logical or (key in result and result[key].success)
@@ -958,13 +1087,14 @@ class KVCRStore(HiCacheStorage):
         for transfer in required:
             status = statuses.get(id(transfer))
             trailing = None
-            # FETCHABLE only means a router hint named the logical page; it
-            # does not prove the peer holds this pool's checkpoint. A resume
-            # boundary needs that state, so trailing pools count local hits.
+            # FETCHABLE: a hint named the page, so a peer may hold it. Trailing
+            # pools trust that unless fetch_hinted_trailing is off; a wrong
+            # guess discards the hybrid prefetch, as for a full page.
             accepted = (QueryStatus.HIT, QueryStatus.FETCHABLE)
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 trailing = max(1, len(transfer.keys or []))
-                accepted = (QueryStatus.HIT,)
+                if not self._fetch_hinted_trailing:
+                    accepted = (QueryStatus.HIT,)
             elif transfer.hit_policy != PoolHitPolicy.ALL_PAGES:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             exists = (
@@ -1009,6 +1139,13 @@ class KVCRStore(HiCacheStorage):
             self._poll_thread.join()
         with self._lock:
             if self._runner is not None:
+                if self._telemetry is not None:
+                    # KVCR applies its progress-thread metrics only in
+                    # poll_completed: drain once since the poll thread's last
+                    # drain, then log the last interval.
+                    self._drain_completed()
+                    self._completion.notify_all()
+                    self._telemetry.maybe_log(self._runner, force=True)
                 try:
                     self._runner.close()
                 except Exception:

@@ -31,6 +31,7 @@ from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
     _mla_kv_cache_dtype_checks,
     declare_resolution,
+    max_speculative_num_draft_tokens,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.platform_hook import (
@@ -290,23 +291,69 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
 
+def ssm_state_dtype(server_args: Any) -> str:
+    """The SSM state dtype the model's linear-attention pool is built with:
+    ``--mamba-ssm-dtype``, else ``linear_state_dtype``.
+    """
+    import torch
+
+    from sglang.srt.configs.hybrid_arch import linear_state_dtype
+
+    cfg = resolving_view(server_args)
+    if cfg.mamba_ssm_dtype is not None:
+        return cfg.mamba_ssm_dtype
+    dtype = linear_state_dtype(model_config_of(server_args))
+    return {
+        torch.float32: "float32",
+        torch.bfloat16: "bfloat16",
+        torch.float16: "float16",
+    }[dtype]
+
+
+def _uses_kda_backend(server_args: Any) -> bool:
+    """Whether the model builds ``KDAAttnBackend`` (Kimi-Linear, Bailing KDA,
+    GLM-5-Next), using the same classification as backend construction."""
+    from sglang.srt.configs.hybrid_arch import glm5_next_config, kimi_linear_config
+
+    model_config = model_config_of(server_args)
+    return (
+        kimi_linear_config(model_config) is not None
+        or glm5_next_config(model_config) is not None
+    )
+
+
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
 
+    # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
+    # one; settle it before the defaults and checks below read the dtype.
+    if cfg.enable_linear_replayssm_spec and cfg.mamba_ssm_dtype is None:
+        logger.info(
+            "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
+            "float32 (cached replay uses compensated checkpoint "
+            "projection and materialization)."
+        )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            mamba_ssm_dtype="float32",
+        )
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
+    # ReplaySSM decodes on Triton (or Helion), so no default overrides it.
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
+        and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
-        # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
-        # as a free int64, so it reads the page-major/unified envelope-strided
-        # state correctly — the unified-memory skip is no longer needed (the
-        # page-major gate now allows flashinfer for linear-attn decode).
+        # FlashInfer's recurrent_kda computes slot offsets in 32 bits, which a
+        # unified-memory state view (strided by the whole entry) can overflow.
+        and not (cfg.enable_unified_memory and _uses_kda_backend(server_args))
     ):
         declare_resolution(
             server_args,
@@ -353,14 +400,14 @@ def handle_linear_attn_backend(server_args: Any):
 
     if (
         decode == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-decode-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     verify = cfg.linear_attn_verify_backend
@@ -385,14 +432,14 @@ def handle_linear_attn_backend(server_args: Any):
         )
     if (
         verify == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-verify-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     # SM100+ FlashInfer GDN prefill requires CUDA 13+ (CuTe DSL kernel)
@@ -467,7 +514,9 @@ def handle_linear_attn_backend(server_args: Any):
     # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
-    if cfg.enable_linear_replayssm_spec:
+    if cfg.enable_linear_replayssm_spec and _is_mamba2_ssd_model(server_args):
+        _validate_mamba2_replayssm_spec(cfg, server_args)
+    elif cfg.enable_linear_replayssm_spec:
         if cfg.speculative_eagle_topk not in (None, 1):
             raise ValueError(
                 "--enable-linear-replayssm-spec requires a linear draft chain "
@@ -529,24 +578,106 @@ def handle_linear_attn_backend(server_args: Any):
                 "with incompatible cursor protocols (per-decode-forward vs "
                 "per-verify-commit advance)."
             )
-        if cfg.mamba_ssm_dtype is None:
-            logger.info(
-                "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
-                "float32 (cached replay uses compensated checkpoint "
-                "projection and materialization)."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_linear_attn_backend",
-                mamba_ssm_dtype="float32",
-            )
-        elif cfg.mamba_ssm_dtype != "float32":
+        if cfg.mamba_ssm_dtype != "float32":
             logger.warning(
                 "--enable-linear-replayssm-spec with --mamba-ssm-dtype=%s: the "
                 "compact checkpoint is materialized after each accepted "
                 "verify window; validate long-sequence accuracy and throughput.",
                 cfg.mamba_ssm_dtype,
             )
+
+
+def _is_mamba2_ssd_model(server_args: Any) -> bool:
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+    return isinstance(mamba2_config(model_config_of(server_args)), NemotronHConfig)
+
+
+def _validate_mamba2_replayssm_spec(cfg: Any, server_args: Any) -> None:
+    import torch
+
+    from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+        MAX_DRAFT_TOKENS as MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS,
+    )
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    if cfg.speculative_algorithm is None:
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires --speculative-algorithm."
+        )
+    if cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires a linear draft chain "
+            "(--speculative-eagle-topk in {None, 1}), got "
+            f"{cfg.speculative_eagle_topk!r}."
+        )
+    if not get_platform().is_cuda:
+        raise ValueError("--enable-linear-replayssm-spec for Mamba2 requires CUDA.")
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    model_config = model_config_of(server_args)
+    config = mamba2_config(model_config)
+    conv_dtype = mamba2_state_dtype(config).conv
+    if model_config.dtype != torch.bfloat16 or conv_dtype != torch.bfloat16:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires BF16 activations "
+            f"and conv state, got --dtype {model_config.dtype} and "
+            f"SGLANG_MAMBA_CONV_DTYPE {conv_dtype}."
+        )
+    if getattr(config, "num_nextn_predict_layers", 0) and "mamba" in (
+        config.mtp_layers_block_type or []
+    ):
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support MTP "
+            "draft layers with Mamba mixers yet."
+        )
+    if pp_spec_stable_rows_enabled():
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "SGLANG_ENABLE_PP_SPEC yet."
+        )
+    if cfg.mamba_backend != "flashinfer":
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 runs FlashInfer's "
+            "checkpointing SSU; pass --mamba-backend flashinfer, got "
+            f"{cfg.mamba_backend!r}."
+        )
+    if cfg.enable_mamba_cache_stochastic_rounding:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "--enable-mamba-cache-stochastic-rounding yet."
+        )
+    max_draft_tokens = max_speculative_num_draft_tokens(server_args)
+    if (max_draft_tokens or 0) > MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 supports at most "
+            f"{MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS} draft tokens, got "
+            f"{max_draft_tokens}."
+        )
+    if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires "
+            "SGLANG_RAGGED_VERIFY_MODE=static."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "--enable-unified-memory yet."
+        )
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError(
+            "--enable-linear-replayssm-spec is not supported on a PD prefill server."
+        )
+    if cfg.enable_linear_replayssm:
+        raise ValueError(
+            "--enable-linear-replayssm-spec and --enable-linear-replayssm are "
+            "mutually exclusive."
+        )
 
 
 def handle_multi_item_scoring(server_args: Any):
