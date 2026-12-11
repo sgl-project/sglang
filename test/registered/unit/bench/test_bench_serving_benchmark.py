@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark.datasets.common import DatasetRow
+from sglang.benchmark.datasets.custom import sample_custom_requests
 from sglang.benchmark.serving import benchmark, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -112,6 +113,27 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 use_trace_timestamps=use_trace_timestamps,
             )
         )
+
+
+class TestBenchServingEmptyWorkload(_BenchmarkRunTestCase):
+    def test_rejects_empty_workload_before_sending_requests(self):
+        dataset_path = os.path.join(self.output_dir.name, "dataset.jsonl")
+        with open(dataset_path, "w", encoding="utf-8") as file:
+            json.dump(
+                {"conversations": [{"content": "two words"}, {"content": "two more"}]},
+                file,
+            )
+            file.write("\n")
+        rows = sample_custom_requests(
+            dataset_path, num_requests=1, tokenizer=_Tokenizer(), context_len=3
+        )
+        self.assertEqual(rows, [])
+
+        with self.assertRaisesRegex(ValueError, "No benchmark requests remain"):
+            self._run(rows, backend="vllm-chat")
+
+        self.assertEqual(self.server.arrivals, [])
+        self.assertEqual(self.server.flushes, [])
 
 
 class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
