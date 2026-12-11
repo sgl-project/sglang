@@ -38,7 +38,7 @@ The candidate file must implement `make_forward(original_forward)` returning a c
 ## Safety and limitations
 
 - Opt-in only (`SGLANG_FORWARD_HOT_RELOAD=1`). **Never** expose this as an unauthenticated public HTTP endpoint.
-- Tested baseline and supported scope: one engine, TP-only on the same node, eager prefill, fully idle Scheduler. Ranks agree within their TP group only, so more than one DP rank (`--dp-size` replicas or DP attention) and PP are refused; other parallel modes require explicit validation.
+- Tested baseline and supported scope: one engine, TP-only on the same node, eager prefill, fully idle Scheduler. Ranks agree within their TP group only, so more than one DP rank (`--dp-size` replicas or DP attention) and PP are refused; other parallel modes require explicit validation. A call made while the Scheduler still counts a request that has just returned waits up to 10 s for it to go idle.
 - Per-rank preflight and rollback remain. A failure of rollback may terminate the process; evaluate untrusted or unstable candidate kernels in an isolated child engine, not on live customer workloads.
 - Prefill CUDA graphs are recaptured only with `prefill_graphs=True` (experimental, see below), and speculative draft graphs are not reloaded. Graph recapture uses the upstream APIs; do not assume all future SGLang versions retain identical graph lifetime semantics.
 - This plugin's existing TP result path writes rank files under a temporary directory, so every participating rank must be able to access it. It is not a distributed control plane for arbitrary multi-host placement.
