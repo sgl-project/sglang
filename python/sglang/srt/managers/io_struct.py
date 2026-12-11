@@ -679,6 +679,8 @@ class GenerateReqInput:
             self.rid = uuid.uuid4().hex
         elif not isinstance(self.rid, str):
             raise ValueError("rid should be a string for a single request.")
+        if self.lora_id is not None and not isinstance(self.lora_id, str):
+            raise ValueError("lora_id should be a string for a single request.")
         if self.return_logprob is None:
             self.return_logprob = False
         if self.logprob_start_len is None:
@@ -1591,6 +1593,8 @@ class EmbeddingReqInput:
                 self.rid = uuid.uuid4().hex
             elif not isinstance(self.rid, str):
                 raise ValueError("rid should be a string for a single request.")
+            if self.lora_id is not None and not isinstance(self.lora_id, str):
+                raise ValueError("lora_id should be a string for a single request.")
             if self.sampling_params is None:
                 self.sampling_params = {}
             else:

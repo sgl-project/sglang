@@ -1122,6 +1122,16 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         req.normalize_batch_and_arguments()
         self.assertEqual(req.lora_path, expected_lora_paths)
 
+    def test_single_request_rejects_lora_id_list(self):
+        """A lora_id list on one request reaches Req, which appends it to the extra key and kills the scheduler."""
+        req = GenerateReqInput(text="Hello", lora_id=["id-0"])
+        with self.assertRaises(ValueError):
+            req.normalize_batch_and_arguments()
+
+        req = GenerateReqInput(text="Hello", lora_id="id-0")
+        req.normalize_batch_and_arguments()
+        self.assertEqual(req.lora_id, "id-0")
+
     def test_extra_key_normalization(self):
         """Test normalization of extra_key."""
         # Per-request list
@@ -1677,6 +1687,12 @@ class TestEmbeddingReqInputGetItem(CustomTestCase):
                     [(req[i].lora_path, req[i].lora_id) for i in range(2)],
                     [("adapter", "id-0"), ("adapter", "id-1")],
                 )
+
+    def test_single_embedding_request_rejects_lora_id_list(self):
+        """A lora_id list on one embedding request kills the scheduler the same way as on /generate."""
+        req = EmbeddingReqInput(text="Hello", lora_id=["id-0"])
+        with self.assertRaises(ValueError):
+            req.normalize_batch_and_arguments()
 
     def test_lora_path_count_must_match_embedding_batch(self):
         """A partial adapter list must not silently route remaining items to base."""
