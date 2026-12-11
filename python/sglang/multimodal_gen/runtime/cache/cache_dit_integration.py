@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
 
@@ -56,6 +57,8 @@ except ImportError:
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_group
 
+from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
+
 _original_similarity = None
 
 
@@ -63,6 +66,22 @@ def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Modul
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    patch = getattr(transformer, "_adaptive_rdt_original_set_Bn_buffer", None)
+    if patch is not None:
+        manager, original_set_buffer = patch
+        manager.set_Bn_buffer = original_set_buffer
+        manager.can_cache = transformer._adaptive_rdt_original_can_cache
+        del transformer._adaptive_rdt_original_can_cache
+        if hasattr(manager, "_adaptive_rdt"):
+            del manager._adaptive_rdt
+        del transformer._adaptive_rdt_original_set_Bn_buffer
+    for hook in getattr(transformer, "_adaptive_rdt_hooks", ()):
+        hook.remove()
+    if hasattr(transformer, "_adaptive_rdt_hooks"):
+        del transformer._adaptive_rdt_hooks
+    if hasattr(transformer, "_adaptive_rdt"):
+        transformer._adaptive_rdt.reset()
+        del transformer._adaptive_rdt
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
     cache_dit.disable_cache(target)
     if target is not transformer:
@@ -91,6 +110,9 @@ def _patch_cache_dit_similarity():
         parallelized: bool = False,
         prefix: str = "Fn",
     ) -> bool:
+
+        
+
         if not parallelized:
             return _original_similarity(
                 self,
@@ -118,6 +140,15 @@ def _patch_cache_dit_similarity():
             )
 
         # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
+        controller = getattr(self, "_adaptive_rdt", None)
+        if (controller is not None
+            and controller.current_g is not None
+            and controller.current_scale is not None
+            and torch.is_tensor(controller.B)
+        ):
+            controller.decision_reason = "risk"
+            return (controller.B < controller.rdt).item()
+        
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
             raw_diff = (t1 - t2).abs()
@@ -571,6 +602,9 @@ def enable_cache_on_transformer(
             "Please provide it in CacheDitConfig."
         )
 
+    if hasattr(transformer, "_adaptive_rdt"):
+        disable_cache_on_transformer(transformer)
+
     # Native forward contracts take precedence over cache-dit's family-name matching.
     custom_adapter = _build_custom_block_adapter(
         transformer, has_separate_cfg=has_separate_cfg
@@ -668,6 +702,81 @@ def enable_cache_on_transformer(
         calibrator_config=calibrator_config,
         parallelism_config=None,
     )
+
+    if config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get():
+        blocks = transformer.blocks
+        fn = config.Fn_compute_blocks
+        bn = config.Bn_compute_blocks
+        
+        manager = transformer._context_manager
+        controller = AdaptiveRDT(initial_rdt=config.residual_diff_threshold)
+        transformer._adaptive_rdt = controller
+        manager._adaptive_rdt = controller
+        transformer._adaptive_rdt_hooks = []
+        transformer._adaptive_rdt_hooks.append(
+            blocks[fn - 1].register_forward_hook(controller.capture_input)
+        )
+        transformer._adaptive_rdt_hooks.append(
+            blocks[len(blocks) - bn - 1].register_forward_hook(controller.capture_output)
+        )
+        original_set_buffer = manager.set_Bn_buffer
+        transformer._adaptive_rdt_original_set_Bn_buffer = (manager, original_set_buffer)
+        original_can_cache = manager.can_cache
+        transformer._adaptive_rdt_original_can_cache = original_can_cache
+
+        def patched_can_cache(states_tensor, *args, **kwargs):
+            controller.decision_reason = "forced"
+            can_reuse = original_can_cache(states_tensor, *args, **kwargs)
+            reason = controller.decision_reason
+            if can_reuse:
+                reason = "reuse"
+            elif manager.is_in_warmup():
+                reason = "warmup"
+            elif reason == "forced":
+                # Follow the guards before MC in cache-dit 1.5.3.
+                cached_steps = manager.get_cached_steps()
+                max_steps = manager.get_max_cached_steps()
+                full_step = (
+                    manager.is_steps_computation_mask_enabled()
+                    and manager.is_in_full_compute_steps()
+                )
+                continuous = manager.get_continuous_cached_steps()
+                if cached_steps and cached_steps[-1] == manager.get_current_step():
+                    continuous -= 1
+                mc = manager.get_max_continuous_cached_steps()
+                if (not full_step and (max_steps < 0 or len(cached_steps) < max_steps)
+                        and mc >= 0 and continuous >= mc):
+                    reason = "MC"
+            controller.decisions.append((
+                manager.get_current_step(), "reuse" if can_reuse else "exact", reason,
+                torch.as_tensor(controller.B, device=states_tensor.device).detach().clone(),
+                torch.as_tensor(controller.rdt, device=states_tensor.device).detach().clone(),
+            ))
+            return can_reuse
+
+        def patched_set_Bn_buffer(buffer, prefix="Bn"):
+            calibrator, _ = manager.get_calibrator()
+            state = calibrator.states.get(prefix) if calibrator is not None else None
+            derivatives = state.state.get("dY_current", ()) if state is not None else ()
+            r_hat = (
+                manager.get_Bn_buffer(prefix=prefix)
+                if derivatives and derivatives[0] is not None
+                and torch.is_tensor(controller.last_B) else None
+            )
+            if not manager.is_in_warmup():
+                controller.observe_prediction(r_hat, buffer, manager.get_current_step())
+            return original_set_buffer(buffer, prefix=prefix)
+
+        def flush_statistics(_module, _args, _output):
+            last_step = manager.current_context.cache_config.num_inference_steps - 1
+            if manager.get_current_step() == last_step:
+                controller.flush(logger)
+
+        manager.set_Bn_buffer = patched_set_Bn_buffer
+        manager.can_cache = patched_can_cache
+        transformer._adaptive_rdt_hooks.append(
+            transformer.register_forward_hook(flush_statistics)
+        )
     if custom_adapter is not None:
         transformer._sglang_cache_dit_adapter = custom_adapter
 
@@ -684,12 +793,16 @@ def enable_cache_on_transformer(
                 tp_sp_group = get_dit_group()
 
             context_manager._sglang_tp_sp_group = tp_sp_group
+            if hasattr(transformer, "_adaptive_rdt"):
+                controller.tp_sp_group = context_manager._sglang_tp_sp_group
 
     if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
         context_manager = getattr(transformer, "_context_manager", None)
         if context_manager is not None:
             # The DiT group spans the CFG ranks (and any TP ranks within them).
             context_manager._sglang_tp_sp_group = get_dit_group()
+            if hasattr(transformer, "_adaptive_rdt"):
+                controller.tp_sp_group = context_manager._sglang_tp_sp_group
 
     return transformer
 
@@ -929,6 +1042,9 @@ def refresh_context_on_transformer(
         ),
         verbose=verbose,
     )
+    controller = getattr(transformer, "_adaptive_rdt", None)
+    if controller is not None:
+        controller.reset()
     logger.debug(f"cache-dit refreshed on transformer (steps={num_inference_steps})")
 
 

@@ -543,6 +543,50 @@ TaylorSeer improves caching accuracy using Taylor expansion:
   </tbody>
 </table>
 
+### Adaptive residual threshold (experimental)
+
+Adaptive RDT adjusts the reuse threshold using the observed approximation error
+of the cached middle group. On exact steps after warmup, it compares a prediction
+from the existing TaylorSeer history with the actual output and calibrates the
+threshold for subsequent steps. The controller resets between generations.
+
+The feature is **disabled by default**. Enable it with
+`SGLANG_CACHE_DIT_ADAPTIVE_RDT=true` and TaylorSeer.
+
+Adaptive RDT has been tested on native MiniMax H3 using 8 Ascend 910B3 NPUs
+with TP=2 and SP=4. Launch the tested configuration with:
+
+```bash
+SGLANG_CACHE_DIT_ENABLED=true \
+SGLANG_CACHE_DIT_ADAPTIVE_RDT=true \
+SGLANG_CACHE_DIT_FN=1 \
+SGLANG_CACHE_DIT_BN=0 \
+SGLANG_CACHE_DIT_WARMUP=4 \
+SGLANG_CACHE_DIT_RDT=0.5 \
+SGLANG_CACHE_DIT_MC=-1 \
+SGLANG_CACHE_DIT_TAYLORSEER=true \
+SGLANG_CACHE_DIT_TS_ORDER=2 \
+HCCL_BUFFSIZE=256 \
+sglang serve \
+  --model-path ~/models/MiniMax-H3/ \
+  --model-type diffusion \
+  --model-variant fl2va \
+  --dit-cpu-offload false \
+  --num-gpus 8 \
+  --tp-size 2 \
+  --sp-degree 4 \
+  --ulysses-degree 4 \
+  --port 30088 \
+  --component-residency text_encoder=layerwise-offload \
+  --attention-backend fa \
+  --warmup-steps 50 \
+  --warmup-mode server
+```
+
+Set `SGLANG_CACHE_DIT_ADAPTIVE_RDT=false`, or leave it unset, to use the ordinary
+Cache-DiT threshold without the adaptive controller or its statistics hooks.
+Fn, Bn, warmup, and MC remain separately configured.
+
 ### DMD Calibrator Configuration
 
 DMD (Dynamic Mode Decomposition, Schmid 2010 — **not** Distribution Matching Distillation) is
