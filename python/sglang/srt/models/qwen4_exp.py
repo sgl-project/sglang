@@ -130,6 +130,10 @@ _use_aiter = use_aiter()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+    from sgl_kernel_npu.operators.mamba.store_verify_windows import (
+        can_use_store_verify_windows,
+        store_verify_windows,
+    )
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
@@ -1397,43 +1401,56 @@ class Qwen4ExpPLELayer(nn.Module):
                 short_conv.view_layer_id
             )
             if intermediate_cache is not None:
-                if self.short_conv_state_len:
-                    intermediate_state = (
-                        conv_input.unfold(2, self.short_conv_state_len, 1)[
-                            :, :, 1 : batch.tokens_per_seq + 1
-                        ]
-                        .permute(0, 2, 1, 3)
-                        .contiguous()
-                    )
-                else:
-                    intermediate_state = x.new_empty(
-                        (
-                            batch.lengths.shape[0],
-                            batch.tokens_per_seq,
-                            self.conv_channels,
-                            0,
-                        )
-                    )
-                valid_steps = batch.valid_tokens.reshape(
-                    batch.lengths.shape[0], batch.tokens_per_seq, 1, 1
-                )
-                intermediate_state = torch.where(
-                    valid_steps,
-                    intermediate_state,
-                    torch.zeros_like(intermediate_state),
-                )
-                intermediate_state = intermediate_state.to(
-                    dtype=intermediate_cache.dtype
-                )
                 dst_indices_raw = batch.intermediate_state_indices
-                if dst_indices_raw is None:
-                    intermediate_cache[
-                        : batch.lengths.shape[0], : batch.tokens_per_seq
-                    ].copy_(intermediate_state)
+                if (
+                    _is_npu
+                    and self.ple_embedding.enable_ple_fusion
+                    and can_use_store_verify_windows(
+                        conv_input, batch.valid_tokens, intermediate_cache,
+                        batch.tokens_per_seq, dst_indices_raw,
+                    )
+                ):
+                    store_verify_windows(
+                        conv_input, batch.valid_tokens, intermediate_cache,
+                        batch.tokens_per_seq, dst_indices_raw,
+                    )
                 else:
-                    intermediate_cache[
-                        dst_indices_raw.to(dtype=torch.long), : batch.tokens_per_seq
-                    ] = intermediate_state
+                    if self.short_conv_state_len:
+                        intermediate_state = (
+                            conv_input.unfold(2, self.short_conv_state_len, 1)[
+                                :, :, 1 : batch.tokens_per_seq + 1
+                            ]
+                            .permute(0, 2, 1, 3)
+                            .contiguous()
+                        )
+                    else:
+                        intermediate_state = x.new_empty(
+                            (
+                                batch.lengths.shape[0],
+                                batch.tokens_per_seq,
+                                self.conv_channels,
+                                0,
+                            )
+                        )
+                    valid_steps = batch.valid_tokens.reshape(
+                        batch.lengths.shape[0], batch.tokens_per_seq, 1, 1
+                    )
+                    intermediate_state = torch.where(
+                        valid_steps,
+                        intermediate_state,
+                        torch.zeros_like(intermediate_state),
+                    )
+                    intermediate_state = intermediate_state.to(
+                        dtype=intermediate_cache.dtype
+                    )
+                    if dst_indices_raw is None:
+                        intermediate_cache[
+                            : batch.lengths.shape[0], : batch.tokens_per_seq
+                        ].copy_(intermediate_state)
+                    else:
+                        intermediate_cache[
+                            dst_indices_raw.to(dtype=torch.long), : batch.tokens_per_seq
+                        ] = intermediate_state
         else:
             state_cols = torch.arange(
                 self.short_conv_state_len, device=x.device, dtype=torch.long
