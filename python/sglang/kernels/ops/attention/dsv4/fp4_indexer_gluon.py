@@ -148,9 +148,10 @@ def _tile_slots(
 ):
     offs_l = base + gl.arange(0, BLOCK_L, layout=LAYOUT)
     valid = (offs_l < n_vis) & (offs_l < stop)
+    # The slot load does not wait on the mask load; the key gather needs both.
+    slot = gl.load(req_row + offs_l * RATIO, mask=valid, other=0) // RATIO
     if HAS_MASK:
         valid = valid & gl.load(mask_ptr + mask_off + offs_l, mask=valid, other=False)
-    slot = gl.load(req_row + offs_l * RATIO, mask=valid, other=0) // RATIO
     return slot, valid
 
 
