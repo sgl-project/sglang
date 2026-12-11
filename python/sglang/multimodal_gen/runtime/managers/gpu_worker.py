@@ -2557,14 +2557,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             observed_peak_bytes=observed_peak_bytes,
             failed_bytes=failed_bytes,
         )
-        return self._demote_runtime_residency(
+        demoted = self._demote_runtime_residency(
             workload=workload,
             correction_bytes=correction_bytes,
             reason=(
                 f"a {shape} request ran out of memory at "
-                f"{observed_peak_bytes / GIB_BYTES:.1f} GiB allocated; retrying it"
+                f"{observed_peak_bytes / GIB_BYTES:.1f} GiB allocated"
             ),
         )
+        if demoted:
+            logger.info("Runtime residency: retrying the %s request.", shape)
+        return demoted
 
     def _demote_runtime_residency(
         self, *, workload: DefaultWorkload, correction_bytes: int, reason: str
