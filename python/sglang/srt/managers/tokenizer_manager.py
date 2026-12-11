@@ -638,7 +638,7 @@ _NO_SCHEDULER_TIME_STATS = SchedulerOutputTimeStats()
 def _scheduler_time_stats(
     request_stats: RequestOutputStats,
 ) -> SchedulerOutputTimeStats:
-    # Embedding requests, and requests whose own metrics are off, carry none.
+    # Embedding requests carry none.
     return request_stats.time_stats or _NO_SCHEDULER_TIME_STATS
 
 
@@ -3765,7 +3765,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "num_retractions": request_stats.retraction_count,
             }
 
-            if self.enable_metrics:
+            # Scheduler timings are reported whether or not Prometheus
+            # metrics are enabled, matching the Rust frontend's terminal
+            # response. With metrics off, merge them only on the terminal
+            # row: the cached snapshot does not change between streamed
+            # rows, so rebuilding and sending it on every row is wasted
+            # work and bandwidth.
+            if self.enable_metrics or (
+                recv_obj.finished_reasons[i] is not None
+                and request_stats.time_stats is not None
+            ):
                 meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
 
             if getattr(state.obj, "return_logprob", False):
