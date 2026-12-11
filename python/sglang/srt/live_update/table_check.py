@@ -268,4 +268,77 @@ def check_stage_markers(
         else:
             errors.extend(_check_init_model_worker(init_mw))
 
+    errors.extend(_check_loader_subclasses(root, markers))
     return tuple(errors)
+
+
+def _check_loader_subclasses(
+    root: Path, markers: Mapping[tuple[str, str], Stage]
+) -> list[str]:
+    """Verify every synchronous ``BaseModelLoader`` subclass ``load_model`` opens ``Stage.WEIGHTS``."""
+    errors: list[str] = []
+    loader_classes: set[str] = {"BaseModelLoader"}
+    candidates: list[tuple[str, str, list[str], bool]] = []
+    for py_fp in sorted(root.rglob("*.py")):
+        rel = py_fp.relative_to(root).as_posix()
+        if rel.startswith(("test/", "tests/", "srt/live_update/")):
+            continue
+        try:
+            raw = py_fp.read_text(encoding="utf-8")
+            tree = ast.parse(raw)
+        except Exception:
+            continue
+        imp_alias: dict[str, set[str]] = {}
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.ImportFrom):
+                for al in sub.names:
+                    if al.asname:
+                        imp_alias.setdefault(al.asname, set()).add(al.name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases: list[str] = []
+                for b in node.bases:
+                    raw_b = (
+                        b.id
+                        if isinstance(b, ast.Name)
+                        else b.attr
+                        if isinstance(b, ast.Attribute)
+                        else ""
+                    )
+                    if raw_b:
+                        bases.append(raw_b)
+                        bases.extend(sorted(imp_alias.get(raw_b, ())))
+                has_sync_lm = any(
+                    isinstance(m, ast.FunctionDef) and m.name == "load_model"
+                    for m in node.body
+                )
+                candidates.append((rel, node.name, bases, has_sync_lm))
+
+    changed = True
+    while changed:
+        changed = False
+        for _, cname, bases, _ in candidates:
+            if cname not in loader_classes and any(b in loader_classes for b in bases):
+                loader_classes.add(cname)
+                changed = True
+
+    for rel, cname, _, has_sync_lm in candidates:
+        if cname == "BaseModelLoader" or cname not in loader_classes or not has_sync_lm:
+            continue
+        explicit_key = (rel, f"{cname}.load_model")
+        wild_key = (rel, "*.load_model")
+        if explicit_key in markers:
+            if markers[explicit_key] != Stage.WEIGHTS:
+                errors.append(
+                    f"BaseModelLoader subclass {rel}::{cname}.load_model mapped to {markers[explicit_key]} != Stage.WEIGHTS"
+                )
+        elif wild_key in markers:
+            if markers[wild_key] != Stage.WEIGHTS:
+                errors.append(
+                    f"BaseModelLoader wildcard {rel}::*.load_model mapped to {markers[wild_key]} != Stage.WEIGHTS"
+                )
+        elif not rel.startswith(("srt/model_loader/", "srt/weight_cache/")):
+            errors.append(
+                f"BaseModelLoader subclass {rel}::{cname}.load_model is not covered by Stage.WEIGHTS"
+            )
+    return errors
