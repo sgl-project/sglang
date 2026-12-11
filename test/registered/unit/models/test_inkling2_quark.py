@@ -225,6 +225,42 @@ def test_unsupported_configs_are_refused_with_one_clear_error(variant, edit, err
         _layout(config)
 
 
+FP8_ACTIVATIONS = dict(dtype="fp8_e4m3", qscheme="per_tensor", is_dynamic=True)
+
+
+@pytest.mark.parametrize(
+    "variant,edit,error",
+    [
+        ("MXFP4-RTN", _set("global_quant_config", "input_tensors", FP8_ACTIVATIONS), "W4A4 MXFP4"),
+        ("MXFP4-RTN", _set("global_quant_config", "input_tensors", None), "W4A4 MXFP4"),
+        ("UINT4-AWQ", _set("global_quant_config", "input_tensors", FP8_ACTIVATIONS), "W4A16"),
+    ],
+)  # fmt: skip
+def test_unsupported_activation_schemes_are_refused(variant, edit, error):
+    config = copy.deepcopy(quantization_config(variant))
+    edit(config)
+    with pytest.raises(ValueError, match=error):
+        _layout(config)
+
+
+@pytest.mark.parametrize("variant", ("UINT4-AWQ", "MXFP4-RTN"))
+def test_supported_activation_schemes_are_accepted(variant):
+    assert _layout_of(variant).expert_format == EXPERT_FORMAT[variant]
+
+
+def test_deterministic_inference_is_refused_for_mxfp4_only(monkeypatch):
+    monkeypatch.setattr(
+        quark,
+        "get_exec",
+        lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=True)
+        ),
+    )
+    with pytest.raises(ValueError, match="enable-deterministic-inference"):
+        _experts(monkeypatch, "MXFP4-RTN")
+    assert _experts(monkeypatch, "UINT4-AWQ").expert_format == "uint4_awq"
+
+
 FP8_PROJECTIONS = ("wk_dv", "wv_dv", "wq_du", "gate_attn")  # kvqr.fp8, in shard order
 BF16_PROJECTIONS = ("wr_du", "attn_sink_proj")  # kvqr.bf16, in shard order
 

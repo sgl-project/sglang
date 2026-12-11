@@ -16,7 +16,7 @@ from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
 from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts, RoutedOutput
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,9 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
         # FP32 logits like the native release; the base class default is BF16.
         self.unembed_output_dtype = torch.float32
         config = quark_config.quant_config
-        dtype = config["global_quant_config"]["weight"]["dtype"]
+        weight = config["global_quant_config"]["weight"]
+        activation = config["global_quant_config"].get("input_tensors")
+        dtype = weight["dtype"]
         if (
             not quark_config.is_prequantized
             or dtype not in ("uint4", "fp4")
@@ -84,6 +86,19 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
                 "Inkling2 serves prequantized Quark exports with uint4 (pack_method "
                 f"reorder) or fp4 experts, got {dtype!r} (online requantization is "
                 "not supported)"
+            )
+        # the kernels fix the activation side: aiter runs MXFP4 (1x32, E8M0) activations,
+        # the UINT4 GEMM takes BF16 ones
+        if dtype == "fp4" and not quark_config._is_mx_fp4(weight, activation):
+            raise ValueError(
+                "Inkling2 fp4 experts are served as W4A4 MXFP4 (fp4 per_group 32 E8M0 "
+                "weights, dynamic fp4 per_group 32 E8M0 activations); the export has "
+                f"weight={weight!r}, input_tensors={activation!r}"
+            )
+        if dtype == "uint4" and activation is not None:
+            raise ValueError(
+                "Inkling2 uint4 experts are served as W4A16 (no activation "
+                f"quantization); the export has input_tensors={activation!r}"
             )
         self.expert_format = "uint4_awq" if dtype == "uint4" else "mxfp4"
         # all five FP8 attention linears carry the same spec
@@ -136,6 +151,17 @@ class Inkling2QuarkExperts(nn.Module):
                 "Quark MXFP4/UINT4 experts need expert parallelism: omit --ep-size "
                 "(Inkling defaults EP to TP), pass --ep-size equal to --tp, or use "
                 "--tp 1"
+            )
+        if (
+            quant_config.expert_format == "mxfp4"
+            and get_exec().deterministic.enable_deterministic_inference
+        ):
+            # aiter's fused_moe accumulates the expert outputs with atomic adds, so the
+            # order, and the rounding, differ from run to run
+            raise ValueError(
+                "--enable-deterministic-inference is not supported with MXFP4 Inkling-2 "
+                "Quark experts (aiter accumulates them with atomic adds); serve the "
+                "UINT4-AWQ export or drop the flag"
             )
         self.ep_rank, self.ep_size = parallel.moe_ep_rank, parallel.moe_ep_size
         self.expert_format = quant_config.expert_format
