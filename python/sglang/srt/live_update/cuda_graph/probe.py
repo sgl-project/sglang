@@ -7,19 +7,28 @@ a KernelSwap needs: equal configurations at every probed shape mark the launcher
 
 from __future__ import annotations
 
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.registry import get_registry
+from sglang.srt.live_update.cuda_graph.registry import (
+    OpSite,
+    TensorMeta,
+    _freeze_value,
+    get_registry,
+    materialize_value,
+)
 from sglang.srt.live_update.cuda_graph.spec import (
+    GraphUpdateRefused,
     KernelRef,
     KernelSwap,
     Launch,
     LaunchOverride,
+    OpSwap,
     infer_launch_override,
+    is_collective,
 )
 
 
@@ -97,7 +106,9 @@ def verify_swap(
 ) -> KernelSwap:
     """Run ``canary`` for ``swap`` (applying ``swap.launch``) and record the result as ``canary_verified``."""
     mismatches = canary(old, new, launch=swap.launch, labels=labels)
-    return msgspec.structs.replace(swap, mismatches=mismatches, canary_verified=True)
+    return msgspec.structs.replace(
+        swap, mismatches=mismatches, canary_verified=True
+    )
 
 
 def _single(fn: Callable[[], object]) -> tuple[KernelRef, Launch]:
@@ -134,4 +145,176 @@ def swap_from_probes(
         launcher_unchanged=unchanged,
         pdl_safe=pdl_safe,
         covered_functions=tuple(covered_functions),
+    )
+
+
+def _dummy_like(v: Any) -> Any:
+    """Fresh scratch CUDA tensors matching ``TensorMeta`` shapes/dtypes, for eager warmup without touching live buffers."""
+    if isinstance(v, TensorMeta):
+        device = f"cuda:{v.device_index}"
+        if 0 in v.shape:
+            return torch.empty(v.shape, dtype=v.dtype, device=device)
+        max_elem = sum((s - 1) * st for s, st in zip(v.shape, v.stride) if s > 0)
+        buf = torch.zeros(max_elem + 1, dtype=v.dtype, device=device)
+        return buf.as_strided(v.shape, v.stride)
+    if isinstance(v, tuple):
+        return tuple(_dummy_like(x) for x in v)
+    if isinstance(v, list):
+        return [_dummy_like(x) for x in v]
+    return v
+
+
+def _clone_value(v: Any) -> Any:
+    if isinstance(v, torch.Tensor):
+        return v.clone()
+    if isinstance(v, tuple):
+        return tuple(_clone_value(x) for x in v)
+    if isinstance(v, list):
+        return [_clone_value(x) for x in v]
+    return v
+
+
+def _copy_back(dst: Any, src: Any) -> None:
+    if isinstance(dst, torch.Tensor):
+        dst.copy_(src)
+    elif isinstance(dst, (tuple, list)):
+        for d, s in zip(dst, src):
+            _copy_back(d, s)
+
+
+def _shape_sig(v: Any) -> Any:
+    """Signature ignoring GPU pointers so warmup runs once per distinct (shape, stride, dtype, scalar) combination."""
+    if isinstance(v, TensorMeta):
+        return (v.shape, v.stride, v.dtype, v.device_index)
+    if isinstance(v, tuple):
+        return tuple(_shape_sig(x) for x in v)
+    if isinstance(v, list):
+        return tuple(_shape_sig(x) for x in v)
+    return v
+
+
+def capture_op_params(
+    new_fn: Callable,
+    sites: Sequence[OpSite],
+    *,
+    warmup: bool = True,
+) -> tuple[Optional[torch.cuda.CUDAGraph], list[tuple[driver.OwnedArgs, object, object, int, str]]]:
+    """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` in one throwaway stream capture.
+
+    Returns ``(throwaway_graph, [(OwnedArgs, CUDA_KERNEL_NODE_PARAMS, src_node, CUfunction, name), ...])``
+    in exact ``sites`` order. Callers must keep ``throwaway_graph`` alive while copying launch attributes
+    from ``src_node`` via ``driver.copy_node_attributes``.
+    Refuses if ``new_fn`` allocates temporary CUDA memory during capture (which would leave dangling pointers),
+    emits != 1 kernel per site, emits non-kernel nodes, or launches a collective kernel.
+    """
+    if not sites:
+        return None, []
+    op = sites[0].op
+    if warmup:
+        # Warm up once per distinct shape/dtype/scalar signature on scratch tensors so lazy JIT builds,
+        # cuFuncSetAttribute (e.g. >48 KB dynamic smem), and static tables all happen outside capture.
+        seen_sigs: set = set()
+        for site in sites:
+            sig = (_shape_sig(site.args), tuple((k, _shape_sig(v)) for k, v in sorted(site.kwargs.items())))
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            w_args = _dummy_like(site.args)
+            w_kwargs = {k: _dummy_like(v) for k, v in site.kwargs.items()}
+            new_fn(*w_args, **w_kwargs)
+        torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with get_registry().suspended(), torch.cuda.graph(g):
+        for site in sites:
+            args = tuple(materialize_value(a) for a in site.args)
+            kwargs = {k: materialize_value(v) for k, v in site.kwargs.items()}
+            new_fn(*args, **kwargs)
+    alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+    if alloc_after != alloc_before:
+        raise GraphUpdateRefused(
+            f"op {op}: new host launcher allocated CUDA memory during capture; recapture it instead"
+        )
+    try:
+        new_nodes = driver.linear_kernel_nodes(driver.as_graph(g.raw_cuda_graph()))
+    except ValueError as exc:
+        raise GraphUpdateRefused(f"op {op}: {exc}") from exc
+    if len(new_nodes) != len(sites):
+        raise GraphUpdateRefused(
+            f"op {op}: new host launcher emitted {len(new_nodes)} kernels for {len(sites)} sites"
+        )
+    out = []
+    for k in new_nodes:
+        if is_collective(k.name):
+            raise GraphUpdateRefused(
+                f"op {op}: {k.name} is a collective kernel: every rank must change it together"
+            )
+        args_buf = driver.OwnedArgs(k)
+        out.append((args_buf, driver.node_params(k, args_buf), k.node, k.func, k.name))
+    return g, out
+
+
+def verify_op_swap(
+    swap: OpSwap,
+    old_fn: Callable,
+    new_fn: Callable,
+    samples: Sequence[
+        tuple[tuple, dict, Callable[[tuple, dict, Any], torch.Tensor]]
+    ],
+    *,
+    labels: Sequence[str] = (),
+) -> OpSwap:
+    """Canary an ``OpSwap`` across ``samples``: capture ``old_fn``, replace its node params and launch attributes
+    from ``capture_op_params(new_fn, ...)``, replay on the initial inputs (safe for in-place ops), and compare
+    bit for bit with eager ``new_fn``. Records ``mismatches`` and ``canary_verified=True``."""
+    bad = []
+    for i, (args, kwargs, pick_out) in enumerate(samples):
+        label = labels[i] if i < len(labels) else str(i)
+        # 1. Reference eager output of new_fn on fresh clones.
+        w_args, w_kwargs = _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+        w_ret = new_fn(*w_args, **w_kwargs)
+        torch.cuda.synchronize()
+        want = pick_out(w_args, w_kwargs, w_ret).clone()
+
+        # 2. Capture old_fn on its own clones (warm up on another clone so in-place inputs stay clean).
+        t_args, t_kwargs = _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+        old_fn(*t_args, **t_kwargs)
+        torch.cuda.synchronize()
+        o_args, o_kwargs = _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with get_registry().suspended(), torch.cuda.graph(g):
+            o_ret = old_fn(*o_args, **o_kwargs)
+        template = driver.as_graph(g.raw_cuda_graph())
+        try:
+            (old_k,) = driver.linear_kernel_nodes(template)
+            site = OpSite(
+                op=swap.op,
+                node=old_k.node,
+                args=tuple(_freeze_value(a) for a in o_args),
+                kwargs={k: _freeze_value(v) for k, v in o_kwargs.items()},
+            )
+            tmp_g, ((args_buf, new_params, src_node, _, _),) = capture_op_params(
+                new_fn, [site], warmup=False
+            )
+            driver.set_params(old_k.node, new_params)
+            driver.copy_node_attributes(old_k.node, src_node)
+            del tmp_g
+            graph_exec = driver.instantiate(template)
+        except (GraphUpdateRefused, ValueError, RuntimeError):
+            bad.append(label)
+            continue
+        try:
+            _copy_back(o_args, args)
+            for k, v in kwargs.items():
+                _copy_back(o_kwargs[k], v)
+            got = pick_out(o_args, o_kwargs, o_ret)
+            driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
+            torch.cuda.synchronize()
+            if not torch.equal(got, want):
+                bad.append(label)
+        finally:
+            driver.destroy_exec(graph_exec)
+            del args_buf
+    return msgspec.structs.replace(
+        swap, mismatches=tuple(bad), canary_verified=True
     )

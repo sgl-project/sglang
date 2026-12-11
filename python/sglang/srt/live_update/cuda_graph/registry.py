@@ -17,8 +17,8 @@ import contextlib
 import functools
 import logging
 import weakref
-from dataclasses import dataclass
-from typing import Iterable, Optional
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Optional
 
 import torch
 
@@ -29,6 +29,86 @@ from sglang.srt.live_update.cuda_graph.spec import GraphInventory
 logger = logging.getLogger(__name__)
 
 _SHADOWED = ("replay", "reset", "raw_cuda_graph_exec")
+_GLOBAL_SUSPENDED = 0
+
+
+class _Unfreezable(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class TensorMeta:
+    """Non-owning description of a CUDA tensor captured into a graph.
+
+    Holds no reference to the tensor or its storage, so temporary activations return to PyTorch's graph
+    memory pool as usual during capture. ``materialize`` creates a zero-allocation, non-owning view at the
+    exact same GPU pointer for re-running a new host launcher inside a throwaway stream capture.
+    """
+
+    ptr: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    dtype: torch.dtype
+    device_index: int
+
+    def materialize(self) -> torch.Tensor:
+        device = f"cuda:{self.device_index}"
+        if self.ptr == 0 or 0 in self.shape:
+            return torch.empty(self.shape, dtype=self.dtype, device=device)
+        max_elem = sum((s - 1) * st for s, st in zip(self.shape, self.stride) if s > 0)
+        nbytes = (max_elem + 1) * self.dtype.itemsize
+
+        class _CudaBuf:
+            __cuda_array_interface__ = {
+                "shape": (nbytes,),
+                "typestr": "|u1",
+                "data": (self.ptr, False),
+                "version": 3,
+            }
+
+        # Zero-copy non-owning uint8 view at ``self.ptr`` -> reinterpreted as ``self.dtype`` with exact strides.
+        raw = torch.as_tensor(_CudaBuf(), device=device)
+        return raw.view(self.dtype).as_strided(self.shape, self.stride)
+
+
+def _freeze_value(v: Any) -> Any:
+    if v is None or isinstance(v, (bool, int, float, str, torch.dtype)):
+        return v
+    if isinstance(v, torch.Tensor):
+        if v.device.type != "cuda" or any(st < 0 for st in v.stride()):
+            raise _Unfreezable
+        return TensorMeta(
+            ptr=int(v.data_ptr()),
+            shape=tuple(v.shape),
+            stride=tuple(v.stride()),
+            dtype=v.dtype,
+            device_index=v.device.index if v.device.index is not None else 0,
+        )
+    if isinstance(v, tuple):
+        return tuple(_freeze_value(x) for x in v)
+    if isinstance(v, list):
+        return [_freeze_value(x) for x in v]
+    raise _Unfreezable
+
+
+def materialize_value(v: Any) -> Any:
+    if isinstance(v, TensorMeta):
+        return v.materialize()
+    if isinstance(v, tuple):
+        return tuple(materialize_value(x) for x in v)
+    if isinstance(v, list):
+        return [materialize_value(x) for x in v]
+    return v
+
+
+@dataclass
+class OpSite:
+    """One recorded single-kernel op call bound to its ``CUgraphNode`` in a ``GraphEntry.template``."""
+
+    op: str
+    node: object  # CUgraphNode inside GraphEntry.template
+    args: tuple
+    kwargs: dict
 
 
 @dataclass(eq=False)
@@ -47,6 +127,8 @@ class GraphEntry:
     dormant: object = None
     # Why the template copy no longer stands for the executable (an undo could not update it); forces RECAPTURE.
     stale: str = ""
+    # Recorded op sites mapped to their exact CUgraphNode handles inside ``template``.
+    sites: list[OpSite] = field(default_factory=list)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -61,6 +143,8 @@ class GraphRegistry:
         self._tags: list[str] = []
         self._suspended = 0
         self._hook = None
+        # int(capturing CUgraph) -> [(op_id, orig_CUgraphNode, frozen_args, frozen_kwargs)]
+        self._pending_sites: dict[int, list[tuple]] = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -85,19 +169,65 @@ class GraphRegistry:
     @contextlib.contextmanager
     def suspended(self):
         """Captures inside are throwaway probes and are not registered."""
+        global _GLOBAL_SUSPENDED
         self._suspended += 1
+        _GLOBAL_SUSPENDED += 1
         try:
             yield
         finally:
             self._suspended -= 1
+            _GLOBAL_SUSPENDED -= 1
+
+    def record_op(
+        self, op_id: str, fn: Callable, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Run ``fn(*args, **kwargs)`` and, if currently capturing inside a registered scope, record the single
+        kernel node it added along with non-owning metadata of its arguments."""
+        if (
+            self._suspended
+            or _GLOBAL_SUSPENDED
+            or not self._tags
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return fn(*args, **kwargs)
+        cap_graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+        if cap_graph is None:
+            return fn(*args, **kwargs)
+        before_ids = {int(n) for n in driver.nodes(cap_graph)}
+        out = fn(*args, **kwargs)
+        added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
+        if len(added) == 1 and driver.is_kernel_node(added[0]):
+            try:
+                f_args = tuple(_freeze_value(a) for a in args)
+                f_kwargs = {k: _freeze_value(v) for k, v in kwargs.items()}
+            except _Unfreezable:
+                return out
+            self._pending_sites.setdefault(int(cap_graph), []).append(
+                (op_id, added[0], f_args, f_kwargs)
+            )
+        return out
 
     def _on_capture_end(self, g) -> None:
-        if self._suspended:
+        raw = driver.as_graph(g.raw_cuda_graph())
+        pending = self._pending_sites.pop(int(raw), ())
+        if self._suspended or _GLOBAL_SUSPENDED:
             return
-        template = driver.clone(driver.as_graph(g.raw_cuda_graph()))
+        template = driver.clone(raw)
+        sites = [
+            OpSite(
+                op=op_id,
+                node=driver.find_in_clone(orig_node, template),
+                args=f_args,
+                kwargs=f_kwargs,
+            )
+            for op_id, orig_node, f_args, f_kwargs in pending
+        ]
         self._entries.append(
             GraphEntry(
-                weakref.ref(g), template, self._tags[-1] if self._tags else "other"
+                weakref.ref(g),
+                template,
+                self._tags[-1] if self._tags else "other",
+                sites=sites,
             )
         )
 
@@ -141,27 +271,44 @@ class GraphRegistry:
         reasons += [f"{e.tag} graph: {e.stale}" for e in self.entries() if e.stale]
         return tuple(reasons)
 
-    def inventory(self, names: Iterable[str] = ()) -> GraphInventory:
+    def inventory(
+        self, names: Iterable[str] = (), ops: Iterable[str] = ()
+    ) -> GraphInventory:
         names = set(names)
+        ops = set(ops)
         nodes, pdl = collections.Counter(), collections.Counter()
+        op_sites, op_pdl = collections.Counter(), collections.Counter()
         entries = self.entries()
-        for e in entries if names else ():
-            hits = {
-                int(k.node): k.name
-                for k in driver.kernel_nodes(e.template)
-                if k.name in names
-            }
+        for e in entries if (names or ops) else ():
+            hits = (
+                {
+                    int(k.node): k.name
+                    for k in driver.kernel_nodes(e.template)
+                    if k.name in names
+                }
+                if names
+                else {}
+            )
+            site_hits = (
+                {int(s.node): s.op for s in e.sites if s.op in ops} if ops else {}
+            )
             nodes.update(hits.values())
-            if hits:
-                pdl.update(
-                    hits[int(t)]
-                    for _, t, d in driver.edges(e.template)
-                    if int(t) in hits and driver.is_programmatic(d)
-                )
+            op_sites.update(site_hits.values())
+            if hits or site_hits:
+                for _, t, d in driver.edges(e.template):
+                    if not driver.is_programmatic(d):
+                        continue
+                    ti = int(t)
+                    if ti in hits:
+                        pdl[hits[ti]] += 1
+                    if ti in site_hits:
+                        op_pdl[site_hits[ti]] += 1
         return GraphInventory(
             graphs=len(entries),
             kernel_nodes=dict(nodes),
             pdl_in_edges=dict(pdl),
+            op_sites=dict(op_sites),
+            op_pdl_in_edges=dict(op_pdl),
             unpatchable=self.unpatchable(),
         )
 
@@ -223,6 +370,21 @@ def registered(tag: str):
                 return fn(*args, **kwargs)
             with get_registry().scope(tag):
                 return fn(*args, **kwargs)
+
+        return wrapper
+
+    return deco
+
+
+def recorded_op(op_id: str):
+    """Decorator for a single-kernel op: during graph capture, records its call arguments for op-level relaunch."""
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not enabled():
+                return fn(*args, **kwargs)
+            return get_registry().record_op(op_id, fn, *args, **kwargs)
 
         return wrapper
 

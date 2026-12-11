@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import collections
 import gc
-from typing import Callable, Optional, Protocol, Sequence, TypeVar, runtime_checkable
+from typing import Callable, Mapping, Optional, Protocol, Sequence, TypeVar, runtime_checkable
 
 import torch
 
@@ -35,6 +35,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelRef,
     KernelSwap,
+    OpSwap,
     TopologyEdit,
 )
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater, GraphReceipt
@@ -102,12 +103,13 @@ class GraphStep:
         *,
         plan: Plan,
         swaps: Optional[Sequence[KernelSwap]] = None,
+        op_swaps: Sequence[OpSwap] = (),
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
     ) -> GraphPlan:
         """This rank's graph action for ``plan``, before anything changes."""
         self.graph_plan = self.updater.plan(
-            plan=plan, swaps=swaps, edits=edits, compact=compact
+            plan=plan, swaps=swaps, op_swaps=op_swaps, edits=edits, compact=compact
         )
         return self.graph_plan
 
@@ -127,9 +129,14 @@ class GraphStep:
             return plan.rerun
         return tuple(s for s in plan.rerun if s is not Stage.GRAPHS)
 
-    def rebuild(self, *, scheduler: Optional[RankScheduler] = None) -> GraphReceipt:
+    def rebuild(
+        self,
+        *,
+        scheduler: Optional[RankScheduler] = None,
+        op_impls: Optional[Mapping[str, Callable]] = None,
+    ) -> GraphReceipt:
         """Bring the graphs in line with the swapped code without capturing them again."""
-        receipt = self.updater.apply(self.graph_plan)
+        receipt = self.updater.apply(self.graph_plan, op_impls=op_impls)
         if scheduler is not None and self.graph_plan.action is not GraphAction.KEEP:
             scheduler.invalidate_cuda_graph_archive()
         self._receipts.append(receipt)

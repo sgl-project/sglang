@@ -14,6 +14,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     Launch,
     LaunchOverride,
+    OpSwap,
     TopologyEdit,
     infer_launch_override,
     is_collective,
@@ -196,22 +197,14 @@ class TestCudaGraphPlan(CustomTestCase):
             )
             for g in (3, 16, 128)
         ]
-        self.assertEqual(
-            infer_launch_override(pairs), LaunchOverride(grid_div=(2, 1, 1))
-        )
+        self.assertEqual(infer_launch_override(pairs), LaunchOverride(grid_div=(2, 1, 1)))
         # Non-rational / single-point scaling is not guessed.
         self.assertIsNone(infer_launch_override(pairs[:1]))
         self.assertIsNone(
             infer_launch_override(
                 [
-                    (
-                        Launch(grid=(16, 1, 1), block=(128, 1, 1)),
-                        Launch(grid=(10, 1, 1), block=(128, 1, 1)),
-                    ),
-                    (
-                        Launch(grid=(128, 1, 1), block=(128, 1, 1)),
-                        Launch(grid=(77, 1, 1), block=(128, 1, 1)),
-                    ),
+                    (Launch(grid=(16, 1, 1), block=(128, 1, 1)), Launch(grid=(10, 1, 1), block=(128, 1, 1))),
+                    (Launch(grid=(128, 1, 1), block=(128, 1, 1)), Launch(grid=(77, 1, 1), block=(128, 1, 1))),
                 ]
             )
         )
@@ -298,6 +291,77 @@ class TestCudaGraphPlan(CustomTestCase):
             plan=_kernel_plan(), inventory=inventory, swaps=[_swap()]
         )
         self.assertIs(gp.action, GraphAction.RECAPTURE)
+
+    def test_op_swap_patch_pdl_and_wrapper_exemption(self):
+        wrapper = "python/sglang/jit_kernel/norm.py:rmsnorm"
+        model_fn = "python/sglang/srt/models/qwen3.py:Qwen3DecoderLayer.forward"
+        inv = GraphInventory(graphs=4, op_sites={"rmsnorm": 112})
+        op_ok = OpSwap(
+            op="rmsnorm",
+            pdl_safe=True,
+            canary_verified=True,
+            covered_functions=(wrapper,),
+        )
+        plan = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("rmsnorm.cuh",),
+            functions=(
+                FunctionPlan(
+                    function=wrapper, level=Level.MODEL_FORWARD, stages=(Stage.GRAPHS,)
+                ),
+            ),
+        )
+        gp = plan_graph_update(plan=plan, inventory=inv, op_swaps=[op_ok])
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(gp.op_swaps, (op_ok,))
+        # Round-trip through msgspec (ranks exchange GraphPlan over RPC).
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        # Non-PDL-safe op with PDL in-edges escalates to REINSTANTIATE.
+        inv_pdl = GraphInventory(
+            graphs=4, op_sites={"rmsnorm": 112}, op_pdl_in_edges={"rmsnorm": 112}
+        )
+        op_nopdl = OpSwap(
+            op="rmsnorm",
+            pdl_safe=False,
+            canary_verified=True,
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=inv_pdl, op_swaps=[op_nopdl]).action,
+            GraphAction.REINSTANTIATE,
+        )
+        # Canary mismatch or uncovered Stage.GRAPHS function forces RECAPTURE.
+        op_bad = OpSwap(
+            op="rmsnorm",
+            pdl_safe=True,
+            canary_verified=True,
+            mismatches=("8x4096",),
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=inv, op_swaps=[op_bad]).action,
+            GraphAction.RECAPTURE,
+        )
+        mixed = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("rmsnorm.cuh",),
+            functions=(
+                FunctionPlan(
+                    function=wrapper, level=Level.MODEL_FORWARD, stages=(Stage.GRAPHS,)
+                ),
+                FunctionPlan(
+                    function=model_fn, level=Level.MODEL_FORWARD, stages=(Stage.GRAPHS,)
+                ),
+            ),
+        )
+        self.assertIs(
+            plan_graph_update(plan=mixed, inventory=inv, op_swaps=[op_ok]).action,
+            GraphAction.RECAPTURE,
+        )
 
     def test_heaviest_vote_wins(self):
         plan = Plan(

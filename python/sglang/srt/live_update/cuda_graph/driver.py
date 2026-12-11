@@ -216,6 +216,14 @@ def set_params(node, params) -> None:
     ok(cu.cuGraphKernelNodeSetParams(node, params), "cuGraphKernelNodeSetParams")
 
 
+def copy_node_attributes(dst, src) -> None:
+    """Copy launch attributes (cluster dimensions, cooperative, PDL, priority, ...) from ``src`` to ``dst``."""
+    ok(
+        cu.cuGraphKernelNodeCopyAttributes(dst, src),
+        "cuGraphKernelNodeCopyAttributes",
+    )
+
+
 def add_copy_after(graph, k: KernelNode, args: OwnedArgs):
     """Add a copy of ``k`` that runs right after it and inherits its out-edges."""
     outs = [(f, t, d) for f, t, d in edges(graph) if int(f) == int(k.node)]
@@ -225,10 +233,7 @@ def add_copy_after(graph, k: KernelNode, args: OwnedArgs):
         cu.cuGraphAddKernelNode(graph, [k.node], 1, node_params(k, args)),
         "cuGraphAddKernelNode",
     )
-    ok(
-        cu.cuGraphKernelNodeCopyAttributes(copy, k.node),
-        "cuGraphKernelNodeCopyAttributes",
-    )
+    copy_node_attributes(copy, k.node)
     for _, t, d in outs:
         add_edge(graph, copy, t, d)
     return copy
@@ -299,6 +304,71 @@ def destroy_exec(graph_exec: int) -> None:
 
 def clone(graph):
     return ok(cu.cuGraphClone(graph), "cuGraphClone")
+
+
+def find_in_clone(orig_node, cloned_graph):
+    """The node in ``cloned_graph`` cloned from ``orig_node``."""
+    return ok(cu.cuGraphNodeFindInClone(orig_node, cloned_graph), "cuGraphNodeFindInClone")
+
+
+def capturing_graph(stream: int):
+    """The live ``CUgraph`` being captured on ``stream``, or None if ``stream`` is not capturing."""
+    res = ok(cu.cuStreamGetCaptureInfo(cu.CUstream(stream)), "cuStreamGetCaptureInfo")
+    status = res[0]
+    if int(status) != int(cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE):
+        return None
+    return res[2]
+
+
+def is_kernel_node(node) -> bool:
+    return (
+        ok(cu.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+        == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+    )
+
+
+def kernel_node_at(node) -> KernelNode:
+    """Read ``KernelNode`` parameters from a single ``CUgraphNode`` handle."""
+    return KernelNode(
+        node, ok(cu.cuGraphKernelNodeGetParams(node), "cuGraphKernelNodeGetParams")
+    )
+
+
+def linear_kernel_nodes(graph) -> list[KernelNode]:
+    """Return all nodes of a single-stream throwaway capture in exact launch order.
+
+    Raises ``ValueError`` if the graph contains non-kernel nodes (e.g. memset/memcpy) or branches.
+    """
+    all_nodes = nodes(graph)
+    if not all_nodes:
+        return []
+    kernel_type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+    by_id = {}
+    for n in all_nodes:
+        if ok(cu.cuGraphNodeGetType(n), "cuGraphNodeGetType") != kernel_type:
+            raise ValueError("re-launched op recorded a non-kernel node")
+        by_id[int(n)] = n
+    if len(all_nodes) == 1:
+        return [kernel_node_at(all_nodes[0])]
+    nxt: dict[int, int] = {}
+    has_in: set[int] = set()
+    for f, t, _ in edges(graph):
+        fi, ti = int(f), int(t)
+        if fi in nxt or ti in has_in:
+            raise ValueError("re-launched op graph is not a single linear chain")
+        nxt[fi] = ti
+        has_in.add(ti)
+    roots = [nid for nid in by_id if nid not in has_in]
+    if len(roots) != 1:
+        raise ValueError("re-launched op graph has no unique root")
+    ordered = []
+    cur: Optional[int] = roots[0]
+    while cur is not None:
+        ordered.append(kernel_node_at(by_id[cur]))
+        cur = nxt.get(cur)
+    if len(ordered) != len(all_nodes):
+        raise ValueError("re-launched op graph is disconnected")
+    return ordered
 
 
 def destroy_graph(graph) -> None:
