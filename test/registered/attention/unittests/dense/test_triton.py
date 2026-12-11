@@ -1,13 +1,15 @@
 import dataclasses
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention import verify_splitkv
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
@@ -537,6 +539,46 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
                     breakable=False,
                     static_num_tokens=static_num_tokens,
                 )
+
+    @unittest.skipUnless(
+        torch.version.cuda or is_gfx95_supported(),
+        "the backend verifies with split-KV at topk 1 on CUDA and gfx95 only",
+    )
+    def test_pool_layouts_split_kv_verify(self):
+        """A topk-1 target verify reads every layout's prefix rows through the
+        split-KV verify kernel, without falling back to the extend kernel."""
+        case = DenseAttentionCase(
+            name="pool_layout_split_kv_verify",
+            backend="triton",
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=16,
+            prefix_lens=(14, 31),
+            extend_lens=(3, 3),
+            speculative_eagle_topk=1,
+        )
+        served = []
+        verify = verify_splitkv.verify_splitkv_fwd
+
+        def recording_verify(*args, **kwargs):
+            served.append(verify(*args, **kwargs))
+            return served[-1]
+
+        outputs = {}
+        for layout in POOL_LAYOUTS:
+            served.clear()
+            # The backend binds the kernel entry when it is constructed.
+            with patch.object(verify_splitkv, "verify_splitkv_fwd", recording_verify):
+                outputs[layout] = run_dense_spec_verify_case(
+                    self, dataclasses.replace(case, pool_layout=layout), topk=1
+                )
+            self.assertTrue(served and all(served), f"{layout}: {served}")
+        for layout in POOL_LAYOUTS[1:]:
+            self.assertTrue(
+                torch.equal(outputs[layout], outputs["flat"]),
+                f"the {layout} pool's verify output differs from the flat pool's",
+            )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
         for case in self.CUDA_GRAPH_CASES:

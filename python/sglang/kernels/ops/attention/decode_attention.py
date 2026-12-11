@@ -32,7 +32,11 @@ from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
 )
-from sglang.kernels.ops.kvcache.paged_rows import head_offset, paged_rows
+from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
+    kernel_page_size,
+    page_and_row_stride,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_core_count,
@@ -243,14 +247,11 @@ def _mla_launch_plan(
 def _kv_page_size(k_buffer, v_buffer, page_size: int) -> int:
     """The kernels' ``PAGE_SIZE``: 1, their flat path, unless a paged
     ``[pages, page_size, heads, dim]`` view's pages are not packed (`paged_rows`)."""
-    layouts = (paged_rows(k_buffer), paged_rows(v_buffer))
-    if all(layout.packed for layout in layouts):
-        return 1
-    for layout in layouts:
-        assert layout.packed or layout.page_size == page_size, (
-            f"a KV view of page size {layout.page_size} read with page_size={page_size}"
-        )
-    return page_size
+    view_page_size = kernel_page_size(k_buffer, v_buffer)
+    assert view_page_size in (1, page_size), (
+        f"a KV view of page size {view_page_size} read with page_size={page_size}"
+    )
+    return view_page_size
 
 
 def _extract_kv_strides(buf, page_size: int):
@@ -262,10 +263,8 @@ def _extract_kv_strides(buf, page_size: int):
     """
     if buf.ndim not in (3, 4):
         raise ValueError(f"unexpected KV buffer ndim={buf.ndim}, shape={buf.shape}")
-    layout = paged_rows(buf)
-    # Packed rows step by row_stride, so a kernel page of them spans page_size rows.
-    page_stride = page_size * layout.row_stride if layout.packed else layout.page_stride
-    return layout.row_stride, buf.stride(-2), page_stride, layout.row_stride
+    page_stride, row_stride = page_and_row_stride(buf, page_size)
+    return row_stride, buf.stride(-2), page_stride, row_stride
 
 
 @triton.jit

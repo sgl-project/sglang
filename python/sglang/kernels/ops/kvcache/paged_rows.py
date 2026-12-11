@@ -50,6 +50,28 @@ def paged_rows(buffer: torch.Tensor) -> PagedRows:
     return PagedRows(page_size, buffer.stride(0), row_stride)
 
 
+def kernel_page_size(*buffers: torch.Tensor) -> int:
+    """The one ``PAGE_SIZE`` of a kernel reading all of ``buffers``: 1, its flat
+    path, unless some buffer's pages are not packed."""
+    sizes = {
+        layout.page_size for layout in map(paged_rows, buffers) if not layout.packed
+    }
+    if len(sizes) > 1:
+        raise ValueError(f"one kernel reads pages of sizes {sorted(sizes)}")
+    return sizes.pop() if sizes else 1
+
+
+def page_and_row_stride(buffer: torch.Tensor, page_size: int) -> tuple[int, int]:
+    """``buffer``'s ``(page_stride, row_stride)`` for `paged_row_offset` with the
+    ``PAGE_SIZE`` of `kernel_page_size`."""
+    layout = paged_rows(buffer)
+    if layout.packed:
+        # Packed rows step by row_stride, so a kernel page of them spans page_size rows.
+        return page_size * layout.row_stride, layout.row_stride
+    assert layout.page_size == page_size, (layout.page_size, page_size)
+    return layout.page_stride, layout.row_stride
+
+
 def row_index(buffer: torch.Tensor, loc: torch.Tensor):
     """An index that selects token rows ``loc`` of ``buffer``, to read or assign."""
     if buffer.dim() != 4:

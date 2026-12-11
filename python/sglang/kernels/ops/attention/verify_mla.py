@@ -17,7 +17,12 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.verify_splitkv import _AMD_LAUNCH_KWARGS
-from sglang.kernels.ops.kvcache.paged_rows import rows_fit_int32
+from sglang.kernels.ops.kvcache.paged_rows import (
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+    rows_fit_int32,
+)
 
 MAX_N_SPLITS = 32  # Grid split dim upper bound
 TARGET_PROGRAMS = 512  # Target total stage-1 programs
@@ -42,6 +47,22 @@ def block_config(head_dim):
     """
     return _BLOCK_CONFIG.get(
         head_dim, (DEFAULT_BLOCK_H, DEFAULT_BLOCK_N, DEFAULT_NUM_WARPS)
+    )
+
+
+def _cache_strides(k_buffer, v_buffer):
+    """``PAGE_SIZE`` and the prefix kernels' cache strides, in their order:
+    K and V rows, K and V heads, K and V pages."""
+    page_size = kernel_page_size(k_buffer, v_buffer)
+    k_page_stride, k_row_stride = page_and_row_stride(k_buffer, page_size)
+    v_page_stride, v_row_stride = page_and_row_stride(v_buffer, page_size)
+    return page_size, (
+        k_row_stride,
+        v_row_stride,
+        k_buffer.stride(-2),
+        v_buffer.stride(-2),
+        k_page_stride,
+        v_page_stride,
     )
 
 
@@ -74,6 +95,8 @@ def _verify_mla_prefix_stage1(
     stride_buf_vbs,
     stride_buf_kh,
     stride_buf_vh,
+    stride_buf_kpage,
+    stride_buf_vpage,
     stride_ob,
     stride_oh,
     stride_os,
@@ -94,6 +117,7 @@ def _verify_mla_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
     # `rows_fit_int32` for both caches: an int32 kv_indices stream stays 32-bit.
     ROWS_I32: tl.constexpr,
 ):
@@ -174,10 +198,10 @@ def _verify_mla_prefix_stage1(
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n, mask=n_mask, other=0
             )
-            if not ROWS_I32:
-                # int64: an int32 slot times a 32-bit stride can pass 2**31.
-                kv_loc = kv_loc.to(tl.int64)
-            base = kv_loc[None, :] * stride_buf_kbs + kv_head_off_k
+            k_rows = paged_row_offset(
+                kv_loc, stride_buf_kpage, stride_buf_kbs, PAGE_SIZE, ROWS_I32
+            )
+            base = k_rows[None, :] + kv_head_off_k
             k_nope = tl.load(
                 K_Buffer + base + offs_dn[:, None],
                 mask=(offs_dn[:, None] < NOPE_DIM) & n_mask[None, :],
@@ -200,11 +224,11 @@ def _verify_mla_prefix_stage1(
 
             # MLA exposes its latent V through V_Buffer; ordinary shared-KV
             # attention has an independent V cache. Both use this same load.
+            v_rows = paged_row_offset(
+                kv_loc, stride_buf_vpage, stride_buf_vbs, PAGE_SIZE, ROWS_I32
+            )
             v = tl.load(
-                V_Buffer
-                + kv_loc[:, None] * stride_buf_vbs
-                + kv_head_off_v
-                + offs_dv[None, :],
+                V_Buffer + v_rows[:, None] + kv_head_off_v + offs_dv[None, :],
                 mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
                 other=0.0,
             )
@@ -481,6 +505,7 @@ class VerifyMLA:
         v_scale,
         sliding_window_size=-1,
     ):
+        page_size, cache_strides = _cache_strides(k_buffer, v_buffer)
         grid = (bs, self.n_head_blocks, num_splits)
         _verify_mla_prefix_stage1[grid](
             q_extend,
@@ -497,10 +522,7 @@ class VerifyMLA:
             num_splits,
             q_extend.stride(0),
             q_extend.stride(1),
-            k_buffer.stride(0),
-            v_buffer.stride(0),
-            k_buffer.stride(1),
-            v_buffer.stride(1),
+            *cache_strides,
             self.att_out.stride(0),
             self.att_out.stride(1),
             self.att_out.stride(2),
@@ -521,6 +543,7 @@ class VerifyMLA:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             SLIDING_WINDOW_SIZE=sliding_window_size,
+            PAGE_SIZE=page_size,
             ROWS_I32=rows_fit_int32(k_buffer, v_buffer),
             num_warps=self.num_warps,
             num_stages=self.prefix_num_stages,
@@ -734,14 +757,16 @@ def can_handle(
     kv_group_num = h_q // h_kv
     if h_kv > 1 and (kv_group_num & (kv_group_num - 1)) != 0:
         return False
-    # head dims must match buffers.
-    if k_buffer.shape[1] != h_kv or v_buffer.shape[1] != h_kv:
+    # head dims must match buffers: [slots, H_KV, D] or [pages, page_size, H_KV, D].
+    if k_buffer.dim() not in (3, 4) or v_buffer.dim() not in (3, 4):
+        return False
+    if k_buffer.shape[-2] != h_kv or v_buffer.shape[-2] != h_kv:
         return False
     if q_extend.shape[2] != k_extend.shape[2]:
         return False
-    if q_extend.shape[2] != k_buffer.shape[2]:
+    if q_extend.shape[2] != k_buffer.shape[-1]:
         return False
-    if v_extend.shape[2] != v_buffer.shape[2]:
+    if v_extend.shape[2] != v_buffer.shape[-1]:
         return False
     # NOTE: must NOT read any tensor *values* here (no .item()/.cpu()): the
     # target-verify step runs inside a captured CUDA/HIP graph, where a

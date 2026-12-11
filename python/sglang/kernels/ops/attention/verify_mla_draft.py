@@ -16,10 +16,12 @@ from sglang.kernels.ops.attention.verify_mla import (
     TARGET_PROGRAMS,
     VerifyMLA,
     _active_splits,
+    _cache_strides,
     _get_vmla,
     can_handle,
 )
 from sglang.kernels.ops.attention.verify_splitkv import _AMD_LAUNCH_KWARGS
+from sglang.kernels.ops.kvcache.paged_rows import paged_row_offset
 
 # The MLA draft (Dv 512) splits further: at bs1 / 64K the 3 head blocks x 32 splits
 # walk 2K keys each and leave most MI350X CUs idle.
@@ -61,6 +63,8 @@ def _draft_verify_prefix_stage1(
     stride_buf_vbs,
     stride_buf_kh,
     stride_buf_vh,
+    stride_buf_kpage,
+    stride_buf_vpage,
     stride_ob,
     stride_oh,
     stride_os,
@@ -86,6 +90,7 @@ def _draft_verify_prefix_stage1(
     # verify_mla's SLIDING_WINDOW_SIZE it needs no -inf guards: no split is ever fully
     # masked.
     TRIM_WINDOW: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     head_block = tl.program_id(1)
@@ -162,11 +167,13 @@ def _draft_verify_prefix_stage1(
         for start_n in tl.range(split_start, split_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_mask = offs_n < split_end
-            # int64: an int32 slot times a 32-bit stride can pass 2**31.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n, mask=n_mask, other=0
-            ).to(tl.int64)
-            base = kv_loc[None, :] * stride_buf_kbs + kv_head_off_k
+            )
+            k_rows = paged_row_offset(
+                kv_loc, stride_buf_kpage, stride_buf_kbs, PAGE_SIZE
+            )
+            base = k_rows[None, :] + kv_head_off_k
             k_nope = tl.load(
                 K_Buffer + base + offs_dn[:, None],
                 mask=(offs_dn[:, None] < NOPE_DIM) & n_mask[None, :],
@@ -194,11 +201,11 @@ def _draft_verify_prefix_stage1(
 
             # MLA exposes its latent V through V_Buffer; ordinary shared-KV
             # attention has an independent V cache. Both use this same load.
+            v_rows = paged_row_offset(
+                kv_loc, stride_buf_vpage, stride_buf_vbs, PAGE_SIZE
+            )
             v = tl.load(
-                V_Buffer
-                + kv_loc[:, None] * stride_buf_vbs
-                + kv_head_off_v
-                + offs_dv[None, :],
+                V_Buffer + v_rows[:, None] + kv_head_off_v + offs_dv[None, :],
                 mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
                 other=0.0,
             )
@@ -523,6 +530,7 @@ class DraftVerifyMLA(VerifyMLA):
         bf16_dot=False,
         window=0,
     ):
+        page_size, cache_strides = _cache_strides(k_buffer, v_buffer)
         grid = (bs, self.n_head_blocks, num_splits)
         _draft_verify_prefix_stage1[grid](
             q_extend,
@@ -539,10 +547,7 @@ class DraftVerifyMLA(VerifyMLA):
             num_splits,
             q_extend.stride(0),
             q_extend.stride(1),
-            k_buffer.stride(0),
-            v_buffer.stride(0),
-            k_buffer.stride(1),
-            v_buffer.stride(1),
+            *cache_strides,
             att_out.stride(0),
             att_out.stride(1),
             att_out.stride(2),
@@ -564,6 +569,7 @@ class DraftVerifyMLA(VerifyMLA):
             BLOCK_N=self.block_n,
             BF16_DOT=bf16_dot,
             TRIM_WINDOW=window,
+            PAGE_SIZE=page_size,
             num_warps=self.num_warps,
             # 2 stages spill on the MLA tile and miscompute
             num_stages=1,

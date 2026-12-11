@@ -10,6 +10,8 @@ from sglang.kernels.ops.kvcache.paged_rows import (
     PagedRows,
     flat_row_view,
     head_offset,
+    kernel_page_size,
+    page_and_row_stride,
     paged_row_offset,
     paged_rows,
     rows_fit_int32,
@@ -178,6 +180,19 @@ def test_layout_of_flat_packed_and_paged_buffers():
     assert paged_rows(paged).kernel_args() == (4, 320, 32)
     with pytest.raises(AssertionError):
         flat_row_view(paged)
+
+
+def test_one_kernel_page_size_reads_packed_and_paged_buffers():
+    # A packed K read beside a paged V steps P of its rows per kernel page.
+    flat_k = torch.zeros(24, 1, 16, dtype=torch.uint8)
+    paged_v = torch.zeros(6, 320, dtype=torch.uint8)[:, 64:192].view(6, 4, 1, 32)
+    assert kernel_page_size(flat_k, flat_k) == 1
+    assert kernel_page_size(flat_k, paged_v) == 4
+    assert page_and_row_stride(flat_k, 4) == (64, 16)
+    assert page_and_row_stride(paged_v, 4) == (320, 32)
+    other = torch.zeros(3, 640, dtype=torch.uint8)[:, :512].view(3, 8, 1, 64)
+    with pytest.raises(ValueError):
+        kernel_page_size(paged_v, other)
 
 
 def test_rows_fit_int32_bounds_the_last_element_not_the_count():

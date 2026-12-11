@@ -86,6 +86,8 @@ class DenseAttentionCase:
     # Where the pool keeps its K and V rows (`pool_layouts.POOL_LAYOUTS`).
     pool_layout: str = "flat"
     deterministic: bool = False
+    # --speculative-eagle-topk; at 1 a Triton target verify takes its split-KV kernel.
+    speculative_eagle_topk: int = 0
 
     @property
     def batch_size(self) -> int:
@@ -384,7 +386,7 @@ class MockModelRunner(ModelRunner):
             pp_size=1,
             revision=None,
             speculative_algorithm=None,
-            speculative_eagle_topk=0,
+            speculative_eagle_topk=case.speculative_eagle_topk,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_num_steps=max(0, speculative_num_draft_tokens - 1),
             tp_size=1,
