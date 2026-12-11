@@ -1175,8 +1175,8 @@ class DSV4Metadata:
     # extend's metadata builder; the late-layer tail's metadata reads the same dict.
     low_ratio_k_slots: Optional[Dict[int, torch.Tensor]] = None
     # The indexer's batch-only plan per low ratio, filled by its first layer
-    # (scoring.prefill_index_plan); one per metadata, as the rows differ.
-    low_ratio_index_plans: Optional[Dict[int, object]] = None
+    # (scoring.prefill_index_plan / _get_torch_prefill_plan); one per metadata, as the rows differ.
+    low_ratio_index_plans: Optional[Dict[object, object]] = None
 
     # Per-step scratch for TP-padded query heads, zeroed by the first user.
     # Later layers overwrite real heads and preserve the zero padding.
