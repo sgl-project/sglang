@@ -665,10 +665,14 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         second_per_grid_ts=None,
     ):
         if video_timestamps is not None and video_idx < len(video_timestamps):
-            return video_timestamps[video_idx]
+            timestamps = video_timestamps[video_idx]
+            if timestamps is not None:
+                return timestamps
         if second_per_grid_ts is not None and video_idx < len(second_per_grid_ts):
-            step = float(second_per_grid_ts[video_idx])
-            return [frame_idx * step for frame_idx in range(num_frames)]
+            step_val = second_per_grid_ts[video_idx]
+            if step_val is not None:
+                step = float(step_val)
+                return [frame_idx * step for frame_idx in range(num_frames)]
         return None
 
     def _build_epd_video_input_ids(

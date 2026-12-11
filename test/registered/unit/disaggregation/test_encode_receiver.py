@@ -353,6 +353,71 @@ class TestSelectMMProcessorPrompt(CustomTestCase):
             self.assertEqual(selected, [7, 8])
             self.assertIsInstance(selected, list)
 
+    def test_get_mm_extra_meta_preserves_missing_video_timestamp_slots(self):
+        img_part = EmbeddingData(
+            req_id="rollout-req",
+            num_parts=3,
+            part_idx=0,
+            grid_dim=torch.tensor([[1, 2, 2]]),
+            modality=Modality.IMAGE,
+            embedding=torch.zeros(1, 4),
+        )
+        # First video encoder omits video_timestamps / second_per_grid_ts during rollout.
+        video_part_0 = EmbeddingData(
+            req_id="rollout-req",
+            num_parts=3,
+            part_idx=1,
+            grid_dim=torch.tensor([[2, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(8, 4),
+        )
+        video_part_1 = EmbeddingData(
+            req_id="rollout-req",
+            num_parts=3,
+            part_idx=2,
+            grid_dim=torch.tensor([[2, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(8, 4),
+            video_timestamps=[[5.0, 6.0]],
+            second_per_grid_ts=torch.tensor([1.0]),
+        )
+
+        agg = MultiModalEmbeddingData.from_embedding_data(img_part, model_type="glm4v")
+        agg.add(video_part_0)
+        agg.add(video_part_1)
+        extra = agg.get_mm_extra_meta()
+
+        self.assertEqual(extra["video_timestamps"], [None, [5.0, 6.0]])
+        self.assertIsNone(extra["second_per_grid_ts"][0])
+        self.assertEqual(float(extra["second_per_grid_ts"][1]), 1.0)
+
+        # Multi-video part missing timestamps preserves one None slot per video row.
+        multi_missing = EmbeddingData(
+            req_id="multi-rollout",
+            num_parts=2,
+            part_idx=0,
+            grid_dim=torch.tensor([[2, 4, 4], [3, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(20, 4),
+        )
+        trailing_present = EmbeddingData(
+            req_id="multi-rollout",
+            num_parts=2,
+            part_idx=1,
+            grid_dim=torch.tensor([[2, 4, 4]]),
+            modality=Modality.VIDEO,
+            embedding=torch.zeros(8, 4),
+            video_timestamps=[[9.0, 10.0]],
+        )
+        agg_multi = MultiModalEmbeddingData.from_embedding_data(
+            multi_missing, model_type="glm5_next"
+        )
+        agg_multi.add(trailing_present)
+        self.assertEqual(
+            agg_multi.get_mm_extra_meta()["video_timestamps"],
+            [None, None, [9.0, 10.0]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

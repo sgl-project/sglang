@@ -463,14 +463,19 @@ class EncoderPreprocessor:
             target_fps=video_config.get("fps"),
             max_frame_count=video_config.get("max_frames"),
         )
-        n_units = len(global_indices) // 2
+        temporal_patch_size = (
+            getattr(self.video_processor, "temporal_patch_size", 2) or 2
+        )
+        n_units = len(global_indices) // temporal_patch_size
         base, remainder = divmod(n_units, tp_size)
         gpu_sample_counts = [
             base + (1 if rank < remainder else 0) for rank in range(tp_size)
         ]
         start = sum(gpu_sample_counts[:tp_rank])
         count = gpu_sample_counts[tp_rank]
-        local_indices = global_indices[2 * start : 2 * (start + count)]
+        local_indices = global_indices[
+            temporal_patch_size * start : temporal_patch_size * (start + count)
+        ]
 
         local_error = None
         frames = None
@@ -527,6 +532,8 @@ class EncoderPreprocessor:
             "fps": video_fps,
             "n_units": n_units,
             "gpu_sample_counts": gpu_sample_counts,
+            "shard_offset": start,
+            "shard_count": count,
         }
         return [frames], video_processor_kwargs
 
@@ -771,11 +778,11 @@ class EncoderPreprocessor:
             raise ValueError("No video processor available")
 
         videos, video_processor_kwargs = await self._flatten_and_load_videos(mm_items)
+        call_kwargs = dict(video_processor_kwargs)
+        dp_meta = call_kwargs.pop("_dp_meta", None)
         processor_input = await asyncio.get_running_loop().run_in_executor(
             self.preproc_executor,
-            functools.partial(
-                self.video_processor, videos=videos, **video_processor_kwargs
-            ),
+            functools.partial(self.video_processor, videos=videos, **call_kwargs),
         )
 
         if (
@@ -832,15 +839,50 @@ class EncoderPreprocessor:
                 getattr(self.video_processor, "temporal_patch_size", 2) or 2
             )
             video_metadata = video_processor_kwargs.get("video_metadata")
-            dp_meta = video_processor_kwargs.get("_dp_meta")
-            if video_metadata is None and dp_meta is not None:
-                video_metadata = [
-                    {
-                        "fps": dp_meta.get("fps"),
-                        "frames_indices": dp_meta.get("global_indices"),
-                    }
+            if dp_meta is not None:
+                local_video_grid_thw = torch.as_tensor(video_grid_thw)
+                local_num_frames = int(local_video_grid_thw[0][0])
+                video_fps = dp_meta.get("fps") or 24
+                frames_indices = dp_meta.get("global_indices") or []
+                all_timestamps = [
+                    frame_idx / video_fps for frame_idx in frames_indices
+                ][::temporal_patch_size]
+                shard_offset = int(dp_meta.get("shard_offset", 0))
+                local_timestamps = self._select_glm_patch_timestamps(
+                    all_timestamps, local_num_frames, offset=shard_offset
+                )
+                gpu_sample_counts = [
+                    int(count) for count in (dp_meta.get("gpu_sample_counts") or ())
                 ]
-            if video_metadata is not None:
+                n_units = int(
+                    dp_meta.get("n_units") or sum(gpu_sample_counts) or local_num_frames
+                )
+                if gpu_sample_counts:
+                    gathered_timestamps: List[float] = []
+                    rank_offset = 0
+                    for rank_count in gpu_sample_counts:
+                        gathered_timestamps.extend(
+                            self._select_glm_patch_timestamps(
+                                all_timestamps, rank_count, offset=rank_offset
+                            )
+                        )
+                        rank_offset += rank_count
+                else:
+                    gathered_timestamps = self._select_glm_patch_timestamps(
+                        all_timestamps, n_units, offset=0
+                    )
+                global_video_grid_thw = local_video_grid_thw.clone()
+                global_video_grid_thw[0, 0] = n_units
+                processor_input["local_video_grid_thw"] = local_video_grid_thw
+                processor_input["video_grid_thw"] = global_video_grid_thw
+                processor_input["dp_decode_sharded"] = True
+                processor_input["dp_meta"] = {
+                    **dp_meta,
+                    "shard_offset": shard_offset,
+                    "local_timestamps": local_timestamps,
+                }
+                processor_input["video_timestamps"] = [gathered_timestamps]
+            elif video_metadata is not None:
                 video_timestamps = []
                 for idx, metadata in enumerate(video_metadata):
                     if idx >= len(video_grid_thw):
@@ -859,9 +901,9 @@ class EncoderPreprocessor:
                     timestamps = [
                         frame_idx / video_fps for frame_idx in frames_indices
                     ][::temporal_patch_size]
-                    selected = list(timestamps[:num_frames])
-                    while len(selected) < num_frames:
-                        selected.append(selected[-1] if selected else 0.0)
+                    selected = self._select_glm_patch_timestamps(
+                        timestamps, num_frames, offset=0
+                    )
                     video_timestamps.append(selected)
                 processor_input["video_timestamps"] = video_timestamps
 
@@ -1014,6 +1056,24 @@ class EncoderPreprocessor:
     # ------------------------------------------------------------------
     # Video Timestamp Computation
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _select_glm_patch_timestamps(
+        all_timestamps: List[float],
+        num_frames: int,
+        offset: int = 0,
+    ) -> List[float]:
+        if num_frames <= 0:
+            return []
+        selected = list(all_timestamps[offset : offset + num_frames])
+        pad_val = (
+            selected[-1]
+            if selected
+            else (all_timestamps[-1] if all_timestamps else 0.0)
+        )
+        if len(selected) < num_frames:
+            selected.extend([pad_val] * (num_frames - len(selected)))
+        return selected
 
     def _calculate_timestamps(self, indices, video_fps: float, merge_size: int = 2):
         if not isinstance(indices, list):

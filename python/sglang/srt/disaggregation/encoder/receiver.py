@@ -596,6 +596,7 @@ class MultiModalEmbeddingData(EmbeddingData):
             embedding_shape,
             **kwargs,
         )
+        self.model_type = model_type
         self.video_meta_attrs = video_meta_attrs_for(model_type)
         self.img_grid_thw = [None] * num_parts
         self.video_grid_thw = [None] * num_parts
@@ -701,6 +702,38 @@ class MultiModalEmbeddingData(EmbeddingData):
     def ready(self):
         return sum(self.ready_list) == self.num_parts
 
+    def _video_count_for_part(self, part_idx: int) -> int:
+        grid = self.video_grid_thw[part_idx]
+        if grid is None:
+            return 1 if self.modality_list[part_idx] == Modality.VIDEO else 0
+        if isinstance(grid, (torch.Tensor, np.ndarray)):
+            return int(grid.shape[0]) if grid.ndim >= 2 else 1
+        if isinstance(grid, (list, tuple)):
+            if not grid:
+                return 0
+            if isinstance(grid[0], (int, float, np.generic)):
+                return 1
+            return len(grid)
+        return 1
+
+    def _align_per_video_meta(self, lst: list) -> list:
+        aligned = []
+        for part_idx, part_val in enumerate(lst):
+            num_videos = self._video_count_for_part(part_idx)
+            if part_val is not None:
+                if (
+                    isinstance(part_val, torch.Tensor) and part_val.ndim == 0
+                ) or isinstance(part_val, (int, float, np.generic)):
+                    items = [part_val]
+                else:
+                    items = list(part_val)
+                aligned.extend(items)
+                if len(items) < num_videos:
+                    aligned.extend([None] * (num_videos - len(items)))
+            elif num_videos > 0:
+                aligned.extend([None] * num_videos)
+        return aligned
+
     def get_mm_extra_meta(self):
         """Build kwargs for mm_processor.get_mm_data() from grid and optional video meta."""
         kwargs = {
@@ -710,6 +743,7 @@ class MultiModalEmbeddingData(EmbeddingData):
                 self.audio_feature_lens, flatten_items=True
             ),
         }
+        is_mimo = bool(self.model_type and "mimo" in self.model_type.lower())
         for attr in self.video_meta_attrs:
             lst = getattr(self, attr, None)
             if not lst:
@@ -719,6 +753,10 @@ class MultiModalEmbeddingData(EmbeddingData):
                 continue
             if attr in _VIDEO_META_TENSOR_ATTRS:
                 kwargs[attr] = torch.cat(valid, dim=0)
+            elif attr == "second_per_grid_ts" or (
+                attr == "video_timestamps" and not is_mimo
+            ):
+                kwargs[attr] = self._align_per_video_meta(lst)
             else:
                 kwargs[attr] = list(itertools.chain(*valid))
         for attr in _GENERAL_IMAGE_META_ATTRS:

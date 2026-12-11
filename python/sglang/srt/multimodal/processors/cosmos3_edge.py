@@ -567,6 +567,8 @@ class Cosmos3EdgeProcessor(SGLangBaseProcessor):
             timestamps = (
                 video_timestamps[video_idx]
                 if video_timestamps is not None
+                and video_idx < len(video_timestamps)
+                and video_timestamps[video_idx] is not None
                 else [float(i) for i in range(num_frames)]
             )
             if len(timestamps) != num_frames:

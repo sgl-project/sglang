@@ -445,5 +445,89 @@ def test_glm4v_prefers_tokenized_epd_input_only():
     assert Glm4vImageProcessor.prefer_tokenized_epd_input is True
 
 
+def test_glm4v_epd_two_videos_missing_first_timestamps_does_not_shift_second_clip():
+    from sglang.srt.disaggregation.encoder.receiver import (
+        EmbeddingData,
+        MultiModalEmbeddingData,
+    )
+
+    ts_token_map = {
+        "5.0 seconds": [70, 71],
+        "6.0 seconds": [72, 73],
+    }
+
+    class _FakeTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return list(ts_token_map[text])
+
+    class _FakeGlm5NextHFProcessor:
+        def replace_frame_token_id(self, timestamp_sec, num_image_tokens=1):
+            return (
+                f"<|begin_of_image|>{'<|image|>' * num_image_tokens}"
+                f"<|end_of_image|>{timestamp_sec:.1f} seconds"
+            )
+
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor._tokenizer = _FakeTokenizer()
+    processor._processor = _FakeGlm5NextHFProcessor()
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    part0 = EmbeddingData(
+        req_id="rollout",
+        num_parts=2,
+        part_idx=0,
+        grid_dim=torch.tensor([[2, 4, 4]], dtype=torch.long),
+        modality=Modality.VIDEO,
+        embedding=torch.ones(8, 4),
+    )
+    part1 = EmbeddingData(
+        req_id="rollout",
+        num_parts=2,
+        part_idx=1,
+        grid_dim=torch.tensor([[2, 4, 4]], dtype=torch.long),
+        modality=Modality.VIDEO,
+        embedding=torch.full((8, 4), 2.0),
+        video_timestamps=[[5.0, 6.0]],
+    )
+    agg = MultiModalEmbeddingData.from_embedding_data(part0, model_type="glm4v")
+    agg.add(part1)
+
+    output = processor.get_validated_mm_data(
+        [5, 101, 100, 102, 6, 101, 100, 102, 7],
+        agg.get_embedding(is_concat=True),
+        **agg.get_mm_extra_meta(),
+    )
+
+    expected_ids = (
+        # First clip: no timestamp tokens after IM_END (96)
+        [5, 101, 97]
+        + [99] * 4
+        + [96, 97]
+        + [99] * 4
+        + [96, 102, 6]
+        # Second clip: preserves its own 5.0s / 6.0s timestamp tokens
+        + [101, 97]
+        + [99] * 4
+        + [96, 70, 71, 97]
+        + [99] * 4
+        + [96, 72, 73, 102, 7]
+    )
+    assert output.input_ids == expected_ids
+    assert len(output.mm_items) == 2
+    assert torch.equal(output.mm_items[0].precomputed_embeddings, torch.ones(8, 4))
+    assert torch.equal(
+        output.mm_items[1].precomputed_embeddings, torch.full((8, 4), 2.0)
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -351,13 +351,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 for frame_idx in range(num_frames):
                     if frame_idx > 0:
                         modality_list.append(Modality.VIDEO)
-                    curr_time = curr_timestamps[frame_idx]
-                    timestamp_text = f"<{curr_time:.1f} seconds>"
-                    timestamp_tokens = self._processor.tokenizer.encode(
-                        timestamp_text, add_special_tokens=False
-                    )
-                    video_tokens.extend(timestamp_tokens)
-                    _current_offset += len(timestamp_tokens)
+                    if curr_timestamps is not None and frame_idx < len(curr_timestamps):
+                        curr_time = curr_timestamps[frame_idx]
+                        timestamp_text = f"<{curr_time:.1f} seconds>"
+                        timestamp_tokens = self._processor.tokenizer.encode(
+                            timestamp_text, add_special_tokens=False
+                        )
+                        video_tokens.extend(timestamp_tokens)
+                        _current_offset += len(timestamp_tokens)
                     if vision_start_token_id is not None:
                         video_tokens.append(vision_start_token_id)
                         _current_offset += 1

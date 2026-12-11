@@ -777,8 +777,8 @@ def run_dp_sharded_mrope_vision_model(
         else:
             out_embeddings = torch.empty(
                 (n_tok, *image_embeds_local.shape[1:]),
-                dtype=input_dtype,
-                device=input_device,
+                dtype=image_embeds_local.dtype,
+                device=image_embeds_local.device,
             )
         get_parallel().attn_tp_group.broadcast(out_embeddings, src=owner_local)
         return out_embeddings
