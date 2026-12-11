@@ -457,6 +457,10 @@ _UINT4_TABLE = [
 
 
 def uint4_config(rows, num_experts):
+    if is_batch_invariant_mode_enabled():
+        # one tile and one K order (no split) for every batch; BK 64 divides both K
+        # widths (2304, 1152) and the 128-wide scale group
+        return GemmConfig(16, 128, 64, 1, 2, 2)
     for max_rows, cfg in _UINT4_TABLE:
         if max_rows is None or rows <= max_rows * num_experts // 128:
             return cfg
