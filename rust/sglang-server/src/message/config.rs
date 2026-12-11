@@ -1059,6 +1059,9 @@ pub struct ModelConfig {
     pub model_type: Option<String>,
     /// HF `architectures`, reported by model info.
     pub architectures: Option<Vec<String>>,
+    /// The media settings this server runs beyond the checkpoint's processor
+    /// files, reported by `api.v1` model info.
+    pub media_settings: Option<sglang_api_types::api::v1::MediaSettings>,
     /// Resolved context length (`max_model_len` in `/v1/models`); the ceiling
     /// for input + `max_new_tokens`.
     pub context_len: u64,
@@ -1081,7 +1084,7 @@ pub struct ModelConfig {
 #[pyo3::pymethods]
 impl ModelConfig {
     #[new]
-    #[pyo3(signature = (*, context_len, vocab_size, is_multimodal, default_sampling_params, model_type, architectures))]
+    #[pyo3(signature = (*, context_len, vocab_size, is_multimodal, default_sampling_params, model_type, architectures, media_settings))]
     fn py_new(
         context_len: u64,
         vocab_size: u64,
@@ -1089,15 +1092,24 @@ impl ModelConfig {
         default_sampling_params: DefaultSamplingParams,
         model_type: Option<String>,
         architectures: Option<Vec<String>>,
-    ) -> Self {
-        Self {
+        media_settings: Option<String>,
+    ) -> pyo3::PyResult<Self> {
+        // The `api.v1` JSON form of `MediaSettings`.
+        let media_settings = media_settings
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid media_settings: {e}"))
+            })?;
+        Ok(Self {
             context_len,
             vocab_size,
             is_multimodal,
             default_sampling_params,
             model_type,
             architectures,
-        }
+            media_settings,
+        })
     }
 }
 
@@ -1108,6 +1120,7 @@ impl Default for ModelConfig {
             context_len: 2048,
             model_type: None,
             architectures: None,
+            media_settings: None,
             vocab_size: 1000,
             is_multimodal: false,
             default_sampling_params: DefaultSamplingParams::default(),

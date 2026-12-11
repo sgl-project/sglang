@@ -67,6 +67,7 @@ impl CoreHandle {
             disaggregation_mode: facts.disaggregation_mode,
             model_type: metadata.model_type.clone(),
             architectures: metadata.architectures.clone(),
+            media_settings: metadata.media_settings.clone(),
             launch_fields: metadata.launch_model_info.clone(),
         }
     }

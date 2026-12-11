@@ -4233,6 +4233,7 @@ class GetModelInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     tool_call_parser: Optional[str] = None
     model_type: Optional[str] = None
     architectures: List[str] = []
+    media_settings: Optional[MediaSettings] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetModelInfoResponse":
@@ -4242,6 +4243,57 @@ class GetModelInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     def to_json_value(self) -> Dict[str, Any]:
         """Encode to a JSON-ready value (json.dumps-compatible)."""
         return encode_GetModelInfoResponse(self)
+
+
+class MediaSettings(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.MediaSettings: JSON object (unknown keys ignored)."""
+
+    image: Optional[ModalitySettings] = None
+    video: Optional[ModalitySettings] = None
+    audio: Optional[ModalitySettings] = None
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "MediaSettings":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_MediaSettings(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_MediaSettings(self)
+
+
+class ModalitySettings(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.ModalitySettings: JSON object (unknown keys ignored)."""
+
+    config_patches: Optional[Any] = None
+    stages: List[MediaStage] = []
+    inexact: bool = False
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "ModalitySettings":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_ModalitySettings(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_ModalitySettings(self)
+
+
+class MediaStage(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.MediaStage: JSON object (unknown keys ignored)."""
+
+    kind: str = ""
+    rule: str = ""
+    params: Optional[Any] = None
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "MediaStage":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_MediaStage(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_MediaStage(self)
 
 
 class GetServerInfoRequest(msgspec.Struct, kw_only=True, frozen=True):
@@ -12109,6 +12161,8 @@ def decode_GetModelInfoResponse(value: Any) -> GetModelInfoResponse:
             kw["model_type"] = None if x is None else _expect_str(x, expected="a string")
         elif key == "architectures":
             kw["architectures"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+        elif key == "media_settings":
+            kw["media_settings"] = None if x is None else decode_MediaSettings(x)
     return GetModelInfoResponse(**kw)
 
 
@@ -12126,6 +12180,77 @@ def encode_GetModelInfoResponse(v: GetModelInfoResponse) -> Dict[str, Any]:
     d["model_type"] = v.model_type
     if v.architectures:
         d["architectures"] = list(v.architectures)
+    if v.media_settings is not None:
+        d["media_settings"] = encode_MediaSettings(v.media_settings)
+    return d
+
+
+def decode_MediaSettings(value: Any) -> MediaSettings:
+    m = _expect_map(value, expected="struct MediaSettings")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "image":
+            kw["image"] = None if x is None else decode_ModalitySettings(x)
+        elif key == "video":
+            kw["video"] = None if x is None else decode_ModalitySettings(x)
+        elif key == "audio":
+            kw["audio"] = None if x is None else decode_ModalitySettings(x)
+    return MediaSettings(**kw)
+
+
+def encode_MediaSettings(v: MediaSettings) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.image is not None:
+        d["image"] = encode_ModalitySettings(v.image)
+    if v.video is not None:
+        d["video"] = encode_ModalitySettings(v.video)
+    if v.audio is not None:
+        d["audio"] = encode_ModalitySettings(v.audio)
+    return d
+
+
+def decode_ModalitySettings(value: Any) -> ModalitySettings:
+    m = _expect_map(value, expected="struct ModalitySettings")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "config_patches":
+            kw["config_patches"] = x
+        elif key == "stages":
+            kw["stages"] = [] if x is None else [decode_MediaStage(e) for e in _expect_seq(x, expected="a sequence")]
+        elif key == "inexact":
+            kw["inexact"] = _expect_bool(x, expected="a boolean")
+    return ModalitySettings(**kw)
+
+
+def encode_ModalitySettings(v: ModalitySettings) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    if v.config_patches is not None:
+        d["config_patches"] = v.config_patches
+    if v.stages:
+        d["stages"] = [encode_MediaStage(e) for e in v.stages]
+    d["inexact"] = v.inexact
+    return d
+
+
+def decode_MediaStage(value: Any) -> MediaStage:
+    m = _expect_map(value, expected="struct MediaStage")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "kind":
+            kw["kind"] = _expect_str(x, expected="a string")
+        elif key == "rule":
+            kw["rule"] = _expect_str(x, expected="a string")
+        elif key == "params":
+            kw["params"] = x
+    return MediaStage(**kw)
+
+
+def encode_MediaStage(v: MediaStage) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["kind"] = v.kind
+    d["rule"] = v.rule
+    if v.params is not None:
+        d["params"] = v.params
     return d
 
 

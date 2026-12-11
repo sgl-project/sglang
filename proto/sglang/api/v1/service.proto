@@ -239,6 +239,43 @@ message GetModelInfoResponse {
   // The HF config's `model_type` and `architectures`.
   optional string model_type = 10 [(sglang.json.v1.field_json).emit_null_when_absent = true];
   repeated string architectures = 11;
+  // Unset when this server processes no media.
+  MediaSettings media_settings = 12;
+}
+
+// What the engine runs for each modality beyond the checkpoint's processor
+// files. A router applies it so that it counts media tokens as the engine does.
+message MediaSettings {
+  ModalitySettings image = 1;
+  ModalitySettings video = 2;
+  ModalitySettings audio = 3;
+}
+
+message ModalitySettings {
+  // A JSON object of checkpoint file name to a JSON merge patch (RFC 7396) on
+  // that file. JSON carries the object itself; the protobuf field holds it as
+  // JSON text.
+  optional string config_patches = 1 [(sglang.json.v1.field_json).raw_json = true];
+  // The stages that the engine runs and the checkpoint's processor does not,
+  // in media order.
+  repeated MediaStage stages = 2;
+  // True when the token count depends on something these settings do not
+  // state.
+  bool inexact = 3;
+}
+
+message MediaStage {
+  // One of:
+  // - decode: bytes to frames or samples.
+  // - select: the frames or items that the engine keeps.
+  // - fit: the size of each image or frame before the processor.
+  // - process: the processor.
+  // - reduce: the tokens that the engine drops after the processor.
+  string kind = 1;
+  // The behavior that the stage runs, such as `up_to`.
+  string rule = 2;
+  // A JSON object of the rule's params.
+  optional string params = 3 [(sglang.json.v1.field_json).raw_json = true];
 }
 
 message GetServerInfoRequest {}
