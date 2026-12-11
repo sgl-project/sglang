@@ -767,6 +767,29 @@ def _pad_rows_symmetric(x: torch.Tensor, rows: int) -> torch.Tensor:
     return out
 
 
+def _attn_into_symmetric(attention, q, k, v, forward_batch, rows: int) -> torch.Tensor:
+    """``_pad_rows_symmetric(attention.attn(q, k, v, forward_batch), rows)`` without its copy: the attention backend
+    writes the rows straight into the TLX workspace view the all-to-all after it sends (handed over as
+    ``forward_batch._attn_output``, as a breakable prefill graph does); a backend that returns another tensor is
+    copied in. The padded rows are zeroed."""
+    tokens = q.shape[0]
+    width = attention.attn.tp_q_head_num * attention.attn.v_head_dim
+    buf = _symmetric_empty((rows, width), v)
+    if _tlx_ws is None or _tlx_ws.offset(buf) is None:
+        return _pad_rows_symmetric(attention.attn(q, k, v, forward_batch), rows)
+    previous = forward_batch._attn_output
+    forward_batch._attn_output = buf[:tokens]
+    try:
+        out = attention.attn(q, k, v, forward_batch)
+    finally:
+        forward_batch._attn_output = previous
+    if out.data_ptr() != buf.data_ptr():
+        buf[:tokens].copy_(out.view(tokens, width))
+    if tokens < rows:
+        buf[tokens:].zero_()
+    return buf
+
+
 def _tlx_sendable(x: torch.Tensor) -> bool:
     """``x`` [world, ...] can go through the TLX all-to-all as is: in the workspace, 16-byte blocks and offset."""
     return (
@@ -940,9 +963,8 @@ def _ulysses_attention_local_gate(
         [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
     )
     q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
     # Padded rows enter the norm-gate as zeros and leave as zeros, as when they were padded after it.
-    out = _pad_rows_symmetric(out, sp.padded)
+    out = _attn_into_symmetric(attention, q, k, v, forward_batch, sp.padded)
     heads = _all_to_all(out, group).view(world, rows, -1)
     if attention.ulysses_o_fp8 is None:
         return F.linear(
@@ -1000,8 +1022,7 @@ def _ulysses_attention_pipelined(
         [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
     )
     q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
-    out = _pad_rows_symmetric(out, sp.padded)
+    out = _attn_into_symmetric(attention, q, k, v, forward_batch, sp.padded)
     return _pipelined_o_projection(
         attention, out, gates, group, o_chunks=o_chunks, hidden=x.shape[1]
     )
