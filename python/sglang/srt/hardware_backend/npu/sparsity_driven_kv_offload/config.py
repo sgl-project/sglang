@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
+    get_dsa_config,
     get_dsa_index_head_dim,
     get_dsa_index_topk,
     is_deepseek_dsa,
@@ -105,6 +106,13 @@ def is_fused_sparse_kv_offload_enabled(
         # Prefill publishes full KV pages to the decode worker.
         _require_sparse_kv_request_limit()
         return False
+    dsa_config = get_dsa_config(model_config.hf_config)
+    if getattr(dsa_config, "index_init_tokens", 0) or getattr(
+        dsa_config, "index_local_tokens", 0
+    ):
+        raise ValueError(
+            "Fused sparse KV offload does not support index_init_tokens or index_local_tokens."
+        )
     if disagg.enable_pd_role_switch:
         raise ValueError("Fused sparse KV offload does not support PD role switching.")
     parallel = get_parallel()

@@ -52,10 +52,11 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             disaggregation_transfer_backend="ascend",
             disaggregation_decode_host_receive_threshold=1,
         )
+        model = _make_glm51_model_config()
 
         def enabled():
             return is_fused_sparse_kv_offload_enabled(
-                model_config=_make_glm51_model_config(), use_mla_backend=True
+                model_config=model, use_mla_backend=True
             )
 
         with (
@@ -77,6 +78,13 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             for backend in ("ascend", "mooncake"):
                 disagg.disaggregation_transfer_backend = backend
                 self.assertTrue(enabled())
+            for field in ("index_init_tokens", "index_local_tokens"):
+                with (
+                    self.subTest(field=field),
+                    patch.object(model.hf_config, field, 1, create=True),
+                    self.assertRaisesRegex(ValueError, field),
+                ):
+                    enabled()
             with (
                 patch.object(disagg, "disaggregation_mode", "null"),
                 patch.object(disagg, "enable_pd_role_switch", True),

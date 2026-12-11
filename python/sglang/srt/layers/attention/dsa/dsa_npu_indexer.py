@@ -352,10 +352,8 @@ class DSANPUIndexerMixin:
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
         )
-        use_fused_lim = (
-            not is_prefill
-            and not (self.num_init_tokens or self.num_local_tokens)
-            and getattr(backend, "use_fused_sparse_kv", False)
+        use_fused_lim = not is_prefill and getattr(
+            backend, "use_fused_sparse_kv", False
         )
         use_fp8_lim = use_fused_lim and backend.sparse_kv_manager.budget.uses_fp8_kv
 
@@ -658,9 +656,8 @@ class DSANPUIndexerMixin:
         if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
             forward_stream = torch.npu.current_stream()
             forward_stream.wait_event(weights_event)
-            weights.record_stream(
-                forward_stream if use_fused_lim else indexer_weight_stream
-            )
+            if use_fused_lim:
+                weights.record_stream(forward_stream)
         if _use_ag_after_qlora and input_on_attn_tp_slices:
             weights = scattered_to_tp_attn_full(weights, forward_batch)
         # Take block tables from the (hybrid-unwrapped) full-attn backend:
