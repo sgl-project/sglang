@@ -1,5 +1,6 @@
 import itertools
 import sys
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -302,6 +303,56 @@ def test_frame_groups_of_a_chunk_survive_replays_for_other_requests(
     )
     torch.testing.assert_close(second, long_rows[25:], rtol=0, atol=0)
     assert mm_schedule._held_video_tails == {}
+
+
+def _qwen3_vl_vision_stub():
+    from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel as Vision
+
+    side, hidden = 48, 16
+    cos, sin = torch.randn(2, 64, 4, device="cuda")
+    vision = SimpleNamespace(
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+        align_corners=False,
+        num_grid_per_side=side,
+        spatial_merge_size=2,
+        pos_embed=nn.Embedding(side * side, hidden).to("cuda", torch.bfloat16),
+        patch_embed=lambda x: x,
+        rotary_pos_emb=SimpleNamespace(get_cos_sin=lambda n: (cos[:n], sin[:n])),
+        rot_pos_ids=Vision.rot_pos_ids,
+        graph_runners=SimpleNamespace(run=lambda **kwargs: kwargs),
+    )
+    for name in (
+        "_prepare_graph_inputs",
+        "fast_pos_embed_interpolate",
+        "_get_interpolation_indices",
+        "_calculate_indices_and_weights",
+        "_get_position_embedding",
+        "rot_pos_emb",
+        "forward_with_cuda_graph",
+    ):
+        setattr(vision, name, MethodType(getattr(Vision, name), vision))
+    return vision, hidden
+
+
+def test_qwen3_vl_graph_inputs_do_not_wait_for_queued_work():
+    """Preparing one frame-group pack's vision inputs must not wait for the
+    previous pack's replay still queued on the stream."""
+    vision, hidden = _qwen3_vl_vision_stub()
+    grid = torch.tensor([[4, 16, 20]])
+    inputs = [
+        torch.zeros(4 * 16 * 20, hidden, device="cuda", dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    vision.forward_with_cuda_graph(inputs[0], grid)
+    torch.cuda.synchronize()
+
+    torch.cuda._sleep(2_000_000_000)
+    queued = torch.cuda.Event()
+    queued.record()
+    vision.forward_with_cuda_graph(inputs[1], grid)
+    assert not queued.query()
+    torch.cuda.synchronize()
 
 
 if __name__ == "__main__":
