@@ -1297,7 +1297,9 @@ class NemoConvSubsampling(torch.nn.Module):
             raise ValueError(f"Not valid sub-sampling: {subsampling}!")
 
         if subsampling in ["dw_striding", "striding"]:
-            in_length = torch.tensor(feat_in, dtype=torch.float)
+            # On the CPU whatever the default device is: its value sizes a layer,
+            # and a model built without weights (the meta device) has no values.
+            in_length = torch.tensor(feat_in, dtype=torch.float, device="cpu")
             out_length = calc_length(
                 lengths=in_length,
                 all_paddings=self._left_padding + self._right_padding,
