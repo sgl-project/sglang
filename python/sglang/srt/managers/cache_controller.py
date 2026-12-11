@@ -1788,11 +1788,17 @@ class HiCacheController:
 
     # todo: deprecate
     def _generic_page_set(self, hash_values, host_indices, extra_info=None) -> int:
-        """Returns the number of pages written; batch_set is all-or-nothing."""
+        """Returns the number of pages written. A backend that commits pages
+        one at a time reports its progress through batch_set_counted (the
+        file backend's earlier pages are already on disk when a later one
+        fails); the plain batch_set interface stays all-or-nothing."""
         data = [
             self.storage_host_pool.get_data_page(host_indices[i * self.page_size])
             for i in range(len(hash_values))
         ]
+        counted = getattr(self.storage_backend, "batch_set_counted", None)
+        if counted is not None:
+            return counted(hash_values, data)
         if self.storage_backend.batch_set(hash_values, data):
             return len(hash_values)
         return 0
@@ -1817,12 +1823,29 @@ class HiCacheController:
 
     def _page_set_zero_copy(self, hash_values, host_indices, extra_info=None) -> int:
         """Returns the number of pages the backend reports written, so a
-        batch it split (first page written, second rejected) counts per page."""
+        batch it split (first page written, second rejected) counts per page.
+        The successful batch stays on one native all(); only a failed batch
+        is counted out, folding per-component results (HF3FS MHA returns a k
+        and a v entry per page, in page order) into one status per page."""
+        results = self.storage_backend.batch_set_v1(
+            hash_values, host_indices, extra_info
+        )
+        if not hash_values:
+            return 0
+        if len(results) == len(hash_values):
+            if all(results):
+                return len(hash_values)
+            return sum(map(bool, results))
+        per_page = len(results) // len(hash_values)
+        if per_page <= 0:
+            # Malformed result: nothing vouched for.
+            return 0
+        if all(results):
+            return len(hash_values)
         return sum(
-            bool(ok)
-            for ok in self.storage_backend.batch_set_v1(
-                hash_values, host_indices, extra_info
-            )
+            1
+            for i in range(len(hash_values))
+            if all(results[i * per_page : (i + 1) * per_page])
         )
 
     def _owned_tail_pages(self, operation, tail_start: int) -> int:

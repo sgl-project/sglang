@@ -2245,6 +2245,9 @@ class HybridCacheController(BaseHiCacheController):
             expected = self._transfer_expected_pages(transfer)
             result = group_results.get(transfer.name)
             if isinstance(result, (list, tuple)) and len(result) == expected:
+                if all(result):
+                    # The common case: one native scan, no per-page counting.
+                    continue
                 written = sum(bool(ok) for ok in result)
             else:
                 written = 0

@@ -11,7 +11,7 @@ import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
 from sglang.srt.managers.cache_controller import HiCacheController, StorageOperation
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import HiCacheFile, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -222,6 +222,43 @@ class TestBackupOutcome(CustomTestCase):
         self.assertEqual(operation.unwritten_pages, 2)
         (tail_indices,), _ = controller.storage_host_pool.owned_storage_pages.call_args
         self.assertEqual(int(tail_indices[0]), 4 * self.page_size)
+
+    def test_component_results_fold_to_pages(self):
+        # HF3FS MHA reports a k and a v entry per page: a page with only
+        # its k written is not a written page.
+        controller = self._base_controller(None)
+        controller.storage_backend = mock.Mock()
+        controller.storage_backend.batch_set_v1.return_value = [
+            True,
+            True,
+            True,
+            False,
+        ]
+
+        written = controller._page_set_zero_copy(["h0", "h1"], torch.arange(8))
+
+        self.assertEqual(written, 1)
+
+    def test_generic_page_set_uses_counted_progress(self):
+        # The file backend commits pages one at a time and reports how many
+        # landed; a backend without the hook stays all-or-nothing.
+        controller = self._base_controller(None)
+        controller.storage_host_pool = mock.Mock()
+        counting = SimpleNamespace(batch_set_counted=lambda keys, values: 1)
+        controller.storage_backend = counting
+        self.assertEqual(controller._generic_page_set(["h0", "h1"], torch.arange(8)), 1)
+
+        plain = SimpleNamespace(batch_set=lambda keys, values: False)
+        controller.storage_backend = plain
+        self.assertEqual(controller._generic_page_set(["h0", "h1"], torch.arange(8)), 0)
+
+    def test_file_backend_counts_pages_before_the_failure(self):
+        backend = HiCacheFile.__new__(HiCacheFile)
+        backend.set = mock.Mock(side_effect=[True, False, True])
+
+        self.assertEqual(
+            HiCacheFile.batch_set_counted(backend, ["a", "b", "c"], [1, 2, 3]), 1
+        )
 
     def test_backend_exception_is_acked_with_remaining_pages(self):
         controller = self._base_controller(
