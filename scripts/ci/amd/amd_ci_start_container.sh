@@ -230,6 +230,13 @@ find_latest_image() {
   esac
 }
 
+# A PR that changes docker/rocm.Dockerfile is tested on the image built from it
+# (build-pr-image in pr-test-amd.yml), one per GPU arch: <prefix>-mi30x / -mi35x.
+if [[ -z "${CUSTOM_IMAGE}" && -n "${AMD_CI_PR_IMAGE_PREFIX:-}" ]]; then
+  CUSTOM_IMAGE="${AMD_CI_PR_IMAGE_PREFIX}-${GPU_ARCH}"
+  echo "Using the image built from this PR's Dockerfile: ${CUSTOM_IMAGE}"
+fi
+
 # Determine which image to use
 if [[ -n "${CUSTOM_IMAGE}" ]]; then
   # Use explicitly provided custom image
@@ -247,24 +254,28 @@ elif [[ -n "${BUILD_FROM_DOCKERFILE}" ]]; then
     exit 1
   fi
 
-  DOCKERFILE_DIR="${GITHUB_WORKSPACE:-$PWD}/docker"
-  DOCKERFILE="${DOCKERFILE_DIR}/rocm.Dockerfile"
+  BUILD_CONTEXT="${GITHUB_WORKSPACE:-$PWD}"
+  DOCKERFILE="${BUILD_CONTEXT}/docker/rocm.Dockerfile"
 
   if [[ ! -f "${DOCKERFILE}" ]]; then
     echo "Error: Dockerfile not found at ${DOCKERFILE}" >&2
     exit 1
   fi
 
-  IMAGE="sglang-ci:${GPU_ARCH_BUILD}-$(date +%Y%m%d)"
+  # Tag by commit, not date, so two checkouts built on one host the same day
+  # do not overwrite each other.
+  SOURCE_SHA=$(git -C "${BUILD_CONTEXT}" rev-parse --short=12 HEAD 2>/dev/null || date +%Y%m%d%H%M%S)
+  IMAGE="sglang-ci:${GPU_ARCH_BUILD}-${SOURCE_SHA}"
   echo "Building Docker image from ${DOCKERFILE} with GPU_ARCH=${GPU_ARCH_BUILD}..."
 
-  # Pass full GPU_ARCH (e.g., gfx950-rocm1000) - Dockerfile handles stripping suffix
+  # Pass full GPU_ARCH (e.g., gfx950-rocm1000) - Dockerfile handles stripping suffix.
+  # BRANCH_TYPE=local installs the checked-out source instead of cloning main.
   docker build \
     --build-arg GPU_ARCH="${GPU_ARCH_BUILD}" \
-    --build-arg SGL_BRANCH="main" \
+    --build-arg BRANCH_TYPE=local \
     -t "${IMAGE}" \
     -f "${DOCKERFILE}" \
-    "${DOCKERFILE_DIR}"
+    "${BUILD_CONTEXT}"
   echo "Successfully built image: ${IMAGE}"
 else
   # Find the latest pre-built image
