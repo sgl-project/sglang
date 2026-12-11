@@ -1,10 +1,12 @@
 """Unit tests for DeepSeekV32Detector DSML streaming — no server, no model loading."""
 
+import json
 import unittest
 from unittest.mock import patch
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
+from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -416,6 +418,150 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
         self.assertEqual(first.normal_text, "Checking.")
         self.assertEqual(first.calls, [])
         self.assertEqual(second.normal_text, " tail")
+
+
+class TestDeepSeekClosingBlockTagInsideArgument(unittest.TestCase):
+    """A literal closing block tag inside an argument must not end the
+    tool-calls section early in non-streaming parsing."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="echo",
+                    parameters={
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                ),
+            )
+        ]
+
+    @staticmethod
+    def _tags(detector_cls):
+        detector = detector_cls()
+        return detector.bot_token, detector.eot_token, detector
+
+    def _call(self, detector, value):
+        return (
+            f'{detector.invoke_start_token} name="echo">\n'
+            f'{{"text": "{value}"}}\n{detector.invoke_end_token}\n'
+        )
+
+    def _non_stream(self, detector_cls, text):
+        result = detector_cls().detect_and_parse(text, self.tools)
+        return result.normal_text, [
+            (call.name, call.parameters) for call in result.calls
+        ]
+
+    def _stream(self, detector_cls, text, width):
+        detector = detector_cls()
+        normal, calls = "", []
+        for start in range(0, len(text), width):
+            result = detector.parse_streaming_increment(
+                text[start : start + width], self.tools
+            )
+            normal += result.normal_text
+            calls.extend(result.calls)
+        end = detector.finish(self.tools)
+        normal += end.normal_text
+        calls.extend(end.calls)
+        return normal, [(call.name, call.parameters) for call in calls]
+
+    def _assert_both_modes(self, detector_cls, text, expected):
+        self.assertEqual(self._non_stream(detector_cls, text), expected)
+        for width in (1, 3, 8, len(text)):
+            self.assertEqual(
+                self._stream(detector_cls, text, width), expected, f"width={width}"
+            )
+
+    def test_closing_block_tag_inside_json_argument(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV41Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                bot, eot, detector = self._tags(detector_cls)
+                value = f"quoted {eot} inside args"
+                text = f"Sure.\n\n{bot}\n{self._call(detector, value)}{eot}"
+                self._assert_both_modes(
+                    detector_cls,
+                    text,
+                    (
+                        "Sure.",
+                        [("echo", json.dumps({"text": value}, ensure_ascii=False))],
+                    ),
+                )
+
+    def test_closing_block_tag_inside_xml_string_argument(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV41Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                bot, eot, detector = self._tags(detector_cls)
+                parameter = f"{detector.dsml_token}{detector.parameter_tag_name}"
+                text = (
+                    f'{bot}\n{detector.invoke_start_token} name="echo">\n'
+                    f'<{parameter} name="text" string="true">x {eot} y'
+                    f"</{parameter}>\n{detector.invoke_end_token}\n{eot}"
+                )
+                self._assert_both_modes(
+                    detector_cls,
+                    text,
+                    (
+                        "",
+                        [
+                            (
+                                "echo",
+                                json.dumps({"text": f"x {eot} y"}, ensure_ascii=False),
+                            )
+                        ],
+                    ),
+                )
+
+    def test_closing_block_tag_inside_argument_of_first_of_two_sections(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV41Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                bot, eot, detector = self._tags(detector_cls)
+                value = f"x {eot} y"
+                text = (
+                    f"{bot}\n{self._call(detector, value)}{eot}\n"
+                    f"{bot}\n{self._call(detector, 'b')}{eot}"
+                )
+                self._assert_both_modes(
+                    detector_cls,
+                    text,
+                    (
+                        "",
+                        [
+                            ("echo", json.dumps({"text": value}, ensure_ascii=False)),
+                            ("echo", '{"text": "b"}'),
+                        ],
+                    ),
+                )
+
+    def test_control_plain_arguments_and_two_sections_still_parse(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV41Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                bot, eot, detector = self._tags(detector_cls)
+                plain = f"Sure.\n\n{bot}\n{self._call(detector, 'plain value')}{eot}"
+                self._assert_both_modes(
+                    detector_cls,
+                    plain,
+                    ("Sure.", [("echo", '{"text": "plain value"}')]),
+                )
+                two = (
+                    f"{bot}\n{self._call(detector, 'a')}{eot}\n"
+                    f"{bot}\n{self._call(detector, 'b')}{eot}"
+                )
+                self._assert_both_modes(
+                    detector_cls,
+                    two,
+                    ("", [("echo", '{"text": "a"}'), ("echo", '{"text": "b"}')]),
+                )
+
+    def test_control_wrapper_without_closing_tag_still_yields_no_call(self):
+        for detector_cls in (DeepSeekV32Detector, DeepSeekV41Detector):
+            with self.subTest(detector=detector_cls.__name__):
+                bot, _, detector = self._tags(detector_cls)
+                text = f"Sure.\n\n{bot}\n{self._call(detector, 'hi')}"
+                self.assertEqual(self._non_stream(detector_cls, text), ("Sure.", []))
 
 
 if __name__ == "__main__":
