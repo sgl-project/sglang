@@ -87,6 +87,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_silu_fp4_quant_fusion,
+    maybe_enable_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -440,6 +441,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     else {}
                 ),
             )
+            maybe_enable_silu_fp4_quant_fusion(self.shared_expert)
         else:
             self.shared_expert = None
         if _is_cpu and _is_cpu_amx_available:
