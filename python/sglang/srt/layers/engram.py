@@ -1920,6 +1920,32 @@ class EngramEmbedding(nn.Module):
         return local.view(*indices.shape, self.dim)
 
 
+def _supports_ascend_950_gate(
+    x: torch.Tensor,
+    input_ids: Optional[torch.Tensor],
+    image_token_id: Optional[int],
+) -> bool:
+    if x.device.type != "npu" or x.dtype != torch.bfloat16:
+        return False
+
+    # The fused launch helps from 256 rows at these model widths.
+    tokens = x.shape[0]
+    if tokens < 256 or x.shape[1:] not in ((4, 4096), (4, 5120)):
+        return False
+    if input_ids is not None and (
+        image_token_id is None
+        or input_ids.shape != (tokens,)
+        or input_ids.device != x.device
+        or input_ids.dtype not in (torch.int32, torch.int64)
+        or not input_ids.is_contiguous()
+    ):
+        return False
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return is_npu_arch35()
+
+
 def engram_gate(
     x: torch.Tensor,
     kv: torch.Tensor,
@@ -1934,11 +1960,8 @@ def engram_gate(
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
     whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
-    # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
-    # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
     if (
         gate_basis is None
-        and _cuda_kernels(x)
         and x.ndim == 3
         and x.dtype == kv.dtype
         and x.dtype in (torch.bfloat16, torch.float32)
@@ -1946,9 +1969,19 @@ def engram_gate(
         and k_weight.dtype in (torch.bfloat16, torch.float32)
         and all(t.is_contiguous() for t in (x, kv, q_weight, k_weight))
     ):
-        return fused_engram_gate(
-            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
-        )
+        ascend_950 = _supports_ascend_950_gate(x, input_ids, image_token_id)
+        if ascend_950 or _cuda_kernels(x):
+            return fused_engram_gate(
+                x,
+                kv,
+                q_weight,
+                k_weight,
+                eps,
+                clamp_value,
+                input_ids,
+                image_token_id,
+                ascend_950=ascend_950,
+            )
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
