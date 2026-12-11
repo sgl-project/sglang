@@ -1,11 +1,12 @@
 import itertools
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
-from sglang.kernels.ops.moe.moe_align import moe_align_block_size
+from sglang.kernels.ops.moe.moe_align import moe_align_block_size, moe_align_single_cta
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.moe_align import ceil_div, moe_align_block_size_triton
 
@@ -41,9 +42,10 @@ MOE_ALIGN_CASES = get_ci_test_range(
 def test_moe_align_block_size_compare_implementations(
     block_size, num_tokens, topk, num_experts, pad_sorted_token_ids
 ):
+    # The kernel reads topk_ids flat, so it must be contiguous.
     topk_ids = torch.argsort(torch.rand(num_tokens, num_experts, device="cuda"), dim=1)[
         :, :topk
-    ]
+    ].contiguous()
 
     max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
     if topk_ids.numel() < num_experts + 1:
@@ -236,7 +238,7 @@ def test_moe_align_block_size_v2_large_num_experts(
 @pytest.mark.parametrize(
     "num_experts,num_tokens",
     [
-        (32, 8),  # small-batch kernel: <= 64 buckets and numel < 1024
+        (32, 8),  # single CTA: both bucket and assignment counts fit
         (128, 640),  # generic kernel: <= 1024 buckets
         (1025, 640),  # v2 kernel: > 1024 buckets
     ],
@@ -244,8 +246,7 @@ def test_moe_align_block_size_v2_large_num_experts(
 def test_moe_align_block_size_pad_fill_stays_in_bounds(
     num_experts, num_tokens, remainder
 ):
-    """The pad fill writes sorted_token_ids with int4 stores; a buffer whose
-    length is not a multiple of 4 must be filled to its end and no further."""
+    """The pad fill must cover a non-vector-aligned buffer to its end and no further."""
     block_size, topk = 64, 8
     topk_ids = torch.randint(
         0, num_experts, (num_tokens, topk), dtype=torch.int32, device="cuda"
@@ -288,12 +289,15 @@ def test_moe_align_block_size_pad_fill_stays_in_bounds(
 
 @pytest.mark.parametrize("write_inactive_prefix_count", [False, True])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("num_tokens,num_experts", [(65, 4), (512, 128), (65, 1025)])
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,block_size,pad_sorted",
+    [(65, 4, 4, True), (512, 128, 4, True), (65, 1025, 4, True), (257, 160, 7, False)],
+)
 def test_moe_align_block_size_completes_expert_capacity(
-    dtype, num_tokens, num_experts, write_inactive_prefix_count
+    dtype, num_tokens, num_experts, block_size, pad_sorted, write_inactive_prefix_count
 ):
     """Unused expert-map slots must be inactive after every graph replay."""
-    block_size, topk = 4, 2
+    topk = 2
     original = (
         torch.arange(num_tokens * topk, device="cuda", dtype=dtype).reshape(
             num_tokens, topk
@@ -327,7 +331,7 @@ def test_moe_align_block_size_completes_expert_capacity(
             expert_ids,
             count,
             cumsum,
-            True,
+            pad_sorted,
             pad_expert_ids=True,
             write_inactive_prefix_count=write_inactive_prefix_count,
         )
@@ -353,7 +357,8 @@ def test_moe_align_block_size_completes_expert_capacity(
         assert used % block_size == 0
         assert torch.all(expert_ids[used // block_size :] == -1)
         assert torch.all(expert_storage[blocks:] == num_experts)
-        assert torch.all(sorted_ids[used:] == routes.numel())
+        pad_value = routes.numel() if pad_sorted else -99
+        assert torch.all(sorted_ids[used:] == pad_value)
         # Every real route appears exactly once in its expert's contiguous region.
         flat_routes = routes.flatten()
         expected_start = 0
@@ -365,8 +370,8 @@ def test_moe_align_block_size_completes_expert_capacity(
                 expert_ids[expected_start // block_size : end // block_size] == expert
             )
             actual = sorted_ids[expected_start:end]
-            actual = actual[actual < routes.numel()].long().sort().values
-            assert torch.equal(actual, expected)
+            assert torch.equal(actual[: expected.numel()].sort().values, expected)
+            assert torch.all(actual[expected.numel() :] == pad_value)
             expected_start = end
         assert expected_start == used
 
@@ -437,6 +442,50 @@ def test_moe_align_inactive_prefix_count_graph(rows, num_experts, dtype):
             assert sorted(group[group < flat.numel()].tolist()) == positions
             assert (group[group >= flat.numel()] == flat.numel()).all()
             offset += padded
+
+
+@pytest.mark.parametrize(
+    "experts,numel,block_size,threads",
+    [
+        (160, 192, 16, 192),
+        (160, 192, 48, 256),  # More threads for padding the same inputs.
+        (128, 16, 16, None),  # Tiny pairwise sort with a short padding fill.
+        (128, 16, 32, 160),  # Same routes, longer fill favors the fused kernel.
+        (255, 16, 32, None),  # The pair count equals the bucket count.
+        (256, 17, 8, 288),
+        (1023, 1024, 128, 1024),
+        (1024, 33, 8, None),  # Too many buckets.
+        (128, 1025, 16, None),  # Too many assignments.
+    ],
+)
+def test_single_cta_dispatch(experts, numel, block_size, threads):
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+        moe_align_block_size as align,
+    )
+
+    ids = torch.zeros((numel, 1), dtype=torch.int32, device="cuda")
+    with patch(
+        f"{align.__module__}.moe_align_single_cta", wraps=moe_align_single_cta
+    ) as run:
+        _, _, count = align(ids, block_size, experts)
+    assert (run.call_args.kwargs["cta_threads"] if run.called else None) == threads
+    assert count.item() == ceil_div(numel, block_size) * block_size
+
+
+@pytest.mark.parametrize("threads", [17, 257])
+def test_explicit_cta_width(threads):
+    # One assignment per bucket, including -1: reversing the routes makes
+    # both the last lane and the scan across a partial warp observable.
+    ascending = torch.arange(threads, dtype=torch.int32, device="cuda")
+    routes = (ascending - 1).flip((0,))
+    sorted_ids, experts = torch.empty_like(routes), torch.empty_like(routes)
+    count = routes.new_empty(1)
+    moe_align_single_cta(
+        routes, threads, 1, sorted_ids, experts, count, True, cta_threads=threads
+    )
+    assert count.item() == threads
+    torch.testing.assert_close(experts, ascending - 1)
+    torch.testing.assert_close(sorted_ids, ascending.flip((0,)))
 
 
 @pytest.mark.parametrize("route_ids", [(-1, -1, -1), (2, -1, 0), (2, 0, 1)])

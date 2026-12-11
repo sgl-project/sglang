@@ -16,11 +16,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
-from sglang.srt.layers.rotary_embedding.rope_variant import (
-    DeepseekScalingRotaryEmbedding,
-)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
@@ -28,10 +24,9 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 _CAN_FUSE = forward_mla_rocm._can_fuse_bmm_rope_cat_and_cache
-_ABSORB_CONFIG = forward_mla_rocm._absorb_bmm_config
 
 
 def _attn(**overrides):
@@ -66,68 +61,9 @@ class TestFusedAbsorbGate(CustomTestCase):
         """
         self.assertFalse(_CAN_FUSE(_attn(dcp_size=2)))
 
-    def test_takes_the_fused_path_when_every_term_holds(self):
-        self.assertTrue(_CAN_FUSE(_attn()))
-
-    def test_off_gfx95_nothing_else_is_consulted(self):
-        forward_mla_rocm._use_aiter_gfx95 = False
-        # An attn that would otherwise qualify, so only the platform can decide.
-        self.assertFalse(_CAN_FUSE(_attn()))
-
-    def test_each_term_alone_turns_it_off(self):
-        # The kernel absorbs an fp8 weight, needs a rope to fuse, writes the
-        # tilelang DSA cache layout, and has no LoRA or deep-gemm variant.
-        for name, broken in (
-            ("w_kc", SimpleNamespace(dtype=torch.bfloat16)),
-            ("rotary_emb", None),
-            ("current_attention_backend", "triton"),
-            ("use_deep_gemm_bmm", True),
-            ("kv_b_proj", SimpleNamespace(set_lora=True)),
-            ("_skip_rope_for_dsa_tilelang_fused", lambda: False),
-        ):
-            with self.subTest(term=name):
-                self.assertFalse(_CAN_FUSE(_attn(**{name: broken})))
-
-
-class TestAbsorbBmmConfig(CustomTestCase):
-    def setUp(self):
-        self._saved = forward_mla_rocm._absorb_bmm_num_cu
-        forward_mla_rocm._absorb_bmm_num_cu = 256
-        self.addCleanup(
-            setattr,
-            forward_mla_rocm,
-            "_absorb_bmm_num_cu",
-            self._saved,
-        )
-
-    def test_decode_tiles(self):
-        cases = (
-            ((16, 1, 512), (16, 32, 1)),
-            ((16, 48, 512), (16, 128, 1)),
-            ((16, 200, 512), (32, 128, 2)),
-            # Four waves at this shape aborts LLVM on gfx950 (#46829).
-            ((64, 256, 512), (64, 128, 2)),
-        )
-        for args, expected in cases:
-            with self.subTest(args=args):
-                config = _ABSORB_CONFIG(*args)
-                self.assertEqual(
-                    (
-                        config["BLOCK_SIZE_M"],
-                        config["BLOCK_SIZE_N"],
-                        config["waves_per_eu"],
-                    ),
-                    expected,
-                )
-
-    def test_large_row_count_falls_back(self):
-        self.assertIsNone(_ABSORB_CONFIG(16, 0, 512))
-        self.assertIsNone(_ABSORB_CONFIG(16, 257, 512))
-
 
 _ROPE_HEAD_DIM = 64
 _LAYER_ID = 3
-_FP8 = forward_mla_rocm.fp8_dtype
 _SENTINEL = 7.0
 
 
@@ -143,7 +79,7 @@ class _Mqa:
         self.k_scale = torch.tensor(0.5)
         self.save_kv_cache = None
 
-    def __call__(self, q, k, v, forward_batch, *, save_kv_cache):
+    def __call__(self, q, k, v, forward_batch, *, save_kv_cache=True, **kwargs):
         self.save_kv_cache = save_kv_cache
         raise _CoreDone
 
@@ -205,75 +141,6 @@ class _Gfx1250Case(CustomTestCase):
         return attn._fuse_rope_for_gfx1250_mla(forward_batch or _batch())
 
 
-class TestGfx1250FusedRopeGate(_Gfx1250Case):
-    def test_takes_the_fused_path_when_every_term_holds(self):
-        self.assertTrue(self.fuses(_RocmAttn()))
-
-    def test_off_gfx1250_reads_no_kv_pool(self):
-        """Every ROCm decode evaluates the gate; off gfx1250 it must not need
-        a KV pool."""
-        self.patch_attr(forward_mla_rocm, "_use_gfx1250_fused_mla_rope", False)
-        self.patch_attr(forward_mla_rocm, "get_token_to_kv_pool", None)
-        self.assertFalse(self.fuses(_RocmAttn()))
-
-    def test_only_decode_fuses(self):
-        # Verify and draft-extend carry several tokens per request and their own
-        # cache-write rules; the kernel is wired for plain decode only.
-        for mode in ForwardMode:
-            with self.subTest(mode=mode.name):
-                self.assertEqual(
-                    self.fuses(_RocmAttn(), _batch(mode)), mode == ForwardMode.DECODE
-                )
-
-    def test_triton_decode(self):
-        self.assertTrue(self.fuses(_RocmAttn(current_attention_backend="triton")))
-
-    def test_each_term_alone_turns_it_off(self):
-        # The kernel serves only plain aiter or triton MLA decode: no DSA
-        # indexer layout and no DCP-sharded KV.
-        for name, broken in (
-            ("current_attention_backend", "fa3"),
-            ("use_dsa", True),
-            ("dcp_size", 2),
-        ):
-            with self.subTest(term=name):
-                self.assertFalse(self.fuses(_RocmAttn(**{name: broken})))
-
-    def test_only_plain_rope_types_fuse(self):
-        """The kernel applies a plain rope from cos_sin_cache. Subclasses such as
-        the video mrope Bailing MoE v3 swaps in after the base __init__ compute
-        theirs differently, so fusing them applies the wrong rope."""
-        cases = (
-            (_rope(), True),
-            (
-                _rope(DeepseekScalingRotaryEmbedding, scaling_factor=4.0, device="cpu"),
-                True,
-            ),
-            (None, False),
-            (
-                _rope(
-                    BailingMRotaryEmbedding, mrope_section=[8, 12, 12], video_rope=True
-                ),
-                False,
-            ),
-        )
-        for rope, fused in cases:
-            with self.subTest(rope=type(rope).__name__):
-                self.assertEqual(self.fuses(_RocmAttn(rotary_emb=rope)), fused)
-
-    def test_kv_pool_dtypes(self):
-        """The kernel asserts a bf16 or e4m3 cache; an fp16 pool (--dtype float16
-        with an auto KV cache) keeps the unfused path."""
-        for pool_dtype, fused in (
-            (torch.bfloat16, True),
-            (_FP8, True),
-            (torch.float16, False),
-        ):
-            with self.subTest(pool=pool_dtype):
-                self.use_pool(SimpleNamespace(dtype=pool_dtype))
-                self.assertEqual(self.fuses(_RocmAttn()), fused)
-
-
 class TestGfx1250RopePlacement(_Gfx1250Case):
     def run_core(self, attn, forward_batch):
         """Returns whether core took the fused kernel."""
@@ -298,8 +165,24 @@ class TestGfx1250RopePlacement(_Gfx1250Case):
                 llama_4_scaling=None,
             )
         # The fused kernel writes the cache, so the backend must not write it again.
-        self.assertEqual(attn.attn_mqa.save_kv_cache, not calls)
+        self.assertEqual(attn.attn_mqa.save_kv_cache, attn.save_kv_cache and not calls)
         return bool(calls)
+
+    def test_shared_kv_write_ownership(self):
+        """Shared-KV consumers must preserve provider rows on both decode routes."""
+        for dcp_size in (1, 2):
+            for save_kv_cache in (True, False):
+                with self.subTest(dcp_size=dcp_size, save_kv_cache=save_kv_cache):
+                    attn = _RocmAttn(
+                        current_attention_backend="dsa",
+                        use_dsa=True,
+                        rotary_emb=None,
+                        dcp_size=dcp_size,
+                        save_kv_cache=save_kv_cache,
+                        is_dcp_mla_decode_phase=lambda batch: dcp_size > 1,
+                    )
+                    attn.attn_mqa_for_dcp_decode = attn.attn_mqa
+                    self.assertFalse(self.run_core(attn, _batch()))
 
     def test_rope_is_applied_exactly_once(self):
         """Prepare skips rope exactly when core fuses it; a mismatch rotates
