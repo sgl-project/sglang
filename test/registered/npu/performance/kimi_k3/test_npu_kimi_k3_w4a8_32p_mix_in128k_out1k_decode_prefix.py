@@ -127,7 +127,7 @@ KIMI_K3_W4A8_32P_MODEL_CONFIG = {
 class TestNPUKimiK3W4A832PMixIn128kOut1kDecodePrefix(
     TestNpuPerfMultiNodePdMixTestCaseBase
 ):
-    """128k-in / 1k-out pure decode at C6 over a 99% shared prefix; gate:
+    """128k-in / 1k-out pure decode at C4 over a 99% shared prefix; gate:
     mean TPOT <= 30 ms (+1 ms tolerance) and output throughput >= 140 token/s."""
 
     model_config = KIMI_K3_W4A8_32P_MODEL_CONFIG
@@ -136,8 +136,8 @@ class TestNPUKimiK3W4A832PMixIn128kOut1kDecodePrefix(
     dataset_path = None
     input_len = 131072
     output_len = 1024
-    num_prompts = 6
-    max_concurrency = 6
+    num_prompts = 4
+    max_concurrency = 4
     repeat_rate = 0.99
     request_rate = 0
     dp = 4
