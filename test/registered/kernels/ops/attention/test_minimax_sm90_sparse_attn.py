@@ -180,6 +180,20 @@ def _num_sms():
 # ---------------------------------------------------------------- prefill
 
 
+def _fused(workspace, meta):
+    """What the backend passes for a batch: the workspace's plan (None keeps the
+    generic path) and its scratch."""
+    return dict(
+        sm90_prefill_plan=workspace.plan(
+            num_tokens=meta["q"].shape[0],
+            batch=meta["cu_seqlens"].shape[0] - 1,
+            max_seqlen_q=meta["max_seqlen_q"],
+            max_seqlen_k=meta["max_seqlen_k"],
+        ),
+        sm90_prefill_scratch=workspace.scratch,
+    )
+
+
 def _prefill_case(extend, prefix, nan_block=None):
     gen = torch.Generator(device="cuda").manual_seed(sum(extend) * 7 + sum(prefix))
     lengths = [p + e for p, e in zip(prefix, extend)]
@@ -258,19 +272,18 @@ def test_fp8_prefill_matches_generic_path(extend, prefix, path):
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=8192, max_context_tokens=140000, device="cuda"
     )
+    fused = _fused(workspace, meta)
     # the call takes the fp8 kernels, not the per-call fallback
-    assert workspace.plan(
-        num_tokens=sum(extend),
-        batch=len(extend),
-        max_seqlen_q=max(extend),
-        max_seqlen_k=meta["max_seqlen_k"],
-    )
-    _, o_generic, topk_generic = minimax_sparse_prefill(
-        **meta, sm90_union_prefill=False
-    )
-    _, o, topk = minimax_sparse_prefill(
-        **meta, sm90_union_prefill=True, sm90_prefill_workspace=workspace
-    )
+    assert fused["sm90_prefill_plan"] is not None
+    _, o_generic, topk_generic = minimax_sparse_prefill(**meta)
+    workspace.scratch.tile_map.fill_(-7)
+    _, o, topk = minimax_sparse_prefill(**meta, **fused)
+    # the attention reads the unions alone: leaving the top-k out changes nothing
+    _, o_only = minimax_sparse_prefill(**{**meta, "return_topk_idx": False}, **fused)
+    torch.testing.assert_close(o_only, o, rtol=0, atol=0)
+    # one request needs no tile map: the kernels leave it alone
+    if len(extend) == 1:
+        assert (workspace.scratch.tile_map == -7).all()
     assert topk.shape == (1, sum(extend), TOPK)
     slot_rows, lens = _prefill_row_meta(meta)
     o_ref = _sparse_attention_ref(
@@ -299,10 +312,8 @@ def test_fp8_prefill_nan_index_block_ranks_last():
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=8192, max_context_tokens=8192, device="cuda"
     )
-    _, _, topk_generic = minimax_sparse_prefill(**meta, sm90_union_prefill=False)
-    _, o, topk = minimax_sparse_prefill(
-        **meta, sm90_union_prefill=True, sm90_prefill_workspace=workspace
-    )
+    _, _, topk_generic = minimax_sparse_prefill(**meta)
+    _, o, topk = minimax_sparse_prefill(**meta, **_fused(workspace, meta))
     ok = ~tied
     torch.testing.assert_close(topk[0][ok], topk_generic[0][ok], rtol=0, atol=0)
     assert torch.isfinite(o).all()
@@ -333,9 +344,7 @@ def test_fp8_select_keeps_blocks_above_a_boundary_tie():
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=8192, max_context_tokens=8192, device="cuda"
     )
-    _, _, topk = minimax_sparse_prefill(
-        **meta, sm90_union_prefill=True, sm90_prefill_workspace=workspace
-    )
+    _, _, topk = minimax_sparse_prefill(**meta, **_fused(workspace, meta))
     expected = sorted([*range(14), 15, 19])
     for row in topk[0, 19 * BLOCK :].tolist():
         assert sorted(b for b in row if b >= 0) == expected
@@ -356,9 +365,7 @@ def test_fp8_select_picks_top_scores_on_tied_rows():
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=8192, max_context_tokens=8192, device="cuda"
     )
-    _, _, topk = minimax_sparse_prefill(
-        **meta, sm90_union_prefill=True, sm90_prefill_workspace=workspace
-    )
+    _, _, topk = minimax_sparse_prefill(**meta, **_fused(workspace, meta))
     top = scores.sort(dim=1, descending=True).values
     assert (top[:, TOPK - 2] == top[:, TOPK - 1]).float().mean() > 0.3
     _assert_top_scores(topk[0], scores)
@@ -386,14 +393,41 @@ def test_fp8_prefill_falls_back_outside_the_contract(override):
         device="cuda",
     )
     scales = {"k_scale": override["k_scale"]} if "k_scale" in override else {}
-    _, o_generic, topk_generic = minimax_sparse_prefill(
-        **meta, **scales, sm90_union_prefill=False
-    )
-    _, o, topk = minimax_sparse_prefill(
-        **meta, **scales, sm90_union_prefill=True, sm90_prefill_workspace=workspace
-    )
+    _, o_generic, topk_generic = minimax_sparse_prefill(**meta, **scales)
+    _, o, topk = minimax_sparse_prefill(**meta, **scales, **_fused(workspace, meta))
     torch.testing.assert_close(o, o_generic, rtol=0, atol=0)
     torch.testing.assert_close(topk, topk_generic, rtol=0, atol=0)
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "extend,prefix",
+    [
+        ([16, 1000], [0, 0]),  # fused: generic alone, dense beside the 1k prompt
+        ([200] * 8, [16384] * 8),  # fused: 8 softmax splits alone, 1 with the peers
+    ],
+)
+def test_generic_prefill_ignores_batch_peers(extend, prefix):
+    """Deterministic mode keeps the generic kernels because a request's output there
+    is the same bits whatever it is batched with."""
+    meta = _fp8_caches(_prefill_case(extend, prefix)[0])
+    _, o_batch, topk_batch = minimax_sparse_prefill(**meta)
+    n = extend[0]
+    alone = {
+        **meta,
+        "q": meta["q"][:n],
+        "idx_q": meta["idx_q"][:n],
+        "slot_ids": meta["slot_ids"][:1],
+        "cu_seqlens": meta["cu_seqlens"][:2],
+        "seq_lens": meta["seq_lens"][:1],
+        "prefix_lens": meta["prefix_lens"][:1],
+        "max_seqlen_q": n,
+        "max_seqlen_k": prefix[0] + n,
+        "seqlens_cpu": [n],
+    }
+    _, o, topk = minimax_sparse_prefill(**alone)
+    assert torch.equal(o, o_batch[:n])
+    assert torch.equal(topk[0], topk_batch[0, :n])
 
 
 def _no_compile_batches(max_tokens, max_ctx):
@@ -490,7 +524,7 @@ def test_fp8_prefill_compiles_nothing_after_precompile():
 
 
 _TP8_FP8 = dict(
-    enable_prefill=True,
+    deterministic=False,
     is_hip=False,
     device_capability=(9, 0),
     model_dtype=torch.bfloat16,
@@ -530,6 +564,7 @@ _TP8_FP8 = dict(
         ({"hisparse": True}, False),
         ({"all_sparse_layers_disable_value": False}, False),
         ({"use_msa": True}, False),
+        ({"deterministic": True}, False),  # the kernel choice depends on the batch
     ],
 )
 def test_gate_admits_only_the_verified_config(override, prefill):

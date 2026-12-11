@@ -25,12 +25,10 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.topk_sparse import (
 )
 from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 import (
     UnionTileFp8Plan,
+    UnionTileFp8Scratch,
     flash_prefill_union_tile_fp8_sm90,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
-    Sm90Fp8PrefillWorkspace,
-)
 from sglang.srt.utils.aiter import use_aiter_gfx95
 
 _use_aiter_gfx95 = use_aiter_gfx95()
@@ -88,9 +86,8 @@ def _sm90_cache_layout_ok(*caches: torch.Tensor) -> bool:
     )
 
 
-def _sm90_prefill_route(
+def _sm90_prefill_admits(
     *,
-    workspace: Optional[Sm90Fp8PrefillWorkspace],
     q: torch.Tensor,
     idx_q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -102,39 +99,21 @@ def _sm90_prefill_route(
     idx_sink: Optional[torch.Tensor],
     loc_mapping: Optional[torch.Tensor],
     use_msa: bool,
-    cu_seqlens: torch.Tensor,
-    max_seqlen_q: int,
-    max_seqlen_k: int,
     scales: tuple,
-) -> Optional[UnionTileFp8Plan]:
-    """The SM90 kernels' plan for this call, or None for the generic path.
-
-    The config-level gate ran at backend init; these vary per layer or per batch.
-    """
-    if not (
+) -> bool:
+    """The per-layer half of the SM90 contract; the backend checked the config at
+    init and planned the batch once."""
+    return (
         cached_topk_idx is None
         and not use_msa
         and disable_index_value
         and sink is None
         and idx_sink is None
         and loc_mapping is None
-    ):
-        return None
-    if not _all_unit_scales(*scales):
-        return None
-    if not _is_bf16(q, idx_q):
-        return None
-    if not _sm90_cache_layout_ok(k_cache, v_cache, idx_k_cache):
-        return None
-    if not _is_fp8_e4m3(k_cache, v_cache, idx_k_cache):
-        return None
-    if workspace is None:
-        return None
-    return workspace.plan(
-        num_tokens=q.shape[0],
-        batch=cu_seqlens.shape[0] - 1,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
+        and _all_unit_scales(*scales)
+        and _is_bf16(q, idx_q)
+        and _sm90_cache_layout_ok(k_cache, v_cache, idx_k_cache)
+        and _is_fp8_e4m3(k_cache, v_cache, idx_k_cache)
     )
 
 
@@ -183,10 +162,13 @@ def minimax_sparse_prefill(
     seq_lens_cpu: Optional[torch.Tensor] = None,
     # The o_proj's fp8_input_quant_format: Gluon may return O as (fp8, scale) for it.
     out_quant: str = "",
-    # Backend-resolved SM90 config gate (sm90_sparse_attn.resolve_sm90_sparse_attn).
-    sm90_union_prefill: bool = False,
-    # Scratch of the fp8-cache SM90 prefill; None keeps fp8 caches on the generic path.
-    sm90_prefill_workspace: Optional[Sm90Fp8PrefillWorkspace] = None,
+    # The batch's SM90 fp8 prefill plan and its scratch (Sm90Fp8PrefillWorkspace);
+    # without a plan the call takes the generic path.
+    sm90_prefill_plan: Optional[UnionTileFp8Plan] = None,
+    sm90_prefill_scratch: Optional[UnionTileFp8Scratch] = None,
+    # Returns the cu_seqblocks_q trio above; called only on the generic path, so a
+    # memoizing caller builds it once per batch and never for a fused one.
+    seqblocks_fn: Optional[Callable[[], Tuple[torch.Tensor, int, int]]] = None,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -207,27 +189,20 @@ def minimax_sparse_prefill(
     per request) is only consumed by the env-gated Gluon prefill path for
     sync-free scratch-page sizing; ``None`` disables that path.
     """
-    fp8_plan = None
-    if sm90_union_prefill:
-        fp8_plan = _sm90_prefill_route(
-            workspace=sm90_prefill_workspace,
-            q=q,
-            idx_q=idx_q,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            idx_k_cache=idx_k_cache,
-            cached_topk_idx=cached_topk_idx,
-            disable_index_value=disable_index_value,
-            sink=sink,
-            idx_sink=idx_sink,
-            loc_mapping=loc_mapping,
-            use_msa=use_msa,
-            cu_seqlens=cu_seqlens,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            scales=(q_scale, k_scale, v_scale, idx_q_scale, idx_k_scale),
-        )
-    if fp8_plan is not None:
+    if sm90_prefill_plan is not None and _sm90_prefill_admits(
+        q=q,
+        idx_q=idx_q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        idx_k_cache=idx_k_cache,
+        cached_topk_idx=cached_topk_idx,
+        disable_index_value=disable_index_value,
+        sink=sink,
+        idx_sink=idx_sink,
+        loc_mapping=loc_mapping,
+        use_msa=use_msa,
+        scales=(q_scale, k_scale, v_scale, idx_q_scale, idx_k_scale),
+    ):
         o, topk_idx = flash_prefill_union_tile_fp8_sm90(
             q=q,
             idx_q=idx_q,
@@ -242,14 +217,17 @@ def minimax_sparse_prefill(
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             sm_scale=sm_scale if sm_scale is not None else q.shape[-1] ** -0.5,
-            scratch=sm90_prefill_workspace.scratch,
-            plan=fp8_plan,
+            scratch=sm90_prefill_scratch,
+            plan=sm90_prefill_plan,
+            return_topk_idx=return_topk_idx,
         )
         if return_topk_idx:
             return None, o, topk_idx
         return None, o
 
-    if cu_seqblocks_q is None or max_seqblock_q is None or all_seqblock_q is None:
+    if seqblocks_fn is not None:
+        cu_seqblocks_q, max_seqblock_q, all_seqblock_q = seqblocks_fn()
+    elif cu_seqblocks_q is None or max_seqblock_q is None or all_seqblock_q is None:
         cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = get_cu_seqblocks(
             cu_seqlens, max_seqlen_q, block_size_q, block_size_k, seqlens_cpu
         )
