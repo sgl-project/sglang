@@ -282,8 +282,8 @@ class NixlBackendSelection:
 
     # Priority order for File-based plugins in case of auto selection
     FILE_PLUGINS = ["3FS", "POSIX", "GDS_MT", "GDS"]
-    # Priority order for File-based plugins in case of auto selection (add more as needed)
-    OBJ_PLUGINS = ["OBJ"]  # Based on Amazon S3 SDK
+    # Priority order for Object-based plugins in case of auto selection
+    OBJ_PLUGINS = ["OBJ", "INFINIA"]  # Amazon S3 SDK, DDN INFINIA
 
     def __init__(
         self, plugin: str = "auto", nixlconfig: Optional[NixlBackendConfig] = None
@@ -338,7 +338,7 @@ class NixlBackendSelection:
             )
 
             # Create backend and set memory type
-            if self.backend_name in self.OBJ_PLUGINS and "bucket" not in initparams:
+            if self.backend_name == "OBJ" and "bucket" not in initparams:
                 bucket = os.environ.get("AWS_DEFAULT_BUCKET")
                 if not bucket:
                     logger.error(
