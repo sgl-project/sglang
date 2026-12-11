@@ -974,6 +974,7 @@ class TestPrefillAdder(CustomTestCase):
         """On a fixed pool, crediting a held continuation's full origin_input_ids
         when it finishes must also charge its unallocated prompt suffix."""
         self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
         # Only 256 rows free: not enough for cont's 880-token unallocated suffix
         # plus waiter's 64 prompt tokens and decode headroom.
@@ -1003,6 +1004,7 @@ class TestPrefillAdder(CustomTestCase):
         """A 16-token hold from 127 to 143 already covers page-aligned token 144,
         so ignore_eos_decode_fits charges 0 extra rows for the final token."""
         self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
         # page_size=16, IGNORE_EOS_RESERVE_TOKENS=20.
         # Hold takes cont (127 -> 143): immediate current_offset = ceil(16) + 16 = 32.

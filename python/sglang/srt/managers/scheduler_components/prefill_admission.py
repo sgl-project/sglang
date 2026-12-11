@@ -1047,9 +1047,12 @@ class PrefillAdder:
         self._held_chunked_req = req
         self._held_chunked_min_len = held_len
         self._held_chunked_unfinished_paged = (
-            self._storage_tokens(
-                cand_extend_input_len - held_len,
-                prefix_tokens=req.prefix_len + held_len,
+            max(
+                0,
+                self._storage_tokens(
+                    len(req.full_untruncated_fill_ids), prefix_tokens=0
+                )
+                - self._storage_tokens(req.prefix_len + held_len, prefix_tokens=0),
             )
             if truncated and not self.is_hybrid_swa
             else 0
