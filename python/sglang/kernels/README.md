@@ -203,7 +203,6 @@ the header and the import edits listed here, and update its commit.
 | `communication/tlx_allreduce.py` | `kernels/allreduce/gfx950.py` | `cd4203881` | `DevicePtr`, `IpcBuffer` and the allocation flags from `communication/tlx_allreduce_ipc.py`; `one_stage` takes an optional `inp` read in place of the registered input, so `communication/tlx.py` reduces the caller's tensor without a copy |
 | `communication/tlx_allreduce_ipc.py` | `kernels/allreduce/_ipc.py` | `cd4203881` | none |
 | `attention/tlx_paged_attn_decode.py` | `kernels/paged_attn/gfx950_decode.py` | `6f4f919e0` | none |
-| `attention/tlx_paged_attn_prefill.py` | `kernels/paged_attn/gfx950_prefill.py` | `3f8e042fe` | none |
 | `communication/tlx_collectives_all_reduce.py` | `kernels/collectives/all_reduce/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | `HipIpcWorkspace`, `_check`, `_hip` from `communication/tlx_collectives_hip_ipc.py` |
 | `communication/tlx_collectives_all_gather.py` | `kernels/collectives/all_gather/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | `pull` from `communication/tlx_collectives_pull.py` |
 | `communication/tlx_collectives_all_to_all.py` | `kernels/collectives/all_to_all/gfx950.py` | `f1fbbeaaf` (branch of facebookexperimental/triton#5744, not yet merged) | `pull` from `communication/tlx_collectives_pull.py` |
