@@ -218,3 +218,56 @@ def test_fused_qk_norm_rope(
         rtol=5e-2,
         atol=1e-1,
     )
+
+
+def _fused_qk_norm_rope_args(qkv, head_dim):
+    weight = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+    position_ids = torch.arange(qkv.shape[0], dtype=torch.int32, device="cuda")
+    return (
+        qkv,
+        4,
+        1,
+        1,
+        head_dim,
+        1e-6,
+        weight,
+        weight,
+        10000.0,
+        True,
+        position_ids,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        head_dim,
+    )
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize("head_dim", head_dims)
+def test_fused_qk_norm_rope_empty_batch(head_dim):
+    """An empty batch must be a no-op and leave no launch error behind."""
+    qkv = torch.empty(0, 6 * head_dim, dtype=torch.bfloat16, device="cuda")
+    sgl_fused_qk_norm_rope(*_fused_qk_norm_rope_args(qkv, head_dim))
+    # A bare synchronize() does not read a stale launch error; a kernel launch does.
+    assert (torch.ones(1, device="cuda") + 1).item() == 2
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize("head_dim, align_bytes", [(64, 4), (128, 8)])
+def test_fused_qk_norm_rope_rejects_unaligned_view(head_dim, align_bytes):
+    """A contiguous view at an odd offset must raise at the call, not fault later."""
+    qkv = torch.randn(2 * 6 * head_dim + 1, dtype=torch.bfloat16, device="cuda")[1:]
+    qkv = qkv.view(2, 6 * head_dim)
+    with pytest.raises(RuntimeError, match=f"QKV must be {align_bytes}-byte aligned"):
+        sgl_fused_qk_norm_rope(*_fused_qk_norm_rope_args(qkv, head_dim))
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+def test_fused_qk_norm_rope_empty_batch_rejects_unsupported_head_dim():
+    """An empty batch must not hide an unsupported head_dim."""
+    head_dim = 96
+    qkv = torch.empty(0, 6 * head_dim, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="Unsupported head dimension"):
+        sgl_fused_qk_norm_rope(*_fused_qk_norm_rope_args(qkv, head_dim))
