@@ -29,7 +29,7 @@ def calculate_tpot(latency, ttft, completion_tokens):
 
 
 def calculate_tpot_statistics(tpots):
-    """Aggregate TPOT samples using the same NumPy definitions as bench_serving."""
+    """Aggregate TPOT samples using the same NumPy definitions as server_traffic."""
     if not tpots:
         return {
             "average_tpot": 0.0,

@@ -371,7 +371,7 @@ Overall accuracy: 0.527
 
 ### 5.2 Speed Benchmark
 
-We use SGLang's built-in `bench_serving` tool with random text prompts (1000 input / 1000 output tokens) to characterize text-only serving performance.
+We use SGLang's built-in `server_traffic` tool with random text prompts (1000 input / 1000 output tokens) to characterize text-only serving performance.
 
 #### 5.2.1 Latency Benchmark
 
@@ -483,7 +483,7 @@ Max ITL (ms):                            448.40
 
 ### 5.3 Vision Speed Benchmark
 
-We use SGLang's built-in `bench_serving` tool with random images. Each request has 128 input text tokens, one 720p image, and 1024 output tokens.
+We use SGLang's built-in `server_traffic` tool with random images. Each request has 128 input text tokens, one 720p image, and 1024 output tokens.
 
 #### 5.3.1 Latency Benchmark
 

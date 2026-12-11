@@ -1,4 +1,4 @@
-"""Unit tests for spreading a one-batch /generate over per-DP-rank listeners."""
+"""Unit tests for spreading a server_batch /generate over per-DP-rank listeners."""
 
 import json
 import os

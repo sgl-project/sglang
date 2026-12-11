@@ -359,7 +359,7 @@ export const config = {
 
   // The source page's measurement protocol, kept reproducible:
   // --random-range-ratio 1 pins ISL exactly; --flush-cache measures
-  // cache-cold (bench_serving's `random` prompts are deterministic).
+  // cache-cold (server_traffic's `random` prompts are deterministic).
   benchmarkCommands: {
     speed:
 `python3 -m sglang.benchmark.server_traffic \\

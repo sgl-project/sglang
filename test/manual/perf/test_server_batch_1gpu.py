@@ -4,8 +4,8 @@ import unittest
 
 import numpy as np
 
-from sglang.benchmark.server_batch import BenchArgs as OneBatchBenchArgs
-from sglang.benchmark.server_batch import run_benchmark as run_one_batch_benchmark
+from sglang.benchmark.server_batch import BenchArgs as ServerBatchBenchArgs
+from sglang.benchmark.server_batch import run_benchmark as run_server_batch_benchmark
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
@@ -16,14 +16,14 @@ from sglang.test.test_utils import (
     CustomTestCase,
     is_in_ci,
     popen_launch_server,
-    run_bench_one_batch,
+    run_bench_model_batch,
     write_github_step_summary,
 )
 
 
-class TestBenchOneBatch1GPU(CustomTestCase):
+class TestServerBatch1GPU(CustomTestCase):
     def test_bs1_small(self):
-        _, output_throughput, _ = run_bench_one_batch(
+        _, output_throughput, _ = run_bench_model_batch(
             DEFAULT_SMALL_MODEL_NAME_FOR_TEST, ["--cuda-graph-max-bs-decode", "2"]
         )
         self.assertGreater(output_throughput, 50)
@@ -40,9 +40,9 @@ class TestBenchOneBatch1GPU(CustomTestCase):
             return_stdout_stderr=(io.StringIO(), server_stderr),
         )
         try:
-            results, _ = run_one_batch_benchmark(
+            results, _ = run_server_batch_benchmark(
                 ServerArgs(model_path=model),
-                OneBatchBenchArgs(
+                ServerBatchBenchArgs(
                     batch_size=(1,),
                     input_len=(256,),
                     output_len=(1024,),

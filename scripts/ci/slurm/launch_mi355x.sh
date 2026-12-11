@@ -2037,14 +2037,14 @@ if [[ "$ACC_ENABLED" == "1" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Normalize raw bench_serving output -> process_result.py schema.
+# Normalize raw server_traffic output -> process_result.py schema.
 #
-# bench_serving and process_result.py disagree on field names, so we remap the
-# last JSON line of each raw file. If bench_serving ever renames an output
+# server_traffic and process_result.py disagree on field names, so we remap the
+# last JSON line of each raw file. If server_traffic ever renames an output
 # field, the KeyError raised here (rather than a silently wrong table) is the
 # signal to update this mapping. Field-by-field:
 #
-#   bench_serving key          ->  process_result.py key       (purpose)
+#   server_traffic key         ->  process_result.py key       (purpose)
 #   --------------------------     ------------------------     -------------------------
 #   max_concurrency            ->  max_concurrency             (sweep point; falls back to $C)
 #   total_throughput           ->  total_token_throughput      (in+out tok/s, tput_per_gpu)

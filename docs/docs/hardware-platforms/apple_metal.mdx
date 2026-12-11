@@ -124,7 +124,7 @@ On an M5 MacBook Pro with 16 GB of memory, one document decodes at about 70 toke
 
 `sglang.benchmark.model_batch` calls the synchronous prefill/decode methods directly without going through the scheduler and the overlap code path.
 
-`sglang.benchmark.server_traffic` sends requests to a running server, which uses the scheduler and the overlap code path; toggle overlap scheduling with the server flag `--disable-overlap-schedule`.
+`sglang.benchmark.server_traffic` goes through a running server, so the scheduler and overlap path run; toggle overlap with the server flag `--disable-overlap-schedule`.
 
 ### Throughput Testing
 

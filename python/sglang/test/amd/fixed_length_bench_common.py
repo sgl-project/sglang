@@ -356,7 +356,7 @@ def _server_healthy(base_url: str, server: subprocess.Popen) -> bool:
     return False
 
 
-# What a record keeps of a bench_serving result (it also carries server_info).
+# What a record keeps of a server_traffic result (it also carries server_info).
 _RESULT_KEYS = (
     "duration",
     "completed",

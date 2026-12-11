@@ -15,7 +15,7 @@ python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3-8B-I
 export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3-8B-Instruct --batch-size 1 --input-len 256 --profile
 ## run with CUDA profiler (nsys):
-nsys profile --force-overwrite=true -o bench_one_batch python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3-8B-Instruct --batch-size 1 --input-len 256 --profile --profile-activities CUDA_PROFILER
+nsys profile --force-overwrite=true -o model_batch python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3-8B-Instruct --batch-size 1 --input-len 256 --profile --profile-activities CUDA_PROFILER
 # Usage (correctness test):
 python -m sglang.benchmark.model_batch --model-path TinyLlama/TinyLlama-1.1B-Chat-v0.4 --correct
 
@@ -354,7 +354,7 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         dist_port=port_args.nccl_port,
     )
     bootstrap.init_layer_runtime(model_config=model_config)
-    # bench_one_batch bypasses the Scheduler, which resolves these per process.
+    # model_batch bypasses the Scheduler, which resolves these per process.
     install_model_execution_configs(
         resolve_model_execution_configs({ModelRole.TARGET: model_config})
     )
@@ -374,7 +374,7 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
             model_runner.start_startup_weight_load()
         model_runner.alloc_memory_pool()
         model_runner.init_attention_backends()
-        # bench_one_batch bypasses the Scheduler, so the Mamba SSU backend that
+        # model_batch bypasses the Scheduler, so the Mamba SSU backend that
         # Scheduler.init_mamba_backend() would set up is never initialized. Do it
         # here (per tp_rank, i.e. per worker process) for mamba/linear-attn models.
         if mambaish_config(model_runner.model_config) is not None:

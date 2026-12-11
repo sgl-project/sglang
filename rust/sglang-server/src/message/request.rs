@@ -1617,7 +1617,7 @@ mod tests {
     /// has not ported. `deny_unknown_fields` turned every one of them into a 400,
     /// so a client that worked against the Python server broke here — and the
     /// wire-compat fields (`image_data`, `return_routed_experts`) had to be
-    /// declared and dropped by hand just to let `bench_serving` through.
+    /// declared and dropped by hand just to let `server_traffic` through.
     /// FastAPI's pydantic dataclass drops extras, so ignoring them is the parity
     /// behavior; a typo being silently ignored is the same trade Python makes.
     /// `session_id` only names a radix-native session, which this server does
@@ -1762,12 +1762,12 @@ mod tests {
         );
     }
 
-    /// The native `bench_serving` payload (a `GenerateReqInput` superset) parses:
+    /// The native `server_traffic` payload (a `GenerateReqInput` superset) parses:
     /// its optional `lora_path` is null, `return_routed_experts` is
     /// accepted-but-ignored, and a null `image_data` means "no multimodal
     /// input", so `split` succeeds while the real fields survive.
     #[test]
-    fn accepts_bench_serving_payload() {
+    fn accepts_server_traffic_payload() {
         let (ps, is_batch) = requests(
             r#"{"text": "hi", "sampling_params": {"max_new_tokens": 8},
                 "stream": true, "lora_path": null, "return_logprob": false,

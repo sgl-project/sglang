@@ -784,7 +784,7 @@ Reference numbers from the [day0 enablement PR](https://github.com/sgl-project/s
 
 #### 5.5.1 Long-Context Prefill Throughput
 
-Test setting: `chunked_prefill_size=32K`, `random_output_len=1`, cache flushed before every run. For input lengths ≥ 512K the workload was split into two requests routed to distinct DP ranks and the per-node throughput was read from `bench_serving` output.
+Test setting: `chunked_prefill_size=32K`, `random_output_len=1`, cache flushed before every run. For input lengths ≥ 512K the workload was split into two requests routed to distinct DP ranks and the per-node throughput was read from `server_traffic` output.
 
 - **Benchmark Command:**
 

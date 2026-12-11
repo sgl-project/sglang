@@ -15,7 +15,7 @@
 // but are not published here.
 //
 // The source runs did not restate a percentile, so the values are recorded as
-// Mean (bench_serving's headline lines) rather than claimed as P50 — same
+// Mean (server_traffic's headline lines) rather than claimed as P50 — same
 // convention as the LFM2.5 page. TTFT was not captured at concurrency 128, so
 // that cell carries `null` rather than a back-filled guess.
 //

@@ -1,4 +1,4 @@
-"""Unit tests for the per-request prompt length bench_serving records."""
+"""Unit tests for the per-request prompt length server_traffic records."""
 
 import asyncio
 import json
@@ -54,7 +54,7 @@ class _ChatHandler(BaseHTTPRequestHandler):
         pass
 
 
-class TestBenchServingPromptLen(CustomTestCase):
+class TestServerTrafficPromptLen(CustomTestCase):
     def setUp(self):
         self.server = HTTPServer(("127.0.0.1", 0), _ChatHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

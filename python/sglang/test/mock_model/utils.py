@@ -59,7 +59,7 @@ def mock_model_server_env(*, input_check_enabled: bool = True) -> dict[str, str]
     }
 
 
-def run_mock_model_bench_serving(
+def run_mock_model_bench_server_traffic(
     *,
     extra_server_args: Sequence[str],
     input_check_enabled: bool = True,

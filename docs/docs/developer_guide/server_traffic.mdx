@@ -1,7 +1,7 @@
 ---
-title: "Bench Serving Guide"
+title: "Server Traffic Benchmark Guide"
 metatags:
-    description: "SGLang bench_serving: benchmark throughput, TTFT, ITL with random/sharegpt/image datasets. Multi-backend support."
+    description: "SGLang server_traffic: benchmark throughput, TTFT, ITL with random/sharegpt/image datasets. Multi-backend support."
 ---
 This guide explains how to benchmark online serving throughput and latency using `python -m sglang.benchmark.server_traffic`. It supports multiple inference backends via OpenAI-compatible and native endpoints, and produces both console metrics and optional JSONL outputs.
 
@@ -466,7 +466,7 @@ python -m sglang.launch_server \
   --disaggregation-transfer-backend fake \
   --port 30001
 
-# Step 2: Run bench_serving with --fake-prefill
+# Step 2: Run server_traffic with --fake-prefill
 python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 30001 \
@@ -477,7 +477,7 @@ python3 -m sglang.benchmark.server_traffic \
   --fake-prefill
 ```
 
-Similarly, `bench_one_batch_server` also supports `--fake-prefill`:
+Similarly, `server_batch` also supports `--fake-prefill`:
 
 ```bash Command
 python3 -m sglang.benchmark.server_batch \

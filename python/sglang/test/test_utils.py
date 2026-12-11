@@ -1095,7 +1095,7 @@ def get_benchmark_args(
     )
 
 
-def run_bench_serving(
+def run_bench_server_traffic(
     model,
     num_prompts,
     request_rate,
@@ -1260,7 +1260,7 @@ def run_score_benchmark(
     need_warmup=False,
     device="auto",
 ):
-    """Score API benchmark function compatible with run_bench_serving pattern"""
+    """Score API benchmark function compatible with run_bench_server_traffic pattern"""
     return run_score_benchmark_multi(
         model,
         [batch_size],
@@ -1290,7 +1290,7 @@ def run_score_benchmark_multi(
     if device == "auto":
         device = auto_config_device()
 
-    # Launch the server (consistent with run_bench_serving)
+    # Launch the server (consistent with run_bench_server_traffic)
     base_url = DEFAULT_URL_FOR_TEST
     process = popen_launch_server(
         model,
@@ -1391,7 +1391,7 @@ def run_embeddings_benchmark(
     need_warmup=False,
     device="auto",
 ):
-    """Embeddings API benchmark function compatible with run_bench_serving pattern"""
+    """Embeddings API benchmark function compatible with run_bench_server_traffic pattern"""
     return run_embeddings_benchmark_multi(
         model,
         [batch_size],
@@ -1422,7 +1422,7 @@ def run_embeddings_benchmark_multi(
     # Add --is-embedding flag for embedding models
     server_args = ["--is-embedding"] + other_server_args
 
-    # Launch the server (consistent with run_bench_serving)
+    # Launch the server (consistent with run_bench_server_traffic)
     base_url = DEFAULT_URL_FOR_TEST
     process = popen_launch_server(
         model,
@@ -1494,7 +1494,7 @@ def run_embeddings_benchmark_multi(
     return results
 
 
-def run_bench_serving_multi(
+def run_bench_server_traffic_multi(
     model,
     base_url,
     other_server_args,
@@ -1528,7 +1528,7 @@ def run_bench_serving_multi(
     return res_l
 
 
-def run_bench_one_batch(model, other_args, env=None):
+def run_bench_model_batch(model, other_args, env=None):
     """Launch a offline process with automatic device detection.
 
     Args:
@@ -1594,7 +1594,7 @@ def run_bench_one_batch(model, other_args, env=None):
     return prefill_latency, decode_throughput, decode_latency
 
 
-def run_bench_one_batch_server(
+def run_bench_server_batch(
     model,
     base_url,
     server_args,
@@ -2585,7 +2585,7 @@ class ModelLaunchSettings:
                 self.extra_args.append(fixed_arg)
 
 
-def extract_trace_link_from_bench_one_batch_server_output(output: str) -> str:
+def extract_trace_link_from_server_batch_output(output: str) -> str:
     match = re.search(r"\[Profile\]\((.*?)\)", output)
     if match:
         trace_link = match.group(1)
@@ -2675,7 +2675,7 @@ def check_evaluation_test_results(
         raise AssertionError("\n".join(failed_models))
 
 
-# Bench knobs for bench_one_batch_server (override by env)
+# Bench knobs for server_batch (override by env)
 def _parse_int_list_env(name: str, default_val: str):
     val = os.environ.get(name, default_val)
     return [int(x) for x in val.split(",") if x]
@@ -2807,7 +2807,7 @@ def intel_amx_benchmark(extra_args=None, min_throughput=None):
             bind = get_tp_cpu_bind(_get_tp_size(full_args))
             if bind is not None:
                 env = {**os.environ, "SGLANG_CPU_OMP_THREADS_BIND": bind}
-            prefill_latency, decode_throughput, decode_latency = run_bench_one_batch(
+            prefill_latency, decode_throughput, decode_latency = run_bench_model_batch(
                 model, full_args, env=env
             )
 

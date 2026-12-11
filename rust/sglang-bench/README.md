@@ -55,18 +55,18 @@ authoritative. Flag names, defaults, the printed report, and the result
 `.jsonl` keys are the Python client's, so an existing command line runs
 unchanged and anything reading the result file keeps working.
 `--worker-threads` and `--disable-retokenize` are the additions; through
-`serving.py` the first is spelled `--rust-worker-threads`.
+`server_traffic.py` the first is spelled `--rust-worker-threads`.
 
 In process:
 
 ```python
 from sglang.benchmark.rust_client import run_rust_benchmark
 
-result = run_rust_benchmark(args)  # args as `serving.py` parses them
+result = run_rust_benchmark(args)  # args as `server_traffic.py` parses them
 ```
 
 `--rust-client` refuses a configuration the Rust client does not implement
-rather than measuring something else; `serving.py` reports it as a usage
+rather than measuring something else; `server_traffic.py` reports it as a usage
 error.
 
 ### Building

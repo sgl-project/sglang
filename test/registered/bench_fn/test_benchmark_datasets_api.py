@@ -66,7 +66,7 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 register_cpu_ci(est_time=46, suite="extra-test-cpu-intel")
 
 
-_BENCH_SERVING_CLI_CASES = {
+_SERVER_TRAFFIC_CLI_CASES = {
     "flush_cache_timeout": ["--flush-cache-timeout", "inf"],
     "zipf_without_alpha": [
         "--dataset-name",
@@ -90,7 +90,7 @@ _BENCH_SERVING_CLI_CASES = {
 
 
 @functools.lru_cache(maxsize=1)
-def _bench_serving_cli_results():
+def _server_traffic_cli_results():
     def run(args):
         return subprocess.run(
             [sys.executable, "-m", "sglang.benchmark.server_traffic", *args],
@@ -99,10 +99,10 @@ def _bench_serving_cli_results():
             timeout=180,
         )
 
-    with ThreadPoolExecutor(max_workers=len(_BENCH_SERVING_CLI_CASES)) as pool:
+    with ThreadPoolExecutor(max_workers=len(_SERVER_TRAFFIC_CLI_CASES)) as pool:
         futures = {
             name: pool.submit(run, args)
-            for name, args in _BENCH_SERVING_CLI_CASES.items()
+            for name, args in _SERVER_TRAFFIC_CLI_CASES.items()
         }
     return {name: future.result() for name, future in futures.items()}
 
@@ -1499,7 +1499,7 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
     def test_from_args_rejects_invalid_distribution_and_alpha(self):
         # Defensive validation in from_args protects in-process callers
         # that build a Namespace by hand and bypass the argparse boundary
-        # in bench_serving.py. Covers: unknown distribution, zipf without
+        # in server_traffic.py. Covers: unknown distribution, zipf without
         # alpha, uniform with alpha, and non-finite/non-positive alpha.
         cases = [
             {"gsp_group_distribution": "not-a-distribution", "gsp_zipf_alpha": None},
@@ -1518,7 +1518,7 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
 
     def test_serving_benchmark_cli_rejects_invalid_flush_cache_timeout(self):
         """Invalid timeouts fail before the benchmark contacts a server or hangs."""
-        res = _bench_serving_cli_results()["flush_cache_timeout"]
+        res = _server_traffic_cli_results()["flush_cache_timeout"]
         self.assertEqual(res.returncode, 2, res.stderr)
         self.assertIn("expected a finite float > 0", res.stderr)
 
@@ -1527,11 +1527,11 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     _finite_positive_float(value)
 
-    def test_bench_serving_cli_rejects_zipf_without_alpha_before_server(self):
+    def test_server_traffic_cli_rejects_zipf_without_alpha_before_server(self):
         # Malformed CLI combinations (zipf with no alpha) must fail at
         # argparse time so users see the GSP-flag error directly, not a
         # downstream connection or model-fetch failure.
-        res = _bench_serving_cli_results()["zipf_without_alpha"]
+        res = _server_traffic_cli_results()["zipf_without_alpha"]
         # parser.error() exits with code 2 (argparse convention).
         self.assertEqual(res.returncode, 2, res.stderr)
         stderr = res.stderr + res.stdout
@@ -1548,10 +1548,10 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         ]:
             self.assertNotIn(forbidden, stderr)
 
-    def test_bench_serving_cli_rejects_uniform_with_alpha_before_server(self):
+    def test_server_traffic_cli_rejects_uniform_with_alpha_before_server(self):
         # The complementary malformation: uniform distribution with an
         # explicit alpha value. Must also fail at argparse time.
-        res = _bench_serving_cli_results()["uniform_with_alpha"]
+        res = _server_traffic_cli_results()["uniform_with_alpha"]
         self.assertEqual(res.returncode, 2, res.stderr)
         stderr = res.stderr + res.stdout
         self.assertIn("--gsp-group-distribution", stderr)
