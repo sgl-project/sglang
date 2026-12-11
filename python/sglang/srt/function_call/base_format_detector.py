@@ -86,7 +86,14 @@ class BaseFormatDetector(ABC):
         non-streaming parsing has to keep that text too instead of returning
         only what came before the first block.
         """
-        return pattern.sub("", text).strip()
+        text = pattern.sub("", text)
+        # A block the pattern did not match is still open at the end of the
+        # text. The streaming path withholds it until its closing token
+        # arrives, so keep its markup out of normal_text as well.
+        open_block = text.find(self.bot_token)
+        if open_block != -1:
+            text = text[:open_block]
+        return text.strip()
 
     def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)

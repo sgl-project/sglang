@@ -107,6 +107,40 @@ class TestNormalTextAroundToolCalls(unittest.TestCase):
                 self.assertEqual(result.normal_text, "")
                 self.assertEqual(len(result.calls), 1)
 
+    def test_unterminated_trailing_block_is_not_returned_as_text(self):
+        # The streaming path withholds a block until its closing token arrives,
+        # so a response truncated inside a block must not leak its markup.
+        truncated = {
+            DotsToolDetector: "Before <dots_function_call>"
+            '<invoke name="get_weather"><parameter name="city">Tok',
+            Lfm2Detector: 'Before <|tool_call_start|>{"name": "get_weather", '
+            '"arguments": {"city": "Tok',
+            Xing4_0Detector: 'Before <tool_call>{"name": "get_weather", '
+            '"arguments": {"city": "Tok',
+        }
+        for detector_cls, text in truncated.items():
+            with self.subTest(detector=detector_cls.__name__):
+                detector = detector_cls()
+                result = detector.detect_and_parse(text, _tools())
+
+                self.assertEqual(result.normal_text, "Before")
+                self.assertNotIn(detector.bot_token, result.normal_text)
+
+    def test_truncated_cohere_block_still_yields_its_partial_call(self):
+        # A response cut before <|END_ACTION|> has no closed block, so the
+        # partial-JSON fallback has to run on the trailing body.
+        detector = CohereCommand4Detector()
+        text = (
+            'Before <|START_ACTION|>[{"tool_call_id": "0", '
+            '"tool_name": "get_weather", "parameters": {"city": "Tokyo"}}'
+        )
+
+        result = detector.detect_and_parse(text, _tools())
+
+        self.assertEqual([call.name for call in result.calls], ["get_weather"])
+        self.assertEqual(json.loads(result.calls[0].parameters)["city"], "Tokyo")
+        self.assertEqual(result.normal_text, "Before")
+
     def test_text_without_tool_calls_is_returned_unchanged(self):
         for detector_cls, _ in DETECTORS:
             with self.subTest(detector=detector_cls.__name__):

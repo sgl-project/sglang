@@ -84,11 +84,23 @@ class CohereCommand4Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=text)
 
         calls = []
+        last_block_end = 0
         for block in self.tool_call_regex.finditer(text):
+            last_block_end = block.end()
             arr = self._parse_block(block.group(1))
             if arr is None:
                 continue
             calls.extend(self.parse_base_json(self._normalize_calls(arr), tools))
+
+        # A response truncated before <|END_ACTION|> leaves one open block at
+        # the end. Parse it from its partial JSON, as the streaming path does,
+        # instead of dropping a call that is recoverable.
+        open_block = text.find(self.bot_token, last_block_end)
+        if open_block != -1:
+            body = text[open_block + len(self.bot_token) :]
+            arr = self._parse_block(body)
+            if arr is not None:
+                calls.extend(self.parse_base_json(self._normalize_calls(arr), tools))
 
         return StreamingParseResult(
             normal_text=self._text_outside_tool_calls(text, self.tool_call_regex),
