@@ -566,6 +566,7 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_flash_mla:
             self.flash_mla_mask = self.mtp_mask.to(torch.int8)
         self.is_hybrid_swa = model_runner.is_hybrid_swa
+        self.has_sliding_window = model_runner.sliding_window_size is not None
         if self.is_hybrid_swa:
             self.full_to_swa_index_mapping = (
                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
@@ -579,7 +580,9 @@ class AscendAttnBackend(AttentionBackend):
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
             # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
-            if self.use_fia and not (
+            if (
+                self.use_fia or (self.has_sliding_window and not self.is_hybrid_swa)
+            ) and not (
                 self.use_quant_flash_attn or self.use_flash_mla or self.use_paged_mtp
             ):
                 logger.warning(
@@ -654,6 +657,9 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size is not None
             and layer.sliding_window_size > -1
         )
+
+    def _has_sliding_window(self, layer: RadixAttention) -> bool:
+        return layer.sliding_window_size is not None and layer.sliding_window_size > -1
 
     @staticmethod
     def _can_use_tnd(layer: RadixAttention) -> bool:
@@ -2765,13 +2771,13 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            if sinks is not None or self._has_sliding_window(layer):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
                 else:
                     block_tables = self.forward_metadata.block_tables
-                if self.use_fia:
+                if self.use_fia or (sinks is None and self._has_sliding_window(layer)):
                     if self._can_use_tnd(layer):
                         num_token_padding = q.shape[0]
                         if (
@@ -4227,13 +4233,15 @@ class AscendAttnBackend(AttentionBackend):
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             return attn_output
 
-        if sinks is not None or self.is_hybrid_swa:
+        if sinks is not None or self.is_hybrid_swa or self.has_sliding_window:
             # Use SWA block tables if hybrid SWA is enabled for this layer
             if self._is_swa_layer(layer):
                 block_tables = self.forward_metadata.block_tables_swa
             else:
                 block_tables = self.forward_metadata.block_tables
-            if self.use_fia:
+            if self.use_fia or (
+                sinks is None and self.has_sliding_window and not self.is_hybrid_swa
+            ):
                 k_cache = (
                     self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                     .view(-1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim)
@@ -4281,9 +4289,7 @@ class AscendAttnBackend(AttentionBackend):
                         if layer.sliding_window_size != -1
                         else FULL_ATTENTION_WINDOW
                     ),
-                    next_tokens=(
-                        0 if layer.sliding_window_size == -1 else FULL_ATTENTION_WINDOW
-                    ),
+                    next_tokens=0,
                     atten_mask=self.fia_mask.to(torch.int8),
                     sparse_mode=sparse_mode,
                     softmax_scale=layer.scaling,
@@ -4650,13 +4656,13 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            if sinks is not None or self._has_sliding_window(layer):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
                 else:
                     block_tables = self.forward_metadata.block_tables
-                if self.use_fia:
+                if self.use_fia or (sinks is None and self._has_sliding_window(layer)):
                     if self.forward_metadata.seq_lens_cpu_int is None:
                         actual_seq_len_kv = self.forward_metadata.seq_lens_cpu_list
                     else:
@@ -4664,6 +4670,59 @@ class AscendAttnBackend(AttentionBackend):
                             self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
                         )
                     block_size = self.page_size
+
+                    if (
+                        sinks is None
+                        and not self.is_hybrid_swa
+                        and self._has_sliding_window(layer)
+                    ):
+                        num_token_padding = q.shape[0]
+                        actual_bs = min(block_tables.shape[0], len(actual_seq_len_kv))
+                        query = (
+                            q[:actual_bs]
+                            .reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                            .contiguous()
+                        )
+                        attn_out, _ = fused_infer_attention_score_v2(
+                            query,
+                            k_cache.view(
+                                -1,
+                                self.page_size,
+                                layer.tp_k_head_num * layer.qk_head_dim,
+                            ).contiguous(),
+                            v_cache.view(
+                                -1,
+                                self.page_size,
+                                layer.tp_v_head_num * layer.v_head_dim,
+                            ).contiguous(),
+                            num_query_heads=layer.tp_q_head_num,
+                            num_key_value_heads=layer.tp_k_head_num,
+                            input_layout="TND",
+                            block_size=block_size,
+                            atten_mask=self.fia_mask.to(torch.int8),
+                            sparse_mode=4,
+                            softmax_scale=layer.scaling,
+                            block_table=block_tables[:actual_bs],
+                            actual_seq_qlen=list(range(1, actual_bs + 1)),
+                            actual_seq_kvlen=actual_seq_len_kv[:actual_bs],
+                            pre_tokens=layer.sliding_window_size,
+                            next_tokens=0,
+                        )
+                        attn_out = attn_out.view(
+                            -1, layer.tp_q_head_num * layer.v_head_dim
+                        )
+                        if actual_bs != num_token_padding:
+                            attn_out = torch.cat(
+                                [
+                                    attn_out,
+                                    attn_out.new_zeros(
+                                        num_token_padding - actual_bs,
+                                        *attn_out.shape[1:],
+                                    ),
+                                ],
+                                dim=0,
+                            )
+                        return attn_out
 
                     if sinks is not None:
                         mask = self.fia_mask
