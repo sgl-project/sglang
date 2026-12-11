@@ -3,13 +3,19 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/moe_wna16.py
 from __future__ import annotations
 
+import functools
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 import torch
 
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
-from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe import (
+    MoeRunner,
+    MoeRunnerBackend,
+    MoeRunnerConfig,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.quantization.awq import AWQConfig
 from sglang.srt.layers.quantization.base_config import (
@@ -23,7 +29,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 from sglang.srt.utils import get_device_capability, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -241,6 +247,16 @@ def is_layer_skipped_quant(prefix: str, modules_to_not_convert: List[str]):
     return any(module_name in prefix for module_name in modules_to_not_convert)
 
 
+@functools.cache
+def _xpu_int4_moe_kernel_supported() -> bool:
+    from sgl_kernel import is_xe2_arch
+
+    try:
+        return is_xe2_arch()
+    except RuntimeError:
+        return False
+
+
 def _local_expert_ids(layer, expert_id: int) -> List[int]:
     """This rank's slots for checkpoint expert ``expert_id``, as the layer maps it.
 
@@ -397,7 +413,62 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self.moe_runner_config = moe_runner_config
         self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
 
+    def _use_xpu_int4_kernel(self, layer: torch.nn.Module) -> bool:
+        config = self.moe_runner_config
+        return (
+            is_xpu()
+            and self.quant_config.weight_bits == 4
+            and layer.group_size in (32, 64, 128, 256)
+            and not get_moe_runner_backend().is_triton()
+            and config.is_gated
+            and not config.apply_router_weight_on_input
+            and not config.no_combine
+            and config.gemm1_alpha is None
+            and config.gemm1_beta is None
+            and config.gemm1_clamp_limit is None
+            and config.swiglu_limit is None
+            and (config.top_k or 0) <= 16
+            and not get_lora().enable_lora
+            and not get_lora().lora_paths
+            and not get_exec().moe.enable_paged_experts
+            and not get_exec().moe.enable_eplb
+            and _xpu_int4_moe_kernel_supported()
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not is_xpu():
+            return
+        if not hasattr(layer, "_xpu_int4_native"):
+            layer._xpu_int4_native = self._use_xpu_int4_kernel(layer)
+        if not layer._xpu_int4_native:
+            return
+        if self.quant_config.has_zp:
+            for name, scales in (("w13", layer.w13_scales), ("w2", layer.w2_scales)):
+                qzeros = getattr(layer, f"{name}_qzeros")
+                zeros = torch.stack([qzeros & 0xF, qzeros >> 4], dim=2)
+                zeros = zeros.reshape(scales.shape).to(scales.dtype)
+                buffer = getattr(layer, f"{name}_xpu_zp", None)
+                if buffer is None:
+                    layer.register_buffer(f"{name}_xpu_zp", zeros)
+                else:
+                    buffer.copy_(zeros)
+        elif not getattr(layer, "_xpu_int4_repacked", False):
+            layer.w13_qweight.data ^= 0x88
+            layer.w2_qweight.data ^= 0x88
+            layer._xpu_int4_repacked = True
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "_xpu_int4_repacked", False):
+            layer.w13_qweight.data ^= 0x88
+            layer.w2_qweight.data ^= 0x88
+            layer._xpu_int4_repacked = False
+
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
+        if getattr(layer, "_xpu_int4_repacked", False):
+            raise RuntimeError(
+                "MoE int4 weights are repacked for the XPU native kernel and "
+                "cannot run on the Triton kernel"
+            )
         weight_bits = self.quant_config.weight_bits
         has_zp = self.quant_config.has_zp
         return TritonMoeQuantInfo(
@@ -420,6 +491,37 @@ class MoeWNA16Method(FusedMoEMethodBase):
         assert self.moe_runner_config.activation == "silu", (
             "Only SiLU activation is supported."
         )
+
+        if getattr(layer, "_xpu_int4_native", False):
+            from sgl_kernel import fused_experts
+
+            from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+            if dispatch_output.hidden_states.shape[0] == 0:
+                return StandardCombineInput(
+                    hidden_states=torch.empty_like(dispatch_output.hidden_states)
+                )
+            from sglang.srt.layers.moe.utils import route_dropped_experts_to_local
+
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights, topk_ids=topk_ids
+            )
+            has_zp = self.quant_config.has_zp
+            output = fused_experts(
+                dispatch_output.hidden_states.contiguous(),
+                layer.w13_qweight,
+                layer.w2_qweight,
+                topk_weights,
+                topk_ids,
+                use_int4_w4a16=True,
+                w1_scale=layer.w13_scales,
+                w2_scale=layer.w2_scales,
+                w1_zp=layer.w13_xpu_zp if has_zp else None,
+                w2_zp=layer.w2_xpu_zp if has_zp else None,
+                routed_scaling_factor=self.moe_runner_config.routed_scaling_factor,
+            )
+            return StandardCombineInput(hidden_states=output)
 
         quant_info = self.get_triton_quant_info(layer)
         return self.runner.run(dispatch_output, quant_info)
@@ -546,6 +648,10 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 for local_expert_id in _local_expert_ids(layer, expert_id):
                     param.data[local_expert_id] = tensor
             else:
+                if "qweight" in weight_name and getattr(
+                    layer, "_xpu_int4_repacked", False
+                ):
+                    loaded_weight = loaded_weight ^ 0x88
                 weight_loader(param, loaded_weight, weight_name, shard_id, expert_id)
 
         return moe_wna16_weight_loader
