@@ -274,12 +274,23 @@ def throughput_test_once(
             known_files = set(os.listdir(dir))
 
     st = time.perf_counter()
-    gen_out = backend.generate(
-        prompt=prompt,
-        sampling_params=sampling_params,
-        return_logprob=return_logprob,
-        logprob_start_len=logprob_start_len,
-    )
+    try:
+        gen_out = backend.generate(
+            prompt=prompt,
+            sampling_params=sampling_params,
+            return_logprob=return_logprob,
+            logprob_start_len=logprob_start_len,
+        )
+    except BaseException:
+        if profile:
+            try:
+                backend.stop_profile()
+            except Exception:
+                logging.warning(
+                    "Failed to stop the profiler after a generation failure",
+                    exc_info=True,
+                )
+        raise
     latency = time.perf_counter() - st
 
     if profile:
