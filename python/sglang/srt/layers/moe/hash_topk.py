@@ -323,14 +323,14 @@ class HashTopK(nn.Module):
                 _mask_topk_ids_padded_region(recorder_topk_ids, num_token_non_padded)
         if recorder_topk_ids is None:
             recorder_topk_ids = topk_ids
+        recorder = get_global_expert_distribution_recorder()
         if _is_npu and num_token_non_padded is not None:
-            rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-            recorder_topk_ids = recorder_topk_ids.masked_fill(
-                (rows >= num_token_non_padded)[:, None], -1
+            recorder.on_select_experts(
+                topk_ids=recorder_topk_ids,
+                num_token_non_padded=num_token_non_padded,
             )
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=recorder_topk_ids
-        )
+        else:
+            recorder.on_select_experts(topk_ids=recorder_topk_ids)
         topk_output = StandardTopKOutput(
             topk_weights=topk_weights, topk_ids=topk_ids, router_logits=router_logits
         )
