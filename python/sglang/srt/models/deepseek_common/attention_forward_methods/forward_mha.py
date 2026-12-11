@@ -203,7 +203,7 @@ class DeepseekMHAForwardMixin:
         zero_allocator: BumpAllocator,
     ):
         if self.q_lora_rank is not None:
-            q, latent_cache = (
+            q_input, latent_cache = (
                 get_attn_tp_context()
                 .fetch_qkv_latent()
                 .split(
@@ -211,31 +211,23 @@ class DeepseekMHAForwardMixin:
                     dim=-1,
                 )
             )
-
-            # DSA Indexer: cache quantized keys, auto-skip topk for sequences <= dsa_index_topk
-
-            if self.use_dsa:
-                q_lora = self.q_a_layernorm(q)
-                q = self.q_b_proj(q_lora)[0].view(
-                    -1, self.num_local_heads, self.qk_head_dim
-                )
-                if self.should_run_indexer():
-                    forward_dsa_indexer_for_mha(
-                        self.run_mla_indexer,
-                        hidden_states=hidden_states,
-                        q_lora=q_lora,
-                        positions=positions,
-                        forward_batch=forward_batch,
-                    )
-            else:
-                q = self.q_a_layernorm(q)
-                q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
-
+            q_input = self.q_a_layernorm(q_input)
+            q = self.q_b_proj(q_input)[0]
         else:
-            q = self.q_proj(hidden_states)[0].view(
-                -1, self.num_local_heads, self.qk_head_dim
-            )
+            q_input = hidden_states
+            q = self.q_proj(q_input)[0]
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+        q = q.view(-1, self.num_local_heads, self.qk_head_dim)
+
+        # Dense prefill still fills the DSA indexer K cache for later decode.
+        if self.use_dsa and self.should_run_indexer():
+            forward_dsa_indexer_for_mha(
+                self.run_mla_indexer,
+                hidden_states=hidden_states,
+                q_lora=q_input,
+                positions=positions,
+                forward_batch=forward_batch,
+            )
 
         _, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         latent_cache, kv_a, k_pe = self._split_latent_cache(latent_cache)

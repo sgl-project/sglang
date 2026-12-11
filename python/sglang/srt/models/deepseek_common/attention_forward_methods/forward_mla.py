@@ -427,7 +427,20 @@ class DeepseekMLAForwardMixin:
         latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
         k_nope = latent_cache[..., : self.kv_lora_rank]
         k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
-        return q, latent_cache, k_nope, None
+        topk_indices = None
+        if self.use_dsa:
+            if self.should_run_indexer(prev_topk_indices):
+                topk_indices = self.run_mla_indexer(
+                    hidden_states=hidden_states,
+                    q_lora=hidden_states,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                )
+            else:
+                topk_indices = maybe_capture_indexer_topk(
+                    self.layer_id, prev_topk_indices
+                )
+        return q, latent_cache, k_nope, topk_indices
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
