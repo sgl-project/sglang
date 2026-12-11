@@ -16,6 +16,7 @@ import torch
 
 from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     MAX_TOKENS,
+    MAX_TOKENS_SM90_FP32,
     router_gemv_cute_eligible,
 )
 from sglang.srt.models.muse_spark import MuseSpark1xRouter
@@ -74,9 +75,15 @@ def test_router_logits_semantics(tokens, dist, pad):
     router = _router(w)
     before = (x.clone(), w.clone())
     eligible = router_gemv_cute_eligible(x, w)
-    sm100 = torch.cuda.get_device_capability()[0] == 10
+    sm_major = torch.cuda.get_device_capability()[0]
+    sm90 = sm_major == 9
+    sm100 = sm_major == 10
     assert torch.get_float32_matmul_precision() == "highest"
-    assert eligible == (sm100 and tokens <= MAX_TOKENS and pad % 4 == 0)
+    expected_eligible = pad % 4 == 0 and (
+        (sm100 and tokens <= MAX_TOKENS)
+        or (sm90 and tokens <= MAX_TOKENS_SM90_FP32)
+    )
+    assert eligible == expected_eligible
     out = router(x)
     out2 = router(x)
     _check(out, x, w, dist == "integer")
@@ -120,15 +127,20 @@ def test_router_side_stream_graph_replay(tokens):
 
 
 def test_router_tf32_precision_keeps_multi_row_on_cublas():
-    """With TF32 matmuls allowed (the server default), only single-row logits move."""
-    sm100 = torch.cuda.get_device_capability()[0] == 10
+    """SM100 keeps multi-row FP32 on cuBLAS under TF32; SM90 runs up to 16."""
+    sm_major = torch.cuda.get_device_capability()[0]
+    sm90 = sm_major == 9
+    sm100 = sm_major == 10
     previous = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("high")
     try:
         for tokens in (1, 2, 8):
             x, w = _inputs(tokens, 8192, 256, "integer", seed=tokens)
-            assert router_gemv_cute_eligible(x, w) == (sm100 and tokens == 1)
-            if tokens == 1:
+            expected_eligible = (sm100 and tokens == 1) or (
+                sm90 and tokens <= MAX_TOKENS_SM90_FP32
+            )
+            assert router_gemv_cute_eligible(x, w) == expected_eligible
+            if expected_eligible:
                 _check(_router(w)(x), x, w, True)
     finally:
         torch.set_float32_matmul_precision(previous)
