@@ -1271,6 +1271,24 @@ class Req(ReqDllmMixin):
             max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
         )
 
+    def _decode_stop_match_tail(self, new_accepted_len: int) -> Tuple[int, str]:
+        tail_len = self._stop_match_tail_len(new_accepted_len)
+        tail = self.tokenizer.decode(self.output_ids[-tail_len:])
+        # Byte-fallback decoders (Llama-2, Mistral) turn a byte run cut mid-character
+        # into U+FFFD, hiding stop bytes like "\n"; back up over its 1-3 trail bytes.
+        # If the last token is itself a partial character, the run is cut at the
+        # end too and backing up cannot help.
+        if not tail.startswith("\ufffd") or "\ufffd" in self.tokenizer.decode(
+            self.output_ids[-1:]
+        ):
+            return tail_len, tail
+        for _ in range(3):
+            if not tail.startswith("\ufffd") or tail_len == len(self.output_ids):
+                break
+            tail_len += 1
+            tail = self.tokenizer.decode(self.output_ids[-tail_len:])
+        return tail_len, tail
+
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
         if (
@@ -1279,8 +1297,7 @@ class Req(ReqDllmMixin):
         ):
             return ""
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+        return self._decode_stop_match_tail(new_accepted_len)[1]
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
@@ -1340,6 +1357,7 @@ class Req(ReqDllmMixin):
         self,
         new_accepted_len: int,
         *,
+        tail_len: int,
         stop_str: Optional[str] = None,
         stop_regex: Optional[str] = None,
         full_window_matched: bool = True,
@@ -1351,7 +1369,6 @@ class Req(ReqDllmMixin):
                 return stop_str in text
             return re.search(stop_regex, text) is not None
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
         start = len(self.output_ids) - tail_len
         token_window = self.output_ids[start:]
 
@@ -1372,7 +1389,7 @@ class Req(ReqDllmMixin):
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
-            tail_str = self.tail_str(new_accepted_len)
+            tail_len, tail_str = self._decode_stop_match_tail(new_accepted_len)
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
@@ -1380,7 +1397,7 @@ class Req(ReqDllmMixin):
                     if stop_str in tail_str:
                         self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
                         self.finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_str=stop_str
+                            new_accepted_len, tail_len=tail_len, stop_str=stop_str
                         )
                         return True
 
@@ -1410,13 +1427,16 @@ class Req(ReqDllmMixin):
                         break
                     if matched:
                         finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_regex=stop_regex_str
+                            new_accepted_len,
+                            tail_len=tail_len,
+                            stop_regex=stop_regex_str,
                         )
                     elif new_accepted_len > 1:
                         # An end-anchored pattern can match after a token
                         # accepted mid-step but not after the last one.
                         finished_len = self._locate_str_stop_finished_len(
                             new_accepted_len,
+                            tail_len=tail_len,
                             stop_regex=stop_regex_str,
                             full_window_matched=False,
                         )
