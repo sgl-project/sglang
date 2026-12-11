@@ -73,6 +73,7 @@ class Ernie55ChatEncodingAdapter:
     # Prompt ids come straight from the tokenizer; no media to collect, and
     # history tool-call arguments stay parsed JSON (the template re-serializes).
     collects_openai_media = False
+    renders_tool_results_in_call_order = False
     history_tool_call_arguments = "strict"
     uncounted_prompt_tokens = 0
     wire = OPENAI_CHAT_WIRE

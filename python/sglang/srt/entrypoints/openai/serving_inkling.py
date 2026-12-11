@@ -45,6 +45,7 @@ _TOKEN_TOOL_CALL_PARSERS = frozenset({"inkling", "inkling2"})
 
 class InklingChatEncodingAdapter:
     collects_openai_media = True
+    renders_tool_results_in_call_order = False
     history_tool_call_arguments = "strict"
     renders_response_format = False
     uncounted_prompt_tokens = 0
