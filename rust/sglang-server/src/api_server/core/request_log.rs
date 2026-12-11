@@ -150,9 +150,12 @@ impl RequestLog {
         };
         Ok(Some(Arc::new(Self {
             logger,
-            recorder: args
-                .crash_dump
-                .then(|| CrashRecorder::omitting(args.server_added_custom_params.clone())),
+            recorder: args.crash_dump.then(|| {
+                CrashRecorder::omitting(
+                    args.server_added_custom_params.clone(),
+                    args.crash_dump_max_bytes,
+                )
+            }),
             server_added_custom_params: args.server_added_custom_params.clone(),
             default_priority: args.default_priority_value,
             weight_version: args.weight_version.as_deref().map(Arc::from),
@@ -179,7 +182,7 @@ impl RequestLog {
             logger: config.map(|config| {
                 RequestLogger::new(config, LogSink::Memory(Mutex::default())).expect("valid config")
             }),
-            recorder: crash_dump.then(|| CrashRecorder::omitting(omitted.clone())),
+            recorder: crash_dump.then(|| CrashRecorder::omitting(omitted.clone(), 0)),
             server_added_custom_params: omitted,
             default_priority: None,
             weight_version: Some(Arc::from("default")),
@@ -2210,23 +2213,57 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// lock covers both, so a request moves from one to the other atomically and
 /// a snapshot sees it exactly once; JSON is written outside the lock.
 ///
-/// Retention is bounded by time only, as Python's is: there is no byte cap.
-/// Memory grows with request rate × body size × the window, so multimodal
-/// bodies of several MiB at tens of requests per second reach tens of GiB per
-/// listener. A cap (dropping the oldest finished entries and counting them)
-/// is a possible follow-up.
+/// Python bounds retention by time only. Memory grows with request rate ×
+/// body size × the window, so multimodal bodies of several MiB at tens of
+/// requests per second reach tens of GiB per listener: past
+/// `max_finished_bytes` the oldest finished entries are dropped as well.
 #[derive(Default)]
 struct CrashRecorder {
     state: Mutex<RecorderState>,
     next_id: AtomicU64,
     /// Server-added `custom_params` keys, left out of the bodies it writes.
     omit_custom_params: Vec<String>,
+    /// Bytes the finished window may hold, outputs plus each body once; 0 keeps
+    /// the whole five minutes, as Python does.
+    max_finished_bytes: usize,
 }
 
 #[derive(Default)]
 struct RecorderState {
     finished: VecDeque<FinishedRequest>,
     in_flight: HashMap<u64, InFlightRequest>,
+    /// Finished records per body id: a batch's items share one body, which the
+    /// byte budget counts once.
+    finished_body_refs: HashMap<u64, usize>,
+    finished_bytes: usize,
+}
+
+impl RecorderState {
+    fn push_finished(&mut self, record: FinishedRequest) {
+        let body = &record.request.body;
+        let refs = self.finished_body_refs.entry(body.id).or_insert(0);
+        if *refs == 0 {
+            self.finished_bytes += body.held_bytes;
+        }
+        *refs += 1;
+        self.finished_bytes += record.out.len();
+        self.finished.push_back(record);
+    }
+
+    /// Remove the oldest finished record; the caller drops it after unlocking.
+    fn pop_finished(&mut self) -> Option<FinishedRequest> {
+        let record = self.finished.pop_front()?;
+        self.finished_bytes -= record.out.len();
+        let body = &record.request.body;
+        if let Some(refs) = self.finished_body_refs.get_mut(&body.id) {
+            *refs -= 1;
+            if *refs == 0 {
+                self.finished_body_refs.remove(&body.id);
+                self.finished_bytes -= body.held_bytes;
+            }
+        }
+        Some(record)
+    }
 }
 
 /// The JSON object Python rebuilds requests from: a native body, shared by
@@ -2234,6 +2271,9 @@ struct RecorderState {
 pub(crate) struct DumpBody {
     id: u64,
     json: RawBody,
+    /// What the finished window's byte budget charges for this body: the raw
+    /// bytes and the header overrides held beside them, as serialized.
+    held_bytes: usize,
 }
 
 impl DumpBody {
@@ -2284,16 +2324,27 @@ struct InFlightRequest {
 }
 
 impl CrashRecorder {
-    fn omitting(omit_custom_params: Vec<String>) -> Self {
+    fn omitting(omit_custom_params: Vec<String>, max_finished_bytes: usize) -> Self {
         Self {
             omit_custom_params,
+            max_finished_bytes,
             ..Self::default()
         }
     }
 
     fn body(&self, json: RawBody) -> Arc<DumpBody> {
+        let overrides_bytes = json
+            .overrides
+            .as_ref()
+            .filter(|overrides| !overrides.is_empty())
+            .map_or(0, |overrides| {
+                serde_json::to_vec(overrides)
+                    .expect("a JSON map serializes")
+                    .len()
+            });
         Arc::new(DumpBody {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            held_bytes: json.bytes.len() + overrides_bytes,
             json,
         })
     }
@@ -2324,8 +2375,9 @@ impl CrashRecorder {
     }
 
     /// Move a finished request to the window, evicting what finished five
-    /// minutes before it (Python `record_request_for_crash_dump`). A request
-    /// without `out` (the health probe) is not kept.
+    /// minutes before it (Python `record_request_for_crash_dump`) and, past
+    /// `max_finished_bytes`, the oldest. A request without `out` (the health
+    /// probe) is not kept.
     fn finish(&self, id: u64, out: Option<&Map<String, Value>>, now: f64) {
         let out =
             out.map(|out| Bytes::from(serde_json::to_vec(out).expect("a JSON map serializes")));
@@ -2337,18 +2389,19 @@ impl CrashRecorder {
             drop(state); // then `entry`
             return;
         };
-        state.finished.push_back(FinishedRequest {
+        state.push_finished(FinishedRequest {
             request: entry.request,
             out,
             created_time: entry.created_time,
             finished_time: now,
         });
-        let expired = state
-            .finished
-            .iter()
-            .take_while(|oldest| now - oldest.finished_time >= CRASH_DUMP_WINDOW_SECS)
-            .count();
-        let evicted: Vec<FinishedRequest> = state.finished.drain(..expired).collect();
+        let mut evicted = Vec::new();
+        while state.finished.front().is_some_and(|oldest| {
+            now - oldest.finished_time >= CRASH_DUMP_WINDOW_SECS
+                || (self.max_finished_bytes > 0 && state.finished_bytes > self.max_finished_bytes)
+        }) {
+            evicted.extend(state.pop_finished());
+        }
         drop(state); // then `evicted`, as `unregister` frees
         drop(evicted);
     }
