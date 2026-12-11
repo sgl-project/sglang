@@ -1,6 +1,8 @@
 import concurrent.futures
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +39,49 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             loader._prepare_weights(
                 model_path, None, allow_patterns_overrides=["*/model.safetensors"]
             )
+
+    def test_streams_to_the_gpu_on_one_rank(self):
+        class FakeStreamer:
+            files_to_tensors_metadata = {0: ["weight"]}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def stream_files(self, paths, device, is_distributed):
+                self.device = device
+
+            def get_tensors(self):
+                yield "weight", torch.zeros(1)
+
+        # tp_size None is a call outside an engine, where no group exists.
+        for tp_size, expected_device in ((1, "cuda:3"), (8, "cpu"), (None, "cpu")):
+            streamer = FakeStreamer()
+            fake_module = types.SimpleNamespace(SafetensorsStreamer=lambda: streamer)
+            with (
+                self.subTest(tp_size=tp_size),
+                patch.dict(sys.modules, {"runai_model_streamer": fake_module}),
+                patch.object(weight_utils, "is_cuda_alike", return_value=True),
+                patch.object(
+                    weight_utils,
+                    "get_parallel",
+                    return_value=types.SimpleNamespace(tp_size=tp_size),
+                ),
+                patch(
+                    "sglang.srt.distributed.parallel_state"
+                    ".model_parallel_is_initialized",
+                    return_value=tp_size is not None,
+                ),
+            ):
+                list(
+                    weight_utils.runai_safetensors_weights_iterator(
+                        ["unused"], False, "cuda:3"
+                    )
+                )
+
+            self.assertEqual(streamer.device, expected_device)
 
     def test_deepseek_clone_only_clones_marked_tensors(self):
         unmarked = torch.tensor([1], dtype=torch.int32)
