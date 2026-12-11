@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
@@ -132,10 +133,18 @@ def _seqused_kv_kwargs(
     return kwargs
 
 
-def _seqused_q_kwargs(cu_seqlens_q: Optional[torch.Tensor]) -> dict:
+def _seqused_q_kwargs(
+    cu_seqlens_q: Optional[torch.Tensor],
+    *,
+    cached_seqused_q: Optional[torch.Tensor] = None,
+) -> dict:
     """Per-request q lengths for the sparse-attention ops."""
     if cu_seqlens_q is None:
         return {}
+    if cached_seqused_q is not None and cached_seqused_q.shape[0] == (
+        cu_seqlens_q.shape[0] - 1
+    ):
+        return {"seqused_q": cached_seqused_q}
     return {"seqused_q": (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).to(torch.int32)}
 
 
@@ -898,6 +907,13 @@ class CompressorAscendBackendMixin:
                         loc[: bl.numel()].copy_(bl.to(torch.int32))
                 setattr(fm, f"c{ratio}_loc", loc)
 
+    def _mark_pos_cmp_state(self, dst: torch.Tensor, *, clean: bool) -> None:
+        clean_map = getattr(self, "_graph_pos_cmp_clean", None)
+        if clean_map is not None:
+            dst_id = id(dst)
+            if dst_id in clean_map:
+                clean_map[dst_id] = clean
+
     def _fill_ragged_verify_positions_cmp_padding_one(
         self,
         *,
@@ -916,6 +932,7 @@ class CompressorAscendBackendMixin:
         metadata buffer.
         """
         dst.zero_()
+        self._mark_pos_cmp_state(dst, clean=True)
         if ratio not in self._dsv4_compress_ratios or positions.numel() == 0:
             return
         # Device inputs (mirrorless replay) are tolerated; tolist() needs host values.
@@ -949,6 +966,7 @@ class CompressorAscendBackendMixin:
             return
         gather = torch.cat(indices)[: dst.numel()].to(device=positions.device)
         dst[: gather.numel()].copy_(torch.gather(positions, 0, gather))
+        self._mark_pos_cmp_state(dst, clean=False)
 
     def _fill_verify_positions_cmp_padding_one(
         self,
@@ -958,13 +976,24 @@ class CompressorAscendBackendMixin:
         seq_lens_cpu: torch.Tensor,
         n_draft: int,
     ) -> None:
-        dst.zero_()
+        clean_map = getattr(self, "_graph_pos_cmp_clean", None)
+        dst_id = id(dst)
+        is_clean = clean_map is not None and clean_map.get(dst_id, False)
+
+        def _ensure_zero() -> None:
+            if not is_clean:
+                dst.zero_()
+                if clean_map is not None and dst_id in clean_map:
+                    clean_map[dst_id] = True
+
         if ratio not in self._dsv4_compress_ratios or positions.numel() == 0:
+            _ensure_zero()
             return
 
         n_draft = int(n_draft)
         request_num = positions.shape[0] // n_draft
         if request_num == 0:
+            _ensure_zero()
             return
         seq_lens_cpu = seq_lens_cpu[:request_num]
         if seq_lens_cpu.device.type != "cpu":
@@ -978,7 +1007,10 @@ class CompressorAscendBackendMixin:
         indices = torch.nonzero(boundary_mask.flatten(), as_tuple=False).flatten()
 
         if indices.numel() == 0:
+            _ensure_zero()
             return
+        if not is_clean:
+            dst.zero_()
         # This tiny H2D copy runs on the verify metadata path. Keep it blocking:
         # on NPU, a non-blocking copy from a short-lived pinned CPU tensor can
         # surface later as an unrelated CopyKernel stream failure.
@@ -988,6 +1020,7 @@ class CompressorAscendBackendMixin:
         # the decode path and ``comp_pos = (position // ratio) * ratio``.
         compressed_positions = torch.gather(positions, 0, indices) + (1 - ratio)
         dst[: indices.numel()].copy_(compressed_positions)
+        self._mark_pos_cmp_state(dst, clean=False)
 
     def _fill_verify_positions_cmp_padding_one_device(
         self,
@@ -1000,12 +1033,14 @@ class CompressorAscendBackendMixin:
         """Device-only fixed-shape equivalent of the eager CPU reference path."""
         if ratio not in self._dsv4_compress_ratios or positions.numel() == 0:
             dst.zero_()
+            self._mark_pos_cmp_state(dst, clean=True)
             return
 
         n_draft = int(n_draft)
         request_num = positions.shape[0] // n_draft
         if request_num == 0:
             dst.zero_()
+            self._mark_pos_cmp_state(dst, clean=True)
             return
         if live_seq_lens.device != positions.device:
             raise ValueError(
@@ -1028,6 +1063,7 @@ class CompressorAscendBackendMixin:
         # request-major positions array, then move RoPE to the group's first token.
         values = positions[: request_num * n_draft].reshape(-1) + (1 - ratio)
         self._stable_compact_1d(dst, values, boundary_mask.reshape(-1))
+        self._mark_pos_cmp_state(dst, clean=False)
 
 
 class C4IndexerAscendBackendMixin:
@@ -2988,6 +3024,10 @@ class DeepseekV4AscendAttnBackend(
         # High-water mark of written page-table columns per shared graph
         # buffer; see _copy_page_table_into_graph.
         self._graph_table_high_water: dict[str, int] = {}
+        # Per-row high-water marks for block_tables / block_tables_swa tails.
+        self._block_table_row_hwm: dict[tuple[str, int, int], list[int]] = {}
+        # Clean-zero tracking for graph-owned positions_cmp_padding_* buffers.
+        self._graph_pos_cmp_clean: dict[int, bool] = {}
 
         # The prefill graph records compressor / indexer kernels, so their
         # metadata must live in stable, capacity-sized buffers.  See
@@ -3479,11 +3519,18 @@ class DeepseekV4AscendAttnBackend(
 
         if ragged_layout is not None:
             metadata.actual_seq_lengths_q_pa = ragged_layout.qo_indptr_device
+            metadata.seqused_q = None
             n_tok = int(ragged_layout.graph_num_tokens)
         else:
             metadata.actual_seq_lengths_q_pa = torch.arange(
                 0,
                 bs * tokens_per_req + tokens_per_req,
+                tokens_per_req,
+                dtype=torch.int32,
+                device=device,
+            )
+            metadata.seqused_q = torch.full(
+                (bs,),
                 tokens_per_req,
                 dtype=torch.int32,
                 device=device,
@@ -3568,6 +3615,8 @@ class DeepseekV4AscendAttnBackend(
             metadata.positions_cmp_padding_c128 = torch.zeros(
                 c128_pad, dtype=torch.int64, device=device
             )
+            self._register_graph_pos_cmp_buffer(metadata.positions_cmp_padding_c4)
+            self._register_graph_pos_cmp_buffer(metadata.positions_cmp_padding_c128)
             # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
             metadata.kernel_metadata.update(
                 {
@@ -3628,6 +3677,37 @@ class DeepseekV4AscendAttnBackend(
 
         self.graph_metadata[metadata_key] = metadata
 
+    def _register_graph_pos_cmp_buffer(self, buf: torch.Tensor) -> None:
+        clean_map = getattr(self, "_graph_pos_cmp_clean", None)
+        if clean_map is None:
+            clean_map = {}
+            self._graph_pos_cmp_clean = clean_map
+        buf_id = id(buf)
+        clean_map[buf_id] = True
+        weakref.finalize(buf, clean_map.pop, buf_id, None)
+
+    def _fill_block_table_tail_zero(
+        self, key: str, table: torch.Tensor, bs: int, used_cols: int
+    ) -> None:
+        hwm_map = getattr(self, "_block_table_row_hwm", None)
+        if hwm_map is None:
+            hwm_map = {}
+            self._block_table_row_hwm = hwm_map
+        buf_key = (key, table.untyped_storage().data_ptr(), table.shape[1])
+        hwm = hwm_map.get(buf_key)
+        if hwm is None:
+            hwm = []
+            hwm_map[buf_key] = hwm
+        if len(hwm) < bs:
+            # Backing buffers are allocated via torch.empty; unseen rows may hold
+            # stale data across the full width.
+            hwm.extend([table.shape[1]] * (bs - len(hwm)))
+        prev_c = max(hwm[:bs]) if bs > 0 else 0
+        if used_cols < prev_c:
+            table[:bs, used_cols:prev_c].fill_(0)
+        for ri in range(bs):
+            hwm[ri] = used_cols
+
     def _copy_page_table_into_graph(self, key: str, src: torch.Tensor) -> None:
         # Graph page tables live in buffers shared across bs buckets (each
         # bucket's metadata holds a row slice), refreshed in place on replay.
@@ -3638,7 +3718,10 @@ class DeepseekV4AscendAttnBackend(
         if c < high:
             # Full height, not just this replay's slice: other buckets'
             # replays may have written rows beyond this bucket's row count.
+            # Every row is now -1 for columns >= c, so lower the high-water
+            # mark to avoid repeating this fill on subsequent short replays.
             full[:, c:high].fill_(-1)
+            self._graph_table_high_water[key] = c
         elif c > high:
             self._graph_table_high_water[key] = c
 
@@ -3987,6 +4070,8 @@ class DeepseekV4AscendAttnBackend(
         paddings. Idle replays feed zero-length rows through the same
         formulas; the draft worker (empty ratio list) skips both halves.
         """
+        if not (ctx.has_compress or self._dsv4_has_low_ratio):
+            return
         fm = ctx.fm
         valid = ctx.live_seq_lens > 0
         positions_last = torch.clamp(ctx.live_seq_lens - 1, min=0)
@@ -4078,6 +4163,7 @@ class DeepseekV4AscendAttnBackend(
                 positions_last.to(torch.int64) + (1 - ratio),
                 should_compress,
             )
+            self._mark_pos_cmp_state(dst, clean=False)
 
     def _refresh_v4_verify_compress_1d(self, ctx) -> None:
         """V4 c4/c128 verify rows: paddings from the verify geometry, slots
@@ -4152,15 +4238,17 @@ class DeepseekV4AscendAttnBackend(
                 loc = bundle.out_c4_loc if ratio == 4 else bundle.out_c128_loc
             self._copy_1d_with_zero_tail(getattr(fm, f"c{ratio}_loc"), loc)
 
-    @staticmethod
-    def _clear_v4_verify_metadata(ctx) -> None:
+    def _clear_v4_verify_metadata(self, ctx) -> None:
         fm = ctx.fm
         for tensor in (
             fm.positions_cmp_padding_c4,
             fm.positions_cmp_padding_c128,
         ):
             if tensor is not None:
-                tensor.zero_()
+                clean_map = getattr(self, "_graph_pos_cmp_clean", None)
+                if clean_map is None or not clean_map.get(id(tensor), False):
+                    tensor.zero_()
+                    self._mark_pos_cmp_state(tensor, clean=True)
         for tensor in (fm.c4_loc, fm.c128_loc):
             if tensor is not None:
                 tensor.fill_(_loc_pad_value())
@@ -4327,22 +4415,25 @@ class DeepseekV4AscendAttnBackend(
                 metadata.block_tables.shape[1],
             )
 
+        full_page_locs = self.req_to_token[
+            req_pool_indices[:bs],
+            0 : max_len : self.page_size,
+        ]
         if self.is_hybrid_swa:
-            full_page_locs = self.req_to_token[
-                req_pool_indices[:bs],
-                0 : max_len : self.page_size,
-            ]
             swa_page_table = (
                 self.full_to_swa_index_mapping[full_page_locs] // self.page_size
             )
             metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
-            metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
+            self._fill_block_table_tail_zero(
+                "block_tables_swa", metadata.block_tables_swa, bs, max_seq_pages
+            )
 
         metadata.block_tables[:bs, :max_seq_pages].copy_(
-            self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
-            // self.page_size
+            full_page_locs // self.page_size
         )
-        metadata.block_tables[:bs, max_seq_pages:].fill_(0)
+        self._fill_block_table_tail_zero(
+            "block_tables", metadata.block_tables, bs, max_seq_pages
+        )
 
         self.forward_metadata = metadata
         self.graph_mode = True
@@ -4681,7 +4772,10 @@ class DeepseekV4AscendAttnBackend(
             "ori_win_right": fm.ori_win_right,
             "layout_q": "TND",
             "layout_kv": "PA_BBND",
-            **_seqused_q_kwargs(actual_seq_lengths_q_pa),
+            **_seqused_q_kwargs(
+                actual_seq_lengths_q_pa,
+                cached_seqused_q=getattr(fm, "seqused_q", None),
+            ),
         }
         base_kwargs = {
             "batch_size": bs,

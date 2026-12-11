@@ -696,6 +696,28 @@ class TestCopyPageTableIntoGraph(CustomTestCase):
             backend.graph_metadata["c4_page_table"][:, 1:].tolist(),
             [[-1, -1, -1], [-1, -1, -1]],
         )
+        self.assertEqual(backend._graph_table_high_water["c4_page_table"], 1)
+
+    def test_shrinks_lowers_high_water_and_skips_repeat_fill(self):
+        backend = _methods_backend()
+        full = torch.zeros((2, 4), dtype=torch.int32)
+        backend.graph_metadata = {"c4_page_table": full}
+        backend._graph_table_high_water = {"c4_page_table": 4}
+
+        backend._copy_page_table_into_graph(
+            "c4_page_table", torch.tensor([[5]], dtype=torch.int32)
+        )
+        self.assertEqual(backend._graph_table_high_water["c4_page_table"], 1)
+        self.assertEqual(full[:, 1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
+
+        # Plant a sentinel in the already-cleared tail: a second c=1 replay must
+        # not re-fill columns [1:4] because the high-water mark was lowered to 1.
+        full[:, 2] = 77
+        backend._copy_page_table_into_graph(
+            "c4_page_table", torch.tensor([[6]], dtype=torch.int32)
+        )
+        self.assertEqual(full[0, 0].item(), 6)
+        self.assertEqual(full[:, 2].tolist(), [77, 77])
 
 
 class TestBuildPrefillGraphStateTable(CustomTestCase):
@@ -4277,6 +4299,216 @@ class TestDSV41A3KwargsHelpers(CustomTestCase):
         self.assertFalse(meta_fn.call_args_list[0].kwargs["has_cmp_kv"])
         self.assertEqual(meta_fn.call_args_list[1].kwargs["ori_topk"], 16)
         self.assertIs(meta_fn.call_args_list[1].kwargs["ori_topk_length"], topk_len)
+
+
+class TestGraphReplayFastMeta(CustomTestCase):
+    def test_block_table_tail_hwm_shrink_grow_and_bs_switch(self):
+        backend = _methods_backend()
+        backing = torch.full((4, 5), 99, dtype=torch.int32)
+
+        # First call on bs=2, used_cols=2 clears unseen rows [0..1, 2..4].
+        view_bs2 = backing[:2, :]
+        view_bs2[:, :2] = 7
+        backend._fill_block_table_tail_zero("block_tables", view_bs2, bs=2, used_cols=2)
+        self.assertEqual(backing[:2, 2:].tolist(), [[0, 0, 0], [0, 0, 0]])
+        # Untouched rows 2..3 still hold initial sentinel until used.
+        self.assertEqual(backing[2:, 2:].tolist(), [[99, 99, 99], [99, 99, 99]])
+
+        # Steady-state replay with same used_cols=2 must skip tail fill.
+        backing[:2, 3] = 55
+        backend._fill_block_table_tail_zero("block_tables", view_bs2, bs=2, used_cols=2)
+        self.assertEqual(backing[:2, 3].tolist(), [55, 55])
+
+        # Growing used_cols=3 skips tail fill and advances HWM to 3.
+        backing[:2, :3] = 8
+        backend._fill_block_table_tail_zero("block_tables", view_bs2, bs=2, used_cols=3)
+        self.assertEqual(backing[:2, 3].tolist(), [55, 55])
+
+        # Shrinking on bs=1 to used_cols=1 clears row 0 cols [1:3] only.
+        view_bs1 = backing[:1, :]
+        view_bs1[:, :1] = 9
+        backend._fill_block_table_tail_zero("block_tables", view_bs1, bs=1, used_cols=1)
+        self.assertEqual(backing[0, 1:3].tolist(), [0, 0])
+        self.assertEqual(backing[1, 1:3].tolist(), [8, 8])
+
+        # Switching up to bs=4 with used_cols=1 clears stale cols across all 4 rows
+        # (row 1 had HWM=3; unseen rows 2..3 had HWM=5).
+        view_bs4 = backing[:4, :]
+        view_bs4[:, :1] = 11
+        backend._fill_block_table_tail_zero("block_tables", view_bs4, bs=4, used_cols=1)
+        self.assertTrue(backing[:4, 1:].eq(0).all().item())
+
+    def test_refresh_graph_decode_rows_skips_draft_worker(self):
+        backend = _methods_backend()
+        backend._dsv4_has_low_ratio = False
+        fm = SimpleNamespace(
+            start_pos=torch.full((2,), -7, dtype=torch.int32),
+            seqused=torch.full((2,), -9, dtype=torch.int32),
+        )
+        ctx = SimpleNamespace(
+            fm=fm,
+            has_compress=False,
+            live_seq_lens=torch.tensor([10, 20], dtype=torch.int32),
+        )
+        backend._refresh_graph_decode_rows(ctx)
+        # Draft worker has no compress or low-ratio paths, so start_pos/seqused stay untouched.
+        self.assertEqual(fm.start_pos.tolist(), [-7, -7])
+        self.assertEqual(fm.seqused.tolist(), [-9, -9])
+
+    def test_verify_positions_cmp_padding_clean_tracking(self):
+        backend = _methods_backend()
+        backend._dsv4_compress_ratios = [4, 128]
+        dst = torch.zeros(4, dtype=torch.int64)
+        backend._register_graph_pos_cmp_buffer(dst)
+
+        # Clean buffer + no 128-boundary: zero_() must be skipped.
+        positions = torch.tensor([10, 11, 12], dtype=torch.int64)
+        with patch.object(
+            torch.Tensor, "zero_", wraps=dst.zero_
+        ) as zero_spy:
+            backend._fill_verify_positions_cmp_padding_one(
+                positions=positions,
+                dst=dst,
+                ratio=128,
+                seq_lens_cpu=torch.tensor([13], dtype=torch.int32),
+                n_draft=3,
+            )
+            self.assertEqual(zero_spy.call_count, 0)
+            self.assertEqual(dst.tolist(), [0, 0, 0, 0])
+
+            # Boundary hit at abs_pos=128 -> writes comp_pos=0 (127 + 1 - 128) and marks dirty.
+            hit_positions = torch.tensor([125, 126, 127], dtype=torch.int64)
+            backend._fill_verify_positions_cmp_padding_one(
+                positions=hit_positions,
+                dst=dst,
+                ratio=128,
+                seq_lens_cpu=torch.tensor([128], dtype=torch.int32),
+                n_draft=3,
+            )
+            self.assertEqual(zero_spy.call_count, 0)
+            self.assertEqual(dst.tolist(), [0, 0, 0, 0])
+            self.assertFalse(backend._graph_pos_cmp_clean[id(dst)])
+
+            # Non-zero boundary hit at abs_pos=256 -> comp_pos=128.
+            hit2_positions = torch.tensor([253, 254, 255], dtype=torch.int64)
+            backend._fill_verify_positions_cmp_padding_one(
+                positions=hit2_positions,
+                dst=dst,
+                ratio=128,
+                seq_lens_cpu=torch.tensor([256], dtype=torch.int32),
+                n_draft=3,
+            )
+            self.assertEqual(zero_spy.call_count, 1)
+            self.assertEqual(dst.tolist(), [128, 0, 0, 0])
+            self.assertFalse(backend._graph_pos_cmp_clean[id(dst)])
+
+            # Next non-boundary step zeros once and marks clean again.
+            backend._fill_verify_positions_cmp_padding_one(
+                positions=torch.tensor([256, 257, 258], dtype=torch.int64),
+                dst=dst,
+                ratio=128,
+                seq_lens_cpu=torch.tensor([259], dtype=torch.int32),
+                n_draft=3,
+            )
+            self.assertEqual(zero_spy.call_count, 2)
+            self.assertEqual(dst.tolist(), [0, 0, 0, 0])
+            self.assertTrue(backend._graph_pos_cmp_clean[id(dst)])
+
+            # Subsequent non-boundary step skips zero_() again.
+            backend._fill_verify_positions_cmp_padding_one(
+                positions=torch.tensor([259, 260, 261], dtype=torch.int64),
+                dst=dst,
+                ratio=128,
+                seq_lens_cpu=torch.tensor([262], dtype=torch.int32),
+                n_draft=3,
+            )
+            self.assertEqual(zero_spy.call_count, 2)
+
+        # Unregistered scratch buffer is always zeroed even if mutated externally.
+        scratch = torch.full((4,), 42, dtype=torch.int64)
+        backend._fill_verify_positions_cmp_padding_one(
+            positions=positions,
+            dst=scratch,
+            ratio=128,
+            seq_lens_cpu=torch.tensor([13], dtype=torch.int32),
+            n_draft=3,
+        )
+        self.assertEqual(scratch.tolist(), [0, 0, 0, 0])
+
+    def test_cached_seqused_q_reused_when_matching_bs(self):
+        cu_q = torch.tensor([0, 3, 6], dtype=torch.int32)
+        cached = torch.tensor([3, 3], dtype=torch.int32)
+        kw = dsv4._seqused_q_kwargs(cu_q, cached_seqused_q=cached)
+        self.assertIs(kw["seqused_q"], cached)
+
+        # Mismatched batch size falls back to dynamic diff.
+        wrong_bs = torch.tensor([3, 3, 3], dtype=torch.int32)
+        kw_fallback = dsv4._seqused_q_kwargs(cu_q, cached_seqused_q=wrong_bs)
+        self.assertIsNot(kw_fallback["seqused_q"], wrong_bs)
+        self.assertEqual(kw_fallback["seqused_q"].tolist(), [3, 3])
+
+    def test_use_graph_swa_mask_false_skips_swa_mask_allocation_and_update(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        backend = object.__new__(AscendAttnBackend)
+        backend.device = torch.device("cpu")
+        backend.page_size = 4
+        backend.max_context_len = 16
+        backend.max_kv_len = 16
+        backend.is_hybrid_swa = True
+        backend.use_graph_swa_mask = False
+        backend.use_sliding_window_kv_pool = False
+        backend.use_flash_mla = False
+        backend.use_paged_mtp = False
+        backend.use_quant_flash_attn = False
+        backend.use_fia = False
+        backend.dense_mla_dcp_target = False
+        backend.dsa_dcp_target = False
+        backend.q_head_num_padding = None
+        backend.is_draft_worker = False
+        backend.enable_sparsity_driven_kv_offload = False
+        backend.use_fused_sparse_kv = False
+        backend.needs_cpu_seq_lens = False
+        backend.speculative_num_draft_tokens = 1
+        backend.speculative_step_id = 0
+        backend.req_to_token = torch.arange(32, dtype=torch.int32).view(2, 16)
+        backend.full_to_swa_index_mapping = torch.arange(32, dtype=torch.int64)
+        backend._init_dsv4_graph_buffers = lambda **kwargs: None
+
+        parallel = SimpleNamespace(dcp_enabled=False, dcp_size=1)
+        with patch(
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend.get_parallel",
+            return_value=parallel,
+        ):
+            backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+            self.assertNotIn("swa_mask", backend.graph_metadata)
+            self.assertNotIn("swa_indices", backend.graph_metadata)
+            self.assertIn("block_tables_swa", backend.graph_metadata)
+
+            seq_lens = torch.tensor([3, 5], dtype=torch.int32)
+            metadata = backend._init_cuda_graph_metadata(
+                bs=2,
+                forward_mode=ForwardMode.DECODE,
+                seq_lens=seq_lens,
+            )
+            self.assertIsNone(metadata.swa_mask)
+            backend.graph_metadata[2] = metadata
+
+            backend._apply_cuda_graph_metadata(
+                bs=2,
+                req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens,
+                forward_mode=ForwardMode.DECODE,
+                spec_info=None,
+            )
+            self.assertIsNone(backend.forward_metadata.swa_mask)
+            self.assertEqual(
+                backend.forward_metadata.block_tables_swa[:2, :2].tolist(),
+                [[0, 1], [4, 5]],
+            )
 
 
 if __name__ == "__main__":
