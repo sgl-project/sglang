@@ -51,6 +51,7 @@ def install_simulator_hooks() -> None:
             model_runner.C_KVCacheConfiguratorHook,
             model_runner.C_MambaPoolHook,
             model_runner.C_PLEStatePoolHook,
+            parallel.C_CPUGroupCoordinatorHook,
             hicache_storage.C_StorageBackendFactory,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
@@ -62,6 +63,10 @@ def install_simulator_hooks() -> None:
         ]
     )
     from sglang_simulator.compat import is_cpu_engine_enabled
+
+    # Repair TensorMetadata.__module__ on all platforms (CPU and CUDA) when
+    # parallel_state was pre-imported before lazy class hooks were installed.
+    parallel.repair_tensor_metadata_module()
 
     if is_cpu_engine_enabled():
         # The mock forward never executes a snapshot kernel. Keep the native
