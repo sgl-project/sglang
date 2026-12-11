@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::message::config::{DisaggregationMode, MetricsConfig};
 use crate::message::finish_reason::FinishReason;
 use crate::message::request::GenerateRequest;
-use crate::message::response::{CachedTokensSplit, ChunkEvent, RequestStats, ResponseItem};
+use crate::message::response::{CachedTokensSplit, ChunkEvent, ResponseItem};
 use crate::utils::error::{Error, QueueStage};
 use crate::utils::prometheus::{self, Entry};
 
@@ -685,6 +685,7 @@ impl FrontendMetrics {
             prompt_tokens: 0,
             cached_tokens: 0,
             cached_tokens_split: CachedTokensSplit::default(),
+            spec_verify_ct: 0,
             terminal: false,
         }
     }
@@ -857,6 +858,9 @@ pub(crate) struct RequestMetrics {
     cached_tokens: u32,
     /// `cached_tokens` by cache tier.
     cached_tokens_split: CachedTokensSplit,
+    /// The latest output's speculative verify steps, which count with the
+    /// completion tokens seen up to it.
+    spec_verify_ct: u32,
     /// A terminal item (or the end of the stream) was seen; dropping the call
     /// before that aborts the request (see [`Self::call_dropped`]).
     terminal: bool,
@@ -888,6 +892,7 @@ impl RequestMetrics {
         self.completion_tokens += chunk.completion_tokens;
         self.prompt_tokens = chunk.prompt_tokens;
         self.cached_tokens = chunk.cached_tokens;
+        self.spec_verify_ct = chunk.spec_verify_ct;
         self.cached_tokens_split = extras
             .and_then(|extras| extras.cached_tokens_details.as_ref())
             .map_or(
@@ -944,28 +949,6 @@ impl RequestMetrics {
                 self.observe_first_token(first_token_at);
             }
             self.observe_finished(finish_type, first_token_at, now);
-            self.observe_spec_verify_calls(extras.and_then(|extras| extras.request_stats.as_ref()));
-        }
-    }
-
-    /// `observe_one_finished_request`'s `spec_verify_ct`: the verify steps a
-    /// finished request ran, which its terminal row's stats report (under
-    /// the `meta_info` key Python's `populate_spec_info` sets).
-    fn observe_spec_verify_calls(&self, stats: Option<&RequestStats>) {
-        let Some(verify_ct) = stats.and_then(|RequestStats(stats)| stats.get("spec_verify_ct"))
-        else {
-            return;
-        };
-        let Some(verify_ct) = verify_ct.as_u64() else {
-            tracing::error!(%verify_ct, "spec_verify_ct is not a count; not recorded");
-            return;
-        };
-        if verify_ct > 0 {
-            let series = &self.series;
-            series
-                .spec_verify_calls
-                .get_or_init(|| self.metrics.spec_verify_calls.series(&series.labels))
-                .inc(verify_ct);
         }
     }
 
@@ -981,6 +964,12 @@ impl RequestMetrics {
         let series = &self.series;
         series.prompt_tokens.inc(u64::from(self.prompt_tokens));
         series.generation_tokens.inc(self.completion_tokens);
+        if self.spec_verify_ct > 0 {
+            series
+                .spec_verify_calls
+                .get_or_init(|| self.metrics.spec_verify_calls.series(&series.labels))
+                .inc(u64::from(self.spec_verify_ct));
+        }
         if self.cached_tokens > 0 {
             let CachedTokensSplit {
                 device,
@@ -1034,9 +1023,10 @@ impl RequestMetrics {
     /// The request's call is being dropped. Before its terminal item, that
     /// aborts the request (the client went away): Python counts the abort with
     /// the base labels, then records the request as finished when the
-    /// scheduler's abort output arrives. Here the finish has the tokens seen so
-    /// far, and needs one output: before it, the request may still have been
-    /// queued, which Python's scheduler ends outside the stream, unrecorded.
+    /// scheduler's abort output arrives. Here the finish has the tokens and
+    /// verify steps seen so far, and needs one output: before it, the request
+    /// may still have been queued, which Python's scheduler ends outside the
+    /// stream, unrecorded.
     pub(crate) fn call_dropped(&self) {
         if self.terminal {
             return;
@@ -1308,7 +1298,7 @@ mod tests {
     /// inter-token latency per new token after it, and the finished-request
     /// families at the end; a non-streaming request's first token is the
     /// terminal output less the scheduler's decode latency; cached tokens count
-    /// as device hits; verify calls count from the terminal row's stats, and a
+    /// as device hits; verify calls count from the latest output, and a
     /// label set with none has no series; a dropped call counts an abort, and
     /// a finished request once it had an output.
     #[test]
@@ -1333,14 +1323,11 @@ mod tests {
         let mut unary = metrics.start_request(&request(false, None), created);
         let decoded = ChunkExtras {
             decode_latency: Some(0.02),
-            request_stats: Some(RequestStats(serde_json::Map::from_iter([(
-                "spec_verify_ct".to_string(),
-                4.into(),
-            )]))),
             ..Default::default()
         };
         unary.observe(Some(&ResponseItem::Done(ChunkEvent {
             cached_tokens: 3,
+            spec_verify_ct: 4,
             ..terminal(5, stop(), decoded)
         })));
         unary.call_dropped();
