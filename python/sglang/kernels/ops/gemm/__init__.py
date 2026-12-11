@@ -360,6 +360,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.dsv3_fused_a_gemm_fp8",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.dsv3_fused_a_gemm:dsv3_fused_a_gemm_fp8",
+        capabilities=_SM10X,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.tiny_gemm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.tiny_gemm:tiny_gemm_bf16",
@@ -850,5 +858,24 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.router_gate_matvec_cuda:router_gate_matvec_cuda",
         capabilities=_SM90,
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
+        op="gemm.vidu_s3_int8_linear",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.vidu_s3_int8:int8_linear",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="gemm.vidu_s3_w4a8_linear",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.vidu_s3_w4a8:w4a8_linear",
+        capabilities=CUDA_ONLY,
     )
 )

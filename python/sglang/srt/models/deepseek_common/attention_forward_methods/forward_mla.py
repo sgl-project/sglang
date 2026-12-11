@@ -116,6 +116,13 @@ def bcg_dcp_extend_kv_gather(
     if is_in_prefill_graph_scope():
         forward_batch = get_forward_batch()
     metadata = forward_batch.attn_dcp_metadata
+    if metadata.dcp_kv_buffer is None:
+        shape = token_to_kv_pool.get_kv_buffer_shape()[0]
+        metadata.dcp_kv_buffer = torch.empty(
+            (forward_batch.seq_lens_sum, *shape[1:]),
+            dtype=token_to_kv_pool.dtype,
+            device=k_nope.device,
+        )
     if metadata.dcp_extend_prefix_lens_sum == 0:
         # No prefix KV on any DCP rank: skip the collective. The buffer holds the
         # real tokens; a replayed k_nope/k_pe is padded to the bucket.
@@ -171,6 +178,7 @@ class DeepseekMLAForwardMixin:
     # DSA decode capture: run q_b_proj, the absorbed q and the KV write on
     # alt_stream under the indexer instead of only q_b_proj before it.
     dsa_decode_absorb_under_indexer = False
+    save_kv_cache: bool = True
     _kv_cache_saved_early = False
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
@@ -400,6 +408,26 @@ class DeepseekMLAForwardMixin:
         if eligible is None or not eligible(forward_batch, self.num_local_heads):
             return None
         return backend
+
+    def prepare_q_latent_without_q_lora(
+        self: DeepseekV2AttentionMLA,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        q_replicate_active: bool,
+        prev_topk_indices: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if q_replicate_active:
+            q = self.q_b_proj_replicated_forward(hidden_states)
+        else:
+            q = self.q_proj(hidden_states)[0].view(
+                -1, self.num_local_heads, self.qk_head_dim
+            )
+        latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+        k_nope = latent_cache[..., : self.kv_lora_rank]
+        k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
+        return q, latent_cache, k_nope, None
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
@@ -671,15 +699,15 @@ class DeepseekMLAForwardMixin:
                             self.layer_id, prev_topk_indices
                         )
         else:
-            if q_replicate_active:
-                q = self.q_b_proj_replicated_forward(hidden_states)
-            else:
-                q = self.q_proj(hidden_states)[0].view(
-                    -1, self.num_local_heads, self.qk_head_dim
+            q, latent_cache, k_nope, topk_indices = (
+                self.prepare_q_latent_without_q_lora(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    q_replicate_active=q_replicate_active,
+                    prev_topk_indices=prev_topk_indices,
                 )
-            latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
-            k_nope = latent_cache[..., : self.kv_lora_rank]
-            k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
+            )
 
         if q_nope is None:
             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
@@ -918,7 +946,7 @@ class DeepseekMLAForwardMixin:
         fusion_plan: Optional[MlaBmmFusionPlan] = None,
         attention_output_gate: Optional[torch.Tensor] = None,
     ):
-        save_kv_cache = not self._kv_cache_saved_early
+        save_kv_cache = self.save_kv_cache and not self._kv_cache_saved_early
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             extra_args = {}

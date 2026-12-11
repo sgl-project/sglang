@@ -14,7 +14,7 @@ from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGra
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _backend(**overrides):
@@ -70,13 +70,14 @@ class TestDraftExtendLengths(CustomTestCase):
 class TestGlueCaptureFailure(CustomTestCase):
     def _run_through_capture(self, glue):
         backend = mock.Mock(attn_backend_list=None, requires_eager_metadata=False)
+        backend.requires_eager_metadata_for.return_value = False
         with (
             mock.patch("torch.cuda.Stream"),
             mock.patch("torch.cuda.CUDAGraph"),
             mock.patch("torch.cuda.graph", side_effect=RuntimeError("host read")),
         ):
             for _ in range(glue.NUM_WARMUP + 1):
-                glue.run(backend, fb_view=None, key=1)
+                glue.run(backend, fb_view=SimpleNamespace(forward_mode=None), key=1)
 
     def test_strict_raises(self):
         glue = MetadataGlueGraph("cpu", strict=True)

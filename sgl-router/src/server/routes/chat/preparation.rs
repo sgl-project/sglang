@@ -22,8 +22,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    lower_chat, lower_completion, GenerateRequest, OpenAiHeaders, OpenAiSettings, Responder,
-    ROUTING_KEY_HEADER,
+    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
+    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,6 +76,7 @@ impl Preprocessor {
         body: &[u8],
     ) -> Result<(GenerateRequest, Responder), &'static str> {
         let settings = settings.ok_or("engine_settings_unknown")?;
+        let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
         let headers = OpenAiHeaders {
             // The router owns DP ranks; a client's header is never forwarded.
             routing_key: header_str(headers, ROUTING_KEY_HEADER),
@@ -108,7 +109,12 @@ impl Preprocessor {
         let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
         let chat_model = self.tokenizers.chat_model();
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
-            .map(|(body, responder)| (body, Responder::Chat(Box::new(responder))))
+            .map(|(body, mut responder)| {
+                if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
+                    responder.use_kimi_messages_stream();
+                }
+                (body, Responder::Chat(Box::new(responder)))
+            })
             .map_err(|unsupported| unsupported.0)
     }
 
@@ -300,6 +306,7 @@ impl Preprocessor {
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
+        strict_lowering: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -327,6 +334,9 @@ impl Preprocessor {
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        if let (true, Err(reason)) = (strict_lowering, &lowered) {
+            return Err(ApiError::OpenAiLowering(reason));
+        }
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -704,7 +714,7 @@ impl PreparedRequest {
 
     pub(super) fn engine_rid(&self) -> Option<String> {
         // Caller IDs are unsafe for prefix aborts; fan-out regenerates IDs.
-        // PD shares the minted ID, but only decode arms abort-on-drop.
+        // PD shares the minted ID; prefill and decode both arm abort-on-drop.
         if self.caller_set_rid || self.fans_out {
             return None;
         }
@@ -1310,7 +1320,8 @@ fn build_outgoing_body(
 /// Preserve caller-provided IDs. Exclude requests that may render differently
 /// with dynamo-render:
 /// - Non-leading system turns or consecutive users, which strict templates rewrite.
-/// - Historical `reasoning_content`, which may be injected into message content.
+/// - Historical `reasoning_content` or its `reasoning` alias, which may be
+///   injected into message content.
 /// - Tools and tool-call history, which the engine merges and normalizes
 ///   before rendering.
 /// - Non-string or missing content, which the engine flattens or blanks.
@@ -1356,7 +1367,8 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
 /// Only chats with forwarding enabled that pass the forwarding guard are
 /// eligible; an eligible chat without chat-rendered tokens is a failed offload.
 /// Multimodal chats are reported apart from other guard exclusions;
-/// `AllText` models skip the guard.
+/// `AllText` models skip the guard except for reasoning the engine folds
+/// into `reasoning_content`.
 fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
@@ -1371,7 +1383,9 @@ fn input_ids_forwarding(
     let eligible = request_value.is_some_and(|v| {
         v.get("messages").is_some_and(|m| m.is_array())
             && match scope {
-                ForwardingScope::AllText => !has_caller_input_ids(v),
+                ForwardingScope::AllText => {
+                    !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
+                }
                 _ => can_forward_chat_tokens(v),
             }
     });
@@ -1431,9 +1445,27 @@ fn request_has_reasoning_content(value: &Value) -> bool {
         .and_then(|messages| messages.as_array())
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message
-                    .get("reasoning_content")
-                    .is_some_and(|v| !v.is_null())
+                ["reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| message.get(key).is_some_and(|v| !v.is_null()))
+            })
+        })
+}
+
+/// Prior-turn reasoning the engine folds into `reasoning_content` and no
+/// renderer does: the assistant `reasoning` alias and thinking content parts.
+fn request_has_reasoning_alias_or_thinking_parts(value: &Value) -> bool {
+    let thinking_part =
+        |part: &Value| matches!(part["type"].as_str(), Some("thinking" | "reasoning"));
+    value
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                has_reasoning_alias(message)
+                    || message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(thinking_part))
             })
         })
 }
@@ -2331,6 +2363,8 @@ mod tests {
             .unwrap()
             .remove("reasoning_content");
         assert!(can_forward_chat_tokens(&value));
+        value["messages"][1]["reasoning"] = "prior reasoning".into();
+        assert!(!can_forward_chat_tokens(&value));
     }
 
     #[test]
@@ -2414,6 +2448,14 @@ mod tests {
         let text_parts =
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]});
         let caller_ids = json!({"messages":[{"role":"user","content":"hi"}], "input_ids":[7]});
+        let history = |assistant: Value| json!({"messages":[{"role":"user","content":"hi"}, assistant, {"role":"user","content":"next"}]});
+        let reasoning_content =
+            history(json!({"role":"assistant","content":"a","reasoning_content":"r"}));
+        let reasoning_alias = history(json!({"role":"assistant","content":"a","reasoning":"r"}));
+        let thinking_part = history(json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"r"},
+            {"type":"text","text":"a"}
+        ]}));
         let (never, guarded, all) = (
             ForwardingScope::Never,
             ForwardingScope::Guarded,
@@ -2434,6 +2476,9 @@ mod tests {
             (all, Some(&text_parts), Some(true), Forwarded),
             (all, Some(&image), None, IneligibleMultimodal),
             (all, Some(&caller_ids), Some(false), Ineligible),
+            (all, Some(&reasoning_content), Some(true), Forwarded),
+            (all, Some(&reasoning_alias), Some(true), Ineligible),
+            (all, Some(&thinking_part), Some(true), Ineligible),
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
