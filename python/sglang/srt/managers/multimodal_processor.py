@@ -101,4 +101,10 @@ def get_mm_processor(
             f"No processor registered for architecture: {hf_config.architectures}.\n"
             f"Registered architectures: {[model_cls.__name__ for model_cls in PROCESSOR_MAPPING.keys()]}"
         )
-    return processor_cls(hf_config, server_args, processor, transport_mode, **kwargs)
+    mm_processor = processor_cls(
+        hf_config, server_args, processor, transport_mode, **kwargs
+    )
+    # Bound after construction, so a subclass's own constructor needs no new argument.
+    if model_config is not None and isinstance(mm_processor, BaseMultimodalProcessor):
+        mm_processor.bind_model_dtype(model_config.dtype)
+    return mm_processor

@@ -22,7 +22,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 import torch
@@ -69,6 +69,7 @@ from sglang.srt.mem_cache.storage.kvcr.kvcr_store import (
     KVCRStore,
     _allocate_dram_pool,
 )
+from sglang.srt.mem_cache.storage.kvcr.telemetry import IntervalStats, TelemetryLog
 from sglang.srt.mem_cache.storage_events import StorageEventReducer
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -267,6 +268,7 @@ def _hint_gate(backend, recorder, page_size=2):
 
 
 _STORE = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
+_TELEMETRY = "sglang.srt.mem_cache.storage.kvcr.telemetry"
 
 
 def _config(**fields):
@@ -677,17 +679,20 @@ class TestKVCRStorage(CustomTestCase):
         self.assertFalse(transport.storage)  # All bytes came from the other owner.
         self.assertFalse(transport.hints)  # No request authorization leaked.
 
-        # A hinted page does not prove that the peer holds the Mamba checkpoint.
+        # By default the hinted page's Mamba state is fetched from the peer too.
         hybrid = submit("hybrid", key, transfers(destination_pools)[1:])
-        self.assertEqual(c._storage_hit_query(hybrid)[1], 0)
-        self.assertEqual(
-            reader.batch_exists_v2(
-                hashes,
-                transfers(destination_pools)[1:],
-                HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata),
-            ).extra_pool_hit_pages,
-            {"kv": 4, "indexer": 4, "mamba": 0},
-        )
+        self.assertEqual(c._storage_hit_query(hybrid)[1], 8)
+        hinted = HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata)
+        mamba = [t for t in transfers(destination_pools) if t.name == PoolName.MAMBA]
+        got = reader.batch_get_v2(mamba, extra_info=hinted)
+        self.assertEqual(list(got.values()), [[True]])
+        for expected, actual in zip(
+            source_pools[PoolName.MAMBA].buffers,
+            destination_pools[PoolName.MAMBA].buffers,
+        ):
+            self.assertTrue(torch.equal(expected[:1], actual[:1]))
+        self.assertFalse(transport.storage)
+        self.assertFalse(transport.hints)
 
         other = RadixKey(array("q", range(8)), cache_salt="tenant-b")
         denied = submit("other", other, None)
@@ -758,7 +763,8 @@ class TestKVCRStorage(CustomTestCase):
             ),
             # Boolean options are strict: a string or an int is not a switch.
             *(
-                ({"enable_remote_hint": value}, "enable_remote_hint must be a boolean")
+                ({name: value}, f"{name} must be a boolean")
+                for name in ("enable_remote_hint", "enable_telemetry")
                 for value in ("false", 1, None)
             ),
             ({"publish_inventory": "true"}, "publish_inventory must be a boolean"),
@@ -1026,26 +1032,30 @@ class TestKVCRStorage(CustomTestCase):
                         gate._storage_read_metadata(None, salted, [], None)
                     )
 
-    def test_fetchable_trailing_state_is_not_a_resume_boundary(self):
-        """A router hint names logical pages, not the peer's Mamba checkpoints."""
-        self.backend._runner = None
-        self.backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
-        self.backend._namespace = storage_namespace(self.config, self.backend._layouts)
-        self.backend._runner = SimpleNamespace(
-            query=lambda keys, request_id=None: (
-                [(_QueryStatus.FETCHABLE, None)] * len(keys)
-            )
-        )
-        self.assertEqual(self.backend.batch_exists(self.keys), 4)
-        mamba = PoolTransfer(
-            PoolName.MAMBA,
-            keys=self.keys[-1:],
-            hit_policy=PoolHitPolicy.TRAILING_PAGES,
-        )
-        result = self.backend.batch_exists_v2(self.keys, [mamba])
-        self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": 0})
-        self.assertEqual(result.kv_hit_pages, 0)
-        self.assertFalse(result.restorable_prefix_pages)
+    def test_fetch_hinted_trailing(self):
+        """A hinted Mamba page is a resume boundary unless the option is off."""
+        for extra, pages in (({}, 4), ({"fetch_hinted_trailing": False}, 0)):
+            with self.subTest(extra=extra):
+                config = dataclasses.replace(self.config, extra_config=extra)
+                backend = KVCRStore(config, _HostPool())
+                backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
+                backend._namespace = storage_namespace(config, backend._layouts)
+                backend._runner = SimpleNamespace(
+                    query=lambda keys, request_id=None: (
+                        [(_QueryStatus.FETCHABLE, None)] * len(keys)
+                    )
+                )
+                mamba = PoolTransfer(
+                    PoolName.MAMBA,
+                    keys=self.keys[-1:],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+                result = backend.batch_exists_v2(self.keys, [mamba])
+                self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": pages})
+                self.assertEqual(result.kv_hit_pages, pages)
+                self.assertEqual(
+                    result.restorable_prefix_pages, list(range(1, pages + 1))
+                )
 
     def test_sparse_checkpoints_intersect_prefix_sets(self):
         """KV max=4 and checkpoint max=3 do not imply that boundary 2 is valid."""
@@ -1721,13 +1731,26 @@ class _FakeKVCR(_CopyTransport):
         self.config, self.bindings = config, bindings
         self.backend_configs = backend_configs
         self.held, self.polls, self.closed, self.fail = {}, 0, 0, False
+        # KVCR keeps interval stats only with both set, and applies the metrics
+        # its progress thread records at the next poll_completed.
+        factory = bindings.stats_factory if config.enable_telemetry else None
+        self.stats = factory() if factory else None
+        self.unapplied = 0
 
     def _complete(self, result):
         self.next_handle += 1
         self.held[self.next_handle] = result
+        self.unapplied += len(result)
         return self.next_handle
 
+    def get_stats(self):
+        stats, self.stats = self.stats, self.bindings.stats_factory()
+        return stats
+
     def poll_completed(self):
+        if self.stats is not None and self.unapplied:
+            self.stats.increase_counter("blocks", self.unapplied)
+            self.unapplied = 0
         if threading.current_thread().name != "kvcr-storage-completions":
             return []
         self.polls += 1
@@ -2243,6 +2266,9 @@ class TestCompletionPollThread(CustomTestCase):
         )
         self.assertEqual(self.store._completed, {})
         runner = self.store._runner
+        # Telemetry is opt-in: KVCR collects no stats and nothing logs them.
+        self.assertFalse(runner.config.enable_telemetry)
+        self.assertIsNone(self.store._telemetry)
         self.store.close()
         self.assertFalse(thread.is_alive())
         self.assertEqual(runner.closed, 1)
@@ -2252,6 +2278,38 @@ class TestCompletionPollThread(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "closed"):
             self.store._start()
         self.assertEqual(self.exits, [])
+
+    def test_enable_telemetry_logs_each_interval_once(self):
+        """The poll thread logs due intervals; close() logs the rest."""
+        config = _config(
+            tp_rank=1,
+            tp_size=2,
+            extra_config={"local_dram_bytes": 256, "enable_telemetry": True},
+        )
+        # A known extra-config key: no "ignores unknown keys" warning.
+        with get_parallel().override(dp_rank=1), self.assertNoLogs(_STORE, "WARNING"):
+            store = KVCRStore(config, _HostPool())
+        self.addCleanup(store.close)
+        with self.assertLogs(_TELEMETRY, "INFO") as logs:
+            with patch(f"{_TELEMETRY}.LOG_INTERVAL_SECONDS", 0):
+                # Logged by the poll thread in the drain that completes it.
+                store.batch_set_v1(self.keys[:2], torch.arange(4))
+            # Inside the 5 s interval, only close() logs the read...
+            store.batch_get_v1(self.keys[:2], torch.arange(4, 8))
+            # ...and a block KVCR records after the poll thread's last drain,
+            # which reaches its stats only at close()'s own poll_completed.
+            store._stop_poll.set()
+            store._poll_thread.join()
+            store._runner.unapplied += 1
+            store.close()
+        # DP replica 1 of TP 2, shard 1: rank 3, its port offset.
+        self.assertEqual(
+            [re.sub(r"interval_s=\S+ ", "", r.getMessage()) for r in logs.records],
+            [
+                'KVCR telemetry rank=3 stats={"blocks[].counter": 2}',
+                'KVCR telemetry rank=3 stats={"blocks[].counter": 3}',
+            ],
+        )
 
     def test_idle_poll_backs_off_without_peers(self):
         self.assertEqual(self.store._idle_poll_max, 0.1)
@@ -2284,6 +2342,39 @@ class TestCompletionPollThread(CustomTestCase):
             )
         self.assertIn("stopped serving peers", logs.output[0])
         self.assertEqual(self.exits, [])
+
+
+class TestTelemetryLog(CustomTestCase):
+    def test_due_intervals_log_one_line_until_a_failure(self):
+        stats = IntervalStats()
+        stats.increase_counter("blocks", 2, ("deliver",))
+        stats.increase_counter("blocks", 3, ("deliver",))
+        stats.set_gauge("pins", 7)
+        for seconds in (0.5, 0.25):
+            stats.observe_histogram("seconds", seconds, ("transfer", "ok"))
+        runner = Mock()
+        runner.get_stats.side_effect = [stats, IntervalStats(), RuntimeError("boom")]
+        with patch(f"{_TELEMETRY}.time") as clock, self.assertLogs(_TELEMETRY) as logs:
+            clock.monotonic.side_effect = [100.0, 104.9, 105.0, 106.0, 200.0]
+            log = TelemetryLog(rank=3)
+            # Throttled, due, forced but empty, failing, then disabled.
+            for force in (False, False, True, False, True):
+                log.maybe_log(runner, force=force)
+        self.assertEqual(runner.get_stats.call_count, 3)
+        line, disabled = (record.getMessage() for record in logs.records)
+        self.assertEqual(disabled, "KVCR telemetry logging disabled after failure")
+        prefix, values = line.split(" stats=")
+        self.assertEqual(prefix, "KVCR telemetry rank=3 interval_s=5.000000")
+        self.assertEqual(
+            json.loads(values),
+            {
+                "blocks[deliver].counter": 5,
+                "pins[].gauge": 7,
+                "seconds[transfer,ok].count": 2,
+                "seconds[transfer,ok].sum": 0.75,
+                "seconds[transfer,ok].max": 0.5,
+            },
+        )
 
 
 if __name__ == "__main__":
