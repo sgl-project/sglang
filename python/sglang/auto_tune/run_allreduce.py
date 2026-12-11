@@ -125,8 +125,18 @@ example:
         default=DEFAULT_NUM_WARMUP,
         help=f"Untimed calls (eager) or replays (graph) before each timed loop. Default {DEFAULT_NUM_WARMUP}.",
     )
-    parser.add_argument("--iters-small", type=int, default=50, help="Timed iterations for sizes <= 1MB. Default 50.")
-    parser.add_argument("--iters-large", type=int, default=20, help="Timed iterations for sizes > 1MB. Default 20.")
+    parser.add_argument(
+        "--iters-small",
+        type=int,
+        default=50,
+        help="Timed iterations for sizes <= 1MB. Default 50.",
+    )
+    parser.add_argument(
+        "--iters-large",
+        type=int,
+        default=20,
+        help="Timed iterations for sizes > 1MB. Default 20.",
+    )
     parser.add_argument(
         "--raw-results-dir",
         default="raw_results",
@@ -144,8 +154,15 @@ example:
         dest="stack_period_s",
         type=float,
         default=_STACK_PERIOD_S,
-        help="Seconds of no progress before a timed_benchmark process dumps every rank's stack, repeating. "
-        f"Default {_STACK_PERIOD_S}. 0 turns the dumps off.",
+        help="Seconds a timed_benchmark process may make no progress before every rank writes its stack and "
+        f"rank 0 prints the tails. Default {_STACK_PERIOD_S}. 0 turns it off.",
+    )
+    parser.add_argument(
+        "--no-device-time",
+        dest="device_time",
+        action="store_false",
+        help="Time each call only on the host, skipping the second pass that measures it on the device. The "
+        "summary then reports host times, which cannot resolve a call shorter than a synchronize.",
     )
     add_scan_arguments(parser)
     return parser
@@ -172,14 +189,18 @@ def resolve_devices(devices: Optional[str], tp: Optional[int]) -> List[str]:
     CUDA_VISIBLE_DEVICES, else every GPU of the node. ``tp`` keeps the first ``tp`` of them.
     """
     if devices is None:
-        devices = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES")
+        devices = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+            "CUDA_VISIBLE_DEVICES"
+        )
     if devices is None:
         try:
             import torch
 
             devices = ",".join(str(index) for index in range(torch.cuda.device_count()))
         except ImportError:
-            sys.exit("no GPU list: pass --devices, for example --devices 0,1,2,3,4,5,6,7")
+            sys.exit(
+                "no GPU list: pass --devices, for example --devices 0,1,2,3,4,5,6,7"
+            )
     listed = [word.strip() for word in devices.split(",") if word.strip()]
     if not listed:
         sys.exit("no GPU found: pass --devices, for example --devices 0,1,2,3,4,5,6,7")
@@ -187,7 +208,9 @@ def resolve_devices(devices: Optional[str], tp: Optional[int]) -> List[str]:
         sys.exit(f"--devices lists a GPU twice: {devices}")
     if tp is not None:
         if not 1 <= tp <= len(listed):
-            sys.exit(f"--tp {tp} needs between 1 and {len(listed)} GPUs, the device list is {','.join(listed)}")
+            sys.exit(
+                f"--tp {tp} needs between 1 and {len(listed)} GPUs, the device list is {','.join(listed)}"
+            )
         listed = listed[:tp]
     return listed
 
@@ -207,18 +230,25 @@ def benchmark_command(args: argparse.Namespace, mode: str, backend: str) -> List
         "--raw-results-dir", args.raw_results_dir,
         "--n-iter", str(args.n_iter),
         "--timeout", str(args.stack_period_s),
+        *([] if args.device_time else ["--no-device-time"]),
         *scan_cli_args(args),
     ]  # fmt: skip
 
 
-def run_benchmark(command: Sequence[str], timeout_s: float, devices: Sequence[str]) -> Optional[str]:
+def run_benchmark(
+    command: Sequence[str], timeout_s: float, devices: Sequence[str]
+) -> Optional[str]:
     """Run one timed_benchmark session on ``devices``. None when it succeeded, else why it did not.
 
     The session gets its own process group, so a timeout kills this torchrun and its workers and nothing else.
     Both visibility variables name the same list, so rank ``i`` runs on the ``i``-th GPU of it.
     """
     visible = ",".join(devices)
-    env = {**os.environ, "HIP_VISIBLE_DEVICES": visible, "CUDA_VISIBLE_DEVICES": visible}
+    env = {
+        **os.environ,
+        "HIP_VISIBLE_DEVICES": visible,
+        "CUDA_VISIBLE_DEVICES": visible,
+    }
     process = subprocess.Popen(command, start_new_session=True, env=env)
     try:
         code = process.wait(timeout=timeout_s or None)
@@ -239,15 +269,24 @@ def main(argv: Optional[List[str]] = None) -> None:
         sys.exit("--n-runs and --n-iter must be at least 1")
     devices = resolve_devices(args.devices, args.tp_size)
     args.tp_size = len(devices)
-    if args.ingraph_calls < 1 or args.iters_small < 1 or args.iters_large < 1 or args.warmup < 0:
-        sys.exit("--ingraph-calls, --iters-small and --iters-large must be at least 1, --warmup 0 or more")
+    if (
+        args.ingraph_calls < 1
+        or args.iters_small < 1
+        or args.iters_large < 1
+        or args.warmup < 0
+    ):
+        sys.exit(
+            "--ingraph-calls, --iters-small and --iters-large must be at least 1, --warmup 0 or more"
+        )
     if any(size <= 0 or size % 2 for size in args.sizes):
         sys.exit("--sizes must be positive multiples of 2 bytes (bf16 tensors)")
 
     names = list(plan_scanned_backends(**scan_kwargs(args), verbose=True))
     if not names:
         sys.exit("the scan found no backend to time")
-    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    seed = (
+        args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    )
     print(
         f"\n{len(names)} backends, {args.n_runs} runs, {args.n_iter} iterations each, modes {', '.join(args.modes)}, "
         f"GPUs {','.join(devices)} (TP{args.tp_size}), seed {seed}",
@@ -257,14 +296,21 @@ def main(argv: Optional[List[str]] = None) -> None:
     failures: List[str] = []
     passes = list(schedule(names, args.modes, args.n_runs, random.Random(seed)))
     for index, (run, mode, backend) in enumerate(passes, start=1):
-        print(f"\n[{index}/{len(passes)}] run {run + 1} {mode}, {args.n_iter} iteration(s): {backend}", flush=True)
-        why = run_benchmark(benchmark_command(args, mode, backend), args.run_timeout, devices)
+        print(
+            f"\n[{index}/{len(passes)}] run {run + 1} {mode}, {args.n_iter} iteration(s): {backend}",
+            flush=True,
+        )
+        why = run_benchmark(
+            benchmark_command(args, mode, backend), args.run_timeout, devices
+        )
         if why:
             failures.append(f"run {run + 1} {mode} {backend}: {why}")
             print(f"  FAILED: {why}", flush=True)
 
     print(f"\nRaw results are under {args.raw_results_dir}. Summarize them with:")
-    print(f"  python -m sglang.auto_tune.summarize_allreduce {args.raw_results_dir} --output-dir <dir>")
+    print(
+        f"  python -m sglang.auto_tune.summarize_allreduce {args.raw_results_dir} --output-dir <dir>"
+    )
     if failures:
         print(f"\n{len(failures)} of {len(passes)} torchruns failed:", file=sys.stderr)
         for line in failures:

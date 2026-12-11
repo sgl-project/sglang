@@ -26,12 +26,22 @@ _PARTITION = re.compile(r"\b(SPX|DPX|TPX|QPX|CPX)\b")
 class RunMeta:
     """Collect, and check the consistency of, the setup of a measurement."""
 
-    KEYS = ("tp_size", "gfx", "partition", "aiter_pin", "qr_quant", "qr_cast_bf16_to_fp16", "fly_algorithm")
+    KEYS = (
+        "tp_size",
+        "gfx",
+        "partition",
+        "aiter_pin",
+        "qr_quant",
+        "qr_cast_bf16_to_fp16",
+        "fly_algorithm",
+    )
 
     @staticmethod
     def _run(command: List[str]) -> str:
         try:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False)
+            done = subprocess.run(
+                command, capture_output=True, text=True, timeout=20, check=False
+            )
         except (OSError, subprocess.SubprocessError):
             return ""
         return done.stdout if done.returncode == 0 else ""
@@ -44,9 +54,13 @@ class RunMeta:
         if torch.version.hip is None:
             gfx = "cuda"
         else:
-            gfx = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+            gfx = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).gcnArchName.split(":")[0]
         found = _PARTITION.search(RunMeta._run(["rocm-smi", "--showcomputepartition"]))
-        sha = RunMeta._run(["git", "-C", str(Path(args.aiter_dir)), "rev-parse", "--short=8", "HEAD"]).strip()
+        sha = RunMeta._run(
+            ["git", "-C", str(Path(args.aiter_dir)), "rev-parse", "--short=8", "HEAD"]
+        ).strip()
         if not sha:
             from importlib import metadata
 
@@ -76,5 +90,9 @@ class RunMeta:
             elif values:
                 merged[key] = values[0]
         if differing:
-            raise ValueError("the raw results were measured in different setups (" + "; ".join(differing) + ")")
+            raise ValueError(
+                "the raw results were measured in different setups ("
+                + "; ".join(differing)
+                + ")"
+            )
         return merged
