@@ -137,8 +137,10 @@ pub fn select_chat_formatter(
                 ChatFormatter::Beam {
                     response_template_parser: flag,
                     ..
+                } => {
+                    *flag = parser.is_some_and(|p| p.eq_ignore_ascii_case("response_template"));
                 }
-                | ChatFormatter::Glm53 {
+                ChatFormatter::Glm53 {
                     response_template_parser: flag,
                     ..
                 }

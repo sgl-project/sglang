@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::beam_format::{
-    TOOL_CLOSES, closer_prefix_at_eof, coerce_xml_value, find_earliest_literal, find_tool_opener,
-    parse_xml_parameters, partial_tool_opener_len, property_schema_types,
+    BeamPrefixState, TOOL_CLOSES, beam_prefix_region_state, closer_prefix_at_eof, coerce_xml_value,
+    find_earliest_literal, find_tool_opener, parse_xml_parameters, partial_tool_opener_len,
+    property_schema_types,
 };
 use crate::py::python_dict;
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
@@ -53,19 +54,40 @@ struct BeamToolConfig {
 #[derive(Debug)]
 pub(crate) struct BeamToolDetector {
     config: BeamToolConfig,
+    prefix_state: BeamPrefixState,
     stream: BeamStreamState,
 }
 
 impl BeamToolDetector {
-    pub(crate) fn try_new(tools: &[Value]) -> Result<Self, String> {
+    pub(crate) fn try_new_with_prefix(tools: &[Value], prefix: &str) -> Result<Self, String> {
+        let prefix_state = beam_prefix_region_state(prefix);
         Ok(Self {
             config: BeamToolConfig {
                 has_tools: !tools.is_empty(),
                 known_tools: collect_known_tools(tools)?,
                 forward_unknown: forward_unknown_tools(),
             },
-            stream: BeamStreamState::default(),
+            stream: BeamStreamState::new(&prefix_state),
+            prefix_state,
         })
+    }
+}
+
+impl BeamStreamState {
+    fn new(prefix_state: &BeamPrefixState) -> Self {
+        let state = match prefix_state {
+            BeamPrefixState::InToolCall { tool_name, body } => ToolState::InCall {
+                name: tool_name.clone(),
+                body: body.clone(),
+                scan_from: 0,
+                name_streamed: false,
+            },
+            _ => ToolState::Outside,
+        };
+        Self {
+            state,
+            ..Self::default()
+        }
     }
 }
 
@@ -261,14 +283,16 @@ impl BeamToolConfig {
 
 impl ToolDetector for BeamToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
-        self.config.has_tools && find_tool_opener(text).is_some()
+        self.config.has_tools
+            && (matches!(self.prefix_state, BeamPrefixState::InToolCall { .. })
+                || find_tool_opener(text).is_some())
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
         if !self.config.has_tools {
             return (text.to_owned(), Vec::new());
         }
-        let mut state = BeamStreamState::default();
+        let mut state = BeamStreamState::new(&self.prefix_state);
         let mut normal = String::new();
         let mut calls = Vec::new();
         self.config
