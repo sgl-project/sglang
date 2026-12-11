@@ -24,6 +24,20 @@ def install_load_utils_stub() -> None:
         if not hasattr(torch.ops.sgl_kernel, op):
             setattr(torch.ops.sgl_kernel, op, unavailable)
 
+    if not hasattr(torch.ops.sgl_kernel, "assign_req_to_token_pool_cpu"):
+        # The GPU wheel omits this CPU op. Keep the native spec allocator and
+        # populate its request-to-slot table from the flattened allocation.
+        def assign_rows(indices, table, starts, ends, slots, pool_len):
+            offset = 0
+            for row, start, end in zip(
+                indices.tolist(), starts.tolist(), ends.tolist(), strict=True
+            ):
+                count = end - start
+                table[row, start:end] = slots[offset : offset + count]
+                offset += count
+
+        torch.ops.sgl_kernel.assign_req_to_token_pool_cpu = assign_rows
+
     module_name = "sgl_kernel.load_utils"
     module = sys.modules.get(module_name)
     if module is None:
