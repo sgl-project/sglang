@@ -640,6 +640,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # the question block ends at the prompt, so re-prefilled outputs stay causal.
     bidir_blocks: Optional[List[Tuple[int, int]]] = None
 
+    # Built by the PPLX text backbone once per full isolated prefill.
+    pplx_isolated_layout: Optional[Any] = None
+
     # Joint schema head decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
 

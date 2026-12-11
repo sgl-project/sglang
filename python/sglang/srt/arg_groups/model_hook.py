@@ -264,6 +264,29 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
     _hybrid_spec = get_linear_attn_spec(hf_config)
+    if (
+        decision_config is not None
+        and decision_config.get("inference_mode") == "isolated"
+    ):
+        if (
+            attn_dp_enabled_of(cfg)
+            or cfg.enable_torch_compile
+            or cfg.speculative_algorithm is not None
+        ):
+            raise ValueError(
+                "PPLX isolated currently requires eager TP without DP attention or speculation"
+            )
+        graph_config = with_phase(
+            cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+        )
+        graph_config = with_phase(graph_config, Phase.PREFILL, backend=Backend.DISABLED)
+        declare_resolution(
+            server_args,
+            "_handle_model_specific_adjustments",
+            disable_cuda_graph=True,
+            cuda_graph_config=graph_config,
+            skip_server_warmup=True,
+        )
     if _hybrid_spec is not None and _hybrid_spec.uses_mamba_radix_cache:
         handle_mamba_radix_cache(server_args, hf_config)
 

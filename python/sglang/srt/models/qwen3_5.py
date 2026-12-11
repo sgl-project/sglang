@@ -1006,6 +1006,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             hidden_states
         )
 
+        if forward_batch.pplx_isolated_layout is not None:
+            from sglang.srt.layers.attention.pplx_isolated import gated_delta
+
+            return gated_delta(
+                self,
+                projected_states_qkvz,
+                projected_states_ba,
+                forward_batch.pplx_isolated_layout,
+            )
+
         use_strided_prefill_z = False
         packed_verify = False
         if forward_batch.forward_mode.is_target_verify():
@@ -1638,7 +1648,21 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        if forward_batch.pplx_isolated_layout is not None:
+            from sglang.srt.layers.attention.pplx_isolated import full_attention
+
+            attn_output = full_attention(
+                q,
+                k,
+                v,
+                forward_batch.pplx_isolated_layout,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.scaling,
+            )
+        else:
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
@@ -1796,6 +1820,16 @@ class Qwen3_5ForCausalLM(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
+        self.pplx_isolated_token_ids = getattr(config, "pplx_isolated_token_ids", None)
+        if self.pplx_isolated_token_ids is not None:
+            if (
+                not _is_cuda
+                or quant_config is not None
+                or self.pp_group.world_size != 1
+            ):
+                raise ValueError(
+                    "PPLX isolated currently requires unquantized CUDA inference without PP"
+                )
 
         alt_stream = get_stream("alt") if _is_cuda or _hip_use_alt_stream else None
 
@@ -1940,6 +1974,37 @@ class Qwen3_5ForCausalLM(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        forward_batch.pplx_isolated_layout = None
+        if (
+            self.pplx_isolated_token_ids is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            from sglang.srt.layers.attention.pplx_isolated import build_layout
+
+            if (
+                not forward_batch.forward_mode.is_extend()
+                or any(forward_batch.extend_prefix_lens_cpu)
+                or (
+                    input_deepstack_embeds is not None
+                    and input_deepstack_embeds.numel() > 0
+                )
+            ):
+                raise ValueError(
+                    "PPLX isolated requires text-only full prefill without cached prefixes"
+                )
+            layout = build_layout(
+                input_ids.tolist(),
+                forward_batch.extend_seq_lens_cpu,
+                *self.pplx_isolated_token_ids,
+                self.config.linear_conv_kernel_dim,
+                input_ids.device,
+            )
+            forward_batch.pplx_isolated_layout = layout
+            positions = (
+                layout.positions
+                if positions.ndim == 1
+                else layout.positions.expand_as(positions)
+            )
         if (
             self.flashinfer_mnnvl_cutedsl_fusion is not None
             and input_deepstack_embeds is not None
