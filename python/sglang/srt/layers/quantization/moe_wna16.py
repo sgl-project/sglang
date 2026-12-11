@@ -427,6 +427,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             and config.gemm1_beta is None
             and config.gemm1_clamp_limit is None
             and config.swiglu_limit is None
+            and (config.top_k or 0) <= 16
             and not get_lora().enable_lora
             and not get_lora().lora_paths
             and not get_exec().moe.enable_paged_experts
@@ -435,23 +436,35 @@ class MoeWNA16Method(FusedMoEMethodBase):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if not self._use_xpu_int4_kernel(layer):
+        if not is_xpu():
+            return
+        if not hasattr(layer, "_xpu_int4_native"):
+            layer._xpu_int4_native = self._use_xpu_int4_kernel(layer)
+        if not layer._xpu_int4_native:
             return
         if self.quant_config.has_zp:
-            for name, scales in (
-                ("w13_qzeros", layer.w13_scales),
-                ("w2_qzeros", layer.w2_scales),
-            ):
-                qzeros = getattr(layer, name)
+            for name, scales in (("w13", layer.w13_scales), ("w2", layer.w2_scales)):
+                qzeros = getattr(layer, f"{name}_qzeros")
                 zeros = torch.stack([qzeros & 0xF, qzeros >> 4], dim=2)
                 zeros = zeros.reshape(scales.shape).to(scales.dtype)
-                setattr(layer, name, torch.nn.Parameter(zeros, requires_grad=False))
-        else:
+                buffer = getattr(layer, f"{name}_xpu_zp", None)
+                if buffer is None:
+                    layer.register_buffer(f"{name}_xpu_zp", zeros)
+                else:
+                    buffer.copy_(zeros)
+        elif not getattr(layer, "_xpu_int4_repacked", False):
             layer.w13_qweight.data ^= 0x88
             layer.w2_qweight.data ^= 0x88
+            layer._xpu_int4_repacked = True
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "_xpu_int4_repacked", False):
+            layer.w13_qweight.data ^= 0x88
+            layer.w2_qweight.data ^= 0x88
+            layer._xpu_int4_repacked = False
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
-        if self._use_xpu_int4_kernel(layer):
+        if getattr(layer, "_xpu_int4_repacked", False):
             raise RuntimeError(
                 "MoE int4 weights are repacked for the XPU native kernel and "
                 "cannot run on the Triton kernel"
@@ -479,7 +492,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             "Only SiLU activation is supported."
         )
 
-        if self._use_xpu_int4_kernel(layer):
+        if getattr(layer, "_xpu_int4_native", False):
             from sgl_kernel import fused_experts
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -504,8 +517,8 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 use_int4_w4a16=True,
                 w1_scale=layer.w13_scales,
                 w2_scale=layer.w2_scales,
-                w1_zp=layer.w13_qzeros if has_zp else None,
-                w2_zp=layer.w2_qzeros if has_zp else None,
+                w1_zp=layer.w13_xpu_zp if has_zp else None,
+                w2_zp=layer.w2_xpu_zp if has_zp else None,
                 routed_scaling_factor=self.moe_runner_config.routed_scaling_factor,
             )
             return StandardCombineInput(hidden_states=output)
@@ -635,6 +648,10 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 for local_expert_id in _local_expert_ids(layer, expert_id):
                     param.data[local_expert_id] = tensor
             else:
+                if "qweight" in weight_name and getattr(
+                    layer, "_xpu_int4_repacked", False
+                ):
+                    loaded_weight = loaded_weight ^ 0x88
                 weight_loader(param, loaded_weight, weight_name, shard_id, expert_id)
 
         return moe_wna16_weight_loader
