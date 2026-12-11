@@ -3,7 +3,7 @@
 import contextlib
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -94,7 +94,16 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 )
 
         prefill = [build_pool("prefill", 0, 39), build_pool("prefill", 39, 78)]
-        decode = build_pool("decode", 0, 78)
+        copy_sfa_module = (
+            "sgl_kernel_npu.operators.attention."
+            "fused_quant_scatter_copy_sparse_flash_attention_v2"
+        )
+        copy_sfa = Mock(spec=["validate_fused_fp8_kv_layout"])
+        with patch.dict("sys.modules", {copy_sfa_module: copy_sfa}):
+            decode = build_pool("decode", 0, 78)
+        copy_sfa.validate_fused_fp8_kv_layout.assert_called_once_with(
+            kv_lora_rank=512, qk_rope_head_dim=64, index_head_dim=128, page_size=128
+        )
         self.assertEqual(
             prefill[0].indexer_layer_ids + prefill[1].indexer_layer_ids, owners
         )
