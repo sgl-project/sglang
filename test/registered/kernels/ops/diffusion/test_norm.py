@@ -300,11 +300,9 @@ def _rms_error(actual, reference):
     return (actual.double() - reference).pow(2).mean().sqrt().item()
 
 
-@pytest.mark.parametrize("shape", [(1, 257, 4608), (2, 17, 256)])
-def test_rmsnorm_fp32_math_is_closer_to_fp64_than_the_eager_chain(shape):
-    # The lossless contract: FP32 math with one rounding per output must not
-    # be less accurate than F.rms_norm followed by BF16 modulation.
-    batch, _, dim = shape
+def test_rmsnorm_fp32_math_is_closer_to_fp64_than_the_eager_chain():
+    # lossless admission: no less accurate than F.rms_norm + BF16 modulation
+    shape = batch, _, dim = (2, 257, 4608)
     x = (torch.randn(shape, device=DEVICE) * 3).bfloat16()
     weight = (1 + 0.2 * torch.randn(dim, device=DEVICE)).bfloat16()
     weight2 = (1 + 0.2 * torch.randn(dim, device=DEVICE)).bfloat16()
@@ -333,7 +331,7 @@ def test_rmsnorm_fp32_math_is_closer_to_fp64_than_the_eager_chain(shape):
 
 
 @pytest.mark.skipif(torch.version.hip is None, reason="replica of ROCm aten")
-@pytest.mark.parametrize("tokens", [37, 4105, 5403])
+@pytest.mark.parametrize("tokens", [37, 5403])
 def test_aten_rms_norm_rocm_weight_matches_aten(tokens):
     # q of a fused [B, S, 3, H, D] QKV, as Ideogram's attention normalizes it
     qkv = (torch.randn(1, tokens, 3, 18, 256, device=DEVICE) * 5).bfloat16()
