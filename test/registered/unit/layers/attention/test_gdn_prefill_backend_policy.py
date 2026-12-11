@@ -335,7 +335,11 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
     def test_rejects_unsupported_capability(self):
         cases = (
             ("non_cuda", {}, {"cuda": False}),
-            ("hopper", {}, {"capability": (9, 0)}),
+            (
+                "hopper_fp16_state",
+                {"state_dtype": torch.float16},
+                {"capability": (9, 0)},
+            ),
             ("future_sm", {}, {"capability": (12, 0)}),
             ("cuda_12", {}, {"cuda_version": "12.9"}),
             ("fp32_state", {"state_dtype": torch.float32}, {}),
@@ -348,6 +352,41 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 self.assertIsNone(
                     self.apply_policy(make_runner(self, **runner_args), **hardware)
                 )
+
+    def test_selects_flashinfer_on_sm90_for_fp32_and_bf16_state(self):
+        """SM90 FlashInfer prefill gathers the pool rows into fp32 and casts the
+        final state back, so --mamba-ssm-dtype bfloat16 keeps the fast kernel."""
+        for state_dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(state_dtype=state_dtype):
+                runner = make_runner(self, state_dtype=state_dtype)
+                self.assertEqual(
+                    self.apply_policy(runner, capability=(9, 0), cuda_version="12.9"),
+                    "flashinfer",
+                )
+
+    def test_logs_why_it_keeps_triton(self):
+        """A rejected default must say so; it used to fall back silently."""
+        cases = (
+            ("state", {"state_dtype": torch.float16}, {}, "SSM state pool"),
+            ("cuda_12", {}, {"cuda_version": "12.9"}, "CUDA >= 13"),
+            ("chunk", {"chunked_prefill_size": 8193}, {}, "chunked_prefill_size"),
+            ("head_dim", {"key_dim": 64}, {}, "head dims"),
+            ("dynamic", {"enable_dynamic_chunking": True}, {}, "dynamic chunking"),
+            ("missing_api", {}, {"flashinfer_available": False}, "unavailable"),
+        )
+        for name, runner_args, hardware, reason in cases:
+            with (
+                self.subTest(name=name),
+                patch.object(gdn_backend, "rank0_log") as log,
+            ):
+                self.assertIsNone(
+                    self.apply_policy(make_runner(self, **runner_args), **hardware)
+                )
+                log.assert_called_once()
+                message = log.call_args.args[0]
+                self.assertIn("keeping Triton", message)
+                self.assertIn(reason, message)
+                self.assertIn("--linear-attn-prefill-backend flashinfer", message)
 
     def test_selects_flashinfer_for_a_page_major_pool(self):
         """The unified pool runs page-major. FlashInfer prefill gathers and
