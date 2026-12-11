@@ -8,6 +8,8 @@ import mlx.core as mx
 from mlx_lm.models.base import create_causal_mask
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sglang.srt.hardware_backend.mlx.kv_cache.attention_kv_pool import (
         MlxAttentionKVPool,
     )
@@ -74,6 +76,7 @@ class ContiguousAttentionKVCache:
         "values",
         "offset",
         "max_seq_len",
+        "_initial_max_seq_len",
         "_materialized_offset",
         "_pool_ref",
     )
@@ -93,6 +96,7 @@ class ContiguousAttentionKVCache:
             self.values = None
         self.offset = 0
         self.max_seq_len = max_seq_len
+        self._initial_max_seq_len = max_seq_len
         self._materialized_offset = 0
         self._pool_ref: (
             tuple[MlxAttentionKVPool, int, int, int, mx.Dtype, list[int]] | None
@@ -135,6 +139,24 @@ class ContiguousAttentionKVCache:
         self.keys = new_k
         self.values = new_v
         self.max_seq_len = new_max
+
+    def bind_pooled_slots(
+        self,
+        pool: MlxAttentionKVPool,
+        full_pool_idx: int,
+        slot_ids: Sequence[int],
+        n_kv_heads: int,
+        head_dim: int,
+        dtype: mx.Dtype,
+    ) -> None:
+        """Bind this cache directly to shared pool slots without keeping contiguous KV."""
+        slots = list(slot_ids)
+        self.keys = None
+        self.values = None
+        self.max_seq_len = self._initial_max_seq_len
+        self._materialized_offset = 0
+        self.offset = len(slots)
+        self._pool_ref = (pool, full_pool_idx, n_kv_heads, head_dim, dtype, slots)
 
     def record_pooled_token(
         self,
@@ -218,6 +240,10 @@ class ContiguousAttentionKVCache:
         attend to; slicing it here costs one op instead of two.
         """
         self._materialize_pooled_tokens()
+        if self.keys is None and self._pool_ref is not None:
+            _, _, n_kv_heads, head_dim, dtype, _ = self._pool_ref
+            empty = mx.zeros((1, n_kv_heads, 0, head_dim), dtype=dtype)
+            return empty, empty
         start = 0 if window is None else max(0, self.offset - window)
         return (
             self.keys[:, :, start : self.offset, :],
@@ -225,10 +251,14 @@ class ContiguousAttentionKVCache:
         )
 
     def reset(self) -> None:
-        """Reset for reuse, keeping allocated buffers."""
+        """Reset for reuse, keeping allocated buffers unless oversized."""
         self.offset = 0
         self._materialized_offset = 0
         self._pool_ref = None
+        if self.max_seq_len > self._initial_max_seq_len:
+            self.keys = None
+            self.values = None
+            self.max_seq_len = self._initial_max_seq_len
 
 
 class WindowedAttentionKVCache:

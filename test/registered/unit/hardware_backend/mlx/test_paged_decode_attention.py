@@ -408,10 +408,12 @@ class TestMlxPagedDecodeExecution(CustomTestCase):
                     kv_infos_paged[req_idx].kv_allocated_len += 1
                 pend_r = runner_ref.decode_batch_start(rids)
                 pend_p = runner_paged.decode_batch_start(rids)
-                # Ensure paged decode skipped allocating ContiguousAttentionKVCache decode writes
+                # Ensure pool-direct prefill + paged decode skipped allocating ContiguousAttentionKVCache buffers
                 first_cache_p = runner_paged._req_caches["r0"][0]
                 self.assertEqual(first_cache_p.offset, len(prompts[0]) + 1)
-                self.assertEqual(first_cache_p._materialized_offset, len(prompts[0]))
+                self.assertEqual(first_cache_p._materialized_offset, 0)
+                self.assertIsNone(first_cache_p.keys)
+                self.assertIsNone(first_cache_p.values)
 
                 # Steps 1..3: chained decode on top of lazy pending
                 pend_r_list = [pend_r]
