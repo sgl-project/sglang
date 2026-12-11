@@ -10,6 +10,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
 from sglang.srt.managers.scheduler_components import weight_updater
+from sglang.srt.weight_cache import utils as weight_cache_utils
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -19,7 +20,7 @@ class TestWeightUpdaterMemoryRelease(CustomTestCase):
         self.enterContext(patch.object(weight_updater, "get_parallel"))
         self.enterContext(
             patch.object(
-                weight_updater,
+                weight_cache_utils,
                 "get_model",
                 return_value=SimpleNamespace(weight_cache_mode="client"),
             )

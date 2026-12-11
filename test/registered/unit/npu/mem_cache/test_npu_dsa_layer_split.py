@@ -1,11 +1,12 @@
 """CPU unit tests for the NPU DSA cache layer-split pool.
 
 Covers the bookkeeping and pairing-critical logic of
-``LayerSplitNPUMLATokenToKVPool`` without devices: shard-range mapping, the
-row-space broadcast slicing, and the set-path decision matrix that must stay
-symmetric across the CP group (a rank-dependent get-time broadcast decision
-deadlocks the paired HCCL broadcast). Also covers ``_dsa_split_row_bound``,
-the token-vs-row bound semantics that the sliced prefix broadcast relies on.
+``LayerSplitNPUMLATokenToKVPool`` (and the shared ``NPULayerSplitMixin``
+state machine) without devices: shard-range mapping, the row-space broadcast
+slicing, and the set-path decision matrix that must stay symmetric across the
+CP group (a rank-dependent get-time broadcast decision deadlocks the paired
+HCCL broadcast). Also covers ``_dsa_split_row_bound``, the token-vs-row bound
+semantics that the sliced prefix broadcast relies on.
 
 Run directly:
     python -m pytest test/registered/unit/npu/mem_cache/test_npu_dsa_layer_split.py
@@ -13,22 +14,31 @@ Run directly:
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+    KIND_INDEX,
+    KIND_KV,
     LayerSplitNPUMLATokenToKVPool,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
-from sglang.srt.layers.attention.dsa.utils import _dsa_split_row_bound
+from sglang.srt.layers.attention.dsa.utils import (
+    _dsa_split_row_bound,
+    maybe_prefetch_next_kimi_full_attention_kv,
+)
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_npu_ci(est_time=9, suite="extra-a-test-npu")
 
 POOL = LayerSplitNPUMLATokenToKVPool
+
+_MIXIN_MODULE = "sglang.srt.hardware_backend.npu.layer_split_mixin"
 
 
 def _make_pool(
@@ -45,11 +55,9 @@ def _make_pool(
 ):
     """Build a pool skeleton via __new__ (no device work) with real shard math."""
     pool = POOL.__new__(POOL)
+    pool._init_layer_split(shard_rank, shard_size)
     pool.layer_num = layer_num
     pool.start_layer = start_layer
-    pool.layer_shard_rank = shard_rank
-    pool.layer_shard_size = shard_size
-    pool.layer_shard_enabled = True
     pool.kv_cache_dim = kv_dim
     pool.kr_cache_dim = kr_dim
     pool.index_head_dim = index_dim
@@ -71,10 +79,21 @@ def _make_pool(
     pool._idx_used_bound = 0
 
     pool.index_k_buffer = torch.zeros((2, kv_pages, page_size, 1, index_dim))
+    pool.index_k_scale_buffer = None
     pool.remote_index_k_buffer = torch.zeros((kv_pages, page_size, 1, index_dim))
     pool.remote_index_k_scale_buffer = None
     pool.indexer_layer_id_to_slot = {}
+    pool._register_split_kind(KIND_KV, pool.remote_k_buffer)
+    pool._register_split_kind(KIND_INDEX, pool.remote_index_k_buffer)
     return pool
+
+
+def _kv_state(pool):
+    return pool._split_state(KIND_KV)
+
+
+def _index_state(pool):
+    return pool._split_state(KIND_INDEX)
 
 
 class _FakeWork:
@@ -86,6 +105,102 @@ class _FakeWork:
 
 
 class TestShardBookkeeping(CustomTestCase):
+    def _hybrid_prefetch_pool(self):
+        pool = object.__new__(HybridLinearKVPool)
+        pool.start_layer = 8
+        waits = []
+        pool.layer_transfer_counter = SimpleNamespace(wait_until=waits.append)
+        pool.full_attention_layer_id_mapping = {11: 0, 15: 1, 19: 2}
+        pool.full_kv_pool = _make_pool(layer_num=3, shard_rank=2)
+        return pool, waits
+
+    def test_kimi_prefetch_translates_model_ids_and_waits_before_broadcast(self):
+        pool, waits = self._hybrid_prefetch_pool()
+        child = pool.full_kv_pool
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(
+                token_to_kv_pool=pool,
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.arange(8, 16).unsqueeze(0)
+                ),
+            )
+        )
+        fb = SimpleNamespace(
+            req_pool_indices=torch.tensor([0]), extend_prefix_lens_cpu=[8]
+        )
+        broadcast_waits = []
+
+        def kick(kind, layer_id, index=None, wait=False):
+            broadcast_waits.append(list(waits))
+            return [_FakeWork()]
+
+        with (
+            forward_context(ctx),
+            patch("sglang.srt.layers.attention.dsa.utils.is_npu", return_value=True),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.dsa_use_prefill_cp",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=True),
+            ),
+            patch.object(child, "_broadcast_kind", side_effect=kick),
+        ):
+            maybe_prefetch_next_kimi_full_attention_kv(fb, 19)
+            child.layer_shard_enabled = False
+            maybe_prefetch_next_kimi_full_attention_kv(fb, 999)
+        self.assertEqual(child._split_state(KIND_KV).pending_remote_layer_id, 2)
+        self.assertEqual(child._split_state(KIND_INDEX).pending_remote_layer_id, 2)
+        self.assertTrue(child._split_state(KIND_KV).pending_remote_broadcast)
+        self.assertTrue(child._split_state(KIND_INDEX).pending_remote_broadcast)
+        self.assertEqual((child._kv_used_bound, child._idx_used_bound), (16, 16))
+        # Model layer 19 is offset 11 in this PP span, not compact layer 2.
+        self.assertEqual(waits, [11])
+        self.assertEqual(broadcast_waits, [[11], [11]])
+
+    def test_kimi_prefetch_without_prefix_keeps_scratch_unprepared(self):
+        pool, waits = self._hybrid_prefetch_pool()
+        child = pool.full_kv_pool
+        ctx = ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+        fb = SimpleNamespace(extend_prefix_lens_cpu=[0])
+        with (
+            forward_context(ctx),
+            patch("sglang.srt.layers.attention.dsa.utils.is_npu", return_value=True),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.dsa_use_prefill_cp",
+                return_value=True,
+            ),
+        ):
+            maybe_prefetch_next_kimi_full_attention_kv(fb, 19)
+        self.assertEqual(waits, [])
+        self.assertFalse(child._split_state(KIND_KV).pending_remote_broadcast)
+        self.assertFalse(child._split_state(KIND_INDEX).pending_remote_broadcast)
+
+    def test_kimi_prefetch_on_non_npu_is_noop_without_forward_context(self):
+        with patch("sglang.srt.layers.attention.dsa.utils.is_npu", return_value=False):
+            maybe_prefetch_next_kimi_full_attention_kv(SimpleNamespace(), 19)
+
+    def test_hybrid_write_preserves_cp_gather_patch_flags(self):
+        """Dropping chunk flags discards a prefetched prefix and broadcasts again."""
+        pool = object.__new__(HybridLinearKVPool)
+        pool.use_mla = True
+        pool.full_attention_layer_id_mapping = {3: 0, 7: 1}
+        writes = []
+        pool.full_kv_pool = SimpleNamespace(
+            set_kv_buffer=lambda layer, loc, k, v, **kw: writes.append(
+                (layer.layer_id, kw)
+            )
+        )
+        layer = SimpleNamespace(layer_id=7)
+        pool.set_kv_buffer(
+            layer, torch.tensor([128]), None, None, cp_gathered_chunk=True
+        )
+        self.assertEqual(
+            writes, [(1, dict(cp_gathered_full=False, cp_gathered_chunk=True))]
+        )
+        self.assertEqual(layer.layer_id, 7)
+
     def test_uneven_split_ownership_and_offsets(self):
         pool = _make_pool(layer_num=10, shard_rank=1, shard_size=4)
         self.assertEqual(pool._owned_local_layer_range(), (3, 6))
@@ -161,21 +276,24 @@ class TestShardBookkeeping(CustomTestCase):
     def test_packed_remote_copy_uses_the_pool_record_packer(self):
         """The CP-gathered copy of a packed layer goes through the base pool's
         record packer, the same one set_kv_buffer uses."""
-        from sglang.srt.hardware_backend.npu import dsa_cache_layer_split
-
         pool = _make_pool(kv_dim=6)
         pool.dsa_kv_cache_store_c8 = True
         loc = torch.tensor([0, 1])
         packed = torch.zeros((2, 6))
+        scatter = MagicMock()
         with (
             patch.object(POOL, "_pack_dsa_quant_kv_cache", return_value=packed) as pack,
-            patch.object(dsa_cache_layer_split, "torch_npu", create=True) as npu,
+            patch(
+                "sglang.srt.hardware_backend.npu.dsa_cache_layer_split.scatter_nd_update_",
+                scatter,
+                create=True,
+            ),
         ):
             pool._store_remote_copy(
                 SimpleNamespace(layer_id=5), loc, torch.zeros(2, 4), torch.zeros(2, 2)
             )
         pack.assert_called_once()
-        npu.npu_scatter_nd_update_.assert_called_once()
+        scatter.assert_called_once()
 
 
 class _FakeParallel:
@@ -186,7 +304,7 @@ class _FakeParallel:
 class TestBroadcastSlicing(CustomTestCase):
     def setUp(self):
         self._parallel_patch = patch(
-            "sglang.srt.hardware_backend.npu.dsa_cache_layer_split.get_parallel",
+            f"{_MIXIN_MODULE}.get_parallel",
             lambda: _FakeParallel([10, 11, 12, 13]),
         )
         self._parallel_patch.start()
@@ -213,7 +331,7 @@ class TestBroadcastSlicing(CustomTestCase):
             pool.k_buffer[i].fill_(float(i + 1))
         # Layer 4 is owned (local 4 -> owned row 1); owner branch must pass the
         # dense owned-row slice, and the src must be the owner's global rank.
-        works = pool._broadcast_kv_from_owner(4, used_bound=16)
+        works = pool._broadcast_kind(KIND_KV, 4, 16)
         self.assertEqual(len(works), 2)
         k_tensor, src, group = self.broadcasts[0]
         self.assertEqual(src, 11)
@@ -231,7 +349,7 @@ class TestBroadcastSlicing(CustomTestCase):
         # Rank 0 owns locals [0, 3); layer 7 (local 7) belongs to rank 2.
         pool.remote_k_buffer.fill_(9.0)
         pool.remote_v_buffer.fill_(8.0)
-        pool._broadcast_kv_from_owner(7, used_bound=0)
+        pool._broadcast_kind(KIND_KV, 7, 0)
         k_tensor, src, _ = self.broadcasts[0]
         self.assertEqual(src, 12)
         self.assertTrue(
@@ -242,25 +360,23 @@ class TestBroadcastSlicing(CustomTestCase):
 
     def test_non_owner_broadcast_slices_used_bound(self):
         pool = _make_pool(layer_num=10, shard_rank=0, shard_size=4)
-        pool._broadcast_kv_from_owner(7, used_bound=13)
+        pool._broadcast_kind(KIND_KV, 7, 13)
         self.assertEqual(self.broadcasts[0][0].shape[0], 13)
 
     def test_index_broadcast_owner_slot_and_bound(self):
         pool = _make_pool(layer_num=10, shard_rank=1, shard_size=4)
         pool.indexer_layer_id_to_slot = {4: 1}
-        pool._idx_used_bound = 10
         cap_tokens = pool.remote_index_k_buffer.numel() // pool.index_head_dim
 
-        work = pool._broadcast_index_from_owner(4)
-        self.assertIsNotNone(work)
+        pool._broadcast_kind(KIND_INDEX, 4, 10)
         tensor, src, _ = self.broadcasts[0]
         self.assertEqual(src, 11)
         expected = pool.index_k_buffer[1].view(-1)[: 10 * pool.index_head_dim]
         self.assertTrue(torch.equal(tensor, expected))
 
-        # full=True ignores the bound and ships the whole scratch.
+        # index=None ships the whole scratch (the get-time fallback).
         self.broadcasts.clear()
-        pool._broadcast_index_from_owner(4, full=True)
+        pool._broadcast_kind(KIND_INDEX, 4, None)
         self.assertEqual(
             self.broadcasts[0][0].numel(), cap_tokens * pool.index_head_dim
         )
@@ -268,8 +384,7 @@ class TestBroadcastSlicing(CustomTestCase):
     def test_index_broadcast_non_owner_uses_remote_scratch(self):
         pool = _make_pool(layer_num=10, shard_rank=0, shard_size=4)
         pool.indexer_layer_id_to_slot = {}
-        pool._idx_used_bound = 5
-        pool._broadcast_index_from_owner(6)
+        pool._broadcast_kind(KIND_INDEX, 6, 5)
         expected = pool.remote_index_k_buffer.view(-1)[: 5 * pool.index_head_dim]
         self.assertTrue(torch.equal(self.broadcasts[0][0], expected))
 
@@ -299,15 +414,16 @@ class TestKvSetDecisionMatrix(CustomTestCase):
 
     def _pool(self, layer_id):
         pool = _make_pool(layer_num=10, shard_rank=1, shard_size=4)
-        pool.remote_kv_layer_id = None
-        pool.pending_remote_kv_broadcast = False
-        pool.pending_remote_kv_layer_id = None
-        pool.pending_kv_works = []
+        st = _kv_state(pool)
+        st.remote_layer_id = None
+        st.pending_remote_broadcast = False
+        st.pending_remote_layer_id = None
+        st.works = []
         pool.stores = []
 
         def store(layer, loc_info, cache_k, cache_v):
             pool.stores.append(layer.layer_id)
-            pool.remote_kv_layer_id = layer.layer_id
+            st.remote_layer_id = layer.layer_id
 
         pool._store_remote_copy = store
         self.assertEqual(pool._is_layer_owned(layer_id), layer_id in (3, 4, 5))
@@ -322,7 +438,7 @@ class TestKvSetDecisionMatrix(CustomTestCase):
             self._layer(4), None, object(), object(), cp_gathered_full=True
         )
         self.assertEqual(self.parent_calls, [4])
-        self.assertEqual(pool.remote_kv_layer_id, 4)
+        self.assertEqual(_kv_state(pool).remote_layer_id, 4)
 
     def test_non_owner_full_gather_stores_remote_copy(self):
         pool = self._pool(7)
@@ -331,12 +447,13 @@ class TestKvSetDecisionMatrix(CustomTestCase):
         )
         self.assertEqual(pool.stores, [7])
         self.assertEqual(self.parent_calls, [])
-        self.assertEqual(pool.remote_kv_layer_id, 7)
+        self.assertEqual(_kv_state(pool).remote_layer_id, 7)
 
     def test_chunk_write_with_pending_prefix_broadcast_registers(self):
         pool = self._pool(7)
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 7
+        st = _kv_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
         pool.set_kv_buffer(
             self._layer(7), None, object(), object(), cp_gathered_chunk=True
         )
@@ -346,7 +463,7 @@ class TestKvSetDecisionMatrix(CustomTestCase):
         # TBO micro-batch B: the pending broadcast was already consumed by
         # micro-batch A, but this rank still holds the remote copy.
         pool = self._pool(7)
-        pool.remote_kv_layer_id = 7
+        _kv_state(pool).remote_layer_id = 7
         pool.set_kv_buffer(
             self._layer(7), None, object(), object(), cp_gathered_chunk=True
         )
@@ -359,7 +476,7 @@ class TestKvSetDecisionMatrix(CustomTestCase):
         )
         self.assertEqual(pool.stores, [])
         self.assertEqual(self.parent_calls, [])
-        self.assertIsNone(pool.remote_kv_layer_id)
+        self.assertIsNone(_kv_state(pool).remote_layer_id)
 
     def test_unsupported_store_config_keeps_owner_only_write(self):
         pool = self._pool(7)
@@ -375,23 +492,25 @@ class TestKvSetDecisionMatrix(CustomTestCase):
         # broadcast on EVERY rank before the owned-only early return, keeping
         # the follow-up get decision paired.
         pool = self._pool(7)
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 7
+        st = _kv_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
         work = _FakeWork()
-        pool.pending_kv_works = [work]
+        st.works = [work]
         pool.set_kv_buffer(self._layer(7), None, object(), object())
-        self.assertFalse(pool.pending_remote_kv_broadcast)
-        self.assertIsNone(pool.pending_remote_kv_layer_id)
+        self.assertFalse(st.pending_remote_broadcast)
+        self.assertIsNone(st.pending_remote_layer_id)
         self.assertTrue(work.waited)
         self.assertEqual(pool.stores, [])
 
     def test_pending_for_other_layer_left_untouched(self):
         pool = self._pool(7)
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 3
+        st = _kv_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 3
         pool.set_kv_buffer(self._layer(7), None, object(), object())
-        self.assertTrue(pool.pending_remote_kv_broadcast)
-        self.assertEqual(pool.pending_remote_kv_layer_id, 3)
+        self.assertTrue(st.pending_remote_broadcast)
+        self.assertEqual(st.pending_remote_layer_id, 3)
         self.assertEqual(pool.stores, [])
         self.assertEqual(self.parent_calls, [])
 
@@ -420,16 +539,17 @@ class TestIndexSetAndPrefetch(CustomTestCase):
 
     def _pool(self, has_scale=False):
         pool = _make_pool(layer_num=10, shard_rank=1, shard_size=4)
-        pool.remote_index_layer_id = None
-        pool.pending_remote_index_broadcast = False
-        pool.pending_remote_index_layer_id = None
-        pool.pending_index_works = []
+        st = _index_state(pool)
+        st.remote_layer_id = None
+        st.pending_remote_broadcast = False
+        st.pending_remote_layer_id = None
+        st.works = []
         pool.remote_index_k_scale_buffer = object() if has_scale else None
         pool.index_stores = []
 
         def store(layer_id, loc, index_k):
             pool.index_stores.append(layer_id)
-            pool.remote_index_layer_id = layer_id
+            st.remote_layer_id = layer_id
 
         pool._store_remote_index_copy = store
         return pool
@@ -458,17 +578,17 @@ class TestIndexSetAndPrefetch(CustomTestCase):
         # owned-only early return, so the next read re-broadcasts on every
         # rank.
         pool = self._pool()
-        pool.remote_index_layer_id = 7
+        _index_state(pool).remote_layer_id = 7
         pool.set_index_k_buffer(7, "loc", "idx")
-        self.assertIsNone(pool.remote_index_layer_id)
+        self.assertIsNone(_index_state(pool).remote_layer_id)
         self.assertEqual(pool.index_stores, [])
 
     def test_chunk_write_with_cached_remote_copy_reregisters(self):
         pool = self._pool()
-        pool.remote_index_layer_id = 7
+        _index_state(pool).remote_layer_id = 7
         pool.set_index_k_buffer(7, "loc", "idx", cp_gathered_chunk=True)
         self.assertEqual(pool.index_stores, [7])
-        self.assertEqual(pool.remote_index_layer_id, 7)
+        self.assertEqual(_index_state(pool).remote_layer_id, 7)
 
     def test_scale_write_skips_non_owner(self):
         pool = self._pool(has_scale=True)
@@ -482,87 +602,93 @@ class TestIndexSetAndPrefetch(CustomTestCase):
 
     def test_prefetch_index_skipped_for_quant_indexer(self):
         pool = self._pool(has_scale=True)
-        pool._broadcast_index_from_owner = lambda *a, **k: self.fail(
+        pool._broadcast_kind = lambda *a, **k: self.fail(
             "quant indexer must keep the get-time broadcast"
         )
         pool.prefetch_index_k_buffer(7)
-        self.assertFalse(pool.pending_remote_index_broadcast)
+        self.assertFalse(_index_state(pool).pending_remote_broadcast)
 
     def test_prefetch_index_dedups_pending_layer(self):
         pool = self._pool()
-        pool.pending_remote_index_broadcast = True
-        pool.pending_remote_index_layer_id = 7
-        pool._broadcast_index_from_owner = lambda *a, **k: self.fail(
+        st = _index_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
+        pool._broadcast_kind = lambda *a, **k: self.fail(
             "pending layer must not be re-kicked"
         )
         pool.prefetch_index_k_buffer(7)
-        self.assertEqual(pool.pending_remote_index_layer_id, 7)
-        self.assertTrue(pool.pending_remote_index_broadcast)
+        self.assertEqual(st.pending_remote_layer_id, 7)
+        self.assertTrue(st.pending_remote_broadcast)
 
     def test_prefetch_index_supersedes_stale_pending(self):
         pool = self._pool()
-        pool.pending_remote_index_broadcast = True
-        pool.pending_remote_index_layer_id = 3
-        pool.pending_index_works = [_FakeWork()]
-        pool._broadcast_index_from_owner = lambda layer_id: _FakeWork()
+        st = _index_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 3
+        st.works = [_FakeWork()]
+        pool._broadcast_kind = lambda kind, layer_id, index=None, **k: _FakeWork()
         pool.prefetch_index_k_buffer(7, used_bound=12)
-        self.assertEqual(pool.pending_remote_index_layer_id, 7)
+        self.assertEqual(st.pending_remote_layer_id, 7)
         self.assertEqual(pool._idx_used_bound, 12)
-        self.assertTrue(pool.pending_remote_index_broadcast)
+        self.assertTrue(st.pending_remote_broadcast)
 
     def test_ensure_remote_index_layer_materializes_scratch(self):
         pool = self._pool()
-        pool._broadcast_index_from_owner = lambda layer_id, full=False: _FakeWork()
-        pool._ensure_remote_index_layer(6)
-        self.assertEqual(pool.remote_index_layer_id, 6)
+        pool._broadcast_kind = lambda kind, layer_id, index=None, **k: _FakeWork()
+        pool._ensure_remote_kind(KIND_INDEX, 6)
+        self.assertEqual(_index_state(pool).remote_layer_id, 6)
 
 
 class TestFinalizeAndPrefetchKv(CustomTestCase):
     def _pool(self):
         pool = _make_pool()
-        pool.remote_kv_layer_id = None
-        pool.pending_remote_kv_broadcast = False
-        pool.pending_remote_kv_layer_id = None
-        pool.pending_kv_works = []
+        st = _kv_state(pool)
+        st.remote_layer_id = None
+        st.pending_remote_broadcast = False
+        st.pending_remote_layer_id = None
+        st.works = []
         pool.kicks = []
-        pool._broadcast_kv_from_owner = lambda layer_id, bound=None: (
-            pool.kicks.append((layer_id, bound)) or []
+        pool._broadcast_kind = lambda kind, layer_id, index=None, **k: (
+            pool.kicks.append((kind, layer_id, index)) or []
         )
         return pool
 
     def test_finalize_promotes_pending_layer_id(self):
         pool = self._pool()
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 7
-        pool.pending_kv_works = [_FakeWork()]
-        pool._finalize_pending_kv_broadcast()
-        self.assertEqual(pool.remote_kv_layer_id, 7)
-        self.assertFalse(pool.pending_remote_kv_broadcast)
-        self.assertIsNone(pool.pending_remote_kv_layer_id)
-        self.assertEqual(pool.pending_kv_works, [])
+        st = _kv_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
+        st.works = [_FakeWork()]
+        pool._finalize_pending_kind(KIND_KV)
+        self.assertEqual(st.remote_layer_id, 7)
+        self.assertFalse(st.pending_remote_broadcast)
+        self.assertIsNone(st.pending_remote_layer_id)
+        self.assertEqual(st.works, [])
 
     def test_finalize_without_promotion_keeps_remote_id(self):
         pool = self._pool()
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 7
-        pool._finalize_pending_kv_broadcast(set_remote_layer_id=False)
-        self.assertIsNone(pool.remote_kv_layer_id)
-        self.assertFalse(pool.pending_remote_kv_broadcast)
+        st = _kv_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
+        pool._finalize_pending_kind(KIND_KV, set_remote_layer_id=False)
+        self.assertIsNone(st.remote_layer_id)
+        self.assertFalse(st.pending_remote_broadcast)
 
     def test_finalize_no_wait_skips_work_handles(self):
         pool = self._pool()
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 7
+        st = _kv_state(pool)
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
         work = _FakeWork()
-        pool.pending_kv_works = [work]
-        pool._finalize_pending_kv_broadcast(wait_works=False)
+        st.works = [work]
+        pool._finalize_pending_kind(KIND_KV, wait_works=False)
         self.assertFalse(work.waited)
-        self.assertEqual(pool.pending_kv_works, [])
+        self.assertEqual(st.works, [])
 
     def test_finalize_noop_when_nothing_pending(self):
         pool = self._pool()
-        pool._finalize_pending_kv_broadcast()
-        self.assertIsNone(pool.remote_kv_layer_id)
+        pool._finalize_pending_kind(KIND_KV)
+        self.assertIsNone(_kv_state(pool).remote_layer_id)
 
     def test_prefetch_passes_row_bound_through(self):
         # The row-space bound (pool rows, NOT prefix tokens) must reach the
@@ -570,90 +696,85 @@ class TestFinalizeAndPrefetchKv(CustomTestCase):
         # sliced prefix broadcast.
         pool = self._pool()
         pool.prefetch_kv_buffer(7, used_bound=384)
-        self.assertEqual(pool.kicks, [(7, 384)])
+        self.assertEqual(pool.kicks, [(KIND_KV, 7, 384)])
         self.assertEqual(pool._kv_used_bound, 384)
-        self.assertTrue(pool.pending_remote_kv_broadcast)
-        self.assertEqual(pool.pending_remote_kv_layer_id, 7)
+        st = _kv_state(pool)
+        self.assertTrue(st.pending_remote_broadcast)
+        self.assertEqual(st.pending_remote_layer_id, 7)
 
     def test_prefetch_dedups_cached_and_pending_layer(self):
         pool = self._pool()
-        pool.remote_kv_layer_id = 7
+        st = _kv_state(pool)
+        st.remote_layer_id = 7
         pool.prefetch_kv_buffer(7)
         self.assertEqual(pool.kicks, [])
 
-        pool.remote_kv_layer_id = None
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 7
+        st.remote_layer_id = None
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 7
         pool.prefetch_kv_buffer(7)
         self.assertEqual(pool.kicks, [])
 
     def test_prefetch_supersedes_stale_pending_broadcast(self):
         pool = self._pool()
+        st = _kv_state(pool)
         stale = _FakeWork()
-        pool.pending_remote_kv_broadcast = True
-        pool.pending_remote_kv_layer_id = 3
-        pool.pending_kv_works = [stale]
+        st.pending_remote_broadcast = True
+        st.pending_remote_layer_id = 3
+        st.works = [stale]
         pool.prefetch_kv_buffer(7, used_bound=5)
-        self.assertEqual(pool.kicks, [(7, 5)])
-        self.assertEqual(pool.pending_remote_kv_layer_id, 7)
-        self.assertEqual(pool.pending_kv_works, [])
+        self.assertEqual(pool.kicks, [(KIND_KV, 7, 5)])
+        self.assertEqual(st.pending_remote_layer_id, 7)
+        self.assertEqual(st.works, [])
 
 
 class TestDsaSplitRowBound(CustomTestCase):
-    def test_bound_is_max_chunk_first_row(self):
-        # Three chunks of one batch, each starting at its own pool row (the
-        # request slots are not zero-based). The bound must be the max FIRST
-        # ROW, never a token count.
+    def test_prefix_above_new_chunk_after_page_recycling(self):
+        # A real 64K request's last chunk reused low pages after the allocator
+        # merged its free list. The old new-row bound of 128 missed the prefix.
+        mapping = torch.arange(131328, 180480).unsqueeze(0)
         fb = SimpleNamespace(
-            out_cache_loc=torch.tensor([500, 501, 9100, 9101, 17700]),
-            extend_seq_lens_cpu=[2, 2, 1],
+            req_pool_indices=torch.tensor([0]),
+            extend_prefix_lens_cpu=[49152],
+            out_cache_loc=torch.tensor([128, 129]),
+            extend_seq_lens_cpu=[2],
         )
-        self.assertEqual(_dsa_split_row_bound(fb), 17700)
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(req_to_token=mapping)
+            )
+        )
+        with forward_context(ctx):
+            bound = _dsa_split_row_bound(fb)
+        self.assertEqual(bound, 180480)
+        self.assertTrue(torch.all(mapping < bound))
 
-    def test_bound_with_slot_base_offset(self):
-        # Regression shape for the base-offset bug: with a non-zero slot base
-        # the chunk first-ROW values differ from the chunk token counts, and
-        # only the row value is a valid broadcast bound.
-        base = 384
-        loc = [base, 10, base + 2, 11, 12]
+    def test_bound_covers_only_active_prefixes_in_request_order(self):
+        mapping = torch.tensor([[40, 1700, 99999], [99999, 99999, 99999], [900, 2, 12]])
         fb = SimpleNamespace(
-            out_cache_loc=torch.tensor(loc), extend_seq_lens_cpu=[2, 3]
+            req_pool_indices=torch.tensor([2, 0, 1]),
+            extend_prefix_lens_cpu=[3, 2, 0],
+            out_cache_loc=torch.tensor([1, 2, 3]),
+            extend_seq_lens_cpu=[1, 1, 1],
         )
-        # Chunk 0 starts at pool row 384, chunk 1 at row 386; a token-space
-        # computation would have yielded 3.
-        self.assertEqual(_dsa_split_row_bound(fb), 386)
+        ctx = ForwardContext(
+            attn_backend=SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(req_to_token=mapping)
+            )
+        )
+        with forward_context(ctx):
+            self.assertEqual(_dsa_split_row_bound(fb), 1701)
 
     def test_cached_bound_is_reused(self):
-        fb = SimpleNamespace(
-            out_cache_loc=torch.tensor([5, 6]),
-            extend_seq_lens_cpu=[1, 1],
-            _dsa_split_row_bound=42,
-        )
+        fb = SimpleNamespace(_dsa_split_row_bound=42)
         self.assertEqual(_dsa_split_row_bound(fb), 42)
 
-    def test_degenerate_batches_return_none(self):
-        self.assertIsNone(_dsa_split_row_bound(SimpleNamespace()))
-        self.assertIsNone(
-            _dsa_split_row_bound(
-                SimpleNamespace(
-                    out_cache_loc=torch.tensor([1, 2]), extend_seq_lens_cpu=[]
+    def test_no_prefix_returns_full_broadcast_sentinel(self):
+        for lens in (None, [], [0, 0]):
+            with self.subTest(prefix_lens=lens):
+                self.assertIsNone(
+                    _dsa_split_row_bound(SimpleNamespace(extend_prefix_lens_cpu=lens))
                 )
-            )
-        )
-        self.assertIsNone(
-            _dsa_split_row_bound(
-                SimpleNamespace(
-                    out_cache_loc=torch.tensor([1, 2]), extend_seq_lens_cpu=[0, 0]
-                )
-            )
-        )
-        self.assertIsNone(
-            _dsa_split_row_bound(
-                SimpleNamespace(
-                    out_cache_loc=torch.tensor([1, 2]), extend_seq_lens_cpu=[4, 4]
-                )
-            )
-        )
 
 
 if __name__ == "__main__":

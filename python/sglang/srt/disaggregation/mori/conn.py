@@ -17,15 +17,15 @@ import zmq
 from mori.io import EngineDesc, MemoryDesc
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_TAG,
-    AbortNotification,
-    AckTarget,
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
@@ -547,7 +547,7 @@ class MoriKVManager(CommonKVManager):
         if not self.enable_deferred_decode_kv_release:
             return
         with self._abort_ack_lock:
-            self._staging_outstanding[kv_chunk.room] += 1
+            self._add_staging_outstanding(kv_chunk.room, 1)
 
     def _mark_transfer_quiescent(self, kv_chunk: TransferKVChunk) -> None:
         if not self.enable_deferred_decode_kv_release:
@@ -556,9 +556,8 @@ class MoriKVManager(CommonKVManager):
         room = kv_chunk.room
         targets = None
         with self._abort_ack_lock:
-            self._staging_outstanding[room] -= 1
-            if self._staging_outstanding[room] <= 0:
-                self._staging_outstanding.pop(room)
+            if self._add_staging_outstanding(room, -1) <= 0:
+                self._pop_staging_outstanding(room)
                 if room not in self._deferred_ack_poisoned_rooms:
                     targets = self._deferred_ack_targets.pop(room, None)
         self._send_abort_acks(room, targets)
@@ -830,22 +829,8 @@ class MoriKVManager(CommonKVManager):
                 infos[transfer_info.engine_key] = transfer_info
 
                 if len(infos) >= transfer_info.required_dst_info_num:
-                    self.resolve_kv_replica_factor(infos)
-                    # All decode peers reported their dst metadata; pick a
-                    # non-None decode_prefix_len if any peer set it (they
-                    # should all agree, but be defensive). 0 means "no
-                    # prefix hit", which is the same as "feature off".
-                    chosen_prefix_len = next(
-                        (
-                            info.decode_prefix_len
-                            for info in infos.values()
-                            if info.decode_prefix_len is not None
-                        ),
-                        0,
-                    )
-                    self.req_to_decode_prefix_len[transfer_info.room] = (
-                        chosen_prefix_len
-                    )
+                    chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
+                    # 0 means "no prefix hit", which is the same as "feature off".
                     if chosen_prefix_len > 0:
                         # Surface incremental KV transfer at INFO so it's
                         # visible without bumping the global log level.
@@ -862,7 +847,6 @@ class MoriKVManager(CommonKVManager):
                             transfer_info.room,
                             len(infos),
                         )
-                    self.update_status(transfer_info.room, KVPoll.WaitingForInput)
         except Exception:
             logger.exception("Failed to parse transfer info message")
 
@@ -877,7 +861,7 @@ class MoriKVManager(CommonKVManager):
 
     def _handle_abort_message(self, msg: List[bytes]) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
-        notification = AbortNotification.from_zmq(msg)
+        notification = legacy.parse_abort(msg)
         if notification is None:
             return
         bootstrap_room = notification.room
@@ -962,22 +946,20 @@ class MoriKVManager(CommonKVManager):
                     if msg and msg[0] == MoriKVManager.AUX_DATA_HEADER:
                         self._handle_aux_data(msg)
                         continue
-                    if self.handle_abort_ack_message(msg):
+                    if msg and msg[0] == ABORT_ACK_TAG:
+                        if self.enable_deferred_decode_kv_release:
+                            ack = legacy.parse_abort_ack(msg)
+                            if ack is not None:
+                                self.on_abort_ack(ack)
                         continue
 
-                    parsed = self.parse_kv_status_message(msg)
-                    if parsed is None:
+                    status = self.parse_legacy_kv_status(msg)
+                    if status is None:
                         logger.warning(
                             "Received malformed status message on decode worker"
                         )
                         continue
-                    room, status, prefill_rank, reason = parsed
-                    self.apply_prefill_status(
-                        bootstrap_room=room,
-                        status=status,
-                        prefill_rank=prefill_rank,
-                        failure_reason=reason,
-                    )
+                    self.apply_kv_status(status)
                 except Exception:
                     if self._stopped:
                         break
@@ -1158,16 +1140,14 @@ class MoriKVManager(CommonKVManager):
                 "Destination KV descriptors do not match prefill pp configuration"
             )
         dst_k_keys = dst_keys[start_layer:end_layer]
-        if (
-            num_local_layers < dst_total_layers
-            and dst_total_layers % num_local_layers != 0
-        ):
-            # Decode has draft-model KV while Prefill has target-model KV only:
-            # [K_main..., V_main..., draft_K..., draft_V...].
-            multiplier_ratio = dst_total_layers // num_local_layers
-            dst_v_offset = num_local_layers * multiplier_ratio
-        else:
-            dst_v_offset = dst_total_layers
+        # Decode layout: [K_main..., V_main..., draft_K..., draft_V...]. V_main starts
+        # after the model's layers, which a PP stage cannot count from its own keys.
+        num_main_layers = (
+            num_local_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
+        )
+        # An SWA-hybrid pool lists full-attention layers only, fewer than the model
+        # has: with no decode draft, V_main starts at the list's midpoint.
+        dst_v_offset = min(num_main_layers, dst_total_layers)
         dst_v_keys = dst_keys[dst_v_offset + start_layer : dst_v_offset + end_layer]
         return src_k_keys, src_v_keys, dst_k_keys, dst_v_keys, num_local_layers
 
@@ -1917,6 +1897,24 @@ class MoriKVManager(CommonKVManager):
                 n_dst,
                 allow_positional_fallback=self.pp_size == 1,
             )
+        if state_type == StateType.QSA_PENDING:
+            # Each peer sizes its ring from its own speculative width, and both
+            # offsets use the source item length: reject a mismatch before any
+            # entry can overwrite another request's rows.
+            if len(src_state_item_lens) != n_src or len(dst_state_item_lens) != n_dst:
+                raise RuntimeError(
+                    f"{state_type.upper()} item-length metadata is inconsistent"
+                )
+            mismatches = [
+                (i, j, src_state_item_lens[i], dst_state_item_lens[j])
+                for i, j in pairs
+                if src_state_item_lens[i] != dst_state_item_lens[j]
+            ]
+            if mismatches:
+                raise RuntimeError(
+                    f"{state_type.upper()} layout differs between mapped "
+                    f"prefill and decode entries: {mismatches}"
+                )
         for i, j in pairs:
             state_item_len = src_state_item_lens[i]
             if is_elided_entry(state_item_len, dst_state_item_lens, j):
@@ -2035,6 +2033,11 @@ class MoriKVManager(CommonKVManager):
                 and aux_index is not None
                 and info.dst_aux_index >= 0
                 and self.pp_group.is_last_rank
+                # One rank per decode slot writes the aux row.
+                and self._is_aux_writer(
+                    dst_tp_rank=peer_info.decode_tp_rank,
+                    dst_attn_tp_size=peer_info.decode_tp_size,
+                )
             ):
                 result_statuses.extend(
                     self.send_aux(

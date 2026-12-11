@@ -141,6 +141,7 @@ jobs:
     if: ${{ !inputs.build_only }}
     uses: ./.github/workflows/_docker-build-and-publish.yml
     with:
+      docker_target: framework_final
       checkout_ref: ${{ needs.prepare.outputs.checkout_ref }}
       extra_build_args: ${{ needs.prepare.outputs.extra_build_args }}
       tag_config: ${{ needs.prepare.outputs.tag_config }}
@@ -173,7 +174,7 @@ jobs:
             --load \
             -t "$IMAGE" \
             -f docker/Dockerfile \
-            --build-arg CUDA_VERSION=13.0.3 \
+            --build-arg CUDA_VERSION=13.4.1 \
             --build-arg BUILD_TYPE=all \
             --build-arg INSTALL_FLASHINFER_JIT_CACHE=1 \
             ${{ needs.prepare.outputs.extra_build_args }} \

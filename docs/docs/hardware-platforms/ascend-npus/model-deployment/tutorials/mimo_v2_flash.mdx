@@ -1,7 +1,7 @@
 ---
 title: "MiMo-V2-Flash"
 metatags:
-  description: "Deploy MiMo-V2-Flash model with SGLang on Ascend NPUs, including multi-node PD disaggregation mode."
+  description: "Deploy MiMo-V2-Flash model with SGLang on Ascend NPUs, including single-node and multi-node PD disaggregation modes."
 ---
 
 ## Introduction
@@ -10,8 +10,8 @@ MiMo-V2-Flash is a Mixture-of-Experts (MoE) large language model developed by Xi
 with speculative decoding capabilities for accelerated inference. The model is optimized for high throughput and low
 latency scenarios through PD disaggregation deployment.
 
-This document demonstrates the deployment of MiMo-V2-Flash on Ascend NPUs using SGLang, including multi-node PD
-disaggregation mode, feature configuration, and performance optimization.
+This document demonstrates the deployment of MiMo-V2-Flash on Ascend NPUs using SGLang, including single-node
+deployment, multi-node PD disaggregation mode, feature configuration, and performance optimization.
 
 This document is validated and written based on **SGLang v0.5.18**. The current model (MiMo-V2-Flash) is fully supported
 in this version. It is recommended to use exactly v0.5.18 (the `v0.5.18-cann9.0.0-a3` image); later versions are not
@@ -30,7 +30,7 @@ covered by this document and may introduce breaking changes.
 | Speculative Decoding          | `--speculative-algorithm EAGLE \`<br/>`--speculative-num-steps 3 \`<br/>`--speculative-eagle-topk 1 \`<br/>`--speculative-num-draft-tokens 4 \`<br/>`--enable-multi-layer-eagle` |
 | Overlap Schedule              | `export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=0`                                                  |
 | DP LM Head                    | `--enable-dp-lm-head`                                                                         |
-| DP Attention                  | `--dp-size 2 \`<br/>`--enable-dp-attention`                                                                            |
+| DP Attention                  | `--enable-dp-attention --dp-size 2`                                                          |
 
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
@@ -124,6 +124,46 @@ docker exec -it "$NAME" bash
 
 ## Online service deployment
 
+### Single-node online deployment
+
+Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
+with limited hardware resources. The command below deploys `MiMo-V2-Flash-W8A8` on 8 A3 Series cards (16 dies) with
+TP16, DP attention, and EAGLE speculative decoding (the draft head is bundled in the checkpoint).
+
+```shell
+# ============================================================
+# Before running, update the following variable:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+MODEL_PATH=/path/to/MiMo-V2-Flash-W8A8
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_USE_FIA=1
+
+python3 -m sglang.launch_server \
+    --model-path $MODEL_PATH \
+    --host 127.0.0.1 --port 6688 \
+    --trust-remote-code \
+    --attention-backend ascend \
+    --device npu \
+    --tp-size 16 \
+    --swa-full-tokens-ratio 0.3 \
+    --max-running-requests 64 \
+    --enable-dp-attention --dp-size 2 \
+    --enable-dp-lm-head \
+    --speculative-algorithm EAGLE \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+    --enable-multi-layer-eagle
+```
+
+For the complete benchmark data and additional configurations, see the
+[MiMo-V2-Flash Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_flash).
+
 ### Multi-node PD disaggregation deployment
 
 PD disaggregation splits the prefill and decode stages onto separate nodes, reducing interference and improving
@@ -133,37 +173,67 @@ deployment commands and benchmark data, see
 
 ## Functional verification
 
-After the service is started, you can invoke the model by sending a prompt:
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model:
 
 ```shell
-# ============================================================
-# Before running, update the following variables:
-#   HOST: the server host address (e.g., localhost)
-#   PORT: the server port number (e.g., 9903)
-# ============================================================
-
-curl http://${HOST}:${PORT}/generate \
-    -H "Content-Type: application/json" \
-    -d '{
-        "text": "What is the capital of France?",
-        "sampling_params": {
-            "max_new_tokens": 64,
-            "temperature": 0
-        }
-    }'
+curl http://127.0.0.1:6688/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
 ```
 
 Expected result: an HTTP 200 response with the generated text containing "Paris".
 
-Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more
-testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+<Tip>
+The commands on this page assume the default service address `127.0.0.1:6688` from the single-node launch command above.
+If you start the service with a different `--host` or `--port` (for example, in the multi-node PD disaggregation
+deployment), replace the address in these commands accordingly.
+</Tip>
+
+For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
 see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
 ## Accuracy evaluation
 
+A quick accuracy check on GSM8K with `sgl-eval`:
+
+```shell
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:6688/v1 \
+  --num-examples 10 --max-tokens 16384
+```
+
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command
+again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv)
+in the FAQ.
+
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
 ## Performance
+
+A quick performance benchmark with random input/output lengths:
+
+```shell
+python -m sglang.benchmark.serving \
+    --dataset-name random \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 6688 \
+    --max-concurrency 64 \
+    --num-prompts 64 \
+    --random-input-len 1000 \
+    --random-output-len 100 \
+    --random-range-ratio 1 \
+    --seed 1
+```
+
+<Note>
+`--backend sglang` targets `/generate`, so this measures raw text throughput without the chat template or reasoning parser. To benchmark the `/v1/chat/completions` path verified above, use `--backend sglang-oai-chat`.
+</Note>
 
 For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 

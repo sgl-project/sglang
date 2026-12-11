@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from functools import partial
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import torch
@@ -16,15 +17,18 @@ from sglang.kernels.ops.gemm.router_gate_matvec import (
     router_gate_matvec,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
+    block_quant_fp8,
     is_fp8_fnuz,
 )
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -39,62 +43,80 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
+    get_moe_runner_backend,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
-from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+from sglang.srt.layers.moe.utils import (
+    current_shared_experts,
+    get_num_fused_shared_experts,
+)
 from sglang.srt.layers.multi_gate import (
     create_multi_gate_mm_indices,
     multi_gate_triton_kernel,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8 import (
+    Fp8Config,
+    Fp8LinearMethod,
+    Fp8MoEMethod,
+)
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
     block_quant_to_tensor_quant,
     channel_quant_to_tensor_quant,
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
+    dispatch_w8a8_block_fp8_linear,
     normalize_e4m3fn_to_e4m3fnuz,
+    triton_w8a8_block_fp8_linear,
 )
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
-from sglang.srt.models.deepseek_common.utils import (
-    _is_cpu,
-    _is_cpu_amx_available,
-    _is_cuda,
-    _is_hip,
-)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
-from sglang.srt.models.utils import apply_qk_norm, bind_or_assign
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_stream,
 )
 from sglang.srt.utils import (
     BumpAllocator,
+    cpu_has_amx_support,
+    is_cpu,
+    is_cuda,
+    is_hip,
     log_info_on_rank0,
 )
 
+_is_cpu = is_cpu()
+_is_cpu_amx_available = cpu_has_amx_support()
+_is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 
@@ -113,6 +135,43 @@ def _get_awq_dequantize():
 
         return awq_dequantize
     return None
+
+
+def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[dict]]:
+    rope_parameters = config.rope_parameters
+    rope_theta = rope_parameters.get("rope_theta", 600000)
+    rope_type = rope_parameters.get("rope_type")
+    # VL uses default RoPE with additional multimodal position parameters.
+    rope_scaling = (
+        rope_parameters
+        if rope_type != "default" or "mrope_section" in rope_parameters
+        else None
+    )
+    return rope_theta, rope_scaling
+
+
+_YARN_SCALING_KEYS = (
+    "factor",
+    "original_max_position_embeddings",
+    "beta_fast",
+    "beta_slow",
+    "mscale",
+    "mscale_all_dim",
+    "attn_factor",
+    "extrapolation_factor",
+)
+
+
+def isolate_bailing_video_rope(rope_scaling: Optional[dict]) -> Optional[dict]:
+    if not (
+        rope_scaling is not None
+        and "mrope_section" in rope_scaling
+        and rope_scaling.get("video_rope", False)
+    ):
+        return rope_scaling
+    if rope_scaling.get("rope_type") != "default":
+        return dict(rope_scaling)
+    return {k: v for k, v in rope_scaling.items() if k not in _YARN_SCALING_KEYS}
 
 
 class DsV3MLA(DeepseekV2AttentionMLA):
@@ -135,7 +194,10 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
         skip_rope: bool = False,
+        quantize_output_gate: bool = False,
     ) -> None:
+        # The MLA parent retags its dict in place; do not mutate the VL config.
+        rope_scaling = isolate_bailing_video_rope(rope_scaling)
         super().__init__(
             config,
             hidden_size,
@@ -158,8 +220,21 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         self.gated_attention_proj_granularity_type = getattr(
             config, "gated_attention_proj_granularity_type", None
         )
+        self.quantize_output_gate = quantize_output_gate
+        self.output_gate_tp_rank = (
+            get_parallel().attn_tp_rank if quantize_output_gate else 0
+        )
         # gated_attn now not support NPU
-        if self.gated_attention_proj_granularity_type == "head_wise":
+        if quantize_output_gate:
+            # The 32-row FP8 MTP gate cannot be split across 128-row scale blocks.
+            self.g_proj = ReplicatedLinear(
+                self.hidden_size,
+                self.num_heads,
+                bias=False,
+                prefix=f"{prefix}.g_proj",
+                quant_config=quant_config,
+            )
+        elif self.gated_attention_proj_granularity_type == "head_wise":
             self.g_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.num_heads,
@@ -179,8 +254,14 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         else:
             self.g_proj = None
 
-        if "mrope_section" in rope_scaling and rope_scaling.get("video_rope", False):
-            rope_scaling["rope_type"] = "default"
+        if (
+            not skip_rope
+            and rope_scaling is not None
+            and "mrope_section" in rope_scaling
+            and rope_scaling.get("video_rope", False)
+        ):
+            if "factor" not in rope_scaling:
+                rope_scaling["rope_type"] = "default"
             self.rotary_emb = get_rope(
                 qk_rope_head_dim,
                 rotary_dim=qk_rope_head_dim,
@@ -189,6 +270,12 @@ class DsV3MLA(DeepseekV2AttentionMLA):
                 rope_scaling=rope_scaling,
                 is_neox_style=not getattr(config, "rope_interleave", True),
             )
+
+    def _fuse_rope_for_trtllm_mla(self, forward_batch: ForwardBatch) -> bool:
+        # The fused backend only knows linear positions, not media axes or cache origin.
+        if isinstance(self.rotary_emb, BailingMRotaryEmbedding):
+            return False
+        return super()._fuse_rope_for_trtllm_mla(forward_batch)
 
     def forward(
         self,
@@ -205,13 +292,20 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             zero_allocator=zero_allocator,
             llama_4_scaling=llama_4_scaling,
         )
-        gate = self._forward_gated(hidden_states)
-        s = (s[0], s[1], s[2], s[3] + (gate,))
+        if s[3] is not None:
+            gate = self._forward_gated(hidden_states)
+            s = (s[0], s[1], s[2], s[3] + (gate,))
         return self.forward_core(s)
 
     def _forward_gated(self, hidden_states: torch.Tensor):
         if self.g_proj:
             gate, _ = self.g_proj(hidden_states)
+            if self.quantize_output_gate:
+                gate = gate.narrow(
+                    -1,
+                    self.output_gate_tp_rank * self.num_local_heads,
+                    self.num_local_heads,
+                )
             gate = F.sigmoid(gate.float()).type_as(hidden_states)
             return gate
         else:
@@ -283,7 +377,172 @@ def is_pp_missing_parameter(
     return False
 
 
+def _reject_unverified_ue8m0_deep_gemm(
+    *, quant_method, runner_backend, intermediate_size_per_partition: int
+) -> None:
+    # Unresolved SM103 masked-GEMM failure at K=1280 (10 scale groups); 512 is the
+    # 4-group UE8M0 packing unit. Drop once DeepGEMM is qualified on this geometry.
+    if (
+        deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and isinstance(quant_method, Fp8MoEMethod)
+        and not quant_method.use_mxfp8
+        and not quant_method.is_fp4_expert
+        and quant_method.weight_block_size == [128, 128]
+        and intermediate_size_per_partition % 512 != 0
+        and runner_backend.is_deep_gemm()
+    ):
+        raise NotImplementedError(
+            "The DeepGEMM MoE runner is unverified on UE8M0-scale GPUs "
+            "(SM100/SM103/SM120) for 128x128 block-FP8 experts whose per-rank "
+            "intermediate size is not a multiple of 512 (got "
+            f"{intermediate_size_per_partition}); its masked FP8 grouped GEMM fails "
+            "on SM103 at 1280. Use --moe-runner-backend triton with "
+            "--moe-a2a-backend none."
+        )
+
+
 class BailingMLP(nn.Module):
+    @classmethod
+    def requires_standalone_fp8_tail(
+        cls,
+        *,
+        intermediate_size: int,
+        quant_config: Optional[QuantizationConfig],
+        tp_size: int,
+    ) -> bool:
+        """Whether TP cuts a standalone block-FP8 MLP through a block."""
+        if (
+            quant_config is None
+            or quant_config.get_name() != "fp8"
+            or getattr(quant_config, "use_mxfp8", False)
+            or intermediate_size % tp_size != 0
+        ):
+            return False
+        block_size = getattr(quant_config, "weight_block_size", None)
+        if block_size is None or len(block_size) != 2:
+            return False
+        local_intermediate_size = intermediate_size // tp_size
+        return any(local_intermediate_size % block != 0 for block in block_size)
+
+    @classmethod
+    def standalone_fp8_tail_route(
+        cls,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        quant_config: Optional[QuantizationConfig],
+        tp_size: int,
+    ) -> Optional[str]:
+        """GEMM route for a standalone shared MLP that keeps its logical TP K tail."""
+        if not cls.requires_standalone_fp8_tail(
+            intermediate_size=intermediate_size,
+            quant_config=quant_config,
+            tp_size=tp_size,
+        ) or getattr(quant_config, "weight_block_size", None) != [128, 128]:
+            return None
+        if not getattr(quant_config, "is_checkpoint_fp8_serialized", False):
+            return None
+        # gate_up uses hidden_size as K, quantized per 128-wide token group.
+        if not (_is_cuda and not _is_hip and hidden_size % 128 == 0):
+            return None
+
+        parallel = get_parallel()
+        runtime = get_exec()
+        if not (
+            tp_size == parallel.tp_size
+            and parallel.moe_ep_size == 1
+            and parallel.moe_dp_size == 1
+            and parallel.moe_tp_size == parallel.tp_size
+            and parallel.moe_tp_rank == parallel.tp_rank
+            and get_moe_a2a_backend().is_none()
+            and not runtime.moe.enable_eplb
+            and runtime.moe.ep_num_redundant_experts == 0
+            and runtime.moe.init_expert_location == "trivial"
+            and runtime.offload.cpu_offload_gb == 0
+            and runtime.offload.offload_group_size <= 0
+        ):
+            return None
+
+        local_intermediate_size = intermediate_size // tp_size
+        if (
+            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            # down_proj uses the merged gate_up width as N (DeepGEMM: N % 64).
+            and (2 * local_intermediate_size) % 64 == 0
+        ):
+            try:
+                if cls._is_deepgemm_block_linear(
+                    dispatch_w8a8_block_fp8_linear(
+                        weight_block_size=quant_config.weight_block_size,
+                        act_scale_ue8m0=getattr(quant_config, "scale_fmt", None)
+                        == "ue8m0",
+                    )
+                ):
+                    return "deepgemm"
+            except RuntimeError:
+                pass
+        # Triton block-FP8 masks the partial K block and reads the requantized
+        # fp32 local-grid scales; UE8M0 DeepGEMM (SM100+) cannot.
+        return "triton"
+
+    @classmethod
+    def supports_standalone_fp8_tail(
+        cls,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        quant_config: Optional[QuantizationConfig],
+        tp_size: int,
+    ) -> bool:
+        """Whether a standalone shared MLP can keep its logical TP K tail."""
+        return (
+            cls.standalone_fp8_tail_route(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                quant_config=quant_config,
+                tp_size=tp_size,
+            )
+            is not None
+        )
+
+    @staticmethod
+    def _is_deepgemm_block_linear(linear) -> bool:
+        # Dispatch binds checkpoint activation policies (e.g. ue8m0) via partial.
+        return (
+            getattr(linear, "func", linear)
+            is deepgemm_w8a8_block_fp8_linear_with_fallback
+        )
+
+    @classmethod
+    def validate_standalone_fp8_tail(
+        cls,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        quant_config: Optional[QuantizationConfig],
+        tp_size: int,
+    ) -> bool:
+        requires_tail = cls.requires_standalone_fp8_tail(
+            intermediate_size=intermediate_size,
+            quant_config=quant_config,
+            tp_size=tp_size,
+        )
+        if not requires_tail:
+            return False
+        supports_tail = cls.supports_standalone_fp8_tail(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            quant_config=quant_config,
+            tp_size=tp_size,
+        )
+        if not supports_tail:
+            raise NotImplementedError(
+                "Bailing standalone shared experts with blockwise-FP8 TP tails "
+                "require CUDA, a serialized [128, 128] block-FP8 checkpoint and "
+                "pure-TP MoE; model-level intermediate-size padding is not allowed."
+            )
+        return supports_tail
+
     def __init__(
         self,
         hidden_size: int,
@@ -296,12 +555,16 @@ class BailingMLP(nn.Module):
         padded_intermediate_size: Optional[int] = None,
         *,
         parallel_group: LinearParallelGroup = "tp",
+        allow_fp8_blockwise_tail: bool = False,
     ) -> None:
         super().__init__()
 
         self.config = config
         self.swiglu_limit = swiglu_limit
+        self.quant_config = quant_config
+        self.allow_fp8_blockwise_tail = allow_fp8_blockwise_tail
 
+        self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.padded_intermediate_size = padded_intermediate_size or intermediate_size
 
@@ -312,6 +575,7 @@ class BailingMLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
             parallel_group=parallel_group,
+            skip_block_quant_check=allow_fp8_blockwise_tail,
         )
         self.down_proj = RowParallelLinear(
             self.padded_intermediate_size,
@@ -321,10 +585,11 @@ class BailingMLP(nn.Module):
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
             parallel_group=parallel_group,
+            skip_block_quant_check=allow_fp8_blockwise_tail,
         )
 
-        group = self.gate_up_proj.tp_group
-        tp_size = group.world_size if group is not None else 1
+        self.tp_rank, self.tp_size = get_group_rank_size(self.gate_up_proj.tp_group)
+        tp_size = self.tp_size
 
         if self.padded_intermediate_size > self.intermediate_size:
             self.padded_size_per_partition = self.padded_intermediate_size // tp_size
@@ -337,7 +602,200 @@ class BailingMLP(nn.Module):
             self.effective_size_per_partition = None
             self.pad_size_per_partition = None
 
+        down_quant_method = self.down_proj.quant_method
+        local_intermediate_size = self.intermediate_size // tp_size
+        if allow_fp8_blockwise_tail and self.down_proj.orig_dtype != torch.bfloat16:
+            raise NotImplementedError(
+                "Bailing standalone blockwise-FP8 TP tails currently require "
+                f"BF16 activations, but got {self.down_proj.orig_dtype}."
+            )
+        self.fp8_tail_route = (
+            self.standalone_fp8_tail_route(
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                quant_config=quant_config,
+                tp_size=tp_size,
+            )
+            if allow_fp8_blockwise_tail
+            else None
+        )
+        if self.fp8_tail_route == "triton":
+            # Keeps the fp32 local-grid scales: post-load UE8M0 requant only
+            # runs for DeepGEMM-dispatched layers.
+            triton_linear = partial(
+                triton_w8a8_block_fp8_linear,
+                act_scale_ue8m0=getattr(quant_config, "scale_fmt", None) == "ue8m0",
+            )
+            for proj in (self.gate_up_proj, self.down_proj):
+                proj.quant_method.w8a8_block_fp8_linear = triton_linear
+            log_info_on_rank0(
+                logger,
+                f"{prefix}: blockwise-FP8 TP K-tail runs on Triton block-FP8.",
+            )
+        self.use_prequantized_fp8_tail = (
+            allow_fp8_blockwise_tail
+            and isinstance(down_quant_method, Fp8LinearMethod)
+            and (
+                self.fp8_tail_route == "triton"
+                or self._is_deepgemm_block_linear(
+                    down_quant_method.w8a8_block_fp8_linear
+                )
+            )
+            and local_intermediate_size
+            % down_quant_method.quant_config.weight_block_size[1]
+            != 0
+        )
+
         self.act_fn = SiluAndMul()
+
+    def _requires_serialized_fp8_tp_requant(self) -> bool:
+        if not self.allow_fp8_blockwise_tail or not isinstance(
+            self.quant_config, Fp8Config
+        ):
+            return False
+        if (
+            not self.quant_config.is_checkpoint_fp8_serialized
+            or getattr(self.quant_config, "use_mxfp8", False)
+            or self.quant_config.weight_block_size is None
+            or self.tp_size <= 1
+        ):
+            return False
+        local_intermediate_size = self.intermediate_size // self.tp_size
+        block_n, block_k = self.quant_config.weight_block_size
+        return (
+            local_intermediate_size % block_n != 0
+            or local_intermediate_size % block_k != 0
+        )
+
+    def cache_serialized_fp8_scale_for_tp_requant(
+        self, loaded_scale: torch.Tensor, projection: str
+    ) -> bool:
+        if not self._requires_serialized_fp8_tp_requant():
+            return False
+        if projection not in {"gate_proj", "up_proj", "down_proj"}:
+            return False
+        if loaded_scale.ndim != 2:
+            raise ValueError(
+                "Bailing serialized blockwise FP8 shared-expert scales must be "
+                f"2D, but got {tuple(loaded_scale.shape)} for {projection}."
+            )
+        if not hasattr(self, "_serialized_fp8_tp_scale_cache"):
+            self._serialized_fp8_tp_scale_cache: Dict[str, torch.Tensor] = {}
+        self._serialized_fp8_tp_scale_cache[projection] = loaded_scale.to(
+            device=self.gate_up_proj.weight.device, dtype=loaded_scale.dtype
+        ).clone()
+        return True
+
+    @staticmethod
+    def _dequantize_serialized_fp8_tp_shard(
+        quantized_weight: torch.Tensor,
+        checkpoint_scale: torch.Tensor,
+        block_size: Tuple[int, int],
+        *,
+        row_offset: int = 0,
+        column_offset: int = 0,
+    ) -> torch.Tensor:
+        block_n, block_k = block_size
+        rows, columns = quantized_weight.shape
+        if rows == 0 or columns == 0:
+            raise ValueError(
+                "Bailing shared-expert TP requantization does not support empty "
+                f"weight shards, but got {tuple(quantized_weight.shape)}."
+            )
+        required_scale_rows = (row_offset + rows - 1) // block_n + 1
+        required_scale_columns = (column_offset + columns - 1) // block_k + 1
+        if (
+            required_scale_rows > checkpoint_scale.shape[0]
+            or required_scale_columns > checkpoint_scale.shape[1]
+        ):
+            raise ValueError(
+                "Bailing shared-expert TP shard exceeds its serialized FP8 scale: "
+                f"weight={tuple(quantized_weight.shape)}, "
+                f"scale={tuple(checkpoint_scale.shape)}, offsets="
+                f"({row_offset}, {column_offset}), block_size={block_size}."
+            )
+        scale_rows = (
+            torch.arange(rows, device=quantized_weight.device) + row_offset
+        ) // block_n
+        scale_columns = (
+            torch.arange(columns, device=quantized_weight.device) + column_offset
+        ) // block_k
+        element_scale = checkpoint_scale.index_select(0, scale_rows).index_select(
+            1, scale_columns
+        )
+        return (quantized_weight.float() * element_scale.float()).to(torch.bfloat16)
+
+    def requantize_serialized_fp8_tp_weights(self) -> bool:
+        if not self._requires_serialized_fp8_tp_requant() or not hasattr(
+            self, "_serialized_fp8_tp_scale_cache"
+        ):
+            return False
+
+        cache = self._serialized_fp8_tp_scale_cache
+        missing = {"gate_proj", "up_proj", "down_proj"} - cache.keys()
+        if missing:
+            raise ValueError(
+                "Missing serialized blockwise FP8 scales required for Bailing "
+                f"shared-expert TP requantization: {sorted(missing)}."
+            )
+
+        block_n, block_k = self.quant_config.weight_block_size
+        if block_n != block_k:
+            raise ValueError(
+                "Bailing shared-expert TP requantization requires square FP8 "
+                f"blocks, but got {self.quant_config.weight_block_size}."
+            )
+        block_size = (block_n, block_k)
+        local_intermediate_size = self.intermediate_size // self.tp_size
+        tp_offset = self.tp_rank * local_intermediate_size
+
+        gate_up_weight = self.gate_up_proj.weight.data
+        down_weight = self.down_proj.weight.data
+        expected_gate_up_shape = (2 * local_intermediate_size, self.hidden_size)
+        expected_down_shape = (self.hidden_size, local_intermediate_size)
+        if (
+            tuple(gate_up_weight.shape) != expected_gate_up_shape
+            or tuple(down_weight.shape) != expected_down_shape
+        ):
+            raise ValueError(
+                "Unexpected Bailing shared-expert TP weight layout: "
+                f"gate_up={tuple(gate_up_weight.shape)}, "
+                f"down={tuple(down_weight.shape)}, expected "
+                f"gate_up={expected_gate_up_shape}, down={expected_down_shape}."
+            )
+
+        gate = self._dequantize_serialized_fp8_tp_shard(
+            gate_up_weight[:local_intermediate_size],
+            cache["gate_proj"],
+            block_size,
+            row_offset=tp_offset,
+        )
+        up = self._dequantize_serialized_fp8_tp_shard(
+            gate_up_weight[local_intermediate_size:],
+            cache["up_proj"],
+            block_size,
+            row_offset=tp_offset,
+        )
+        requant_gate_up, requant_gate_up_scale = block_quant_fp8(
+            torch.cat((gate, up), dim=0), block_size
+        )
+
+        down = self._dequantize_serialized_fp8_tp_shard(
+            down_weight,
+            cache["down_proj"],
+            block_size,
+            column_offset=tp_offset,
+        )
+        requant_down, requant_down_scale = block_quant_fp8(down, block_size)
+
+        gate_up_weight.copy_(requant_gate_up)
+        down_weight.copy_(requant_down)
+        self.gate_up_proj.weight_scale_inv.data = requant_gate_up_scale
+        self.down_proj.weight_scale_inv.data = requant_down_scale
+        self.gate_up_proj.weight_scale_inv.format_ue8m0 = False
+        self.down_proj.weight_scale_inv.format_ue8m0 = False
+        del self._serialized_fp8_tp_scale_cache
+        return True
 
     def forward(
         self,
@@ -369,6 +827,16 @@ class BailingMLP(nn.Module):
                 x = gate * up
             else:
                 x = self.act_fn(x)
+
+        if self.use_prequantized_fp8_tail:
+            if x.numel() == 0:
+                return x.new_empty(*x.shape[:-1], self.hidden_size)
+            block_k = self.quant_config.weight_block_size[1]
+            logical_shape = x.shape
+            x, x_scale = block_quant_fp8(x.reshape(-1, logical_shape[-1]), (1, block_k))
+            if self.fp8_tail_route != "triton":
+                x_scale = deep_gemm_wrapper.get_mn_major_tma_aligned_tensor(x_scale)
+            x = (x.view(logical_shape), x_scale)
 
         x, _ = self.down_proj(x)
         return x
@@ -432,6 +900,20 @@ class BailingMoE(nn.Module):
             return None
         return limit_list[layer_num] or None
 
+    @classmethod
+    def layers_with_differing_swiglu_limits(cls, config: PretrainedConfig):
+        """Layers whose routed and shared SwiGLU limits differ.
+        A fused MoE clamps both alike, so these keep a standalone shared expert."""
+        routed = getattr(config, "expert_swiglu_limit_list", None)
+        shared = getattr(config, "share_expert_swiglu_limit_list", None)
+        num_entries = max(len(routed or ()), len(shared or ()))
+        return [
+            index
+            for index in range(num_entries)
+            if cls._get_swiglu_limit(routed, index)
+            != cls._get_swiglu_limit(shared, index)
+        ]
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -439,15 +921,22 @@ class BailingMoE(nn.Module):
         layer_id: int = 0,
         prefix: str = "moe",
         alt_stream: Optional[torch.cuda.Stream] = None,
+        swiglu_limit_layer_id: Optional[int] = None,
     ):
         super().__init__()
 
         self.layer_id = layer_id
+        if swiglu_limit_layer_id is None:
+            swiglu_limit_layer_id = layer_id
         self.alt_stream = alt_stream
 
+        self.quant_config = quant_config
+
         self.tp_size = get_parallel().tp_size
+        self.tp_rank = get_parallel().tp_rank
         self.moe_ep_size = get_parallel().moe_ep_size
         self.moe_tp_size = get_parallel().moe_tp_size
+        self.moe_tp_rank = get_parallel().moe_tp_rank
 
         self.top_k = config.num_experts_per_tok
         self.norm_expert_prob = getattr(config, "norm_topk_prob", False)
@@ -458,18 +947,29 @@ class BailingMoE(nn.Module):
         self.score_function = getattr(config, "score_function", None)
         self.multi_gate = is_bailing_multi_gate_enabled(config)
 
-        self.num_fused_shared_experts = get_num_fused_shared_experts()
-
+        model_shared_experts = current_shared_experts()
+        shared_experts = model_shared_experts.for_layer(swiglu_limit_layer_id)
         expert_swiglu_limit_list = getattr(config, "expert_swiglu_limit_list", None)
         share_expert_swiglu_limit_list = getattr(
             config, "share_expert_swiglu_limit_list", None
         )
         self.expert_swiglu_limit = self._get_swiglu_limit(
-            expert_swiglu_limit_list, layer_id
+            expert_swiglu_limit_list, swiglu_limit_layer_id
         )
         self.share_expert_swiglu_limit = self._get_swiglu_limit(
-            share_expert_swiglu_limit_list, layer_id
+            share_expert_swiglu_limit_list, swiglu_limit_layer_id
         )
+        self.num_fused_shared_experts = shared_experts.num_fused_shared_experts
+        if (
+            model_shared_experts.num_fused_shared_experts > 0
+            and self.num_fused_shared_experts == 0
+        ):
+            log_info_on_rank0(
+                logger,
+                f"Bailing shared-expert fusion is disabled for layer {layer_id}: "
+                f"routed/shared SwiGLU limits differ ({self.expert_swiglu_limit} "
+                f"vs {self.share_expert_swiglu_limit}).",
+            )
 
         # bf16 here perturbs routing enough to cause output variance, so the
         # gate dtype follows the checkpoint config; absent means fp32.
@@ -570,6 +1070,12 @@ class BailingMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             prefix=f"{prefix}.experts",
             gemm1_clamp_limit=self.expert_swiglu_limit,
+            allow_fp8_blockwise_tail=True,
+        )
+        _reject_unverified_ue8m0_deep_gemm(
+            quant_method=self.experts.quant_method,
+            runner_backend=self.experts.runner_backend,
+            intermediate_size_per_partition=self.experts.intermediate_size_per_partition,
         )
         self.topk = TopK(
             top_k=self.top_k,
@@ -590,6 +1096,7 @@ class BailingMoE(nn.Module):
                 quant_config is not None
                 and getattr(quant_config, "is_fp4_experts", False)
             ),
+            shared_experts=shared_experts,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -620,8 +1127,20 @@ class BailingMoE(nn.Module):
             shared_tp_size = self.tp_size
             if self._enable_a2a_moe:
                 shared_tp_size = 1
-            padded_intermediate_size = self._compute_padded_intermediate_size(
-                intermediate_size, quant_config, shared_tp_size
+            allow_fp8_blockwise_tail = self._allow_shared_fp8_blockwise_tail(
+                moe_ep_size=self.moe_ep_size,
+                enable_a2a_moe=self._enable_a2a_moe,
+                hidden_size=self.hidden_size,
+                intermediate_size=intermediate_size,
+                quant_config=quant_config,
+                tp_size=shared_tp_size,
+            )
+            padded_intermediate_size = (
+                None
+                if allow_fp8_blockwise_tail
+                else self._compute_padded_intermediate_size(
+                    intermediate_size, quant_config, shared_tp_size
+                )
             )
             self.shared_experts = BailingMLP(
                 hidden_size=self.hidden_size,
@@ -633,9 +1152,31 @@ class BailingMoE(nn.Module):
                 swiglu_limit=self.share_expert_swiglu_limit,
                 padded_intermediate_size=padded_intermediate_size,
                 parallel_group="replicated" if self._enable_a2a_moe else "tp",
+                allow_fp8_blockwise_tail=allow_fp8_blockwise_tail,
             )
         else:
             self.shared_experts = None
+
+    @staticmethod
+    def _allow_shared_fp8_blockwise_tail(
+        *,
+        moe_ep_size: int,
+        enable_a2a_moe: bool,
+        hidden_size: int,
+        intermediate_size: int,
+        quant_config: Optional[QuantizationConfig],
+        tp_size: int,
+    ) -> bool:
+        # EP deployments keep the padded shared MLP; only TP-only MoE
+        # requantizes the shared shard onto its local block grid.
+        if moe_ep_size != 1 or enable_a2a_moe:
+            return False
+        return BailingMLP.validate_standalone_fp8_tail(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            quant_config=quant_config,
+            tp_size=tp_size,
+        )
 
     def _compute_padded_intermediate_size(
         self,
@@ -694,6 +1235,298 @@ class BailingMoE(nn.Module):
         )
 
         return padded_intermediate_size
+
+    def _requires_serialized_fp8_tp_requant(self) -> bool:
+        """Whether this Bailing MoE needs model-specific TP requantization."""
+        if not isinstance(self.quant_config, Fp8Config):
+            return False
+        if getattr(self.quant_config, "is_fp4_experts", False):
+            # Routed experts ship as MXFP4 (packed e2m1 + per-row group-32
+            # e8m0 scales); the blockwise-FP8 [128, 128] scale grid only
+            # describes the dense/shared projections, so a non-block-aligned
+            # per-rank intermediate size needs no requantization here.
+            return False
+        if not self.quant_config.is_checkpoint_fp8_serialized:
+            return False
+        if getattr(self.quant_config, "use_mxfp8", False):
+            return False
+
+        block_size = self.quant_config.weight_block_size
+        if block_size is None or len(block_size) != 2:
+            return False
+
+        # Serialized scales use checkpoint-global tensor coordinates. If a TP
+        # boundary cuts through a block, slicing those scales cannot describe
+        # the local shard.
+        local_intermediate_size = self.intermediate_size // self.moe_tp_size
+        requires_requant = self.moe_tp_size > 1 and (
+            local_intermediate_size % block_size[0] != 0
+            or local_intermediate_size % block_size[1] != 0
+        )
+        if not requires_requant:
+            return False
+
+        self._validate_serialized_fp8_tp_requant_support()
+        return True
+
+    def _validate_serialized_fp8_tp_requant_support(self) -> None:
+        """Reject configurations for which TP-local requantization is unsafe."""
+        parallel = get_parallel()
+        runtime = get_exec()
+        unsupported = []
+
+        if not (
+            self.moe_ep_size == 1
+            and parallel.moe_dp_size == 1
+            and self.moe_tp_size == self.tp_size
+            and self.moe_tp_rank == self.tp_rank
+            and not self._enable_a2a_moe
+        ):
+            unsupported.append("non-pure-TP MoE topology")
+
+        if (
+            runtime.moe.enable_eplb
+            or runtime.moe.ep_num_redundant_experts != 0
+            or runtime.moe.init_expert_location != "trivial"
+        ):
+            unsupported.append("EPLB or non-trivial expert placement")
+
+        if runtime.offload.cpu_offload_gb > 0 or runtime.offload.offload_group_size > 0:
+            unsupported.append("weight offloading")
+
+        quant_method = getattr(self.experts, "quant_method", None)
+        if not isinstance(
+            quant_method, Fp8MoEMethod
+        ) or not quant_method._supports_blockwise_fp8_tail(self.experts):
+            unsupported.append("non-Triton MoE runner")
+
+        scales_are_ue8m0 = any(
+            getattr(getattr(self.experts, name, None), "format_ue8m0", False)
+            for name in ("w13_weight_scale_inv", "w2_weight_scale_inv")
+        )
+        will_use_ue8m0 = (
+            deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled()
+        )
+        if scales_are_ue8m0 or will_use_ue8m0:
+            unsupported.append("UE8M0 scales")
+
+        if unsupported:
+            raise NotImplementedError(
+                "Bailing serialized blockwise FP8 TP requantization does not "
+                f"support layer {self.layer_id} with: {', '.join(unsupported)}."
+            )
+
+    def cache_serialized_fp8_scale_for_tp_requant(
+        self,
+        loaded_scale: torch.Tensor,
+        shard_id: str,
+        global_expert_id: int,
+    ) -> bool:
+        """Cache a global checkpoint scale instead of TP-slicing it directly."""
+        if not self._requires_serialized_fp8_tp_requant():
+            return False
+        if shard_id not in {"w1", "w2", "w3"}:
+            return False
+        if loaded_scale.ndim != 2:
+            raise ValueError(
+                "Bailing serialized blockwise FP8 expert scales must be 2D, "
+                f"but got shape {tuple(loaded_scale.shape)} for {shard_id}."
+            )
+
+        local_expert_id = self.experts._map_global_expert_id_to_local_expert_id(
+            global_expert_id
+        )
+        if local_expert_id == -1:
+            return True
+
+        if not hasattr(self, "_serialized_fp8_tp_scale_cache"):
+            self._serialized_fp8_tp_scale_cache: Dict[str, torch.Tensor] = {}
+            self._serialized_fp8_tp_scale_loaded: Dict[str, Set[int]] = {
+                "w1": set(),
+                "w2": set(),
+                "w3": set(),
+            }
+
+        scale_cache = self._serialized_fp8_tp_scale_cache.get(shard_id)
+        expected_shape = (self.experts.num_local_experts, *loaded_scale.shape)
+        if scale_cache is None:
+            scale_cache = torch.empty(
+                expected_shape,
+                dtype=loaded_scale.dtype,
+                device=self.experts.w13_weight.device,
+            )
+            self._serialized_fp8_tp_scale_cache[shard_id] = scale_cache
+        elif tuple(scale_cache.shape) != expected_shape:
+            raise ValueError(
+                "Inconsistent Bailing serialized blockwise FP8 scale shapes for "
+                f"{shard_id}: expected {tuple(scale_cache.shape[1:])}, got "
+                f"{tuple(loaded_scale.shape)}."
+            )
+
+        scale_cache[local_expert_id].copy_(
+            loaded_scale.to(device=scale_cache.device, dtype=scale_cache.dtype)
+        )
+        self._serialized_fp8_tp_scale_loaded[shard_id].add(local_expert_id)
+        return True
+
+    @staticmethod
+    def _dequantize_serialized_fp8_tp_shard(
+        quantized_weight: torch.Tensor,
+        checkpoint_scale: torch.Tensor,
+        block_size: Tuple[int, int],
+        row_offset: int = 0,
+        column_offset: int = 0,
+    ) -> torch.Tensor:
+        """Dequantize a local TP shard using checkpoint-global block indices."""
+        block_n, block_k = block_size
+        rows, columns = quantized_weight.shape
+        last_scale_row = (row_offset + rows - 1) // block_n
+        last_scale_column = (column_offset + columns - 1) // block_k
+        if (
+            last_scale_row >= checkpoint_scale.shape[0]
+            or last_scale_column >= checkpoint_scale.shape[1]
+        ):
+            raise ValueError(
+                "Bailing serialized blockwise FP8 TP shard exceeds its checkpoint "
+                f"scale: weight={tuple(quantized_weight.shape)}, "
+                f"scale={tuple(checkpoint_scale.shape)}, offsets="
+                f"({row_offset}, {column_offset}), block_size={block_size}."
+            )
+
+        scale_rows = (
+            torch.arange(rows, device=quantized_weight.device) + row_offset
+        ) // block_n
+        scale_columns = (
+            torch.arange(columns, device=quantized_weight.device) + column_offset
+        ) // block_k
+        element_scale = checkpoint_scale.index_select(0, scale_rows).index_select(
+            1, scale_columns
+        )
+        return (quantized_weight.float() * element_scale.float()).to(torch.bfloat16)
+
+    def requantize_serialized_fp8_tp_weights(self) -> bool:
+        """Convert serialized global blocks into blocks local to this TP rank."""
+        if not self._requires_serialized_fp8_tp_requant() or not hasattr(
+            self, "_serialized_fp8_tp_scale_cache"
+        ):
+            return False
+
+        expected_experts = set(range(self.experts.num_local_experts))
+        missing = {
+            shard_id: sorted(
+                expected_experts
+                - self._serialized_fp8_tp_scale_loaded.get(shard_id, set())
+            )
+            for shard_id in ("w1", "w2", "w3")
+        }
+        missing = {key: value for key, value in missing.items() if value}
+        if missing:
+            raise ValueError(
+                "Missing serialized blockwise FP8 scales required for Bailing TP "
+                f"requantization in layer {self.layer_id}: {missing}."
+            )
+
+        block_n, block_k = self.quant_config.weight_block_size
+        if block_n != block_k:
+            raise ValueError(
+                "Bailing serialized FP8 TP requantization currently requires square "
+                f"blocks, but got {self.quant_config.weight_block_size}."
+            )
+
+        local_intermediate_size = self.intermediate_size // self.moe_tp_size
+        if self.experts.intermediate_size_per_partition != local_intermediate_size:
+            raise ValueError(
+                "Bailing serialized FP8 TP requantization does not support a padded "
+                "MoE intermediate dimension: "
+                f"expected {local_intermediate_size}, got "
+                f"{self.experts.intermediate_size_per_partition}."
+            )
+
+        w13_weight = self.experts.w13_weight.data
+        w2_weight = self.experts.w2_weight.data
+        expected_w13_shape = (
+            self.experts.num_local_experts,
+            2 * local_intermediate_size,
+            self.hidden_size,
+        )
+        expected_w2_shape = (
+            self.experts.num_local_experts,
+            self.hidden_size,
+            local_intermediate_size,
+        )
+        if (
+            tuple(w13_weight.shape) != expected_w13_shape
+            or tuple(w2_weight.shape) != expected_w2_shape
+        ):
+            raise ValueError(
+                "Unexpected Bailing MoE weight layout for serialized FP8 TP "
+                f"requantization: w13={tuple(w13_weight.shape)}, "
+                f"w2={tuple(w2_weight.shape)}, expected w13={expected_w13_shape}, "
+                f"w2={expected_w2_shape}."
+            )
+
+        new_w13_scale = torch.empty(
+            self.experts.num_local_experts,
+            (2 * local_intermediate_size + block_n - 1) // block_n,
+            (self.hidden_size + block_k - 1) // block_k,
+            dtype=torch.float32,
+            device=w13_weight.device,
+        )
+        new_w2_scale = torch.empty(
+            self.experts.num_local_experts,
+            (self.hidden_size + block_n - 1) // block_n,
+            (local_intermediate_size + block_k - 1) // block_k,
+            dtype=torch.float32,
+            device=w2_weight.device,
+        )
+
+        tp_offset = self.moe_tp_rank * local_intermediate_size
+        switch_w13 = getattr(
+            self.experts.quant_method, "load_up_proj_weight_first", False
+        )
+        first_shard, second_shard = ("w3", "w1") if switch_w13 else ("w1", "w3")
+        scale_cache = self._serialized_fp8_tp_scale_cache
+
+        for expert_id in range(self.experts.num_local_experts):
+            first_weight = self._dequantize_serialized_fp8_tp_shard(
+                w13_weight[expert_id, :local_intermediate_size],
+                scale_cache[first_shard][expert_id],
+                (block_n, block_k),
+                row_offset=tp_offset,
+            )
+            second_weight = self._dequantize_serialized_fp8_tp_shard(
+                w13_weight[expert_id, local_intermediate_size:],
+                scale_cache[second_shard][expert_id],
+                (block_n, block_k),
+                row_offset=tp_offset,
+            )
+            requant_w13, requant_w13_scale = block_quant_fp8(
+                torch.cat((first_weight, second_weight), dim=0),
+                (block_n, block_k),
+            )
+
+            local_w2 = self._dequantize_serialized_fp8_tp_shard(
+                w2_weight[expert_id],
+                scale_cache["w2"][expert_id],
+                (block_n, block_k),
+                column_offset=tp_offset,
+            )
+            requant_w2, requant_w2_scale = block_quant_fp8(local_w2, (block_n, block_k))
+
+            w13_weight[expert_id].copy_(requant_w13)
+            w2_weight[expert_id].copy_(requant_w2)
+            new_w13_scale[expert_id].copy_(requant_w13_scale)
+            new_w2_scale[expert_id].copy_(requant_w2_scale)
+
+        # Preserve the original Parameter objects and their weight-loader attrs.
+        self.experts.w13_weight_scale_inv.data = new_w13_scale
+        self.experts.w2_weight_scale_inv.data = new_w2_scale
+        self.experts.w13_weight_scale_inv.format_ue8m0 = False
+        self.experts.w2_weight_scale_inv.format_ue8m0 = False
+        del self._serialized_fp8_tp_scale_cache
+        del self._serialized_fp8_tp_scale_loaded
+        return True
 
     def forward(
         self,
@@ -1024,6 +1857,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
             )
         elif config.attention_type == 1:  # softmax layer
             if self.use_mla:
+                rope_theta, rope_scaling = resolve_bailing_mla_rope(config)
                 self.attention = DsV3MLA(
                     config=config,
                     hidden_size=config.hidden_size,
@@ -1035,8 +1869,8 @@ class BailingMoELinearDecoderLayer(nn.Module):
                         config.q_lora_rank if hasattr(config, "q_lora_rank") else None
                     ),
                     kv_lora_rank=config.kv_lora_rank,
-                    rope_theta=config.rope_parameters.get("rope_theta", 600000),
-                    rope_scaling=config.rope_parameters,
+                    rope_theta=rope_theta,
+                    rope_scaling=rope_scaling,
                     max_position_embeddings=config.max_position_embeddings,
                     quant_config=quant_config,
                     layer_id=layer_id,
@@ -1047,6 +1881,8 @@ class BailingMoELinearDecoderLayer(nn.Module):
                         getattr(config, "use_mla_nope", False)
                         or config.qk_rope_head_dim == 0
                     ),
+                    quantize_output_gate=is_nextn
+                    and getattr(config, "is_vl_nextn", False),
                 )
             else:
                 self.attention = BailingMoEAttention(
@@ -1083,6 +1919,11 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     layer_id=self.layer_id,
                     prefix=prefix,
                     alt_stream=alt_stream,
+                    # The MTP layer is built with layer_id 0; its limits live at
+                    # its checkpoint index, after the target decoder layers.
+                    swiglu_limit_layer_id=(
+                        config.num_hidden_layers if is_nextn else self.layer_id
+                    ),
                 )
             else:
                 self.mlp = BailingMLP(
@@ -1129,18 +1970,20 @@ class BailingMoELinearDecoderLayer(nn.Module):
             ),
         )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
-        capture_output=None,
+        captured_last_layer_outputs: Optional[AuxHiddenStateList] = None,
         **kwargs,
     ) -> torch.Tensor:
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture_gathered=captured_last_layer_outputs,
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -1273,6 +2116,10 @@ class BailingMoELinearModel(nn.Module):
         self.capture_aux_hidden_states = False
         return
 
+    @property
+    def supports_hybrid_prefill_graph(self) -> bool:
+        return True
+
     def forward(
         self,
         input_ids: Optional[torch.Tensor],
@@ -1330,7 +2177,9 @@ class BailingMoELinearModel(nn.Module):
                     positions=positions,
                     forward_batch=forward_batch,
                     zero_allocator=zero_allocator,
-                    capture_output=capture_output
+                    # Capture on attention input rows: DeepEP may leave the
+                    # previous FFN output scattered over attention TP.
+                    captured_last_layer_outputs=dspark_aux_hidden_states
                     if capture_aux
                     and i > self.start_layer
                     and (i - 1 in self.layers_to_capture)
@@ -1350,12 +2199,48 @@ class BailingMoELinearModel(nn.Module):
                     if capture_aux and self.end_layer - 1 in self.layers_to_capture
                     else None,
                 )
-            if capture_aux and len(dspark_aux_hidden_states) > 0:
+            if (
+                capture_aux
+                and hidden_states.shape[0] > 0
+                and len(dspark_aux_hidden_states) > 0
+            ):
                 return hidden_states, dspark_aux_hidden_states
             return hidden_states
 
 
 class BailingMoeV3ForCausalLM(nn.Module):
+    def prepare_context_parallel_metadata_for_dcp(
+        self,
+        seq_lens,
+        extend_prefix_lens,
+        extend_prefix_lens_cpu,
+        extend_seq_lens,
+        req_pool_indices,
+        req_to_token,
+        seq_lens_sum,
+        kv_buffer_shape,
+        kv_cache_dtype,
+        kv_cache_device,
+        create_chunked_prefix_cache_kv_indices_fn,
+    ):
+        backend = get_attn_backend()
+        backend = getattr(backend, "full_attn_backend", backend)
+        backend = getattr(backend, "prefill_backend", backend)
+        return prepare_decode_context_parallel_metadata(
+            seq_lens=seq_lens,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_seq_lens=extend_seq_lens,
+            req_pool_indices=req_pool_indices,
+            req_to_token=req_to_token,
+            seq_lens_sum=seq_lens_sum,
+            kv_buffer_shape=kv_buffer_shape,
+            kv_cache_dtype=kv_cache_dtype,
+            kv_cache_device=kv_cache_device,
+            create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
+            allocate_kv_buffer=getattr(backend, "fa_impl_ver", None) != 3,
+        )
+
     def __init__(
         self,
         *,
@@ -1407,6 +2292,42 @@ class BailingMoeV3ForCausalLM(nn.Module):
     @property
     def end_layer(self):
         return self.model.end_layer
+
+    @classmethod
+    def _supports_fused_fp8_blockwise_tail(cls, quant_config) -> bool:
+        """Strict Bailing-only admission for native Triton MoE K tails."""
+        if (
+            quant_config is None
+            or quant_config.get_name() != "fp8"
+            or getattr(quant_config, "use_mxfp8", False)
+            or tuple(getattr(quant_config, "weight_block_size", ()) or ()) != (128, 128)
+            or not getattr(quant_config, "is_checkpoint_fp8_serialized", False)
+            or not _is_cuda
+            or _is_hip
+        ):
+            return False
+
+        parallel = get_parallel()
+        runtime = get_exec()
+        if not (
+            parallel.moe_ep_size == 1
+            and parallel.moe_dp_size == 1
+            and parallel.moe_tp_size == parallel.tp_size
+            and parallel.moe_tp_rank == parallel.tp_rank
+            and get_moe_a2a_backend().is_none()
+            and not runtime.moe.enable_eplb
+            and runtime.moe.ep_num_redundant_experts == 0
+            and runtime.moe.init_expert_location == "trivial"
+            and runtime.offload.cpu_offload_gb == 0
+            and runtime.offload.offload_group_size <= 0
+        ):
+            return False
+
+        moe_runner_backend = get_moe_runner_backend()
+        return moe_runner_backend.is_triton() or (
+            moe_runner_backend.is_auto()
+            and not Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled()
+        )
 
     @classmethod
     def shared_experts_fusion_disable_reason(
@@ -1486,7 +2407,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 if (
                     intermediate_size_per_partition % block_n != 0
                     or intermediate_size_per_partition % block_k != 0
-                ):
+                ) and not cls._supports_fused_fp8_blockwise_tail(quant_config):
                     return (
                         "FP8 blockwise quantization requires "
                         f"intermediate_size_per_partition ({intermediate_size_per_partition}) "
@@ -1496,6 +2417,10 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         "--disable-shared-experts-fusion to use padding solution instead."
                     )
         return None
+
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        return BailingMoE.layers_with_differing_swiglu_limits(hf_config)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
@@ -1764,6 +2689,14 @@ class BailingMoeV3ForCausalLM(nn.Module):
         assert param.size() == loaded_weight.size()
         param.data.copy_(loaded_weight)
 
+    def _resolve_shared_expert_weight_name(self, weight_name: str) -> str:
+        layer = self.get_submodule(weight_name.split(".mlp.", 1)[0])
+        if isinstance(layer, PPMissingLayer) or layer.mlp.num_fused_shared_experts == 0:
+            return weight_name
+        return weight_name.replace(
+            "mlp.shared_experts", f"mlp.experts.{self.config.num_experts}"
+        )
+
     @classmethod
     def get_model_config_for_expert_location(cls, config):
         num_groups = getattr(config, "n_group", 0)
@@ -1862,13 +2795,32 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 layer_idx = 0
 
             if self.num_fused_shared_experts > 0 and "mlp.shared_experts" in name:
-                name = name.replace(
-                    "mlp.shared_experts",
-                    f"mlp.experts.{self.config.num_experts}",
-                )
+                name = self._resolve_shared_expert_weight_name(name)
 
             weight_names.append(name)
 
+            if "mlp.shared_experts" in name and name.endswith("weight_scale_inv"):
+                projection = next(
+                    (
+                        projection
+                        for projection in ("gate_proj", "up_proj", "down_proj")
+                        if f".{projection}." in name
+                    ),
+                    None,
+                )
+                shared_layer = self.get_submodule(name.split(".mlp.", 1)[0])
+                shared_mlp = getattr(
+                    getattr(shared_layer, "mlp", None), "shared_experts", None
+                )
+                if (
+                    projection is not None
+                    and isinstance(shared_mlp, BailingMLP)
+                    and shared_mlp.cache_serialized_fp8_scale_for_tp_requant(
+                        loaded_weight, projection
+                    )
+                ):
+                    loaded_params.add(name)
+                    continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
@@ -1924,6 +2876,16 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         continue
                     if is_pp_missing_parameter(name, self):
                         continue
+                    if name.endswith("weight_scale_inv"):
+                        moe_module = self.get_submodule(name.rsplit(".experts.", 1)[0])
+                        if isinstance(
+                            moe_module, BailingMoE
+                        ) and moe_module.cache_serialized_fp8_scale_for_tp_requant(
+                            loaded_weight,
+                            shard_id,
+                            expert_id,
+                        ):
+                            break
                     param = params_dict[name]
                     weight_loader = param.weight_loader
                     weight_loader(
@@ -2011,6 +2973,26 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         )
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        # DefaultModelLoader invokes each quant method immediately after this
+        # method returns, so rebuild TP-local blocks before generic post-load
+        # quantization can transform the scale layout.
+        requantized_moe_layers = sum(
+            module.requantize_serialized_fp8_tp_weights()
+            for module in self.modules()
+            if isinstance(module, BailingMoE)
+        )
+        requantized_shared_mlps = sum(
+            module.requantize_serialized_fp8_tp_weights()
+            for module in self.modules()
+            if isinstance(module, BailingMLP)
+        )
+        if requantized_moe_layers or requantized_shared_mlps:
+            log_info_on_rank0(
+                logger,
+                "Requantized serialized blockwise FP8 TP weights in "
+                f"{requantized_moe_layers} Bailing MoE layer(s) and "
+                f"{requantized_shared_mlps} standalone shared MLP(s).",
+            )
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         return loaded_params

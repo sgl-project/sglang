@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.cp_tp_group_sharing_hook import (
     resolve_cp_tp_group_sharing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    ep_offset_joiner_of,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -145,6 +146,26 @@ def handle_context_parallelism(server_args: Any):
             "Aiter allreduce fusion is not supported with context parallelism"
         )
 
+    # Must run here: the DP and CP widths are final only after DWDP and the
+    # model's prefill-CP overrides.
+    if cfg.dcp_size > 1:
+        attn_tp_size = derive_attn_tp_size(
+            tp_size=cfg.tp_size,
+            attn_cp_size=view.attn_cp_size,
+            attn_dp_size=view.attn_dp_size,
+        )
+        # DCP groups are contiguous dcp_size chunks of the TP group, so one
+        # that does not divide attention TP spans ranks holding other tokens.
+        if attn_tp_size % cfg.dcp_size != 0:
+            raise ValueError(
+                "Decode context parallelism must nest inside one attention-TP "
+                "group: the attention TP size must be evenly divisible by "
+                "--dcp-size / --decode-context-parallel-size, but got "
+                f"attn_tp_size={attn_tp_size} and dcp_size={cfg.dcp_size} "
+                f"(tp_size={cfg.tp_size}, attn_dp_size={view.attn_dp_size}, "
+                f"attn_cp_size={view.attn_cp_size})."
+            )
+
     if cfg.moe_dp_size > 1:
         # The tp_size is the world size, not the real tensor parallel size
         assert cfg.tp_size % cfg.moe_dp_size == 0, (
@@ -227,6 +248,33 @@ def handle_shared_experts_tp(server_args: Any):
             "--shared-experts-tp-size requires an expert-parallel all-to-all "
             "backend (deepep, megamoe, mooncake, ascend_fuseep or mori)."
         )
+
+
+def handle_lm_head_vp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.lm_head_vp_size
+    if size == 1:
+        return
+    if size < 1 or cfg.tp_size % size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must be a positive number that divides "
+            f"the TP size ({cfg.tp_size})."
+        )
+    # GPUs serving one attention DP replica.
+    replica_size = cfg.tp_size // cfg.attn_dp_size
+    if replica_size % size != 0 and size % replica_size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of "
+            f"TP size / attention DP size ({replica_size})."
+        )
+    # TODO(kpham-sgl): Extend VP to other architectures by picking the group in ParallelLMHead.
+    model_arch = (
+        None
+        if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+        else model_config_of(server_args).hf_config.architectures[0]
+    )
+    if model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")
 
 
 _KDA_DWDP_LOAD_FORMATS_REFUSED = (
@@ -606,6 +654,32 @@ def handle_elastic_ep(server_args: Any):
                 "_handle_elastic_ep",
                 mooncake_ib_device=validate_ib_devices(cfg.mooncake_ib_device),
             )
+            # A fault-tolerance-only deployment (no --max-ep-size) never retires a rank.
+            scalable = cfg.max_ep_size is not None
+            # Raw-NCCL fast paths that bypass active_ranks.
+            for name, enabled in (
+                (
+                    "SGLANG_SYNC_TOKEN_IDS_ACROSS_TP",
+                    envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP.get(),
+                ),
+                ("--enable-symm-mem", cfg.enable_symm_mem),
+            ):
+                if not enabled:
+                    continue
+                message = f"{name} + mooncake bypasses active_ranks."
+                if scalable:
+                    raise ValueError(message)
+                logger.warning(
+                    "[Elastic EP] %s Tolerated: --max-ep-size is unset, "
+                    "so this deployment does not change width.",
+                    message,
+                )
+            # Hooks must not write env vars; see _use_message_queue_broadcaster.
+            if scalable and envs.SGLANG_USE_MESSAGE_QUEUE_BROADCASTER.get():
+                logger.warning(
+                    "[Elastic EP] mooncake: the shm message-queue broadcaster is "
+                    "bypassed for the TP-family groups while --max-ep-size is set."
+                )
     if cfg.ep_join_mode is not None:
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-join-mode requires --elastic-ep-backend to be set."
@@ -621,9 +695,9 @@ def handle_elastic_ep(server_args: Any):
                 "effective EP size."
             )
     if cfg.ep_join_rank_offset != 0:
-        assert cfg.ep_join_mode == "scale", (
+        assert cfg.ep_join_mode in ("scale", "recover"), (
             "--elastic-ep-join-rank-offset is only valid with "
-            "--elastic-ep-join-mode scale."
+            "--elastic-ep-join-mode scale or recover."
         )
         assert cfg.ep_join_rank_offset >= 0, "elastic EP join rank offset must be >= 0."
     if cfg.max_ep_size is not None:
@@ -631,6 +705,22 @@ def handle_elastic_ep(server_args: Any):
             "--max-ep-size requires --elastic-ep-backend to be set."
         )
         assert cfg.max_ep_size > 0, "--max-ep-size must be a positive integer."
+    if cfg.elastic_ep_reuse_cuda_graph:
+        assert cfg.elastic_ep_backend is not None, (
+            "--elastic-ep-reuse-cuda-graph requires --elastic-ep-backend to be set."
+        )
+        # Only NIXL takes a dispatch width wider than the live cohort.
+        assert cfg.moe_a2a_backend == "nixl", (
+            "--elastic-ep-reuse-cuda-graph requires --moe-a2a-backend nixl "
+            f"(got {cfg.moe_a2a_backend})."
+        )
+        # A shrink rebuilds the LPLB solvers, and a kept graph replays the old ones.
+        assert cfg.ep_dispatch_algorithm != "lp", (
+            "--elastic-ep-reuse-cuda-graph does not support --ep-dispatch-algorithm lp."
+        )
+        assert cfg.speculative_algorithm is None, (
+            "--elastic-ep-reuse-cuda-graph does not support speculative decoding."
+        )
 
     scaling_active = (
         cfg.elastic_ep_backend is not None
@@ -641,6 +731,12 @@ def handle_elastic_ep(server_args: Any):
         assert scaling_active, (
             "--elastic-ep-initial-size is only valid for an Elastic EP "
             "deployment with --max-ep-size larger than its local TP size."
+        )
+    if ep_offset_joiner_of(cfg):
+        # A valid joiner always satisfies this; without it the checks below are skipped.
+        assert scaling_active, (
+            "An Elastic EP joiner requires --elastic-ep-backend and "
+            "--max-ep-size larger than its local TP size."
         )
     if scaling_active:
         resolved = resolved_view(server_args)
@@ -719,6 +815,14 @@ def handle_elastic_ep(server_args: Any):
                     "A single-rank Elastic EP joining group requires "
                     "--moe-dense-tp-size 1."
                 )
+        elif ep_offset_joiner_of(cfg):
+            # Recover-into-retired-slot: slot must lie inside launch cohort.
+            cohort = cfg.elastic_ep_initial_size
+            target = cfg.ep_join_rank_offset + cfg.tp_size
+            assert cohort is not None, "recover needs --elastic-ep-initial-size"
+            assert target <= cohort, f"joiner target {target} > cohort {cohort}"
+            if cfg.tp_size == 1:
+                assert cfg.moe_dense_tp_size == 1, "needs --moe-dense-tp-size 1"
         else:
             if cfg.elastic_ep_initial_size is None:
                 declare_resolution(
@@ -749,6 +853,11 @@ def handle_elastic_ep(server_args: Any):
             "Elastic EP scale-up requires --dcp-size to divide the fixed "
             "attention TP width "
             f"(got dcp_size={cfg.dcp_size}, attn_tp_size={attn_tp_size})."
+        )
+        # Only the base event loops tick the scale FSM; others drop scales silently.
+        assert cfg.disaggregation_mode == "null", (
+            "Elastic EP does not support disaggregation "
+            f"(got disaggregation_mode={cfg.disaggregation_mode})."
         )
 
         decode_backend = cfg.cuda_graph_config.decode.backend
@@ -857,7 +966,7 @@ def handle_eplb_and_dispatch(server_args: Any):
             "--ep-dispatch-algorithm dynamic with --moe-a2a-backend none."
         )
 
-    if cfg.enable_eplb and cfg.ep_join_mode != "scale":
+    if cfg.enable_eplb and not ep_offset_joiner_of(cfg):
         assert resolved_view(server_args).ep_size > 1
 
 

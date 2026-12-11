@@ -249,4 +249,6 @@ class WhisperProcessor(BaseMultimodalProcessor):
                     modality=Modality.AUDIO,
                 )
             ],
+            # The decoder cross-attends to an encoder prefix outside the prompt.
+            has_causal_image_positions=False,
         )

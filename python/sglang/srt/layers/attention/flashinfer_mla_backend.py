@@ -233,12 +233,17 @@ class FlashInferMLAAttnBackend(AttentionBackend):
     # graphs key their wrappers by token tier (_verify_graph_key).
     supports_ragged_verify_graph: bool = True
 
+    # Set by the trtllm/flashmla/cutedsl multi-step drafts; this class's own one
+    # leaves it None, since it passes each step lengths that hold its drafts.
+    speculative_step_id: Optional[int] = None
+
     def __init__(
         self,
         model_runner: ModelRunner,
         skip_prefill: bool = False,
         kv_indptr_buf: Optional[torch.Tensor] = None,
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
+        speculative_step_id: Optional[int] = None,
     ):
         super().__init__()
 
@@ -247,9 +252,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.skip_prefill = skip_prefill
         # The paged MLA wrappers fix the mask when they plan a batch.
         self.causal = _planned_causal(model_runner.model)
+        self.speculative_step_id = speculative_step_id
         # Pool refs — captured at construction so they survive deletion of the
         # corresponding ForwardBatch fields.
         self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self.enable_chunk_kv = (
@@ -443,6 +450,14 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 ragged_verify_layout=ragged_layout,
             )
 
+    def _draft_step_tokens(self, forward_mode: ForwardMode) -> int:
+        """Tokens a draft step's decode reads past the committed prefix: the
+        earlier steps' drafts and its own, which `draft_forward` writes but
+        keeps out of `seq_lens`."""
+        if self.speculative_step_id is None or not forward_mode.is_decode_or_idle():
+            return 0
+        return self.speculative_step_id + 1
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if forward_batch.forward_mode.is_decode_or_idle():
             self.indices_updater_decode.update(
@@ -535,7 +550,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
-                (max_bs * self.req_to_token_pool.row_width,),
+                (max_bs * self.max_kv_len,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -1263,7 +1278,7 @@ class FlashInferMLAMultiStepDraftBackend:
         self.forward_metadata = None
 
         # Cached variables for generate_draft_decode_kv_indices
-        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.attn_backends[0].max_kv_len
         self.page_size = get_schedule().page_size
         self.runner_ids = model_runner.runner_ids
 
@@ -1354,7 +1369,7 @@ class FlashInferMLAMultiStepDraftBackend:
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         kv_indices_width = draft_kv_indices_buffer_width(
-            forward_batch.batch_size, self.topk, self.req_to_token_pool.row_width
+            forward_batch.batch_size, self.topk, self.max_kv_len
         )
         kv_indices = torch.zeros(
             (self.speculative_num_steps, kv_indices_width),
@@ -1377,7 +1392,7 @@ class FlashInferMLAMultiStepDraftBackend:
         # Row holds topk per-branch sequences (generate_draft_decode_kv_indices), so
         # it needs the topk factor, matching the eager init_forward_metadata.
         kv_indices_width = draft_kv_indices_buffer_width(
-            max_bs, self.topk, self.req_to_token_pool.row_width
+            max_bs, self.topk, self.max_kv_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
             (self.speculative_num_steps, kv_indices_width),
@@ -1406,11 +1421,15 @@ class FlashInferMLAMultiStepDraftBackend:
         def call_fn(i, _forward_batch):
             # Each draft step reads the prefix plus its own proposed tokens.
             # Keep the replay planner's host lengths in the same token domain.
-            inner_fb.seq_lens = forward_batch.seq_lens + i + 1
-            inner_fb.seq_lens_sum = (
-                forward_batch.seq_lens_sum + forward_batch.batch_size * (i + 1)
+            # A step backend given its id adds them itself.
+            step_tokens = (
+                0 if self.attn_backends[i].speculative_step_id is not None else i + 1
             )
-            inner_fb.seq_lens_cpu = forward_batch.seq_lens_cpu + i + 1
+            inner_fb.seq_lens = forward_batch.seq_lens + step_tokens
+            inner_fb.seq_lens_sum = (
+                forward_batch.seq_lens_sum + forward_batch.batch_size * step_tokens
+            )
+            inner_fb.seq_lens_cpu = forward_batch.seq_lens_cpu + step_tokens
             self.attn_backends[i].init_forward_metadata_out_graph(
                 inner_fb, in_capture=in_capture
             )

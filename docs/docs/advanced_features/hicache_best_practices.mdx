@@ -31,6 +31,22 @@ Notes:
 - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
 - Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
 
+## HiCache on Ascend NPU
+
+When you enable HiCache on Ascend NPU, platform initialization selects `kernel_ascend` for I/O and resolves the host-memory layout by model. The generic CLI defaults are `kernel` for `--hicache-io-backend` and `page_first` for `--hicache-mem-layout`.
+
+| Model | Layout when you omit `--hicache-mem-layout` | Layout when you specify `--hicache-mem-layout` |
+| --- | --- | --- |
+| DeepSeek-V4 | `page_first` | Keeps `layer_first`. All other values resolve to `page_first`. |
+| Other models using the MLA backend | `page_first_kv_split` | `layer_first` and `layer_first_kv_split` resolve to `layer_first_kv_split`. All other values resolve to `page_first_kv_split`. |
+| Other models | `page_first_direct` | All values resolve to `page_first_direct`. |
+
+### Storage and Mamba state caching
+
+The layout and storage backend combinations depend on the model and the features enabled. Leave `--hicache-storage-backend` unset for local L2 caching. For L3, see the configuration for the [local file backend](#deployment-with-local-filesystem-backends), [Mooncake Store](#deployment-with-mooncake), or [Ascend MemCache](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/npu_memcache/README.md).
+
+For Mamba state caching, SGLang includes an [NPU L2 test for Kimi-K3](https://github.com/sgl-project/sglang/blob/main/test/manual/hicache/test_npu_kimi_k3_hicache.py) and an [A3 file-backed L3 test for Qwen3.5-0.8B](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/basic_function/HiCache/test_npu_hicache_mamba.py).
+
 ## Key Configurations with Storage Backends Enabled
 
 ### Host Pool Sizing
@@ -58,8 +74,9 @@ Guidelines:
 # Layer-first
 --hicache-mem-layout layer_first
 ```
-**Layout Compatibility:**
-- `page_first`: Only compatible with `kernel` I/O backend, automatically switches to `layer_first` with `direct` backend
+**Layout compatibility for the `kernel` and `direct` I/O backends**
+
+- `page_first`: Only compatible with `kernel` I/O backend, automatically switches to `page_first_direct` with `direct` backend
 - `page_first_direct`: Specifically designed for `direct` I/O backend with optimized memory organization
 
 ### Heterogeneous TP Support (GQA/MHA models)
@@ -79,6 +96,40 @@ Guidelines:
 - For MHA models with Mooncake and `page_head` layout, HiCache will split head shards based on `tp_lcm_size` to make keys reusable across heterogeneous TP deployments.
 - If all clusters use the same TP size, this option is not needed.
 
+### KV cache sharding with File storage
+
+Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Both the default Rust radix tree and the Python radix tree support this setup. Replace `SHARED_HICACHE_PATH` with a directory accessible to every shard rank.
+
+```bash Command
+--enable-kv-cache-sharding \
+--enable-hierarchical-cache \
+--hicache-host-memory-mode cache \
+--hicache-storage-backend file \
+--hicache-storage-key-scheme unified \
+--hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH"}'
+```
+
+KV-sharded File storage requires the `unified` key scheme, which selects the `page_unified` host layout and kernel I/O. Leave `max_size` and `min_free_space` disabled in both the extra config and environment on every worker sharing these files.
+
+Unified keys identify layer and head chunks by their position in the model, so a page's new owner can read the same files. Sharded and unsharded workers using unified keys can share those files when their model identity, page size, KV dtype, and layer and head chunk boundaries match.
+
+### KV cache sharding with Mooncake
+
+Use Mooncake with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Both the default Rust radix tree and the Python radix tree support this setup. Follow the service setup in [Deployment with Mooncake](#deployment-with-mooncake) and use these flags on the prefill worker.
+
+```bash Command
+--enable-kv-cache-sharding \
+--enable-hierarchical-cache \
+--hicache-host-memory-mode cache \
+--hicache-io-backend kernel \
+--hicache-storage-backend mooncake \
+--hicache-storage-key-scheme unified
+```
+
+The unified key scheme selects the `page_unified` host layout. Each rank reads and writes only the pages it owns. Keys identify layer and head chunks by their position in the model, so a new owner can read the same objects. Sharded and unsharded Mooncake workers using unified keys can share objects when the model identity, page size, KV dtype, and layer and head chunk boundaries match.
+
+Runtime attachment requires the `page_unified` layout, the `unified` key scheme, `cache` host memory mode, and a single KV host pool. Omit `tp_lcm_size`. Use the unified layer and head partition options when you need to configure chunk boundaries.
+
 ### Prefetch Policies
 
 ```bash Command
@@ -89,6 +140,34 @@ Guidelines:
 # Timeout: Balance between completion and best-effort
 --hicache-storage-prefetch-policy timeout
 ```
+
+### Host Buffer Mode (`buffer_only`)
+
+```bash Command
+# Host memory is only a staging buffer between the GPU and the storage backend
+--hicache-host-memory-mode buffer_only
+--hicache-storage-backend mooncake     # required in buffer_only mode
+```
+
+With the default `--hicache-host-memory-mode cache`, the host pool is a persistent L2 tier.
+With `buffer_only`, it only stages pages moving between the GPU and L3, so it can be much smaller (the default `--hicache-ratio` is 1.2 instead of 2.0).
+Every reuse that misses the GPU pool is then served from L3.
+
+**Anchor lock.** When an L3 hit is staged, the device prefix it extends (its anchor) is pinned from I/O commit until the request consumes the hit, so eviction cannot discard the anchor and waste the fetch.
+`SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP` (default `0.5`) bounds the tokens these pins may hold on each rank:
+
+```text
+anchor_lock_cap_tokens = max(0, min(CAP * device_pool_tokens, device_pool_tokens - context_length))
+```
+
+- The startup log prints `BufferModePipeline anchor_lock_cap_tokens=N`. If it prints `anchor_lock_cap_tokens=0`, `--context-length` is as large as the device pool and no prefetch is pinned.
+- When a new pin would exceed the cap, the prefetch waits if its anchor alone fits under the cap, or launches unpinned if it does not. Both cases log `HiCache anchor-lock cap reached ... parking` or `... launching unlocked`.
+- `0` disables pinning.
+
+Tuning:
+
+- Pinned anchors are not evictable. With long contexts (hundreds of thousands of tokens) and high concurrency, the pins plus running chunked prefills can leave nothing evictable, and the scheduler fails with `Prefill out of memory` while every radix node is locked (`full_evictable_size_=0`, see [#45989](https://github.com/sgl-project/sglang/issues/45989)). Lowering the cap, for example to `0.2`, reduces how often this happens.
+- A lower cap means more prefetches wait or launch unpinned. If `anchor-lock cap reached` warnings become frequent, the cap is too low for the workload.
 
 ### Integration with PD Disaggregation
 
@@ -227,6 +306,20 @@ python3 -m sglang.launch_server \
   --hicache-write-policy write_through \
   --hicache-storage-prefetch-policy timeout
 ```
+
+#### Lending engine HBM to the pool
+
+An engine can also lend the HBM it does not need for its own KV pool to Mooncake, so the prefix cache is pooled across engines. Set the same variable on every engine, prefill or decode:
+
+```bash Command
+export MOONCAKE_HBM_SEGMENT_SIZE=auto   # or bytes, "<n>gb", "<n>mb"
+```
+
+- An engine with a Mooncake storage backend (HiCache or the direct linker) mounts the lent HBM on its backend client; the backend config needs no extra key. An optional `hbm_segment_size` in that config overrides the variable for that engine.
+- An engine without one, such as a PD decode worker, mounts it through a client of its own, which reads the pool from `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and `MOONCAKE_DEVICE`.
+- `auto` lends the free memory beyond `total * (1 - mem_fraction_static)` after startup. Bound the engine's own KV pool with `--max-total-tokens`, sized for its running requests at peak concurrency.
+
+See [Lending engine HBM to the pool](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/mooncake_store/README.md#lending-engine-hbm-to-the-pool) for transports, requirements and sizing.
 
 
 ## Custom Storage Backend Integration

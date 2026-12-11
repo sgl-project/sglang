@@ -27,6 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
 
 jobs:
@@ -49,7 +52,6 @@ jobs:
               - 'rust/Cargo.toml'
               - 'rust/sglang-processor/**'
               - 'rust/sglang-api-types/**'
-              - 'rust/sglang-runtime-v1-types/**'
               - 'proto/**'
               - '.github/workflows/pr-test-sgl-router.yml'
               - '.github/workflows/_pr-test-sgl-router-build.yml'
