@@ -399,7 +399,7 @@ class HiCacheHF3FS(HiCacheStorage):
 
         for target_location in values:
             assert target_location.is_contiguous()
-        file_results = values
+        file_results = [values[j] for j in batch_indices]
 
         start_time = time.perf_counter()
 
@@ -924,7 +924,6 @@ class HiCacheHF3FS(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        len_keys = len(keys)
         keys, values = self._batch_set_preprocess(keys, host_indices)
         results = self._batch_set(keys, values)
         return results

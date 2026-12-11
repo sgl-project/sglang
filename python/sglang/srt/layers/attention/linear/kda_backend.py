@@ -1,10 +1,18 @@
 import importlib.util
+from functools import cached_property
 from typing import Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention import kda_fused_decode
+from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
+from sglang.kernels.ops.attention.fla.kda import _compiled_chunk_index_capacity
+from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
+    kda_verify_gfx950_supported,
+)
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+    CAUSAL_CONV1D_FWD_BLOCK_M,
     causal_conv1d_fn,
     causal_conv1d_update,
 )
@@ -22,19 +30,21 @@ from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
+    bound_linear_attn_backends,
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
-from sglang.srt.utils.common import is_gfx95_supported, rank0_log
+from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.log_utils import rank0_log
 
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
 # Only causal_conv1d_update needs platform-specific overrides for decode.
 if is_npu():
-    from sgl_kernel_npu.mamba.causal_conv1d import causal_conv1d_update_npu
-
-    causal_conv1d_update = causal_conv1d_update_npu
+    from sgl_kernel_npu.operators.mamba import causal_conv1d_update
 elif is_cpu():
     from sgl_kernel.mamba import causal_conv1d_update_cpu
 
@@ -43,6 +53,7 @@ elif is_cpu():
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -71,29 +82,105 @@ def _validate_flashinfer_kda_prefill(
         )
 
 
-def flashinfer_kda_prefill_default(model_runner: ModelRunner) -> Optional[str]:
-    """Default safe-gate KDA prefill to FlashInfer on SM100/SM103."""
-    from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
-    from sglang.srt.configs.hybrid_arch import hybrid_kda_config
-
-    config = hybrid_kda_config(model_runner.model_config)
-    lower_bound = (
-        config.kda_lower_bound
-        if isinstance(config, BailingHybridConfig)
-        else config.linear_attn_config.get("gate_lower_bound")
-    )
-    execution = get_exec()
+def _validate_flashinfer_kda_state_offsets(
+    mamba_cache: MambaPool.State, *, decode: bool, verify: bool
+) -> None:
+    """FlashInfer recurrent_kda addresses the state it reads and writes with
+    32-bit element offsets (``slot * stride(0)``), so each per-layer view must
+    span fewer than 2**31 elements. Under unified memory the slot stride of the
+    state pool is the whole multi-layer entry, so a large pool exceeds that."""
+    views = []
+    if decode:
+        views.append(("state pool", mamba_cache.temporal))
     if (
-        lower_bound is not None
-        and execution.mamba.linear_attn_backend == "triton"
-        and not execution.deterministic.enable_deterministic_inference
-        and not execution.overlap.enable_two_batch_overlap
-        and execution.graph.cuda_graph_config.prefill.backend != CudaGraphBackend.FULL
-        and is_cuda()
-        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        verify
+        and isinstance(mamba_cache, MambaPool.SpeculativeState)
+        and mamba_cache.intermediate_ssm is not None
     ):
-        return "flashinfer"
-    return None
+        views.append(("speculative state scratch", mamba_cache.intermediate_ssm))
+    for name, layers in views:
+        # A pipeline stage that holds no KDA layer has an empty layer axis.
+        if len(layers) == 0:
+            continue
+        view = layers[0]
+        span = 1 + sum((n - 1) * s for n, s in zip(view.shape, view.stride()))
+        if span >= 2**31:
+            raise ValueError(
+                "The FlashInfer KDA kernel addresses state with 32-bit offsets, "
+                f"but the per-layer KDA {name} spans {span} elements "
+                f"(shape {tuple(view.shape)}, strides {view.stride()}), "
+                "reaching 2**31. Choose another KDA kernel with "
+                "--linear-attn-backend (or --linear-attn-decode-backend / "
+                "--linear-attn-verify-backend), or use a smaller pool."
+            )
+
+
+def _trim_kda_token_padding(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    logical_num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    physical_num_tokens = mixed_qkv.shape[0]
+    compiling = torch.compiler.is_compiling()
+    if compiling:
+        torch._check_is_size(logical_num_tokens)
+        torch._check(logical_num_tokens <= physical_num_tokens)
+    elif logical_num_tokens >= physical_num_tokens:
+        return mixed_qkv, a, b
+    return (
+        mixed_qkv[:logical_num_tokens],
+        a[:, :logical_num_tokens],
+        b[:, :logical_num_tokens],
+    )
+
+
+def _compiled_conv_block_table(
+    query_start_loc: torch.Tensor, num_tokens: int
+) -> Optional[torch.Tensor]:
+    if not torch.compiler.is_compiling():
+        return None
+    return prepare_chunk_indices(
+        query_start_loc,
+        CAUSAL_CONV1D_FWD_BLOCK_M,
+        _compiled_chunk_index_capacity(
+            num_tokens, query_start_loc, CAUSAL_CONV1D_FWD_BLOCK_M
+        ),
+    )
+
+
+def _mask_kda_padding_rows(
+    core_attn_out: torch.Tensor, query_start_loc: torch.Tensor
+) -> torch.Tensor:
+    token_ids = torch.arange(
+        core_attn_out.shape[1],
+        dtype=query_start_loc.dtype,
+        device=core_attn_out.device,
+    )
+    valid = (token_ids < query_start_loc[-1]).view(
+        1, -1, *([1] * (core_attn_out.dim() - 2))
+    )
+    return torch.where(valid, core_attn_out, 0)
+
+
+def _restore_kda_token_padding(
+    core_attn_out: torch.Tensor,
+    logical_num_tokens: int,
+    physical_num_tokens: int,
+) -> torch.Tensor:
+    compiling = torch.compiler.is_compiling()
+    if compiling:
+        torch._check_is_size(logical_num_tokens)
+        torch._check(logical_num_tokens <= physical_num_tokens)
+    elif logical_num_tokens >= physical_num_tokens:
+        return core_attn_out
+    padding_num_tokens = physical_num_tokens - logical_num_tokens
+    if compiling:
+        torch._check_is_size(padding_num_tokens)
+    pad = core_attn_out.new_zeros(
+        (1, padding_num_tokens) + tuple(core_attn_out.shape[2:])
+    )
+    return torch.cat((core_attn_out, pad), dim=1)
 
 
 class KDAKernelDispatcher:
@@ -484,6 +571,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
     # forward_extend then runs the graph-safe chain on these static tables.
     prefill_graph_metadata: Optional[KDAPrefillGraphMetadata] = None
 
+    # gfx950's one-kernel chain verify (kda_backend_hip), set in __init__.
+    _hip_chain_verify_fn = None
+
+    def _create_kernel_dispatcher(self, backends):
+        return KDAKernelDispatcher(backends.decode, backends.prefill, backends.verify)
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.prefill_graph_max_seqs = envs.SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS.get()
@@ -492,11 +585,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # The KDA pool stores conv states as [kernel-1, dim] — transposed vs
         # Mamba2/GDN's [dim, kernel-1] — so expose the transposed shape here.
         self.conv_states_shape = (
-            model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0]
-            .transpose(-1, -2)
-            .shape
+            self.state_pool.mamba_cache.conv[0].transpose(-1, -2).shape
         )
-        backends = model_runner.linear_attn_backends
+        backends = bound_linear_attn_backends()
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         verify_backend = backends.verify
@@ -510,8 +601,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "KDA FlashInfer speculative decoding only supports topk=1 "
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
-        self.kernel_dispatcher = KDAKernelDispatcher(
-            decode_backend, prefill_backend, verify_backend
+        self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        _validate_flashinfer_kda_state_offsets(
+            self.state_pool.mamba_cache,
+            decode=decode_backend.is_flashinfer(),
+            verify=verify_backend.is_flashinfer(),
         )
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
@@ -527,7 +621,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
         self._fused_chain_verify_fn = None
         if (
-            envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()
+            (
+                envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()
+                or (is_hip() and is_gfx95_supported())
+            )
             and verify_backend.is_triton()
             and self.kernel_dispatcher.verify_kernel.supports_fused_chain_verify
         ):
@@ -537,6 +634,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
+        if is_gfx95_supported() and verify_backend.is_triton():
+            from sglang.srt.layers.attention.linear.kda_backend_hip import (
+                kda_chain_verify_gfx950,
+            )
+
+            self._hip_chain_verify_fn = kda_chain_verify_gfx950
+        if is_gfx95_supported():
+            from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
+
+            # Breakable prefill graphs capture the HIP extend; load it before capture.
+            kda_gfx950_prefill.preload()
         # Per-request row index into the speculative `intermediate_ssm` scratch,
         # used by the MTP / target_verify path (mirrors GDNAttnBackend). Sized
         # past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
@@ -549,9 +657,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # Fused-accept spec path (flashinfer recurrent_kda): the next verify
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
-        # accept_lens_pool holds last round's accept length per mamba slot;
-        # extend stages fresh requests with 1 (read slot 0). Its presence is the
-        # signal that switches the post-verify commit to conv-only.
+        # accept_lens_pool holds last round's accept length per request-table
+        # row, as the scratch is indexed; extend stages fresh requests with 1
+        # (read step 0). Its presence is the signal that switches the
+        # post-verify commit to conv-only.
         if self._can_fuse_accept_state(verify_backend):
             self.accept_lens_pool = torch.ones(
                 self.req_to_token_pool.size + 1,
@@ -597,20 +706,22 @@ class KDAAttnBackend(MambaAttnBackendBase):
         intermediate_state_cache: torch.Tensor,
         draft_token_num: int,
     ):
-        """Slot-indexed verify rows + accept lengths for this forward.
+        """Request-row-indexed verify rows + accept lengths for this forward.
 
         Every KDA layer of a forward verifies the same requests over the same
         draft window, so the build is hoisted onto the shared forward metadata:
         layer 0 builds, the rest reuse. Under cuda graph the capture then holds
-        a single build reading the static slot buffer, instead of one per layer.
+        a single build reading the static buffers, instead of one per layer.
         """
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
             batch_size = query_start_loc.shape[0] - 1
+            assert metadata.request_rows is not None, "fused-accept needs request rows"
             (
                 metadata.fused_accept_state_indices,
                 metadata.fused_accept_num_accepted,
             ) = build_fused_accept_indices(
+                request_rows=metadata.request_rows[:batch_size],
                 slots=cache_indices[:batch_size],
                 scratch_steps=intermediate_state_cache.shape[1],
                 draft_token_num=draft_token_num,
@@ -620,6 +731,59 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices,
             metadata.fused_accept_num_accepted,
         )
+
+    @cached_property
+    def _prefill_graph_min_engine_seqs(self):
+        from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
+            flashinfer_kda_min_engine_seqs,
+        )
+
+        if (
+            getattr(
+                self.kernel_dispatcher.extend_kernel, "prefill_graph_wrapper_cls", None
+            )
+            is None
+        ):
+            return None
+        return flashinfer_kda_min_engine_seqs(
+            self.state_pool.mamba_cache.temporal.shape[-3], self.device
+        )
+
+    def prefill_graph_replay_matches_eager(self, batch_size, num_tokens, bucket_tokens):
+        boundary = self._prefill_graph_min_engine_seqs
+        if boundary is None or num_tokens == 0:
+            return True
+        # One token per sequence uses Triton eagerly; otherwise match FlashInfer's reduction.
+        return (batch_size is None or num_tokens > batch_size) and not (
+            num_tokens < boundary <= bucket_tokens
+        )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # warmup and capture share one metadata object; drop the previous run's
+        # build so the capture records its own rather than tensors freed after
+        # warmup
+        super().init_forward_metadata_in_graph(forward_batch)
+        metadata = self.forward_metadata
+        if metadata is not None:
+            metadata.fused_accept_state_indices = None
+            metadata.fused_accept_num_accepted = None
+
+    def _stage_fused_accept(
+        self,
+        *,
+        request_rows: torch.Tensor,
+        cache_indices: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_ssm: torch.Tensor,
+    ):
+        """Copy each request's freshly written state into step 0 of its
+        request row's scratch and reset its accept length to 1, so the first
+        verify reads step 0. Padded entries land on row 0, which no request
+        holds."""
+        rows = torch.where(cache_indices >= 0, request_rows.to(torch.int64), 0)
+        slots = cache_indices.to(torch.int64)
+        intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
+        self.accept_lens_pool[rows] = 1
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
@@ -656,6 +820,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             flashinfer_wrapper_cls=getattr(
                 self.kernel_dispatcher.extend_kernel, "prefill_graph_wrapper_cls", None
             ),
+            flashinfer_num_heads=self.state_pool.mamba_cache.temporal.shape[-3],
         )
         self._fill_prefill_graph_metadata(
             meta=meta, forward_batch=forward_batch, cache_indices=cache_indices
@@ -707,7 +872,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             track_rows=track_rows,
         )
+        if track_rows is None and forward_batch.mamba_track_indices is not None:
+            meta.track_dst[: forward_batch.batch_size].copy_(
+                forward_batch.mamba_track_indices
+            )
         self.prefill_graph_metadata = meta
+        self.forward_metadata = ForwardMetadata(
+            query_start_loc=meta.cu_seqlens,
+            mamba_cache_indices=meta.cache_indices,
+            mamba_track_indices=None
+            if forward_batch.mamba_track_indices is None
+            else meta.track_dst[: forward_batch.batch_size],
+        )
 
     def _prefill_graph_track_rows(
         self, forward_batch: ForwardBatch
@@ -737,6 +913,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        if (
+            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            self.forward_metadata.query_start_loc_i64 = (
+                self.forward_metadata.query_start_loc.to(torch.int64)
+            )
         if self.forward_metadata.has_mamba_track_mask:
             if self.forward_metadata.mamba_track_mask_indices is None:
                 self.forward_metadata.mamba_track_mask_indices = (
@@ -776,7 +959,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
@@ -1025,10 +1208,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         conv_states: torch.Tensor,
         cache_indices: torch.Tensor,
-    ) -> torch.Tensor:
+        block_table: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return Q/K/V, using contiguous planes for equal-width FlashInfer prefill."""
+        graph_kwargs = {} if block_table is None else {"block_table": block_table}
         # Depthwise conv is channel-independent, so one packed call over the
         # full qkv width matches the decode path and saves two kernel launches.
-        return causal_conv1d_fn(
+        split_size = (
+            layer.q_dim
+            if self.kernel_dispatcher.prefill_backend.is_flashinfer()
+            and layer.q_dim == layer.k_dim == layer.v_dim
+            else 0
+        )
+        conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
@@ -1038,7 +1230,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-        ).transpose(0, 1)
+            output_split_size=split_size,
+            **graph_kwargs,
+        )
+        if split_size:
+            return conv_output.unbind(0)
+        return conv_output.transpose(0, 1).split(
+            [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+        )
 
     def forward_extend(
         self,
@@ -1052,12 +1251,33 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
         if forward_batch.forward_mode.is_target_verify():
-            return self._forward_target_verify(layer, forward_batch, mixed_qkv, a, b)
+            physical_num_tokens = mixed_qkv.shape[0]
+            logical_num_tokens = physical_num_tokens
+            if forward_batch.ragged_verify_layout is None:
+                # MoE may append token padding that is not a complete verify
+                # sequence. Keep it out of convolution and state updates.
+                logical_num_tokens = (
+                    self.forward_metadata.query_start_loc.shape[0] - 1
+                ) * forward_batch.spec_info.draft_token_num
+            mixed_qkv, a, b = _trim_kda_token_padding(
+                mixed_qkv, a, b, logical_num_tokens
+            )
+            core_attn_out = self._forward_target_verify(
+                layer, forward_batch, mixed_qkv, a, b
+            )
+            return _restore_kda_token_padding(
+                core_attn_out, logical_num_tokens, physical_num_tokens
+            )
 
         if self.prefill_graph_metadata is not None:
             # Breakable prefill CUDA graph bucket: host-free chain on static
             # tables refreshed before each replay.
-            layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+            from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+                capture_layer_wait,
+            )
+
+            capture_layer_wait(layer.layer_id)
+            layer_cache = self.state_layer_cache(layer.layer_id)
             return kda_extend_in_graph(
                 layer=layer,
                 meta=self.prefill_graph_metadata,
@@ -1072,7 +1292,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
 
         ssm_states = mamba_cache_params.temporal
@@ -1084,13 +1304,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         physical_num_tokens = mixed_qkv.shape[0]
-        logical_num_tokens = self.forward_metadata.logical_num_tokens
-        if logical_num_tokens is None:
-            logical_num_tokens = int(query_start_loc[-1])
-        if logical_num_tokens < physical_num_tokens:
-            mixed_qkv = mixed_qkv[:logical_num_tokens]
-            a = a[:, :logical_num_tokens]
-            b = b[:, :logical_num_tokens]
+        compiling = torch.compiler.is_compiling()
+        if compiling:
+            # Graph inputs carry no host token count: run on every row and mask
+            # the rows after query_start_loc[-1] at the end.
+            logical_num_tokens = physical_num_tokens
+        else:
+            logical_num_tokens = self.forward_metadata.logical_num_tokens
+            if logical_num_tokens is None:
+                logical_num_tokens = int(query_start_loc[-1])
+        mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
 
         if self.forward_metadata.has_mamba_track_mask:
             # Snapshot the conv sliding window at the last track-aligned chunk
@@ -1102,10 +1325,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 self.forward_metadata.conv_states_mask_indices
             ] = mixed_qkv[self.forward_metadata.track_conv_indices]
 
-        qkv = self._convolve_prefill(
-            layer, forward_batch, mixed_qkv, conv_states, cache_indices
+        q, k, v = self._convolve_prefill(
+            layer,
+            forward_batch,
+            mixed_qkv,
+            conv_states,
+            cache_indices,
+            _compiled_conv_block_table(query_start_loc, physical_num_tokens),
         )
-        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
@@ -1152,6 +1379,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            query_start_loc_i64=self.forward_metadata.query_start_loc_i64,
+            forward_metadata=self.forward_metadata,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
@@ -1192,25 +1421,23 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 h_track_buf=h_track_buf,
             )
 
-        if logical_num_tokens < physical_num_tokens:
-            pad = core_attn_out.new_zeros(
-                (1, physical_num_tokens - logical_num_tokens)
-                + tuple(core_attn_out.shape[2:])
+        if compiling:
+            core_attn_out = _mask_kda_padding_rows(core_attn_out, query_start_loc)
+        else:
+            core_attn_out = _restore_kda_token_padding(
+                core_attn_out, logical_num_tokens, physical_num_tokens
             )
-            core_attn_out = torch.cat((core_attn_out, pad), dim=1)
 
         if (
             self.accept_lens_pool is not None
             and not forward_batch.forward_mode.is_draft_extend_v2()
         ):
-            # Fused-accept staging: the extend kernel just wrote this request's
-            # committed state; copy it into scratch slot 0 and reset the accept
-            # length to 1 so the first verify reads slot 0. Runs once per KDA
-            # layer (the nat write is idempotent; the scratch copy is per-layer).
-            slots = cache_indices.to(torch.int64)
-            intermediate_ssm = mamba_cache_params.intermediate_ssm
-            intermediate_ssm[slots, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-            self.accept_lens_pool[slots] = 1
+            self._stage_fused_accept(
+                request_rows=self.forward_metadata.request_rows,
+                cache_indices=cache_indices,
+                ssm_states=ssm_states,
+                intermediate_ssm=mamba_cache_params.intermediate_ssm,
+            )
 
         return core_attn_out
 
@@ -1229,6 +1456,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         speculative `intermediate_ssm` scratch so the central post-verify rollback
         (update_mamba_state_after_mtp_verify) can commit the accepted-length state.
         """
+        if mixed_qkv.shape[0] == 0:
+            return mixed_qkv.new_empty((1, 0, layer.num_v_heads, layer.head_v_dim))
         fm = self.forward_metadata
         seq_len = mixed_qkv.shape[0]
         query_start_loc = fm.query_start_loc
@@ -1237,7 +1466,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         retrieve_next_sibling = fm.retrieve_next_sibling
         retrieve_parent_token = fm.retrieve_parent_token
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
         intermediate_state_cache = getattr(mamba_cache_params, "intermediate_ssm", None)
@@ -1251,14 +1480,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "KDA target_verify requires a speculative mamba cache "
                 "(MambaPool.SpeculativeState); none found."
             )
-        # ReplaySSM: the ring-write is fused into the verify kernel
-        # (CACHE_RING) on both the fused chain-verify and the unfused triton
-        # paths; commit replays the ring instead of reading per-step
-        # snapshots. ring_kwargs stays empty for non-triton verify kernels,
-        # which never see replayssm. Ragged layouts work natively on the
-        # unfused path -- step_idx is the within-row step under varlen, so
-        # row i writes ring[slot][0..verify_lens[i]) and commit folds at most
-        # commit_lens of them (absorb overflow is bounded in-kernel).
+        # ReplaySSM: the verify kernel writes the ring (CACHE_RING) and skips
+        # per-step snapshots; commit folds the ring. Under a ragged layout, row i
+        # writes ring steps [0, verify_lens[i]) and commit folds at most commit_lens.
         replayssm_rawk = replayssm_g = replayssm_beta = None
         ring_kwargs = {}
         if replayssm_on:
@@ -1272,16 +1496,24 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_g=replayssm_g,
                 replayssm_beta=replayssm_beta,
             )
+            # A request-scoped ring (unified memory, or host-only checkpoints)
+            # has rows of its own, resolved with the forward's metadata; a slot
+            # ring keeps writing at h0_indices.
+            if self.state_pool is not None and self.state_pool.replayssm_request_ring:
+                ring_indices = fm.request_units
+                assert ring_indices is not None, "request-scoped ring without rows"
+                ring_kwargs["ring_indices"] = ring_indices
         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]
         intermediate_state_indices = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
-            cache_indices[: query_start_loc.shape[0] - 1] >= 0,
+            lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
             self.req_to_token_pool.size,
+            fm.verify_scratch_rows,
         )
 
         draft_token_num = forward_batch.spec_info.draft_token_num
-        ragged_layout = forward_batch.spec_info.ragged_verify_layout
+        ragged_layout = forward_batch.ragged_verify_layout
         if self._can_run_dspark_cutedsl_mtp(
             layer=layer,
             mixed_qkv=mixed_qkv,
@@ -1312,6 +1544,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_rawk=mamba_cache_params.replayssm_rawk,
                 replayssm_g=mamba_cache_params.replayssm_g,
                 replayssm_beta=mamba_cache_params.replayssm_beta,
+                replayssm_ring_indices=ring_kwargs.get("ring_indices"),
             )
         if ragged_layout is None:
             batch_size = seq_len // draft_token_num
@@ -1320,7 +1553,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
             # retrieve_* are None there; the tree path and any unsupported shape keep
             # the reference kernels.
-            if self._can_run_fused_chain_verify(
+            fused_ok = self._can_run_fused_chain_verify(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -1339,7 +1572,48 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_rawk=replayssm_rawk,
                 replayssm_g=replayssm_g,
                 replayssm_beta=replayssm_beta,
-            ):
+            )
+            # GLM-5.3-Flash TP4's ring verify (16 heads, 6 tokens) takes the FlyDSL
+            # kernel in the fused path below; MI355X, us per call vs the HIP kernel:
+            # B6 7.2 vs 8.6, B16 9.6 vs 13.6, B64 28.2 vs 38.9, tied up to B4.
+            flydsl_first = (
+                fused_ok
+                and layer.num_v_heads == 16
+                and draft_token_num == 6
+                and self._flydsl_ring_verify_ok(
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    draft_token_num=draft_token_num,
+                    conv_states=conv_states,
+                    ssm_states=ssm_states,
+                    intermediate_state_cache=intermediate_state_cache,
+                    intermediate_conv_window_cache=intermediate_conv_window_cache,
+                    replayssm_on=replayssm_rawv is not None,
+                )
+            )
+            if self._hip_chain_verify_fn is not None and not flydsl_first:
+                core_attn_out = self._hip_chain_verify_fn(
+                    layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    draft_token_num=draft_token_num,
+                    conv_states=conv_states,
+                    conv_state_indices=conv_state_indices,
+                    ssm_states=ssm_states,
+                    intermediate_state_cache=intermediate_state_cache,
+                    intermediate_conv_window_cache=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                    ring_kwargs=ring_kwargs,
+                )
+                if core_attn_out is not None:
+                    return core_attn_out
+            if fused_ok:
                 return self._fused_chain_verify_fn(
                     mixed_qkv=mixed_qkv,
                     conv_weight=layer.conv_weights,
@@ -1521,8 +1795,31 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         seq_len, dim = mixed_qkv.shape
         batch_size = seq_len // draft_token_num
-        if replayssm_on and (
-            batch_size != 1 or not (get_platform().is_sm90 or get_platform().is_sm100)
+        # gfx950 ring path, T=6 GLM-5.3-Flash TP4, us vs the pair: the FlyDSL kernel
+        # (kda_verify_gfx950_flydsl) B6 7.4 vs 18.3, B16 12.3 vs 27.2, B64 31.9 vs 64.9.
+        gfx950_ring = self._flydsl_ring_verify_ok(
+            layer=layer,
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            draft_token_num=draft_token_num,
+            conv_states=conv_states,
+            ssm_states=ssm_states,
+            intermediate_state_cache=intermediate_state_cache,
+            intermediate_conv_window_cache=intermediate_conv_window_cache,
+            replayssm_on=replayssm_on,
+        )
+        if is_hip() and not gfx950_ring and not envs.SGLANG_OPT_FUSED_KDA_VERIFY.get():
+            # On ROCm the fused path is on by default only for calls the FlyDSL kernel
+            # takes; everything else keeps main's dispatch.
+            return False
+        if (
+            replayssm_on
+            and not gfx950_ring
+            and (
+                batch_size != 1
+                or not (get_platform().is_sm90 or get_platform().is_sm100)
+            )
         ):
             # The runtime still uses BV=4, not the benchmark's best-BV sweep:
             # fused+ring wins at B=1 but regresses from B=4 (B=2 at T=8) on
@@ -1532,7 +1829,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False
         if is_hip() and not (
             is_gfx95_supported()
-            and 1 <= batch_size <= 16
+            and (1 <= batch_size <= 16 or gfx950_ring)
             and draft_token_num in (6, 8)
             and mixed_qkv.dtype == torch.bfloat16
             and layer.conv_weights.dtype == torch.float32
@@ -1569,10 +1866,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
             or (layer.bias is not None and layer.bias.dtype != layer.conv_weights.dtype)
         ):
             return False
+        # The ring path only reads the state; the FlyDSL kernel widens a bf16 pool on
+        # load.
+        state_dtypes = (
+            (torch.float32, torch.bfloat16) if gfx950_ring else (torch.float32,)
+        )
         if (
             layer.A_log.dtype != torch.float32
             or layer.dt_bias.dtype != torch.float32
-            or ssm_states.dtype != torch.float32
+            or ssm_states.dtype not in state_dtypes
         ):
             return False
         if replayssm_on:
@@ -1655,6 +1957,53 @@ class KDAAttnBackend(MambaAttnBackendBase):
         return all(tensor.device == mixed_qkv.device for tensor in tensors)
 
     @staticmethod
+    def _flydsl_ring_verify_ok(
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        draft_token_num: int,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_state_cache: Optional[torch.Tensor],
+        intermediate_conv_window_cache: torch.Tensor,
+        replayssm_on: bool,
+    ) -> bool:
+        # The check fused_kda_conv_gating_verify makes before it hands the call to the
+        # gfx950 FlyDSL kernel; anything it rejects there runs the Triton fused kernel.
+        return (
+            replayssm_on
+            and intermediate_state_cache is None
+            and is_hip()
+            and is_gfx95_supported()
+            and isinstance(layer.conv_weights, torch.Tensor)
+            and isinstance(layer.A_log, torch.Tensor)
+            and isinstance(layer.dt_bias, torch.Tensor)
+            and kda_verify_gfx950_supported(
+                mixed_qkv=mixed_qkv,
+                conv_weight=layer.conv_weights,
+                conv_bias=layer.bias,
+                conv_state=conv_states.transpose(-1, -2),
+                intermediate_conv_window=intermediate_conv_window_cache.transpose(
+                    -1, -2
+                ),
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                T=draft_token_num,
+                num_q_heads=layer.num_q_heads,
+                num_v_heads=layer.num_v_heads,
+                head_k_dim=layer.head_k_dim,
+                head_v_dim=layer.head_v_dim,
+                lower_bound=layer.lower_bound,
+                use_qk_l2norm_in_kernel=True,
+            )
+        )
+
+    @staticmethod
     def _replayssm_ring_ok(
         *,
         layer: RadixLinearAttention,
@@ -1732,9 +2081,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
         """Return whether the fixed Kimi-K3/DSpARK CuTe contract is satisfied."""
         if not self.kernel_dispatcher.verify_backend.is_nv_cutedsl() or not is_cuda():
             return False
-        if importlib.util.find_spec("cutlass") is None:
+        cuda_arch = current_arch().cuda
+        if cuda_arch is None or cuda_arch.major not in (9, 10):
             return False
-        if torch.cuda.get_device_capability()[0] != 10:
+        # SM90 runs it only in CUDA graphs: an eager verify is bound by the
+        # launcher's host time, and Triton's kernels launch faster.
+        if cuda_arch.major == 9 and not get_is_capture_mode():
+            return False
+        if importlib.util.find_spec("cutlass") is None:
             return False
         if ragged_layout is not None or retrieve_parent_token is not None:
             return False
@@ -1768,9 +2122,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False
         if layer.conv_weights.dtype != torch.float32:
             return False
+        # fp32 or bf16 state (bf16 load/store, fp32 recurrence in-kernel).
+        if ssm_states.dtype == torch.float32:
+            state_align = 4
+        elif ssm_states.dtype == torch.bfloat16:
+            state_align = 8
+        else:
+            return False
+        # 16-byte cp.async of the state: slot pitch / offset in whole vectors.
         if (
-            ssm_states.dtype != torch.float32
-            or tuple(ssm_states.shape[-3:])
+            tuple(ssm_states.shape[-3:])
             != (layer.num_v_heads, layer.head_v_dim, layer.head_k_dim)
             or tuple(ssm_states.stride()[-3:])
             != (
@@ -1778,8 +2139,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 layer.head_k_dim,
                 1,
             )
-            or ssm_states.stride(0) % 4 != 0
-            or ssm_states.storage_offset() % 4 != 0
+            or ssm_states.stride(0) % state_align != 0
+            or ssm_states.storage_offset() % state_align != 0
         ):
             return False
         if conv_states.shape[-2] != 3 or intermediate_conv_window_cache.shape[-2] != 3:
@@ -1790,6 +2151,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # no recurrent fallback without intermediate_ssm).
             return replayssm_rawv is not None
         if intermediate_state_cache.shape[1] < draft_token_num:
+            return False
+        if intermediate_state_cache.dtype != ssm_states.dtype:
             return False
         if tuple(intermediate_state_cache.shape[-3:]) != (
             layer.num_v_heads,
@@ -1817,6 +2180,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         replayssm_rawk: Optional[torch.Tensor] = None,
         replayssm_g: Optional[torch.Tensor] = None,
         replayssm_beta: Optional[torch.Tensor] = None,
+        replayssm_ring_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.kda_decode_mtp import (
             fused_kda_decode_mtp_dspark,
@@ -1886,6 +2250,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             replayssm_rawk=replayssm_rawk,
             replayssm_g=replayssm_g,
             replayssm_beta=replayssm_beta,
+            replayssm_ring_indices=replayssm_ring_indices,
             onorm_gate=onorm_gate,
             onorm_weight=onorm_weight,
             onorm_eps=onorm_eps,

@@ -29,7 +29,8 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu, is_xpu, set_weight_attrs
+from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -39,7 +40,6 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
-_is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _musa_apply_gguf_moe_weights = None
@@ -71,9 +71,6 @@ elif _is_musa:
     _musa_apply_gguf_moe_weights = resolve_gguf_moe_weights("musa")
 elif _is_npu:
     from gguf import dequantize as gguf_dequantize
-else:
-    if not _is_hip:
-        warnings.warn(f"Only CUDA, MUSA and NPU support GGUF quantization currently.")
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +91,10 @@ class GGUFConfig(QuantizationConfig):
 
     def __init__(self, modules_to_not_convert: list[str] | None = None) -> None:
         super().__init__()
-        if _is_hip:
-            warnings.warn(f"Only CUDA and MUSA support GGUF quantization currently.")
+        if _is_hip or not (_is_cuda or _is_musa or _is_npu):
+            warnings.warn(
+                f"Only CUDA, MUSA and NPU support GGUF quantization currently."
+            )
         self.modules_to_not_convert = modules_to_not_convert or []
 
     def __repr__(self) -> str:
@@ -248,9 +247,17 @@ def fused_moe_gguf(
     qweight_type: int,
     qweight_type2: int,
     activation: str,
+    is_gated: bool = True,
 ) -> torch.Tensor:
+    def relu2(x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(x).square()
+
     def act(x: torch.Tensor, *, routed: bool = False):
-        if activation == "silu":
+        if not is_gated:
+            if activation != "relu2":
+                raise ValueError(f"Unsupported ungated activation: {activation}")
+            activation_fn = relu2
+        elif activation == "silu":
             activation_fn = silu_and_mul
         elif activation == "gelu":
             activation_fn = gelu_and_mul
@@ -1000,8 +1007,13 @@ class GGUFMoEAscendMethod(FusedMoEMethodBase):
         if hasattr(layer, "w13_qweight"):
             del layer.w13_qweight
 
-        if hasattr(layer, "dispatcher"):
-            layer.dispatcher.set_quant_config({"quant_type": "gguf"})
+        # GGUF keeps full (non-intermediate-sharded) expert weights, so the
+        # Ascend finalize has to all-gather the hidden dim on its own.
+        from sglang.srt.hardware_backend.npu.moe import (
+            standard_dispatch as ascend_dispatch,
+        )
+
+        ascend_dispatch.set_finalize_all_gather(layer)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

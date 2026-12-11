@@ -59,9 +59,9 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +224,8 @@ class MambaMixer1(nn.Module):
         metadata,
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
+        # Unused: only set for target verify, which Mamba-1 rejects below.
+        intermediate_state_indices: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, None, None]:
         # Matches Mamba2AttnBackend.forward's (out, intermediate_states, track_states)
         # contract; Mamba-1 has neither extra state, so both are None.
@@ -470,7 +472,3 @@ class MambaMixer1(nn.Module):
             state_batch_indices=state_indices,
             out=out_k,
         )
-
-    @property
-    def mamba_type(self) -> str:
-        return "mamba1"

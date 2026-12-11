@@ -1,9 +1,8 @@
 // Single `export const config` literal — no spreads/calls/IIFE (Mintlify re-evals at hydration).
 // Cells are denormalized: no `--nnodes`/`--node-rank`/`--dist-init-addr`/`--host`/`--port` literals — engine injects them.
 //
-// ASCEND (A3/A5): single-node recipes transcribed from local runs, kept
-// `in-progress` until they are re-run on a release build. TODO(NPU) marks what
-// is still missing (images, Playground gating).
+// ASCEND (A3/A5): recipes transcribed from the measured Ascend runs and from the
+// registered NPU test recipes.
 
 export const config = {
   modelName: "DeepSeek-V4",
@@ -12,7 +11,7 @@ export const config = {
 
   supportedHardware: [
     "h100", "h200", "b200", "b300", "gb200", "gb300",
-    "rtx6000", "rtx5090",
+    "rtxpro6000", "rtx5090",
     // NVIDIA DGX Spark (GB10, SM121) — Flash Official FP4 only, as a 2-node
     // TP=2 pair over ConnectX-7 RoCE; the shared HARDWARE_CATALOG carries the
     // entry and its multi-node Docker flags.
@@ -20,7 +19,7 @@ export const config = {
     // AMD ROCm — MI300X (Flash FP8) + MI355X (Flash/Pro, FP4/FP8).
     "mi300x", "mi355x",
     // Huawei Ascend (catalog entry + NPU docker block come from the engine).
-    // TODO(NPU): cite the recipe provenance for the cells at the bottom.
+    // A3 serves the ModelSlim checkpoints; A5 serves FP8.
     "a3", "a5"
   ],
 
@@ -29,7 +28,7 @@ export const config = {
   // RTX PRO 6000 and RTX 5090 (SM120 / Blackwell Desktop) are workstation and
   // consumer cards, not datacenter GPUs.
   hardware: [
-    { id: "rtx6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
   ],
 
@@ -48,7 +47,8 @@ export const config = {
   ],
   // Quantization switches by platform, the way kimi-k3's does: CUDA/ROCm see
   // FP8 / FP4 / NVFP4. Ascend is resolved per chip — the A3 Series serves the
-  // ModelSlim W8A8 checkpoint, the 950PR/DT Series (a5) serves the FP8 one.
+  // ModelSlim build wired for each variant (W8A8 Flash, W4A8 Pro Official),
+  // the 950PR/DT Series (a5) serves the FP8 one.
   // `showWhen` on a legacy match dim is enough — the engine filters the row
   // before rendering, and a hidden pick is re-seated on the next visible option,
   // so switching hardware never leaves a value the other platform cannot run.
@@ -56,9 +56,9 @@ export const config = {
     { id: "fp8", label: "FP8",
       showWhen: (s) => !config.isNpuHw(s) || s.hw === "a5" },
     { id: "fp4", label: "FP4", showWhen: (s) => !config.isNpuHw(s) },
-    // A3 Series only: the ModelScope W8A8 build is the only Ascend checkpoint
-    // wired for this model; the 950PR/DT runs the FP8 checkpoint above.
-    { id: "modelslim", label: "Modelslim (W8A8)", subtitle: "ModelScope NPU checkpoint",
+    // A3 Series only: the ModelScope ModelSlim checkpoint wired for this
+    // variant; the 950PR/DT runs the FP8 checkpoint above.
+    { id: "modelslim", label: "Modelslim", subtitle: "ModelScope NPU checkpoint",
       showWhen: (s) => s.hw === "a3" },
     { id: "nvfp4", label: "NVFP4", showWhen: (s) => !config.isNpuHw(s) },
   ],
@@ -97,19 +97,12 @@ export const config = {
     const tp = dp || !prefill ? 8 : 4;
     const image = "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261019";
     const router = [
-      ...(official && dp ? ["env SGLANG_ROUTER_P2C_LOAD_METRIC=least_requests"] : []),
-      "python3 -m sglang_router.launch_router",
-      "  --pd-disaggregation",
-      "  --prefill http://<prefill-host>:30000",
-      "  --decode http://<decode-host>:30100",
+      "sgl-router",
+      "  --model-id {{MODEL_NAME}}",
+      "  --worker-urls http://<prefill-host>:30000 http://<decode-host>:30100",
       "  --host 0.0.0.0 --port 8000",
-      "  --policy consistent_hashing --dp-aware",
-      `  --decode-policy ${official && dp ? "power_of_two" : "round_robin"}`,
-      ...(official && dp ? ["  --worker-startup-check-interval 1"] : []),
-      "  --cache-threshold 0.3",
-      "  --balance-abs-threshold 2 --balance-rel-threshold 1.1",
-      "  --disable-circuit-breaker --health-failure-threshold 100",
-      "  --health-check-timeout-secs 600 --health-check-interval-secs 30",
+      "  --policy cache_aware --dp-aware",
+      "  --disable-circuit-breaker",
     ].join(" \\\n");
     const common = { ...cell, nnodes: 1, dockerImage: image, pdMode: role,
       router: { port: 8000, command: router } };
@@ -126,8 +119,6 @@ export const config = {
     const env = [
       "HSA_NO_SCRATCH_RECLAIM=0",
       "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
-      "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-      "SGLANG_OPT_USE_AITER_BATCHED_GEMM=1",
       "AITER_BF16_FP8_MOE_BOUND=0",
       "TORCH_BLAS_PREFER_HIPBLASLT=1",
       ...(dp ? [
@@ -151,7 +142,6 @@ export const config = {
         ]),
       ] : []),
       ...(dp && prefill ? [
-        "SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1",
         "SGLANG_AMD_FLYDSL_MEGA_QUANT=a8w4",
         "MORI_SHMEM_HEAP_SIZE=8G",
       ] : []),
@@ -173,9 +163,12 @@ export const config = {
            "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4"]),
       `--max-running-requests ${conc * 2}`,
       ...(prefill ? [
-        `--chunked-prefill-size ${dp ? 65536 : 16384}`, "--disable-cuda-graph",
+        `--chunked-prefill-size ${dp ? 65536 : 16384}`, "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
         "--enable-cache-report", "--optimistic-prefill-attempts 2",
         "--enable-unified-cache-external-linker", "--unified-cache-external-linker-backend mori",
+        // The cache_aware router learns prefixes only from these KV events.
+        `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+        "--load-publish-endpoint auto",
       ] : [`--cuda-graph-bs-decode ${Array.from({ length: conc * 2 / (dp ? 8 : 1) }, (_, i) => i + 1).join(" ")}`]),
       `--disaggregation-mode ${role}`, "--disaggregation-transfer-backend mori",
       "--host {{HOST_IP}}", `--port ${prefill ? 30000 : 30100}`,
@@ -191,9 +184,11 @@ export const config = {
   },
 
   modelNames: {
-    // A3 Series serves the ModelScope W8A8 build; the 950PR/DT (a5) serves the
-    // official FP8 checkpoint.
+    // A3 Series serves the ModelScope ModelSlim build; the 950PR/DT (a5) serves
+    // the official FP8 checkpoint.
     "flash-official|modelslim": "Eco-Tech/DeepSeek-V4-Flash-0731-w8a8",
+    // The 0813 W4A8 build bundles the DSpark head.
+    "pro-official|modelslim": "Eco-Tech/DeepSeek-V4-Pro-0813-w4a8",
     "flash-official|fp8": "deepseek-ai/DeepSeek-V4-Flash-0731",
     "flash|fp4": "deepseek-ai/DeepSeek-V4-Flash",
     "flash|fp8": "deepseek-ai/DeepSeek-V4-Flash",
@@ -220,6 +215,8 @@ export const config = {
     PORT:      { target: "command", label: "Bind port",       default: "30000"    },
     NODE0_IP:  { target: "command", label: "Head node IP",    default: "<node0-ip>"   },
     NODE_RANK: { target: "command", label: "This node rank",  default: "<node-rank>"  },
+    NETWORK_IFACE: { target: "command", label: "Cross-node NIC", default: "<your-nic>",
+      showWhen: (s) => s.hw === "a3" && s.nodes !== "single" },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
     CURL_HOST: { target: "curl",    label: "Server host",     default: "localhost" },
     CURL_PORT: { target: "curl",    label: "Server port",     default: "30000"     },
@@ -232,7 +229,7 @@ export const config = {
   // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -334,6 +331,11 @@ sgl-eval run mmmu_pro \\
       "  NVSHMEM_ENABLE_NIC_PE_MAPPING=1",
       "  NVSHMEM_HCA_LIST=<your-hca-list>",
     ],
+    a3: [
+      "NPU collectives use HCCL. Set NETWORK_IFACE (Env modal) to the cross-node NIC on EVERY node;",
+      "the recipe wires GLOO_SOCKET_IFNAME and HCCL_SOCKET_IFNAME to it.",
+      "If running outside the official image, source set_env.sh and atb/set_env.sh first.",
+    ],
   },
 
   dockerImages: {
@@ -366,10 +368,12 @@ sgl-eval run mmmu_pro \\
     gb300: "lmsysorg/sglang:latest",
     // AMD daily-updated lmsysorg/sglang-rocm images. Bump the dated tag when you
     // re-verify on a newer build.
-    mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261016",
-    mi355x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261016",
-    // TODO(NPU): `a3:` / `a5:` images (kimi-k3: quay.io/ascend/sglang:
-    // main-cann9.1.0-a3 and the swr.cn-southwest-2 950PR/DT tag).
+    mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028",
+    mi355x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028",
+    // Ascend NPUs: CANN 9.2.0 B060 builds for V4 Flash (A3/A5) and V4 Pro (A3).
+    // Bump when re-verifying on a newer build.
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060",
+    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".
@@ -465,16 +469,14 @@ sgl-eval run mmmu_pro \\
             env: ["MORI_EP_LAUNCH_CONFIG_MODE=AUTO"],
             envWhen: { hw: ["mi355x"], variant: ["pro", "pro-official"], quant: ["fp4"] },
             hide: { hw: ["h100", "h200", "b200", "b300", "gb200", "gb300",
-                         "rtx6000", "rtx5090", "dgx-spark"] } },
+                         "rtxpro6000", "rtx5090", "dgx-spark"] } },
           // No strategy gate — the Playground allows MegaMoE on any strategy for
           // experimentation (docs recommend it on high-throughput).
           //
           // Two implementations sit behind one option. On Blackwell it is the
           // DeepGEMM MegaMoE, tuned through the Quantization knob below. On
-          // MI355X it is Aiter MegaMoEv2 (sgl-project/sglang#35619), and the
-          // a2a backend alone only selects the hook: without
-          // SGLANG_AMD_USE_FLYDSL_MEGA_MOE the call falls through to the
-          // DeepGEMM path, which has no ROCm kernel. MTPR has to cover the
+          // MI355X it is Aiter MegaMoEv2 (sgl-project/sglang#35619), which the
+          // a2a backend selects on ROCm. MTPR has to cover the
           // per-rank prefill chunk (--chunked-prefill-size / dp_size, i.e.
           // 65536 / 8 on the DP8 recipes); tokens past it silently fall back to
           // fused MoE. MegaMoEv2 also addresses its dispatch/combine buffers
@@ -490,14 +492,12 @@ sgl-eval run mmmu_pro \\
                           label: "MORI MegaMoE" }],
             flags: ["--moe-a2a-backend megamoe"],
             requiresHw: ["b200", "b300", "gb200", "gb300", "mi355x"],
-            env: ["SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1",
-                  "SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR=8192",
+            env: ["SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR=8192",
                   "SGLANG_AMD_FLYDSL_MEGA_QUANT=a8w4",
                   "MORI_SHMEM_HEAP_SIZE=8G"],
             envOverrides: [
               { when: { hw: ["mi355x"], variant: ["pro", "pro-official"], quant: ["fp4"] },
-                env: ["SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1",
-                      "SGLANG_AMD_FLYDSL_MEGA_QUANT=a8w4", "MORI_SHMEM_HEAP_SIZE=8G"] },
+                env: ["SGLANG_AMD_FLYDSL_MEGA_QUANT=a8w4", "MORI_SHMEM_HEAP_SIZE=8G"] },
             ],
             envWhen: { hw: ["mi355x"] } },
           { id: "flashinfer_mxfp4",  label: "FlashInfer (MXFP4)",
@@ -569,7 +569,7 @@ sgl-eval run mmmu_pro \\
           flags: ["--speculative-algorithm DSPARK"],
           hide: { variant: ["flash", "pro"] },
           disable: [
-            { when: { dpAttnOn: [true], hw: ["h100", "h200", "b200", "b300", "gb200", "gb300", "rtx6000", "rtx5090", "dgx-spark"] },
+            { when: { dpAttnOn: [true], hw: ["h100", "h200", "b200", "b300", "gb200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark"] },
               reason: "DSpark is not compatible with DP Attention on the current release. For a DP + DSpark agentic recipe, see the cookbook §3.6 (B200) / §3.7 (MI355X) notes." },
             { when: { dpAttnOn: [true], hw: ["mi355x"], variant: ["flash", "flash-official", "flash-vision"] },
               reason: "DSpark is not compatible with DP Attention on the current release. For a DP + DSpark agentic recipe, see the cookbook §3.6 (B200) / §3.7 (MI355X) notes." },
@@ -606,10 +606,12 @@ sgl-eval run mmmu_pro \\
             "--tokenizer-worker-num 8",
             "--stream-interval 20",
             "--max-running-requests 8",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
             "--context-length 1048576",
             "--watchdog-timeout 3600",
             "--enable-metrics",
+            `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+            "--load-publish-endpoint auto",
           ] },
         { id: "decode",  label: "Decode role",
           when: { hw: ["mi355x"], strategy: ["low-latency"] },
@@ -632,7 +634,7 @@ sgl-eval run mmmu_pro \\
         // MORI-IO transport is AMD-only — hidden on every non-ROCm platform.
         { id: "mori",     label: "MORI",
           hide: { hw: ["h100", "h200", "b200", "b300", "gb200", "gb300",
-                       "rtx6000", "rtx5090", "dgx-spark"] },
+                       "rtxpro6000", "rtx5090", "dgx-spark"] },
           defaultWhen: { hw: ["mi300x", "mi355x"] },
           // MORI-IO transport tuning only — this card moves KV between the two
           // workers. The per-rank dispatch budget is sized per role (see
@@ -675,19 +677,18 @@ sgl-eval run mmmu_pro \\
           // PD deployment recipes inherit Auto; the NIC list is an explicit
           // Playground override. Legacy single-node bases retain their preset.
           defaultWhen: { hw: ["mi355x"], nodes: ["single"] },
-          hide: { hw: ["h100", "h200", "b200", "b300", "gb200", "gb300", "rtx6000", "rtx5090", "dgx-spark"] } },
+          hide: { hw: ["h100", "h200", "b200", "b300", "gb200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark"] } },
       ],
       // Router fronting the prefill + decode roles; substitute <prefill-host>/<decode-host>.
       router: {
         port: 8000,
         command:
-`python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --no-tokenizer \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --disable-circuit-breaker \\
-  --health-check-interval-secs 999999`,
+  --disable-circuit-breaker`,
       },
       // The MI355X roles above size for low latency: TP-only, a running-request
       // ceiling in the single digits, and a MORI dispatch budget per role. The
@@ -731,12 +732,14 @@ sgl-eval run mmmu_pro \\
             "--speculative-dspark-block-size 6",
             "--max-running-requests 32",
             "--chunked-prefill-size 16384",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
             "--context-length 1048576",
             "--optimistic-prefill-attempts 2",
             "--watchdog-timeout 3600",
             "--enable-metrics",
             "--enable-cache-report",
+            `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+            "--load-publish-endpoint auto",
           ] },
         { mode: "decode",
           when: { hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
@@ -771,12 +774,14 @@ sgl-eval run mmmu_pro \\
             "--speculative-dspark-block-size 3",
             "--max-running-requests 96",
             "--chunked-prefill-size 16384",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
             "--context-length 1048576",
             "--optimistic-prefill-attempts 2",
             "--watchdog-timeout 3600",
             "--enable-metrics",
             "--enable-cache-report",
+            `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+            "--load-publish-endpoint auto",
           ] },
         { mode: "decode",
           when: { hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
@@ -800,10 +805,12 @@ sgl-eval run mmmu_pro \\
             "--load-balance-method round_robin",
             "--max-running-requests 96",
             "--chunked-prefill-size 16384",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
             "--context-length 1048576",
             "--watchdog-timeout 3600",
             "--enable-metrics",
+            `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+            "--load-publish-endpoint auto",
           ] },
         // TP-only, so the server-wide ceiling is also the per-rank batch and
         // the graph ladder runs all the way to 96.
@@ -847,7 +854,6 @@ sgl-eval run mmmu_pro \\
           when: { hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
                   strategy: ["high-throughput"] },
           env: ["SGLANG_DSV4_UNIFIED_KV_FP8=1",
-                "SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1",
                 // Default MTPR 8192 covers the per-rank chunk: 65536 / 8.
                 "SGLANG_AMD_FLYDSL_MEGA_QUANT=a8w4",
                 // Static heap mode is the default. The 8 GiB size overrides
@@ -873,12 +879,14 @@ sgl-eval run mmmu_pro \\
             "--moe-dense-tp-size 1",
             "--mem-fraction-static 0.92",
             "--max-running-requests 512",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
             "--context-length 1048576",
             "--optimistic-prefill-attempts 2",
             "--watchdog-timeout 3600",
             "--enable-metrics",
             "--enable-cache-report",
+            `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+            "--load-publish-endpoint auto",
           ] },
         { mode: "decode",
           when: { hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
@@ -905,11 +913,13 @@ sgl-eval run mmmu_pro \\
             "--load-balance-method round_robin",
             "--mem-fraction-static 0.92",
             "--max-running-requests 256",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
             "--context-length 1048576",
             "--watchdog-timeout 3600",
             "--enable-metrics",
             "--enable-cache-report",
+            `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'`,
+            "--load-publish-endpoint auto",
           ] },
         { mode: "decode",
           when: { hw: ["mi355x"], strategy: ["high-throughput"] },
@@ -923,61 +933,42 @@ sgl-eval run mmmu_pro \\
             "--enable-metrics",
           ] },
       ],
-      // MI355X fronts the 1P x 1D agentic pair with a cache-aware router rather
-      // than the default round-robin: consistent_hashing keeps a conversation on
-      // the prefill worker that already holds its prefix (decode holds no
-      // reusable prefix, so Pro Official DP uses power-of-two; other presets
-      // keep round-robin). The tight balance thresholds stop that affinity
-      // from starving the peer at the small running-request ceiling above. Health checking stays
-      // enabled here (unlike the default's 999999s interval) because a long
-      // agentic run should notice a wedged worker, but it is slack enough that
-      // a multi-minute prefill is not mistaken for a failure.
+      // MI355X fronts the 1P x 1D agentic pair with cache_aware --dp-aware, which keeps a
+      // conversation on the prefill DP rank holding its prefix (decode keeps power_of_two);
+      // it learns prefixes from the prefill roles' KV events and needs a tokenizer.
       //
-      // The DP-attention arm additionally needs --request-timeout-secs raised:
-      // the 1800 s default aborts every request still queued behind an
-      // overloaded prefill at once, and an abort landing mid-RDMA-write strands
-      // the MORI TransferStatus and wedges that prefill DP's transfers for good.
-      // That value is the router's per-request HTTP deadline, NOT a queue-only
-      // limit, so raising it also delays the abort of a genuinely wedged worker
-      // from 30 minutes to 4 hours. It therefore stays scoped to the pair that
-      // needs it instead of riding on every MI355X pair. First match wins, so
-      // the narrower entry goes first.
+      // The DP-attention arm raises the router's timeouts to 4 h: the defaults (300 s to the
+      // first response bytes, 600 s per request) abort requests queued behind an overloaded
+      // prefill, and an abort mid-RDMA-write wedges that prefill DP's MORI transfers. Raising
+      // them also delays the abort of a wedged worker, so only this pair gets them; first match
+      // wins, so it goes first.
       routerOverrides: [
         { when: { hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
                   strategy: ["high-throughput"] },
           command:
-`env SGLANG_ROUTER_P2C_LOAD_METRIC=least_requests python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --policy consistent_hashing --dp-aware \\
-  --decode-policy power_of_two \\
-  --worker-startup-check-interval 1 \\
-  --cache-threshold 0.3 \\
-  --balance-abs-threshold 2 --balance-rel-threshold 1.1 \\
-  --disable-circuit-breaker --health-failure-threshold 100 \\
-  --health-check-timeout-secs 600 --health-check-interval-secs 30 \\
-  --request-timeout-secs 14400` },
+  --policy cache_aware --dp-aware \\
+  --disable-circuit-breaker \\
+  --request-timeout-secs 14400 \\
+  --stream-idle-timeout-secs 14400 \\
+  --stale-request-timeout-secs 14400` },
         { when: { hw: ["mi355x"] },
           command:
-`python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --policy consistent_hashing --dp-aware \\
-  --decode-policy round_robin \\
-  --cache-threshold 0.3 \\
-  --balance-abs-threshold 2 --balance-rel-threshold 1.1 \\
-  --disable-circuit-breaker --health-failure-threshold 100 \\
-  --health-check-timeout-secs 600 --health-check-interval-secs 30` },
+  --policy cache_aware --dp-aware \\
+  --disable-circuit-breaker` },
       ],
     },
 
     // ----- Card 6: "Hierarchical KV Cache" -----
     hicache: {
-      excludesHw: ["rtx6000"],
+      excludesHw: ["rtxpro6000"],
       // AMD ROCm (MI300X/MI325X/MI350X/MI355X): page_first_direct + direct io.
       amdIo: { memLayout: "page_first_direct", ioBackend: "direct", ratio: 4 },
       roleOverrides: [
@@ -2134,7 +2125,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "b200", variant: "pro-official", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: false,
-      env: ["SGLANG_OPT_USE_JIT_NORM=1", "SGLANG_OPT_USE_TOPK_V2=1"],
+      env: ["SGLANG_OPT_USE_TOPK_V2=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -2153,7 +2144,7 @@ sgl-eval run mmmu_pro \\
       // DSpark is incompatible with DP attention -> target-only.
       match: { hw: "b200", variant: "pro-official", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: false,
-      env: ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096", "SGLANG_OPT_USE_JIT_NORM=1", "SGLANG_OPT_USE_TOPK_V2=1"],
+      env: ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096", "SGLANG_OPT_USE_TOPK_V2=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -2171,7 +2162,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "b200", variant: "pro-official", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       verified: false,
-      env: ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8320", "SGLANG_OPT_USE_JIT_NORM=1", "SGLANG_OPT_USE_TOPK_V2=1"],
+      env: ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8320", "SGLANG_OPT_USE_TOPK_V2=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -2421,7 +2412,7 @@ sgl-eval run mmmu_pro \\
     {
       match: { hw: "mi355x", variant: "pro-official", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: false,
-      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0", "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true", "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1", "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1"],
+      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -2444,7 +2435,7 @@ sgl-eval run mmmu_pro \\
       // DSpark + DP Attention is documented in cookbook §3.7, not this cell.
       match: { hw: "mi355x", variant: "pro-official", quant: "fp4", strategy: "balanced", nodes: "single" },
       verified: false,
-      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_SHARED_EXPERT_TP1=1", "SGLANG_DP_SHARED_EXPERT_LOCAL=1", "SGLANG_DP_USE_GATHERV=1", "SGLANG_DP_USE_REDUCE_SCATTER=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0", "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true", "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1", "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1"],
+      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_SHARED_EXPERT_TP1=1", "SGLANG_DP_SHARED_EXPERT_LOCAL=1", "SGLANG_DP_USE_GATHERV=1", "SGLANG_DP_USE_REDUCE_SCATTER=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -2471,7 +2462,7 @@ sgl-eval run mmmu_pro \\
       // above (§3.8), not this cell.
       match: { hw: "mi355x", variant: "pro-official", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       verified: false,
-      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_SHARED_EXPERT_TP1=1", "SGLANG_DP_SHARED_EXPERT_LOCAL=1", "SGLANG_DP_USE_GATHERV=1", "SGLANG_DP_USE_REDUCE_SCATTER=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0", "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true", "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1", "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1"],
+      env: ["SGLANG_USE_ROCM700A=0", "TORCH_BLAS_PREFER_HIPBLASLT=1", "SGLANG_SHARED_EXPERT_TP1=1", "SGLANG_DP_SHARED_EXPERT_LOCAL=1", "SGLANG_DP_USE_GATHERV=1", "SGLANG_DP_USE_REDUCE_SCATTER=1", "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton", "AITER_BF16_FP8_MOE_BOUND=0"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -3008,7 +2999,7 @@ sgl-eval run mmmu_pro \\
     // RTX PRO 6000 (SM120 / Blackwell Desktop) — Flash + low-latency only
     // ====================================================================
     {
-      match: { hw: "rtx6000", variant: "flash-official", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "flash-official", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: false,
       env: [],
       flags: [
@@ -3023,7 +3014,7 @@ sgl-eval run mmmu_pro \\
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "flash", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "flash", quant: "fp4", strategy: "low-latency", nodes: "single" },
       verified: true,
       env: [],
       flags: [
@@ -3070,7 +3061,6 @@ sgl-eval run mmmu_pro \\
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3100,7 +3090,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_GATHERV=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3133,7 +3122,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_GATHERV=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3167,9 +3155,6 @@ sgl-eval run mmmu_pro \\
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3194,9 +3179,6 @@ sgl-eval run mmmu_pro \\
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3229,9 +3211,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3266,9 +3245,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3307,9 +3283,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3344,9 +3317,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3383,9 +3353,6 @@ sgl-eval run mmmu_pro \\
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3418,9 +3385,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3459,9 +3423,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3498,9 +3459,6 @@ sgl-eval run mmmu_pro \\
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3534,9 +3492,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3575,9 +3530,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3614,9 +3566,6 @@ sgl-eval run mmmu_pro \\
         "TORCH_BLAS_PREFER_HIPBLASLT=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3649,9 +3598,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -3690,9 +3636,6 @@ sgl-eval run mmmu_pro \\
         "SGLANG_DP_USE_REDUCE_SCATTER=1",
         "SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton",
         "AITER_BF16_FP8_MOE_BOUND=0",
-        "SGLANG_OPT_USE_AITER_BATCHED_GEMM=true",
-        "SGLANG_OPT_FP8_WO_A_FUSED_INVROPE=1",
-        "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -4120,15 +4063,15 @@ sgl-eval run mmmu_pro \\
     { match: { hw: "mi355x", variant: "pro-official", quant: "fp4", strategy: "high-throughput", nodes: "multi-2" },
       pd: true, nnodes: 1, verified: false, env: [], flags: [] },
 
-    // Ascend, transcribed from the recipes that were actually run (single node).
-    // TODO(NPU): images; keep `in-progress` until re-run on a release build.
+    // Ascend: A3 ModelSlim recipes for Flash Official W8A8 and Pro Official
+    // 0813 W4A8 (two-node PD-mixed), plus the 950PR/DT (a5) Flash FP8 recipe.
+    // All verified from the measured Ascend recipes / registered NPU tests.
     {
       match: { hw: "a3", variant: "flash-official", quant: "modelslim", strategy: "balanced", nodes: "single" },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_RAGGED_VERIFY_MODE=static",
-        "SGLANG_DSPARK_FAST_KERNEL=0",
         "SGLANG_DSV4_FP4_EXPERTS=False",
       ],
       flags: [
@@ -4143,8 +4086,7 @@ sgl-eval run mmmu_pro \\
         "--max-prefill-tokens 65536",
         "--chunked-prefill-size 131072",
         "--max-running-requests 160",
-        "--dp-size 16",
-        "--enable-dp-attention",
+        "--attn-dp-size 16",
         "--moe-a2a-backend deepep",
         "--deepep-mode auto",
         "--quantization modelslim",
@@ -4162,9 +4104,85 @@ sgl-eval run mmmu_pro \\
       ],
     },
     {
+      // Two A3 nodes (16 cards, 32 dies), TP32 · DP-Attention 8. The 0813
+      // checkpoint bundles the DSpark draft head; the engine injects
+      // --nnodes/--node-rank/--dist-init-addr from the `multi-2` node pick.
+      // Operating point: 128K-in / 1K-out with a 90% shared prefix at
+      // concurrency 8 (the registered test's shape), so it parks under low-latency.
+      // Deliberate env omissions vs
+      // test/registered/npu/performance/deepseek_v4_pro/test_npu_deepseek_v4_pro_w4a8_16p_in128k_out1k_prefix90_20ms.py:
+      // SGLANG_OPT_USE_OVERLAP_STORE_CACHE, FORCE_DRAFT_MODEL_NON_QUANT,
+      // SGLANG_ENABLE_SPEC_V2 and the SGLANG_DSPARK_QUANT_AUDIT toggles — the draft
+      // quant is pinned explicitly below and the audit toggles are test-side only.
+      match: { hw: "a3", variant: "pro-official", quant: "modelslim", strategy: "low-latency", nodes: "multi-2" },
+      verified: true,
+      verificationStatus: "verified",
+      env: [
+        "ACL_DEVICE_SYNC_TIMEOUT=60",
+        "DEEPEP_HCCL_BUFFSIZE=2000",
+        "DEEPEP_HYBRID_DEPLOYMENT=1",
+        "DEEP_NORMAL_MODE_USE_INT8_QUANT=1",
+        "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
+        "HCCL_CONNECT_TIMEOUT=300",
+        "HCCL_EXEC_TIMEOUT=300",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "HCCL_SOCKET_IFNAME={{NETWORK_IFACE}}",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128",
+        "SGLANG_DSPARK_ENABLE_MULTI_STREAM=0",
+        "SGLANG_DSV4_FP4_EXPERTS=False",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "SGLANG_NPU_USE_MULTI_STREAM=1",
+        "SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch",
+        "SGLANG_OPT_DEEPGEMM_HC_PRENORM=False",
+        "SGLANG_OPT_FP8_WO_A_GEMM=False",
+        "SGLANG_OPT_FUSE_WQA_WKV=0",
+        "SGLANG_OPT_USE_FUSED_HASH_TOPK=False",
+        "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
+        "SGLANG_OPT_USE_TILELANG_MHC_PRE=False",
+        "SGLANG_RAGGED_VERIFY_MODE=static",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "STREAMS_PER_DEVICE=32",
+        "TRANSFORMERS_VERBOSITY=error",
+        "TRITON_CACHE_DIR=/tmp/triton_cache",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp-size 32",
+        "--attn-dp-size 8",
+        "--enable-dp-lm-head",
+        "--device npu",
+        "--attention-backend ascend",
+        "--quantization modelslim",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--moe-dense-tp-size 1",
+        "--watchdog-timeout 9000",
+        "--mem-fraction-static 0.8",
+        "--max-running-requests 32",
+        "--chunked-prefill-size 16384",
+        "--prefill-decode-interval 2",
+        "--enable-prefill-delayer",
+        "--kv-cache-dtype auto",
+        "--cuda-graph-bs-decode 1 2 4 6 8 10 12 14 16",
+        "--load-balance-method round_robin",
+        "--enable-metrics",
+        "--enable-cache-report",
+        "--speculative-algorithm DSPARK",
+        "--speculative-draft-model-path {{MODEL_NAME}}",
+        "--speculative-draft-model-quantization modelslim",
+        "--speculative-draft-attention-backend ascend",
+        "--speculative-num-draft-tokens 6",
+        "--speculative-dspark-block-size 5",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
       match: { hw: "a5", variant: "flash-official", quant: "fp8", strategy: "balanced", nodes: "single" },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
         "STREAMS_PER_DEVICE=32",
@@ -4184,9 +4202,8 @@ sgl-eval run mmmu_pro \\
         "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
         "SGLANG_OPT_FP8_WO_A_GEMM=False",
         "SGLANG_ENABLE_SPEC_V2=1",
+        "SGLANG_DSPARK_FAST_KERNEL=0",
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
-        "SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE=1",
-        "SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES=100",
         "SGLANG_ENABLE_WAR_BARRIER=1",
         "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
       ],
@@ -4205,9 +4222,7 @@ sgl-eval run mmmu_pro \\
         "--cuda-graph-bs-decode 1 2 4 8 10 16",
         "--kv-cache-dtype auto",
         "--enable-dp-lm-head",
-        "--disable-radix-cache",
-        "--enable-dp-attention",
-        "--dp-size 4",
+        "--attn-dp-size 4",
         "--reasoning-parser deepseek-v4",
         "--speculative-algorithm DSPARK",
         "--speculative-draft-model-path {{MODEL_NAME}}",
@@ -4217,6 +4232,8 @@ sgl-eval run mmmu_pro \\
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
+        "--enable-prefill-delayer",
+        "--prefill-delayer-max-delay-passes 100",
       ],
     },
   ],

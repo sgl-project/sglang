@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from functools import cached_property
 from typing import Optional, Tuple
 
 import torch
@@ -73,7 +74,7 @@ def _alloc_symm(
 
 
 class NVLinkVocabGather(VocabGather):
-    """The NVLink collectives on CustomAllReduceV2's multicast plane.
+    """The NVLink collectives on the group's multicast symmetric workspace.
 
     A slice that fits one slot of the push plane takes the push kernel into a
     fresh tensor; a larger one that fits ``pull_out`` takes the pull kernel into
@@ -87,20 +88,19 @@ class NVLinkVocabGather(VocabGather):
     def __init__(
         self,
         *,
-        ca_comm,
+        lease,
         group,
         local_width: int,
         dtype: torch.dtype,
         symm_rows: int,
         fallback: VocabGather,
     ) -> None:
-        self.comm = ca_comm.obj
+        self._lease = lease
         self.world_size = int(group.world_size)
-        self.slot_bytes = int(ca_comm.max_push_size)
         self.fallback = fallback
         self.pull_out: Optional[torch.Tensor] = None
         self.pull_mc_ptr = 0
-        if symm_rows > 0 and self.comm.pull is not None:
+        if symm_rows > 0:
             out, mc_ptr = _alloc_symm(
                 group, (self.world_size * symm_rows, local_width), dtype
             )
@@ -114,6 +114,21 @@ class NVLinkVocabGather(VocabGather):
             else:
                 logger.warning("NVLink vocab gather: no multicast alias, pull path off")
 
+    # the shared workspace is allocated on first use, not at construction
+    @cached_property
+    def comm(self):
+        from .configs.custom_all_reduce_v2 import get_all_reduce_config
+
+        # the custom all-reduce's tuned widths, which these kernels launch with
+        config = get_all_reduce_config(self._lease.world_size)
+        return self._lease.get_communicator(
+            push_blocks=config.num_push_blocks, pull_blocks=config.num_pull_blocks
+        )
+
+    @property
+    def slot_bytes(self) -> int:
+        return self._lease.request.push_slot_bytes
+
     def __call__(self, local: torch.Tensor) -> torch.Tensor:
         rows = local.shape[0]
         if local.nbytes <= self.slot_bytes:
@@ -126,12 +141,19 @@ class NVLinkVocabGather(VocabGather):
     def gather_stacked(self, local: torch.Tensor) -> torch.Tensor:
         # Compact argmax partials need rank-major output, no symmetric pull buffer.
         if (
-            local.is_contiguous()
-            and local.shape[1] * local.element_size() % 16 == 0
+            local.shape[1] * local.element_size() % 16 == 0
             and local.nbytes <= self.slot_bytes
         ):
             return self._push_stacked(local)
         return self.fallback.gather_stacked(local)
+
+    @staticmethod
+    def _kernel_input(local: torch.Tensor) -> torch.Tensor:
+        # Storage offsets and strides can differ across ranks. Fix them locally
+        # so every rank still enters the same collective.
+        if local.is_contiguous() and local.data_ptr() % 16 == 0:
+            return local
+        return local.clone(memory_format=torch.contiguous_format)
 
     def _push(self, local: torch.Tensor) -> torch.Tensor:
         return self._unstack(self._push_stacked(local))
@@ -143,13 +165,15 @@ class NVLinkVocabGather(VocabGather):
         gathered = torch.empty(
             (self.world_size * rows, width), dtype=local.dtype, device=local.device
         )
-        nvlink_comm.all_gather_push(self.comm, local, gathered)
+        nvlink_comm.all_gather_push(self.comm, self._kernel_input(local), gathered)
         return gathered
 
     def _pull(self, local: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.communication import nvlink_comm
 
-        nvlink_comm.all_gather_pull(self.comm, local, out, out_mc_ptr=self.pull_mc_ptr)
+        nvlink_comm.all_gather_pull(
+            self.comm, self._kernel_input(local), out, out_mc_ptr=self.pull_mc_ptr
+        )
         full = self._unstack(out)
         # the transpose copies except at one row, where it would alias the
         # shared buffer that the next call overwrites
@@ -167,19 +191,39 @@ class NVLinkVocabGather(VocabGather):
         )
 
 
-def _nvlink_ca_comm(group, *, local_width: int, dtype: torch.dtype):
-    ca_comm = getattr(group, "ca_comm", None)
-    if ca_comm is None or getattr(ca_comm, "disabled", True):
-        return None
-    comm = getattr(ca_comm, "obj", None)
-    if comm is None or not getattr(ca_comm, "has_multicast", False):
-        return None
-    if comm.push is None or comm.world_size != group.world_size:
-        return None
+def _nvlink_lease(
+    group,
+    *,
+    local_width: int,
+    dtype: torch.dtype,
+    symm_rows: int,
+    push_slot_bytes: Optional[int],
+):
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        V2_PUSH_SLOT,
+        WorkspaceRequest,
+        is_multicast_supported,
+        request_group_workspace,
+    )
+
     # the kernels move 16-byte vectors along the row
     if local_width % (128 // torch.finfo(dtype).bits) != 0:
         return None
-    return ca_comm
+    # a request is allocated at finalize even when nothing uses it
+    if not is_multicast_supported(group.cpu_group, group.device):
+        return None
+    # the pull path needs semaphores; any request gets at least one per SM
+    lease = request_group_workspace(
+        group,
+        WorkspaceRequest(
+            owner="vocab_gather",
+            push_slot_bytes=(
+                V2_PUSH_SLOT if push_slot_bytes is None else push_slot_bytes
+            ),
+            semaphores=int(symm_rows > 0),
+        ),
+    )
+    return lease
 
 
 def _default_symm_rows() -> int:
@@ -202,25 +246,35 @@ def make_vocab_gather(
     dtype: torch.dtype = torch.float32,
     prefer_nvlink: bool = True,
     symm_rows: Optional[int] = None,
+    push_slot_bytes: Optional[int] = None,
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
-    group's custom all-reduce has a multicast plane (and ``prefer_nvlink``),
+    group's symmetric workspace has multicast (and ``prefer_nvlink``),
     the NCCL ring otherwise. ``symm_rows`` is the row capacity of the NVLink
     gather's symmetric-memory output for slices past the push slot; None sizes
-    it for the server's largest batch, 0 leaves those slices to NCCL."""
+    it for the server's largest batch, 0 leaves those slices to NCCL.
+    ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
     if not prefer_nvlink:
         return nccl
-    ca_comm = _nvlink_ca_comm(group, local_width=local_width, dtype=dtype)
-    if ca_comm is None:
+    if symm_rows is None:
+        symm_rows = _default_symm_rows()
+    lease = _nvlink_lease(
+        group,
+        local_width=local_width,
+        dtype=dtype,
+        symm_rows=symm_rows,
+        push_slot_bytes=push_slot_bytes,
+    )
+    if lease is None:
         return nccl
     return NVLinkVocabGather(
-        ca_comm=ca_comm,
+        lease=lease,
         group=group,
         local_width=local_width,
         dtype=dtype,
-        symm_rows=_default_symm_rows() if symm_rows is None else symm_rows,
+        symm_rows=symm_rows,
         fallback=nccl,
     )

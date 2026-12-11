@@ -2,6 +2,7 @@
 title: Ministral-3
 metatags:
     description: "Deploy Mistral 3 with SGLang - deployment configurations and usage patterns for Mistral's latest model."
+modalities: [text]
 ---
 
 import { Ministral3Deployment } from '/src/snippets/autoregressive/ministral-3-deployment.jsx';
@@ -105,7 +106,7 @@ sglang serve \
 #####  Low Concurrency
 - Benchmark Command:
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model mistralai/Ministral-3-14B-Instruct-2512 \
   --dataset-name random \
@@ -159,7 +160,7 @@ Max ITL (ms):                            8.45
 ##### Medium Concurrency
 - Benchmark Command:
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model mistralai/Ministral-3-14B-Instruct-2512 \
   --dataset-name random \
@@ -212,7 +213,7 @@ Max ITL (ms):                            888.63
 ##### High Concurrency
 - Benchmark Command:
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model mistralai/Ministral-3-14B-Instruct-2512 \
   --dataset-name random \
