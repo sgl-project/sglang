@@ -21,7 +21,7 @@ import torch
 
 from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
-from sglang.srt.live_update.cuda_graph.probe import capture_op_params
+from sglang.srt.live_update.cuda_graph.probe import CapturedNode, capture_op_params
 from sglang.srt.live_update.cuda_graph.registry import (
     GraphEntry,
     GraphRegistry,
@@ -54,6 +54,7 @@ class _Patched:
     # Cloned template snapshot kept only when OpSwap modified node launch attributes, so undo restores them.
     attr_backup: object = None
     attr_undo: list = field(default_factory=list)  # (dst_node, orig_node_in_attr_backup)
+    memset_undo: list = field(default_factory=list)  # (node, CUDA_MEMSET_NODE_PARAMS before the edit)
 
 
 @dataclass
@@ -151,16 +152,14 @@ class CudaGraphUpdater:
         op_impls: Optional[Mapping[str, Callable]],
     ) -> tuple[
         list,
-        dict[int, list[tuple[OpSite, driver.OwnedArgs, object, object, bool]]],
+        dict[int, list[tuple[OpSite, list[CapturedNode], bool]]],
     ]:
-        """Re-run each ``OpSwap``'s new host launcher across all recorded sites in one throwaway capture per op."""
+        """Re-run each ``OpSwap``'s new host launcher across all recorded sites in throwaway captures."""
         if not gp.op_swaps:
             return [], {}
         impls = op_impls or {}
         keep_graphs: list = []
-        per_entry: dict[
-            int, list[tuple[OpSite, driver.OwnedArgs, object, object, bool]]
-        ] = {}
+        per_entry: dict[int, list[tuple[OpSite, list[CapturedNode], bool]]] = {}
         for op_swap in gp.op_swaps:
             if op_swap.op not in impls:
                 raise GraphUpdateRefused(
@@ -174,18 +173,29 @@ class CudaGraphUpdater:
             ]
             if not pairs:
                 continue
-            tmp_g, captured = capture_op_params(
+            tmp_gs, chains = capture_op_params(
                 impls[op_swap.op], [s for _, s in pairs]
             )
-            if tmp_g is not None:
-                keep_graphs.append(tmp_g)
-            for (e, site), (args_buf, params, src_node, _, _) in zip(
-                pairs, captured, strict=True
-            ):
+            keep_graphs.extend(tmp_gs)
+            for (e, site), chain in zip(pairs, chains, strict=True):
                 per_entry.setdefault(id(e), []).append(
-                    (site, args_buf, params, src_node, op_swap.pdl_safe)
+                    (site, chain, op_swap.pdl_safe)
                 )
         return keep_graphs, per_entry
+
+    @staticmethod
+    def _op_edits_match_topology(
+        op_edits: Sequence[tuple[OpSite, list[CapturedNode], bool]],
+    ) -> bool:
+        for site, chain, _ in op_edits:
+            if len(site.nodes) != len(chain):
+                return False
+            if any(
+                driver.node_kind(old_n) != spec.kind
+                for old_n, spec in zip(site.nodes, chain)
+            ):
+                return False
+        return True
 
     def apply(
         self,
@@ -212,23 +222,38 @@ class CudaGraphUpdater:
         try:
             for e, _ in hits:
                 op_edits = relaunch.get(id(e), ())
-                if gp.action is GraphAction.PATCH:
+                needs_splice = bool(op_edits) and not self._op_edits_match_topology(
+                    op_edits
+                )
+                if gp.action is GraphAction.PATCH and not needs_splice:
                     undo: list = []
+                    memset_undo: list = []
                     attr_backup = driver.clone(e.template) if op_edits else None
                     attr_undo: list = []
                     receipt.nodes += self._edit(e.template, gp, undo, receipt._keep)
-                    for site, args_buf, new_params, src_node, _ in op_edits:
-                        old_k = driver.kernel_node_at(site.node)
-                        old_args = driver.OwnedArgs(old_k)
-                        receipt._keep.append(old_args)
-                        undo.append((site.node, driver.node_params(old_k, old_args)))
-                        attr_undo.append(
-                            (site.node, driver.find_in_clone(site.node, attr_backup))
-                        )
-                        receipt._keep.append(args_buf)
-                        driver.set_params(site.node, new_params)
-                        driver.copy_node_attributes(site.node, src_node)
-                        receipt.nodes += 1
+                    for site, chain, _ in op_edits:
+                        for old_n, spec in zip(site.nodes, chain):
+                            if spec.kind == "kernel":
+                                old_k = driver.kernel_node_at(old_n)
+                                old_args = driver.OwnedArgs(old_k)
+                                receipt._keep.append(old_args)
+                                undo.append(
+                                    (old_n, driver.node_params(old_k, old_args))
+                                )
+                                attr_undo.append(
+                                    (old_n, driver.find_in_clone(old_n, attr_backup))
+                                )
+                                if spec.args_buf is not None:
+                                    receipt._keep.append(spec.args_buf)
+                                driver.set_params(old_n, spec.params)
+                                if spec.src_node is not None:
+                                    driver.copy_node_attributes(old_n, spec.src_node)
+                            else:
+                                memset_undo.append(
+                                    (old_n, driver.memset_params(old_n))
+                                )
+                                driver.set_memset_params(old_n, spec.params)
+                            receipt.nodes += 1
                     ok, why = driver.exec_update(e.exec(), e.template)
                     if not ok:
                         if op_edits:
@@ -237,6 +262,8 @@ class CudaGraphUpdater:
                             work = driver.clone(e.template)
                             for node, params in undo:
                                 driver.set_params(node, params)
+                            for node, params in memset_undo:
+                                driver.set_memset_params(node, params)
                             for dst_node, orig_node in attr_undo:
                                 driver.copy_node_attributes(dst_node, orig_node)
                             if attr_backup is not None:
@@ -254,7 +281,7 @@ class CudaGraphUpdater:
                             )
                     else:
                         receipt._patched.append(
-                            _Patched(e, undo, attr_backup, attr_undo)
+                            _Patched(e, undo, attr_backup, attr_undo, memset_undo)
                         )
                         if gp.compact:
                             self._install(e, e.template, receipt)
@@ -262,22 +289,49 @@ class CudaGraphUpdater:
                             self._updated.add(e)
                 else:
                     work = driver.clone(e.template)
+                    site_overrides: dict[int, tuple] = {}
                     try:
                         receipt.nodes += self._edit(work, gp, None, receipt._keep)
-                        for site, args_buf, new_params, src_node, pdl_safe in op_edits:
-                            node = driver.find_in_clone(site.node, work)
-                            receipt._keep.append(args_buf)
-                            driver.set_params(node, new_params)
-                            driver.copy_node_attributes(node, src_node)
-                            receipt.nodes += 1
-                            if not pdl_safe:
-                                receipt.nodes += (
-                                    driver.serialize_inputs(work, node) > 0
-                                )
+                        for site, chain, pdl_safe in op_edits:
+                            for spec in chain:
+                                if spec.args_buf is not None:
+                                    receipt._keep.append(spec.args_buf)
+                            work_old = [
+                                driver.find_in_clone(n, work) for n in site.nodes
+                            ]
+                            if len(work_old) == len(chain) and all(
+                                driver.node_kind(o) == s.kind
+                                for o, s in zip(work_old, chain)
+                            ):
+                                for old_n, spec in zip(work_old, chain):
+                                    if spec.kind == "kernel":
+                                        driver.set_params(old_n, spec.params)
+                                        if spec.src_node is not None:
+                                            driver.copy_node_attributes(
+                                                old_n, spec.src_node
+                                            )
+                                    else:
+                                        driver.set_memset_params(old_n, spec.params)
+                                if not pdl_safe and chain[0].kind == "kernel":
+                                    receipt.nodes += (
+                                        driver.serialize_inputs(work, work_old[0]) > 0
+                                    )
+                                site_overrides[id(site)] = tuple(work_old)
+                            else:
+                                try:
+                                    new_work_nodes = driver.splice_chain(
+                                        work, work_old, chain, pdl_safe=pdl_safe
+                                    )
+                                except ValueError as exc:
+                                    raise GraphUpdateRefused(
+                                        f"{e.tag}: op {site.op}: {exc}"
+                                    ) from exc
+                                site_overrides[id(site)] = tuple(new_work_nodes)
+                            receipt.nodes += len(chain)
                     except Exception:
                         driver.destroy_graph(work)
                         raise
-                    self._install(e, work, receipt)
+                    self._install(e, work, receipt, site_overrides=site_overrides)
                 receipt.graphs += 1
             tmp_graphs.clear()
             receipt.apply_ms = (time.perf_counter() - t1) * 1e3
@@ -335,6 +389,8 @@ class CudaGraphUpdater:
                 continue
             for node, params in rec.undo:
                 driver.set_params(node, params)
+            for node, params in rec.memset_undo:
+                driver.set_memset_params(node, params)
             for dst_node, orig_node in rec.attr_undo:
                 driver.copy_node_attributes(dst_node, orig_node)
             if rec.attr_backup is not None:
@@ -379,6 +435,7 @@ class CudaGraphUpdater:
                     driver.destroy_graph(t)
         for rec in receipt._patched:
             rec.undo.clear()
+            rec.memset_undo.clear()
             rec.attr_undo.clear()
             if rec.attr_backup is not None:
                 driver.destroy_graph(rec.attr_backup)
@@ -515,7 +572,14 @@ class CudaGraphUpdater:
                         n += 1
         return n
 
-    def _install(self, e: GraphEntry, template, receipt: GraphReceipt) -> None:
+    def _install(
+        self,
+        e: GraphEntry,
+        template,
+        receipt: GraphReceipt,
+        *,
+        site_overrides: Optional[Mapping[int, tuple]] = None,
+    ) -> None:
         names = {k.name for k in driver.kernel_nodes(template)}
         if any(tag in name for name in names for tag in _RANDOM_KERNELS):
             raise GraphUpdateRefused(
@@ -533,10 +597,15 @@ class CudaGraphUpdater:
             _Installed(e, e.template, previous, new_exec, torch_copy, old_sites)
         )
         if template is not e.template and e.sites:
+            overrides = site_overrides or {}
             e.sites = [
                 OpSite(
                     op=s.op,
-                    node=driver.find_in_clone(s.node, template),
+                    nodes=(
+                        overrides[id(s)]
+                        if id(s) in overrides
+                        else tuple(driver.find_in_clone(n, template) for n in s.nodes)
+                    ),
                     args=s.args,
                     kwargs=s.kwargs,
                 )

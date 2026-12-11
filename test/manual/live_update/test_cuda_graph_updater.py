@@ -477,6 +477,102 @@ class TestCudaGraphUpdater(unittest.TestCase):
                 g_hi.reset()
                 reg.entries()
 
+    def test_op_relaunch_multi_node_splice_and_undo(self):
+        """Test N -> 1 (memset + 2 kernels -> 1 kernel) and 1 -> 2 splicing with REINSTANTIATE fallback + undo."""
+        reg = get_registry()
+        upd = CudaGraphUpdater(reg)
+        x = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16)
+        out = torch.empty(8, 128, device="cuda", dtype=torch.bfloat16)
+        out_post = torch.empty(8, 128, device="cuda", dtype=torch.bfloat16)
+
+        def multi_op(inp, dst):
+            dst.zero_()  # emits a MEMSET node
+            silu_and_mul(inp, dst)  # kernel 1
+            gelu_tanh_and_mul(inp, dst)  # kernel 2 (overwrites dst)
+
+        def single_op(inp, dst):
+            silu_and_mul(inp, dst)  # single kernel
+
+        # Warm up both outside capture.
+        multi_op(x, out)
+        single_op(x, out)
+        silu_and_mul(x, out_post)
+        torch.cuda.synchronize()
+
+        def want(fn):
+            w = torch.empty_like(out)
+            fn(x, w)
+            torch.cuda.synchronize()
+            return w
+
+        want_multi = want(multi_op)
+        want_single = want(single_op)
+
+        g = torch.cuda.CUDAGraph()
+        try:
+            with reg.scope("decode"), torch.cuda.graph(g):
+                silu_and_mul(x, out_post)  # predecessor node outside op
+                reg.record_op("splice_op", multi_op, x, out)  # 3 nodes (memset + 2 kernels)
+                reg.record_op("splice_op", multi_op, x, out)  # adjacent 2nd site (3 nodes)
+                silu_and_mul(x, out_post)  # successor node outside op
+            torch.cuda.synchronize()
+
+            entry = [e for e in reg.entries() if e.sites][0]
+            self.assertEqual(len(entry.sites), 2)
+            self.assertEqual(len(entry.sites[0].nodes), 3)
+            self.assertEqual(len(entry.sites[1].nodes), 3)
+
+            # Canary N -> 1 (3 nodes -> 1 node) and apply.
+            op_swap = verify_op_swap(
+                OpSwap(op="splice_op", pdl_safe=True),
+                multi_op,
+                single_op,
+                [((x, out), {}, lambda a, kw, r: a[1])],
+                labels=("8x256",),
+            )
+            self.assertTrue(op_swap.canary_verified)
+            self.assertEqual(op_swap.mismatches, ())
+            gp = upd.plan(plan=PLAN, op_swaps=[op_swap])
+            receipt1 = upd.apply(gp, op_impls={"splice_op": single_op})
+            try:
+                # Topology changed (3 -> 1), so updater automatically installed a reinstantiated exec.
+                self.assertEqual(receipt1.graphs, 1)
+                self.assertEqual(receipt1.installed, 1)
+                self.assertEqual(len(entry.sites[0].nodes), 1)
+                self.assertEqual(len(entry.sites[1].nodes), 1)
+                out.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out, want_single))
+
+                # Chain a second update back from 1 -> 3 nodes on the newly spliced sites!
+                receipt2 = upd.apply(gp, op_impls={"splice_op": multi_op})
+                try:
+                    self.assertEqual(receipt2.installed, 1)
+                    self.assertEqual(len(entry.sites[0].nodes), 3)
+                    out.zero_()
+                    g.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(out, want_multi))
+                finally:
+                    upd.undo(receipt2)
+                self.assertEqual(len(entry.sites[0].nodes), 1)
+                out.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out, want_single))
+            finally:
+                upd.undo(receipt1)
+            # Undo restores original 3-node template and site handles.
+            self.assertEqual(len(entry.sites[0].nodes), 3)
+            out.zero_()
+            g.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(out, want_multi))
+        finally:
+            g.reset()
+            reg.entries()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

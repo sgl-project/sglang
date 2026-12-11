@@ -103,12 +103,17 @@ def materialize_value(v: Any) -> Any:
 
 @dataclass
 class OpSite:
-    """One recorded single-kernel op call bound to its ``CUgraphNode`` in a ``GraphEntry.template``."""
+    """One recorded op call bound to its ordered ``CUgraphNode`` chain in a ``GraphEntry.template``."""
 
     op: str
-    node: object  # CUgraphNode inside GraphEntry.template
+    nodes: tuple  # ordered CUgraphNode handles (length >= 1) inside GraphEntry.template
     args: tuple
     kwargs: dict
+
+    @property
+    def node(self):
+        """Entry node of this site's chain."""
+        return self.nodes[0]
 
 
 @dataclass(eq=False)
@@ -181,8 +186,8 @@ class GraphRegistry:
     def record_op(
         self, op_id: str, fn: Callable, *args: Any, **kwargs: Any
     ) -> Any:
-        """Run ``fn(*args, **kwargs)`` and, if currently capturing inside a registered scope, record the single
-        kernel node it added along with non-owning metadata of its arguments."""
+        """Run ``fn(*args, **kwargs)`` and, if currently capturing inside a registered scope, record the linear
+        chain of kernel/memset nodes it added along with non-owning metadata of its arguments."""
         if (
             self._suspended
             or _GLOBAL_SUSPENDED
@@ -196,15 +201,17 @@ class GraphRegistry:
         before_ids = {int(n) for n in driver.nodes(cap_graph)}
         out = fn(*args, **kwargs)
         added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
-        if len(added) == 1 and driver.is_kernel_node(added[0]):
-            try:
-                f_args = tuple(_freeze_value(a) for a in args)
-                f_kwargs = {k: _freeze_value(v) for k, v in kwargs.items()}
-            except _Unfreezable:
-                return out
-            self._pending_sites.setdefault(int(cap_graph), []).append(
-                (op_id, added[0], f_args, f_kwargs)
-            )
+        if not added:
+            return out
+        try:
+            ordered = tuple(driver.ordered_subgraph_nodes(cap_graph, added))
+            f_args = tuple(_freeze_value(a) for a in args)
+            f_kwargs = {k: _freeze_value(v) for k, v in kwargs.items()}
+        except (ValueError, _Unfreezable):
+            return out
+        self._pending_sites.setdefault(int(cap_graph), []).append(
+            (op_id, ordered, f_args, f_kwargs)
+        )
         return out
 
     def _on_capture_end(self, g) -> None:
@@ -216,11 +223,11 @@ class GraphRegistry:
         sites = [
             OpSite(
                 op=op_id,
-                node=driver.find_in_clone(orig_node, template),
+                nodes=tuple(driver.find_in_clone(n, template) for n in orig_nodes),
                 args=f_args,
                 kwargs=f_kwargs,
             )
-            for op_id, orig_node, f_args, f_kwargs in pending
+            for op_id, orig_nodes, f_args, f_kwargs in pending
         ]
         self._entries.append(
             GraphEntry(

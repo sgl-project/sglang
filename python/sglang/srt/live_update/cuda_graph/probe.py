@@ -7,6 +7,7 @@ a KernelSwap needs: equal configurations at every probed shape mark the launcher
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 import msgspec
@@ -193,29 +194,81 @@ def _shape_sig(v: Any) -> Any:
     return v
 
 
+@dataclass
+class CapturedNode:
+    """One kernel or memset node captured from a re-launched op host launcher."""
+
+    kind: str  # "kernel" or "memset"
+    params: object
+    args_buf: Optional[driver.OwnedArgs] = None
+    src_node: object = None
+    func: int = 0
+    name: str = ""
+
+
+def _build_captured_chain(op: str, graph, added: list) -> list[CapturedNode]:
+    if not added:
+        raise GraphUpdateRefused(f"op {op}: new host launcher emitted no nodes")
+    try:
+        ordered = driver.ordered_subgraph_nodes(graph, added)
+    except ValueError as exc:
+        raise GraphUpdateRefused(f"op {op}: {exc}") from exc
+    chain: list[CapturedNode] = []
+    for n in ordered:
+        kind = driver.node_kind(n)
+        if kind == "kernel":
+            k = driver.kernel_node_at(n)
+            if is_collective(k.name):
+                raise GraphUpdateRefused(
+                    f"op {op}: {k.name} is a collective kernel: every rank must change it together"
+                )
+            args_buf = driver.OwnedArgs(k)
+            chain.append(
+                CapturedNode(
+                    kind="kernel",
+                    params=driver.node_params(k, args_buf),
+                    args_buf=args_buf,
+                    src_node=k.node,
+                    func=k.func,
+                    name=k.name,
+                )
+            )
+        elif kind == "memset":
+            chain.append(CapturedNode(kind="memset", params=driver.memset_params(n)))
+        else:
+            raise GraphUpdateRefused(
+                f"op {op}: new host launcher emitted unsupported node kind {kind}"
+            )
+    return chain
+
+
 def capture_op_params(
     new_fn: Callable,
     sites: Sequence[OpSite],
     *,
     warmup: bool = True,
-) -> tuple[Optional[torch.cuda.CUDAGraph], list[tuple[driver.OwnedArgs, object, object, int, str]]]:
-    """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` in one throwaway stream capture.
+    chunk_size: int = 32,
+) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
+    """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` inside throwaway stream captures.
 
-    Returns ``(throwaway_graph, [(OwnedArgs, CUDA_KERNEL_NODE_PARAMS, src_node, CUfunction, name), ...])``
-    in exact ``sites`` order. Callers must keep ``throwaway_graph`` alive while copying launch attributes
-    from ``src_node`` via ``driver.copy_node_attributes``.
-    Refuses if ``new_fn`` allocates temporary CUDA memory during capture (which would leave dangling pointers),
-    emits != 1 kernel per site, emits non-kernel nodes, or launches a collective kernel.
+    Supports both 1-to-1 and N-to-M node chains of kernel and memset nodes (e.g. fusing a multi-kernel op
+    into a single-CTA kernel). Returns ``(throwaway_graphs, [chain_for_site_0, ...])`` in exact ``sites``
+    order; callers must keep ``throwaway_graphs`` alive while copying kernel launch attributes.
+    Refuses if ``new_fn`` allocates temporary CUDA memory during capture, emits non-kernel/memset nodes or
+    branches, emits zero nodes, or launches a collective kernel.
     """
     if not sites:
-        return None, []
+        return [], []
     op = sites[0].op
     if warmup:
         # Warm up once per distinct shape/dtype/scalar signature on scratch tensors so lazy JIT builds,
         # cuFuncSetAttribute (e.g. >48 KB dynamic smem), and static tables all happen outside capture.
         seen_sigs: set = set()
         for site in sites:
-            sig = (_shape_sig(site.args), tuple((k, _shape_sig(v)) for k, v in sorted(site.kwargs.items())))
+            sig = (
+                _shape_sig(site.args),
+                tuple((k, _shape_sig(v)) for k, v in sorted(site.kwargs.items())),
+            )
             if sig in seen_sigs:
                 continue
             seen_sigs.add(sig)
@@ -223,35 +276,34 @@ def capture_op_params(
             w_kwargs = {k: _dummy_like(v) for k, v in site.kwargs.items()}
             new_fn(*w_args, **w_kwargs)
         torch.cuda.synchronize()
-    alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
-    g = torch.cuda.CUDAGraph(keep_graph=True)
-    with get_registry().suspended(), torch.cuda.graph(g):
-        for site in sites:
-            args = tuple(materialize_value(a) for a in site.args)
-            kwargs = {k: materialize_value(v) for k, v in site.kwargs.items()}
-            new_fn(*args, **kwargs)
-    alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
-    if alloc_after != alloc_before:
-        raise GraphUpdateRefused(
-            f"op {op}: new host launcher allocated CUDA memory during capture; recapture it instead"
-        )
-    try:
-        new_nodes = driver.linear_kernel_nodes(driver.as_graph(g.raw_cuda_graph()))
-    except ValueError as exc:
-        raise GraphUpdateRefused(f"op {op}: {exc}") from exc
-    if len(new_nodes) != len(sites):
-        raise GraphUpdateRefused(
-            f"op {op}: new host launcher emitted {len(new_nodes)} kernels for {len(sites)} sites"
-        )
-    out = []
-    for k in new_nodes:
-        if is_collective(k.name):
+
+    keep_graphs: list[torch.cuda.CUDAGraph] = []
+    chains: list[list[CapturedNode]] = []
+    for start in range(0, len(sites), chunk_size):
+        chunk = sites[start : start + chunk_size]
+        alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        chunk_added: list[list] = []
+        with get_registry().suspended(), torch.cuda.graph(g):
+            cap_graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+            seen: set[int] = set()
+            for site in chunk:
+                args = tuple(materialize_value(a) for a in site.args)
+                kwargs = {k: materialize_value(v) for k, v in site.kwargs.items()}
+                new_fn(*args, **kwargs)
+                added = [n for n in driver.nodes(cap_graph) if int(n) not in seen]
+                seen.update(int(n) for n in added)
+                chunk_added.append(added)
+        alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+        if alloc_after != alloc_before:
             raise GraphUpdateRefused(
-                f"op {op}: {k.name} is a collective kernel: every rank must change it together"
+                f"op {op}: new host launcher allocated CUDA memory during capture; recapture it instead"
             )
-        args_buf = driver.OwnedArgs(k)
-        out.append((args_buf, driver.node_params(k, args_buf), k.node, k.func, k.name))
-    return g, out
+        raw = driver.as_graph(g.raw_cuda_graph())
+        for added in chunk_added:
+            chains.append(_build_captured_chain(op, raw, added))
+        keep_graphs.append(g)
+    return keep_graphs, chains
 
 
 def verify_op_swap(
@@ -264,9 +316,9 @@ def verify_op_swap(
     *,
     labels: Sequence[str] = (),
 ) -> OpSwap:
-    """Canary an ``OpSwap`` across ``samples``: capture ``old_fn``, replace its node params and launch attributes
-    from ``capture_op_params(new_fn, ...)``, replay on the initial inputs (safe for in-place ops), and compare
-    bit for bit with eager ``new_fn``. Records ``mismatches`` and ``canary_verified=True``."""
+    """Canary an ``OpSwap`` across ``samples``: capture ``old_fn`` (1 or more kernel/memset nodes), splice in
+    the node chain from ``capture_op_params(new_fn, ...)`` (params + launch attributes), replay on the initial
+    inputs (safe for in-place ops), and compare bit for bit with eager ``new_fn``."""
     bad = []
     for i, (args, kwargs, pick_out) in enumerate(samples):
         label = labels[i] if i < len(labels) else str(i)
@@ -285,20 +337,23 @@ def verify_op_swap(
         with get_registry().suspended(), torch.cuda.graph(g):
             o_ret = old_fn(*o_args, **o_kwargs)
         template = driver.as_graph(g.raw_cuda_graph())
+        args_bufs = []
         try:
-            (old_k,) = driver.linear_kernel_nodes(template)
+            old_nodes = driver.ordered_subgraph_nodes(template, driver.nodes(template))
             site = OpSite(
                 op=swap.op,
-                node=old_k.node,
+                nodes=tuple(old_nodes),
                 args=tuple(_freeze_value(a) for a in o_args),
                 kwargs={k: _freeze_value(v) for k, v in o_kwargs.items()},
             )
-            tmp_g, ((args_buf, new_params, src_node, _, _),) = capture_op_params(
+            tmp_gs, (new_chain,) = capture_op_params(
                 new_fn, [site], warmup=False
             )
-            driver.set_params(old_k.node, new_params)
-            driver.copy_node_attributes(old_k.node, src_node)
-            del tmp_g
+            args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
+            driver.splice_chain(
+                template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
+            )
+            del tmp_gs
             graph_exec = driver.instantiate(template)
         except (GraphUpdateRefused, ValueError, RuntimeError):
             bad.append(label)
@@ -307,14 +362,14 @@ def verify_op_swap(
             _copy_back(o_args, args)
             for k, v in kwargs.items():
                 _copy_back(o_kwargs[k], v)
-            got = pick_out(o_args, o_kwargs, o_ret)
             driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
+            got = pick_out(o_args, o_kwargs, o_ret)
             if not torch.equal(got, want):
                 bad.append(label)
         finally:
             driver.destroy_exec(graph_exec)
-            del args_buf
+            del args_bufs
     return msgspec.structs.replace(
         swap, mismatches=tuple(bad), canary_verified=True
     )
