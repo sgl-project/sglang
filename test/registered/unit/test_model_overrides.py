@@ -4968,7 +4968,11 @@ class TestErgoServingBundle(CustomTestCase):
                 patch(target, return_value=tok),
             ):
                 dkv = "fp8_e4m3" if ex else None
-                kw = {"enable_strict_thinking": strict} if ex else {}
+                kw = (
+                    {"enable_strict_thinking": strict, "moe_a2a_backend": "none"}
+                    if ex
+                    else {}
+                )
                 kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
                 kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
                 sa = ServerArgs(model_path="dummy", **kw)
@@ -4977,8 +4981,54 @@ class TestErgoServingBundle(CustomTestCase):
                 validate_declarations(sa, decls)
                 sa._resolved_overrides.extend(decls)
                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
-                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
+                vals += [expected_strict, "deep_gemm"]
+                vals += ["none" if ex else "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
+
+    def test_flashinfer_mxfp4_rejected(self):
+        from sglang.srt.configs.ergo import ErgoConfig
+        from sglang.srt.server_args import ServerArgs
+
+        routed_cfg = ErgoConfig(num_experts=8, num_hidden_layers=4, num_dense_blocks=1)
+        for kw in (
+            {
+                "ep_size": 8,
+                "moe_a2a_backend": "none",
+                "moe_runner_backend": "flashinfer_mxfp4",
+            },
+            {"ep_size": 1, "moe_runner_backend": "flashinfer_mxfp4"},
+        ):
+            with self.subTest(kind="routed", kw=kw):
+                sa = ServerArgs(model_path="dummy", skip_tokenizer_init=True, **kw)
+                sa.resolve_once()
+                with self.assertRaisesRegex(ValueError, "flashinfer_mxfp4"):
+                    collect_model_override_declarations(
+                        "ErgoForCausalLM", sa, routed_cfg
+                    )
+
+        for label, dense_cfg in (
+            ("num_experts=0", ErgoConfig(num_experts=0)),
+            (
+                "all_dense_blocks",
+                ErgoConfig(num_experts=8, num_hidden_layers=2, num_dense_blocks=2),
+            ),
+        ):
+            with self.subTest(kind=label):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    skip_tokenizer_init=True,
+                    ep_size=1,
+                    moe_runner_backend="flashinfer_mxfp4",
+                )
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, dense_cfg
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                self.assertEqual(
+                    resolution_result(sa, "moe_runner_backend"), "flashinfer_mxfp4"
+                )
 
 
 if __name__ == "__main__":

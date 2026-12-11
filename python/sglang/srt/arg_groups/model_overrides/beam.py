@@ -38,7 +38,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
         quantization in ("modelopt_fp4", "NVFP4")
         and get_platform().is_sm100
         and cfg.moe_runner_backend == "auto"
-        and cfg.moe_a2a_backend == "none"
+        and cfg.moe_a2a_backend in (None, "none")
     ):
         logger.info("Use flashinfer_trtllm as MoE runner backend for quantized Beam")
         overrides["moe_runner_backend"] = "flashinfer_trtllm"

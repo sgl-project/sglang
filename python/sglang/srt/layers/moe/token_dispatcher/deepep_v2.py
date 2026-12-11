@@ -120,9 +120,36 @@ def _ensure_fp8_quant_available() -> None:
 
 
 def _get_allow_hybrid_mode() -> bool:
-    # Multi-node is rejected with direct in server-args validation, so a hybrid
-    # mode here already covers every multi-node run.
     return get_exec().moe.deepep_v2_mode == "hybrid"
+
+
+def _validate_direct_mode_nvlink_domain(group: dist.ProcessGroup) -> None:
+    world_size = dist.get_world_size(group)
+    if world_size <= 1:
+        return
+    try:
+        tp_group = get_parallel().tp_group
+    except RuntimeError:
+        return
+    if tp_group is None or tp_group.device_group is not group:
+        return
+    cpu_group = tp_group.cpu_group
+    if cpu_group is None:
+        return
+    # Lazy import: custom_all_reduce_utils pulls CUDA/NVML helpers.
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+        in_one_nvlink_domain,
+    )
+
+    device = torch.device(
+        "cuda", torch.cuda.current_device() if torch.cuda.is_available() else 0
+    )
+    if not in_one_nvlink_domain(cpu_group, device):
+        raise ValueError(
+            "--deepep-v2-mode direct requires all ranks to share one NVLink "
+            f"domain (world_size={world_size}, rank={tp_group.rank_in_group}); "
+            "pass --deepep-v2-mode hybrid."
+        )
 
 
 def _quantize_for_deepep_v2_dispatch(
@@ -183,6 +210,9 @@ class DeepEPv2Buffer:
         )
         if state.buffer is not None and state.key == key:
             return state.buffer
+
+        if not allow_hybrid_mode:
+            _validate_direct_mode_nvlink_domain(group)
 
         # Native explicit teardown is unavailable unless explicitly_destroy=True.
         cls.destroy()

@@ -260,7 +260,7 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
         # Some models (e.g. Qwen3-MoE) then pick experts with torch.topk, outside select_experts.
         conflicts.append("a true-on-policy contract")
     if attn_tp_size_of(cfg) > 1 and (
-        cfg.moe_a2a_backend != "none"
+        cfg.moe_a2a_backend not in (None, "none")
         or cfg.dwdp_size > 1
         or cfg.enable_attn_tp_input_scattered
         or cfg.moe_dense_tp_size is not None
