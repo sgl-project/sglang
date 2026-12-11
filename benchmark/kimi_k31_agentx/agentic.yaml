@@ -1,0 +1,322 @@
+# Updated from SemiAnalysisAI/InferenceX#5511 (2f46089ea8) for Wave-11A-E k3.1-amd-agentX:
+#   - sgl-project/sglang:k3.1-amd-agentX @ ad009a9c4c
+#   - sgl-project/sgl-amd-mono:k3.1-amd-agentX @ bc12fd4c3c
+# Keeps only strict Pareto-frontier rungs on (tot tok/s/GPU, InferenceX P90 = 1000 / ITL_p90)
+# plus PR #5511's low-concurrency c1/c4/c16/c32 points, with the minimal code-verified env surface
+# (11 redundant/default-on env vars removed; HSA_NO_SCRATCH_RECLAIM=1 kept for MEC fw 38 cluster nodes).
+# No SGLANG_SIMULATE_ACC_* (InferenceX sets acceptance).
+
+base:
+  schema: 2
+  name: kimik3.1-fp4-mi355x-sglang-agentic
+  resources:
+    gpu_type: mi355x
+    gpus_per_node: 8
+  frontend:
+    type: sglang
+    enable_multiple_frontends: false
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  engine: sglang
+  # Loading the 1.56 TB checkpoint plus decode and prefill graph capture (~4m22s warm with fast_cache).
+  health_check:
+    max_attempts: 720
+    interval_seconds: 10
+  roles:
+    agg:
+      nodes: 1
+      args:
+        served-model-name: moonshotai/Kimi-K3.1-Pro
+        trust-remote-code: true
+        tensor-parallel-size: 8
+        kv-cache-dtype: fp8_e4m3
+        mem-fraction-static: 0.85
+        chunked-prefill-size: 16384
+        schedule-policy: shortest-prefill-first
+        prefill-decode-interval: 64
+        mamba-radix-cache-strategy: extra_buffer_lazy
+        max-mamba-cache-size: 260
+        mamba-track-interval: 2097152
+        cuda-graph-backend-prefill: breakable
+        cuda-graph-bs-prefill: [256, 512, 768, 1024, 1536, 2048, 3072, 4096]
+        weight-loader-prefetch-checkpoints: true
+        model-loader-extra-config: '{"enable_multithread_load": true}'
+        reasoning-parser: kimi_k3
+        tool-call-parser: kimi_k3
+        enable-metrics: true
+        enable-amd-monokernel: true
+        speculative-algorithm: DFLASH
+        speculative-draft-model-path: RadixArk/Kimi-K3.1-Dflash2-Preview-v2
+        speculative-draft-model-revision: b5459bb8e22fd543ef08cfd882696ca2ec28d9ef
+        speculative-draft-attention-backend: triton
+        speculative-draft-kv-cache-dtype: fp8_e4m3
+        # The golden AL curve was collected with block verification.
+        speculative-use-block-verification: true
+        # The current token plus 7 drafts.
+        speculative-num-draft-tokens: 8
+        # Without ReplaySSM, DFLASH keeps one KDA state per draft token and the KV pool collapses.
+        enable-linear-replayssm-spec: true
+        random-seed: 42
+        language-model-only: true
+      env:
+        PYTHONNOUSERSITE: '1'
+        # Outlast AIPerf's pooled connections past Uvicorn's keep-alive.
+        SGLANG_TIMEOUT_KEEP_ALIVE: '900'
+        # Core SGLang / AITER / K3.1 kernel masters (minimal non-default set on k3.1-amd-agentX).
+        SGLANG_USE_AITER: '1'
+        SGLANG_AITER_K3_OPT: '1'
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION: '1'
+        SGLANG_DOMINO_FUSED_ROLLOUT: '1'
+        AITER_SITUV2_A8W4: '1'
+        # Runtime & decode fast-paths (default False on AMD).
+        SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK: '1'
+        SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH: '1'
+        SGLANG_EAGER_INPUT_NO_COPY: '1'
+        # AITER custom collective cutoffs (16 MiB empirical crossover vs RCCL on MI355X).
+        AITER_CUSTOM_AR_DISABLE_LAMPORT: '1'
+        AITER_CUSTOM_AR_MAX_SIZE: '16777216'
+        AITER_CUSTOM_RS_MAX_SIZE: '16777216'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '16'
+        # ROCm / HIP runtime stability knobs.
+        DEBUG_HIP_DYNAMIC_QUEUES: '0'
+        HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
+        # Pinned host pools; registered pageable pools stall every GPU queue on page migration.
+        HSA_USERPTR_FOR_PAGED_MEM: '0'
+        # The MI355X nodes report MEC firmware 38, below the 177 that fixes the
+        # RCCL memory reclaim issue.
+        HSA_NO_SCRATCH_RECLAIM: '1'
+        RUSTUP_TOOLCHAIN: stable
+  benchmark:
+    env:
+      # Warmup can leave bytes unacknowledged past AIPerf's 30 s default.
+      AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'sglang:'
+
+override_tp8_c1:
+  roles:
+    agg:
+      args:
+        # One running request: agent fan-out queues instead of sharing decode steps.
+        max-running-requests: 1
+        cuda-graph-max-bs-decode: 1
+        chunked-prefill-size: 32768
+      env:
+        # Tiled copies of the narrow launches' bf16 weights (~7.4 GB/GPU); only one request runs.
+        SGLANG_AMD_MONO_K3_TILED: '1'
+  benchmark:
+    env:
+      CONC: '1'
+      KV_OFFLOADING: none
+
+override_tp8_c4:
+  roles:
+    agg:
+      args:
+        # One running request: the other sessions queue, which keeps decode steps short.
+        max-running-requests: 1
+        cuda-graph-max-bs-decode: 1
+        chunked-prefill-size: 32768
+        # Over an hour, 150 state slots keep the KV pool large enough for the sessions' prefixes.
+        max-mamba-cache-size: 150
+  benchmark:
+    env:
+      CONC: '4'
+      KV_OFFLOADING: none
+
+override_tp8_dcp8_c16:
+  roles:
+    agg:
+      args:
+        dcp-size: 8
+        dcp-comm-backend: a2a
+        mamba-full-memory-ratio: 0.65
+        enable-hierarchical-cache: true
+        hicache-ratio: 2.0
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+        max-running-requests: 6
+        cuda-graph-max-bs-decode: 6
+        prefill-decode-interval-min-bs: 4
+      env:
+        SGLANG_HICACHE_MAMBA_HOST_RATIO: '5'
+  benchmark:
+    env:
+      CONC: '16'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '950GB'
+
+override_tp8_dcp8_c32:
+  roles:
+    agg:
+      args:
+        dcp-size: 8
+        dcp-comm-backend: a2a
+        mamba-full-memory-ratio: 0.65
+        enable-hierarchical-cache: true
+        hicache-ratio: 2.0
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+        max-running-requests: 8
+        cuda-graph-max-bs-decode: 8
+        prefill-decode-interval-min-bs: 6
+      env:
+        SGLANG_HICACHE_MAMBA_HOST_RATIO: '5'
+  benchmark:
+    env:
+      CONC: '32'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '950GB'
+
+override_tp8_dcp8_c48:
+  roles:
+    agg:
+      args:
+        dcp-size: 8
+        dcp-comm-backend: a2a
+        enable-dsa-fp4-indexer: true
+        page-size: 8
+        mem-fraction-static: 0.890
+        mamba-full-memory-ratio: 0.65
+        max-mamba-cache-size: 320
+        enable-hierarchical-cache: true
+        hicache-ratio: 2.95
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+        radix-eviction-policy: state_cost
+        schedule-policy: lpm
+        schedule-conservativeness: 0.35
+        min-free-slots-delay: 1
+        # DSpark-interactivity Pareto point (InfX P90 >= 52; Wave-6G measured 22,718.6 @ 52.27 P90,
+        # Wave-11E projected >25-27k @ 52-60 P90 beating TokenSpeed DSpark on both axes).
+        max-running-requests: 48
+        cuda-graph-bs-decode: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]
+        cuda-graph-backend-prefill: disabled
+        prefill-decode-interval: 64
+        prefill-decode-interval-min-bs: 12
+        speculative-num-draft-tokens: 6
+      env:
+        SGLANG_HICACHE_MAMBA_HOST_DTYPE: int8
+        SGLANG_HICACHE_MAMBA_HOST_RATIO: '5.5'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '12'
+  benchmark:
+    env:
+      CONC: '48'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '980GB'
+
+override_tp8_dcp8_c72:
+  roles:
+    agg:
+      args:
+        dcp-size: 8
+        dcp-comm-backend: a2a
+        enable-dsa-fp4-indexer: true
+        page-size: 8
+        mem-fraction-static: 0.890
+        mamba-full-memory-ratio: 0.65
+        max-mamba-cache-size: 320
+        enable-hierarchical-cache: true
+        hicache-ratio: 2.95
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+        radix-eviction-policy: state_cost
+        schedule-policy: lpm
+        schedule-conservativeness: 0.35
+        min-free-slots-delay: 1
+        # vLLM-dominating Pareto point: 24,924.0 tot/GPU @ 35.24 InfX P90 (40.98 P50, 0-err).
+        max-running-requests: 48
+        cuda-graph-bs-decode: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]
+        cuda-graph-backend-prefill: disabled
+        prefill-decode-interval: 24
+        prefill-decode-interval-min-bs: 32
+        speculative-num-draft-tokens: 6
+      env:
+        SGLANG_HICACHE_MAMBA_HOST_DTYPE: int8
+        SGLANG_HICACHE_MAMBA_HOST_RATIO: '5.5'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '12'
+  benchmark:
+    env:
+      CONC: '72'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '980GB'
+
+override_tp8_dcp8_c88:
+  roles:
+    agg:
+      args:
+        dcp-size: 8
+        dcp-comm-backend: a2a
+        enable-dsa-fp4-indexer: true
+        page-size: 8
+        mem-fraction-static: 0.890
+        mamba-full-memory-ratio: 0.65
+        max-mamba-cache-size: 320
+        enable-hierarchical-cache: true
+        hicache-ratio: 2.95
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+        radix-eviction-policy: state_cost
+        schedule-policy: lpm
+        schedule-conservativeness: 0.35
+        min-free-slots-delay: 1
+        # Mid Pareto point: 25,723.5 tot/GPU @ 29.23 InfX P90 (36.30 P50, 0-err).
+        max-running-requests: 52
+        cuda-graph-bs-decode: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52]
+        cuda-graph-backend-prefill: disabled
+        prefill-decode-interval: 20
+        prefill-decode-interval-min-bs: 40
+        speculative-num-draft-tokens: 6
+      env:
+        SGLANG_HICACHE_MAMBA_HOST_DTYPE: int8
+        SGLANG_HICACHE_MAMBA_HOST_RATIO: '5.5'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '12'
+  benchmark:
+    env:
+      CONC: '88'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '980GB'
+
+override_tp8_dcp8_c96:
+  roles:
+    agg:
+      args:
+        dcp-size: 8
+        dcp-comm-backend: a2a
+        enable-dsa-fp4-indexer: true
+        page-size: 8
+        mem-fraction-static: 0.890
+        mamba-full-memory-ratio: 0.65
+        max-mamba-cache-size: 320
+        enable-hierarchical-cache: true
+        hicache-ratio: 2.95
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+        radix-eviction-policy: state_cost
+        schedule-policy: lpm
+        schedule-conservativeness: 0.35
+        min-free-slots-delay: 1
+        # Peak throughput Pareto point: 27,390.4 tot/GPU @ 27.93 InfX P90 (32.88 P50).
+        # Next sweep candidate: speculative-num-draft-tokens: 6, prefill-decode-interval: 16, min-bs: 56.
+        max-running-requests: 64
+        cuda-graph-bs-decode: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64]
+        cuda-graph-backend-prefill: disabled
+        prefill-decode-interval: 20
+        prefill-decode-interval-min-bs: 44
+        speculative-num-draft-tokens: 4
+      env:
+        SGLANG_HICACHE_MAMBA_HOST_DTYPE: int8
+        SGLANG_HICACHE_MAMBA_HOST_RATIO: '5.5'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '12'
+  benchmark:
+    env:
+      CONC: '96'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '980GB'
