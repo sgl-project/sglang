@@ -33,12 +33,10 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     visible_decode_seqlen_k,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
 
 _LAUNCH_PLAN_CAPACITY = 4096
 _WORKSPACE_CAPACITY = 64
 _WORKSPACE_VIEW_CAPACITY = 512
-_EMPTY_AUX_DATA = AuxData(None, None)
 _DECODE_REFERENCE_CORE_GHZ = 2.4
 _DECODE_POWER_OF_TWO_SPLITS = (1, 2, 4, 8, 16, 32, 64, 128)
 
@@ -1159,7 +1157,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             window_size_right,
             learnable_sink,
             None,
-            _EMPTY_AUX_DATA,
+            None,  # aux_data: None, not an empty AuxData (flash-attention#3297)
             None,
             0,
         )
@@ -1498,7 +1496,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             window_size_right,
             learnable_sink,
             None,
-            _EMPTY_AUX_DATA,
+            None,  # aux_data: None, not an empty AuxData (flash-attention#3297)
             None,
             0,
         )

@@ -2408,3 +2408,128 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__]))
+
+
+def _aux_data_warnings(caught):
+    return [w for w in caught if "aux_data" in str(w.message)]
+
+
+def test_sm120_entry_points_get_no_empty_aux_data(monkeypatch):
+    """Without score/mask mods the kernels are compiled and launched with aux_data=None.
+
+    An empty AuxData flattens to no JIT arguments, and the CuTe DSL warns that
+    "Argument aux_data ... cannot be converted to a JitArgument" while compiling
+    (Dao-AILab/flash-attention#3297). The warning is only raised on a cold
+    compile, so this test swaps in an empty in-memory compile cache. It covers
+    the interface compile path and both cached launch plans in fa4_sm120/runtime.py.
+    """
+    import warnings
+
+    from sglang.kernels.jit.cute_aot_cache import JITCache
+    from sglang.kernels.ops.attention.flash_attn.cute import interface
+
+    monkeypatch.setattr(interface._flash_attn_fwd, "compile_cache", JITCache())
+    sm120_forward_host.clear_launch_plans()
+    varlen_hits = []
+    original_try_varlen = sm120_forward_host.try_varlen
+
+    def record_varlen_hit(**kwargs):
+        result = original_try_varlen(**kwargs)
+        varlen_hits.append(result is not None)
+        return result
+
+    monkeypatch.setattr(sm120_forward_host, "try_varlen", record_varlen_hit)
+    paged_hits = _record_paged_cache_hits(monkeypatch)
+    torch.manual_seed(3297)
+
+    lengths, num_q_heads, num_kv_heads, head_dim = (37, 128), 8, 2, 128
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    q = torch.randn(
+        offsets[-1], num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        offsets[-1], num_kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+    reference = torch.cat(
+        [
+            _attention_reference(q[start:end], k[start:end], v[start:end], causal=True)[
+                0
+            ]
+            for start, end in zip(offsets[:-1], offsets[1:])
+        ]
+    )
+
+    batch_size, max_seqlen, page_size = 2, 256, 64
+    pages_per_request = max_seqlen // page_size
+    q_decode = torch.randn(
+        batch_size, num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    k_cache = torch.randn(
+        batch_size * pages_per_request,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.arange(
+        batch_size * pages_per_request, device="cuda", dtype=torch.int32
+    ).view(batch_size, pages_per_request)
+    cache_seqlens = torch.full(
+        (batch_size,), max_seqlen, device="cuda", dtype=torch.int32
+    )
+    cu_seqlens_q = torch.arange(batch_size + 1, device="cuda", dtype=torch.int32)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        varlen_outputs = [
+            flash_attn_varlen_func(
+                q,
+                k,
+                v,
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_k=cu_seqlens,
+                max_seqlen_q=max(lengths),
+                max_seqlen_k=max(lengths),
+                causal=True,
+            ).clone()
+            for _ in range(2)
+        ]
+        decode_outputs = [
+            flash_attn_with_kvcache(
+                q=q_decode,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=1,
+                max_seqlen_k=max_seqlen,
+                causal=True,
+                num_splits=0,
+            ).clone()
+            for _ in range(2)
+        ]
+        torch.cuda.synchronize()
+
+    assert not _aux_data_warnings(caught)
+    # The second call of each pair launches through the runtime's cached plan.
+    assert varlen_hits == [False, True]
+    assert not any(paged_hits[:-1]) and paged_hits[-1]
+    _assert_attention_close(varlen_outputs[0], reference)
+    torch.testing.assert_close(varlen_outputs[0], varlen_outputs[1], atol=0, rtol=0)
+    for batch in range(batch_size):
+        pages = page_table[batch].long()
+        decode_reference = _attention_reference(
+            q_decode[batch : batch + 1],
+            k_cache[pages].flatten(0, 1),
+            v_cache[pages].flatten(0, 1),
+            causal=True,
+        )[0]
+        _assert_attention_close(decode_outputs[0][batch : batch + 1], decode_reference)
+    torch.testing.assert_close(decode_outputs[0], decode_outputs[1], atol=0, rtol=0)

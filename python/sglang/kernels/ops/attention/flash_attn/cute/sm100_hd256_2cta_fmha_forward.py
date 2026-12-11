@@ -216,10 +216,12 @@ class BlackwellFusedMultiHeadAttentionForward:
         learnable_sink: Optional[cute.Tensor] = None,
         descale_tensors: Optional[DescaleTensors] = None,
         blocksparse_tensors: Optional[cute.Tensor] = None,
-        aux_data: AuxData = AuxData(),
+        aux_data: Optional[AuxData] = None,
         mBias: Optional[cute.Tensor] = None,
         stream: cuda.CUstream = None,
     ):
+        if cutlass.const_expr(aux_data is None):
+            aux_data = AuxData()
         assert mBias is None, "SM100 forward with head_dim=256 does not support bias"
         # Keep parity with FlashAttentionForwardSm100.__call__ interface.
         # (TODO@wangsiyu) Implement these features.

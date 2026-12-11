@@ -294,7 +294,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # DescaleTensors of (b, h_k) fp32 q/k/v descales, any may be None; FP8-KV only.
         descale_tensors=None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        aux_data: AuxData = AuxData(),
+        aux_data: Optional[AuxData] = None,
         mBias: Optional[
             cute.Tensor
         ] = None,  # (b, s_q, h, rel_extent_padded) or (total_q, h, rel_extent_padded)
@@ -307,6 +307,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         (batch_size, seqlen_q, num_head, head_dim):(_, _, _, 1)
         The FP8-KV dequant path instead takes fp16/bf16 Q and O with fp8 e4m3 K/V.
         """
+        if cutlass.const_expr(aux_data is None):
+            aux_data = AuxData()
 
         if const_expr(self.fp8_kv_dequant):
             self._check_fp8_kv_types(mQ, mK, mV, mO, blocksparse_tensors)

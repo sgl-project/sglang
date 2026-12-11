@@ -1106,11 +1106,13 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         window_size_right: Int32 | int | None = None,
         learnable_sink: Optional[cute.Tensor] = None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        aux_data: AuxData = AuxData(),
+        aux_data: Optional[AuxData] = None,
         mBias: Optional[cute.Tensor] = None,
         launch_split_combine_early: Int32 = Int32(0),
         stream: cuda.CUstream = None,
     ):
+        if cutlass.const_expr(aux_data is None):
+            aux_data = AuxData()
         assert blocksparse_tensors is None, "Block sparsity is not supported on SM120"
         assert (mBias is not None) == self.has_bias
         assert mPageTable is None or self.paged_kv, (
