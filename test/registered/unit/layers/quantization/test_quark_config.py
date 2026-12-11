@@ -7,10 +7,12 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 import importlib
 import os
 import sys
+import tempfile
 import types
 import unittest
 from contextlib import contextmanager
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -775,6 +777,58 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         for case, kwargs in cases.items():
             with self.subTest(case=case):
                 self.assertEqual(self._tp8(**kwargs).intermediate_pad, 0)
+
+
+class TestAiterCktileMxfp4GuardProbe(CustomTestCase):
+    """The probe finds the CK-Tile MXFP4 stage-2 check (ROCm/aiter#5232) in each
+    aiter layout: in aiter.fused_moe, and in aiter.moev2 re-exported from it
+    (ROCm/aiter#8912)."""
+
+    _STAGE2 = (
+        "def cktile_moe_stage2(w2, inter_dim):\n"
+        "    if inter_dim % 256 != 0:\n"
+        "        raise NotImplementedError(\n"
+        '            "CK-Tile MXFP4 stage2 requires inter_dim to be a multiple of 256; "\n'
+        '            f"got {inter_dim}"\n'
+        "        )\n"
+    )
+    _UNCHECKED_STAGE2 = "def cktile_moe_stage2(w2, inter_dim):\n    pass\n"
+    _LAYOUTS = {
+        "in_fused_moe": ({"aiter/fused_moe.py": _STAGE2}, True),
+        "in_moev2_reexported": (
+            {
+                "aiter/fused_moe.py": (
+                    "from aiter.moev2.segments.ck_tile import cktile_moe_stage2\n"
+                ),
+                "aiter/moev2/__init__.py": "",
+                "aiter/moev2/segments/__init__.py": "",
+                "aiter/moev2/segments/ck_tile.py": _STAGE2,
+            },
+            True,
+        ),
+        "before_the_check": ({"aiter/fused_moe.py": _UNCHECKED_STAGE2}, False),
+    }
+
+    def _probe(self, files):
+        probe = quark_moe._aiter_refuses_unaligned_cktile_mxfp4
+        with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules):
+            for name in [m for m in sys.modules if m.split(".")[0] == "aiter"]:
+                del sys.modules[name]
+            for path, text in {"aiter/__init__.py": "", **files}.items():
+                Path(root, path).parent.mkdir(parents=True, exist_ok=True)
+                Path(root, path).write_text(text)
+            importlib.invalidate_caches()
+            probe.cache_clear()
+            try:
+                with patch.object(sys, "path", [root, *sys.path]):
+                    return probe()
+            finally:
+                probe.cache_clear()
+
+    def test_finds_the_check_in_each_aiter_layout(self):
+        for layout, (files, refuses) in self._LAYOUTS.items():
+            with self.subTest(layout=layout):
+                self.assertIs(self._probe(files), refuses)
 
 
 _MXFP4_MOE_SPEC = {

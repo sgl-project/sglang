@@ -138,14 +138,17 @@ FLYDSL_MXFP4_PADDING_SIZE = 64
 def _aiter_refuses_unaligned_cktile_mxfp4() -> bool:
     """Whether aiter refuses its CK-Tile MXFP4 stage 2 at an intermediate width
     that is not a multiple of 256 (ROCm/aiter#5232); before, that kernel read
-    the wrong scale groups there. No capability flag exists, hence the probe;
-    an aiter whose source cannot be read keeps the generic alignment."""
+    the wrong scale groups there. No capability flag exists, hence the probe of
+    the stage-2 function's own check. It reads the function, not its module:
+    ROCm/aiter#8912 moved it to aiter.moev2 and re-exports it from
+    aiter.fused_moe. An aiter whose source cannot be read keeps the generic
+    alignment."""
     import inspect
 
     try:
-        import aiter.fused_moe
+        from aiter.fused_moe import cktile_moe_stage2
 
-        source = inspect.getsource(aiter.fused_moe)
+        source = inspect.getsource(cktile_moe_stage2)
     except (ImportError, OSError, TypeError):
         return False
     return "requires inter_dim to be a multiple of 256" in source
