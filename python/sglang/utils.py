@@ -510,28 +510,27 @@ def trim_overlap(existing_text, new_chunk):
 
 
 def stream_and_merge(llm, prompt, sampling_params):
-    """
-    1) Streams the text,
-    2) Removes chunk overlaps,
-    3) Returns the merged text.
-    """
+    """Stream and merge text using the Engine's configured output mode."""
+    incremental = llm.server_args.incremental_streaming_output
     final_text = ""
     for chunk in llm.generate(prompt, sampling_params, stream=True):
         chunk_text = chunk["text"]
-        cleaned_chunk = trim_overlap(final_text, chunk_text)
-        final_text += cleaned_chunk
+        final_text += (
+            chunk_text if incremental else trim_overlap(final_text, chunk_text)
+        )
     return final_text
 
 
 async def async_stream_and_merge(llm, prompt, sampling_params):
-    """
-    Streams tokens asynchronously, removes chunk overlaps,
-    and yields the cleaned chunk in real time for printing.
-    """
+    """Yield each text delta using the Engine's configured output mode."""
+    incremental = llm.server_args.incremental_streaming_output
     final_text = ""
     generator = await llm.async_generate(prompt, sampling_params, stream=True)
     async for chunk in generator:
         chunk_text = chunk["text"]
-        cleaned_chunk = trim_overlap(final_text, chunk_text)
-        final_text += cleaned_chunk
-        yield cleaned_chunk  # yield the non-overlapping portion
+        if incremental:
+            yield chunk_text
+        else:
+            cleaned_chunk = trim_overlap(final_text, chunk_text)
+            final_text += cleaned_chunk
+            yield cleaned_chunk
