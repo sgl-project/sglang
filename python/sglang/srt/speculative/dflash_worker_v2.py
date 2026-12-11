@@ -1241,7 +1241,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                         else make_draft_sampler_capture_hook(self._draft_sampler)
                     )
                     if self.corrector is not None:
-                        # The corrector's layer-independent inputs, beside the draft layers.
                         self.draft_model_runner.capture_head_hooks.append(
                             self._draft_sampler.capture_head_hook
                         )

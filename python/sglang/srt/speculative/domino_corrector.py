@@ -222,7 +222,6 @@ class TransformerCorrector(nn.Module):
         # corrector_rollout's stacked weights, and whether it serves a rollout shape
         self._kernel_weight_cache: dict = {}
         self._kernel_serves_cache: dict = {}
-        # weight[:, :hidden_size] in the rollout's wide dtype: (key, tensor), see _wide_head
         self._wide_head_cache: Optional[tuple] = None
 
     def project_context(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -435,11 +434,8 @@ class TransformerCorrector(nn.Module):
             num_slots
         )  # built here on a first call, not between the pool and the launch
         corrected = num_slots - num_unary_slots
-        # The two products over the draft hidden, as in the reference; ``hidden_products``
-        # (CorrectorDraftSampler's) computes both from the block's rows ``hidden_rows``, or
-        # returns None for a batch it does not serve.
+        # hidden_products(hidden_rows) -> (hidden_part, hidden_query), or None to compute here.
         if hidden_products is not None:
-            # The MK products give an FP32 hidden_part (the reference's wide dtype here).
             assert plan.wide == torch.float32, f"hidden_products: plan.wide {plan.wide}"
         products = None if hidden_products is None else hidden_products(hidden_rows)
         if products is None:
@@ -480,8 +476,7 @@ class TransformerCorrector(nn.Module):
         )
 
     def _wide_head(self, weight: torch.Tensor, hidden_size: int, dtype: torch.dtype):
-        """``weight[:, :hidden_size]`` in ``dtype``, converted once per weight version (the
-        conversion was a 3584-CTA copy in every draft replay)."""
+        """``weight[:, :hidden_size]`` in ``dtype``, cached per weight version."""
         try:
             version = weight._version
         except RuntimeError:  # an inference tensor has no version counter
@@ -491,7 +486,7 @@ class TransformerCorrector(nn.Module):
         if cached is not None and cached[0] == key:
             return cached[1]
         wide = weight[:, :hidden_size].to(dtype)
-        # A copy made during a capture holds data only once that graph replays: keep only eager ones.
+        # A copy made during capture holds data only after replay: cache eager copies only.
         if not (wide.is_cuda and torch.cuda.is_current_stream_capturing()):
             self._wide_head_cache = (key, wide)
         return wide
@@ -966,13 +961,9 @@ class CorrectorDraftSampler:
         # the draft hidden [batch * block_size, hidden]), set by a runtime before the draft
         # graph captures; it returns None for a batch it does not serve.
         self.pool_head: Optional[Callable] = None
-        # Another implementation of the rollout's two products over the draft hidden
-        # (one_launch_inputs' hidden_part [batch, slots, emb] in FP32 and hidden_query
-        # [batch, slots, width] in BF16) from the draft hidden [batch * block_size, hidden],
-        # set by a runtime before the draft graph captures; None for a batch it does not serve.
+        # Runtime override: draft hidden -> (hidden_part FP32, hidden_query BF16), or None.
         self.hidden_products: Optional[Callable] = None
-        # capture_head_hook's side stream, its block inputs for the tail hook, and every captured
-        # graph's copies of them (kept alive: the graphs read them on replay).
+        # capture_head_hook's stream and outputs; kept alive because captured graphs read them.
         self._side: Optional[torch.cuda.Stream] = None
         self._early: Optional[tuple] = None
         self._early_kept: list = []
@@ -1052,7 +1043,7 @@ class CorrectorDraftSampler:
         """
         bs = hidden_states.shape[0] // self.block_size
         hidden = hidden_states.view(bs, self.block_size, -1)[:, 1:]
-        # A block's first position is its anchor's. ``early``: computed by capture_head_hook.
+        # A block's first position is its anchor's; ``early`` comes from capture_head_hook.
         if early is None:
             context_kv, context_mask = self.context.gather(
                 req_pool_indices, positions.view(bs, self.block_size)[:, 0]
@@ -1138,9 +1129,8 @@ class CorrectorDraftSampler:
         return tokens, candidates, q_rows
 
     def capture_head_hook(self, runner, forward_batch) -> None:
-        """Draft graph head hook: the block's rollout inputs that do not depend on the draft
-        layers (the context window gather and its validity) on a side stream from the graph's
-        start, so they overlap the layers; the tail hook joins it before its first kernel."""
+        """Draft graph head hook: gathers the corrector context on a side stream while the
+        draft layers run; capture_hook joins it."""
         del runner
         if self._side is None:
             self._side = torch.cuda.Stream(device=self.out.device)
