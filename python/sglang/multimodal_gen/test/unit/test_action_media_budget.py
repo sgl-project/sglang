@@ -29,8 +29,11 @@ class TestActionMediaBudget(unittest.TestCase):
         with (
             TestClient(app) as client,
             patch.object(motubrain2, "infer_action", inspect_images),
-            patch.object(motubrain2, "action_generation_response", lambda out, *args, **kw: out),
+            patch.object(
+                motubrain2, "action_generation_response", lambda out, *args, **kw: out
+            ),
         ):
+
             def post(images):
                 return client.post(
                     "/v1/actions/generations", json={"input": {"images": images}}
