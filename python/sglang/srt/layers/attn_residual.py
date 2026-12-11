@@ -239,9 +239,10 @@ def _mix_fused(
             score_norm.variance_epsilon,
         )
     n_h_blocks = H // _BLOCK_H
+    max_rows = max(_MAX_ROWS, triton.next_power_of_2(nvb + 1))
 
     # Step 1: score each row (2D grid, full row-parallelism)
-    scores = torch.empty((T, _MAX_ROWS), dtype=torch.float32, device=prefix_sum.device)
+    scores = torch.empty((T, max_rows), dtype=torch.float32, device=prefix_sum.device)
     _score_kernel[(T, nvb + 1)](
         prefix_sum,
         bank,
@@ -272,7 +273,7 @@ def _mix_fused(
         scores.stride(0),
         out.stride(0),
         BLOCK_H=_BLOCK_H,
-        MAX_ROWS=_MAX_ROWS,
+        MAX_ROWS=max_rows,
         num_warps=4,
     )
     return out
