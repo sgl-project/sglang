@@ -453,20 +453,16 @@ def _rocm_gfx1250_configs(
     # so 134-158 us from 8 to 32 MB however large the chunks), and the hier
     # ring's 2m - 1 steps are half of ring_simple's 2 * (2m - 1): 9-32% faster
     # with a late rank, with and without CUDA graphs, from 12 to 64 MB.
+    # TP4 `=1`: 2shot_push_pairs (gathering through the pairs above 8 MB) keeps
+    # up to 12 MB, where hier_ring_simple lost to AITER back to back on DPX.
     hier_ring_from = (
-        {4: 8 * MB + 16, 8: 16 * MB + 16}
+        {4: 12 * MB + 16, 8: 16 * MB + 16}
         if dev_kernarg
         else {ws: cutoffs[ws][1] + 16 for ws in (4, 6, 8)}
     )
     configs = {
         ws: config(*cutoff, hier_ring_from.get(ws, 0)) for ws, cutoff in cutoffs.items()
     }
-    if dev_kernarg:
-        # TP8 on partition pairs: hier_2shot_push, tried before hier_ring_simple,
-        # beats 2shot_push by 21% and hier_ring_simple by 14% (10% / 11% with a
-        # late rank) at 16 MB; hier_ring_simple wins from 24 MB
-        tp8 = configs[8].graph._replace(hier_2shot_push=Range(8 * MB + 16, 16 * MB))
-        configs[8] = configs[8]._replace(graph=tp8, eager=tp8)
     # 12 and 16 ranks span two hosts in one fabric clique, a block per CU.
     # Tuned on partition pairs (6 + 6 and 8 + 8 ranks) back to back and with a
     # late rank, graph mode, alike with either HIP_FORCE_DEV_KERNARG, which
