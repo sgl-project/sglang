@@ -21,6 +21,7 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
@@ -291,6 +292,7 @@ class TestRunningReqsHooks(CustomTestCase):
         empty_request_lists(s)
         s.running_batch = running
         s.last_batch = None
+        s.inflight_steps = InflightSteps()
         move(running.reqs, s.running_reqs)
         s.enable_hisparse = False
         s.invariant_checker = _invariant_checker(s)

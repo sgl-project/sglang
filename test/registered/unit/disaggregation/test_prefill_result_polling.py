@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -188,7 +189,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
         self.last_batch = None
-        self.result_queue = deque()
+        self.inflight_steps = InflightSteps()
         self.deferred_responses = DeferredResponses(
             output_streamer=None,
             request_retirer=None,
@@ -261,7 +262,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.iteration += 1
         if self.iteration == len(self.arrivals):
             raise _StopLoop
-        self.depths.append(len(self.result_queue))
+        self.depths.append(len(self.inflight_steps))
         for name, iteration in self.ready_at.items():
             event = self.copy_events[name]
             event.ready = event.ready or self.iteration >= iteration
@@ -300,7 +301,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             if isinstance(req, TokenizedGenerateReqInput):
                 self.ready_batches.append(self.batches[int(req.rid)])
             elif isinstance(req, PauseGenerationReqInput):
-                assert len(self.result_queue) <= 1, "Pause bypassed a result wait"
+                assert len(self.inflight_steps) <= 1, "Pause bypassed a result wait"
                 self.pause_generation(req)
             elif isinstance(req, ContinueGenerationReqInput):
                 self.continue_generation(req)
@@ -311,7 +312,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
     def _record_scheduler_state_for_paused_engine(self):
         self.actions.append((self.iteration, "pause", None))
-        self.paused_states.append((self.last_batch, tuple(self.result_queue)))
+        self.paused_states.append((self.last_batch, tuple(self.inflight_steps)))
 
     def process_prefill_chunk(self, last_batch, running_batch):
         if last_batch is not None:
@@ -337,7 +338,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         return NextBatchPlan(batch_to_run=batch, running_batch=running_batch)
 
     def run_batch(self, batch):
-        assert len(self.result_queue) < 2, "Overwrote a live forward's keep-alive slot"
+        assert len(self.inflight_steps) < 2, (
+            "Overwrote a live forward's keep-alive slot"
+        )
         self.actions.append((self.iteration, "launch", batch.forward_iter))
         batch.add_inflight_step()
         return self.results[batch.forward_iter]
@@ -351,7 +354,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.actions.append((self.iteration, "barrier", None))
 
     def process_batch_result(self, batch, result):
-        assert all(pending is not result for _, pending in self.result_queue)
+        assert all(step.result is not result for step in self.inflight_steps)
         self.result_processes[batch.forward_iter] += 1
         self.actions.append((self.iteration, "process_result", batch.forward_iter))
         Scheduler.process_batch_result(self, batch, result)
@@ -525,7 +528,7 @@ class TestPrefillResultPolling(CustomTestCase):
                         scheduler.result_processes,
                         {name: 1 for name in range(1, shutdown_at + 1)},
                     )
-                    self.assertFalse(scheduler.result_queue)
+                    self.assertFalse(scheduler.inflight_steps)
 
     def test_transfers_are_polled_during_result_waits_only_when_enabled(self):
         for poll_transfers, expected in (

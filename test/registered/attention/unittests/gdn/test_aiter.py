@@ -1,6 +1,7 @@
 import importlib.util
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
@@ -127,12 +128,14 @@ class TestAiterGDNVerifyBackendPolicy(CustomTestCase):
             enable_linear_replayssm_spec=True,
         )
         with (
-            patch(
-                "sglang.srt.arg_groups.attention_hook._is_mamba2_ssd_model",
-                return_value=False,
-            ),
             override_platform(is_sm100=False),
             override_platform(is_cuda=False),
+            patch(
+                "sglang.srt.arg_groups.attention_hook.model_config_of",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(), is_draft_model=False
+                ),
+            ),
         ):
             with self.assertRaisesRegex(ValueError, "verify-backend aiter"):
                 handle_linear_attn_backend(args)

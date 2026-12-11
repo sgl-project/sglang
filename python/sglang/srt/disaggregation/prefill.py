@@ -23,7 +23,6 @@ import hashlib
 import logging
 import time
 from array import array
-from collections import deque
 from functools import partial
 from http import HTTPStatus
 from types import MappingProxyType
@@ -88,6 +87,7 @@ from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indi
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -263,8 +263,9 @@ def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -
     """Bootstrap prompt limit: the longest prompt admission can ever fit on an
     empty pool. Nothing downstream drops a longer one; it would wait at the
     head of the queue forever."""
-    # Strictest path, add_one_req_ignore_eos: page-rounded prompt, one page per
-    # shard, 1 new token and 1 spare token must stay below capacity.
+    # Strictest check, an ignore_eos request's decode projection: page-rounded
+    # prompt, one page per shard, 1 new token and 1 spare token must stay
+    # below capacity.
     return (capacity - shard_size * page_size - 3) // page_size * page_size
 
 
@@ -1152,7 +1153,6 @@ class SchedulerDisaggregationPrefillMixin:
         )
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
-        self.result_queue = deque()
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
@@ -1195,7 +1195,7 @@ class SchedulerDisaggregationPrefillMixin:
             # ShutdownReq to the other attention-DP ranks.
             if (
                 should_ingest_requests
-                and len(self.result_queue) < 2
+                and len(self.inflight_steps) < 2
                 and (
                     not self.gracefully_exit
                     or self.dp_attn_adapter.shutdown_vote_pending()
@@ -1231,7 +1231,7 @@ class SchedulerDisaggregationPrefillMixin:
                         war_barrier_pending = True
                     else:
                         self._apply_war_barrier()
-                    self.result_queue.append((batch.copy(), batch_result))
+                    self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
 
             if self.last_batch:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
@@ -1252,7 +1252,7 @@ class SchedulerDisaggregationPrefillMixin:
                         and self.disagg_prefill_transfer_queue
                     )
                 ):
-                    oldest_batch_result = self.result_queue[0][1]
+                    oldest_batch_result = self.inflight_steps.oldest().result
                     if (
                         not self.gracefully_exit
                         and not self.is_disagg_prefill_batch_result_ready(
@@ -1272,8 +1272,8 @@ class SchedulerDisaggregationPrefillMixin:
                         self._yield_gil_if_needed()
                         continue
                 # Process the oldest batch result.
-                oldest_batch, oldest_batch_result = self.result_queue.popleft()
-                self.process_batch_result(oldest_batch, oldest_batch_result)
+                oldest = self.inflight_steps.popleft()
+                self.process_batch_result(oldest.batch, oldest.result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
