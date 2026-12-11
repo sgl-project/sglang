@@ -5985,7 +5985,7 @@ def test_dfly_fused_sparse_offsets_beyond_int32(
             offsets[mask.data.astype(bool)].tolist()
         )
 
-    def record_load(ptrs, mask, other, cache_modifier, eviction_policy, is_volatile):
+    def record_load(ptrs, mask, other, *args, **kwargs):
         dtype = ptrs.get_element_ty()
         if dtype == tl.int32:
             record_offsets(reads, ptrs, mask, history)
@@ -5994,11 +5994,9 @@ def test_dfly_fused_sparse_offsets_beyond_int32(
             tensor = metadata if dtype == tl.int64 else active
         # Redirect all reads before dereferencing the virtual multi-GiB addresses.
         safe_ptrs = TensorHandle(ptrs.data * 0 + tensor.data_ptr(), ptrs.dtype)
-        return load(
-            safe_ptrs, mask, other, cache_modifier, eviction_policy, is_volatile
-        )
+        return load(safe_ptrs, mask, other, *args, **kwargs)
 
-    def record_store(ptrs, value, mask, cache_modifier, eviction_policy):
+    def record_store(ptrs, value, mask, *args, **kwargs):
         record_offsets(writes, ptrs, mask, out)
 
     monkeypatch.setattr(

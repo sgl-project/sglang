@@ -31,7 +31,8 @@ def _build_dfly_sparse_indices_stacked_kernel(
     plane = tl.program_id(2).to(tl.int64)
     req = tl.load(Req + row * REQ_STRIDE).to(tl.int64)
     anchor = tl.load(Anchors + row)
-    active = tl.load(Active + row)
+    # Normalize scalar bool to tl.int1 so interpreter splat keeps bool masks.
+    active = tl.where(tl.load(Active + row), True, False)
     for start in range(tl.cdiv(OUT_WIDTH, BLOCK)):
         col = start * BLOCK + tl.arange(0, BLOCK)
         history = tl.load(

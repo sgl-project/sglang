@@ -68,7 +68,12 @@ def _plan_dfly_inputs_kernel(
     row = tl.program_id(0)
     req = tl.load(Req + row * REQ_STRIDE).to(tl.int64)
     anchor = tl.load(Anchors + row * ANCHOR_STRIDE).to(tl.int64)
-    active = tl.load(Live + row * LIVE_STRIDE) & (anchor + WIDTH <= MAX_CONTEXT)
+    # Normalize scalar bool to tl.int1 so interpreter splat keeps bool masks.
+    active = tl.where(
+        tl.load(Live + row * LIVE_STRIDE) & (anchor + WIDTH <= MAX_CONTEXT),
+        True,
+        False,
+    )
     bonus = tl.load(Bonus + row * BONUS_STRIDE, mask=active, other=0)
     tl.store(AnchorOut + row, anchor)
     tl.store(ActiveOut + row, active)
