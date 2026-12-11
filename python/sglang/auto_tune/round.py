@@ -455,8 +455,10 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         choices=(0, 1),
         default=1,
         help=(
-            "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16 for HIP QuickReduce. 1 (the "
-            "server default) casts inside the timed kernel."
+            "ROCM_ and AITER_QUICK_REDUCE_CAST_BF16_TO_FP16 for HIP "
+            "QuickReduce, both set because each class reads its own. 1 (the "
+            "server default) casts inside the timed kernel, and a cast tensor "
+            "takes the float16 row of the class's minimum size table."
         ),
     )
     parser.add_argument(
@@ -519,19 +521,23 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ignore-acr-max-size",
         type=_bool01,
-        default=False,
+        default=True,
         help=(
-            "1: time AITER past AITER_CUSTOM_AR_MAX_SIZE, up to half its "
-            "registered pool. The server runs such a row the same way."
+            "1 (default): time AITER past AITER_CUSTOM_AR_MAX_SIZE, through "
+            "the call the server uses for such a row. A size its buffer "
+            "cannot take is reported where it fails, not predicted. 0 stops "
+            "at the cap, which leaves those sizes to the other backends."
         ),
     )
     parser.add_argument(
         "--ignore-scr-max-size",
         type=_bool01,
-        default=False,
+        default=True,
         help=(
-            "1: time SGLang's custom all-reduce past its max size, up to "
-            "its buffer. The server runs such a row the same way."
+            "1 (default): time SGLang's custom all-reduce past its max size, "
+            "through the call the server uses for such a row. A size its "
+            "buffer cannot take is reported where it fails, not predicted. "
+            "0 stops at the cap, which leaves those sizes to the others."
         ),
     )
 
