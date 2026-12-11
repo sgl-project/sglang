@@ -119,6 +119,9 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Ideogram 4",
       modelIds: [
+        "ideogram-ai/Ideogram-4.6-dev",
+        "ideogram-ai/Ideogram-4.6-dev-fp8",
+        "ideogram-ai/Ideogram-4.6-dev-nf4",
         "ideogram-ai/ideogram-4-fp8",
         "ideogram-ai/ideogram-4-nf4",
         "Comfy-Org/Ideogram-4",
@@ -285,6 +288,12 @@ export const DiffusionModelCatalog = ({ category }) => {
       name: "VDN-H3",
       modelIds: ["OpenVDN/vdn-minimax-h3"],
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#7-vdn-h3-hybrid-attention-8-step-distill",
+    },
+    {
+      name: "Vidu S3",
+      modelIds: ["GensPI/Vidu-S3"],
+      cookbook: "/cookbook/diffusion/GensPI/Vidu-S3",
+      note: "Offline Avatar and Editing, Mini and Pro.",
     },
     {
       name: "MAGI-2-preview",

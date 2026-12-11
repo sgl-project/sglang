@@ -767,6 +767,21 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
                 self.assertEqual(call.call_args.kwargs.get("pin_tactic"), expected)
 
 
+class TestFlashinferBatchInvariantMxfp8Dispatch(CustomTestCase):
+    """The dense MXFP8 GEMM's route under the deterministic mode (no GPU work):
+    FlashInfer's 128x4-scale backends run the batch-invariant GEMM, the `trtllm`
+    backend keeps its path, and an fp32 output keeps the previous GEMM (the
+    batch-invariant GEMM returns bf16 / fp16 only)."""
+
+    def test_batch_invariant_gemm_route(self):
+        takes = fp8_utils._mxfp8_linear_batch_invariant
+        self.assertTrue(takes(torch.bfloat16, "cute-dsl", device_ok=True))
+        self.assertTrue(takes(torch.float16, "cutlass", device_ok=True))
+        self.assertFalse(takes(torch.bfloat16, "trtllm", device_ok=True))
+        self.assertFalse(takes(torch.float32, "cute-dsl", device_ok=True))
+        self.assertFalse(takes(torch.bfloat16, "cute-dsl", device_ok=False))
+
+
 @unittest.skipIf(get_device_sm() < 90, "FP8 GEMM backends require SM90+")
 class TestModeloptFp8PerTensorLinear(_LinearBackendCheck):
     """Per-tensor FP8 (ModelOptFp8LinearMethod, static scales) on the auto

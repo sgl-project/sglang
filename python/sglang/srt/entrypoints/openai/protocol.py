@@ -61,6 +61,7 @@ from openai.types.shared.response_format_json_object import ResponseFormatJSONOb
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -72,6 +73,11 @@ from pydantic import (
     model_validator,
 )
 from typing_extensions import Literal
+
+from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_ALLOWS_TOOLS,
+    set_request_answer_frame,
+)
 
 try:
     from xgrammar import StructuralTag
@@ -281,9 +287,18 @@ class JsonSchemaResponseFormat(BaseModel):
     strict: Optional[StrictBool] = None
 
 
+JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
+
+
 class ResponseFormat(BaseModel):
     type: Literal["text", "json_object", "json_schema"]
     json_schema: Optional[JsonSchemaResponseFormat] = None
+
+
+def _set_answer_allows_tools(params: Dict, tools: Optional[list], tool_choice) -> None:
+    """A JSON answer may give way to tool calls when the request offers tools."""
+    if tools and tool_choice != "none":
+        set_request_answer_frame(params, ANSWER_FRAME_ALLOWS_TOOLS)
 
 
 class StructuresResponseFormat(BaseModel):
@@ -918,19 +933,30 @@ ReasoningEffortTier = Literal[
 # The typed /v1/responses stream events validate against OpenAI's narrower
 # ``Reasoning.effort``; echoing a tier outside this set kills the stream.
 ECHOABLE_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+
+
+def _alias_off_effort(effort: Any) -> Any:
+    """Map "off", Qwen4's documented name for the "none" tier, onto it."""
+    return "none" if effort == "off" else effort
+
+
 # Chat Completions and /v1/tokenize additionally accept a fine-grained float in
 # [0.0, 0.99] as an sglang extension (not part of the OpenAI schema, so the
 # /v1/responses surface deliberately keeps the string tiers only). Single-sourced
 # so these surfaces cannot drift apart.
-ReasoningEffortType = Optional[
-    Union[
-        ReasoningEffortTier,
-        Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
-    ]
+ReasoningEffortType = Annotated[
+    Optional[
+        Union[
+            ReasoningEffortTier,
+            Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
+        ]
+    ],
+    BeforeValidator(_alias_off_effort),
 ]
 
 
 def _parse_effort(effort: Any, field: str) -> Union[str, float]:
+    effort = _alias_off_effort(effort)
     if isinstance(effort, str) and effort in get_args(ReasoningEffortTier):
         return effort
     if isinstance(effort, (int, float)) and not isinstance(effort, bool):
@@ -967,6 +993,7 @@ class DocSplitOptions(BaseModel):
 
 
 class ChatCompletionRequest(PDRoutingFields):
+    _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
     # Set by an encoder that closed the final assistant turn's reasoning before
     # the continued text, so the continuation parses as answer text.
@@ -1225,7 +1252,7 @@ class ChatCompletionRequest(PDRoutingFields):
                 )
             thinking_type = thinking_config.get("type")
 
-        effort = values.get("reasoning_effort")
+        effort = _alias_off_effort(values.get("reasoning_effort"))
         if effort is not None:
             thinking = effort != "none"
         if thinking_type is not None:
@@ -1373,7 +1400,7 @@ class ChatCompletionRequest(PDRoutingFields):
             forces_tool_call
             and renderer_handles_response_format
             and response_format
-            and response_format.type in ("json_object", "json_schema")
+            and response_format.type in JSON_RESPONSE_FORMATS
         ):
             response_format = None
 
@@ -1393,6 +1420,9 @@ class ChatCompletionRequest(PDRoutingFields):
             sampling_params["structural_tag"] = convert_json_schema_to_str(
                 response_format.model_dump(by_alias=True)
             )
+
+        if "json_schema" in sampling_params:
+            _set_answer_allows_tools(sampling_params, self.tools, self.tool_choice)
 
         # Check if there are already existing output constraints
         has_existing_constraints = (
@@ -2297,6 +2327,23 @@ class ResponsesRequest(PDRoutingFields):
     def has_json_schema_constraint(self) -> bool:
         return self._json_schema_from_text_format(self.text) is not None
 
+    def chat_response_format(self) -> Optional[ResponseFormat]:
+        """``text.format`` in the Chat Completions ``response_format`` shape."""
+        response_format = self.text.format if self.text is not None else None
+        if isinstance(response_format, ResponseFormatJSONObject):
+            return ResponseFormat(type="json_object")
+        if isinstance(response_format, ResponseFormatTextJSONSchemaConfig):
+            return ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat(
+                    name=response_format.name,
+                    description=response_format.description,
+                    schema=response_format.schema_,
+                    strict=response_format.strict,
+                ),
+            )
+        return None
+
     def effective_tool_choice(self) -> Union[str, Dict[str, Any]]:
         """``tool_choice`` reduced to what the server can actually honor: of the
         object forms only a named ``function`` / ``custom`` tool survives, the
@@ -2375,6 +2422,7 @@ class ResponsesRequest(PDRoutingFields):
         json_schema = self._json_schema_from_text_format(self.text)
         if json_schema is not None:
             params["json_schema"] = json_schema
+            _set_answer_allows_tools(params, self.tools, self.tool_choice)
 
         has_existing_constraints = (
             params.get("regex")
