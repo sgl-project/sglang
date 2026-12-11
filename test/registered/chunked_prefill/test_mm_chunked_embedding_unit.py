@@ -25,7 +25,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_mm, get_parallel
 from sglang.srt.session.session_controller import SessionController
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -463,12 +463,14 @@ class _FrameGroupModel:
 
     def __init__(self):
         self.call_rows = []
+        self.call_items = []
 
     def video_embedding_bytes_per_token(self):
         return HIDDEN * 4
 
     def get_video_feature(self, items):
         self.call_rows.append(sum(item.feature.shape[0] for item in items))
+        self.call_items.append(len(items))
         return torch.cat(
             [item.feature.reshape(-1, 4, HIDDEN).sum(dim=1) for item in items]
         )
@@ -571,6 +573,27 @@ def test_with_the_vit_graph_every_call_takes_the_same_number_of_frame_groups():
     per_call = mm_schedule._FRAME_GROUPS_PER_GRAPH_CALL
     assert set(model.call_rows) == {per_call * GROUP_ROWS}
     assert mm_schedule._held_video_tails == {}
+
+
+@pytest.mark.parametrize("dp_encoder", [False, True])
+def test_a_pack_reaches_each_encoder_shard_as_one_shorter_video(dp_encoder):
+    """One item per frame group would take the tower's many-item path, which the
+    whole video never takes; a data-parallel encoder still gets one per rank."""
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _FrameGroupModel()
+    video = _make_video()
+    # Each chunk covers three whole frame groups.
+    chunks = [(0, 20), (20, VIDEO_LEN - 20)]
+    with (
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        get_mm().override(mm_enable_dp_encoder=dp_encoder),
+        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
+    ):
+        outs = _run_video_chunks(model.get_video_feature, [video], chunks=chunks)
+
+    _assert_chunks_equal(outs, [_expected_video_rows(video, p, n) for p, n in chunks])
+    assert model.call_rows == [3 * GROUP_ROWS] * 2
+    assert model.call_items == [2 if dp_encoder else 1] * 2
 
 
 @pytest.mark.parametrize("reason", ["no_owner", "over_the_size_cap"])
