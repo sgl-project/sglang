@@ -181,6 +181,7 @@ class JinaOCRForCausalLMNextN(nn.Module):
                 f"mtp_recursive={config.mtp_recursive}"
             )
         self.config = config
+        self.quant_config = quant_config
         text_config = config.text_config
         self.model = JinaOCRModelNextN(
             config=text_config,
