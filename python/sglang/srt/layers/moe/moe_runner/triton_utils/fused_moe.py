@@ -772,9 +772,18 @@ def _fused_moe_kernel_sequence(
             )
         )
 
+    # A per-tensor dynamic down scale is one absmax over every row: rows of
+    # non-local routes must hold the activation of the up GEMM's zeros, not
+    # stale memory, so the row filter cannot skip them.
+    a2_per_tensor_dynamic = (
+        use_fp8_w8a8
+        and (w2_block_shape or block_shape) is None
+        and a2_scale is None
+        and not per_channel_quant
+    )
     row_filter = _activation_row_filter(
         down_moe_use_tma=down_moe_use_tma,
-        filter_expert=filter_expert,
+        filter_expert=filter_expert and not a2_per_tensor_dynamic,
         topk_ids=topk_ids,
         expert_ids=expert_ids,
         sorted_token_ids=sorted_token_ids,
