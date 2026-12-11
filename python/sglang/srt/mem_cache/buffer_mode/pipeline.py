@@ -644,6 +644,18 @@ class BufferModePipeline:
         not re-write while the original write drains)."""
         return self._cache.storage_existence_cache.pool(pool).covered(keys)
 
+    def _intent_covered(self, intent: _UnifiedBackupIntent) -> bool:
+        """True when an intent's pool and every sidecar riding it are already
+        believed stored or in flight."""
+        if not self._pool_covered(intent.pool, intent.keys):
+            return False
+        for spec in getattr(self._cache, "sidecar_pool_specs", ()):
+            if spec.indices_from_pool == intent.pool and not self._pool_covered(
+                spec.pool_name, intent.keys
+            ):
+                return False
+        return True
+
     def _transfer_keys(
         self, transfer: PoolTransfer, hash_values: list[str]
     ) -> Optional[list[str]]:
@@ -1029,6 +1041,7 @@ class BufferModePipeline:
         # use surplus staging when parking is due to anchor-cap pressure.
         pool_tokens = cc.mem_pool_host.size
         shared_domain = self._shared_host_domain()
+        parked_shared = None
         shared_reserves = None
         if self.pending_hit_allocs:
             head = self.pending_hit_allocs[0]
@@ -1037,7 +1050,6 @@ class BufferModePipeline:
                 parked_need = self._parked_hit_units(
                     head, shared_requests=parked_shared
                 )
-                shared_reserves = self._shared_live_load_reserves(parked_shared)
             else:
                 parked_need = self._parked_hit_units(head)
             live_cap = max(
@@ -1047,8 +1059,6 @@ class BufferModePipeline:
                 - max(pool_tokens // 10, parked_need),
             )
         else:
-            if shared_domain is not None:
-                shared_reserves = self._shared_live_load_reserves()
             live_cap = max(
                 int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
                 pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
@@ -1064,6 +1074,12 @@ class BufferModePipeline:
                 # a permanent storage hole.
                 self._drop_queue_head(intent_tokens, dropped=True)
                 continue
+            if self._intent_covered(intent):
+                # Covered since admission (e.g. confirmed by a hit query or
+                # sibling ack before this flush): retire before capacity gates
+                # so it cannot block smaller writes behind it.
+                self._drop_queue_head(intent_tokens, dropped=False)
+                continue
             if self.write_staged_tokens_ >= live_cap:
                 if (
                     self._host_request_units(*self._sizing(intent.pool, intent.keys))
@@ -1071,20 +1087,14 @@ class BufferModePipeline:
                 ):
                     # Wait for current copies to free staging before rebuilding the head.
                     break
-            elif shared_domain is not None or self.pending_hit_allocs:
-                known_units = (
-                    intent_tokens
-                    if intent.pool == PoolName.KV
-                    else self._host_request_units(
-                        *self._sizing(intent.pool, intent.keys)
-                    )
-                )
-                if (
-                    known_units > 0
-                    and self.write_staged_tokens_ + known_units > live_cap
-                ):
-                    # Wait for current copies to free staging before rebuilding the head.
-                    break
+            elif (
+                (shared_domain is not None or self.pending_hit_allocs)
+                and intent.pool == PoolName.KV
+                and intent_tokens > 0
+                and self.write_staged_tokens_ + intent_tokens > live_cap
+            ):
+                # Wait for current copies to free staging before rebuilding the head.
+                break
             launch = self._launch_transfers(intent)
             # The pool may have become covered since admission (an earlier
             # launch this round, a sibling's ack): nothing left to write
@@ -1121,6 +1131,8 @@ class BufferModePipeline:
             if staging_at_limit:
                 # Yield to live fetch demand; retry next round.
                 break
+            if shared_domain is not None and shared_reserves is None:
+                shared_reserves = self._shared_live_load_reserves(parked_shared)
             if self._aux_budget_blocked(
                 kv_tokens, sizing_xfers, shared_reserves=shared_reserves
             ):

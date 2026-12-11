@@ -506,6 +506,79 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         self.assertEqual(staged, [1, 1])
         host_units_spy.assert_not_called()
 
+    def test_covered_large_head_retired_before_surplus_gate_blocks_smaller_tail(self):
+        """A 5-page KV head confirmed covered before flush must be retired before
+        the surplus gate breaks, unless a riding sidecar is still uncovered."""
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=1000)
+        # Parked hit needs 700 -> live_cap = 300; 200 already staged -> 100 surplus.
+        parked_op = PrefetchOperation(CacheRequestHandle("parked_700", 0), [1] * 700)
+        parked_op.storage_hit_count = 700
+        pipeline.pending_hit_allocs.append(parked_op)
+        pipeline.write_staged_tokens_ = 200
+
+        def _make_intent(nid: int, n_pages: int):
+            keys = [f"cov_{nid}_p{k}" for k in range(n_pages)]
+            snap = BufferBackupSnapshot(
+                node_id=nid,
+                parent_node_id=0,
+                parent_is_root=True,
+                parent_last_hash=None,
+                hash_values=keys,
+                key=RadixKey(array("q", [nid] * (n_pages * 100))),
+                prefix_keys=None,
+            )
+            return _UnifiedBackupIntent(snapshot=snap, pool=PoolName.KV, keys=keys)
+
+        head_5 = _make_intent(1, 5)
+        tail_1 = _make_intent(2, 1)
+        pipeline.pending_write_queue.extend([head_5, tail_1])
+        pipeline._retain_queued_span(head_5)
+        pipeline._retain_queued_span(tail_1)
+        pipeline.inflight_backup_pools[1] = {PoolName.KV}
+        pipeline.inflight_backup_pools[2] = {PoolName.KV}
+        pipeline._refresh_pending_backup_intents = lambda: {
+            intent.snapshot.node_id: BufferBackupState(
+                parent_node_id=0, parent_is_root=True, parent_last_hash=None
+            )
+            for intent in pipeline.pending_write_queue
+        }
+        pipeline._backup_parent_covered = lambda state, nid: True
+        launch_calls = []
+        pipeline._launch_transfers = lambda intent: (
+            launch_calls.append(intent.snapshot.node_id)
+            or (
+                torch.arange(len(intent.keys) * 100, dtype=torch.int64),
+                {PoolName.KV: list(intent.keys)},
+                [],
+            )
+        )
+        pipeline._backup_oversize = lambda kv_tokens, sizing_xfers: False
+        staged = []
+        pipeline._stage_backup_intent = lambda intent, dv, xfers, kbp: (
+            staged.append(intent.snapshot.node_id) or True
+        )
+
+        # Confirm KV pages of head_5, but keep a riding sidecar uncovered:
+        # head_5 must NOT be retired and must yield before _launch_transfers().
+        cache.sidecar_pool_specs = (
+            SimpleNamespace(
+                pool_name=PoolName.DRAFT_INDEXER, indices_from_pool=PoolName.KV
+            ),
+        )
+        cache.storage_existence_cache.pool(PoolName.KV).add(head_5.keys)
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [])
+        self.assertEqual(launch_calls, [])
+        self.assertEqual(len(pipeline.pending_write_queue), 2)
+
+        # Once the riding sidecar is also covered, head_5 is retired before the
+        # surplus gate and tail_1 stages immediately.
+        cache.storage_existence_cache.pool(PoolName.DRAFT_INDEXER).add(head_5.keys)
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [2])
+        self.assertEqual(launch_calls, [2])
+        self.assertEqual(len(pipeline.pending_write_queue), 0)
+
     def test_shared_arena_parked_hit_reserves_full_and_swa_footprint(self):
         """On a shared Full/SWA arena, parked-hit reservation must include both
         Full KV and SWA window tokens."""
