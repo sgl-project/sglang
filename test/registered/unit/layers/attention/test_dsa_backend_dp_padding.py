@@ -130,9 +130,19 @@ class TestDSABackendDPPadding(CustomTestCase):
                 with self.subTest(implementation=implementation, real_rows=real_rows):
                     self._check_sparse_prefill_padding(implementation, real_rows)
 
-    def _check_sparse_prefill_padding(self, implementation, real_rows):
+    def test_tilelang_prefill_passes_lengths_to_split(self):
+        self._check_sparse_prefill_padding("tilelang", 34, use_topk_lengths=True)
+
+    def _check_sparse_prefill_padding(
+        self, implementation, real_rows, *, use_topk_lengths=False
+    ):
         rows = (real_rows + 3) // 4 * 4
         q = torch.arange(rows * 2 * 3, dtype=torch.float32).view(rows, 2, 3)
+        lengths = (
+            torch.arange(1, real_rows + 1, dtype=torch.int32)
+            if use_topk_lengths
+            else None
+        )
         layer = SimpleNamespace(
             layer_id=0,
             head_dim=3,
@@ -165,6 +175,9 @@ class TestDSABackendDPPadding(CustomTestCase):
         def fake_sparse_fwd(**kwargs):
             query = kwargs.get("q", kwargs.get("q_nope"))
             self.assertEqual(query.shape[0], real_rows)
+            if use_topk_lengths:
+                self.assertIs(kwargs["topk_lengths"], lengths)
+                self.assertTrue(kwargs["use_split_topk_lengths"])
             return values
 
         setattr(
@@ -181,11 +194,13 @@ class TestDSABackendDPPadding(CustomTestCase):
             dsa_prefill_impl=implementation,
             use_mha=False,
             use_fused_topk=True,
-            use_tilelang_topk_lengths=False,
+            use_tilelang_topk_lengths=use_topk_lengths,
             hisparse_coordinator=None,
-            dsa_index_kpool=1,
+            dsa_index_kpool=4 if use_topk_lengths else 1,
             forward_metadata=SimpleNamespace(
-                max_seq_len_k=64, dcp_gathered_prefill=False
+                max_seq_len_k=64,
+                dcp_gathered_prefill=False,
+                dsa_cache_seqlens_int32=lengths,
             ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(

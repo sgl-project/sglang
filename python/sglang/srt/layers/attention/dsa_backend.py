@@ -3170,6 +3170,7 @@ class DeepseekSparseAttnBackend(
                     and forward_batch.forward_mode == ForwardMode.EXTEND
                     else None
                 ),
+                use_split_topk_lengths=True,
             )
         elif dsa_impl == "triton":
             if (
