@@ -3008,8 +3008,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
-    """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
-    ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
+    """ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
     Accepts either the entry config or its text config."""
     text_config = getattr(hf_config, "text_config", hf_config)
     if not _qwen3_5_is_moe(text_config):
