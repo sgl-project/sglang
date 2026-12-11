@@ -1,5 +1,6 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -87,20 +88,19 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def _one_page_request(self):
-        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+    def _make_pool(self, *, full_size=1024, c4_size=256, swa_size=None):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DeepSeekV4TokenToKVPool,
         )
 
-        page_size, full_size = 256, 4 * 256
+        page_size = 256
         override = get_context().override_server_args(page_size=page_size)
         override.install()
         self.addCleanup(override.restore)
-        pool = DeepSeekV4TokenToKVPool(
+        return DeepSeekV4TokenToKVPool(
             max_num_reqs=4,
-            swa_size=full_size,
-            c4_size=full_size // 4,
+            swa_size=full_size if swa_size is None else swa_size,
+            c4_size=c4_size,
             c128_size=2 * full_size // 128,  # sizes the C4 logical index space
             c4_state_pool_size=16,
             c128_state_pool_size=0,
@@ -119,8 +119,14 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
             full_size=full_size,
             enable_hisparse=True,
         )
+
+    def _one_page_request(self):
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        pool = self._make_pool()
+        page_size = pool.page_size
         logical = PagedTokenToKVPoolAllocator(
-            full_size, page_size, pool.dtype, "cpu", pool, need_sort=False
+            pool.full_size, page_size, pool.dtype, pool.device, pool, need_sort=False
         )
         allocator = DeepSeekV4HiSparseTokenToKVPoolAllocator(logical)
         c4_free = allocator.hisparse_attn_allocator.available_size()
@@ -164,6 +170,74 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         allocator.free_full(locs)
         allocator.free_group_end()
         self._assert_c4_slots_returned(allocator, compressed, c4_free)
+
+    def test_decode_reuses_reserved_c4_buffer_at_page_boundary(self):
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        padded_buffer_size = 4096 + 64
+        pool = self._make_pool(
+            full_size=8 * padded_buffer_size,
+            c4_size=padded_buffer_size,
+            swa_size=512,
+        )
+        page_size = pool.page_size
+        logical = SWATokenToKVPoolAllocator(
+            pool.full_size,
+            pool.swa_size,
+            page_size,
+            pool.dtype,
+            pool.device,
+            pool,
+            need_sort=False,
+        )
+        allocator = DeepSeekV4HiSparseTokenToKVPoolAllocator(logical)
+        prefix_lens = torch.tensor([0])
+        seq_lens = torch.tensor([page_size])
+        prefill = allocator.alloc_logical_only(
+            prefix_lens, prefix_lens, seq_lens, seq_lens, torch.tensor([-1]), page_size
+        )
+        compressed = pool.c4_kv_pool.translate_loc_from_full_to_compressed(prefill)
+        device_buffer = allocator.alloc_device_buffer(compressed, padded_buffer_size)
+        self.assertEqual(device_buffer.numel(), padded_buffer_size)
+        self.assertEqual(allocator.available_size(), 0)
+        self.assertEqual(logical.swa_available_size(), page_size)
+
+        req = SimpleNamespace(
+            kv=SimpleNamespace(kv_allocated_len=page_size, kv_committed_len=page_size),
+            beam_group=None,
+        )
+        batch = ScheduleBatch(
+            reqs=[req],
+            token_to_kv_pool_allocator=allocator,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        self.assertEqual(batch.new_tokens_required_next_decode(), page_size)
+        self.assertTrue(batch.check_decode_mem())
+
+        remaining_full_slots = logical.full_attn_allocator.alloc(
+            logical.full_available_size()
+        )
+        self.assertEqual(logical.full_available_size(), 0)
+        self.assertEqual(logical.swa_available_size(), page_size)
+        self.assertFalse(batch.check_decode_mem())
+        logical.full_attn_allocator.free(remaining_full_slots)
+
+        next_seq_lens = seq_lens + 1
+        decode = allocator.alloc_decode(next_seq_lens, next_seq_lens, prefill[-1:])
+        self.assertEqual(decode.numel(), 1)
+        self.assertEqual(allocator.hisparse_attn_allocator.available_size(), 0)
+        self.assertEqual(logical.swa_available_size(), 0)
+        self.assertGreaterEqual(logical.full_available_size(), page_size)
+        self.assertFalse(
+            allocator.check_decode_capacity(num_tokens=page_size, tree_cache=None)
+        )
+
+        req.kv.kv_allocated_len += 1
+        req.kv.kv_committed_len += 1
+        self.assertEqual(batch.new_tokens_required_next_decode(), 0)
+        self.assertTrue(batch.check_decode_mem())
 
     def test_mooncake_uses_separate_host_and_device_page_indices(self):
         from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
