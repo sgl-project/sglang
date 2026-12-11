@@ -67,6 +67,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     NPUCompressedTensorsW8A8Int8DynamicMoE,
     XPUCompressedTensorsW8A8Int8,
     XPUCompressedTensorsWNA16,
+    XPUCompressedTensorsWNA16MoE,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
     check_equal_or_regex_match,
@@ -82,7 +83,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.platforms.device_mixin import DeviceCapability
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_exec, get_lora, get_platform
 from sglang.srt.utils import is_cpu, is_hip, is_npu, is_sail, is_xpu
 
 _is_cpu = is_cpu()
@@ -757,6 +758,17 @@ class CompressedTensorsConfig(QuantizationConfig):
             and not weight_quant.actorder
         )
 
+    def _is_xpu_native_wna16_moe_supported(self, weight_quant: BaseModel) -> bool:
+        # Zero-points and actorder are not wired into XPUCompressedTensorsWNA16MoE yet.
+        return (
+            weight_quant.num_bits == 4
+            and weight_quant.type == QuantizationType.INT
+            and weight_quant.strategy == QuantizationStrategy.GROUP.value
+            and weight_quant.group_size in (32, 64, 128, 256)
+            and weight_quant.symmetric
+            and not weight_quant.actorder
+        )
+
     def _is_mxint4a16(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         input_quant_none = input_quant is None
         is_symmetric = weight_quant.symmetric
@@ -1057,6 +1069,43 @@ class CompressedTensorsConfig(QuantizationConfig):
                             "group quantization; this checkpoint has zero points."
                         )
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (ROCm)")
+                    return CompressedTensorsWNA16TritonMoE(
+                        self, weight_quant=weight_quant
+                    )
+                elif _is_xpu:
+                    moe_runner_backend = get_moe_runner_backend()
+                    if (
+                        (
+                            moe_runner_backend.is_auto()
+                            or moe_runner_backend.is_intel_xpu()
+                        )
+                        and XPUCompressedTensorsWNA16MoE.is_device_supported()
+                        and XPUCompressedTensorsWNA16MoE.supports_runner_config(
+                            layer.moe_runner_config
+                        )
+                        and not get_lora().enable_lora
+                        and not get_lora().lora_paths
+                        and not get_exec().moe.enable_eplb
+                    ):
+                        if not self._is_xpu_native_wna16_moe_supported(weight_quant):
+                            raise ValueError(
+                                "WNA16 MoE on XPU supports only symmetric INT4 group "
+                                "quantization with group_size=32, 64, 128 or 256 and "
+                                "no actorder."
+                            )
+                        logger.info_once("Using XPUCompressedTensorsWNA16MoE")
+                        return XPUCompressedTensorsWNA16MoE(
+                            self, weight_quant=weight_quant
+                        )
+                    if not self._is_wna16_triton_moe_supported(weight_quant):
+                        raise ValueError(
+                            "WNA16 MoE on XPU uses the Triton scheme here (off Xe2, "
+                            "with a moe_runner_backend other than auto or intel_xpu, "
+                            "LoRA, EPLB or a runner option the native kernel lacks), "
+                            "which supports only symmetric INT4 group quantization "
+                            "with group_size=32 or 128 and no actorder."
+                        )
+                    logger.info_once("Using CompressedTensorsWNA16TritonMoE (XPU)")
                     return CompressedTensorsWNA16TritonMoE(
                         self, weight_quant=weight_quant
                     )
