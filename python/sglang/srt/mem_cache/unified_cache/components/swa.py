@@ -116,8 +116,10 @@ class SWAComponent(TreeComponent):
         self._evict_device_collapse_leaves = True
         # Spared nodes to recheck once the running walk ends.
         self._evict_device_pending_recheck: list[UnifiedTreeNode] = []
-        # The first pass's last candidate, passed if the caller could not free it.
+        # The leaf the first pass last handed out, passed if the caller could not free it.
         self._evict_device_offered: Optional[UnifiedTreeNode] = None
+        # Candidates the caller could not free; the rest of the walk skips them.
+        self._evict_device_declined: set[UnifiedTreeNode] = set()
 
     component_type = ComponentType.SWA
     pool_name = PoolName.SWA
@@ -852,11 +854,11 @@ class SWAComponent(TreeComponent):
                 # The caller could not free it (a failed backup, a pinned child):
                 # pass it this walk and recheck it once the walk ends.
                 lru.spare(x)
+                self._evict_device_declined.add(x)
                 self._recheck_spared(x)
             elif x.component_data[ct].lock_ref > 0 or self._is_in_branch_tail(x):
                 lru.spare(x)
             else:
-                self._evict_device_offered = x
                 self._evict_device_cursor = x
                 return
 
@@ -865,6 +867,7 @@ class SWAComponent(TreeComponent):
         self._evict_device_request_cnt = request_cnt
         self._evict_device_spares_tails = True
         self._evict_device_offered = None
+        self._evict_device_declined = set()
         if self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_begin()
         self._evict_device_cursor = None
@@ -900,6 +903,12 @@ class SWAComponent(TreeComponent):
             return None
         self._skip_branch_tails()
         reclaiming = not self._evict_device_spares_tails
+        while reclaiming and self._evict_device_cursor in self._evict_device_declined:
+            self._evict_device_cursor = (
+                lru.cursor_next()
+                if enabled
+                else lru.get_prev_no_lock(self._evict_device_cursor)
+            )
         if self._evict_device_cursor is None or not lru.in_list(
             self._evict_device_cursor
         ):
@@ -916,6 +925,9 @@ class SWAComponent(TreeComponent):
                 self._evict_device_cursor = (
                     lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
                 )
+            else:
+                # The caller frees the leaf; if it cannot, the next step passes it.
+                self._evict_device_offered = x
             return x.id
         if reclaiming and not enabled:
             self._evict_device_cursor = lru.get_prev_no_lock(x)
@@ -975,6 +987,7 @@ class SWAComponent(TreeComponent):
             lru.cursor_end()
         self._evict_device_cursor = None
         self._evict_device_offered = None
+        self._evict_device_declined = set()
         self._evict_device_collapse_leaves = True
         for node in self._evict_device_pending_recheck:
             self._recheck_spared_now(node)

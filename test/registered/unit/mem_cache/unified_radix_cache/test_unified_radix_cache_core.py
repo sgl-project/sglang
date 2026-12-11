@@ -1362,9 +1362,12 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             )
             offered = cache._evict_device_next_node(ComponentType.SWA, tracker)[0]
             self.assertEqual(offered, short_leaf)
-            # Left in place, it is not offered again.
+            # Left in place, it is not offered again, even once the walk falls
+            # back to the LRU end.
             offered = cache._evict_device_next_node(ComponentType.SWA, tracker)[0]
             self.assertEqual(offered, idle_leaf)
+            offered = cache._evict_device_next_node(ComponentType.SWA, tracker)[0]
+            self.assertIsNone(offered)
         finally:
             cache.tree_core.evict_device_end(ComponentType.SWA)
 

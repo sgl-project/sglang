@@ -410,17 +410,21 @@ impl SwaComponent {
                     .device_lru_list(SWA)
                     .get_lru_no_lock(&tree_core.arena);
             };
-            if tree_core.component_state(SWA).evict_device_offered == Some(x) {
+            let x_id = tree_core.arena.node(x).id;
+            if tree_core.component_state(SWA).evict_device_offered == Some(x_id) {
                 // The caller could not free it (a failed backup, a pinned child):
                 // pass it this walk and recheck it once the walk ends.
                 tree_core.device_lru_list_mut(SWA).spare(x);
+                tree_core
+                    .component_state_mut(SWA)
+                    .evict_device_declined
+                    .push(x_id);
                 self.recheck_spared_(tree_core, x);
                 continue;
             }
             if tree_core.arena.node(x).device_lock_ref(SWA) == 0
                 && !self.is_in_branch_tail_(tree_core, x)
             {
-                tree_core.component_state_mut(SWA).evict_device_offered = Some(x);
                 return Some(x);
             }
             tree_core.device_lru_list_mut(SWA).spare(x);
@@ -1007,6 +1011,19 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 break 'step None;
             }
             cursor = self.skip_branch_tails_(tree_core, cursor);
+            while let Some(c) = cursor {
+                let c_id = tree_core.arena.node(c).id;
+                if !tree_core
+                    .component_state(SWA)
+                    .evict_device_declined
+                    .contains(&c_id)
+                {
+                    break;
+                }
+                cursor = tree_core
+                    .device_lru_list(SWA)
+                    .get_prev_no_lock(c, &tree_core.arena);
+            }
             let Some(x) = cursor else {
                 break 'step None;
             };
@@ -1025,6 +1042,12 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             if !tree_core.component_state(SWA).evict_device_strip_only
                 && tree_core.evictable_device_leaves.contains(x)
             {
+                let x_id = tree_core.arena.node(x).id;
+                let state = tree_core.component_state_mut(SWA);
+                if state.evict_device_spares_tails {
+                    // The caller frees the leaf; if it cannot, the next step passes it.
+                    state.evict_device_offered = Some(x_id);
+                }
                 break 'step Some(x);
             }
             let node = tree_core.arena.node(x);

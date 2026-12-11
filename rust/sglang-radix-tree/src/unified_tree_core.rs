@@ -530,8 +530,10 @@ pub struct ComponentState {
     pub(crate) evict_device_spares_tails: bool,
     /// Spared nodes to recheck once the running walk ends.
     pub(crate) evict_device_pending_recheck: Vec<NodeIdx_>,
-    /// The first pass's last candidate, passed if the caller could not free it.
-    pub(crate) evict_device_offered: Option<NodeIdx_>,
+    /// The leaf the first pass last handed out, passed if the caller could not free it.
+    pub(crate) evict_device_offered: Option<NodeId>,
+    /// Leaves the caller could not free; the rest of the walk skips them.
+    pub(crate) evict_device_declined: Vec<NodeId>,
     /// The walk evicts this component alone from device leaves, never collapsing
     /// a leaf with its Full value (a joint walk's SWA side).
     pub(crate) evict_device_strip_only: bool,
@@ -898,6 +900,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state.evict_device_request_cnt = request_cnt;
         state.evict_device_spares_tails = true;
         state.evict_device_offered = None;
+        state.evict_device_declined.clear();
         state.evict_device_cursor = None;
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;

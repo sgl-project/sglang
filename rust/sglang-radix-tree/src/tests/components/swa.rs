@@ -3652,9 +3652,11 @@ fn device_walk_moves_past_a_leaf_the_caller_could_not_free() {
     assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, None);
     let short_id = tc.arena.node(short).id;
     assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, Some(short_id));
-    // Left in place, as after a failed backup, it is not offered again.
+    // Left in place, as after a failed backup, it is not offered again,
+    // not even once the walk falls back to the LRU end.
     let idle_id = tc.arena.node(idle_tail).id;
     assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, Some(idle_id));
+    assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, None);
     tc.evict_device_end(SWA);
     tc.sanity_check(&[], &[]);
 }
