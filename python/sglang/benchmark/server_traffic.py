@@ -28,7 +28,7 @@ import uuid
 import warnings
 from argparse import ArgumentParser
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, Union
@@ -47,6 +47,10 @@ from sglang.benchmark.goodput import (
     GOODPUT_SLO_METRICS,
     calculate_goodput,
     print_goodput,
+)
+from sglang.benchmark.steady_state import (
+    calculate_steady_state_metrics,
+    print_steady_state_metrics,
 )
 from sglang.benchmark.utils import (
     get_tokenizer,
@@ -1701,6 +1705,16 @@ async def benchmark(
         goodput = calculate_goodput(
             outputs=outputs, goodput_slos=dict(args.goodput), dur_s=benchmark_duration
         )
+    steady_state = None
+    # Callers of benchmark() build their own namespaces, without this flag.
+    steady_state_ratio = getattr(args, "steady_state_concurrency_ratio", None)
+    if steady_state_ratio is not None:
+        steady_state = calculate_steady_state_metrics(
+            outputs=outputs,
+            tokenizer=tokenizer,
+            concurrency_ratio=steady_state_ratio,
+            input_requests=None if is_multi_turn else benchmark_requests,
+        )
 
     print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Backend:", backend))
@@ -1867,6 +1881,8 @@ async def benchmark(
                 )
                 print("{:<40} {:.1f}%".format(label, storage_pct))
     print("=" * 50)
+    if steady_state is not None:
+        print_steady_state_metrics(steady_state)
 
     resp = requests.get(base_url + "/server_info", headers=get_auth_headers())
     server_info = resp.json() if resp.status_code == 200 else None
@@ -1930,6 +1946,9 @@ async def benchmark(
 
         if goodput:
             result.update(msgspec.structs.asdict(goodput))
+
+        if steady_state is not None:
+            result["steady_state"] = asdict(steady_state)
 
         if args.cache_report:
             result["cache_report"] = {
@@ -2244,6 +2263,19 @@ def run_benchmark(args_: argparse.Namespace):
             profile_decode_url=getattr(args, "profile_decode_url", None),
         )
     )
+
+
+def _fraction_of_peak(value) -> float:
+    """argparse type for a fraction of peak concurrency, in (0, 1]."""
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a value in (0, 1], got {value!r}"
+        ) from exc
+    if not 0 < ratio <= 1:
+        raise argparse.ArgumentTypeError(f"expected a value in (0, 1], got {value!r}")
+    return ratio
 
 
 def _finite_positive_float(value) -> float:
@@ -2621,6 +2653,16 @@ def cli_main():
         "--plot-throughput",
         action="store_true",
         help="Plot throughput and concurrent requests over time. Requires termplotlib and gnuplot.",
+    )
+    parser.add_argument(
+        "--steady-state-concurrency-ratio",
+        type=_fraction_of_peak,
+        default=None,
+        help=(
+            "Also report metrics over the steady state: the longest continuous "
+            "interval whose concurrency is at least this fraction of peak "
+            "concurrency, which leaves out ramp-up and drain. Must be in (0, 1]."
+        ),
     )
     # TODO unify all these
     parser.add_argument(
