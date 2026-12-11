@@ -148,6 +148,7 @@ class TestGDNStochasticRoundingKeys(CustomTestCase):
         oracle = _hash_rids_to_tensor(rids=["rid-a", "x"], device="cpu").tolist()
         self.assertEqual(fb.rids_int.tolist(), oracle + [0])
         self.assertIs(batch.sampling_info.rids_int, fb.rids_int)
+        self.assertFalse(hasattr(batch.sampling_info, "mamba_sr_keys"))
 
     def test_decode_registry_copies_keys(self):
         input_buffers._forward_input_buffer_pool.clear()
