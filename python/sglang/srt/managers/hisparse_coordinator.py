@@ -602,6 +602,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        umbp_refill: Optional[dict] = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -801,6 +802,52 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        self._umbp_refill = None
+        if umbp_refill is not None:
+            if (
+                umbp_refill.get("backend") in ("mflashkv", "xio")
+                and max(
+                    get_parallel().tp_size,
+                    get_parallel().dp_size,
+                    get_parallel().pp_size,
+                )
+                > 1
+                and not umbp_refill.get("provider")
+            ):
+                raise ValueError(
+                    "multi-rank NVMe refill requires a per-worker link and extent provider"
+                )
+            if (
+                not self.enable_prefetch
+                or self.is_dsv4_hisparse
+                or self.is_m3_hisparse
+                or num_draft_tokens
+                or self.skip_io
+            ):
+                raise ValueError(
+                    "umbp_refill requires shared-index MLA decode with real KV copies"
+                )
+            from mori.umbp_sparse import SparseRefill
+            from mori.umbp_sparse.backends import make_tier
+
+            self._umbp_refill = SparseRefill(
+                make_tier(umbp_refill, self.device), self.item_size_bytes
+            )
+
+    def _seal_prefill(self, req: Req, length: int) -> None:
+        if self._umbp_refill is None:
+            return
+        owner = req.kv.req_pool_idx
+        rows = self.req_to_host_pool[owner, :length].tolist()
+        self._umbp_refill.publish(
+            owner,
+            rows,
+            {
+                layer: self.mem_pool_host.kv_buffer[layer]
+                for layer, shared in enumerate(self._is_shared_index_layer)
+                if shared
+            },
+        )
 
     def _init_shared_index_prefetch(
         self,
@@ -881,6 +928,8 @@ class HiSparseCoordinator:
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
             self.prefetch_stream.synchronize()
+        if self._umbp_refill is not None:
+            self._umbp_refill.close()
         self.mem_pool_host.destroy()
 
     def get_token_stats(self) -> HiSparseTokenStats:
@@ -957,6 +1006,7 @@ class HiSparseCoordinator:
         self.alloc_device_buffer(req)
 
         host_len = self.host_token_len(req.kv.kv_allocated_len)
+        self._seal_prefill(req, host_len)
         if host_len <= self.device_buffer_size:
             # Short sequences (seq_len <= device_buffer_size): the kernel fast path
             # returns device_buffer_locs directly without any host loading, so we
@@ -1151,6 +1201,7 @@ class HiSparseCoordinator:
         move([req for _, _, req in staged[:finish_count]], dst)
         for _, _, req in staged[:finish_count]:
             # prepare device buffer and update req
+            self._seal_prefill(req, req.extend_end)
             self.alloc_device_buffer(req)
             self._skip_first_backup[req.kv.req_pool_idx] = True
             req.hisparse_staging = False
@@ -1369,6 +1420,8 @@ class HiSparseCoordinator:
             req.kv.req_pool_idx,
             self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
         )
+        if self._umbp_refill is not None:
+            self._umbp_refill.release(req.kv.req_pool_idx, host_indices)
         if host_indices.numel() > 0:
             self.mem_pool_host.free(host_indices)
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
@@ -1433,6 +1486,8 @@ class HiSparseCoordinator:
             req.kv.req_pool_idx,
             self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
         )
+        if self._umbp_refill is not None:
+            self._umbp_refill.release(req.kv.req_pool_idx, host_indices)
         if host_indices.numel() > 0:
             self.mem_pool_host.free(host_indices)
 
@@ -1594,7 +1649,17 @@ class HiSparseCoordinator:
             # Skip layer: wait for its prefetched copy; the anchor's slot table
             # applies (shared index + lockstep buffers).
             slot = self._prefetch_slot[layer_id]
-            self._prefetch_events[slot].wait(device_module.current_stream())
+            if (
+                self._umbp_refill is not None
+                and top_k_result.ndim == 2
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # The backup stream may still read an old destination or write
+                # a host replica needed for eager recovery. Join it before scatter.
+                self.decode_backup_stream.synchronize()
+                self._umbp_refill.finish(layer_id)
+            else:
+                self._prefetch_events[slot].wait(device_module.current_stream())
             if top_k_result.ndim == 3:
                 return self.spec_swap.output_locs(top_k_result, num_reqs)
             return self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
@@ -1614,6 +1679,27 @@ class HiSparseCoordinator:
             # on the current stream) before replaying it.
             self.prefetch_stream.wait_stream(device_module.current_stream())
             with device_module.stream(self.prefetch_stream):
+                if (
+                    self._umbp_refill is not None
+                    and top_k_result.ndim == 2
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from mori.umbp_sparse import snapshot_plan
+
+                    plan = snapshot_plan(
+                        self._miss_src[:num_reqs],
+                        self._miss_dst[:num_reqs],
+                        self._miss_count[:num_reqs],
+                        self.num_real_reqs.item(),
+                    )
+                    for skip_layer in group:
+                        self._umbp_refill.submit(
+                            skip_layer,
+                            plan,
+                            self.mem_pool_host.kv_buffer[skip_layer],
+                            self.mem_pool_device.kv_buffer[skip_layer],
+                        )
+                    return anchor_locs
                 for skip_layer in group:
                     self._run_copy_only_kernel(num_reqs, skip_layer)
                     self._prefetch_events[self._prefetch_slot[skip_layer]].record(

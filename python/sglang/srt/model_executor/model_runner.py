@@ -1203,6 +1203,11 @@ class ModelRunner:
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
         hisparse_cfg = parse_hisparse_config()
+        refill = hisparse_cfg.sparse_extra_config.get("umbp_refill")
+        if refill is not None and not check_cuda_graph_backend(
+            Phase.DECODE, Backend.DISABLED
+        ):
+            raise ValueError("umbp_refill requires --disable-decode-cuda-graph")
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
@@ -1215,6 +1220,7 @@ class ModelRunner:
             tp_group=get_dp_tp_group().cpu_group,
             host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
             swap_in_block_size=hisparse_cfg.swap_in_block_size,
+            umbp_refill=refill,
             shared_index_layers=resolve_shared_index_layers(
                 hf_text_config=self.model_config.hf_text_config,
             ),

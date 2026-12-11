@@ -124,6 +124,29 @@ When a model reuses one anchor layer's top-k selection across a run of subsequen
 
 The prefetch is enabled automatically for eligible models (no pipeline parallelism, no speculative decoding) and can be turned off for A/B comparison with `SGLANG_DISABLE_HISPARSE_PREFETCH=1`.
 
+#### Optional UMBP refill in eager decode
+
+On a Linux decode worker with CUDA or ROCm, install a MORI build that provides
+`mori.umbp_sparse`. For an IndexShare MLA model with pipeline parallelism set to
+one and speculative decoding disabled, add `"umbp_refill": {"backend": "file",
+"directory": "/mnt/kv"}` to your existing `--hisparse-config` JSON. Use a
+writable directory on the storage device you want to test. This mode requires
+`--disable-decode-cuda-graph`.
+
+HiSparse seals the shared-index layers' prefill rows on admission. The anchor
+submits those layers' misses, and each consuming layer finishes its own reads
+before attention uses the original slot table. Newly decoded rows and failed
+reads use the host replica. This mode retains the host pool.
+
+For the ROCm CCO host proxy, set `"umbp_refill": {"backend": "cco-proxy",
+"directory": "/mnt/kv", "io": "io_uring"}`. The GPU sends read descriptors to
+the storage worker through a CCO queue on gfx942/gfx950. Use `"io": "posix"`
+for synchronous host reads or `"backend": "io_uring"` to submit host reads
+directly. These file readers accept `"direct": true` for aligned O_DIRECT I/O.
+A provisioned UMBP SPDK daemon accepts `{"backend": "spdk", "shm_name":
+"/umbp_spdk_proxy", "tenant_id": 0}` inside `umbp_refill`. Supply the SHM
+name and tenant ID assigned to the decode worker.
+
 ## Deployment
 
 HiSparse currently requires **PD disaggregation mode** and is enabled only on the **decode instance**.

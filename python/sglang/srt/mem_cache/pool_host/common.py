@@ -579,6 +579,9 @@ def alloc_with_pin_memory(
     Allocate tensor using PyTorch's built-in pin_memory flag.
     """
     buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
+    # PyTorch owns this allocation's pinning through reuse by its host allocator.
+    # HostKVCache.destroy() only unregisters ranges registered by SGLang.
+    setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
     return buffer
 
 

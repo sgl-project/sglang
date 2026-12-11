@@ -67,6 +67,18 @@ class TestHiCacheHostRegister(unittest.TestCase):
             mock.patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
         )
 
+    def test_torch_pinned_pool_preserves_allocator_registration(self):
+        tensor = torch.empty(32, dtype=torch.uint8)
+        with (
+            mock.patch.object(torch, "empty", return_value=tensor),
+            mock.patch.object(torch.cuda, "cudart") as cudart,
+        ):
+            buffer = host_common.alloc_with_pin_memory(
+                (32,), torch.uint8, "cpu", pin_memory=True, allocator=None
+            )
+            _cuda_host_unregister(buffer)
+        cudart.return_value.cudaHostUnregister.assert_not_called()
+
     def test_hip_non_userptr_pool_is_exact_size_and_never_unregistered(self):
         """The pool must not be rounded up to a power of two (torch pin_memory pins
         256 GiB for a 180 GB pool) and destroy() must not cudaHostUnregister it."""

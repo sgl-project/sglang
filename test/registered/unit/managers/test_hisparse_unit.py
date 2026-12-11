@@ -7,7 +7,10 @@ Tests cover:
 - Batch multi-request correctness
 """
 
+import importlib.util
+import json
 import os
+import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -91,9 +94,9 @@ def naive_load_topk(
     """Per-request reference for swap_in_selected_pages (non-dsv4 path): load the
     selected tokens of each request into device memory and return their device
     indices, shape (num_reqs, top_k)."""
-    assert not coordinator.is_dsv4_hisparse, (
-        "naive_load_topk is not implemented for dsv4 hisparse"
-    )
+    assert (
+        not coordinator.is_dsv4_hisparse
+    ), "naive_load_topk is not implemented for dsv4 hisparse"
     num_reqs = req_pool_indices.size(0)
     top_k_indices = torch.full(
         (num_reqs, coordinator.top_k), -1, dtype=torch.int32, device=coordinator.device
@@ -108,9 +111,9 @@ def naive_load_topk(
         req_idx = int(req_pool_indices[i].item())
         selected_tokens = top_k_tokens[i, :top_n].to(dtype=torch.int64)
 
-        assert torch.all(selected_tokens >= 0), (
-            f"Req {req_idx}: selected tokens contain negative positions"
-        )
+        assert torch.all(
+            selected_tokens >= 0
+        ), f"Req {req_idx}: selected tokens contain negative positions"
         assert torch.all(selected_tokens < seq_len), (
             f"Req {req_idx}: selected tokens {selected_tokens.tolist()} "
             f"out of range for seq_len={seq_len}"
@@ -508,6 +511,93 @@ class TestHiSparseUnit(unittest.TestCase):
     # ==================================================================
     # Test: Kernel correctness — long sequence (cache miss + host DMA)
     # ==================================================================
+    def test_umbp_shared_index_file_refill(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self._check_umbp_shared_index_refill(
+            {"backend": "file", "directory": directory}
+        )
+
+    def test_umbp_shared_index_configured_refill(self):
+        config = os.environ.get("MORI_TEST_SPARSE_TIER")
+        if config is None:
+            self.skipTest("requires a provisioned MORI sparse tier")
+        self._check_umbp_shared_index_refill(json.loads(config))
+
+    def _check_umbp_shared_index_refill(self, config):
+        if (
+            is_xpu()
+            or importlib.util.find_spec("mori") is None
+            or importlib.util.find_spec("mori.umbp_sparse") is None
+        ):
+            self.skipTest(
+                "requires the optional MORI sparse refill package and CUDA or ROCm"
+            )
+        from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+
+        self.coordinator = HiSparseCoordinator(
+            self.req_to_token_pool,
+            self.allocator,
+            TOP_K,
+            DEVICE_BUFFER_SIZE,
+            DEVICE,
+            self.tp_group,
+            host_to_device_ratio=HOST_TO_DEVICE_RATIO,
+            shared_index_layers=[False, True],
+            umbp_refill=config,
+        )
+        self.addCleanup(self.coordinator.destroy)
+        length = DEVICE_BUFFER_SIZE + self.page_size * 2
+        req = _make_req("umbp-shared", list(range(length)))
+        self._alloc_req_slot(req)
+        kv = self._alloc_kv(req, length, logical_only=True)
+        host_ids = self._populate_host_pool(req, length).long().cpu()
+        host = self.coordinator.mem_pool_host.kv_buffer[1]
+        host_bytes = host.view(torch.uint8).reshape(host.size(0), -1)
+        rng = torch.Generator().manual_seed(1)
+        expected = torch.randn(
+            (length, KV_CACHE_DIM),
+            dtype=torch.bfloat16,
+            device="cpu",
+            generator=rng,
+        )
+        host_bytes.index_copy_(0, host_ids, expected.view(torch.uint8))
+        self.coordinator.admit_request_direct(req)
+        self.addCleanup(self._cleanup_req, req, kv, logical_only=True)
+        # A silent recovery from the mirror must fail this comparison.
+        host_bytes[host_ids] = 0
+        tokens = self._build_topk_tokens(length - 1)
+        rpi, sls = self._make_batch_tensors([req], [length])
+        batch = tokens.unsqueeze(0)
+        anchor = self._swap_in_selected_pages(rpi, sls, batch, 0).clone()
+        skip = self._swap_in_selected_pages(rpi, sls, batch, 1)
+        self.assertTrue(torch.equal(anchor, skip))
+        self.assertTrue(torch.all(skip >= 0))
+        slots = self.device_pool.kv_buffer[1]
+        actual = slots.view(torch.uint8).reshape(slots.size(0), -1)[skip[0].long()]
+        selected = expected[tokens.long().cpu()]
+        self.assertTrue(torch.equal(actual.cpu(), selected.view(torch.uint8)))
+
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
+            triton_sparse_mla_decode_splitk,
+        )
+
+        query = torch.randn(1, 16, KV_CACHE_DIM, dtype=torch.bfloat16, generator=rng)
+        q = query.to(DEVICE)
+        scale = KV_CACHE_DIM**-0.5
+        output = triton_sparse_mla_decode_splitk(
+            q_nope=q[..., :KV_LORA_RANK],
+            q_rope=q[..., KV_LORA_RANK:],
+            kv=slots.view(-1, 1, KV_CACHE_DIM),
+            indices=skip.unsqueeze(1),
+            sm_scale=scale,
+            d_v=KV_LORA_RANK,
+        )
+        scores = query.float() @ selected.float().T * scale
+        reference = scores.softmax(dim=-1) @ selected[:, :KV_LORA_RANK].float()
+        torch.testing.assert_close(
+            output[0].float().cpu(), reference, atol=0.004, rtol=0.03
+        )
+
     def test_kernel_correctness_long_seq(self):
         """Long seq (len > device_buffer_size): kernel loads from host,
         matching naive_load_topk for data correctness."""
