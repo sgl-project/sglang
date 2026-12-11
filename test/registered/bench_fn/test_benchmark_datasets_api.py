@@ -15,6 +15,7 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1197,6 +1198,69 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows), len(fast_rows))
         for row in rows:
             self.assertEqual(row.prompt_len, len(self.tokenizer.encode(row.prompt)))
+
+    @unittest.skipUnless(find_spec("av"), "HiCache benchmark imports PyAV")
+    def test_gsp_hicache_cache_does_not_share_serving_row_format(self):
+        hicache_dir = Path(__file__).resolve().parents[3] / "benchmark" / "hicache"
+        with patch.object(sys, "path", [str(hicache_dir), *sys.path]):
+            from data_processing import (
+                sample_generated_shared_prefix_requests as sample_hicache_requests,
+            )
+
+        for serve_first in (True, False):
+            with self.subTest(serve_first=serve_first):
+                seed = 42 + int(serve_first)
+                serve_kwargs = dict(
+                    num_groups=2, prompts_per_group=3, seed=seed, ordered=False
+                )
+                hicache_kwargs = dict(
+                    num_groups=2,
+                    prompts_per_group=3,
+                    system_prompt_len=4,
+                    question_len=3,
+                    output_len=2,
+                    tokenizer=self.tokenizer,
+                    args=argparse.Namespace(seed=seed),
+                )
+                if serve_first:
+                    serving_rows = self._run_gsp(fast_prepare=False, **serve_kwargs)
+                    hicache_rows = sample_hicache_requests(**hicache_kwargs)
+                else:
+                    hicache_rows = sample_hicache_requests(**hicache_kwargs)
+                    serving_rows = self._run_gsp(fast_prepare=False, **serve_kwargs)
+
+                self.assertEqual(len(serving_rows), 6)
+                self.assertTrue(
+                    all(isinstance(row, DatasetRow) for row in serving_rows)
+                )
+                self.assertEqual(len(hicache_rows), 2)
+                self.assertTrue(all(len(group) == 3 for group in hicache_rows))
+                self.assertEqual(
+                    sample_hicache_requests(**hicache_kwargs), hicache_rows
+                )
+                self.assertEqual(
+                    self._row_fields(self._run_gsp(fast_prepare=False, **serve_kwargs)),
+                    self._row_fields(serving_rows),
+                )
+
+    def test_gsp_serving_does_not_load_legacy_shared_cache(self):
+        legacy_name = (
+            f"gen_shared_prefix_v2_42_2_3_4_3_2_{type(self.tokenizer).__name__}.pkl"
+        )
+        legacy_path = self.tmpdir_path / ".cache" / "sglang" / "benchmark" / legacy_name
+        legacy_path.parent.mkdir(parents=True)
+        with legacy_path.open("wb") as handle:
+            pickle.dump([[("previous HiCache payload", 3, 2)]], handle)
+
+        rows = self._run_gsp(
+            seed=42,
+            num_groups=2,
+            prompts_per_group=3,
+            ordered=False,
+            fast_prepare=False,
+        )
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
 
     def test_zipf_group_probs_helper(self):
         # Rank-based probability vector: weight(rank) = 1 / rank ** alpha,
