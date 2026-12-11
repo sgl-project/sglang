@@ -29,8 +29,8 @@ struct WriteKernelParams {
   const int64_t* write_seed_slot_indices;
   const int32_t* write_num_valid_reqs;
 
-  // ForwardBatch passthroughs. out_cache_loc is caller-pre-translated for SWA groups; the kernel
-  // treats it opaquely and skips entries with slot < 0.
+  // Forward inputs, and each entry's label row as the plan resolved it: kUnboundRow when it has
+  // none (the head reports it), -1 for an entry to skip.
   const int64_t* input_ids;
   const int64_t* positions;
   const int64_t* out_cache_loc;
@@ -132,6 +132,21 @@ SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, ui
   }
 }
 
+// A required row the plan could not resolve: a new row, or the seed of a request's new rows.
+SGL_DEVICE void report_unbound_row(const WriteKernelParams& p, int64_t position, int64_t token, uint64_t prev_hash) {
+  record_violation(
+      p.violation_sink,
+      ViolationRow{
+          /* slot_idx = */ kUnboundRow,
+          /* position = */ position,
+          /* stored_token = */ token,
+          /* expected_token = */ token,
+          /* stored_chain_hash = */ static_cast<int64_t>(prev_hash),
+          /* expected_aux = */ 0,
+          /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kWriteRowUnbound),
+      });
+}
+
 // The head's checks of one new row, then its identity.
 template <bool PAGED>
 SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, ChainState& chain) {
@@ -219,7 +234,14 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
   ChainState chain{};
   if (t == 0) {
     const int64_t seed_slot_idx = p.write_seed_slot_indices[r];
+    // An unbound seed chains the new rows from the anchor, as compute_slot_hash does for any
+    // negative row; the next forward skips their first chain link with it.
     chain.prev_hash = compute_slot_hash<PAGED>(p.labels, seed_slot_idx);
+    if constexpr (!SEAL) {
+      if (seed_slot_idx == kUnboundRow) {
+        report_unbound_row(p, p.positions[entry_start] - 1, -1, chain.prev_hash);
+      }
+    }
     // Assumes eagle topk=1 (linear chain). Under topk>1 target_verify would be a tree and
     // sibling positions share parent.pos+1, breaking this invariant.
     chain.assert_position = (seed_slot_idx >= 0) && (*p.enable_chain_position_assert != 0);
@@ -239,6 +261,11 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
     if (t == 0) {
       for (uint32_t i = 0; i < tile_len; ++i) {
         if (tile.slot[i] < 0) {
+          if constexpr (!SEAL) {
+            if (tile.slot[i] == kUnboundRow) {
+              report_unbound_row(p, tile.position[i], tile.token[i], chain.prev_hash);
+            }
+          }
           continue;
         }
         ++chain.entries_written;

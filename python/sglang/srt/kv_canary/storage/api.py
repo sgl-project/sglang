@@ -24,22 +24,35 @@ class PoolKind(IntEnum):
     SWA = 1
 
 
+class IdTranslation(msgspec.Struct, frozen=True, kw_only=True):
+    """How a band reads a request-table id: its label row is
+    ``table[id // unit_tokens] * unit_tokens + id % unit_tokens``. An id past
+    the table, or whose entry is <= 0, has none: entry 0 is the padding row, a
+    window's evicted rows, a page map's sink.
+
+    ``table``: int64. A static window's full-to-window slot table has
+    ``unit_tokens`` 1; a page map has the page size.
+    """
+
+    table: torch.Tensor
+    unit_tokens: int = 1
+
+
 class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     """One chain of labels over one sub-pool's slots.
 
     ``labels``: one label row per slot, ``[slots, CANARY_SLOT_BYTES]`` uint8.
     ``real_kv_sources``: the KV bytes each label's fingerprint covers; empty
-    for none. ``swa_index_lut``: the full-to-window slot table,
-    ``[full_slots + 1]`` int64, for a window band; None when token ids index
-    the labels directly. ``kv_token_id_vs_position_offset``: 0 for the
-    target's chain; 1 for an EAGLE draft runner's, whose slot ``p`` holds the
-    token at ``p + 1``.
+    for none. ``id_translation``: how request-table ids reach the label rows,
+    for a window band; None when they index the labels directly.
+    ``kv_token_id_vs_position_offset``: 0 for the target's chain; 1 for an
+    EAGLE draft runner's, whose slot ``p`` holds the token at ``p + 1``.
     """
 
     kind: PoolKind
     labels: torch.Tensor
     real_kv_sources: tuple[RealKvSource, ...]
-    swa_index_lut: Optional[torch.Tensor]
+    id_translation: Optional[IdTranslation]
     kv_token_id_vs_position_offset: int
 
 

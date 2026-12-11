@@ -134,7 +134,7 @@ def _pick_sweep_slot_for_group(
     if group.kind is PoolKind.SWA:
         slots = _translate_full_slots_to_swa_slots(
             slots=slots,
-            full_to_swa_index_mapping=group.swa_index_lut,
+            full_to_swa_index_mapping=group.id_translation.table,
         )
     if not slots:
         return None

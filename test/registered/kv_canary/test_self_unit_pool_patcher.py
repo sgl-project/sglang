@@ -92,8 +92,8 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
         self.assertEqual(set(groups.keys()), {PoolKind.FULL, PoolKind.SWA})
         self.assertEqual(groups[PoolKind.FULL].labels.shape[0], 16)
         self.assertEqual(groups[PoolKind.SWA].labels.shape[0], 8)
-        self.assertIsNotNone(groups[PoolKind.SWA].swa_index_lut)
-        self.assertIsNone(groups[PoolKind.FULL].swa_index_lut)
+        self.assertIsNotNone(groups[PoolKind.SWA].id_translation)
+        self.assertIsNone(groups[PoolKind.FULL].id_translation)
 
 
 class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
@@ -124,10 +124,13 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                     (source,) = band.real_kv_sources
                     self.assertEqual(source.tensor.data_ptr(), rows.data_ptr())
                     self.assertEqual(source.read_bytes, rows[0].nbytes)
-                    self.assertIs(
-                        band.swa_index_lut,
-                        pool.full_to_swa_index_mapping if window else None,
-                    )
+                    if window:
+                        self.assertIs(
+                            band.id_translation.table, pool.full_to_swa_index_mapping
+                        )
+                        self.assertEqual(band.id_translation.unit_tokens, 1)
+                    else:
+                        self.assertIsNone(band.id_translation)
                 # A window restore would index an MLA chunk, one tensor, as rows.
                 self.assertEqual(
                     storage.carriage(),

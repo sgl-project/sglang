@@ -20,6 +20,12 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
 
     verify_plans: tuple[VerifyPlan, ...]
     write_plans: tuple[WritePlan, ...]
+    # Per band, the label row of each new token, as the plan resolves it before
+    # the forward; the head and the tail both write these rows.
+    write_rows: tuple[torch.Tensor, ...]
+    # Per request, the row its last new token lands in, in the first full band:
+    # canary info reads it at sampling instead of the request table.
+    last_written_rows: torch.Tensor
     expected_inputs: ExpectedInputs
     plan_input: PlanInput
 
@@ -42,6 +48,13 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
                 WritePlan.allocate(write_req_capacity=write_req_capacity, device=device)
                 for _ in range(num_bands)
             ),
+            write_rows=tuple(
+                torch.empty(write_entry_capacity, dtype=torch.int64, device=device)
+                for _ in range(num_bands)
+            ),
+            last_written_rows=torch.zeros(
+                write_req_capacity, dtype=torch.int64, device=device
+            ),
             expected_inputs=ExpectedInputs.allocate(
                 capacity=write_entry_capacity, device=device
             ),
@@ -58,6 +71,8 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         the batch, not by the pool."""
         return (
             num_bands * WritePlan.allocation_bytes(write_req_capacity)
+            + num_bands * write_entry_capacity * torch.int64.itemsize
+            + write_req_capacity * torch.int64.itemsize
             + ExpectedInputs.allocation_bytes(write_entry_capacity)
             + PlanInput.allocation_bytes(write_req_capacity)
         )

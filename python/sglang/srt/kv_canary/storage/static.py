@@ -16,7 +16,12 @@ from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     resolve_real_kv_read_bytes,
 )
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
-from sglang.srt.kv_canary.storage.api import CanaryBand, CanaryCarriage, PoolKind
+from sglang.srt.kv_canary.storage.api import (
+    CanaryBand,
+    CanaryCarriage,
+    IdTranslation,
+    PoolKind,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -162,7 +167,9 @@ def _band(
         kind=PoolKind.SWA if window else PoolKind.FULL,
         labels=alloc_canary_buf(num_slots=num_slots, device=device),
         real_kv_sources=sources,
-        swa_index_lut=pool.full_to_swa_index_mapping if window else None,
+        id_translation=(
+            IdTranslation(table=pool.full_to_swa_index_mapping) if window else None
+        ),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
     # Per sub-pool: a window's copy is indexed and masked in window slots.
@@ -253,6 +260,6 @@ def _dsv4_window_band(
             num_slots=int(window.size + window.global_page_size), device=device
         ),
         real_kv_sources=(),
-        swa_index_lut=pool.full_to_swa_index_mapping,
+        id_translation=IdTranslation(table=pool.full_to_swa_index_mapping),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )

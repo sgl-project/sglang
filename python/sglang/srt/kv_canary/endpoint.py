@@ -25,7 +25,7 @@ from sglang.srt.kv_canary.state import (
     CanaryDeviceState,
     ViolationLog,
 )
-from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -34,7 +34,6 @@ class CanaryEndpoint:
 
     kernel_kind: CanaryLaunchTag
     canary_buf: torch.Tensor
-    full_to_swa_index_mapping: Optional[torch.Tensor]
     real_kv_sources: tuple[RealKvSource, ...]
     slot_run_counter_view: torch.Tensor
     kernel_run_counter_view: torch.Tensor
@@ -47,7 +46,7 @@ class CanaryEndpoint:
         write_plan: WritePlan,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        out_cache_loc: torch.Tensor,
+        write_rows: torch.Tensor,
         enable_write_input_assert: bool,
         enable_verify_token_assert: bool,
         expected_inputs: ExpectedInputs,
@@ -74,7 +73,7 @@ class CanaryEndpoint:
             write_plan=write_plan,
             input_ids=input_ids,
             positions=positions,
-            out_cache_loc=out_cache_loc,
+            write_rows=write_rows,
             # The head checks the inputs; the tail sees the same ones.
             expected_inputs=(
                 expected_inputs
@@ -89,12 +88,13 @@ class CanaryEndpoint:
         write_plan: WritePlan,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        out_cache_loc: torch.Tensor,
+        write_rows: torch.Tensor,
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
     ) -> None:
-        """Writes the labels of the rows ``write_plan`` names, verifying no
-        prefix: the head stamps them, the tail seals them."""
+        """Writes the labels of ``write_rows``, the band's label rows of the
+        entries ``write_plan`` names, verifying no prefix: the head stamps them,
+        the tail seals them."""
         if is_sweep_tag(self.kernel_kind):
             raise NotImplementedError(
                 f"kv-canary: launch_write not supported on sweep endpoint {self.kernel_kind.name}"
@@ -107,7 +107,7 @@ class CanaryEndpoint:
             write_plan=write_plan,
             input_ids=input_ids,
             positions=positions,
-            out_cache_loc=out_cache_loc,
+            write_rows=write_rows,
             expected_inputs=None,
         )
 
@@ -118,20 +118,15 @@ class CanaryEndpoint:
         write_plan: WritePlan,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        out_cache_loc: torch.Tensor,
+        write_rows: torch.Tensor,
         expected_inputs: Optional[ExpectedInputs],
     ) -> None:
-        # SWA endpoints translate the per-token slot indices via a device tensor index op before invoking the write kernel.
-        if self.full_to_swa_index_mapping is not None:
-            out_cache_loc_for_canary = self.full_to_swa_index_mapping[out_cache_loc]
-        else:
-            out_cache_loc_for_canary = out_cache_loc
         launch_canary_write_kernel(
             context=context,
             plan=write_plan,
             input_ids=input_ids,
             positions=positions,
-            out_cache_loc=out_cache_loc_for_canary,
+            out_cache_loc=write_rows,
             enable_write_input_assert=expected_inputs is not None,
             expected_input_tokens=(
                 None if expected_inputs is None else expected_inputs.tokens
@@ -191,6 +186,10 @@ def is_sweep_tag(tag: CanaryLaunchTag) -> bool:
     return tag.canary_pass is CanaryPass.SWEEP
 
 
+def launches_for(endpoint: CanaryEndpoint, band: CanaryBand) -> bool:
+    return endpoint.kernel_kind.name.rsplit("_", 1)[1] == band.kind.name
+
+
 def build_endpoints_from_group(
     *,
     group: CanaryBand,
@@ -205,9 +204,6 @@ def build_endpoints_from_group(
             CanaryEndpoint(
                 kernel_kind=tag,
                 canary_buf=group.labels,
-                full_to_swa_index_mapping=(
-                    group.swa_index_lut if group.kind is PoolKind.SWA else None
-                ),
                 # The head stamps identity only; the tail seals the fingerprint.
                 real_kv_sources=(
                     () if canary_pass is CanaryPass.HEAD else group.real_kv_sources

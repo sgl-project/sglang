@@ -15,6 +15,10 @@ REQ_POOL_IDX_PADDING: Final[int] = 0
 # instead of treating unfilled entries as real KV slots.
 TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 
+# A required row the plan could not resolve to a label row: an id outside its band's table, a table
+# entry <= 0, or a row outside the band. Kernels report it and never dereference it.
+UNBOUND_ROW: Final[int] = -2
+
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1
@@ -41,6 +45,8 @@ class FailReason(IntFlag):
     WRITE_TOKEN_MISMATCH = 1 << 3
     WRITE_POSITION_MISMATCH = 1 << 4
     VERIFY_TOKEN_MISMATCH = 1 << 5
+    VERIFY_ROW_UNBOUND = 1 << 6
+    WRITE_ROW_UNBOUND = 1 << 7
 
 
 MAX_REAL_KV_SOURCES: Final[int] = 4

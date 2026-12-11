@@ -167,7 +167,7 @@ def flip_first_byte_in_source(
     """XOR 0xFF on byte 0 of slot_idx's tile in source.tensor (column
     `(physical_slot % page_size) * num_bytes_per_token`, not row offset 0).
 
-    For SWA groups, slot_idx is translated through group.swa_index_lut before computing
+    For SWA groups, slot_idx is translated through the group's window table before computing
     (row, col). Returns (row, col, original_byte) for logging, or None if the slot is
     out-of-range / source is degenerate.
     """
@@ -178,9 +178,9 @@ def flip_first_byte_in_source(
     if (
         not slot_is_physical
         and group.kind == PoolKind.SWA
-        and group.swa_index_lut is not None
+        and group.id_translation is not None
     ):
-        lut = group.swa_index_lut
+        lut = group.id_translation.table
         if slot_idx < 0 or slot_idx >= int(lut.shape[0]):
             return None
         physical_slot = int(lut[slot_idx].detach().to("cpu").item())
