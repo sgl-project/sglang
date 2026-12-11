@@ -121,6 +121,7 @@ if _use_aiter:
     from sglang.kernels.ops.layernorm.add_rmsnorm_triton import (
         add_rmsnorm_triton,
         add_rmsnorm_triton_supported,
+        rmsnorm_triton,
     )
 
     _has_aiter_layer_norm = True  # aiter provides the layer_norm functions
@@ -898,7 +899,11 @@ class RMSNorm(BaseFusedOp):
                     residual_shape
                 )
             return output, residual_out
-        output = rms_norm(x, self.weight.data, self.variance_epsilon)
+        if _TRITON_ADD_RMSNORM and add_rmsnorm_triton_supported(x):
+            output = torch.empty_like(x)
+            rmsnorm_triton(output, x, self.weight.data, self.variance_epsilon)
+        else:
+            output = rms_norm(x, self.weight.data, self.variance_epsilon)
         if needs_reshape:
             output = output.reshape(original_shape)
         return output
