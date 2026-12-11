@@ -1556,6 +1556,9 @@ class Envs:
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
+    # Use snapshot-free Bole/WY low-rank factor spec-verify and Triton-Ascend commit
+    # for GDN layers on Ascend NPU (replaces full intermediate_ssm snapshots).
+    SGLANG_NPU_GDN_BOLE_VERIFY = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the
     # Ascend DeepEP library; the MTP draft-build scopes override it to False).
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
