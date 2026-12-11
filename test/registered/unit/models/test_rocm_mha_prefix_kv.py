@@ -111,6 +111,7 @@ def test_mha_projects_full_prefix_kv(prefix_lens, cache_path, weight_layout):
         mixin._concat_and_cast_mha_k_rocm, layer
     )
     batch = SimpleNamespace(
+        forward_mode=None,
         mha_one_shot=True,
         extend_prefix_lens_cpu=prefix_lens,
         extend_prefix_lens=torch.tensor(prefix_lens),
@@ -131,7 +132,9 @@ def test_mha_projects_full_prefix_kv(prefix_lens, cache_path, weight_layout):
             create=True,
         ) as fused,
         mock.patch.object(
-            forward_mha_rocm, "resolve_attn_backend", return_value=object()
+            forward_mha_rocm,
+            "get_attn_backend",
+            return_value=SimpleNamespace(resolve=lambda forward_mode: object()),
         ),
         mock.patch.object(
             forward_mha_rocm, "get_token_to_kv_pool", return_value=object()
