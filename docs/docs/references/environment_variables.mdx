@@ -1522,6 +1522,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On a PD-disaggregated prefill server with pipeline parallelism, relay each micro-batch's outputs (sampled tokens, logprobs, routed experts) from the last stage to the earlier stages as host copies over the PP CPU (gloo) group instead of NCCL send/recv, and keep the last stage's own outputs local. The PP device group then carries only the forward proxy tensors, so no output receive kernel waits on SMs during a forward. The last stage waits for each micro-batch's forward before sending its outputs. Not supported on NPU or with the PP+spec relay; all stages use it or none does.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Kill the whole process group when the scheduler raises an exception.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>

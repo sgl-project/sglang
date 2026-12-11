@@ -842,6 +842,9 @@ class Envs:
     # PP: skip output send/recv when the entire batch consists of non-final chunked prefill requests,
     # since process_batch_result_prefill discards next_token_ids for those anyway.
     SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM = EnvBool(False)
+    # PD prefill PP: relay micro-batch outputs as host copies on the PP CPU group
+    # (last -> 0 -> ... -> last - 1) instead of NCCL; the last stage keeps its own.
+    SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY = EnvBool(False)
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
