@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
 )
+from sglang.srt.layers.attention.linear.kernels.gdn_cutedsl import CuteDSLGDNKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
@@ -807,9 +808,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and all(conv.is_contiguous() for conv in mamba_cache.conv)
             and mamba_cache.temporal.is_contiguous()
         )
-        if isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        if isinstance(extend_kernel, TritonGDNKernel):
             supported = supported and buckets_keep_chunk_o_block_size(
                 get_prefill_num_tokens_to_capture(capture_tokens)
+            )
+        elif isinstance(extend_kernel, CuteDSLGDNKernel):
+            from sglang.kernels.arch import current_arch
+
+            supported = (
+                supported
+                and extend_kernel.supports_prefill
+                and self._model_runner.dtype == torch.bfloat16
+                and mamba_cache.temporal.dtype in (torch.float32, torch.bfloat16)
+                and mamba_cache.temporal.ndim >= 3
+                and mamba_cache.temporal.shape[-2:] == (128, 128)
+                and current_arch().num_sms >= mamba_cache.temporal.shape[-3]
             )
         elif supported:
             # Another extend kernel is captured only inside an external body.
@@ -1415,7 +1429,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """forward_extend's plain-extend chain on a captured bucket's static
         tables, so every launch grid depends only on the bucket. Rows past the
         batch belong to no sequence; chunk_fwd_o leaves them zero."""
-        if not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
+        if not isinstance(
+            self.kernel_dispatcher.extend_kernel, (TritonGDNKernel, CuteDSLGDNKernel)
+        ):
             raise RuntimeError("only an external prefill body captures this extend")
         meta = self.prefill_graph_metadata
         layer_cache = self.state_layer_cache(layer.layer_id)
