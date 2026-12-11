@@ -1,6 +1,7 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
-bidirectional and input-embeds requests."""
+a parked chunked request lets no one be admitted ahead of it, one prefill batch never mixes
+bidirectional and input-embeds requests, and a beam request is admitted whenever the free rows
+cover the rows its group will own."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
@@ -260,6 +262,56 @@ class TestHeldRowAdmission(CustomTestCase):
                             running_batch=ScheduleBatch(reqs=[]),
                         )
                 self.assertEqual(built.exception.args[0], ["first", "third"])
+
+    def test_beam_request_is_admitted_when_the_free_rows_cover_its_group(self):
+        # An ordinary request owns one row; a beam request owns beam_width rows
+        # once its members spawn.
+        for free_rows, widths, num_admitted in (
+            (8, [1, 1, 4], 3),
+            (8, [4, 4], 2),
+            (7, [4, 4], 1),
+            (5, [1, 1, 4], 2),
+        ):
+            with self.subTest(free_rows=free_rows, widths=widths):
+                waiting = [
+                    _Req(holds_row=False, rid=f"r{i}") for i in range(len(widths))
+                ]
+                for req, width in zip(waiting, widths):
+                    req.finished = lambda: False
+                    if width > 1:
+                        req.beam_group = SimpleNamespace(
+                            beam_width=width, member_rows=None, retired=False
+                        )
+                s = self._scheduler(running=[], final_chunk=waiting[0], waiting=[])
+                move(items=waiting, dst=s.waiting_queue)
+                s.req_to_token_pool = SimpleNamespace(available_size=lambda: free_rows)
+                live_groups = SimpleNamespace(_num_live_groups=1)
+                s.beam_coordinator = SimpleNamespace(
+                    pending_member_rows=lambda batch: 0,
+                    pending_member_rows_of=lambda reqs: (
+                        BeamCoordinator.pending_member_rows_of(live_groups, reqs)
+                    ),
+                )
+                running_batch = ScheduleBatch(reqs=[])
+
+                def capture(can_run_list, *_args, **_kwargs):
+                    raise _BatchBuilt(len(can_run_list))
+
+                with (
+                    get_context().override_server_args(pp_max_micro_batch_size=16),
+                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt) as built:
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=running_batch,
+                        )
+                self.assertEqual(built.exception.args[0], num_admitted)
+                # A full batch admits no one until a running request leaves.
+                self.assertEqual(
+                    running_batch.batch_is_full, num_admitted < len(widths)
+                )
 
 
 if __name__ == "__main__":
