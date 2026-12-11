@@ -2362,9 +2362,18 @@ class CommonKVManager(BaseKVManager):
             sock.send_multipart(parts)
 
     def get_mha_kv_ptrs_with_pp(
-        self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+        self,
+        src_kv_ptrs: List[int],
+        dst_kv_ptrs: List[int],
+        state_type: Optional[StateType] = None,
     ) -> Tuple[List[int], List[int], List[int], List[int], int]:
-        start_layer = self.kv_args.prefill_start_layer
+        # Sliding-window state lists the window layers only, counted on their own.
+        swa_list = state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+        start_layer = (
+            self.kv_args.prefill_swa_start_layer
+            if swa_list
+            else self.kv_args.prefill_start_layer
+        )
         num_kv_layers = len(src_kv_ptrs) // 2
         end_layer = start_layer + num_kv_layers
         dst_num_total_layers = len(dst_kv_ptrs) // 2
@@ -2377,11 +2386,18 @@ class CommonKVManager(BaseKVManager):
             # Decode pp size should be equal to prefill pp size or 1. At 1 its layout is
             # [K_main..., V_main..., draft_K..., draft_V...]: V_main starts after the
             # model's layers, which a PP stage cannot count from its own entries.
-            num_main_layers = (
-                num_kv_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
-            )
-            # An SWA-hybrid pool lists full-attention layers only, fewer than the
-            # model has: with no decode draft, V_main starts at the list's midpoint.
+            if self.pp_size == 1:
+                num_main_layers = num_kv_layers
+            else:
+                # Each list of an SWA hybrid holds one kind of layer, fewer than
+                # the model has: V_main starts after the model's layers of it.
+                num_main_layers = (
+                    self.kv_args.hidden_swa_kv_layers
+                    if swa_list
+                    else self.kv_args.hidden_full_kv_layers
+                )
+                if num_main_layers is None:
+                    num_main_layers = self.kv_args.hidden_kv_layers
             v_ptr_offset = min(num_main_layers, dst_num_total_layers)
             dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
             dst_v_ptrs = dst_kv_ptrs[
@@ -2401,8 +2417,8 @@ class CommonKVManager(BaseKVManager):
         dst_attn_tp_size: int,
         dst_tp_rank: int,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # SWA state has no layer ids and its pool starts every PP stage at layer
-        # 0, so a prefill stage's entries cannot be paired with the decode layers.
+        # The pairing below places both lists by the KV list's stage offset, which
+        # misplaces sliding-window state, and no PP prefill has run this path.
         if self.pp_size > 1:
             raise RuntimeError(
                 "PD Disaggregation does NOT support PD different TP sizes for "
