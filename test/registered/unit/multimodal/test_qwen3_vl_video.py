@@ -476,6 +476,8 @@ def test_chunk_out_of_gpu_memory_moves_the_rest_of_the_video_to_the_cpu(
 
     def out_of_memory_once(video_processor, *, processor_kwargs, **kwargs):
         devices.append(processor_kwargs["device"])
+        assert kwargs["frames"].device.type == "cpu"
+        assert kwargs["resize_frames"] is None
         if len(devices) == failing_chunk + 1:
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
         # The GPU attempts run on the CPU too, so the test needs no GPU.

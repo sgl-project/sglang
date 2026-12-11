@@ -767,11 +767,13 @@ def _process_video_to_host_in_chunks(
 
         def run():
             chunk = frames[start:end]
+            if device is None:
+                chunk = chunk.cpu()
             return _process_video_chunk(
                 video_processor,
-                frames=chunk if device is not None else chunk.cpu(),
+                frames=chunk,
                 size=size,
-                resize_frames=resize_frames if device is not None else None,
+                resize_frames=resize_frames if chunk.is_cuda else None,
                 metadata=metadata,
                 processor_kwargs=kwargs,
                 pixel_values_dtype=pixel_values_dtype,
