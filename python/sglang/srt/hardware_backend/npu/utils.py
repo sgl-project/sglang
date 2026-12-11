@@ -549,8 +549,14 @@ def lazy_init_zbal_gva_mem(
     global gva_is_inited
     from sglang.srt.utils.device import get_available_gpu_memory
 
-    # TODO need to use allgather if you want use total_memory stats from mem_get_info as unbalance os
-    total_memory = 61.2  # 2.5GB for other (workspace & os) outside torch
+    # Device total from the driver instead of a hard-coded part size: the
+    # old 61.2 assumed a 64 GiB NPU and silently mis-sizes the GVA pool on
+    # any other capacity or virtualized slice.
+    # TODO(allgather): per-host OS reservations can differ between ranks;
+    # allgather this value if a cluster-wide consistent total is needed.
+    import torch_npu  # noqa: F401  # ensures torch.npu is registered
+
+    total_memory = torch.npu.mem_get_info(gpu_id)[1] / 1024**3  # GiB
     free_gpu_memory = get_available_gpu_memory(
         device,
         gpu_id,
