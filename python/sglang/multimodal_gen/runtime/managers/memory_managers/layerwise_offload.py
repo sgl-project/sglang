@@ -3608,12 +3608,15 @@ def configure_layerwise_offload_modules(
             )
         ]
     else:
-        selected_pipeline_component_names = (
-            get_layerwise_offload_component_names_for_pipeline(
+        required_resident = getattr(server_args, "_required_resident_components", ())
+        selected_pipeline_component_names = [
+            component_name
+            for component_name in get_layerwise_offload_component_names_for_pipeline(
                 modules,
                 normalized_component_names,
             )
-        )
+            if component_name not in required_resident
+        ]
 
     if (
         warn_missing
@@ -3707,6 +3710,7 @@ def configure_layerwise_offload_modules(
                     model_path,
                     backend=getattr(server_args, "backend", None),
                     model_id=getattr(server_args, "model_id", None),
+                    revision=getattr(server_args, "revision", None),
                 )
                 if model_info is not None:
                     sampling_cls = model_info.sampling_param_cls
