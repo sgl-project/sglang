@@ -20,6 +20,9 @@ from sglang.srt.kv_canary.runner.future_tensor import FutureTensors
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.speculative.dspark_components.dspark_anchor_replay import (
+    create_anchor_replay_recorder,
+)
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     create_block_accept_estimate_recorder,
 )
@@ -761,6 +764,9 @@ class DsparkStepObservers:
         self._block_accept_recorder = create_block_accept_estimate_recorder(
             gamma=gamma, device=device, tp_rank=tp_rank
         )
+        self._anchor_recorder = create_anchor_replay_recorder(
+            gamma=gamma, tp_rank=tp_rank
+        )
         if self._simulate_acc_len > 0 and self._block_accept_recorder is not None:
             raise ValueError(
                 "SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH cannot be combined with "
@@ -782,6 +788,8 @@ class DsparkStepObservers:
         self._info_dumper.note_non_decode_step()
         if self._block_accept_recorder is not None:
             self._block_accept_recorder.flush()
+        if self._anchor_recorder is not None:
+            self._anchor_recorder.flush()
 
     def note_idle_decode_step(self) -> None:
         self._info_dumper.note_non_decode_step()
@@ -881,6 +889,18 @@ class DsparkStepObservers:
                 bonus=bonus_tokens,
                 prefix_lens=prefix_lens,
                 layout=layout,
+            )
+        if self._anchor_recorder is not None:
+            self._anchor_recorder.record(
+                forward_ct=forward_ct,
+                rids=[req.rid for req in reqs],
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                cap_trim_lens=cap_trim_lens,
+                bonus_tokens=bonus_tokens,
+                verify_lens=None if layout is None else layout.verify_lens,
             )
         if self._info_dumper.enabled:
             budget_decision = planner.take_budget_decision()
