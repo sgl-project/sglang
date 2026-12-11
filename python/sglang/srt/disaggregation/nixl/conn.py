@@ -768,6 +768,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return self.attn_tp_size == decode_tp_size
         if state_type == StateType.DSA:
             return True
+        if state_type in KV_CANARY_STATE_TYPES:
+            # Across attention TP sizes the decode pairs only labels every rank
+            # writes alike (`_check_prefill_canary_labels`).
+            return True
         return self.is_mla_backend or self.attn_tp_size == decode_tp_size
 
     def _build_prepared_state_plan(
@@ -3435,7 +3439,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
                     else self.attn_tp_size
                 )
-                if not self.is_mla_backend and src_tp_size != decode_tp_size:
+                if (
+                    not self.is_mla_backend
+                    and st not in KV_CANARY_STATE_TYPES
+                    and src_tp_size != decode_tp_size
+                ):
                     raise RuntimeError(
                         f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                     )

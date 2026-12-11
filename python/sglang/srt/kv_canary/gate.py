@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
-from sglang.srt.environ import envs
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
@@ -61,7 +60,6 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     disaggregation_mode: str = "null"
     decode_retraction_backup: Optional[str] = None
     decode_host_receive_threshold: float = 1.0
-    disagg_staging_buffer: bool = False
     # What the labels' fingerprints cover (--kv-canary-real-data,
     # SGLANG_KV_CANARY_ENABLE_MHA_V).
     real_kv_hash_mode: RealKvHashMode = RealKvHashMode.NONE
@@ -86,7 +84,6 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             disaggregation_mode=disagg.disaggregation_mode,
             decode_retraction_backup=disagg.disaggregation_decode_retraction_backup,
             decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
-            disagg_staging_buffer=envs.SGLANG_DISAGG_STAGING_BUFFER.get(),
             real_kv_hash_mode=canary.real_kv_hash_mode,
             fold_v_into_fingerprint=canary.fold_v_into_fingerprint,
         )
@@ -165,17 +162,14 @@ def _spec_refusals(config: CanaryGateConfig) -> list[str]:
             "--speculative-eagle-topk > 1: tree drafting moves accepted KV "
             "without its labels"
         )
-    if config.disaggregation_mode != "null":
-        reasons.append("speculative decoding with PD disaggregation")
+    # An EAGLE draft's labels ride in the target's PD component, tested end to end.
+    if config.disaggregation_mode != "null" and algorithm != "EAGLE":
+        reasons.append(f"--speculative-algorithm {algorithm} with PD disaggregation")
     return reasons
 
 
 def _pd_refusals(config: CanaryGateConfig) -> list[str]:
     reasons = []
-    if config.disaggregation_mode == "null":
-        return reasons
-    if config.disagg_staging_buffer:
-        reasons.append("SGLANG_DISAGG_STAGING_BUFFER: the staging copy drops labels")
     if config.disaggregation_mode != "decode":
         return reasons
     if config.decode_host_receive_threshold < 1:

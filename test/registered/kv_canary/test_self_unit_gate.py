@@ -125,6 +125,14 @@ class TestInstallGate(CustomTestCase):
                     disaggregation_mode="decode", decode_retraction_backup="cpu_tensor"
                 ),
             ),
+            (
+                _mha_pool(),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    disaggregation_mode="decode",
+                ),
+            ),
             (_mha_pool(pool_class=MHATokenToKVPoolMXFP8), CanaryGateConfig()),
             (_bare(MLATokenToKVPool), CanaryGateConfig()),
             (_mla_window_pool(), CanaryGateConfig()),
@@ -206,12 +214,8 @@ class TestInstallGate(CustomTestCase):
                 "with multi-layer EAGLE and chunked prefill",
             ),
             (
-                dict(speculative_algorithm="EAGLE", disaggregation_mode="decode"),
-                "speculative decoding with PD disaggregation",
-            ),
-            (
-                dict(disaggregation_mode="prefill", disagg_staging_buffer=True),
-                "SGLANG_DISAGG_STAGING_BUFFER",
+                dict(speculative_algorithm="STANDALONE", disaggregation_mode="decode"),
+                "--speculative-algorithm STANDALONE with PD disaggregation",
             ),
             (
                 dict(disaggregation_mode="decode", decode_host_receive_threshold=0.5),

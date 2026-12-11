@@ -195,6 +195,9 @@ class StaticKVStorage:
             self._label_entries = entries
             self._state_entries = None
 
+    def label_entries(self) -> Tuple[LabelStateEntry, ...]:
+        return self._label_entries
+
     def adopt_bindings(self, other: StaticKVStorage) -> None:
         """Keep what ``other``, the same pools' storage over another request
         table, was told at startup."""

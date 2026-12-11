@@ -26,7 +26,11 @@ from sglang.kernels.ops.kv_canary.write import launch_canary_write_kernel
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.utils import check_state_wire
 from sglang.srt.environ import envs
-from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
+from sglang.srt.kv_canary.pd_labels import (
+    label_state_entries,
+    label_wire_key,
+    with_draft_labels,
+)
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 from sglang.srt.kv_canary.storage.api import CanaryCarriage, PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
@@ -337,6 +341,34 @@ class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
         self.assertEqual(
             storage.entry_wire_key(wire_entry), label_wire_key(self.config)
         )
+
+    def test_a_draft_s_labels_follow_the_target_s_in_one_component(self):
+        """A draft's rows are indexed by the target's token ids, so its labels
+        ride after the target's full band, where the peer registers its own
+        draft's; a draft's window band has no such place and is refused."""
+        target = self._attach(make_swa_pool(self.device, full_slots=16, swa_slots=8))
+        (draft,) = self._attach(make_mha_pool(self.device, num_slots=16, dim=8))
+        merged = with_draft_labels(
+            label_state_entries(target, page_size=4, wire_key="fmt"),
+            label_state_entries((draft,), page_size=4, wire_key="fmt"),
+        )
+        bands = {band.kind: band for band in target}
+        regions = {entry.state_type: entry.region for entry in merged}
+        self.assertEqual(
+            regions[StateType.KV_CANARY].ptrs,
+            (bands[PoolKind.FULL].labels.data_ptr(), draft.labels.data_ptr()),
+        )
+        self.assertEqual(
+            regions[StateType.KV_CANARY].item_lens, (4 * CANARY_SLOT_BYTES,) * 2
+        )
+        self.assertEqual(
+            regions[StateType.KV_CANARY_SWA].ptrs,
+            (bands[PoolKind.SWA].labels.data_ptr(),),
+        )
+        with self.assertRaisesRegex(ValueError, "window labels"):
+            with_draft_labels(
+                merged, label_state_entries(target, page_size=4, wire_key="fmt")
+            )
 
     def test_the_wire_key_names_the_fingerprint_recipe(self):
         """Peers that fingerprint other bytes would report every row they
