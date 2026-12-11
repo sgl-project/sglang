@@ -265,7 +265,7 @@ def _load_dump(path: str, retries: int = 10) -> Optional[dict]:
 def write_token_map_from_dumps(
     output_path: Optional[str],
     dump_folder: str,
-    pending: Sequence[tuple],
+    unwritten_requests: Sequence[tuple],
     vocab_size: int,
     tokenizer,
     preferred_sampling_params: Optional[dict] = None,
@@ -289,7 +289,7 @@ def write_token_map_from_dumps(
             data = _load_dump(dump)
             for req in (data or {}).get("requests", []):
                 yield req[0], req[1], defaults
-        for req_obj, out in pending:
+        for req_obj, out in unwritten_requests:
             yield req_obj, out, defaults
 
     counts, stats = count_outputs(items(), vocab_size)

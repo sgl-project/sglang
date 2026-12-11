@@ -559,12 +559,12 @@ class TokenizerControlMixin:
     def _write_token_map_record(self: TokenizerManager) -> None:
         from sglang.srt.speculative.token_frequency import write_token_map_from_dumps
 
-        pending = [(req[0], req[1]) for req in self.dump_request_list]
+        unwritten_requests = [(req[0], req[1]) for req in self.dump_request_list]
         self.dump_request_list = []
         write_token_map_from_dumps(
             get_spec().speculative_token_map_record_path,
             self.dump_requests_folder,
-            pending,
+            unwritten_requests,
             self.model_config.vocab_size,
             self.tokenizer,
             get_serving().preferred_sampling_params,

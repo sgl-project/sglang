@@ -320,12 +320,12 @@ def test_profiling_run_writes_a_token_map_from_only_its_own_dumps(tmp_path):
         os.makedirs(folder)
         with open(os.path.join(folder, "batch.pkl"), "wb") as f:
             pickle.dump({"requests": [(_req(beam_width=1), _out(ids, 3), 0, 1)]}, f)
-    pending = [
+    unwritten_requests = [
         (_req(), _out([0, 0], 2)),  # beam_width=2 by server default: placeholders
         (_req(beam_width=1), _out([3], 1)),
     ]
     written = write_token_map_from_dumps(
-        path, run, pending, 6, tok, {"beam_width": 2}, size=3
+        path, run, unwritten_requests, 6, tok, {"beam_width": 2}, size=3
     )
     assert written == path
     # The earlier run's dump (three 4s) is not counted.
@@ -412,10 +412,10 @@ def test_a_whole_vocabulary_size_writes_only_the_counts(tmp_path, capsys):
 
     tok = _hf_tokenizer(vocab=("a", "b", "c", "d"), special=(3,))
     path = str(tmp_path / "token_map.pt")
-    pending = [(_req(), _out([1, 1, 2], 3))]
+    unwritten_requests = [(_req(), _out([1, 1, 2], 3))]
     assert (
         write_token_map_from_dumps(
-            path, str(tmp_path / "none"), pending, 4, tok, size=65536
+            path, str(tmp_path / "none"), unwritten_requests, 4, tok, size=65536
         )
         is None
     )
@@ -424,7 +424,7 @@ def test_a_whole_vocabulary_size_writes_only_the_counts(tmp_path, capsys):
     # A smaller size still writes the list.
     assert (
         write_token_map_from_dumps(
-            path, str(tmp_path / "none"), pending, 4, tok, size=2
+            path, str(tmp_path / "none"), unwritten_requests, 4, tok, size=2
         )
         == path
     )
