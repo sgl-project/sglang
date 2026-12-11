@@ -530,6 +530,12 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+            try:
+                assert_weight_cache_inactive("release_memory_occupation")
+            except RuntimeError as e:
+                return ReleaseMemoryOccupationReqOutput(success=False, message=str(e))
+
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.
@@ -548,7 +554,6 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            assert_weight_cache_inactive("release_memory_occupation")
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )
