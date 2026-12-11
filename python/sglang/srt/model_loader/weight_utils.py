@@ -2057,6 +2057,10 @@ def initialize_dummy_weights(
             if name.endswith(("weight_scale_inv", "weight_scale_2")):
                 param.fill_(1.0)
                 continue
+            # A unit SSMax factor (s = 0, b = 1); the DSA indexer rejects non-positive ones.
+            if name.endswith(("ssmax_scaling_s", "ssmax_scaling_b")):
+                param.fill_(1.0 if name.endswith("_b") else 0.0)
+                continue
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
             # Tensor subclasses such as MXFP8 wrappers expose a low-bit raw

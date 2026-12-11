@@ -582,7 +582,9 @@ def _post_load_model(attn, *, lerope_alpha=None):
     """The smallest MistralLarge4ForCausalLM that runs post_load_weights over one layer."""
     language_model = object.__new__(ml4_mod.MistralLarge4Model)
     nn.Module.__init__(language_model)
-    language_model.layers = [SimpleNamespace(self_attn=attn)]
+    layer = nn.Module()
+    layer.self_attn = attn
+    language_model.layers = nn.ModuleList([layer])
     language_model.start_layer, language_model.end_layer = 0, 1
     language_model.lerope_alpha = lerope_alpha
     model = object.__new__(ml4_mod.MistralLarge4ForCausalLM)
@@ -653,6 +655,24 @@ class TestMistralLarge4PostLoadRefresh(CustomTestCase):
 
 
 class TestMistralLarge4IndexerSSMax(CustomTestCase):
+    def test_dummy_load_passes_the_positive_factor_check(self):
+        """--load-format dummy must start: its indexer SSMax factor is one,
+        while a checkpoint whose factor is not positive is still rejected."""
+        indexer = object.__new__(Indexer)
+        nn.Module.__init__(indexer)
+        indexer.ssmax_scaling_s = nn.Parameter(torch.empty(32), requires_grad=False)
+        indexer.ssmax_scaling_b = nn.Parameter(torch.empty(32), requires_grad=False)
+        attn = _mla_stub()
+        attn.layer_id, attn.indexer = 0, indexer
+        model = _post_load_model(attn)
+
+        weight_utils_mod.initialize_dummy_weights(model)
+        model.post_load_weights()
+
+        indexer.ssmax_scaling_b.data[5] = -1.0
+        with self.assertRaisesRegex(ValueError, "requires a positive factor"):
+            model.post_load_weights()
+
     def test_head_gate_ssmax_reads_the_forward_log1p_cache(self):
         """The indexer's head-gate SSMax reads the log1p(positions) the model caches per
         forward, also for a graph-trimmed leading slice, without its own log1p."""
