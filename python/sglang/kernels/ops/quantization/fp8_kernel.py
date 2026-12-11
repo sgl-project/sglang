@@ -142,12 +142,10 @@ fp8_min = -fp8_max
 def saturate_to_fp8_range(value: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Clamp to the representable range of ``dtype``, leaving NaN untouched.
 
-    The two FP8 types disagree on overflow. ``float8_e4m3fn`` saturates to its
-    max finite value, but ``float8_e4m3fnuz`` has no infinity, so its eager cast
-    returns NaN (``0x80``) for every magnitude at or above 256.0. Clamping first
-    gives both types the saturating behaviour, which keeps the fused Triton
-    commit kernel and the eager fallback byte-identical on ROCm and avoids
-    writing NaN into a committed KV slot.
+    Casting a sufficiently large finite value to ``float8_e4m3fn`` or
+    ``float8_e4m3fnuz`` in PyTorch can produce NaN. Clamping before the
+    cast makes overflow saturate at the finite bounds of the target dtype
+    and prevents it from introducing NaNs into the KV cache.
 
     Note this is the *representable* limit from ``torch.finfo``, not the
     conservative ``fp8_max`` above: clamping at 224.0 would pull values that
