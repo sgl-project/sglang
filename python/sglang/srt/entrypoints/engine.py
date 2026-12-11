@@ -446,7 +446,7 @@ class Engine(EngineScoreMixin, EngineBase):
         # See GenerateReqInput.mm_hashes / async_generate for the contract.
         mm_hashes: Optional[Union[List[str], List[List[str]]]] = None,
         # See GenerateReqInput.mm_routing_labels.
-        mm_routing_labels: Optional[Union[List[str], List[List[str]]]] = None,
+        mm_routing_labels: Optional[List[Optional[Union[str, List[str]]]]] = None,
         # SHA-256 identities for the original media contents. See
         # GenerateReqInput.mm_content_hashes.
         mm_content_hashes: Optional[
@@ -559,7 +559,7 @@ class Engine(EngineScoreMixin, EngineBase):
         # force cache sharing. See GenerateReqInput.mm_hashes.
         mm_hashes: Optional[Union[List[str], List[List[str]]]] = None,
         # See GenerateReqInput.mm_routing_labels.
-        mm_routing_labels: Optional[Union[List[str], List[List[str]]]] = None,
+        mm_routing_labels: Optional[List[Optional[Union[str, List[str]]]]] = None,
         mm_content_hashes: Optional[
             Union[List[Optional[str]], List[List[Optional[str]]]]
         ] = None,
