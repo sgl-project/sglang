@@ -2535,6 +2535,8 @@ class UnifiedRadixCache(BasePrefixCache):
             if not write_back:
                 lock_params = self.inc_lock_ref(node_id).to_dec_params()
             elif self.supports_swa() and self.supports_mamba():
+                # Write-back runs inside an eviction: pin only the window rows
+                # a stateless-window release could free.
                 lock_params = self.inc_lock_ref(
                     node_id,
                     skip_lock_components=(
