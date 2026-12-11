@@ -94,6 +94,7 @@ endif()
 set(SGLANG_CPU_X86_ONLY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/gemm_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gemm_int8.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/gemm_fp8_w8a8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_fp4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/moe_fp8.cpp
@@ -145,6 +146,20 @@ if(MY_ARCH_DIR STREQUAL "x86_64")
         }
     " SGLANG_CXX_AVX10_2_INTRINSICS_FOUND)
     cmake_pop_check_state()
+
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-march=x86-64-v4")
+    check_cxx_source_compiles("
+        int main() {
+            return __builtin_cpu_supports(\"amx-fp8\") ? 1 : 0;
+        }
+    " SGLANG_CXX_AMX_FP8_FOUND)
+    cmake_pop_check_state()
+
+    if(SGLANG_CXX_AMX_FP8_FOUND)
+        message(STATUS "AMX-FP8 toolchain support detected: enabling runtime AMX-FP8 platform check")
+        add_compile_definitions(CPU_CAPABILITY_AMX_FP8)
+    endif()
 
     if(SGLANG_CXX_AVX10_2_INTRINSICS_FOUND)
         message(STATUS "AVX10.2 toolchain support detected: enabling CPU AVX10.2 kernels with runtime dispatch")
