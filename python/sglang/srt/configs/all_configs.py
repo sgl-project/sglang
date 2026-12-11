@@ -53,6 +53,7 @@ from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.kimi_vl import KimiVLConfig
 from sglang.srt.configs.kimi_vl_moonvit import MoonViTConfig
 from sglang.srt.configs.laguna import LagunaConfig
+from sglang.srt.configs.lara_mini import LaraMiniConfig
 from sglang.srt.configs.lfm2 import Lfm2Config
 from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
 from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
@@ -142,6 +143,7 @@ __all__ = [
     "KimiK31Config",
     "KimiK25Config",
     "LagunaConfig",
+    "LaraMiniConfig",
     "Qwen3NextConfig",
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",

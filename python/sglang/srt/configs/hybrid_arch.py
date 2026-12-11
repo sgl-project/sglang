@@ -12,6 +12,7 @@ from sglang.srt.configs.interns2preview import InternS2PreviewConfig
 from sglang.srt.configs.jet_nemotron import JetNemotronConfig
 from sglang.srt.configs.jet_vlm import JetVLMConfig
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.lara_mini import LaraMiniConfig
 from sglang.srt.configs.lfm2 import Lfm2Config
 from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
 from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
@@ -72,7 +73,8 @@ def hybrid_gdn_config(model_config: ModelConfig):
         | Qwen3_5MoeConfig
         | InternS2PreviewConfig
         | JetNemotronConfig
-        | JetVLMConfig,
+        | JetVLMConfig
+        | LaraMiniConfig,
     ):
         return config
     return None
