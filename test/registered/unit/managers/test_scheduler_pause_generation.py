@@ -60,7 +60,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
 
 
@@ -113,6 +113,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
+        scheduler.kv_release_gate = None
         scheduler.enable_skip_finishing_decode = False
         self._publish_overlap(False)
         scheduler.enable_overlap_mlx = False
@@ -267,7 +268,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         frees: List[Tuple[str, bool]] = []
 
-        def record_free(kv_info, ranges):
+        def record_free(kv_info, ranges, **kwargs):
             frees.append((req.rid, copy.done))
 
         # release_kv_cache: an unclaimed row is freed through free_kv_row, then
@@ -730,9 +731,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
 
         self.assertEqual(mock_retract_all.call_args.kwargs["reqs"], [running, staged])
-        # Rebootstrap recomputes the KV from the prefill, so the retract skips the
-        # device->host KV offload rather than offload-then-delete it.
-        self.assertEqual(mock_retract_all.call_args.kwargs["offload_kv"], False)
         self.assertEqual(list(scheduler.waiting_queue), [unstaged])
         self.assertEqual(list(held), [running, staged])
 

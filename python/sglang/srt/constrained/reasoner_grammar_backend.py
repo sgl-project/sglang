@@ -22,8 +22,15 @@ import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from sglang.srt.environ import envs
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+)
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
+from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_ALLOWS_TOOLS,
+    ANSWER_FRAME_OFF,
+)
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 
 from .base_grammar_backend import (
@@ -36,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 _OPEN_ANSWER_VARIANT = "open_answer"
 _THINK_BUDGET_VARIANT = "think_budget="
+_TOOLS_VARIANT = "tools"
+_UNFRAMED_VARIANT = "unframed"
 # Arbitrary bound; budgets are a per-request knob, so only recent variants stay cached.
 _BUDGET_VARIANT_CACHE_SIZE = 32
 
@@ -56,10 +65,12 @@ class ReasonerGrammarObject(BaseGrammarObject):
         apply_vocab_mask_fn=None,
         think_starts: Sequence[str] = (),
         decode: Optional[Callable[[List[int]], str]] = None,
+        think_start_id: Optional[int] = None,
         tool_start_ids: Optional[List[int]] = None,
     ):
         super().__init__()
         self.grammar = grammar
+        self.think_start_id = think_start_id
         self.think_end_ids = tuple(think_end_ids)
         # Decoded openers match every tokenization the grammar admits; without any,
         # the reasoning starts at the first token.
@@ -88,6 +99,11 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self._opening: List[int] = []
         self._opening_text = ""
         self._generated = 0
+        # The model may skip its reasoning block: the first token either opens it
+        # or starts the constrained answer, and rolling back to zero reopens the choice.
+        self._awaits_opener = False
+        self._opener_optional = False
+        self._num_accepted = 0
         self._matched_tool_start_tokens = 0
         self._tool_start_match_history: List[int] = []
         # Unlike </think>, a tool-start marker belongs to the inner grammar.
@@ -101,7 +117,13 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self._matched_tool_start_tokens = 0
         self._tool_start_match_history.clear()
         self._tool_start_prefix_len = 0
-        if reasoning:
+        self._num_accepted = 0
+        self._opener_optional = reasoning and self.think_start_id is not None
+        self._awaits_opener = self._opener_optional
+        if self._awaits_opener:
+            self.tokens_in_think = -1
+            self.tokens_after_end = -1
+        elif reasoning:
             self.tokens_in_think = 0
             self.tokens_after_end = -1
         else:
@@ -133,11 +155,26 @@ class ReasonerGrammarObject(BaseGrammarObject):
             )
         self.reasoning_in_grammar = True
 
+    def continue_open_reasoning(self) -> None:
+        """Start inside the reasoning block the prompt left open, rather than
+        offering the optional opener; rolling back to the start stays inside it."""
+        if self._decoding_started():
+            raise RuntimeError(
+                "the prompt's reasoning state must be applied before decoding starts"
+            )
+        if self._opener_optional:
+            self._opener_optional = False
+            self._awaits_opener = False
+            self.tokens_in_think = 0
+
     def _decoding_started(self) -> bool:
         return (
             self.current_token is not None
             or bool(self._thinking_match_history)
-            or (self.tokens_in_think, self.tokens_after_end) not in ((0, -1), (-1, 0))
+            or not (
+                self._awaits_opener
+                or (self.tokens_in_think, self.tokens_after_end) in ((0, -1), (-1, 0))
+            )
         )
 
     def _grammar_active(self) -> bool:
@@ -229,6 +266,8 @@ class ReasonerGrammarObject(BaseGrammarObject):
         return self._tool_start_rejected
 
     def rollback_state(self):
+        if self._num_accepted > 0:
+            self._num_accepted -= 1
         if self._is_thinking():
             if self._thinking_match_history:
                 previous_match = self._thinking_match_history.pop()
@@ -252,6 +291,8 @@ class ReasonerGrammarObject(BaseGrammarObject):
                     self._tool_start_prefix_len = 0
             elif self.tokens_after_end > 0:
                 self.tokens_after_end -= 1
+        if self._opener_optional and self._num_accepted == 0:
+            self.maybe_init_reasoning(True)
 
     def accept_token(self, token: int):
         # Track the last accepted token on the wrapper itself (mirroring
@@ -262,6 +303,13 @@ class ReasonerGrammarObject(BaseGrammarObject):
         # grammar's is updated, not the wrapper's), so the guard never fires and
         # the token is accepted twice -> "Tokens not accepted" -> FINISH_ABORT.
         self.current_token = token
+        if self._awaits_opener:
+            self._awaits_opener = False
+            if token == self.think_start_id:
+                self.tokens_in_think = 0
+            else:
+                self.tokens_after_end = 0
+        self._num_accepted += 1
         if self._grammar_active():
             self.grammar.accept_token(token)
         if self.reasoning_in_grammar:
@@ -336,6 +384,17 @@ class ReasonerGrammarObject(BaseGrammarObject):
             self._do_token_filter(vocab_mask, [token], idx, is_allowed=True)
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
+        if self._awaits_opener:
+            if self.grammar is not None:
+                self.grammar.fill_vocab_mask(vocab_mask, idx)
+                self.token_filter_fn(
+                    vocab_mask,
+                    [self.think_start_id],
+                    idx,
+                    is_allowed=True,
+                    reset_vocab_mask=False,
+                )
+            return
         if self.reasoning_in_grammar and self.grammar is not None:
             self.grammar.fill_vocab_mask(vocab_mask, idx)
             if (
@@ -409,8 +468,12 @@ class ReasonerGrammarObject(BaseGrammarObject):
             apply_vocab_mask_fn=self.apply_vocab_mask_fn,
             think_starts=self.think_starts,
             decode=self.decode,
+            think_start_id=self.think_start_id,
             tool_start_ids=self.tool_start_ids,
         )
+        new_obj._awaits_opener = self._awaits_opener
+        new_obj._opener_optional = self._opener_optional
+        new_obj._num_accepted = self._num_accepted
         new_obj.tokens_in_think = self.tokens_in_think
         new_obj.tokens_after_end = self.tokens_after_end
         new_obj._matched_think_end_tokens = self._matched_think_end_tokens
@@ -470,6 +533,14 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             )
         self.think_end_ids = think_end_ids
         detector = reasoning_parser.detector
+        # Answering without a reasoning block needs the opening token added to
+        # the grammar's mask, which only token-filter backends can do.
+        self.think_start_id = (
+            detector.get_optional_think_start_token_id(tokenizer)
+            if self.grammar_backend.is_support_token_filter
+            and isinstance(detector, BaseReasoningFormatDetector)
+            else None
+        )
         self.think_starts = ()
         if isinstance(detector, ResponseTemplateReasoningDetector):
             self.think_starts = tuple(detector.message_start_think_openers)
@@ -557,6 +628,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             token_filter_fn=self._token_filter_fn,
             think_starts=self.think_starts,
             decode=self._decode,
+            think_start_id=self.think_start_id,
             tool_start_ids=self.tool_start_ids,
             **mask_fns,
         )
@@ -577,19 +649,24 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        answer_frame: Optional[str] = None,
     ) -> Tuple[str, str]:
         key_type, key_string = key
         if not self._is_framed(key_type):
             return key
+        if answer_frame == ANSWER_FRAME_OFF:
+            return (f"{key_type}:{_UNFRAMED_VARIANT}", key_string)
         if self._answer_frame.ends_in_open_answer_block(input_ids):
             return (f"{key_type}:{_OPEN_ANSWER_VARIANT}", key_string)
+        variants = [_TOOLS_VARIANT] if answer_frame == ANSWER_FRAME_ALLOWS_TOOLS else []
         # Mirrors the strict wrapper, which applies a request budget only while filtering.
-        if not self.enable_token_filter or thinking_budget is None:
+        if self.enable_token_filter and thinking_budget is not None:
+            budget = max(thinking_budget, -1)
+            if budget != max(self.max_think_tokens, -1):
+                variants.append(f"{_THINK_BUDGET_VARIANT}{budget}")
+        if not variants:
             return key
-        budget = max(thinking_budget, -1)
-        if budget == max(self.max_think_tokens, -1):
-            return key
-        return (f"{key_type}:{_THINK_BUDGET_VARIANT}{budget}", key_string)
+        return (f"{key_type}:{','.join(variants)}", key_string)
 
     def _is_framed(self, key_type: str) -> bool:
         return (
@@ -631,7 +708,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             return ret
         if key[0] == "full_assistant_ebnf":
             return ret
-        if self._is_framed(key[0]):
+        if self._is_framed(key[0]) and variant != _UNFRAMED_VARIANT:
             # The frame delimits thinking by message kind, so it owns the whole
             # turn; strict thinking only caps the thinking message.
             framed = self._frame_answer(ret, variant)
@@ -649,9 +726,13 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
     def _frame_answer(
         self, grammar: BaseGrammarObject, variant: str
     ) -> Optional[BaseGrammarObject]:
-        in_answer_block = variant == _OPEN_ANSWER_VARIANT
-        if variant.startswith(_THINK_BUDGET_VARIANT):
-            max_think_tokens = int(variant.removeprefix(_THINK_BUDGET_VARIANT))
+        variants = variant.split(",") if variant else []
+        in_answer_block = _OPEN_ANSWER_VARIANT in variants
+        budget = next(
+            (v for v in variants if v.startswith(_THINK_BUDGET_VARIANT)), None
+        )
+        if budget is not None:
+            max_think_tokens = int(budget.removeprefix(_THINK_BUDGET_VARIANT))
         elif self.enable_strict_thinking:
             max_think_tokens = self.max_think_tokens
         else:
@@ -662,5 +743,6 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 content,
                 in_answer_block=in_answer_block,
                 max_think_tokens=max_think_tokens,
+                allows_tools=_TOOLS_VARIANT in variants,
             ),
         )
