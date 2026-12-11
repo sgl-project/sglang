@@ -420,12 +420,16 @@ def test_parallel_layout_is_checked_before_worker_load(options, error) -> None:
 
 def test_worker_exit_during_load_names_where_the_reason_is(monkeypatch) -> None:
     """A worker that raised while loading surfaced as an empty EOFError."""
-    from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.core import generator
+    from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import (
+        DiffGenerator,
+    )
 
     def exit_during_load(**kwargs):
         raise EOFError
 
-    monkeypatch.setattr(generator.DiffGenerator, "from_pretrained", exit_during_load)
+    # Patch the real class: patching the shared LazyImport proxy leaves the
+    # original from_pretrained pinned on it after the test.
+    monkeypatch.setattr(DiffGenerator, "from_pretrained", exit_during_load)
     with pytest.raises(RuntimeError, match="traceback is in the ComfyUI console"):
         SGLDiffusionGenerator().init_generator("h3.safetensors", "MiniMaxH3Pipeline")
 
@@ -438,14 +442,16 @@ def test_multi_gpu_single_file_starts_without_cfg_parallel(
     import torch
     from safetensors.torch import save_file
 
-    from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.core import generator
+    from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import (
+        DiffGenerator,
+    )
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
     path = tmp_path / "flux.safetensors"
     save_file({"double_blocks.0.img_attn.qkv.weight": torch.zeros(1)}, path)
     seen = {}
     monkeypatch.setattr(
-        generator.DiffGenerator,
+        DiffGenerator,
         "from_pretrained",
         lambda **kwargs: seen.update(kwargs) or object(),
     )
@@ -727,12 +733,14 @@ def test_renamed_h3_paths_resolve_through_the_plugin_model_id(
 ) -> None:
     """A local H3 file or VDN copy whose path lacks the HF name matched no
     registry detector or model-id keyed default."""
-    from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.core import generator
     from sglang.multimodal_gen.registry import _get_config_info
+    from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import (
+        DiffGenerator,
+    )
 
     seen = {}
     monkeypatch.setattr(
-        generator.DiffGenerator,
+        DiffGenerator,
         "from_pretrained",
         lambda **kwargs: seen.update(kwargs) or object(),
     )
