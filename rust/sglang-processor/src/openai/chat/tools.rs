@@ -1,12 +1,20 @@
 //! A request's tools and `tool_choice` as `serving_chat` reads them, and the
-//! JSON-schema constraint `get_json_schema_constraint` builds for a forced call
-//! without a tool parser.
+//! tool-call constraint `_process_messages` holds the output to: a tool
+//! parser's structural tag, or without a parser the JSON schema
+//! `get_json_schema_constraint` builds for a forced call.
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
+use sglang_api_types::api::v1::SamplingParams;
+
 use super::{Unsupported, schema_is_standard};
+use crate::openai::kimi_k3_tag::{
+    ForcedChoice, auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag,
+};
+use crate::openai::request::ResponseFormat;
+use crate::py::{pydantic_bool, python_json};
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -17,6 +25,11 @@ struct Tool {
     kind: String,
     #[serde(deserialize_with = "from_object")]
     function: Function,
+    /// Read only to refuse what pydantic would: every renderer dumps a deferred
+    /// tool as `Tool._propagate_defer_loading` leaves it, and the templates
+    /// that read the flag hide the tool as Python's do.
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "lax_bool")]
     defer_loading: Option<bool>,
 }
 
@@ -28,7 +41,17 @@ struct Function {
     #[serde(default)]
     parameters: Value,
     strict: Option<bool>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "lax_bool")]
     defer_loading: Option<bool>,
+}
+
+/// An `Optional[bool]` as pydantic's lax mode reads it.
+fn lax_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => pydantic_bool(&value).map(Some).map_err(D::Error::custom),
+    }
 }
 
 fn function_type() -> String {
@@ -51,9 +74,7 @@ impl Tool {
 
     fn reproduced(&self, forced: bool) -> bool {
         let parameters = &self.function.parameters;
-        self.defer_loading.is_none()
-            && self.function.defer_loading.is_none()
-            && (parameters.is_null() || schema_is_standard(parameters))
+        (parameters.is_null() || schema_is_standard(parameters))
             && !(forced && has_nested_definitions(parameters))
     }
 
@@ -121,7 +142,16 @@ impl ToolChoice {
     }
 
     pub(super) fn forces_call(&self) -> bool {
-        matches!(self, Self::Required | Self::Named(_))
+        self.forced().is_some()
+    }
+
+    /// `"required"` or a named tool: the output must call a tool.
+    pub(super) fn forced(&self) -> Option<ForcedChoice<'_>> {
+        match self {
+            Self::Required => Some(ForcedChoice::Required),
+            Self::Named(name) => Some(ForcedChoice::Named(name)),
+            Self::Auto | Self::None => None,
+        }
     }
 
     fn validate(&self, tools: &[Tool]) -> Result<(), Unsupported> {
@@ -140,15 +170,11 @@ pub(super) struct RequestTools {
 }
 
 impl RequestTools {
-    /// `None` when the request has no tools or `tool_choice` turns them off.
+    /// `None` when the request declares no tools. `tool_choice: "none"` keeps
+    /// them: they stay out of parsing, but a chat encoding may still constrain
+    /// the output by them.
     pub(super) fn parse(raw: &Map<String, Value>) -> Result<Option<Self>, Unsupported> {
         let choice = ToolChoice::parse(raw.get("tool_choice"))?;
-        if raw
-            .get("parallel_tool_calls")
-            .is_some_and(|p| !p.is_boolean())
-        {
-            return Err(Unsupported("tool_choice"));
-        }
         let tools: Vec<Tool> = match raw.get("tools") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(tools)) => tools
@@ -163,8 +189,12 @@ impl RequestTools {
         if !tools.iter().all(|tool| tool.reproduced(forced)) {
             return Err(Unsupported("tool_definition"));
         }
-        let callable = !tools.is_empty() && choice != ToolChoice::None;
-        Ok(callable.then_some(Self { choice, tools }))
+        Ok((!tools.is_empty()).then_some(Self { choice, tools }))
+    }
+
+    /// Whether the model may call the tools, i.e. `tool_choice` is not `none`.
+    pub(super) fn callable(&self) -> bool {
+        self.choice != ToolChoice::None
     }
 
     pub(super) fn strict(&self) -> bool {
@@ -204,6 +234,114 @@ impl RequestTools {
             }
         }
         Ok(Some(schema))
+    }
+}
+
+/// The tool parser and request settings a [`ToolCallConstraint`] is built for.
+pub(super) struct ConstraintContext<'a> {
+    pub tool_parser: Option<&'a str>,
+    /// The request's tool definitions, as the K3 tags read them.
+    pub definitions: &'a [Value],
+    pub parallel_tool_calls: bool,
+    /// `strip_structural_tag_excludes`: the reasoning parser owns these.
+    pub think_tokens: &'a [&'a str],
+    pub kimi_k3_encoding: bool,
+}
+
+/// `ToolCallConstraint`: the constraint `_process_messages` holds tool calls
+/// to, and whether it forces one (`to_sampling_params`' `forces_tool_call`).
+#[derive(Debug)]
+pub(super) struct ToolCallConstraint {
+    kind: ConstraintKind,
+    value: Value,
+    forces_call: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConstraintKind {
+    StructuralTag,
+    JsonSchema,
+}
+
+impl RequestTools {
+    /// `_process_messages`' tool-call constraint. Without a tool parser, a
+    /// forced call takes `get_json_schema_constraint`'s schema. K3's tool
+    /// parser holds `auto` and a forced call to its structural tags
+    /// (`get_structure_constraint`), and on K3's encoder `none` to a
+    /// nonempty response, since the prompt still lists the tools.
+    pub(super) fn constraint(
+        &self,
+        context: &ConstraintContext<'_>,
+    ) -> Result<Option<ToolCallConstraint>, Unsupported> {
+        let parallel = context.parallel_tool_calls;
+        let (kind, value) = match (context.tool_parser, &self.choice) {
+            (None, _) => match self.json_schema_constraint(parallel)? {
+                Some(schema) => (ConstraintKind::JsonSchema, schema),
+                None => return Ok(None),
+            },
+            (Some("kimi_k3"), ToolChoice::Auto) => {
+                match auto_tool_call_tag(context.definitions, parallel, context.think_tokens)? {
+                    Some(tag) => (ConstraintKind::StructuralTag, tag),
+                    None => return Ok(None),
+                }
+            }
+            (Some("kimi_k3"), ToolChoice::None) if context.kimi_k3_encoding => {
+                (ConstraintKind::StructuralTag, none_tool_call_tag())
+            }
+            (Some("kimi_k3"), ToolChoice::Required | ToolChoice::Named(_)) => {
+                let forced = self.choice.forced().expect("a forced choice");
+                let tag = forced_tool_call_tag(context.definitions, forced, parallel)
+                    .ok_or(Unsupported("invalid_request"))?;
+                (ConstraintKind::StructuralTag, tag)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(ToolCallConstraint {
+            kind,
+            value,
+            forces_call: self.choice.forces_call(),
+        }))
+    }
+}
+
+impl ToolCallConstraint {
+    /// `to_sampling_params`: a forced call leaves no content for a JSON
+    /// `response_format` to shape, so where the renderer states the format in
+    /// the prompt, the call's constraint replaces the format's grammar.
+    pub(super) fn drops_response_format(
+        &self,
+        format: &ResponseFormat,
+        renderer_handles_response_format: bool,
+    ) -> bool {
+        self.forces_call && renderer_handles_response_format && format.is_json()
+    }
+
+    /// `to_sampling_params`' merge: the constraint, unless the request's own
+    /// `regex`, `ebnf`, `structural_tag` or `json_schema` already constrains
+    /// the output, which Python tests by truthiness. A forced call cannot give
+    /// way to them, so Python refuses the request (`invalid_request`, which
+    /// the engine answers); any other constraint does, with a warning.
+    pub(super) fn apply(&self, sampling: &mut SamplingParams) -> Result<(), Unsupported> {
+        let constrained = [
+            &sampling.regex,
+            &sampling.ebnf,
+            &sampling.structural_tag,
+            &sampling.json_schema,
+        ]
+        .iter()
+        .any(|constraint| constraint.as_deref().is_some_and(|c| !c.is_empty()));
+        if constrained {
+            return match self.forces_call {
+                true => Err(Unsupported("invalid_request")),
+                false => Ok(()),
+            };
+        }
+        let value = Some(python_json(&self.value, true));
+        match self.kind {
+            ConstraintKind::StructuralTag => sampling.structural_tag = value,
+            ConstraintKind::JsonSchema => sampling.json_schema = value,
+        }
+        Ok(())
     }
 }
 
@@ -326,8 +464,9 @@ mod tests {
             json!(["function", {"name": "f"}]),
             json!({"function": {"name": "f", "strict": "true"}}),
             json!({"function": {"name": "f", "description": 1}}),
-            json!({"function": {"name": "f"}, "defer_loading": true}),
-            json!({"function": {"name": "f", "defer_loading": false}}),
+            json!({"function": {"name": "f"}, "defer_loading": 2}),
+            json!({"function": {"name": "f", "defer_loading": "maybe"}}),
+            json!({"function": {"name": "f", "defer_loading": [true]}}),
             json!({"function": {"name": "f", "parameters": {"type": "varchar"}}}),
         ] {
             assert_eq!(
@@ -353,7 +492,7 @@ mod tests {
             Some(Unsupported("invalid_request"))
         );
         assert!(request(&[], json!("auto")).unwrap().is_none());
-        assert!(request(&tools, json!("none")).unwrap().is_none());
+        assert!(!request(&tools, json!("none")).unwrap().unwrap().callable());
     }
 
     /// Expected values from `get_json_schema_constraint` in Python.
@@ -382,6 +521,63 @@ mod tests {
                 "required": ["name", "parameters"]}}))
         );
         assert_eq!(constraint(&tools, json!("auto"), true), Ok(None));
+    }
+
+    /// Claude Code's deferred tools (`defer_loading: true`, on the tool as the
+    /// Anthropic conversion puts it or on the function) lower with the rest,
+    /// whatever flag pydantic's lax `bool` accepts.
+    #[test]
+    fn deferred_tools_lower() {
+        let placeholder = |defer: Value| {
+            json!({"type": "function", "defer_loading": defer, "function": {
+                "name": "DeferredToolPlaceholder",
+                "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+                "parameters": {"type": "object", "properties": {}}}})
+        };
+        let read = tool("Read", json!({"type": "object"}));
+        for defer in [
+            json!(true),
+            json!(false),
+            json!(null),
+            json!(1),
+            json!(0.0),
+            json!("no"),
+            json!("TRUE"),
+        ] {
+            let tools = [read.clone(), placeholder(defer.clone())];
+            for choice in [json!("auto"), json!("required")] {
+                let parsed = request(&tools, choice).unwrap().unwrap();
+                assert_eq!(parsed.tools.len(), 2, "{defer}");
+            }
+        }
+        let on_function = json!({"type": "function", "function": {
+            "name": "DeferredToolPlaceholder", "defer_loading": true, "parameters": {"type": "object"}}});
+        assert!(request(&[read, on_function], json!("auto")).is_ok());
+    }
+
+    /// `get_json_schema_constraint` does not filter deferred tools: a forced
+    /// call may name one, and `required` lists it in the `anyOf`.
+    #[test]
+    fn deferred_tools_stay_in_the_forced_call_schema() {
+        let deferred = json!({"type": "function", "defer_loading": true, "function": {
+            "name": "Deferred", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}});
+        let tools = [tool("Read", Value::Null), deferred];
+        let required = constraint(&tools, json!("required"), true)
+            .unwrap()
+            .unwrap();
+        let names: Vec<&Value> = required["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| &call["properties"]["name"]["enum"][0])
+            .collect();
+        assert_eq!(names, [&json!("Read"), &json!("Deferred")]);
+        let named = json!({"type": "function", "function": {"name": "Deferred"}});
+        let named = constraint(&tools, named, true).unwrap().unwrap();
+        assert_eq!(
+            named["items"]["properties"]["name"]["enum"],
+            json!(["Deferred"])
+        );
     }
 
     #[test]
