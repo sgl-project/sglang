@@ -30,6 +30,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
+from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.logits_processor import (
@@ -279,6 +280,20 @@ class _DflashDraftSampler:
         local_max = self.local_max[:n]
         local_arg = self.local_arg[:n]
         torch.max(logits, dim=-1, out=(local_max, local_arg))
+        # SGLANG_USE_TLX_DECODE_GATHERS: one TLX gather of packed (max, global id) rows written straight into its
+        # workspace, then the first-max select, instead of two all-gathers, an argmax, a gather and a copy.
+        staged = decode_gathers.staging_view(n, 4, torch.float32)
+        if staged is not None:
+            from sglang.kernels.ops.speculative.draft_argmax_gather import (
+                pack_shard_argmax,
+                select_global_argmax,
+            )
+
+            pack_shard_argmax(local_max, local_arg, self.org_vocab_start, staged)
+            gathered = decode_gathers.gather_rank_major(staged)
+            if gathered is not None:
+                select_global_argmax(gathered, self.out[:n])
+                return
         if self.org_vocab_start:
             local_arg.add_(self.org_vocab_start)
         gathered_max = self.gathered_max[: self.tp_size * n]
