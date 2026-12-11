@@ -328,7 +328,7 @@ class TestImagePromptTokenization(CustomTestCase):
         processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
         processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
         processor.uses_media_artifacts_without_cache = True
-        processor._tokenizer = SimpleNamespace(encode=encode)
+        processor._image_prompt_tokenizer = SimpleNamespace(encode=encode)
         processor.mm_tokens = SimpleNamespace(
             image_token=IMAGE_TOKEN,
             image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
@@ -397,20 +397,24 @@ class TestImagePromptTokenization(CustomTestCase):
         on the event loop, after the image work, every request waits that long."""
         loop_threads = []
         encode_threads = []
+        encoded_during_image_work = []
         composed_prompts = []
 
         async def run():
             loop = asyncio.get_running_loop()
             loop_threads.append(threading.current_thread())
             encode_started = asyncio.Event()
+            image_work_running = threading.Event()
 
             def encode(text):
                 encode_threads.append(threading.current_thread())
                 loop.call_soon_threadsafe(encode_started.set)
+                encoded_during_image_work.append(image_work_running.wait(timeout=5))
                 return [7, 8, 9]
 
             async def prepare(image_data, *, content_hashes=None):
                 await asyncio.wait_for(encode_started.wait(), timeout=5)
+                image_work_running.set()
                 return ["artifact"]
 
             def compose(prompt, artifacts):
@@ -432,6 +436,7 @@ class TestImagePromptTokenization(CustomTestCase):
         self.assertEqual(asyncio.run(run()), "composed")
         self.assertEqual(len(encode_threads), 1)
         self.assertIsNot(encode_threads[0], loop_threads[0])
+        self.assertEqual(encoded_during_image_work, [True])
         self.assertEqual(composed_prompts, [[7, 8, 9]])
 
 

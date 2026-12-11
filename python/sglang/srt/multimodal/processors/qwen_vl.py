@@ -265,6 +265,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             hf_config = hf_config.thinker_config
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        # Image prompts are encoded in io threads, on a copy:
+        # other threads change `_tokenizer`'s padding between their own calls.
+        self._image_prompt_tokenizer = deepcopy(self._tokenizer)
         if (
             _is_cuda
             and not self.disable_fast_image_processor
@@ -993,8 +996,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if not isinstance(normalized_text, str):
             return normalized_text
         if add_special_tokens is None:
-            return self._tokenizer.encode(normalized_text)
-        return self._tokenizer.encode(
+            return self._image_prompt_tokenizer.encode(normalized_text)
+        return self._image_prompt_tokenizer.encode(
             normalized_text, add_special_tokens=add_special_tokens
         )
 
