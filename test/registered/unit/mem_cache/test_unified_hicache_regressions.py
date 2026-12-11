@@ -1,5 +1,6 @@
 """Host reloads must preserve ID domains, allocation ownership, and stream order."""
 
+import threading
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import _split_hicache_size
+from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -279,6 +281,52 @@ class TestTransferStreamOrdering(unittest.TestCase):
         self.assertEqual(enqueued_at_unlock, [num_layers, num_layers])
         self.assertEqual(cache.cache_controller.ack_load_queue, [])
         self.assertEqual(cache.ongoing_load_back, {})
+
+    def test_shared_host_layout_load_back_releases_lease_at_submission(self):
+        ledger = object.__new__(_SharedPageEnvelopeHostBacking)
+        ledger.lock = threading.RLock()
+        ledger._layout_condition = threading.Condition(ledger.lock)
+        ledger._layout_users = 0
+        ledger._layout_lease_state = _SharedPageEnvelopeHostBacking._LayoutLeaseState()
+        ledger._compacting = False
+        ledger._pending_transfer_events = {}
+
+        num_layers = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get() + 4
+        engine = L2TransferEngine("kernel")
+        enqueued = []
+        host = SimpleNamespace(
+            layer_num=num_layers,
+            prepare_transfer_indices=lambda host, device, backend: (host, device),
+            load_to_device_per_layer_physical=lambda *args, **kwargs: enqueued.append(
+                args[3]
+            ),
+        )
+        transfer = L2Transfer(
+            host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
+        )
+
+        with patch(
+            "sglang.srt.mem_cache.l2_transfer.shared_host_layout_domains",
+            return_value=[ledger],
+        ):
+            submission = engine.begin_host_to_device(
+                [transfer], transfer_layer_id_max=num_layers
+            )
+            self.assertTrue(submission.finished)
+            self.assertEqual(enqueued, list(range(num_layers)))
+            self.assertEqual(ledger._layout_users, 0)
+            self.assertEqual(ledger._layout_lease_state.depth, 0)
+            submission.completion.finish_event.synchronize()
+
+            with patch.object(
+                engine, "_record_stream", side_effect=RuntimeError("record")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "record"):
+                    engine.begin_host_to_device(
+                        [transfer], transfer_layer_id_max=num_layers
+                    )
+            self.assertEqual(ledger._layout_users, 0)
+            self.assertEqual(ledger._layout_lease_state.depth, 0)
 
 
 class TestSwaBackupAfterCompaction(unittest.TestCase):

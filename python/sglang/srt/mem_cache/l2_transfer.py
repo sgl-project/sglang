@@ -222,19 +222,27 @@ class L2TransferEngine:
         start_event=None,
         on_layer_done=None,
     ) -> LayerwiseHostToDevice:
-        """Start a host-to-device submission that enqueues no layer yet; the
-        caller must ``finish`` it before reading its completion events."""
+        """Start a host-to-device submission that enqueues no layer yet, except
+        on shared host pools; call ``finish`` before reading completion events."""
         stream = (
             device_module.current_stream()
             if self._h2d_on_current_stream
             else self.host_to_device_stream
         )
-        return LayerwiseHostToDevice(
+        submission = _TransferSubmission(
+            self, transfers, stream, "host_to_device", start_event
+        )
+        transfer = LayerwiseHostToDevice(
             self,
-            _TransferSubmission(self, transfers, stream, "host_to_device", start_event),
+            submission,
             num_layers=transfer_layer_id_max,
             on_layer_done=on_layer_done,
         )
+        # A held layout lease makes a same-thread compaction raise, so shared
+        # host pools hand it to the finish event right away.
+        if submission.holds_shared_layout:
+            transfer.finish()
+        return transfer
 
     def _load_layer(
         self, transfers: list[L2Transfer], layer_id: int, delay_cycles: int
@@ -328,11 +336,24 @@ class _TransferSubmission:
             self.abort()
             raise
 
+    @property
+    def holds_shared_layout(self) -> bool:
+        return bool(self._domains)
+
     def finish(self) -> None:
-        with device_module.stream(self.stream):
-            self.completion.finish_event.record()
-        self._engine._record_stream(self._transfers + self.prepared, self.stream)
-        self._release(self.completion.finish_event)
+        finish_event = self.completion.finish_event
+        recorded = False
+        try:
+            with device_module.stream(self.stream):
+                finish_event.record()
+                recorded = True
+            self._engine._record_stream(self._transfers + self.prepared, self.stream)
+        except Exception:
+            self._index_stream.synchronize()
+            self.stream.synchronize()
+            raise
+        finally:
+            self._release(finish_event if recorded else None)
 
     def abort(self) -> None:
         self._index_stream.synchronize()
