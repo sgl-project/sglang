@@ -1189,6 +1189,9 @@ class Envs:
     # gfx950: BF16/FP16 unquantized linears without bias run the vendored tlx.ops.mm
     # (sglang.kernels.ops.gemm.tlx) ahead of every other dense GEMM path. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_GEMM = EnvBool(False)
+    # gfx950: the FP8 prefill dense GEMMs (QKV + gate, O, expert pooler / unpooler; kernels/ops/gemm/fp8_prefill_gemm.py)
+    # run the vendored tlx.ops.mm_fp8 instead of aiter's CK a8w8 kernel. Needs TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_FP8_PREFILL_GEMM = EnvBool(False)
     # gfx950 ROCm Muse Spark: residual-stream boundaries that need no FP8 or router copy of their output run the
     # vendored tlx.ops.norm_residual_norm (sglang.kernels.ops.layernorm.tlx) instead of the fused Triton kernel,
     # and the fused unpooler + FFN boundary (2-16 rows) runs the TLX mm before it. Needs TLX (uTLX or fbtriton).

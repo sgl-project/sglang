@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 
 F8 = torch.float8_e4m3fn
@@ -59,6 +60,10 @@ PRESHUFFLE_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int, int, int]] =
     (8192, 4096): (256, 128, 128, 1, 2, 2),
 }
 _preshuffle_gemm_a8 = None
+_USE_TLX = envs.SGLANG_USE_TLX_FP8_PREFILL_GEMM.get()
+# Rows from which tlx.ops.mm_fp8 beats CK, MI355X under uTLX (tlx_ports/ck/test_mm_fp8.py, CUDA-graph timed): at the
+# 2048-row TP8 shards 0.62-0.86x of CK on QKV / O / pooler / unpooler, at 444 rows 0.92-1.13x.
+TLX_MIN_ROWS = 1024
 
 
 @triton.jit
@@ -208,7 +213,8 @@ def fp8_prefill_gemm(
     """``(xq * xs[:, None]) @ (wq * ws[:, None]).T`` in BF16: activation scales [M], channel scales [N], both FP32.
     A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch, into ``out`` (a row block of a
     preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's row-wise FP8 GEMM where
-    ``on_hipblaslt``, else aiter's CK a8w8 GEMM."""
+    ``on_hipblaslt``, else aiter's CK a8w8 GEMM, or in its place under ``SGLANG_USE_TLX_FP8_PREFILL_GEMM`` the vendored
+    ``tlx.ops.mm_fp8`` (same contract) from ``TLX_MIN_ROWS`` rows when it takes the operands."""
     if len(fp8_weight) == 3:
         wq, ws, (tile_m, tile_n, tile_k, async_copy, waves_per_eu, lds_stage) = (
             fp8_weight
@@ -238,6 +244,11 @@ def fp8_prefill_gemm(
         return torch._scaled_mm(
             xq, wq.t(), xs.view(-1, 1), ws.view(1, -1), out_dtype=torch.bfloat16
         )
+    if _USE_TLX and xq.shape[0] >= TLX_MIN_ROWS:
+        from sglang.kernels.ops.gemm.tlx import mm_fp8, mm_fp8_supported
+
+        if mm_fp8_supported(xq, wq):
+            return mm_fp8(xq, xs, wq, ws)
     return _gemm()(
         xq, wq, xs.view(-1, 1), ws.view(-1, 1), bias=None, dtype=torch.bfloat16
     )

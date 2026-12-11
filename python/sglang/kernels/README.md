@@ -194,6 +194,7 @@ the header and the import edits listed here, and update its commit.
 | File | Upstream (`third_party/tlx/ops/`) | Commit | Local edits |
 |---|---|---|---|
 | `gemm/tlx_mm.py` | `kernels/mm/gfx950.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py`; `gemm_fixed_split_k` from `gemm/tlx_mm_invariance.py` |
+| `gemm/tlx_mm_fp8.py` | `kernels/mm_fp8/gfx950.py` | `9bcff0b9d` | `InvalidInput` from `jit/utils/tlx_runtime.py`; `tl.dot_scaled` for `tlx.dot_scaled`, which uTLX does not provide (same f8f6f4 MFMA, no scales) |
 | `gemm/tlx_mm_invariance.py` | `_invariance.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py` |
 | `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `87abb3f5a` | none |
 | `layernorm/tlx_rmsnorm.py` | `kernels/norm/gfx950.py` | `87abb3f5a` | `UnsupportedOp` from `jit/utils/tlx_runtime.py` |
