@@ -204,13 +204,17 @@ class StreamingHarmonyContext(HarmonyContext):
             completion_tokens = meta_info.get("completion_tokens")
             if (
                 completion_tokens is not None
-                and len(output_token_ids) == completion_tokens
+                and len(output_token_ids) >= completion_tokens
             ):
                 # Case 1: When --incremental-streaming-output is not set.
-                # The output_ids contains all tokens generated so far.
-                # We only need to process the new tokens.
-                new_token_ids = output_token_ids[self.num_processed_tokens :]
-                self.num_processed_tokens = len(output_token_ids)
+                # The output_ids contains all tokens generated so far (and may
+                # alias the live state.output_ids list; bound by completion_tokens).
+                new_token_ids = output_token_ids[
+                    self.num_processed_tokens : completion_tokens
+                ]
+                self.num_processed_tokens = max(
+                    self.num_processed_tokens, completion_tokens
+                )
             else:
                 # Case 2: When --incremental-streaming-output is set.
                 # The output_ids contains only the new tokens.
