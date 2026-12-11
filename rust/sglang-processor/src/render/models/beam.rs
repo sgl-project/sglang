@@ -26,24 +26,17 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    add_generation_prompt: Option<bool>,
 ) -> Result<(String, String), RenderError> {
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
-        return Err("messages must be an array".into());
-    };
-    if messages.is_empty() {
-        return Err("Messages cannot be empty.".into());
-    }
-    let continuing = continues_final_message(&request)?;
-    if request["chat_template_kwargs"]
-        .as_object()
-        .is_some_and(|kwargs| kwargs.contains_key("chat_template"))
-    {
-        return Err("Request-supplied chat_template is not allowed.".into());
-    }
+    let (messages, continuing) = extract_messages(&mut request, add_generation_prompt)?;
     let mut args = build_template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_beam_continuation(&mut messages, continuing);
+    let prefix = if add_generation_prompt.is_some() && !continuing {
+        String::new()
+    } else {
+        split_beam_continuation(&mut messages, continuing)
+    };
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -57,9 +50,38 @@ pub(crate) fn render(
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
-        .render(&BeamTemplateRequest { tools, args })
+        .render(&BeamTemplateRequest {
+            tools,
+            args,
+            add_generation_prompt: add_generation_prompt.unwrap_or(true),
+        })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
+}
+
+fn extract_messages(
+    request: &mut Value,
+    add_generation_prompt: Option<bool>,
+) -> Result<(Vec<Value>, bool), RenderError> {
+    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+        return Err("messages must be an array".into());
+    };
+    if messages.is_empty() {
+        return Err("Messages cannot be empty.".into());
+    }
+    let continuing = continues_final_message(request)?;
+    if continuing && add_generation_prompt == Some(false) {
+        return Err(
+            "continue_final_message cannot be combined with add_generation_prompt=False".into(),
+        );
+    }
+    if request["chat_template_kwargs"]
+        .as_object()
+        .is_some_and(|kwargs| kwargs.contains_key("chat_template"))
+    {
+        return Err("Request-supplied chat_template is not allowed.".into());
+    }
+    Ok((messages, continuing))
 }
 
 fn build_template_args(
@@ -138,6 +160,7 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
 struct BeamTemplateRequest {
     tools: Option<Vec<Value>>,
     args: HashMap<String, Value>,
+    add_generation_prompt: bool,
 }
 
 impl OAIChatLikeRequest for BeamTemplateRequest {
@@ -154,7 +177,7 @@ impl OAIChatLikeRequest for BeamTemplateRequest {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        true
+        self.add_generation_prompt
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {

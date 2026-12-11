@@ -31,6 +31,8 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+pub use beam_format::apply_continuation_opener;
 #[cfg(all(feature = "tokenizer", any(feature = "parser", feature = "openai")))]
 pub use beam_format::preserved_stop_token_ids;
 #[cfg(all(feature = "render", feature = "openai"))]

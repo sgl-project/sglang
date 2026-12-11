@@ -123,13 +123,21 @@ async fn tokenize(
         (Some(prompt), None) => (prompt, body.add_special_tokens),
         // Encoded as on the chat path (Python's `add_special_tokens=False`).
         (None, Some(messages)) => {
-            let chat = chat_body(messages, body.rest);
+            let mut rest = body.rest;
+            let add_generation_prompt = match rest.remove("add_generation_prompt") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(value)) => Some(value),
+                Some(_) => return invalid_body("add_generation_prompt must be a boolean."),
+            };
+            let chat = chat_body(messages, rest);
             // The ids chat would send, from the lowered path where chat takes it.
-            let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");
-            if let Some(ids) = lowered::prompt_ids(&state, bytes.into()).await {
-                return Json(one(ids)).into_response();
+            if add_generation_prompt.is_none() {
+                let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");
+                if let Some(ids) = lowered::prompt_ids(&state, bytes.into()).await {
+                    return Json(one(ids)).into_response();
+                }
             }
-            let rendered = match render_chat_prompt(&state, chat) {
+            let rendered = match render_chat_prompt(&state, chat, add_generation_prompt) {
                 Ok(rendered) => rendered,
                 Err((error_type, message)) => {
                     return error_body(StatusCode::BAD_REQUEST, error_type, message);
@@ -175,14 +183,64 @@ fn chat_body(messages: Value, mut fields: Map<String, Value>) -> Value {
     Value::Object(fields)
 }
 
-/// Render a chat request through the typed handler's path. A failure is a 400,
-/// returned as its error type and message.
-fn render_chat_prompt(
+fn render_raw_chat_prompt(
     state: &AppState,
+    formatter: &sglang_processor::ChatFormatter,
     body: Value,
+    add_generation_prompt: Option<bool>,
 ) -> Result<RenderedChat, (&'static str, String)> {
     const INVALID_BODY: &str = "Bad Request";
     const BAD_REQUEST: &str = "BadRequestError";
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return Err((INVALID_BODY, "messages must be a list".into()));
+    };
+    if messages.is_empty() {
+        return Err((BAD_REQUEST, "messages cannot be empty".into()));
+    }
+    if contains_media(&body["messages"]) {
+        return Err((
+            BAD_REQUEST,
+            "image, audio, video, and file message content is not supported".into(),
+        ));
+    }
+    if !messages
+        .iter()
+        .all(sglang_processor::openai::valid_chat_message)
+    {
+        return Err((INVALID_BODY, "invalid chat message".into()));
+    }
+    let (prompt, mut continuation) = formatter
+        .render_request_with_generation_prompt(
+            body,
+            &state.server_args.default_chat_template_kwargs,
+            add_generation_prompt,
+        )
+        .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))?;
+    sglang_processor::apply_continuation_opener(
+        state.server_args.reasoning_parser.as_deref(),
+        prompt.as_str(),
+        &mut continuation,
+    );
+    Ok(RenderedChat {
+        prompt,
+        continuation,
+        ids: None,
+    })
+}
+
+fn render_chat_prompt(
+    state: &AppState,
+    body: Value,
+    add_generation_prompt: Option<bool>,
+) -> Result<RenderedChat, (&'static str, String)> {
+    const INVALID_BODY: &str = "Bad Request";
+    const BAD_REQUEST: &str = "BadRequestError";
+    let Some(formatter) = &state.chat_formatter else {
+        return Err((BAD_REQUEST, "this model has no usable chat template".into()));
+    };
+    if formatter.renders_raw_request() {
+        return render_raw_chat_prompt(state, formatter, body, add_generation_prompt);
+    }
     let ChatBody {
         request: ChatRequest { request, .. },
         raw: body,
@@ -196,9 +254,6 @@ fn render_chat_prompt(
             "image, audio, video, and file message content is not supported".into(),
         ));
     }
-    let Some(formatter) = &state.chat_formatter else {
-        return Err((BAD_REQUEST, "this model has no usable chat template".into()));
-    };
     render_chat(
         formatter,
         body,

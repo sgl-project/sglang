@@ -11,8 +11,16 @@ use super::ToolDetector;
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
+    tool_detector_with_prefix(tool_parser, tools, "")
+}
+
+pub(crate) fn tool_detector_with_prefix(
+    tool_parser: &str,
+    tools: &[Value],
+    prefix: &str,
+) -> Option<Box<dyn ToolDetector>> {
     Some(match tool_parser {
-        "beam" => Box::new(beam::BeamToolDetector::new(tools)),
+        "beam" => Box::new(beam::BeamToolDetector::new_with_prefix(tools, prefix)),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.

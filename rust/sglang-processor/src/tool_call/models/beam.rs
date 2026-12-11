@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::beam_format::{
-    TOOL_CLOSES, closer_prefix_at_eof, coerce_xml_value, find_earliest_literal, find_tool_opener,
-    parse_xml_parameters, partial_tool_opener_len, resolve_property_schema, schema_types,
+    BeamPrefixState, TOOL_CLOSES, beam_prefix_region_state, closer_prefix_at_eof, coerce_xml_value,
+    find_earliest_literal, find_tool_opener, parse_xml_parameters, partial_tool_opener_len,
+    resolve_property_schema, schema_types,
 };
 use crate::py::python_dict;
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
@@ -25,6 +26,7 @@ enum ToolState {
 pub(crate) struct BeamToolDetector {
     known_tools: HashMap<String, Option<Value>>,
     forward_unknown: bool,
+    prefix_state: BeamPrefixState,
     state: ToolState,
     buf: String,
     current_tool_id: i64,
@@ -33,11 +35,18 @@ pub(crate) struct BeamToolDetector {
 }
 
 impl BeamToolDetector {
-    pub(crate) fn new(tools: &[Value]) -> Self {
+    pub(crate) fn new_with_prefix(tools: &[Value], prefix: &str) -> Self {
+        let prefix_state = if !prefix.is_empty() {
+            beam_prefix_region_state(prefix)
+        } else {
+            BeamPrefixState::Outside
+        };
+        let state = initial_tool_state(&prefix_state);
         Self {
             known_tools: collect_known_tools(tools),
             forward_unknown: forward_unknown_tools(),
-            state: ToolState::Outside,
+            prefix_state,
+            state,
             buf: String::new(),
             current_tool_id: 0,
             #[cfg(feature = "openai")]
@@ -234,14 +243,16 @@ impl BeamToolDetector {
 
 impl ToolDetector for BeamToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
-        find_tool_opener(text).is_some()
+        matches!(self.prefix_state, BeamPrefixState::InToolCall { .. })
+            || find_tool_opener(text).is_some()
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
         let mut detector = Self {
             known_tools: self.known_tools.clone(),
             forward_unknown: self.forward_unknown,
-            state: ToolState::Outside,
+            prefix_state: self.prefix_state.clone(),
+            state: initial_tool_state(&self.prefix_state),
             buf: String::new(),
             current_tool_id: 0,
             #[cfg(feature = "openai")]
@@ -281,6 +292,17 @@ impl ToolDetector for BeamToolDetector {
     #[cfg(feature = "openai")]
     fn has_incomplete_calls(&self) -> bool {
         !self.incomplete_calls.is_empty()
+    }
+}
+
+fn initial_tool_state(prefix_state: &BeamPrefixState) -> ToolState {
+    match prefix_state {
+        BeamPrefixState::InToolCall { tool_name, body } => ToolState::InCall {
+            name: tool_name.clone(),
+            body: body.clone(),
+            name_streamed: false,
+        },
+        _ => ToolState::Outside,
     }
 }
 
