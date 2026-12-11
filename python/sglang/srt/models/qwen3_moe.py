@@ -73,7 +73,6 @@ from sglang.srt.utils import (
     LazyValue,
     is_cpu,
     is_cuda,
-    is_flashinfer_available,
     is_npu,
     is_xpu,
 )
@@ -100,7 +99,6 @@ TConfig = TypeVar("TConfig", bound=PretrainedConfig)
 
 Qwen3MoeConfig = None
 
-_is_flashinfer_available = is_flashinfer_available()
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
