@@ -1,72 +1,131 @@
 """The vision `auto` attention backend: for each shape bucket, the fastest kernel
-this GPU runs, measured on the first call that needs it.
+this GPU runs, measured while a layer shape serves its first vision forward.
 
-A kernel replaces the platform default only when it is at least 5% faster back to
-back and no slower on the GPU. A bucket is one doubling of the longest segment and
-one of the total tokens, and whether the segments are equal. The first call of a
-layer shape also times a set of representative image, video and window layouts,
-so a server's warmup request decides the common buckets before traffic arrives.
-Decisions are shared by every layer of the same shape.
+A bucket is one doubling of the longest segment and one of the total tokens, and
+whether the segments are equal. A kernel replaces the platform default for a
+bucket only when it is at least 5% faster back to back and no slower on the GPU
+at the call that opened the bucket, and no slower in either timing at the
+bucket's two extremes, where rankings flip with the number of waves. A kernel
+that pays a compile for each new exact shape (cuDNN SDPA) must also earn it back
+within one forward: its smallest saving per call, times the calls a forward makes
+in the bucket, has to cover the compile. Until a forward has been counted, the
+fastest kernel without such a cost stands in.
+
+Kernels are timed only during the first forward of a layer shape, which a
+server's warmup request runs: on the buckets that forward meets and on a set of
+image, video and window layouts. A bucket first met later runs the default and
+is recorded, to be timed on the next start. Decisions are kept on disk per GPU
+and software stack (`SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR`), so a later start
+only runs each chosen kernel once to load it.
 """
 
 from __future__ import annotations
 
+import fcntl
 import functools
+import hashlib
+import importlib.metadata
+import itertools
 import logging
+import math
+import os
+import tempfile
 import time
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
+import msgspec
 import torch
 import torch.nn as nn
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.measured_choice import (
+    Measurement,
     choose_fastest,
+    no_slower,
     outputs_agree,
+    replaces_incumbent,
     time_round,
 )
 from sglang.srt.layers.attention.vision import (
     FLASHINFER_WORKSPACE_SIZE_BYTES,
     QKV_BACKEND_IMPL,
+    VisionAttentionBackend,
     VisionAttentionMetadata,
     VisionFlashInferAttention,
     prepare_flashinfer_cudnn_vision_attention_metadata,
-    prepare_vision_attention_metadata,
     resolve_precomputed_max_seqlen,
     resolve_seqlens,
 )
 
 logger = logging.getLogger(__name__)
 
-# (segment length, segments) timed at a layer shape's first call: one image of
-# 256 to 16k patches, a few video frames, and windowed attention. Larger layouts
-# are timed when they first occur, on the request's own tensors.
+# (segment length, segments) timed in a layer shape's first forward: one image
+# of 256 to 64k patches (Qwen3.5: 224^2 to its 16.7 MP cap); a few frames, then
+# 30 s to 2 min of video at 2 fps; windowed attention over images of about 1, 4
+# and 13 MP.
 _WARMUP_LAYOUTS = (
-    (256, 1),
-    (1024, 1),
-    (4096, 1),
-    (16384, 1),
+    *((1 << power, 1) for power in range(8, 17)),
     (1024, 8),
     (4096, 4),
+    (1024, 128),
+    (2048, 64),
+    (2048, 128),
+    (4096, 32),
     (64, 64),
     (64, 256),
+    (64, 1024),
 )
 # bf16 kernels of the same attention differ by a few 1e-3 in relative L2.
 _MAX_RELATIVE_L2 = 0.02
 # Measured: the time ratio of two close kernels (fa3/fa4 on H200, fa4/cuDNN on
 # B200) drifts by about 4% over minutes of load, so smaller gains are not real.
 _MIN_RELATIVE_GAIN = 0.05
+# Measured: kernels without a per-shape compile (fa2/3/4, triton) take at most
+# this much longer on their first call of a new shape.
+_NEW_SHAPE_NOISE_MS = 0.5
+# A synthetic layout is timed only if this many copies of its q fit in what
+# the caching allocator can still hand out: the packed qkv, an output per
+# kernel compared, and the dense copies some kernels make.
+_LAYOUT_MEMORY_COPIES = 12
+_NEVER = 1 << 62
 
 _HALF_DTYPES = (torch.float16, torch.bfloat16)
 
-# bucket key -> backend name
-_DECISIONS: dict[tuple, str] = {}
-# layer shapes whose representative layouts were timed
-_WARMED_UP: set[tuple] = set()
+
+class _Decision(msgspec.Struct, frozen=True):
+    """A bucket's kernel: ``best`` once a forward is known to make at least
+    ``required_calls`` calls in the bucket, enough to repay its compile for a
+    new shape; else ``fallback``, which has no such compile."""
+
+    fallback: str
+    best: str
+    required_calls: int = 0
+
+    def pick(self, calls_per_forward: int) -> str:
+        return self.best if calls_per_forward >= self.required_calls else self.fallback
+
+
+class _LayerShapeState(msgspec.Struct):
+    """The first forward of a layer shape; ``calls_per_forward`` is set once a
+    layer calls again, and from then on nothing is timed."""
+
+    calls_per_forward: Optional[int] = None
+    layers: set[int] = set()
+    # id of a call's cu_seqlens -> calls passing it in the forward counted
+    calls: dict[int, int] = {}
+    # segment lengths some kernel has run at this layer shape
+    timed_lengths: set[int] = set()
+
+
+# bucket key -> decision
+_DECISIONS: dict[tuple, _Decision] = {}
+_STATES: dict[tuple, _LayerShapeState] = {}
 # one object per distinct layer shape, so a layer's shape compares by identity
 _LAYER_SHAPES: dict[tuple, tuple] = {}
 # (forward metadata, cu_seqlens, layer shape, backend name) of the last decided
 # call: the other layers of the same vision forward reuse it without a lookup.
 _last_choice: tuple = (None, None, None, None)
+_LAYER_IDS = itertools.count()
 
 
 def candidate_backends(*, incumbent: str, head_dim: int) -> list[str]:
@@ -175,23 +234,65 @@ class _DenseFlashInferCudnn(nn.Module):
         return output
 
 
+class _CallerOwned(nn.Module):
+    """A caller's `VisionAttentionBackend`, taking the call named backends take."""
+
+    def __init__(self, backend: VisionAttentionBackend):
+        super().__init__()
+        self._backend = backend
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: Any = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not self._backend.accepts_strided_qkv:
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        return self._backend.forward(
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            attention_mask=attention_mask,
+            forward_metadata=forward_metadata,
+        )
+
+
 _IMPL = {**QKV_BACKEND_IMPL, "flashinfer_cudnn": _DenseFlashInferCudnn}
 
 
 class VisionAutoAttention(nn.Module):
     """Runs, per shape bucket, the fastest of ``incumbent`` and the backends
-    `candidate_backends` offers, timed on the first call of the bucket.
+    `candidate_backends` offers.
 
-    Calls no other backend could take (masks, sinks, windows, CUDA graph
-    capture, non-half dtypes) go to the incumbent untouched.
+    ``incumbent`` names a backend of `QKV_BACKEND_IMPL`, or labels
+    ``incumbent_backend``, a caller-owned kernel. Calls no other backend could
+    take (masks, sinks, windows, CUDA graph capture, non-half dtypes) go to the
+    incumbent untouched.
     """
 
-    def __init__(self, *, incumbent: str, **ctor_kwargs):
+    def __init__(
+        self,
+        *,
+        incumbent: str,
+        incumbent_backend: Optional[VisionAttentionBackend] = None,
+        **ctor_kwargs,
+    ):
         super().__init__()
         self._incumbent = incumbent
+        self._layer_id = next(_LAYER_IDS)
         self._layer_shape: Optional[tuple] = None
         self._backends: dict[str, nn.Module] = {
-            incumbent: QKV_BACKEND_IMPL[incumbent](**ctor_kwargs)
+            incumbent: (
+                _CallerOwned(incumbent_backend)
+                if incumbent_backend is not None
+                else QKV_BACKEND_IMPL[incumbent](**ctor_kwargs)
+            )
         }
         for name in candidate_backends(
             incumbent=incumbent, head_dim=ctor_kwargs["head_dim"]
@@ -213,23 +314,10 @@ class VisionAutoAttention(nn.Module):
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
-        backend = self.decided_for(
-            forward_metadata, cu_seqlens, kwargs.get("attention_mask")
-        )
-        if backend is None:
-            kwargs = dict(
-                q=q,
-                k=k,
-                v=v,
-                cu_seqlens=cu_seqlens,
-                bsz=bsz,
-                seq_len=seq_len,
-                softmax_scale=softmax_scale,
-                forward_metadata=forward_metadata,
-                **kwargs,
-            )
-            return self._select(kwargs).forward(**kwargs)
-        return backend.forward(
+        # caller-owned layouts travel in the metadata alone
+        if cu_seqlens is None and forward_metadata is not None:
+            cu_seqlens = forward_metadata.cu_seqlens
+        call = dict(
             q=q,
             k=k,
             v=v,
@@ -240,6 +328,10 @@ class VisionAutoAttention(nn.Module):
             forward_metadata=forward_metadata,
             **kwargs,
         )
+        backend = self.decided_for(
+            forward_metadata, cu_seqlens, kwargs.get("attention_mask")
+        )
+        return (backend or self._select(call)).forward(**call)
 
     def decided_for(
         self,
@@ -250,6 +342,8 @@ class VisionAutoAttention(nn.Module):
         """The backend an earlier layer of this shape chose for the same vision
         forward, or None when `forward` has to look the call up."""
         last_metadata, last_cu_seqlens, last_layer_shape, last_name = _last_choice
+        if cu_seqlens is None and forward_metadata is not None:
+            cu_seqlens = forward_metadata.cu_seqlens
         if (
             forward_metadata is not None
             and forward_metadata is last_metadata
@@ -265,11 +359,22 @@ class VisionAutoAttention(nn.Module):
         if not self._measurable(call):
             return self._backends[self._incumbent]
         key = self._bucket_key(call)
-        name = _DECISIONS.get(key)
-        if name is None:
-            self._warm_up(key, call)
-            name = _DECISIONS.get(key) or self._decide(key, call)
-        if call["forward_metadata"] is not None:
+        state = _STATES.get(key[0])
+        if state is None:
+            state = _STATES[key[0]] = _LayerShapeState()
+            self._warm_up(key, call, state)
+        if state.calls_per_forward is None:
+            self._count(call, state)
+        decision = _DECISIONS.get(key)
+        if decision is None and state.calls_per_forward is None:
+            decision = self._decide(key, call, state)
+        elif decision is None:
+            decision = _DECISIONS[key] = _Decision(
+                fallback=self._incumbent, best=self._incumbent
+            )
+            _disk_cache().record(pending=[key])
+        name = decision.pick(state.calls_per_forward or 0)
+        if state.calls_per_forward is not None and call["forward_metadata"] is not None:
             _last_choice = (
                 call["forward_metadata"],
                 call["cu_seqlens"],
@@ -277,6 +382,25 @@ class VisionAutoAttention(nn.Module):
                 name,
             )
         return self._backends[name]
+
+    def _count(self, call: dict, state: _LayerShapeState) -> None:
+        """Counts the first forward's calls per cu_seqlens until a layer calls
+        again. The fewest calls one cu_seqlens got bounds the calls a forward
+        makes in any bucket from below: a bucket holds whole groups of layers
+        sharing a cu_seqlens, as Qwen2.5-VL's window and full layers do."""
+        if self._layer_id not in state.layers:
+            state.layers.add(self._layer_id)
+            group = id(call["cu_seqlens"])
+            state.calls[group] = state.calls.get(group, 0) + 1
+            return
+        state.calls_per_forward = min(state.calls.values())
+        _disk_cache().record(
+            decisions={
+                key: decision
+                for key, decision in _DECISIONS.items()
+                if key[0] is self._layer_shape
+            }
+        )
 
     def _measurable(self, call: dict) -> bool:
         q = call["q"]
@@ -337,68 +461,228 @@ class VisionAutoAttention(nn.Module):
         self._layer_shape = _LAYER_SHAPES.setdefault(shape, shape)
         return self._layer_shape
 
-    def _decide(self, key: tuple, call: dict) -> str:
-        started = time.perf_counter()
-        runs = {
-            name: functools.partial(backend.forward, **call)
-            for name, backend in self._backends.items()
+    def _warm_up(self, key: tuple, call: dict, state: _LayerShapeState) -> None:
+        """Times the representative layouts and the buckets met too late last
+        run. Buckets decided on disk are not timed, but each kernel they chose
+        runs once, so its own first-use compile happens now."""
+        layer_shape, *_, host_offsets = key
+        cached, pending = _disk_cache().load(layer_shape)
+        _DECISIONS.update(cached)
+        buckets = {
+            (
+                layer_shape,
+                _bucket(length),
+                _bucket(length * segments),
+                True,
+                host_offsets,
+            )
+            for length, segments in _WARMUP_LAYOUTS
         }
-        measurement = choose_fastest(
+        buckets.update(pending, cached)
+        # the largest layout of each bucket, smallest bucket first
+        for bucket in sorted(buckets, key=lambda bucket: bucket[1:4]):
+            _, length_bucket, token_bucket, equal, bucket_host_offsets = bucket
+            lengths = _layout(
+                1 << length_bucket,
+                1 << (token_bucket - length_bucket),
+                equal=equal,
+            )
+            if lengths is None:
+                continue
+            if not _fits(call, tokens=sum(lengths)):
+                logger.info(
+                    "vision attention auto: %s does not fit in free memory; "
+                    "it and larger layouts are not timed",
+                    _describe(bucket),
+                )
+                return
+            synthetic = _synthetic_call(
+                call, lengths=lengths, host_offsets=bucket_host_offsets
+            )
+            try:
+                decision = _DECISIONS.get(bucket)
+                if decision is None:
+                    self._decide(bucket, synthetic, state)
+                    continue
+                for name in {decision.fallback, decision.best} - {self._incumbent}:
+                    self._backends[name].forward(**synthetic)
+            except torch.OutOfMemoryError:
+                logger.warning(
+                    "vision attention auto: out of memory at %s", _describe(bucket)
+                )
+                return
+
+    def _decide(self, key: tuple, call: dict, state: _LayerShapeState) -> _Decision:
+        """Kernels clearly faster at the call are tried fastest first at the
+        bucket's extremes: the first no slower there is ``best``, the first with
+        no compile to repay is ``fallback``."""
+        started = time.perf_counter()
+        _note_lengths(call, state)
+        at_call = self._measure(call, names=self._backends)
+        reports = [at_call]
+        best = fallback = None
+        required_calls = 0
+        for name in _ranked_survivors(at_call, incumbent=self._incumbent):
+            points = self._edges(key, call, state, name=name)
+            reports.extend(points)
+            if not all(
+                _no_slower_at(point, name, incumbent=self._incumbent)
+                for point in points
+            ):
+                continue
+            needed = _required_calls(
+                [at_call, *points], name, incumbent=self._incumbent
+            )
+            if best is None:
+                best, required_calls = name, needed
+            if needed == 0:
+                fallback = name
+                break
+        decision = _Decision(
+            fallback=fallback or self._incumbent,
+            best=best or self._incumbent,
+            required_calls=required_calls,
+        )
+        _DECISIONS[key] = decision
+        logger.info(
+            "vision attention auto: %s for %s, timed in %.2fs (%s)",
+            _describe_decision(decision),
+            _describe(key),
+            time.perf_counter() - started,
+            "; ".join(point.report() for point in reports),
+        )
+        return decision
+
+    def _edges(
+        self, key: tuple, call: dict, state: _LayerShapeState, *, name: str
+    ) -> list[Measurement]:
+        """``name`` against the incumbent at the bucket's extremes, stopping at
+        the first where it is slower."""
+        points = []
+        for lengths in _edge_layouts(key, state.timed_lengths):
+            edge = _synthetic_call(call, lengths=lengths, host_offsets=key[-1])
+            _note_lengths(edge, state)
+            points.append(self._measure(edge, names=[self._incumbent, name]))
+            del edge
+            if not _no_slower_at(points[-1], name, incumbent=self._incumbent):
+                break
+        return points
+
+    def _measure(self, call: dict, *, names: Iterable[str]) -> Measurement:
+        return choose_fastest(
             incumbent=self._incumbent,
-            runs=runs,
+            runs={
+                name: functools.partial(self._backends[name].forward, **call)
+                for name in names
+            },
             timer=time_round,
             agrees=functools.partial(outputs_agree, max_relative_l2=_MAX_RELATIVE_L2),
             min_relative_gain=_MIN_RELATIVE_GAIN,
         )
-        _DECISIONS[key] = measurement.winner
-        logger.info(
-            "vision attention auto: %s for %s, timed in %.2fs (%s)",
-            measurement.winner,
-            _describe(key),
-            time.perf_counter() - started,
-            measurement.report(),
-        )
-        return measurement.winner
 
-    def _warm_up(self, key: tuple, call: dict) -> None:
-        layer_shape, *_, host_offsets = key
-        if layer_shape in _WARMED_UP:
-            return
-        _WARMED_UP.add(layer_shape)
-        # Implicit equal segments (no cu_seqlens) have no layout to vary.
-        if call["cu_seqlens"] is None or not isinstance(
-            call["cu_seqlens"], torch.Tensor
-        ):
-            return
-        for length, segments in _WARMUP_LAYOUTS:
-            tokens = length * segments
-            layout_key = (
-                layer_shape,
-                _bucket(length),
-                _bucket(tokens),
-                True,
-                host_offsets,
-            )
-            if layout_key in _DECISIONS:
-                continue
-            try:
-                self._decide(
-                    layout_key,
-                    _synthetic_call(
-                        call,
-                        length=length,
-                        segments=segments,
-                        host_offsets=host_offsets,
-                    ),
-                )
-            except torch.OutOfMemoryError:
-                logger.warning(
-                    "vision attention auto: out of memory timing %dx%d; "
-                    "larger layouts will be timed when they occur",
-                    segments,
-                    length,
-                )
-                return
+
+def _ranked_survivors(at_call: Measurement, *, incumbent: str) -> list[str]:
+    """Kernels clearly faster than the incumbent at the call, fastest first."""
+    baseline = at_call.timings.get(incumbent)
+    if baseline is None:
+        return []
+    survivors = [
+        name
+        for name, timing in at_call.timings.items()
+        if name != incumbent
+        and replaces_incumbent(timing, baseline, _MIN_RELATIVE_GAIN)
+    ]
+    return sorted(
+        survivors, key=lambda name: max(at_call.timings[name].ratios_to(baseline))
+    )
+
+
+def _no_slower_at(point: Measurement, name: str, *, incumbent: str) -> bool:
+    return (
+        name in point.timings
+        and incumbent in point.timings
+        and no_slower(point.timings[name], point.timings[incumbent])
+    )
+
+
+def _required_calls(points: list[Measurement], name: str, *, incumbent: str) -> int:
+    """Calls per forward in the bucket that repay what a new shape costs ``name``
+    beyond the incumbent, at its smallest saving per call; ``points`` are the
+    call, then the edges."""
+
+    def new_shape_ms(point: Measurement, label: str) -> float:
+        return point.first_ms[label] - point.timings[label].wall_ms
+
+    extra_ms = max(
+        (
+            new_shape_ms(edge, name) - new_shape_ms(edge, incumbent)
+            for edge in points[1:]
+        ),
+        default=0.0,
+    )
+    if extra_ms <= _NEW_SHAPE_NOISE_MS:
+        return 0
+    saving_ms = min(
+        point.timings[incumbent].wall_ms - point.timings[name].wall_ms
+        for point in points
+    )
+    return math.ceil(extra_ms / saving_ms) if saving_ms > 0 else _NEVER
+
+
+def _layout(length: int, segments: int, *, equal: bool) -> Optional[list[int]]:
+    """Segment lengths of a bucket's layout. A mixed one shortens the last
+    segment, as images of different sizes packed together do, since some
+    kernels (SDPA) batch equal segments and loop over mixed ones."""
+    if equal:
+        return [length] * segments
+    if segments >= 2:
+        return [length] * (segments - 1) + [length - 1]
+    half = length // 2
+    return [half + 1, half - 1] if half > 1 else None
+
+
+def _edge_layouts(key: tuple, timed_lengths: set[int]) -> list[list[int]]:
+    """Segment lengths at the bucket's two extremes: its shortest segments with
+    the fewest tokens, then its longest with the most. Each takes a segment
+    length no kernel has run yet, so a per-shape compile shows."""
+    _, length_bucket, token_bucket, equal, _ = key
+    if length_bucket < 2:
+        return []
+    shortest, longest = (1 << (length_bucket - 1)) + 1, 1 << length_bucket
+    fewest, most = (1 << (token_bucket - 1)) + 1, 1 << token_bucket
+    edges = []
+    for lengths, segments_of in (
+        (range(shortest, longest + 1), lambda length: -(-fewest // length)),
+        (range(longest, shortest - 1, -1), lambda length: most // length),
+    ):
+        for length in itertools.islice(lengths, 64):
+            layout = _layout(length, max(segments_of(length), 1), equal=equal)
+            if (
+                layout is not None
+                and max(layout) not in timed_lengths
+                and _bucket(max(layout)) == length_bucket
+                and _bucket(sum(layout)) == token_bucket
+                and layout not in edges
+            ):
+                edges.append(layout)
+                break
+    return edges
+
+
+def _note_lengths(call: dict, state: _LayerShapeState) -> None:
+    metadata = call["forward_metadata"]
+    if metadata is not None:
+        state.timed_lengths.add(metadata.max_seqlen)
+    elif call.get("max_seqlen") is not None:
+        state.timed_lengths.add(int(call["max_seqlen"]))
+
+
+def _fits(call: dict, *, tokens: int) -> bool:
+    q = call["q"]
+    needed = _LAYOUT_MEMORY_COPIES * tokens * q.shape[1] * q.shape[2] * q.element_size()
+    free, _ = torch.cuda.mem_get_info(q.device)
+    idle = torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
+    return needed <= free + idle
 
 
 def _describe(key: tuple) -> str:
@@ -408,6 +692,15 @@ def _describe(key: tuple) -> str:
         f"segments <= {1 << length}, tokens <= {1 << tokens}, "
         f"{'equal' if equal else 'mixed'} segments"
         f"{', host offsets' if host_offsets else ''}"
+    )
+
+
+def _describe_decision(decision: _Decision) -> str:
+    if decision.best == decision.fallback:
+        return decision.best
+    return (
+        f"{decision.best} from {decision.required_calls} calls per forward, "
+        f"else {decision.fallback}"
     )
 
 
@@ -447,22 +740,21 @@ def _synthetic_like(tensors: tuple[torch.Tensor, ...], tokens: int):
     )
 
 
-def _synthetic_call(call: dict, *, length: int, segments: int, host_offsets: bool):
+def _synthetic_call(call: dict, *, lengths: list[int], host_offsets: bool):
     q = call["q"]
-    tokens = length * segments
+    tokens, max_seqlen = sum(lengths), max(lengths)
     synthetic_q, synthetic_k, synthetic_v = _synthetic_like(
         (q, call["k"], call["v"]), tokens
     )
-    cu_seqlens = torch.arange(0, tokens + 1, length, dtype=torch.int32, device=q.device)
-    metadata = None
-    if call["forward_metadata"] is not None:
-        metadata = prepare_vision_attention_metadata(
+    ends = list(itertools.accumulate(lengths))
+    cu_seqlens = torch.tensor([0, *ends], dtype=torch.int32, device=q.device)
+    metadata = call["forward_metadata"]
+    if metadata is not None:
+        # the caller's own metadata type, which a caller-owned kernel reads
+        metadata = type(metadata).for_layout(
             cu_seqlens,
-            device=q.device,
-            max_seqlen=length,
-            actual_seq_lengths_cpu=(
-                list(range(length, tokens + 1, length)) if host_offsets else None
-            ),
+            max_seqlen=max_seqlen,
+            host_ends=ends if host_offsets else None,
         )
         cu_seqlens = metadata.cu_seqlens
     # the caller's own convention: one sequence of tokens, or tokens of length 1
@@ -476,7 +768,159 @@ def _synthetic_call(call: dict, *, length: int, segments: int, host_offsets: boo
         "bsz": bsz,
         "seq_len": seq_len,
         "forward_metadata": metadata,
-        "max_seqlen": length,
+        "max_seqlen": max_seqlen,
         "sequence_lengths": None,
         "output_ws": None,
     }
+
+
+# ============================ decisions on disk =============================
+
+
+class _CacheFile(msgspec.Struct):
+    stack: dict[str, str] = {}
+    decisions: dict[str, _Decision] = {}
+    # buckets first met after a first forward, to be timed on the next start
+    pending: list[str] = []
+
+
+def _layer_label(layer_shape: tuple) -> str:
+    _, dtype, heads, head_dim, q_stride, k_stride, v_stride, scale, incumbent = (
+        layer_shape
+    )
+    return (
+        f"{str(dtype).removeprefix('torch.')} {heads}x{head_dim} "
+        f"strides {q_stride},{k_stride},{v_stride} scale {scale!r} {incumbent}"
+    )
+
+
+def _key_label(key: tuple) -> str:
+    layer_shape, length, tokens, equal, host_offsets = key
+    return (
+        f"{_layer_label(layer_shape)}|{length}|{tokens}|{int(equal)}"
+        f"|{int(host_offsets)}"
+    )
+
+
+def _key_from(label: str, layer_shape: tuple) -> Optional[tuple]:
+    layer, *bucket = label.split("|")
+    if layer != _layer_label(layer_shape) or len(bucket) != 4:
+        return None
+    length, tokens, equal, host_offsets = (int(part) for part in bucket)
+    return (layer_shape, length, tokens, bool(equal), bool(host_offsets))
+
+
+@functools.lru_cache(maxsize=1)
+def _software_stack() -> dict[str, str]:
+    """What a decision depends on besides the layer shape: a change to any of
+    these can reorder the kernels."""
+    import cuda.bindings.driver as cuda_driver
+
+    import sglang
+
+    _, driver = cuda_driver.cuDriverGetVersion()
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    stack = {
+        "gpu": properties.name,
+        "sm": f"{properties.major}.{properties.minor}",
+        "sms": str(properties.multi_processor_count),
+        "driver": str(driver),
+        "cuda": str(torch.version.cuda),
+        "torch": str(torch.__version__),
+        "cudnn": str(torch.backends.cudnn.version()),
+        "sglang": sglang.__version__,
+    }
+    for package in ("flashinfer-python", "sglang-kernel", "nvidia-cutlass-dsl"):
+        try:
+            stack[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return stack
+
+
+class _DiskCache:
+    """The decisions file of this GPU and software stack, merged under a lock:
+    the ranks of one server share it, and the first decision written for a
+    bucket stays, so every rank reads the same one on the next start."""
+
+    def __init__(self, path: Optional[str]):
+        self._path = path
+
+    def load(self, layer_shape: tuple) -> tuple[dict[tuple, _Decision], list[tuple]]:
+        contents = self._read()
+        decisions = {}
+        for label, decision in contents.decisions.items():
+            key = _key_from(label, layer_shape)
+            if key is not None:
+                decisions[key] = decision
+        pending = [
+            key
+            for key in (_key_from(label, layer_shape) for label in contents.pending)
+            if key is not None and key not in decisions
+        ]
+        return decisions, pending
+
+    def record(
+        self,
+        *,
+        decisions: Optional[dict[tuple, _Decision]] = None,
+        pending: Iterable[tuple] = (),
+    ) -> None:
+        if self._path is None:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            with open(f"{self._path}.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                contents = self._read()
+                merged = {
+                    **{
+                        _key_label(key): value
+                        for key, value in (decisions or {}).items()
+                    },
+                    **contents.decisions,
+                }
+                waiting = set(contents.pending) | {_key_label(key) for key in pending}
+                self._write(
+                    _CacheFile(
+                        stack=_software_stack(),
+                        decisions=merged,
+                        pending=sorted(waiting - merged.keys()),
+                    )
+                )
+        except OSError as exc:
+            logger.warning(
+                "vision attention auto: cannot write %s (%s)", self._path, exc
+            )
+
+    def _read(self) -> _CacheFile:
+        if self._path is None:
+            return _CacheFile()
+        try:
+            with open(self._path, "rb") as file:
+                contents = msgspec.json.decode(file.read(), type=_CacheFile)
+        except FileNotFoundError:
+            return _CacheFile()
+        except (OSError, msgspec.DecodeError) as exc:
+            logger.warning("vision attention auto: ignoring %s (%s)", self._path, exc)
+            return _CacheFile()
+        return contents if contents.stack == _software_stack() else _CacheFile()
+
+    def _write(self, contents: _CacheFile) -> None:
+        handle, temporary = tempfile.mkstemp(
+            dir=os.path.dirname(self._path), suffix=".tmp"
+        )
+        with os.fdopen(handle, "wb") as file:
+            file.write(msgspec.json.format(msgspec.json.encode(contents)))
+        os.replace(temporary, self._path)
+
+
+@functools.lru_cache(maxsize=1)
+def _disk_cache() -> _DiskCache:
+    directory = envs.SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR.get()
+    if not directory:
+        return _DiskCache(None)
+    digest = hashlib.sha256(
+        msgspec.json.encode(sorted(_software_stack().items()))
+    ).hexdigest()[:16]
+    return _DiskCache(os.path.join(os.path.expanduser(directory), f"{digest}.json"))

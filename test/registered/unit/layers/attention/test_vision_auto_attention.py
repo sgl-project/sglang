@@ -1,8 +1,9 @@
 """The rules the vision `auto` backend obeys: a candidate replaces the platform
-default only when it is clearly faster back to back and no slower on the GPU,
-each shape bucket is decided once for every layer of that shape, and calls no
-other kernel could take stay on the default. Timing is stubbed so the rules, not
-the GPU, are under test.
+default only when it is clearly faster back to back and no slower on the GPU, at
+the call and at the bucket's extremes, and repays any per-shape compile within a
+forward; each shape bucket is decided once for every layer of that shape, only
+in a layer shape's first forward; and calls no other kernel could take stay on
+the default. Timing is stubbed so the rules, not the GPU, are under test.
 """
 
 import sys
@@ -10,7 +11,8 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.layers.attention import vision, vision_auto
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention import measured_choice, vision, vision_auto
 from sglang.srt.layers.attention.measured_choice import Timing, choose_fastest
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -117,9 +119,11 @@ def test_a_failed_timing_keeps_the_default():
 
 
 class _Stub(torch.nn.Module):
-    """A backend whose cost is a function of the call's token count."""
+    """A backend whose cost is a function of the call's token count, and whose
+    first call of a new shape costs ``compile_ms`` more."""
 
     cost = staticmethod(lambda tokens: 1.0)
+    compile_ms = 0.0
 
     def __init__(self, **kwargs):
         super().__init__()
@@ -130,6 +134,9 @@ class _Stub(torch.nn.Module):
     def timing(self, call) -> Timing:
         cost = self.cost(call["q"].shape[0])
         return Timing(cost, cost)
+
+    def first_ms(self, call) -> float:
+        return self.timing(call).wall_ms + self.compile_ms
 
 
 class _Default(_Stub):
@@ -147,21 +154,31 @@ def stubbed(monkeypatch):
     monkeypatch.setattr(
         vision_auto, "candidate_backends", lambda incumbent, head_dim: ["long"]
     )
-    monkeypatch.setattr(vision_auto, "_DECISIONS", {})
-    monkeypatch.setattr(vision_auto, "_WARMED_UP", set())
+    for name, empty in (("_DECISIONS", {}), ("_STATES", {}), ("_LAYER_SHAPES", {})):
+        monkeypatch.setattr(vision_auto, name, empty)
+    monkeypatch.setattr(vision_auto, "_last_choice", (None,) * 4)
     monkeypatch.setattr(vision_auto, "_WARMUP_LAYOUTS", ())
+    monkeypatch.setattr(vision_auto, "_fits", lambda call, tokens: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    timed = []
+    monkeypatch.setattr(
+        measured_choice,
+        "_first_call",
+        lambda run: (run(), run.func.__self__.first_ms(run.keywords)),
+    )
+    with envs.SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR.override(""):
+        vision_auto._disk_cache.cache_clear()
+        timed = []
 
-    def time_round(runs, incumbent):
-        timings = {}
-        for label, run in runs.items():
-            timed.append(type(run.func.__self__).__name__)
-            timings[label] = run.func.__self__.timing(run.keywords)
-        return timings
+        def time_round(runs, incumbent):
+            timings = {}
+            for label, run in runs.items():
+                timed.append((type(run.func.__self__).__name__, run.keywords))
+                timings[label] = run.func.__self__.timing(run.keywords)
+            return timings
 
-    monkeypatch.setattr(vision_auto, "time_round", time_round)
-    return timed
+        monkeypatch.setattr(vision_auto, "time_round", time_round)
+        yield timed
+    vision_auto._disk_cache.cache_clear()
 
 
 def _auto():
@@ -170,16 +187,15 @@ def _auto():
     )
 
 
-def _call(lengths: list[int], **overrides):
+def _call(
+    lengths: list[int], metadata_type=vision.VisionAttentionMetadata, **overrides
+):
     tokens = sum(lengths)
     qkv = torch.randn(tokens, 3, HEADS, HEAD_DIM)
     q, k, v = qkv.unbind(1)
     cu_seqlens = torch.tensor([0, *lengths]).cumsum(0).to(torch.int32)
-    metadata = vision.prepare_vision_attention_metadata(
-        cu_seqlens,
-        device=torch.device("cpu"),
-        max_seqlen=max(lengths),
-        actual_seq_lengths_cpu=cu_seqlens[1:].tolist(),
+    metadata = metadata_type.for_layout(
+        cu_seqlens, max_seqlen=max(lengths), host_ends=cu_seqlens[1:].tolist()
     )
     call = dict(
         q=q.to(torch.bfloat16),
@@ -202,12 +218,11 @@ def _chosen(auto, call):
 
 
 def test_each_shape_bucket_gets_its_own_winner(stubbed):
-    auto = _auto()
     small, large = _call([256]), _call([1936] * 4)
-    auto.forward(**small)
-    auto.forward(**large)
-    assert _chosen(auto, small) == "default"
-    assert _chosen(auto, large) == "long"
+    _auto().forward(**small)
+    _auto().forward(**large)
+    assert _chosen(_auto(), small).best == "default"
+    assert _chosen(_auto(), large).best == "long"
 
 
 def test_a_bucket_is_timed_once_for_every_layer_of_its_shape(stubbed):
@@ -217,6 +232,158 @@ def test_a_bucket_is_timed_once_for_every_layer_of_its_shape(stubbed):
     second_layer.forward(**_call([1936] * 4))
     first_layer.forward(**_call([1900] * 4))  # same bucket
     assert len(stubbed) == timed
+
+
+def test_a_candidate_slower_at_a_bucket_edge_stays_out(stubbed, monkeypatch):
+    """Rankings flip inside a doubling as the number of waves changes: a kernel
+    faster at the call that opened a bucket must not be slower at its extremes."""
+
+    class FastOnlyNearTheCall(_Stub):
+        cost = staticmethod(lambda tokens: 0.5 if tokens > 6000 else 1.5)
+
+    monkeypatch.setitem(vision_auto._IMPL, "long", FastOnlyNearTheCall)
+    call = _call([1936] * 4)  # 7744 tokens; the bucket's fewest are 4097
+    _auto().forward(**call)
+    assert _chosen(_auto(), call).best == "default"
+    edge_tokens = {keywords["q"].shape[0] for _, keywords in stubbed}
+    assert min(edge_tokens) <= 4100
+
+
+def test_a_compiling_candidate_must_repay_its_compile_within_one_forward(
+    stubbed, monkeypatch
+):
+    """A kernel that compiles per new shape saves 0.5 ms a call and pays 32 ms per
+    new shape: it needs 64 calls of a forward in the bucket, else the fastest
+    kernel without a compile stands in, also before any forward is counted."""
+
+    class Compiling(_Stub):
+        cost = staticmethod(lambda tokens: 0.5)
+        compile_ms = 32.0
+
+    class Free(_Stub):
+        cost = staticmethod(lambda tokens: 0.8)
+
+    monkeypatch.setitem(vision_auto._IMPL, "compiling", Compiling)
+    monkeypatch.setitem(vision_auto._IMPL, "free", Free)
+    monkeypatch.setattr(
+        vision_auto,
+        "candidate_backends",
+        lambda incumbent, head_dim: ["compiling", "free"],
+    )
+    layers = [_auto() for _ in range(3)]
+    call = _call([1936] * 4)
+    for layer in layers:
+        layer.forward(**call)
+    decision = _chosen(layers[0], call)
+    assert (decision.best, decision.fallback, decision.required_calls) == (
+        "compiling",
+        "free",
+        64,
+    )
+    assert type(layers[0]._select(dict(call))).__name__ == "Free"
+
+
+def test_buckets_met_after_the_first_forward_run_the_default_until_the_next_start(
+    stubbed, tmp_path, monkeypatch
+):
+    """Window and full layers share a layer shape but not cu_seqlens; the fewer
+    of them bounds a forward's calls. Nothing is timed once a layer repeats: a new
+    bucket runs the default, and the next start times it and loads the rest."""
+    monkeypatch.setattr(vision_auto, "_software_stack", lambda: {"gpu": "stub"})
+    with envs.SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR.override(str(tmp_path)):
+        vision_auto._disk_cache.cache_clear()
+        window, full = _call([64] * 32), _call([2048])
+        layers = [_auto() for _ in range(3)]
+        for layer, call in zip(layers, (window, window, full)):
+            layer.forward(**call)
+        layers[0].forward(**window)
+        state = vision_auto._STATES[layers[0]._layer_shape]
+        assert state.calls_per_forward == 1
+        timed = len(stubbed)
+        late = _call([1936] * 4)
+        layers[1].forward(**late)
+        assert len(stubbed) == timed
+        assert _chosen(layers[1], late).best == "default"
+
+        # a restart: the decided buckets load, the late one is timed
+        for name in ("_DECISIONS", "_STATES", "_LAYER_SHAPES"):
+            monkeypatch.setattr(vision_auto, name, {})
+        stubbed.clear()
+        restarted = _auto()
+        restarted.forward(**window)
+        assert {keywords["q"].shape[0] for _, keywords in stubbed} >= {8192}
+        assert _chosen(restarted, full).best == "long"
+        assert _chosen(restarted, late).best == "long"
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_a_mixed_bucket_is_timed_on_mixed_segments(stubbed, tmp_path, monkeypatch):
+    """SDPA batches equal segments and loops over mixed ones: a bucket of images
+    of different sizes, first met while serving, must be timed at the next start
+    on segments of different lengths, not on equal ones."""
+
+    class BatchesEqualSegments(_Stub):
+        def timing(self, call):
+            lengths = call["forward_metadata"].cu_seqlens.diff()
+            cost = 0.5 if bool((lengths == lengths[0]).all()) else 3.0
+            return Timing(cost, cost)
+
+    monkeypatch.setitem(vision_auto._IMPL, "long", BatchesEqualSegments)
+    monkeypatch.setattr(vision_auto, "_software_stack", lambda: {"gpu": "stub"})
+    with envs.SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR.override(str(tmp_path)):
+        vision_auto._disk_cache.cache_clear()
+        layer = _auto()
+        layer.forward(**_call([256]))
+        layer.forward(**_call([256]))
+        mixed = _call([1936] * 3 + [1000])
+        layer.forward(**mixed)
+        for name in ("_DECISIONS", "_STATES", "_LAYER_SHAPES"):
+            monkeypatch.setattr(vision_auto, name, {})
+        restarted = _auto()
+        restarted.forward(**_call([256]))
+        assert _chosen(restarted, mixed).best == "default"
+
+
+class _HostBoundsMetadata(vision.VisionAttentionMetadata):
+    @classmethod
+    def for_layout(cls, cu_seqlens, *, max_seqlen, host_ends):
+        return cls(
+            cu_seqlens=cu_seqlens,
+            seq_lens=cu_seqlens[1:] - cu_seqlens[:-1],
+            max_seqlen=max_seqlen,
+            actual_seq_lengths_cpu=host_ends,
+        )
+
+
+class _CallerKernel(vision.VisionAttentionBackend):
+    accepts_strided_qkv = True
+
+    def forward(
+        self, q, k, v, cu_seqlens=None, attention_mask=None, forward_metadata=None
+    ):
+        assert type(forward_metadata) is _HostBoundsMetadata
+        return q * 1.0
+
+
+def test_a_caller_owned_incumbent_is_timed_with_its_own_metadata(stubbed, monkeypatch):
+    """A caller-owned kernel reads fields of its own metadata type, so the
+    synthetic layouts it is timed on must carry that type. Its caller passes the
+    layout in the metadata alone, and the later layers of a forward still reuse
+    the first one's choice."""
+    monkeypatch.setattr(vision_auto, "_WARMUP_LAYOUTS", ((256, 1), (1024, 4)))
+    monkeypatch.setattr(measured_choice, "_first_call", lambda run: (run(), 0.0))
+    auto = vision_auto.VisionAutoAttention(
+        incumbent="caller",
+        incumbent_backend=_CallerKernel(),
+        head_dim=HEAD_DIM,
+        num_heads=HEADS,
+        num_kv_heads=HEADS,
+    )
+    call = _call([256], metadata_type=_HostBoundsMetadata, cu_seqlens=None)
+    auto.forward(**call)
+    auto.forward(**call)
+    assert {key[1:3] for key in vision_auto._DECISIONS} == {(8, 8), (10, 12)}
+    assert auto.decided_for(call["forward_metadata"], None, None) is not None
 
 
 def test_masked_calls_stay_on_the_default_untimed(stubbed):
@@ -235,7 +402,7 @@ def test_the_first_call_of_a_layer_shape_times_the_representative_layouts(
     auto.forward(**_call([256]))
     decided = {key[1:3] for key in vision_auto._DECISIONS}
     assert decided == {(8, 8), (10, 12)}
-    assert _chosen(auto, _call([1024] * 4)) == "long"
+    assert _chosen(auto, _call([1024] * 4)).best == "long"
 
 
 def test_synthetic_layouts_keep_the_packed_qkv_strides():

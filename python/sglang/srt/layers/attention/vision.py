@@ -189,6 +189,23 @@ class VisionAttentionMetadata:
     sequence_lengths: Optional[torch.Tensor] = None
     flashinfer_max_seqlen: Optional[int] = None
 
+    @classmethod
+    def for_layout(
+        cls,
+        cu_seqlens: torch.Tensor,
+        *,
+        max_seqlen: int,
+        host_ends: Optional[list[int]],
+    ) -> VisionAttentionMetadata:
+        """Metadata of this kind for another layout, which `auto` times kernels on;
+        a subclass a caller-owned backend reads builds its own."""
+        return prepare_vision_attention_metadata(
+            cu_seqlens,
+            cu_seqlens.device,
+            max_seqlen=max_seqlen,
+            actual_seq_lengths_cpu=host_ends,
+        )
+
 
 def prepare_vision_attention_metadata(
     cu_seqlens: torch.Tensor,
@@ -1426,8 +1443,11 @@ class VisionAttention(nn.Module):
         window_size: Tuple[int, int] = (-1, -1),
         eager_rotary: bool = False,
         packed_input: bool = False,
+        measure_backends: bool = False,
         **kwargs,
     ):
+        """``measure_backends`` lets a caller-owned ``qkv_backend`` be replaced,
+        per shape bucket, by a faster backend as `--mm-attention-backend auto` does."""
         super().__init__()
         self.eager_rotary = eager_rotary
         # read once, as the models that build ViT CUDA graphs read it at init
@@ -1473,10 +1493,37 @@ class VisionAttention(nn.Module):
         )
         self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
         self._measures_backends = False
+        backend_kwargs = dict(
+            head_dim=self.head_size,
+            num_heads=self.num_attention_heads_per_partition,
+            num_kv_heads=self.num_attention_kv_heads_per_partition,
+            dropout=dropout,
+            flatten_batch=flatten_batch,
+            softmax_in_single_precision=softmax_in_single_precision,
+            softmax_scale=softmax_scale,
+            use_data_parallel=use_data_parallel,
+            workspace_buffer=workspace_buffer,
+        )
         if self._caller_owned_backend:
             self.qkv_backend_name: str = type(qkv_backend).__name__
             self.qkv_backend = qkv_backend
             backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
+            if measure_backends and self._can_measure_backends(
+                use_sink=use_sink, window_size=window_size
+            ):
+                from sglang.srt.layers.attention.vision_auto import (
+                    VisionAutoAttention,
+                )
+
+                self._caller_owned_backend = False
+                self._measures_backends = True
+                # candidates are handed the strided views; `auto` times their copies
+                backend_accepts_strided_qkv = True
+                self.qkv_backend = VisionAutoAttention(
+                    incumbent=self.qkv_backend_name,
+                    incumbent_backend=qkv_backend,
+                    **backend_kwargs,
+                )
         else:
             _passed_backend = qkv_backend
             qkv_backend = self._determine_attention_backend(_passed_backend)
@@ -1495,17 +1542,6 @@ class VisionAttention(nn.Module):
             self.qkv_backend_name = qkv_backend
             self._measures_backends = qkv_backend == "auto"
             backend_accepts_strided_qkv = qkv_backend in STRIDED_QKV_BACKENDS
-            backend_kwargs = dict(
-                head_dim=self.head_size,
-                num_heads=self.num_attention_heads_per_partition,
-                num_kv_heads=self.num_attention_kv_heads_per_partition,
-                dropout=dropout,
-                flatten_batch=flatten_batch,
-                softmax_in_single_precision=softmax_in_single_precision,
-                softmax_scale=softmax_scale,
-                use_data_parallel=use_data_parallel,
-                workspace_buffer=workspace_buffer,
-            )
             if qkv_backend == "auto":
                 from sglang.srt.layers.attention.vision_auto import (
                     VisionAutoAttention,

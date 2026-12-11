@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import math
+import time
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 import msgspec
@@ -64,11 +65,16 @@ class Timing(msgspec.Struct, frozen=True):
 
 
 class Measurement(msgspec.Struct, frozen=True):
-    """The outcome of one choice: the incumbent's label unless a candidate won clearly."""
+    """The outcome of one choice: the incumbent's label unless a candidate won clearly.
+
+    ``first_ms`` is each agreeing kernel's first call on these inputs, synchronized;
+    less its wall time, it is what meeting a new shape costs that kernel.
+    """
 
     winner: str
     timings: dict[str, Timing]
     rejected: dict[str, str]
+    first_ms: dict[str, float] = {}
 
     def report(self) -> str:
         timed = ", ".join(f"{label} {timing}" for label, timing in self.timings.items())
@@ -116,16 +122,15 @@ def time_round(
     runs: Mapping[str, Callable[[], Any]], *, incumbent: str
 ) -> dict[str, Timing]:
     """One timing of each call in ``runs``, all of which have run before, so
-    compiles and plans are done. A long candidate call that is hopeless next to
-    the fastest is timed only once."""
+    compiles and plans are done. A long call that is hopeless next to the
+    fastest, the incumbent's too, is timed only once: no noise of one long call
+    closes that gap."""
     probes = {label: _elapsed_ms(run, iters=1) for label, run in runs.items()}
     fastest_ms = min(probes.values())
     timings = {
         label: Timing(wall_ms=probe_ms, gpu_ms=probe_ms)
         for label, probe_ms in probes.items()
-        if label != incumbent
-        and probe_ms >= _LONG_CALL_MS
-        and probe_ms > _HOPELESS_RATIO * fastest_ms
+        if probe_ms >= _LONG_CALL_MS and probe_ms > _HOPELESS_RATIO * fastest_ms
     }
     timed = {label: run for label, run in runs.items() if label not in timings}
     if fastest_ms >= _LONG_CALL_MS:
@@ -205,9 +210,13 @@ def outputs_agree(
     return bool(difference.norm() <= max_relative_l2 * want.norm().clamp_min(1e-6))
 
 
-def _replaces_incumbent(timing: Timing, incumbent: Timing, min_gain: float) -> bool:
+def replaces_incumbent(timing: Timing, incumbent: Timing, min_gain: float) -> bool:
     wall_ratio, gpu_ratio = timing.ratios_to(incumbent)
     return wall_ratio < 1.0 - min_gain and gpu_ratio <= 1.0
+
+
+def no_slower(timing: Timing, incumbent: Timing) -> bool:
+    return max(timing.ratios_to(incumbent)) <= 1.0
 
 
 def _hopeless(timing: Timing, others: Iterable[Timing]) -> bool:
@@ -222,21 +231,32 @@ def _median(samples: list[Timing]) -> Timing:
     )
 
 
+def _first_call(run: Callable[[], Any]) -> tuple[Any, float]:
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+    started = time.perf_counter()
+    output = run()
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+    return output, (time.perf_counter() - started) * 1e3
+
+
 def _agreeing(
     *,
     incumbent: str,
     runs: Mapping[str, Callable[[], Any]],
     agrees: Callable[[Any, Any], bool],
     rejected: dict[str, str],
+    first_ms: dict[str, float],
 ) -> list[str]:
     """The incumbent, then each candidate that runs and matches its output."""
-    reference = runs[incumbent]()
+    reference, first_ms[incumbent] = _first_call(runs[incumbent])
     contenders = [incumbent]
     for label, run in runs.items():
         if label == incumbent:
             continue
         try:
-            output = run()
+            output, first_ms[label] = _first_call(run)
             agreed = agrees(output, reference)
             del output
         except Exception as exc:
@@ -268,8 +288,13 @@ def choose_fastest(
     above it, never replaces it. If timing fails, the incumbent stays.
     """
     rejected: dict[str, str] = {}
+    first_ms: dict[str, float] = {}
     contenders = _agreeing(
-        incumbent=incumbent, runs=runs, agrees=agrees, rejected=rejected
+        incumbent=incumbent,
+        runs=runs,
+        agrees=agrees,
+        rejected=rejected,
+        first_ms=first_ms,
     )
     samples: dict[str, list[Timing]] = {label: [] for label in contenders}
     for round_index in range(rounds):
@@ -281,7 +306,9 @@ def choose_fastest(
             timed = timer({label: runs[label] for label in order}, incumbent=incumbent)
         except Exception as exc:
             rejected["timing"] = f"failed ({type(exc).__name__}: {exc})"
-            return Measurement(winner=incumbent, timings={}, rejected=rejected)
+            return Measurement(
+                winner=incumbent, timings={}, rejected=rejected, first_ms=first_ms
+            )
         for label, timing in timed.items():
             samples[label].append(timing)
         latest = {label: samples[label][-1] for label in contenders}
@@ -293,17 +320,21 @@ def choose_fastest(
 
     timings = {label: _median(timed) for label, timed in samples.items() if timed}
     if incumbent not in timings:
-        return Measurement(winner=incumbent, timings=timings, rejected=rejected)
+        return Measurement(
+            winner=incumbent, timings=timings, rejected=rejected, first_ms=first_ms
+        )
     baseline = timings[incumbent]
     eligible = [
         label
         for label in contenders
         if label != incumbent
-        and _replaces_incumbent(timings[label], baseline, min_relative_gain)
+        and replaces_incumbent(timings[label], baseline, min_relative_gain)
     ]
     winner = min(
         eligible,
         key=lambda label: max(timings[label].ratios_to(baseline)),
         default=incumbent,
     )
-    return Measurement(winner=winner, timings=timings, rejected=rejected)
+    return Measurement(
+        winner=winner, timings=timings, rejected=rejected, first_ms=first_ms
+    )
