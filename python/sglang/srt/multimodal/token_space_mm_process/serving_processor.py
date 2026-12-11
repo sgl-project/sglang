@@ -7,12 +7,12 @@ from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import build_processor_fingerprint
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
-from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
-    with_exact_gpu_image_preprocess,
-)
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
@@ -144,8 +144,12 @@ class TokenSpaceSGLangProcessor:
 
     @property
     def cudaipc_mmfeature_pool(self):
-        # PositionalEmbedsTransport looks this pool up by name.
+        # None until a feature or an embedding override has allocated the pool.
         return self._feature_transport.cudaipc_mmfeature_pool
+
+    def get_cuda_ipc_pool(self):
+        # Shared with PositionalEmbedsTransport; the first call allocates the pool.
+        return self._feature_transport.get_cuda_ipc_pool()
 
     # Adapted from the device choice in sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data.
     def _serving_image_processor_device(self) -> Optional[str]:

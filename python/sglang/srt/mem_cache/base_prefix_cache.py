@@ -606,9 +606,17 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         state slots it needs from one take made ahead; nothing here."""
         return nullcontext()
 
-    def free_kv_row(self, kv: Any, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: Any,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         """Give back ascending, disjoint, half-open row-position ranges
         of the ``kv`` record's row; one call keeps a shared page freed once.
+        ``rotation_base`` is the row's rotation base under logical-page KV
+        sharding; with it the allocator frees the pages without a host sync.
         """
         from sglang.srt.mem_cache.common import free_kv_row_segments
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
@@ -623,6 +631,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
             window_evicted_seqlen=kv.get_evicted_seqlen(window_sub_pool_of(allocator)),
             window_dead_lo=kv.window_dead_lo(global_page_size),
+            rotation_base=rotation_base,
         )
 
     @abstractmethod
@@ -736,6 +745,14 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def unlock(self, lock: Optional[TreeLock]) -> None:
         if lock is not None:
             self.dec_lock_ref(lock.node, lock.receipt)
+
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
+        """For each of ``nodes``, the tree nodes a lock on it holds, root
+        first, each as (node, tokens). Empty here: a tree that shows no path
+        leaves every locked prefix held."""
+        return [() for _ in nodes]
 
     def path_device_indices(self, node: Any) -> torch.Tensor:
         """Device KV indices on the path from the root to ``node``; valid until
@@ -980,3 +997,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             available_size = from_cp_sharded(available_size)
         evictable_size = self.evictable_size()
         return f"Available tokens: {available_size + evictable_size} ({available_size=} + {evictable_size=})\n"
+
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        """Seconds since the most recently evicted GPU KV page was last accessed."""
+        return None

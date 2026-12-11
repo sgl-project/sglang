@@ -55,20 +55,22 @@ enum ExternalKvActionType {
   ACTION_REPORT = 1;
   ACTION_REVOKE = 2;
   ACTION_CLEAR_ALL_AT_TIER = 3;
+  // Unordered residency snapshots. No parent relationships are implied.
+  ACTION_REPORT_PLACEMENT = 4;
 }
 
 message ExternalKvAction {
   ExternalKvActionType type = 1;
   TierType tier = 2;
-  // Non-empty for REPORT/REVOKE; ignored for CLEAR_ALL_AT_TIER.
+  // Non-empty for REPORT, REPORT_PLACEMENT and REVOKE.
   repeated sfixed64 hashes = 3 [packed = true];
 
-  // REPORT only. Per-hash resident component bitmask at this tier, a REPLACE
+  // REPORT and REPORT_PLACEMENT. Per-hash resident component bitmask, a REPLACE
   // snapshot index-aligned with `hashes`. Empty means every hash is a legacy
   // whole-block store (no component detail). REVOKE/CLEAR ignore it.
   repeated uint32 component_masks = 4;
 
-  // REPORT only. Per-hash token count (block_size), index-aligned with `hashes`,
+  // REPORT and REPORT_PLACEMENT. Per-hash token count, aligned with `hashes`,
   // used to accumulate SWA trailing windows. Empty when not supplied (legacy).
   repeated uint32 block_sizes = 5;
 

@@ -67,11 +67,13 @@ struct MHCPost {
       }
 #pragma unroll
       for (uint32_t c = 0; c < kNumStreams; ++c) {
+        // plain * and + as mhc_post (TileLang) writes it: NVCC contracts this to fma(post, x, comb0 * r0)
+        // and mhc_post_split_h spells that order out; explicit fmaf here would round post * x first instead.
         fp32x2_t acc{m_post[c] * v.x, m_post[c] * v.y};
 #pragma unroll
         for (uint32_t r = 0; r < kNumStreams; ++r) {
-          acc.x = fmaf(m_comb[r][c], rv[r].x, acc.x);
-          acc.y = fmaf(m_comb[r][c], rv[r].y, acc.y);
+          acc.x = acc.x + m_comb[r][c] * rv[r].x;
+          acc.y = acc.y + m_comb[r][c] * rv[r].y;
         }
         stream[c][j] = cast<bf16x2_t>(acc);
         if constexpr (kNorm) {
