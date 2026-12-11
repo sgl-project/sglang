@@ -110,16 +110,20 @@ fi
 
 # Record name==version even for direct-URL platform wheels and SAIL aliases.
 PLATFORM_REGEX='^(torch|torchvision|torchaudio|torchao|torch[-_]memory[-_]saver|triton|deep[-_]gemm|deep[-_]ep|flash[-_]attn|flash[-_]attn[-_]3|flash[-_]attn[-_]4|flash[-_]mla|flashinfer[-_]python|nvidia[-_].*|cuda[-_].*|.*[-_]for[-_]sail)=='
-python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME/platform-pins.txt"
-grep -iq '^torch==' "$HOME/platform-pins.txt"
+python3 -m pip list --format=freeze | sort > "$artifacts/pip-freeze-before.txt"
+grep -iE "$PLATFORM_REGEX" "$artifacts/pip-freeze-before.txt" > "$artifacts/platform-pins.txt" || true
+grep -iq '^torch==' "$artifacts/platform-pins.txt"
 python3 -m pip uninstall -y sgl-kernel sglang-kernel sglang || true
 shopt -s nullglob
 wheels=("$wheel_dir"/*.whl)
 shopt -u nullglob
 (( ${#wheels[@]} > 0 )) || invalid 'empty wheel directory'
 python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"
-python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME/platform-pins-after.txt"
-diff -u "$HOME/platform-pins.txt" "$HOME/platform-pins-after.txt"
+python3 -m pip list --format=freeze | sort > "$artifacts/pip-freeze-after.txt"
+grep -iE "$PLATFORM_REGEX" "$artifacts/pip-freeze-after.txt" > "$artifacts/platform-pins-after.txt" || true
+diff -u "$artifacts/platform-pins.txt" "$artifacts/platform-pins-after.txt"
+printf '=== Platform dependency snapshot ===\n'
+cat "$artifacts/platform-pins-after.txt"
 
 python3 - <<'PY'
 import blake3
@@ -135,6 +139,16 @@ from sglang.srt.platforms import current_platform
 
 assert torch.cuda.device_count() == 1, "Expected a single visible PPU"
 assert current_platform.is_sail(), "Expected SAIL"
+print(
+    "Runtime device:",
+    torch.cuda.get_device_name(0),
+    "SM:",
+    torch.cuda.get_device_capability(0),
+    "Torch:",
+    torch.__version__,
+    "PPU:",
+    getattr(torch.version, "ppu", None),
+)
 _ = blake3.blake3
 _ = pytest.__version__
 _ = sgl_kernel.common_ops

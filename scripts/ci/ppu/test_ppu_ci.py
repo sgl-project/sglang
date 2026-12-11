@@ -194,6 +194,8 @@ class TestPPUShellScripts(unittest.TestCase):
             "--no-deps --no-build-isolation",
             '--wheel-dir "$wheel_dir" pytest',
             'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
+            '"$artifacts/pip-freeze-after.txt"',
+            'cat "$artifacts/platform-pins-after.txt"',
             "import pytest",
         ):
             self.assertIn(snippet, build_script)
