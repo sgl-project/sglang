@@ -8,6 +8,11 @@
   workspace's input (``Workspace.offset(x)`` is not None). ``srt/rocm_muse_spark/sequence_parallel.py`` owns the
   workspace.
 
+* ``mm_all_reduce_norm_residual_norm``: a row-parallel projection (this rank's ``x [T, K]`` against its ``[H, K]`` weight
+  columns), its all-reduce and the residual-stream boundary of ``layernorm.tlx.norm_residual_norm`` in one persistent
+  launch (``tlx_mm_all_reduce_norm_residual_norm``), bit-identical to that three-launch chain. It needs every CU
+  (one CTA per 32 output columns, all resident) and its own workspace (``make_mm_all_reduce_norm_residual_norm_workspace``).
+
 All of them are collective over the group: every rank calls them with the same shapes, in the same order.
 Gfx950 only, on a Triton that keeps their barriers' volatile spin loops: callers check ``collectives_supported``
 first.
@@ -191,3 +196,63 @@ def all_to_all(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
     )
 
     _all_to_all(x, workspace, out)
+
+
+def mm_all_reduce_norm_residual_norm_supported(
+    rows: int, hidden: int, k: int, world: int
+) -> bool:
+    """The fused projection + all-reduce + boundary's tested envelope: 1-64 rows, world 2/4/8, (H, K) in (4096, 512),
+    (4096, 1024), (8192, 1024)."""
+    from sglang.kernels.ops.communication.tlx_mm_all_reduce_norm_residual_norm import (
+        mm_all_reduce_norm_residual_norm_accepts,
+    )
+
+    return mm_all_reduce_norm_residual_norm_accepts(rows, hidden, k, world)
+
+
+def make_mm_all_reduce_norm_residual_norm_workspace(hidden: int, group):
+    """Uncached peer-mapped receive buffers of ``mm_all_reduce_norm_residual_norm`` for ``hidden``-wide rows. Collective
+    over ``group``; create it at load time, never inside a forward or a graph capture."""
+    from sglang.kernels.ops.communication.tlx_mm_all_reduce_norm_residual_norm import (
+        Workspace,
+    )
+
+    return Workspace(hidden, group)
+
+
+def mm_all_reduce_norm_residual_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    stream: torch.Tensor,
+    workspace,
+    *,
+    post_weight: torch.Tensor | None,
+    post_norm_input_scale: bool,
+    pre_weight: torch.Tensor | None,
+    alpha: torch.Tensor | None,
+    beta: torch.Tensor | None,
+    post_eps: float,
+    pre_eps: float,
+    pre_norm_bf16: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(out, new_stream)`` on every rank: ``norm_residual_norm(stream, all_reduce(x @ weight.T), ...)`` in one launch.
+    ``x`` [T, K] BF16 (this rank's input columns), ``weight`` [H, K] BF16, ``stream`` [T, H] FP32."""
+    from sglang.kernels.ops.communication.tlx_mm_all_reduce_norm_residual_norm import (
+        mm_all_reduce_norm_residual_norm as _fused,
+    )
+
+    out, new_stream, _, _ = _fused(
+        x,
+        weight,
+        stream,
+        workspace,
+        post_weight=post_weight,
+        post_norm_input_scale=post_norm_input_scale,
+        pre_weight=pre_weight,
+        alpha=alpha,
+        beta=beta,
+        post_eps=post_eps,
+        pre_eps=pre_eps,
+        pre_norm_bf16=pre_norm_bf16,
+    )
+    return out, new_stream
