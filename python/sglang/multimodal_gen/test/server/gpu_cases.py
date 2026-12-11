@@ -571,6 +571,10 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="video",
             num_gpus=1,
             text_encoder_cpu_offload=True,
+            extras=[
+                f"--warmup-resolutions {LINGBOT_VIDEO_T2V_CI_sampling_params.output_size}",
+                f"--warmup-num-frames {LINGBOT_VIDEO_T2V_CI_sampling_params.num_frames}",
+            ],
         ),
         LINGBOT_VIDEO_T2V_CI_sampling_params,
         run_perf_check=False,
@@ -587,7 +591,8 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             num_gpus=1,
             text_encoder_cpu_offload=True,
             extras=[
-                f"--warmup-resolutions {LINGBOT_VIDEO_TI2V_CI_sampling_params.output_size}"
+                f"--warmup-resolutions {LINGBOT_VIDEO_TI2V_CI_sampling_params.output_size}",
+                f"--warmup-num-frames {LINGBOT_VIDEO_TI2V_CI_sampling_params.num_frames}",
             ],
         ),
         LINGBOT_VIDEO_TI2V_CI_sampling_params,
@@ -1557,7 +1562,10 @@ TWO_GPU_CASES = [
         DiffusionServerArgs(
             model_path="black-forest-labs/flux-3-image-klein",
             tp_size=2,
-            extras=["--component-residency all=resident --attention-backend fa"],
+            extras=[
+                "--component-residency all=resident --attention-backend fa",
+                "--warmup-resolutions 512x512",
+            ],
         ),
         DiffusionSamplingParams(
             prompt="A red fox in snow",
