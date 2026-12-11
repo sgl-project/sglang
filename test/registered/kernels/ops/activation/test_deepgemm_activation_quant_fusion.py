@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve the BF16 activation boundary when fusing DeepGEMM's down quantizer."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -48,13 +51,79 @@ def test_automatic_shape_selection_and_fallback(rows, intermediate_size, expecte
     assert _is_fused_activation_quant_shape(rows, intermediate_size) is expected
 
 
-def _reference(x):
+def _reference(x, limit=10.0):
     activated = torch.empty(
         (x.shape[0], x.shape[1] // 2), device=x.device, dtype=x.dtype
     )
-    silu_and_mul_clamp(x, activated, 10.0)
+    silu_and_mul_clamp(x, activated, limit)
     q, scale = sglang_per_token_group_quant_fp8(activated, 128)
     return q, tma_align_input_scale(scale)
+
+
+@pytest.mark.parametrize(
+    "expanded,limit",
+    [(False, 10.0), (True, 10.0), (False, 8.0)],
+    ids=["contiguous", "expanded-router-weights", "unsupported-clamp"],
+)
+def test_runner_down_quantization(monkeypatch, expanded, limit):
+    from sglang.kernels.ops.moe import ep_moe_kernels
+    from sglang.srt.layers.moe.moe_runner import deep_gemm as dg
+    from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+    rows, hidden, intermediate = 8192, 128, 256
+    fp8 = torch.float8_e4m3fn
+    gate_up = torch.randn(rows, 2 * intermediate, device="cuda", dtype=torch.bfloat16)
+    expected_q, expected_scale = _reference(gate_up, limit)
+    runner_input = dg.DeepGemmRunnerInput(
+        hidden_states=torch.empty((rows, hidden), device="cuda", dtype=fp8),
+        hidden_states_scale=torch.ones((rows, 1), device="cuda"),
+        m_indices=torch.zeros(rows, device="cuda", dtype=torch.int32),
+        use_masked_gemm=False,
+    )
+    quant = dg.DeepGemmMoeQuantInfo(
+        w13_weight=torch.empty((1, 2 * intermediate, hidden), device="cuda", dtype=fp8),
+        w2_weight=torch.empty((1, hidden, intermediate), device="cuda", dtype=fp8),
+        use_fp8=True,
+    )
+    state = {
+        "all_tokens": rows,
+        "hidden_states_device": gate_up.device,
+        "hidden_states_shape": (rows, hidden),
+        "deepep_v2_expanded": expanded,
+    }
+    if expanded:
+        weights = torch.linspace(0.0, 1.0, rows, device="cuda")
+        state["topk_weights"] = weights
+        expected_scale = expected_scale * weights[:, None]
+
+    # Substitute the two GEMMs at the boundaries, keeping the actual runner
+    # dispatch, activation, quantization, layout, and row weighting on GPU.
+    def grouped_gemm(inputs, weight, output, indices, **recipes):
+        if weight[0] is quant.w13_weight:
+            output.copy_(gate_up)
+        else:
+            q, scale = inputs
+            assert scale.stride() == (1, rows)
+            assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+            assert torch.equal(scale, expected_scale)
+
+    gemm = Mock(side_effect=grouped_gemm)
+    align = Mock(wraps=tma_align_input_scale)
+    monkeypatch.setattr(dg.deep_gemm_wrapper, "grouped_gemm_nt_f8f8bf16_contig", gemm)
+    monkeypatch.setattr(dg.deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", False)
+    monkeypatch.setattr(dg.deep_gemm_wrapper, "DEEPGEMM_NEED_TMA_ALIGNED_SCALES", True)
+    monkeypatch.setattr(ep_moe_kernels, "tma_align_input_scale", align)
+    monkeypatch.setattr(dg, "get_moe_a2a_backend", lambda: MoeA2ABackend.NONE)
+    monkeypatch.setattr(dg, "get_parallel", lambda: SimpleNamespace(tp_group=None))
+    monkeypatch.setattr(dg, "is_allocation_symmetric", lambda: False)
+
+    runner = dg.DeepGemmRunnerCore(dg.MoeRunnerConfig(swiglu_limit=limit))
+    runner.run(runner_input, quant, state)
+    assert gemm.call_count == 2
+    # Gate/up scales always go through alignment. Only the fallback also
+    # aligns down scales; the fused kernel writes the layout directly.
+    assert align.call_count == (1 if limit == 10.0 else 2)
+    assert state.get("deepep_v2_weight_prefused", False) is expanded
 
 
 def _fused(x, *, tma_aligned=True, rows_per_cta=None):

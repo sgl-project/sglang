@@ -86,8 +86,8 @@ def silu_and_mul_contig_post_quant(
 ) -> None:
     """Fuse SwiGLU and quantization, optionally preserving BF16 storage rounding.
 
-    FP32 scales may be row-major or TMA-aligned column-major. Existing callers
-    retain FP32 activation precision and one row per CTA by default.
+    FP32 scales may be row-major or TMA-aligned column-major.
+    With ``round_to_bf16=False``, the activation stays in FP32 until the FP8 cast.
     """
     apply_swiglu_limit = swiglu_limit is not None
     module = _jit_silu_mul_quant_contig_module(
