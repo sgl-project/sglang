@@ -377,62 +377,36 @@ class TileUnionAttnSm90:
         st = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.k_stages
         )
-        st_v = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Consumer, self.v_stages
-        )
+        st_v = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.v_stages)  # fmt: skip
 
         pipe_k.consumer_wait(st)
         self._load_words(sMask, words, st.index, ucnt, wsel, sh, nw)
-        acc_S = cute.make_rmem_tensor(
-            thr_qk.partition_shape_C((self.tm, self.tn)), Float32
-        )
+        acc_S = cute.make_rmem_tensor(thr_qk.partition_shape_C((self.tm, self.tn)), Float32)  # fmt: skip
         self._qk(
-            tiled_mma_qk,
-            tiled_mma_qk_rs,
-            acc_S,
-            tSrQr,
-            tSrQ_g,
-            tSrK[None, None, None, st.index * HKV + wg],
+            tiled_mma_qk, tiled_mma_qk_rs, acc_S, tSrQr, tSrQ_g, tSrK[None, None, None, st.index * HKV + wg],
             wg_wait=0,
-        )
+        )  # fmt: skip
         pipe_k.consumer_release(st)
-        self._softmax(
-            acc_S, words, t0ScS_mn, n_rows, row_max, row_sum, row_scale, scale_log2
-        )
+        self._softmax(acc_S, words, t0ScS_mn, n_rows, row_max, row_sum, row_scale, scale_log2)  # fmt: skip
         fa_utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_S), tOrP)
         acc_O.fill(0.0)
         st.advance()
         for step in cutlass.range(1, n_steps, unroll=1):
             pipe_k.consumer_wait(st)
-            self._load_words(
-                sMask, words, st.index, ucnt - step * self.bps, wsel, sh, nw
-            )
-            acc_S = cute.make_rmem_tensor(
-                thr_qk.partition_shape_C((self.tm, self.tn)), Float32
-            )
+            self._load_words(sMask, words, st.index, ucnt - step * self.bps, wsel, sh, nw)  # fmt: skip
+            acc_S = cute.make_rmem_tensor(thr_qk.partition_shape_C((self.tm, self.tn)), Float32)  # fmt: skip
             self._qk(
-                tiled_mma_qk,
-                tiled_mma_qk_rs,
-                acc_S,
-                tSrQr,
-                tSrQ_g,
-                tSrK[None, None, None, st.index * HKV + wg],
+                tiled_mma_qk, tiled_mma_qk_rs, acc_S, tSrQr, tSrQ_g, tSrK[None, None, None, st.index * HKV + wg],
                 wg_wait=-1,
-            )
+            )  # fmt: skip
             pipe_v.consumer_wait(st_v)
             sm90_utils.gemm(
-                tiled_mma_pv,
-                acc_O,
-                tOrP,
-                tOrVt[None, None, None, st_v.index * HKV + wg],
-                zero_init=False,
+                tiled_mma_pv, acc_O, tOrP, tOrVt[None, None, None, st_v.index * HKV + wg], zero_init=False,
                 wg_wait=-1,
-            )
+            )  # fmt: skip
             warpgroup.wait_group(1)
             pipe_k.consumer_release(st)
-            need = self._softmax(
-                acc_S, words, t0ScS_mn, n_rows, row_max, row_sum, row_scale, scale_log2
-            )
+            need = self._softmax(acc_S, words, t0ScS_mn, n_rows, row_max, row_sum, row_scale, scale_log2)  # fmt: skip
             warpgroup.wait_group(0)
             pipe_v.consumer_release(st_v)
             fa_utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_S), tOrP)
@@ -445,13 +419,9 @@ class TileUnionAttnSm90:
             st.advance()
         pipe_v.consumer_wait(st_v)
         sm90_utils.gemm(
-            tiled_mma_pv,
-            acc_O,
-            tOrP,
-            tOrVt[None, None, None, st_v.index * HKV + wg],
-            zero_init=False,
+            tiled_mma_pv, acc_O, tOrP, tOrVt[None, None, None, st_v.index * HKV + wg], zero_init=False,
             wg_wait=0,
-        )
+        )  # fmt: skip
         pipe_v.consumer_release(st_v)
         acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
         for r in cutlass.range_constexpr(n_rows):
@@ -474,16 +444,9 @@ class TileUnionAttnSm90:
         fa_utils.cvt_f16(acc_O, rO)
         o_off = (Int64(q0 + j0) * (HKV * GROUP) + wg * GROUP) * self.d * 2
         gO = cute.make_tensor(
-            cute.make_ptr(
-                BFloat16,
-                mO.iterator.toint() + o_off,
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            cute.make_layout(
-                ((GROUP, G), self.d), stride=((self.d, HKV * GROUP * self.d), 1)
-            ),
-        )
+            cute.make_ptr(BFloat16, mO.iterator.toint() + o_off, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_layout(((GROUP, G), self.d), stride=((self.d, HKV * GROUP * self.d), 1)),
+        )  # fmt: skip
         tOgO = thr_pv.partition_C(gO)
         if nrows == G:
             cute.autovec_copy(rO, tOgO)
