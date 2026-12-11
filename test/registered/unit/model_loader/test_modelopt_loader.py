@@ -1188,6 +1188,33 @@ class TestModelOptQuantConfigPackedModulesMapping(CustomTestCase):
 
         self.assertEqual(quant_config.packed_modules_mapping, mapping)
 
+    def test_empty_mapping_keeps_the_callers_reference(self):
+        """A model that passes `{}` and fills it later must keep that dict.
+
+        Dots3 declares `packed_modules_mapping = {}` on the class and adds
+        `fused_qkv_a_g_proj_with_mqa` inside `__init__`. `or {}` would swap the
+        reference for a fresh dict, so the config would never see the addition
+        and a mixed-precision checkpoint would leave the fused linear
+        unquantized.
+        """
+        caller_mapping: dict[str, list[str]] = {}
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": caller_mapping,
+            }
+        )
+
+        self.assertIs(quant_config.packed_modules_mapping, caller_mapping)
+        caller_mapping["fused_qkv_a_g_proj_with_mqa"] = ["q_a_proj", "g_proj"]
+        self.assertEqual(
+            quant_config.packed_modules_mapping["fused_qkv_a_g_proj_with_mqa"],
+            ["q_a_proj", "g_proj"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

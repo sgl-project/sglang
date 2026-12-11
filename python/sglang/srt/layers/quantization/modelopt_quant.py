@@ -308,7 +308,14 @@ class ModelOptQuantConfig(QuantizationConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]],
     ):
         super().__init__()
-        self.packed_modules_mapping = packed_modules_mapping or {}
+        # Default only when absent: a model may pass an empty dict it fills with
+        # fused shard names during construction (e.g. Dots3's
+        # `packed_modules_mapping = {}` plus `fused_qkv_a_g_proj_with_mqa`), and
+        # `or {}` would swap that reference for a fresh dict the model never
+        # populates.
+        self.packed_modules_mapping = (
+            {} if packed_modules_mapping is None else packed_modules_mapping
+        )
         self.exclude_modules = exclude_modules or []
         self.kv_cache_quant_algo = kv_cache_quant_algo
         self.use_per_token_activation = False
