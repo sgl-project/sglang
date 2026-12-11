@@ -191,7 +191,7 @@ def _scratch(max_tokens, max_ctx):
     )
 
 
-def _fp8_prefill(meta, scratch, plan=None):
+def _fp8_prefill(meta, scratch, plan=None, return_topk_idx=True):
     return flash_prefill_union_tile_fp8_sm90(
         **{
             k: meta[k]
@@ -213,6 +213,7 @@ def _fp8_prefill(meta, scratch, plan=None):
         sm_scale=D**-0.5,
         scratch=scratch,
         plan=plan,
+        return_topk_idx=return_topk_idx,
     )
 
 
@@ -296,7 +297,15 @@ def test_fp8_prefill_matches_generic_path(extend, prefix, path):
     assert plan.path == path
     scratch = _scratch(8192, 140000)
     _, o_generic, topk_generic = minimax_sparse_prefill(**meta)
+    scratch.tile_map.fill_(-7)
     o, topk = _fp8_prefill(meta, scratch, plan)
+    # the attention reads the unions alone: leaving the top-k out changes nothing
+    o_only, no_topk = _fp8_prefill(meta, scratch, plan, return_topk_idx=False)
+    assert no_topk is None
+    torch.testing.assert_close(o_only, o, rtol=0, atol=0)
+    # one request needs no tile map: the kernels leave it alone
+    if len(extend) == 1:
+        assert (scratch.tile_map == -7).all()
     assert topk.shape == (1, sum(extend), TOPK)
     slot_rows, lens = _prefill_row_meta(meta)
     o_ref = _sparse_attention_ref(
