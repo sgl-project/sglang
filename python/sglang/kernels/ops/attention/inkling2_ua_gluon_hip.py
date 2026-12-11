@@ -3824,6 +3824,9 @@ def _unified_attention_gluon_kernel(
             2 * n_prog + lo * (n_prog - 2 - 2 * c) + (1 - lo) * (2 * n_prog - 1 - 2 * c)
         )
         for it in range(3 + n_extra):
+            # attention_loop_standard returns while other waves may still read its last K/V
+            # tile from the buffers that this block's first copies refill
+            _barrier()
             i0 = (it == 0).to(gl.int32)
             i1 = (it == 1).to(gl.int32)
             i2 = (it == 2).to(gl.int32)
