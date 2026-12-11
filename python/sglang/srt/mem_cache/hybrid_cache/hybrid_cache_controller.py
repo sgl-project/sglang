@@ -2120,9 +2120,14 @@ class HybridCacheController(BaseHiCacheController):
             written = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if written < len(batch_hashes):
                 operation.failed = True
-                # Pages the backend rejected in this batch, plus the tail
-                # never attempted; pages it wrote are not counted.
-                operation.unwritten_pages = len(operation.hash_value) - start - written
+                # Pages the backend rejected in this batch, plus this rank's
+                # share of the tail never attempted; pages it wrote (and the
+                # tail pages other ranks write) are not counted.
+                operation.unwritten_pages = (
+                    len(batch_hashes)
+                    - written
+                    + self._owned_tail_pages(operation, start + len(batch_hashes))
+                )
                 logger.warning(
                     f"Write page to storage: {len(batch_hashes) - written} of "
                     f"{len(batch_hashes)} pages failed."

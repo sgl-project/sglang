@@ -430,6 +430,9 @@ class HiCacheController:
         self.storage_backend = None
         self.storage_backend_type = None
         self.enable_storage_metrics = enable_storage_metrics
+        # True while page IO is KV-sharded: this rank writes only the pages
+        # it owns, so failure accounting counts only those.
+        self.kv_sharded_page_io = False
         # Buffer mode: wired by the tree cache after attach; the load rate
         # limiter subtracts write staging from actual pool usage.
         self.host_write_staged_tokens_fn: Optional[Callable[[], int]] = None
@@ -839,6 +842,7 @@ class HiCacheController:
             # Select the get and set functions
             self.page_get_func = self._generic_page_get
             self.page_set_func = self._generic_page_set
+            self.kv_sharded_page_io = False
 
             if kv_sharded_store:
                 self.page_get_func = partial(
@@ -847,6 +851,7 @@ class HiCacheController:
                 self.page_set_func = partial(
                     self._kv_sharded_page_set, zero_copy=kv_sharded_mooncake
                 )
+                self.kv_sharded_page_io = True
             elif (
                 self.storage_backend_type
                 in [
@@ -896,6 +901,7 @@ class HiCacheController:
             self.enable_storage = False
             self.page_get_func = self._generic_page_get
             self.page_set_func = self._generic_page_set
+            self.kv_sharded_page_io = False
             raise
 
     def detach_storage_backend(self):
@@ -941,6 +947,7 @@ class HiCacheController:
         self.enable_storage = False
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
+        self.kv_sharded_page_io = False
         # Now it's safe to clear the stop event for future re-attach.
         self.storage_stop_event.clear()
 
@@ -1818,6 +1825,19 @@ class HiCacheController:
             )
         )
 
+    def _owned_tail_pages(self, operation, tail_start: int) -> int:
+        """Pages of the unattempted tail this rank would have written: under
+        KV-sharded page IO only the pages it owns, else all of them."""
+        total = len(operation.hash_value) - tail_start
+        if total <= 0:
+            return 0
+        if not self.kv_sharded_page_io:
+            return total
+        positions, _ = self.storage_host_pool.owned_storage_pages(
+            operation.host_indices[tail_start * self.page_size :]
+        )
+        return len(positions)
+
     # Backup batch by batch
     def _page_backup(self, operation):
         # Backup batch by batch
@@ -1836,9 +1856,14 @@ class HiCacheController:
             written = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if written < len(batch_hashes):
                 operation.failed = True
-                # Pages the backend rejected in this batch, plus the tail
-                # never attempted; pages it wrote are not counted.
-                operation.unwritten_pages = len(operation.hash_value) - i - written
+                # Pages the backend rejected in this batch, plus this rank's
+                # share of the tail never attempted; pages it wrote (and the
+                # tail pages other ranks write) are not counted.
+                operation.unwritten_pages = (
+                    len(batch_hashes)
+                    - written
+                    + self._owned_tail_pages(operation, i + len(batch_hashes))
+                )
                 logger.warning(
                     f"Write page to storage: {len(batch_hashes) - written} of "
                     f"{len(batch_hashes)} pages failed."
@@ -1855,9 +1880,8 @@ class HiCacheController:
         except Exception:
             operation.failed = True
             if not self.backup_skip:
-                operation.unwritten_pages = (
-                    len(operation.hash_value)
-                    - operation.completed_tokens // self.page_size
+                operation.unwritten_pages = self._owned_tail_pages(
+                    operation, operation.completed_tokens // self.page_size
                 )
             logger.exception(
                 "HiCache backup failed after %d tokens", operation.completed_tokens

@@ -143,6 +143,7 @@ class TestBackupOutcome(CustomTestCase):
         controller = HiCacheController.__new__(HiCacheController)
         controller.page_size = self.page_size
         controller.page_set_func = page_set_func
+        controller.kv_sharded_page_io = False
         controller.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
         controller.storage_stop_event = threading.Event()
         return controller
@@ -156,6 +157,7 @@ class TestBackupOutcome(CustomTestCase):
         controller = HybridCacheController.__new__(HybridCacheController)
         controller.page_size = self.page_size
         controller.page_set_func = page_set_func
+        controller.kv_sharded_page_io = False
         controller.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
         controller.storage_stop_event = threading.Event()
         controller.storage_backend_type = "file"
@@ -201,6 +203,25 @@ class TestBackupOutcome(CustomTestCase):
         self.assertTrue(operation.failed)
         self.assertEqual(operation.unwritten_pages, 1)
         self.assertEqual(operation.completed_tokens, 2 * self.page_size)
+
+    def test_sharded_tail_counts_only_owned_pages(self):
+        # Under KV-sharded page IO the unattempted tail charges this rank
+        # only for the pages it owns; other ranks report their own.
+        controller = self._base_controller(mock.Mock(side_effect=[2, 1]))
+        controller.kv_sharded_page_io = True
+        controller.storage_host_pool = mock.Mock()
+        controller.storage_host_pool.owned_storage_pages.return_value = ([0], None)
+        operation = _storage_operation(StorageOperation, 6, self.page_size)
+
+        with mock.patch("sglang.srt.managers.cache_controller.STORAGE_BATCH_SIZE", 2):
+            HiCacheController._page_backup(controller, operation)
+
+        self.assertTrue(operation.failed)
+        # One page the backend rejected in the batch, plus the one owned
+        # page of the two-page tail.
+        self.assertEqual(operation.unwritten_pages, 2)
+        (tail_indices,), _ = controller.storage_host_pool.owned_storage_pages.call_args
+        self.assertEqual(int(tail_indices[0]), 4 * self.page_size)
 
     def test_backend_exception_is_acked_with_remaining_pages(self):
         controller = self._base_controller(
@@ -479,7 +500,9 @@ class TestUnifiedRadixCacheHiCacheGauges(CustomTestCase):
         cache._update_hicache_gauges()
         self.assertEqual(_gauges(registry)[-1], 1)
 
-        cache.cache_controller.backup_thread = _AliveThread(alive=False)
+        # A worker records its failure before it exits: is_alive() can
+        # still be true while dead_storage_workers() already names it.
+        cache.cache_controller.backup_thread = _AliveThread(alive=True)
         cache.cache_controller.dead_storage_workers = mock.Mock(
             return_value=["hicache-backup"]
         )
