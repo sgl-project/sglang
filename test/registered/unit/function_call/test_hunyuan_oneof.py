@@ -3,6 +3,7 @@ import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
+from sglang.srt.function_call.utils import resolve_schema_properties
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -51,6 +52,18 @@ class TestHunyuanOneOf(unittest.TestCase):
                         ).calls
                     ]
                     self.assertEqual(json.loads("".join(chunks)), target)
+
+    def test_enum_and_ambiguous_branches(self):
+        branches = [
+            {"properties": {"kind": {"enum": [tag]}, "value": {"type": typ}}}
+            for tag, typ in [("count", "integer"), ("text", "string")]
+        ]
+        for order in (branches, branches[::-1]):
+            schema = {"oneOf": order, "properties": {"id": {"type": "integer"}}}
+            props = resolve_schema_properties(schema, {"kind": "text", "value": "7"})
+            self.assertEqual(props["value"], {"type": "string"})
+            self.assertEqual(props["id"], {"type": "integer"})
+            self.assertEqual(resolve_schema_properties(schema, {})["value"], {})
 
     def test_plain_string_streams_before_call_closes(self):
         schema = {"type": "object", "properties": {"text": {"type": "string"}}}

@@ -12,11 +12,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.glm47_moe_detector import (
-    _needs_argument_context,
-    get_argument_type,
+from sglang.srt.function_call.utils import (
+    get_schema_properties,
+    resolve_schema_properties,
 )
-from sglang.srt.function_call.utils import get_schema_properties
 
 logger = logging.getLogger(__name__)
 
@@ -308,34 +307,37 @@ class HunyuanDetector(BaseFormatDetector):
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _needs_oneof_context(name: str, tools: List[Tool]) -> bool:
-        return any(
-            tool.function.name == name
-            and isinstance(tool.function.parameters, dict)
-            and "oneOf" in tool.function.parameters
-            and _needs_argument_context(tool.function.parameters)
-            for tool in tools
-        )
+    def _oneof_schema(name: str, tools: List[Tool]) -> Optional[dict]:
+        for tool in tools:
+            schema = tool.function.parameters
+            if tool.function.name != name or not isinstance(schema, dict):
+                continue
+            if not isinstance(schema.get("oneOf"), list):
+                return None
+            seen = {}
+            for branch in schema["oneOf"]:
+                for key, field in get_schema_properties(branch).items():
+                    if not isinstance(field, dict):
+                        continue
+                    types = HunyuanDetector._get_types(field)
+                    if seen.setdefault(key, types) != types:
+                        return schema
+        return None
 
     def _parse_pairs(self, text: str, name: str, tools: List[Tool]) -> Dict[str, Any]:
         pairs = {k.strip(): v for k, v in self.func_args_regex.findall(text)}
-        if not self._needs_oneof_context(name, tools):
+        schema = self._oneof_schema(name, tools)
+        if schema is None:
             return {
                 key: self._parse_value(raw, name, key, tools)
                 for key, raw in pairs.items()
             }
 
-        # Resolve unambiguous siblings first, even if the discriminator comes last.
-        known = {}
-        for key, raw in pairs.items():
-            kind = get_argument_type(name, key, tools)
-            if kind:
-                known[key] = self._convert_value(raw, {kind})
-        result = {}
-        for key, raw in pairs.items():
-            kind = get_argument_type(name, key, tools, known)
-            result[key] = self._convert_value(raw, {kind}) if kind else raw
-        return result
+        properties = resolve_schema_properties(schema, pairs)
+        return {
+            key: self._convert_value(raw, self._get_types(properties.get(key, {})))
+            for key, raw in pairs.items()
+        }
 
     # Non-streaming
     # ------------------------------------------------------------------
@@ -464,7 +466,9 @@ class HunyuanDetector(BaseFormatDetector):
                     )
 
                 self._streaming_tool_name = tool_name
-                self._buffer_union_args = self._needs_oneof_context(tool_name, tools)
+                self._buffer_union_args = (
+                    self._oneof_schema(tool_name, tools) is not None
+                )
                 self.current_tool_id += 1
                 while len(self.streamed_args_for_tool) <= self.current_tool_id:
                     self.streamed_args_for_tool.append("")
