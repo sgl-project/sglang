@@ -756,14 +756,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     features, grid = self._run_image_processor(
                         processor, entries, image_kwargs, processor_device
                     )
-                return self._split_per_image(
-                    features, grid, len(entries), self._maybe_offload_features
-                )
+                    # Rebind inside the pool so the raw CUDA tensor is freed before __exit__.
+                    features, grid = self._split_per_image(
+                        features, grid, len(entries), self._maybe_offload_features
+                    )
+                return features, grid
             except RuntimeError as e:
                 if not is_cuda_out_of_memory(e):
                     raise
                 logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
             # Outside the except block, once the failed attempt's tensors are freed.
+            features = None
             torch.cuda.empty_cache()
             features, grid = self._run_image_processor_on_cpu(
                 processor, entries, image_kwargs
@@ -789,6 +792,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         "Qwen-VL image preprocessing OOM on a chunk; retrying on CPU"
                     )
                 if not done:
+                    f = None
                     torch.cuda.empty_cache()
             if not done:
                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
@@ -806,7 +810,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         """
         if not isinstance(features, torch.Tensor):
             raise TypeError("Qwen-VL image processor must return pixel_values")
-        image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
+        image_grid_thw = torch.as_tensor(
+            image_grid_thw, dtype=torch.long, device="cpu"
+        )
         if image_grid_thw.ndim != 2 or image_grid_thw.shape != (num_images, 3):
             raise ValueError(
                 "Qwen-VL image processor returned an invalid image_grid_thw shape: "
