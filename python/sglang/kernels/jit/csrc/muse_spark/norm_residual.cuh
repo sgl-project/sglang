@@ -82,7 +82,8 @@ template <
     bool kPostWeight,
     bool kGate,
     bool kCommon,
-    int kGroup>
+    int kGroup,
+    bool kStreamReady = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -139,14 +140,16 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  // Pre-wait loads: weights are static; stream's producer is >=2 kernels back,
-  // past a wait-then-trigger kernel (o_proj/unpool/AR writes only branch).
+  // Pre-wait loads: weights are static; stream is hoisted only when the caller
+  // confirms its producer is >=2 kernels back (kStreamReady).
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
+    if constexpr (kStreamReady) {
 #pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+    }
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
@@ -174,6 +177,11 @@ __global__ void __launch_bounds__(kNumThreads)
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
+    if constexpr (!kStreamReady) {
+#pragma unroll
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+    }
     BF16Vec branch_v;
     branch_v.load(branch, idx);
 #pragma unroll
@@ -431,7 +439,8 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kStreamReady = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_cluster(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -491,8 +500,8 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  // Pre-wait loads: weights are static; stream's producer is >=2 kernels back,
-  // past a wait-then-trigger kernel (o_proj/unpool/AR writes only branch).
+  // Pre-wait loads: weights are static; stream is hoisted only when the caller
+  // confirms its producer is >=2 kernels back (kStreamReady).
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
     const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
@@ -507,7 +516,9 @@ __global__ void __launch_bounds__(kNumThreads)
 #pragma unroll
     for (int part = 0; part < kFParts; ++part) {
       const int float_index = index * kFParts + part;
-      stream_values[part].load(stream, float_index);
+      if constexpr (kStreamReady) {
+        stream_values[part].load(stream, float_index);
+      }
       if constexpr (kGate) {
         if (channel_wise) {
           alpha_values[part].load(alpha_ptr, float_index);
@@ -522,7 +533,6 @@ __global__ void __launch_bounds__(kNumThreads)
       if constexpr (kPostWeight) {
         post_w[pack][pair] = cast<fp32x2_t>(post_weights[pair]);
       }
-      const auto stream_value = stream_values[part][lane];
       auto alpha_value = gate_a;
       auto beta_value = gate_b;
       if constexpr (kGate) {
@@ -531,14 +541,20 @@ __global__ void __launch_bounds__(kNumThreads)
           beta_value = beta_vector[part][lane];
         }
       }
-      const fp32x2_t residual = {
-          alpha_value.x * stream_value.x,
-          alpha_value.y * stream_value.y,
-      };
-      residual_terms[pack][pair] = residual;
       beta_values[pack][pair] = beta_value;
-      residual_sum = fmaf(residual.x, residual.x, residual_sum);
-      residual_sum = fmaf(residual.y, residual.y, residual_sum);
+      if constexpr (kStreamReady) {
+        const auto stream_value = stream_values[part][lane];
+        const fp32x2_t residual = {
+            alpha_value.x * stream_value.x,
+            alpha_value.y * stream_value.y,
+        };
+        residual_terms[pack][pair] = residual;
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+      } else {
+        // Stash alpha_value until stream is safely loaded after PDLWaitPrimary.
+        residual_terms[pack][pair] = alpha_value;
+      }
     }
   }
 
@@ -548,9 +564,29 @@ __global__ void __launch_bounds__(kNumThreads)
   for (int pack = 0; pack < kPacks; ++pack) {
     const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
     BF16Vec branch_values;
+    F32Vec stream_values[kFParts];
+    if constexpr (!kStreamReady) {
+#pragma unroll
+      for (int part = 0; part < kFParts; ++part) {
+        stream_values[part].load(stream, index * kFParts + part);
+      }
+    }
     branch_values.load(branch, index);
 #pragma unroll
     for (int pair = 0; pair < kPairs; ++pair) {
+      if constexpr (!kStreamReady) {
+        const int part = pair / kFPairs;
+        const int lane = pair % kFPairs;
+        const auto alpha_value = residual_terms[pack][pair];
+        const auto stream_value = stream_values[part][lane];
+        const fp32x2_t residual = {
+            alpha_value.x * stream_value.x,
+            alpha_value.y * stream_value.y,
+        };
+        residual_terms[pack][pair] = residual;
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+      }
       auto value = cast<fp32x2_t>(branch_values[pair]);
       if constexpr (kPostWeight && kPostNormIsInputScale) {
         const auto weight = post_w[pack][pair];
@@ -666,7 +702,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      bool stream_ready) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -726,7 +763,7 @@ struct MuseSparkNormResidual {
 
     if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
 
-    const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
+    const auto launch = [&]<bool kHasPostWeight, bool kHasGate, bool kStreamReady>() {
       if constexpr (kClusterSize == 1) {
         auto kernel = muse_spark_norm_residual_kernel<
             kHidden,
@@ -738,7 +775,8 @@ struct MuseSparkNormResidual {
             kHasPostWeight,
             kHasGate,
             false,
-            kGroup>;
+            kGroup,
+            kStreamReady>;
         // SM90 launch: the model's flags as constants
         if constexpr (kHasGate && kGroup == 4)
           if (gate_channel_wise && pre_weight.has_value() && !pre_norm_bf16)
@@ -752,7 +790,8 @@ struct MuseSparkNormResidual {
                 kHasPostWeight,
                 kHasGate,
                 true,
-                kGroup>;
+                kGroup,
+                kStreamReady>;
         LaunchKernel(num_rows, kNumThreads, device).config({.use_pdl = kUsePDL})(kernel, params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<
@@ -764,7 +803,8 @@ struct MuseSparkNormResidual {
             kPostNormIsInputScale,
             kHasRouter,
             kHasPostWeight,
-            kHasGate>;
+            kHasGate,
+            kStreamReady>;
         [[maybe_unused]] static const bool cluster_configured = [kernel] {
           if constexpr (kClusterSize > 8) {
             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -790,16 +830,26 @@ struct MuseSparkNormResidual {
       }
     };
 
+    const auto dispatch = [&]<bool kHasPostWeight, bool kHasGate>() {
+      if constexpr (kUsePDL) {
+        if (stream_ready) {
+          launch.template operator()<kHasPostWeight, kHasGate, true>();
+          return;
+        }
+      }
+      launch.template operator()<kHasPostWeight, kHasGate, false>();
+    };
+
     if (post_weight.has_value()) {
       if (gate)
-        launch.template operator()<true, true>();
+        dispatch.template operator()<true, true>();
       else
-        launch.template operator()<true, false>();
+        dispatch.template operator()<true, false>();
     } else {
       if (gate)
-        launch.template operator()<false, true>();
+        dispatch.template operator()<false, true>();
       else
-        launch.template operator()<false, false>();
+        dispatch.template operator()<false, false>();
     }
   }
 };

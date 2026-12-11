@@ -634,16 +634,20 @@ class MuseSpark1xAttention(nn.Module):
         )
         if fuse_rope:
             q, k = self._fused_qk_norm(
-                qkv, positions, self.rotary_emb.cos_sin_cache, kv_store=kv_store
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                kv_store=kv_store,
+                indices_ready=True,
             )
         elif self._fused_qk_norm is not None:
-            q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
+            q, k = self._fused_qk_norm(qkv, kv_store=kv_store, indices_ready=True)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         if rows is not None:
             output, o_gate = output[rows], o_gate[rows]
-        output = self._fused_o_norm_gate(output, o_gate)
+        output = self._fused_o_norm_gate(output, o_gate, gate_ready=rows is None)
         output, _ = self.o_proj(output)
         return output
 
@@ -1378,6 +1382,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             attn_output,
             branch_dtype=self.operator_dtype,
             router_dtype=router_dtype,
+            stream_ready=rows is None,
         )
         if self.is_moe_layer:
             ffn_output = self.mlp(ffn_input, router_input, forward_batch)
@@ -1409,10 +1414,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     stream,
                     **self._fused_ffn_boundary.jit_kernel_kwargs(),
                     output=staged,
+                    stream_ready=True,
                 )
                 return stream, next_attn_input
         next_attn_input, stream, _ = self._fused_ffn_boundary(
-            stream, ffn_output, branch_dtype=self.operator_dtype
+            stream, ffn_output, branch_dtype=self.operator_dtype, stream_ready=True
         )
         return stream, next_attn_input
 
