@@ -28,6 +28,7 @@ import functools
 import inspect
 
 import triton
+import triton.language as tl
 
 # uTLX's HIPOptions fields and their LLVM flags, as in fbtriton's _get_codegen_flags.
 _CODEGEN_FLAGS = {
@@ -57,6 +58,31 @@ def tlx_missing(error: ImportError) -> bool:
     return error.name is not None and (
         error.name == _TLX_MODULE or _TLX_MODULE.startswith(error.name + ".")
     )
+
+
+@triton.jit
+def _volatile_spin_probe(flags, out, N: tl.constexpr):
+    lanes = tl.arange(0, N)
+    while (
+        tl.min(tl.load(flags + lanes, cache_modifier=".cv", volatile=True), axis=0) < 1
+    ):
+        pass
+    tl.store(out + lanes, lanes)
+
+
+@functools.cache
+def volatile_spin_loops_kept() -> bool:
+    """Whether this Triton keeps a spin-wait on a volatile tensor load, the per-program barrier of the ``tlx.ops``
+    collectives. Stock triton-rocm 3.9's ConvertToBufferOps makes that load a side-effect-free buffer load and erases
+    the loop; uTLX works around it from 3.9.0.post8 (triton-lang/triton-ext#201), but only once TLX is imported, and
+    fbtriton never converts volatile loads. Compiles a probe kernel for the current device without launching it;
+    raises ImportError when there is no TLX."""
+    import torch
+    import triton.language.extra.tlx  # noqa: F401
+
+    buf = torch.zeros(8, dtype=torch.int32, device="cuda")
+    compiled = _volatile_spin_probe.warmup(buf, buf, N=8, grid=(1,))
+    return "scf.while" in compiled.asm["ttgir"]
 
 
 @functools.cache

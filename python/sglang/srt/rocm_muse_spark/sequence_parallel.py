@@ -682,6 +682,12 @@ def _make_tlx_workspace() -> None:
         from sglang.kernels.ops.communication import tlx as tlx_comm
 
         group = get_parallel().tp_group
+        if not tlx_comm.collectives_supported(group.device):
+            logger.warning(
+                "SGLANG_USE_TLX_SP_COLLECTIVES needs gfx950 and TLX that keeps volatile spin loops "
+                "(uTLX 3.9.0.post8 or later, or fbtriton); using RCCL / aiter"
+            )
+            return
         # The workspace counts BF16 elements: 2**19 per MB of input.
         _tlx_ws = tlx_comm.make_workspace(
             envs.SGLANG_TLX_SP_WORKSPACE_MB.get() << 19, group.device_group
