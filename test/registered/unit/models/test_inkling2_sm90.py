@@ -751,8 +751,12 @@ def test_inkling2_experts_sm90_mini_parity(monkeypatch, precision):
             dim=-1,
         )
         balanced = torch.randint(
-            0, num_global, (tokens, top_k),
-            dtype=torch.int32, device="cuda", generator=gen,
+            0,
+            num_global,
+            (tokens, top_k),
+            dtype=torch.int32,
+            device="cuda",
+            generator=gen,
         )
         skewed = (
             (torch.arange(top_k, dtype=torch.int32, device="cuda") + start)
@@ -834,12 +838,20 @@ def test_sm90_gates_exclude_inkling2_small_shapes(monkeypatch):
             assert not marlin_sm90.uses_decode_compact(
                 marlin_w13, marlin_w2, tokens, 48, 8, 4608, 4608, 4608
             )
-        # Grouped gate also enforces SM90 op caps on local experts and top_k.
+        # Grouped gate also enforces SM90 op caps on local experts and top_k
+        # (small shapes stay well below MAX_DEQUANT_BYTES so each cap is isolated).
+        if hasattr(torch, "_grouped_mm"):
+            assert marlin_sm90.uses_grouped_gemm(
+                marlin_w13, marlin_w2, 2048, 128, 8, 128, 256, 256, 256
+            )
+            assert marlin_sm90.uses_grouped_gemm(
+                marlin_w13, marlin_w2, 2048, 32, 32, 128, 256, 256, 256
+            )
         assert not marlin_sm90.uses_grouped_gemm(
-            marlin_w13, marlin_w2, 2048, 129, 8, 129, 2304, 2304, 2304
+            marlin_w13, marlin_w2, 2048, 129, 8, 129, 256, 256, 256
         )
         assert not marlin_sm90.uses_grouped_gemm(
-            marlin_w13, marlin_w2, 2048, 32, 33, 128, 2304, 2304, 2304
+            marlin_w13, marlin_w2, 2048, 32, 33, 128, 256, 256, 256
         )
 
     called = {"triton": 0}
@@ -896,9 +908,7 @@ def test_decode_and_grouped_single_gemm_ulp_parity(monkeypatch, precision):
             * 0.5
         )
         h_in = (
-            torch.randn(
-                (n, inter), dtype=torch.bfloat16, device="cuda", generator=gen
-            )
+            torch.randn((n, inter), dtype=torch.bfloat16, device="cuda", generator=gen)
             * 0.5
         )
         w = torch.softmax(
@@ -908,8 +918,12 @@ def test_decode_and_grouped_single_gemm_ulp_parity(monkeypatch, precision):
             dim=-1,
         )
         ids = torch.randint(
-            0, num_global, (tokens, top_k),
-            dtype=torch.int32, device="cuda", generator=gen,
+            0,
+            num_global,
+            (tokens, top_k),
+            dtype=torch.int32,
+            device="cuda",
+            generator=gen,
         )
         flat = ids.flatten()
         xq = marlin_sm90.fake_quantize_sm90(x, nvfp4=nvfp4)
