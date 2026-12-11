@@ -684,6 +684,20 @@ class Glm4MoeDetector(BaseFormatDetector):
                 func_name = func_name_raw.strip()
                 func_args_raw = func_args_raw.strip() if func_args_raw else ""
 
+                # detect_and_parse drops a call to a tool the request does not
+                # define; stream nothing for it either, and drop its text once
+                # the call is closed.
+                if not self.current_tool_name_sent and self._drops_undefined_tool(
+                    func_name, tools
+                ):
+                    if is_tool_end == self.eot_token:
+                        logger.warning(
+                            "Model attempted to call undefined function: %s",
+                            func_name,
+                        )
+                        self._buffer = current_text[match_end:]
+                    return StreamingParseResult(normal_text="", calls=[])
+
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
                     self.current_tool_id = 0

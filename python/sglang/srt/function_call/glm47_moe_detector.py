@@ -803,6 +803,23 @@ class Glm47MoeDetector(BaseFormatDetector):
 
             func_name, func_args_raw, is_tool_end, match_end = partial_match
 
+            # detect_and_parse drops a call to a tool the request does not
+            # define; stream nothing for it either, and drop its text once the
+            # call is closed. The name is complete once <arg_key or the end
+            # marker follows it.
+            if (
+                not self.current_tool_name_sent
+                and func_name
+                and ("<arg_key" in current_text or is_tool_end == self.eot_token)
+                and self._drops_undefined_tool(func_name, tools)
+            ):
+                if is_tool_end == self.eot_token:
+                    logger.warning(
+                        "Model attempted to call undefined function: %s", func_name
+                    )
+                    self._buffer = current_text[match_end:]
+                return StreamingParseResult(normal_text=normal_text, calls=[])
+
             # Initialize tool call state if needed (keeping existing logic)
             if self.current_tool_id == -1:
                 self.current_tool_id = 0
