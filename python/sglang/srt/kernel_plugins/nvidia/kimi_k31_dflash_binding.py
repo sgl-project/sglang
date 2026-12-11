@@ -38,7 +38,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_agree,
     megakernel_enabled,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     get_exec,
@@ -69,7 +69,6 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -218,15 +217,16 @@ class RoundVerify:
         so it needs no host tree or grammar barrier."""
         # Out-of-tree runtimes written against finish_deferred_gather may overwrite
         # next_token_logits directly without calling replace_next_token_logits.
-        layout = logits_output.next_token_logits_layout
-        if (
-            layout is not None
-            and layout.kind == "vocab"
-            and layout.vocab is not None
-            and logits_output.next_token_logits is not None
-            and logits_output.next_token_logits.shape[-1] >= layout.vocab.vocab_size
-        ):
-            logits_output.replace_next_token_logits(logits_output.next_token_logits)
+        if isinstance(logits_output, LogitsProcessorOutput):
+            layout = logits_output.next_token_logits_layout
+            if (
+                layout is not None
+                and layout.kind == "vocab"
+                and layout.vocab is not None
+                and logits_output.next_token_logits is not None
+                and logits_output.next_token_logits.shape[-1] >= layout.vocab.vocab_size
+            ):
+                logits_output.replace_next_token_logits(logits_output.next_token_logits)
         return self._step.adjust(logits_output, host_tree=None, barrier=None)
 
 
