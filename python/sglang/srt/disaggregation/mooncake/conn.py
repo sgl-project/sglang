@@ -17,6 +17,7 @@ from prometheus_client import Counter
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -41,9 +42,7 @@ from sglang.srt.disaggregation.common.messages import (
     StagingRsp,
     Watermark,
     WireAuxData,
-    WireChunkReady,
     WireRegister,
-    WireStagingReq,
     WireStagingRsp,
     WireTransfer,
     WireWatermark,
@@ -3794,60 +3793,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
             session_id = self._peer_sessions.get((body.host, body.port))
             if session_id is None:
-                if isinstance(body, WireTransfer):
-                    self._fail_transfer_from_unregistered(body)
-                else:
-                    logger.warning(
-                        "Dropping %s from unregistered decode rank %s:%s",
-                        type(body).__name__,
-                        body.host,
-                        body.port,
-                    )
+                self.drop_from_unregistered(body)
                 return None
             if isinstance(body, WireTransfer):
                 return mooncake_v1.parse_transfer(inbound, session_id=session_id)
-            if isinstance(body, WireWatermark):
-                return Watermark(
-                    round=body.round, tail=body.tail, session_id=session_id
-                )
-            return StagingRsp(
-                room=body.room,
-                chunk_idx=body.chunk_idx,
-                offset=body.offset,
-                round=body.round,
-                end=body.end,
-                session_id=session_id,
-            )
+            return common_v1.staging_to_prefill(body, peer_key=session_id)
         return body
-
-    def _fail_transfer_from_unregistered(self, transfer: WireTransfer) -> None:
-        """A WireTransfer names its sender by address only, so without the
-        sender's REGISTER there is no session to transfer to."""
-        room = transfer.room
-        reason = (
-            f"Prefill has no registration from decode rank "
-            f"{transfer.host}:{transfer.port}"
-        )
-        logger.error("Failing room %s: %s", room, reason)
-        target = (transfer.host, transfer.port)
-        targets = self._room_notify_targets(room)
-        if target not in targets:
-            targets.append(target)
-        if (
-            self.conclude_failure(
-                bootstrap_room=room,
-                failure_reason=reason,
-                targets=targets,
-            )
-            is None
-        ):
-            self.transfer_infos.pop(room, None)
-            self.send_kv_status_message(
-                targets=targets,
-                bootstrap_room=room,
-                status=KVPoll.Failed,
-                failure_reason=reason,
-            )
 
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
         """A message to this decode rank, as the handlers take it; None or
@@ -3928,30 +3879,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _from_versioned_to_decode(self, inbound: Inbound) -> Optional[DecodeInbound]:
         """An hv1 message to this decode rank as its legacy parse would give it."""
-        body = inbound.body
-        if isinstance(body, WireAuxData):
+        if isinstance(inbound.body, WireAuxData):
             return mooncake_v1.parse_aux_data(inbound)
-        if isinstance(body, WireChunkReady):
-            # The fan-in only counts writers, so the legacy writer key is unused.
-            return ChunkReady(
-                room=body.room,
-                chunk_idx=body.chunk_idx,
-                page_start=body.page_start,
-                num_pages=body.num_pages,
-                writer_id="",
-                prefill_rank=body.prefill_rank,
-            )
-        if isinstance(body, WireStagingReq):
-            # Decode only echoes the legacy key; its versioned replies carry
-            # its own address instead.
-            return StagingReq(
-                room=body.room,
-                chunk_idx=body.chunk_idx,
-                num_pages=body.num_pages,
-                session_id="",
-                pp_rank=body.pp_rank,
-            )
-        return body
+        return common_v1.staging_to_decode(inbound.body)
 
     def _on_decode_inbound(self, body: DecodeInbound) -> None:
         if isinstance(body, AuxData):
@@ -4242,7 +4172,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return self.build_receiver_metadata_message(
                 bootstrap_room=bootstrap_room, **fields
             )
-        body, blobs = mooncake_v1.encode_transfer(
+        body, blobs = common_v1.encode_transfer(
             room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
         )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
