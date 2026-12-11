@@ -813,7 +813,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         # projection reads and the bags are built from; the field still holds
         # what the caller passed.
         self.assertEqual(resolution_result(sa, "sampling_backend"), "pytorch")
-        flags = self._publish(sa)
+        self._publish(sa)
         self.assertEqual(self._leaf("sampling_backend"), "pytorch")
         # the deterministic attention fill declared a compatible backend and
         # the compatibility default-fill then had nothing to do

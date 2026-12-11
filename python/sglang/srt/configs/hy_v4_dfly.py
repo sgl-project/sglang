@@ -20,14 +20,6 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
 DFLY_ARCHITECTURE = "HYV4ForCausalLMDFly"
 
-# Key spellings follow the reference checkpoint config.
-_DFLY_KEYS = (
-    "dfly_num_hidden_layers",
-    "dfly_block_size",
-    "dfly_mask_token_id",
-    "dfly_target_index_layer",
-    "dfly_target_kv_layers",
-)
 _FIXED_DFLY_FIELDS = {
     "enable_ihc": False,
     "mlp_type": "dense",
@@ -40,8 +32,6 @@ _MAX_NUM_SPECULATIVE_TOKENS = 16
 _TOPK_ALIGNMENT = 128
 # Draft layers write BF16 MLA KV into target layers; FP8 KV has no draft path yet.
 _SUPPORTED_KV_CACHE_DTYPES = ("auto", "bf16", "bfloat16")
-# The only DSA kernel whose external-row metadata the draft overrides.
-_SUPPORTED_DSA_DECODE_BACKEND = "flashmla_sparse"
 _FP8_FORMAT = "float-quantized"
 _MXFP4_FORMAT = "mxfp4-pack-quantized"
 _CHECKPOINT_FORMATS = (_FP8_FORMAT, _MXFP4_FORMAT, "mixed-precision")
@@ -90,10 +80,6 @@ class HYV4DFlySpec(msgspec.Struct, frozen=True, kw_only=True):
     def draft_index_topk(self) -> int:
         width = self.target_index_topk + self.context_local_window + self.query_width
         return -(-width // _TOPK_ALIGNMENT) * _TOPK_ALIGNMENT
-
-
-def checkpoint_bundles_dfly_draft(config: Any) -> bool:
-    return any(getattr(config, key, None) is not None for key in _DFLY_KEYS)
 
 
 def resolve_hyv4_dfly_spec(

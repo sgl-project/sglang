@@ -5692,59 +5692,80 @@ def _h200_dfly_kv_budget_gib(mem_fraction_static):
     ) * H200_PRE_LOAD_GIB - H200_DFLY_AND_MM_CHARGES_GIB
 
 
-def test_minimal_dfly_cli_auto_memory_fits_target_and_draft_weights(
-    tmp_path, monkeypatch
-):
-    """On H200 TP8 the minimal DFLY command resolved a static budget below its loaded
-    weights; automatic memory must keep a served-size KV pool and an encoder reserve."""
-    (tmp_path / "vl").mkdir()
-    (tmp_path / "flash").mkdir()
-    vl_path = _dfly_model_path(
-        tmp_path / "vl",
-        FP8_QUANT_CONFIG,
-        vision_config=HY4_VISION_CONFIG,
-        num_attention_heads=8,
-    )
-    (tmp_path / "flash" / "config.json").write_text(
+def _hy4_flash_model_path(directory, **extra):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(
         json.dumps(
             {
                 "architectures": ["HYV4FlashForConditionalGeneration"],
                 "model_type": "hy_v4_flash",
                 "text_config": {"num_hidden_layers": 2},
                 "vision_config": HY4_VISION_CONFIG | {"out_hidden_size": None},
-                "dfly_block_size": 5,
+                **extra,
             }
         )
     )
-    flash_path = tmp_path / "flash"
-    dfly = ["--speculative-algorithm", "DFLY"]
-    text_only = [*dfly, "--language-model-only"]
+    return directory
 
-    def mem_fraction(path, *flags, capacity=H200_CAPACITY_MIB):
-        args = _resolve_minimal_cli(
-            monkeypatch, str(path), *flags, gpu_mem_mib=capacity
-        )
-        return resolution_result(args, "mem_fraction_static")
 
-    def encoder_reserve_mib(capacity):
-        auto = mem_fraction(vl_path, *dfly, capacity=capacity)
-        return (mem_fraction(vl_path, *text_only, capacity=capacity) - auto) * capacity
+def _resolved_mem_fraction(monkeypatch, path, *flags, capacity=H200_CAPACITY_MIB, tp=8):
+    args = _resolve_minimal_cli(
+        monkeypatch, str(path), *flags, gpu_mem_mib=capacity, tp=tp
+    )
+    return resolution_result(args, "mem_fraction_static")
 
-    auto = mem_fraction(vl_path, *dfly)
+
+def _vision_reserve_mib(monkeypatch, path, *flags, capacity=H200_CAPACITY_MIB, tp=8):
+    text_only = _resolved_mem_fraction(
+        monkeypatch, path, *flags, "--language-model-only", capacity=capacity, tp=tp
+    )
+    return (
+        text_only
+        - _resolved_mem_fraction(monkeypatch, path, *flags, capacity=capacity, tp=tp)
+    ) * capacity
+
+
+def test_minimal_dfly_cli_auto_memory_fits_target_and_draft_weights(
+    tmp_path, monkeypatch
+):
+    """On H200 TP8 the minimal DFLY command resolved a static budget below its loaded
+    weights; automatic memory must keep a served-size KV pool and an encoder reserve."""
+    (tmp_path / "vl").mkdir()
+    vl_path = _dfly_model_path(
+        tmp_path / "vl",
+        FP8_QUANT_CONFIG,
+        vision_config=HY4_VISION_CONFIG,
+        num_attention_heads=8,
+    )
+    flash_path = _hy4_flash_model_path(tmp_path / "flash", dfly_block_size=5)
+    dfly = ("--speculative-algorithm", "DFLY")
+    text_only = (*dfly, "--language-model-only")
+
+    auto = _resolved_mem_fraction(monkeypatch, vl_path, *dfly)
     assert _h200_dfly_kv_budget_gib(auto) >= _h200_dfly_kv_budget_gib(
         H200_SERVED_MEM_FRACTION
     ), auto
-    h200_reserve_mib = encoder_reserve_mib(H200_CAPACITY_MIB)
-    assert h200_reserve_mib >= HY4_VIT_ACTIVATION_MIB
-    assert encoder_reserve_mib(GB300_CAPACITY_MIB) == pytest.approx(h200_reserve_mib)
-    unknown = dict(capacity=None)
-    assert (
-        mem_fraction(vl_path, *dfly, **unknown)
-        == mem_fraction(vl_path, **unknown)
-        < mem_fraction(vl_path, *text_only, **unknown)
+    h200_reserve_mib = _vision_reserve_mib(
+        monkeypatch, vl_path, *dfly, capacity=H200_CAPACITY_MIB
     )
-    assert mem_fraction(vl_path, *dfly, "--mem-fraction-static", "0.6") == 0.6
-    assert mem_fraction(flash_path, *dfly) == mem_fraction(flash_path)
+    assert h200_reserve_mib >= HY4_VIT_ACTIVATION_MIB
+    assert _vision_reserve_mib(
+        monkeypatch, vl_path, *dfly, capacity=GB300_CAPACITY_MIB
+    ) == pytest.approx(h200_reserve_mib)
+    assert (
+        _resolved_mem_fraction(monkeypatch, vl_path, *dfly, capacity=None)
+        == _resolved_mem_fraction(monkeypatch, vl_path, capacity=None)
+        < _resolved_mem_fraction(monkeypatch, vl_path, *text_only, capacity=None)
+    )
+    assert (
+        _resolved_mem_fraction(
+            monkeypatch, vl_path, *dfly, "--mem-fraction-static", "0.6"
+        )
+        == 0.6
+    )
+    assert _resolved_mem_fraction(
+        monkeypatch, flash_path, *dfly
+    ) == _resolved_mem_fraction(monkeypatch, flash_path)
 
 
 def test_minimal_no_spec_cli_auto_memory_keeps_kv_after_target_weights(
@@ -5754,7 +5775,6 @@ def test_minimal_no_spec_cli_auto_memory_keeps_kv_after_target_weights(
     on H200 TP8; without the draft, its KV pool and request table together must be
     no smaller than DFLY's KV pool."""
     (tmp_path / "vl").mkdir()
-    (tmp_path / "flash").mkdir()
     vl_path = _dfly_model_path(
         tmp_path / "vl",
         FP8_QUANT_CONFIG,
@@ -5762,31 +5782,10 @@ def test_minimal_no_spec_cli_auto_memory_keeps_kv_after_target_weights(
         num_attention_heads=8,
         max_position_embeddings=HY4_CONTEXT_LEN,
     )
-    (tmp_path / "flash" / "config.json").write_text(
-        json.dumps(
-            {
-                "architectures": ["HYV4FlashForConditionalGeneration"],
-                "model_type": "hy_v4_flash",
-                "text_config": {"num_hidden_layers": 2},
-                "vision_config": HY4_VISION_CONFIG | {"out_hidden_size": None},
-            }
-        )
-    )
-    flash_path = tmp_path / "flash"
-    dfly = ["--speculative-algorithm", "DFLY"]
-
-    def mem_fraction(path, *flags, capacity=H200_CAPACITY_MIB, tp=8):
-        args = _resolve_minimal_cli(
-            monkeypatch, str(path), *flags, gpu_mem_mib=capacity, tp=tp
-        )
-        return resolution_result(args, "mem_fraction_static")
-
-    def vision_reserve_mib(path, capacity):
-        text_only = mem_fraction(path, "--language-model-only", capacity=capacity)
-        return (text_only - mem_fraction(path, capacity=capacity)) * capacity
+    flash_path = _hy4_flash_model_path(tmp_path / "flash")
 
     table_mib = _req_table_mib(MIN_DEFAULT_MAX_RUNNING_REQUESTS, HY4_CONTEXT_LEN)
-    h200 = mem_fraction(vl_path)
+    h200 = _resolved_mem_fraction(monkeypatch, vl_path)
     h200_kv_gib = (
         h200 - H200_NO_SPEC_MIN_VIABLE_MEM_FRACTION
     ) * H200_PRE_LOAD_GIB - MM_KV_CHARGE_GIB
@@ -5796,31 +5795,32 @@ def test_minimal_no_spec_cli_auto_memory_keeps_kv_after_target_weights(
     assert h200_kv_gib + h200_table_gib >= _h200_dfly_kv_budget_gib(
         H200_TP8_DFLY_AUTO_MEM_FRACTION
     ), h200
-    gb300 = mem_fraction(vl_path, capacity=GB300_CAPACITY_MIB, tp=4)
+    gb300 = _resolved_mem_fraction(
+        monkeypatch, vl_path, capacity=GB300_CAPACITY_MIB, tp=4
+    )
     gb300_min_viable = 1 - GB300_POST_TARGET_LOAD_GIB / GB300_PRE_LOAD_GIB
     gb300_kv_gib = (gb300 - gb300_min_viable) * GB300_PRE_LOAD_GIB - MM_KV_CHARGE_GIB
     gb300_table_gib = table_mib / GB300_CAPACITY_MIB * GB300_PRE_LOAD_GIB
     assert gb300_kv_gib + gb300_table_gib >= GB300_DFLY_KV_GIB, gb300
 
-    h200_reserve_mib = vision_reserve_mib(vl_path, H200_CAPACITY_MIB) - table_mib
-    assert h200_reserve_mib >= HY4_VIT_ACTIVATION_MIB
-    assert vision_reserve_mib(vl_path, GB300_CAPACITY_MIB) - table_mib == pytest.approx(
-        h200_reserve_mib
+    h200_reserve_mib = (
+        _vision_reserve_mib(monkeypatch, vl_path, capacity=H200_CAPACITY_MIB)
+        - table_mib
     )
+    assert h200_reserve_mib >= HY4_VIT_ACTIVATION_MIB
+    assert _vision_reserve_mib(
+        monkeypatch, vl_path, capacity=GB300_CAPACITY_MIB
+    ) - table_mib == pytest.approx(h200_reserve_mib)
     # Other VLM families keep the capacity-proportional vision cut.
     flash_share = [
-        vision_reserve_mib(flash_path, capacity) / capacity
+        _vision_reserve_mib(monkeypatch, flash_path, capacity=capacity) / capacity
         for capacity in (H200_CAPACITY_MIB, GB300_CAPACITY_MIB)
     ]
     assert flash_share[1] == pytest.approx(flash_share[0], rel=0.1)
-
-    assert mem_fraction(vl_path, *dfly) == pytest.approx(
-        H200_TP8_DFLY_AUTO_MEM_FRACTION
+    assert (
+        _resolved_mem_fraction(monkeypatch, vl_path, "--mem-fraction-static", "0.6")
+        == 0.6
     )
-    assert mem_fraction(
-        vl_path, *dfly, capacity=GB300_CAPACITY_MIB, tp=4
-    ) == pytest.approx(GB300_TP4_DFLY_AUTO_MEM_FRACTION)
-    assert mem_fraction(vl_path, "--mem-fraction-static", "0.6") == 0.6
 
 
 def test_minimal_no_spec_cli_auto_memory_reserves_the_request_table(
@@ -5837,48 +5837,44 @@ def test_minimal_no_spec_cli_auto_memory_reserves_the_request_table(
         max_position_embeddings=HY4_CONTEXT_LEN,
     )
 
-    def mem_fraction(*flags, capacity=H200_CAPACITY_MIB, tp=8):
-        args = _resolve_minimal_cli(
-            monkeypatch, vl_path, *flags, gpu_mem_mib=capacity, tp=tp
-        )
-        return resolution_result(args, "mem_fraction_static")
-
-    def reserve_mib(*flags, capacity=H200_CAPACITY_MIB, tp=8):
-        text_only = mem_fraction(
-            *flags, "--language-model-only", capacity=capacity, tp=tp
-        )
-        return (text_only - mem_fraction(*flags, capacity=capacity, tp=tp)) * capacity
-
     rows = MIN_DEFAULT_MAX_RUNNING_REQUESTS
     for capacity, tp in ((H200_CAPACITY_MIB, 8), (GB300_CAPACITY_MIB, 4)):
-        assert reserve_mib(capacity=capacity, tp=tp) == pytest.approx(
+        assert _vision_reserve_mib(
+            monkeypatch, vl_path, capacity=capacity, tp=tp
+        ) == pytest.approx(
             HY4_ENCODER_RESERVE_MIB + _req_table_mib(rows, HY4_CONTEXT_LEN), rel=1e-9
         )
-    assert reserve_mib("--context-length", "131072") == pytest.approx(
-        HY4_ENCODER_RESERVE_MIB + _req_table_mib(rows, 131072), rel=1e-9
-    )
-    assert reserve_mib("--max-running-requests", "256") == pytest.approx(
+    assert _vision_reserve_mib(
+        monkeypatch, vl_path, "--context-length", "131072"
+    ) == pytest.approx(HY4_ENCODER_RESERVE_MIB + _req_table_mib(rows, 131072), rel=1e-9)
+    assert _vision_reserve_mib(
+        monkeypatch, vl_path, "--max-running-requests", "256"
+    ) == pytest.approx(
         HY4_ENCODER_RESERVE_MIB + _req_table_mib(256, HY4_CONTEXT_LEN), rel=1e-9
     )
     # Each attention-DP worker holds a table for its share of the requests.
-    assert reserve_mib(
-        "--attn-dp-size", "2", "--max-running-requests", "256"
+    assert _vision_reserve_mib(
+        monkeypatch, vl_path, "--attn-dp-size", "2", "--max-running-requests", "256"
     ) == pytest.approx(
         HY4_ENCODER_RESERVE_MIB + _req_table_mib(128, HY4_CONTEXT_LEN), rel=1e-9
     )
 
     for algorithm in ("DFLY", "NEXTN"):
-        spec = ["--speculative-algorithm", algorithm]
-        assert reserve_mib(*spec) == pytest.approx(HY4_ENCODER_RESERVE_MIB, rel=1e-9)
-        assert mem_fraction(*spec) == pytest.approx(H200_TP8_DFLY_AUTO_MEM_FRACTION)
-    assert mem_fraction(
-        "--speculative-algorithm", "DFLY", capacity=GB300_CAPACITY_MIB, tp=4
+        spec = ("--speculative-algorithm", algorithm)
+        assert _vision_reserve_mib(monkeypatch, vl_path, *spec) == pytest.approx(
+            HY4_ENCODER_RESERVE_MIB, rel=1e-9
+        )
+        assert _resolved_mem_fraction(monkeypatch, vl_path, *spec) == pytest.approx(
+            H200_TP8_DFLY_AUTO_MEM_FRACTION
+        )
+    assert _resolved_mem_fraction(
+        monkeypatch,
+        vl_path,
+        "--speculative-algorithm",
+        "DFLY",
+        capacity=GB300_CAPACITY_MIB,
+        tp=4,
     ) == pytest.approx(GB300_TP4_DFLY_AUTO_MEM_FRACTION)
-    assert mem_fraction("--mem-fraction-static", "0.6") == 0.6
-    unknown = dict(capacity=None)
-    assert mem_fraction(**unknown) == mem_fraction(
-        "--speculative-algorithm", "DFLY", **unknown
-    )
 
 
 def test_hy4_request_table_reserve_matches_the_runtime_table():

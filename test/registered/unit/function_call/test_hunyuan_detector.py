@@ -556,7 +556,7 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         ]
         emissions = []
         for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
+            detector.parse_streaming_increment(chunk, self.tools)
             if detector.streamed_args_for_tool:
                 emissions.append(detector.streamed_args_for_tool[0])
         final_json = emissions[-1]
@@ -632,7 +632,7 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         ]
         emissions = []
         for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
+            detector.parse_streaming_increment(chunk, self.tools)
             if detector.streamed_args_for_tool:
                 emissions.append(detector.streamed_args_for_tool[0])
         final_json = emissions[-1]
@@ -650,7 +650,7 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         ]
         emissions = []
         for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
+            detector.parse_streaming_increment(chunk, self.tools)
             if detector.streamed_args_for_tool:
                 emissions.append(detector.streamed_args_for_tool[0])
         final_json = emissions[-1]

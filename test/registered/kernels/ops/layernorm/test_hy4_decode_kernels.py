@@ -236,7 +236,6 @@ class TestHy4DecodeKernels(CustomTestCase):
                 )
 
     def test_fused_ihc_failure_disables_each_path(self):
-        config = _TINY_HC_CONFIG
         counts = {"pre": 0, "post": 0, "post_pre": 0, "head": 0}
 
         def fail(name):
