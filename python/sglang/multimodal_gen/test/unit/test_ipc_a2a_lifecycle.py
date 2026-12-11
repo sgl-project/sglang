@@ -276,6 +276,31 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(monkeypatch, nvlink)
     state.memops.wait.assert_called_once_with(main, state.flag, 1)
 
 
+def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
+    from sglang.multimodal_gen.runtime.platforms import cuda as cuda_platform
+
+    uuids = ("GPU-0", "GPU-11aa", "GPU-11bb", "GPU-3c")
+    nvml = SimpleNamespace(
+        nvmlInit=MagicMock(),
+        nvmlShutdown=MagicMock(),
+        nvmlDeviceGetCount=MagicMock(return_value=len(uuids)),
+        nvmlDeviceGetHandleByIndex=lambda i: i,
+        nvmlDeviceGetUUID=lambda i: uuids[i],
+    )
+    resolve = cuda_platform.device_id_to_physical_device_id
+    with patch.object(cuda_platform, "pynvml", nvml):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-3c,GPU-11a")
+        assert [resolve(0), resolve(1)] == [3, 1]
+        for bad in ("MIG-0", "GPU-11"):
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", bad)
+            with pytest.raises(ValueError):
+                resolve(0)
+        nvml.nvmlDeviceGetCount.side_effect = RuntimeError("nvml failed")
+        with pytest.raises(RuntimeError, match="nvml failed"):
+            resolve(0)
+    assert nvml.nvmlInit.call_count == nvml.nvmlShutdown.call_count == 4
+
+
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
     dim, cap_rows = 4, 11
     state = TpPeerPartials()
