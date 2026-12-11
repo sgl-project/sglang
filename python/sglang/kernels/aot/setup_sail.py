@@ -74,12 +74,59 @@ ALL_REPOS = [
 
 
 # ======================= Version ======================= #
-def _get_version():
-    with open(root / "pyproject_sail.toml") as f:
-        for line in f:
-            if line.startswith("version"):
-                return line.split("=")[1].strip().strip('"')
-    return "0.0.0"
+def _read_pyproject_version(path: Path):
+    if not path.is_file():
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        in_project = False
+        with open(path, encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if line.startswith("["):
+                    in_project = line == "[project]"
+                    continue
+                if in_project and line.startswith("version"):
+                    key, sep, value = line.partition("=")
+                    if sep and key.strip() == "version":
+                        version = value.split("#", 1)[0].strip().strip("\"'")
+                        return version or None
+        return None
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    version = data.get("project", {}).get("version")
+    return version if isinstance(version, str) and version else None
+
+
+def _read_version_py(path: Path):
+    if not path.is_file():
+        return None
+    with open(path, encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if line.startswith("__version__"):
+                key, sep, value = line.partition("=")
+                if sep and key.strip() == "__version__":
+                    version = value.split("#", 1)[0].strip().strip("\"'")
+                    return version or None
+    return None
+
+
+def _get_version(aot_root: Path = root):
+    for candidate in (
+        aot_root / "pyproject_upstream.toml",
+        aot_root / "pyproject.toml",
+    ):
+        version = _read_pyproject_version(candidate)
+        if version:
+            return version
+    version = _read_version_py(aot_root / "python" / "sgl_kernel" / "version.py")
+    if version:
+        return version
+    raise RuntimeError(
+        f"Failed to determine sglang-kernel version from {aot_root / 'pyproject.toml'}"
+    )
 
 
 # ======================= Build Configuration ======================= #

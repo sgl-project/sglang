@@ -60,6 +60,7 @@ PY
     export SGLANG_BUILD_RUST_EXTS=none
     python3 -m build --wheel --no-isolation --outdir "$wheel_dir" "$work/source/python"
     cd "$work/source/python/sglang/kernels/aot"
+    mv pyproject.toml pyproject_upstream.toml
     cp pyproject_sail.toml pyproject.toml
     python3 setup_sail.py bdist_wheel --dist-dir "$wheel_dir"
     printf '%s\n' "$PPU_CI_SOURCE_SHA" > "$wheel_dir/source-sha.txt"
