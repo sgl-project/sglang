@@ -39,6 +39,7 @@ class LinearProjection:
         self._bias = bias.double()
         self._host_weights = {}
         self._host_gains = {}
+        self._host_means = {}
         for layer, values in layers.items():
             weight = values.get("weight")
             if weight is None or weight.ndim != 2 or weight.shape[0] != count:
@@ -64,7 +65,7 @@ class LinearProjection:
                         f"Layer {layer} needs mean and scale shaped [hidden]"
                     )
                 weight = weight * scale.double()
-                self._bias -= weight @ mean.double()
+                self._host_means[layer] = mean
             elif self._rms_norm is not None:
                 gain = values.get("gain")
                 if set(values) != {"weight", "gain"} or gain.shape != (width,):
@@ -108,6 +109,11 @@ class LinearProjection:
         self._device = device
         self._width = max(weight.shape[0] for weight in self._weights.values())
         self._input, self._projected = self._allocate_scratch(self._max_rows)
+        self._means = {
+            tap: self._host_means[layer].to(device)
+            for tap, layer in tap_layers.items()
+            if layer in self._host_means
+        }
         if self._rms_norm is not None:
             self._gains = {
                 tap: self._host_gains[layer].to(device)
@@ -162,6 +168,9 @@ class LinearProjection:
         inputs = self._input[:rows, : hidden.shape[1]]
         if self._rms_norm is None:
             inputs.copy_(hidden)
+            if tap_id in self._means:
+                # Folding the mean into the bias would cancel in float32 after the projection.
+                inputs.sub_(self._means[tap_id])
         else:
             rounded_input = self._roundtrip[self._rms_norm.input_dtype][
                 :rows, : hidden.shape[1]

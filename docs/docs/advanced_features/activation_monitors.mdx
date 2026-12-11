@@ -68,28 +68,14 @@ A linear checkpoint contains `config.json` and its safetensors weights. Example
 }
 ```
 
-For a single residual tap on Nemotron-H or another model with residual capture,
-use `sglang.srt.activation_monitors.standardized_linear:create_standardized_linear_monitor`
-with a checkpoint like this:
-
-```json
-{
-  "format_version": 1,
-  "architecture": "standardized_linear",
-  "base_model": { "id": "MODEL_ID", "revision": "MODEL_COMMIT" },
-  "weights": "model.safetensors",
-  "tap_ids": ["layer.0.input"],
-  "outputs": [{ "name": "risk", "score_type": "logit" }],
-  "hidden_size": 4096,
-  "activation_dtype": "bfloat16"
-}
-```
-
-Match `hidden_size` and `activation_dtype` to the tap. Supply FP32 vectors
-`mu`, `sd`, and `weight`, plus a scalar `bias`, in the safetensors file.
-The scorer computes `dot((hidden - mu) / sd, weight) + bias` in FP32.
-An optional positive `temperature` divides the logit. To report probabilities,
-set `output_transform` to `sigmoid` and the output's `score_type` to `probability`.
+The safetensors file holds, for each tap's layer, `layers.<layer_id>.weight`
+shaped `[outputs, hidden]` and, with `per_tap_standardization`,
+`layers.<layer_id>.mean` and `layers.<layer_id>.scale` shaped `[hidden]`, plus an
+optional `bias` shaped `[outputs]`, all FP32. The score is
+`((hidden - mean) * scale) @ weight.T + bias`, computed in FP32 with the mean
+subtracted before the projection. For a probe trained as
+`dot((hidden - mu) / sd, w) + b`, store `mean = mu` and `scale = 1 / sd`; fold a
+temperature into `weight` and `bias`.
 
 For a pointwise GELU MLP, use
 `sglang.srt.activation_monitors.mlp:create_mlp_monitor` with this checkpoint format:
