@@ -4,8 +4,8 @@ Muse Spark EP8 / EP4 layout: 32 or 64 local experts, top-8 routing, hidden 4096,
 checkpoint weights (per-32 E8M0 scales) used as stored. For M (a multiple of 8, up to MAX_ROWS) rows:
 
 1-2. ``_route_quant_a4``, one launch: per-row MXFP4 quantization of the input (unless the caller passes it,
-   ``quantized``) and, per local expert, its 16-row blocks placed after the lower experts' and its routes ranked in
-   token order into them;
+   ``quantized``) and, per local expert, its BLOCK_M-row blocks (16, or 32 from LARGE_ROWS tokens) placed after the lower
+   experts' and its routes ranked in token order into them;
 3. ``_expert_a4`` (ACT): gate/up ``dot_scaled`` GEMMs, SiLU-and-mul rounded to BF16, MXFP4 re-quantization;
 4. ``_expert_a4``: down GEMM into unweighted per-(token, slot) BF16 rows.
 
@@ -24,9 +24,10 @@ from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 
 MAX_ROWS = 512
 BLOCK_M = 16
-# From 384 rows, 32-slot blocks: an expert with 17-32 routes reads its weights once instead of twice (MI355X per
-# layer at M 512: 199.7 -> 180.1 us at 32 local experts, 358.1 -> 328.6 at 64); below, 16 is as fast or faster.
-BLOCK_M_LARGE, LARGE_ROWS = 32, 384
+# From 64 rows, 32-slot blocks: an expert with 17-32 routes reads its weights once instead of twice. Routing is
+# skewed, so the hot experts of the slowest EP4 rank pass 16 routes long before the mean does (MI355X, 64 local
+# experts, slowest of 4 ranks: 6-7% faster at 80-112 rows, 10-21% at 128-352, never slower); outputs bitwise equal.
+BLOCK_M_LARGE, LARGE_ROWS = 32, 64
 
 
 @triton.jit

@@ -281,12 +281,14 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
 
 
 def _managed_cache_covers_multi_rank() -> bool:
-    """Fixed TP / EP on one node, with or without DP replicas or DP attention. Pipeline
-    stages, more than one node and elastic EP keep the per-rank JSON cache."""
+    """Fixed TP / EP on one node or several, with or without DP replicas or DP
+    attention. Pipeline stages and elastic EP keep the per-rank JSON cache.
+
+    Across nodes each rank still keeps its own store, named by its global rank, and
+    no rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works."""
     parallel = get_parallel()
     return (
-        parallel.nnodes == 1
-        and parallel.pp_size == 1
+        parallel.pp_size == 1
         and not parallel.max_ep_size
         and not parallel.ep_join_rank_offset
         and get_exec().moe.elastic_ep_backend is None
@@ -565,10 +567,17 @@ def _json_cache_autotune(model_runner: ModelRunner):
         )
 
     skip_ops = get_flashinfer_autotune_skip_ops()
-    # autotune(cache=...) clears all file-loaded tactics on entry, which would drop
-    # the target's tactics when the draft worker loads; load and save them by hand.
+    # autotune(cache=...) only saves on exit after new profiling; load and save by
+    # hand so a restart that tunes nothing still writes the target's tactics here.
     tuner = AutoTuner.get()
-    if reuse_cache and autotune_cache.is_file():
+    if not reuse_cache:
+        # Reuse off must ignore file-loaded tactics, which autotune(cache=...)
+        # keeps since flashinfer-ai/flashinfer#8766; clear_cache() drops tuned too.
+        with tuner._lock:
+            tuner._file_configs.clear()
+            tuner._file_config_policies.clear()
+            tuner._file_config_selections.clear()
+    elif autotune_cache.is_file():
         tuner.load_configs(str(autotune_cache))
     mega_context = empty_context()
     if (

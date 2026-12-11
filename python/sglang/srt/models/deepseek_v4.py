@@ -118,6 +118,9 @@ from sglang.srt.layers.moe.utils import (
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
 )
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
@@ -137,6 +140,7 @@ from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
@@ -172,6 +176,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.deepseek_v4_names import (
+    remap_weight_name_to_dpsk_hf_format,
+)
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
@@ -196,7 +204,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_npu,
     _is_xpu,
-    _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
 )
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
@@ -211,7 +218,6 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
@@ -227,14 +233,15 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     ceil_align,
-    get_bool_env_var,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
 
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
     from sgl_kernel_npu.operators import norm as npu_norm_ops
@@ -396,7 +403,7 @@ def _flashinfer_hc_pre(
     return layer_input, post.squeeze(-1), comb
 
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -1225,17 +1232,30 @@ class MqaAttentionBase(nn.Module):
         if _is_hip:
             _hip.init_mqa_layer(self, quant_config)
 
+    # Cached per instance, as `accepts_mxfp8_swizzled_input` caches: the mode
+    # and its opt-out are read at the first forward and frozen after.
     @functools.cached_property
     def use_flashinfer_mxfp8_wo_b(self) -> bool:
         """Whether wo_b consumes FlashInfer-swizzled MXFP8, so wo_a can fuse the
         quantization into its epilogue. Not known until wo_b's weights load."""
+        # Test harnesses stand non-module objects in for wo_b, so the fetch must
+        # tolerate a missing quant_method (isinstance(None, ...) is False).
         quant_method = getattr(self.wo_b, "quant_method", None)
-        return getattr(
-            quant_method, "mxfp8_dense_backend", None
-        ) == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL and (
-            getattr(quant_method, "use_mxfp8", False)
-            or getattr(self.wo_b, "block_fp8_mxfp8_ready", False)
+        # Fp8LinearMethod sets `block_fp8_mxfp8_ready` on the layer while its
+        # weights load, only under the method's `block_fp8_as_mxfp8` gate.
+        ok = (
+            isinstance(quant_method, Fp8LinearMethod)
+            and quant_method.mxfp8_dense_backend
+            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            and (
+                quant_method.use_mxfp8
+                or (quant_method.block_fp8_as_mxfp8 and self.wo_b.block_fp8_mxfp8_ready)
+            )
         )
+        # The deterministic mode quantizes in wo_b (FlashInfer's batch-invariant
+        # kernel), not in wo_a's epilogue. Only a FlashInfer MXFP8 wo_b has
+        # `weight`; other quant methods (GGUF) are decided above.
+        return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
         if self.attn_tp_size == 1:
@@ -1821,6 +1841,10 @@ class MQALayer(MqaAttentionBase):
             )
 
         ok = all(_takes_swizzled(linear) for linear in linears)
+        if ok and use_flashinfer_bi_quantizers(linears[0].weight.device):
+            # The deterministic mode quantizes in the projections (FlashInfer's
+            # batch-invariant kernel), not in the fused norm / combine kernels.
+            ok = False
         self._accepts_mxfp8_swizzled_input = ok
         return ok
 
@@ -2570,8 +2594,15 @@ class MQALayer(MqaAttentionBase):
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip:
-                q, q_lora, fuse_q_rope = _hip.compute_q_b(
-                    self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
+                q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
+                    self,
+                    q_lora,
+                    q_for_wqb,
+                    positions,
+                    q_out,
+                    unified,
+                    use_cp,
+                    forward_batch,
                 )
             else:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
@@ -2626,7 +2657,9 @@ class MQALayer(MqaAttentionBase):
                     positions=global_positions,
                 )
                 kv = None
-            elif in_replay_tail_graph():
+            elif in_replay_tail_graph() and not _is_hip:
+                # HIP's store target in the tail layers is the backend's pinned tail
+                # buffer (prepare_decoder_tail_store), so its fused store stays captured.
                 assert not fuse_q_rope
                 bcg_tail_kv_store(self, x_linear, positions, qkv_a)
                 kv = None
@@ -2891,6 +2924,7 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        q_rope_freqs = None
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -2933,6 +2967,7 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
+            self._hip_q_rope_freqs = None
             q, kv = self._forward_prepare(
                 x,
                 positions,
@@ -2944,6 +2979,8 @@ class MQALayer(MqaAttentionBase):
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
             )
+            # set by _forward_prepare when q comes back unroped for the attention to rope
+            q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
@@ -3009,6 +3046,7 @@ class MQALayer(MqaAttentionBase):
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+                assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
                     # TRT-LLM returns BF16 even with FP8 queries.
@@ -3044,6 +3082,7 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     # HIP only, for the same reason as rope_kwargs above
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
                 )
             o = o[:, tp_slice, :]
         o = self._project_wo_a(
@@ -4594,15 +4633,23 @@ class DeepseekV4Model(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         from sglang.srt.batch_overlap.operations import execute_overlapped_operations
-        from sglang.srt.batch_overlap.operations_strategy import OperationsStrategy
+        from sglang.srt.batch_overlap.operations_strategy import (
+            OperationsStrategy,
+            compute_moe_deepseek_v4_layer_operations_strategy_tbo,
+        )
         from sglang.srt.batch_overlap.two_batch_overlap import (
             _model_forward_filter_inputs,
             _model_forward_tbo_merge_key,
         )
 
         layers = [self.layers[i] for i in range(self.start_layer, self.end_layer)]
-        operations_strategy = OperationsStrategy.init_new_tbo(
-            layers, forward_batch.global_forward_mode
+        operations_strategy = OperationsStrategy.concat(
+            [
+                compute_moe_deepseek_v4_layer_operations_strategy_tbo(
+                    layer, forward_batch.global_forward_mode
+                )
+                for layer in layers
+            ]
         )
 
         # Split the per-rank batch into the 2 ubatches (token-range slice + pad
@@ -5023,12 +5070,16 @@ class DeepseekV4ForCausalLM(
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
+                vp_group = lm_head_vp_group()
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
                     quant_config=quant_config,
                     prefix=add_prefix("lm_head", prefix),
-                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                    use_attn_tp_group=(
+                        get_parallel().enable_dp_lm_head if vp_group is None else False
+                    ),
+                    tp_group=vp_group,
                 )
         else:
             self.lm_head = PPMissingLayer()
@@ -5576,77 +5627,6 @@ class DeepseekV4ForCausalLM(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
 
-    @staticmethod
-    def remap_weight_name_to_dpsk_hf_format(
-        name: str,
-        is_nextn: bool = False,
-        num_hidden_layers: Optional[int] = None,
-    ) -> str:
-        if name.startswith("vision."):
-            return name.replace(".attn.wqkv.", ".attn.qkv_proj.").replace(
-                ".attn.wo.", ".attn.proj."
-            )
-        if name.startswith(("aligner.", "image_")):
-            return name
-        if name.startswith("embed."):
-            return "model.embed_tokens." + name.removeprefix("embed.")
-        if name.startswith("head."):
-            return "lm_head." + name.removeprefix("head.")
-        if name == "norm.weight":
-            return "model.norm.weight"
-        if name.startswith("hc_head_"):
-            return "model." + name
-
-        if is_nextn and name.startswith("mtp."):
-            parts = name.split(".", 2)
-            if len(parts) >= 3:
-                rest = parts[2]
-                nextn_spec_prefixes = [
-                    "e_proj",
-                    "h_proj",
-                    "emb",
-                    "enorm",
-                    "hnorm",
-                    "norm",
-                    "head",
-                    "hc_head",
-                ]
-                is_nextn_spec = any(rest.startswith(p) for p in nextn_spec_prefixes)
-                if is_nextn_spec:
-                    if rest.startswith("emb.tok_emb"):
-                        rest = rest.replace("emb.tok_emb", "embed_tokens")
-                    elif rest == "norm.weight":
-                        rest = "shared_head.norm.weight"
-                    elif rest.startswith("head."):
-                        rest = "shared_head.head.weight"
-                    elif rest == "e_proj.scale":
-                        rest = "e_proj.weight_scale_inv"
-                    elif rest == "h_proj.scale":
-                        rest = "h_proj.weight_scale_inv"
-                name = f"model.layers.{num_hidden_layers}." + rest
-
-        if name.startswith("layers."):
-            name = "model." + name
-        name = name.replace(".attn.", ".self_attn.")
-        name = name.replace(".ffn.", ".mlp.")
-        name = name.replace(".attn_norm.", ".input_layernorm.")
-        name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
-
-        if "self_attn" in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-        if ".engram.wkv." in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-
-        name = name.replace(".gate.tid2eid", ".topk.tid2eid")
-        name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-        name = name.replace(".w1.", ".gate_proj.")
-        name = name.replace(".w2.", ".down_proj.")
-        name = name.replace(".w3.", ".up_proj.")
-        if "mlp" in name and name.endswith(".scale"):
-            name = name.removesuffix(".scale") + ".weight_scale_inv"
-
-        return name
-
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
 
@@ -5799,7 +5779,7 @@ class DeepseekV4ForCausalLM(
                 try:
                     use_async_loading = should_async_load(loaded_weight)
 
-                    name = self.remap_weight_name_to_dpsk_hf_format(
+                    name = remap_weight_name_to_dpsk_hf_format(
                         name,
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
