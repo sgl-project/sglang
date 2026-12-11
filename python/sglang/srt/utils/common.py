@@ -448,12 +448,19 @@ def retry(
 
 
 def flatten_nested_list(nested_list):
-    if isinstance(nested_list, list):
-        return [
-            item for sublist in nested_list for item in flatten_nested_list(sublist)
-        ]
-    else:
+    if not isinstance(nested_list, list):
         return [nested_list]
+    result = []
+    _append_nested_list_leaves(nested_list, result)
+    return result
+
+
+def _append_nested_list_leaves(items, result):
+    for item in items:
+        if isinstance(item, list):
+            _append_nested_list_leaves(item, result)
+        else:
+            result.append(item)
 
 
 def fast_topk(values, topk, dim):

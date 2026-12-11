@@ -11,7 +11,10 @@ import torch
 from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal.media_io import _load_image, load_image
-from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
+from sglang.srt.utils.common import (
+    flatten_arrays_to_int64_tensor,
+    flatten_nested_list,
+)
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
@@ -31,6 +34,21 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
+
+
+class TestFlattenNestedList(CustomTestCase):
+    def test_preserves_non_list_leaves_and_order(self):
+        # Multimodal leaves may themselves be iterable; only lists are containers.
+        tensor = torch.arange(3)
+        leaves = [(1, 2), {"pixels": tensor}, tensor, "image", None]
+        nested = [[], [leaves[0], [[leaves[1], leaves[2]]]], leaves[3], [leaves[4]]]
+        result = flatten_nested_list(nested)
+        self.assertEqual(len(result), len(leaves))
+        for actual, expected in zip(result, leaves):
+            self.assertIs(actual, expected)
+        self.assertIs(nested[1][1][0][1], tensor)
+        self.assertEqual(flatten_nested_list([[], [[]]]), [])
+        self.assertIs(flatten_nested_list(tensor)[0], tensor)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
