@@ -1645,6 +1645,9 @@ class Envs:
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
+    # Skip Dynamo guard re-evaluation when replaying static captured CPU decode graphs.
+    # UNSAFE: requires replay inputs (shape, dtype, stride, control flow) to match capture exactly.
+    SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE = EnvBool(False)
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
 
     # ===================================================================

@@ -1075,6 +1075,7 @@ class CPUGraphRunner:
     prefill_dynamic_graph: Optional[Callable] = None
     prefill_dynamic_graph_bs1: Optional[Callable] = None
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
+    skip_guard_eval_on_replay: bool = False
 
     def __init__(self, model_runner: ModelRunner):
         # Parse args
@@ -1105,6 +1106,7 @@ class CPUGraphRunner:
         self.enable_dynamic_graph = envs.SGLANG_TORCH_DYNAMIC_SHAPE.get()
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
         self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
+        self.skip_guard_eval_on_replay = self._init_skip_guard_eval()
         self.model_is_mrope = model_runner.model_config.model_is_mrope
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
@@ -1324,6 +1326,37 @@ class CPUGraphRunner:
                 f"Capture CPU graph failed: {e}\n{CPU_GRAPH_CAPTURE_FAILED_MSG}"
             )
 
+    def _init_skip_guard_eval(self) -> bool:
+        if not self.enable_torch_compile:
+            return False
+        if not envs.SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE.get():
+            return False
+
+        logger.warning(
+            "CPUGraphRunner: SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE is enabled. "
+            "Dynamo guard evaluation is skipped during static CPU decode graph replay. "
+            "Ensure input shapes, dtypes, strides, and control flow match capture exactly, "
+            "or silent numerical errors / crashes may occur."
+        )
+        return True
+
+    def _can_skip_guard_eval_for_batch(self, forward_batch: ForwardBatch) -> bool:
+        if not self.skip_guard_eval_on_replay:
+            return False
+        if getattr(forward_batch, "return_logprob", False):
+            return False
+        if getattr(forward_batch, "return_pooled_hidden_states", False):
+            return False
+        lora_ids = getattr(forward_batch, "lora_ids", None)
+        if lora_ids and any(lora_id is not None for lora_id in lora_ids):
+            return False
+        return True
+
+    def _get_skip_guard_context(self, forward_batch: ForwardBatch):
+        if self._can_skip_guard_eval_for_batch(forward_batch):
+            return torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+        return empty_context()
+
     def _get_skip_cross_attention(self, forward_batch: ForwardBatch) -> bool:
         """Return True when cross-attention layers should be skipped.
 
@@ -1388,11 +1421,17 @@ class CPUGraphRunner:
                 )
                 self.graphs[bs] = graph
                 self.output_buffers[bs] = output_buffers
-                if self.is_encoder_decoder:
-                    # Capture a second graph with cross-attention enabled
-                    # (used when the batch contains images).
+            if self.is_encoder_decoder:
+                # Use a separate compile wrapper so skip_guard_eval_unsafe cannot
+                # reuse the text-only graph for the cross-attention branch.
+                with patch_model(
+                    self.model_runner.model,
+                    bs in self.capture_bs,
+                    tp_group=get_parallel().tp_group,
+                    dynamic=False,
+                ) as forward_cross:
                     graph_cross, _ = self.capture_one_batch_size(
-                        bs, forward, skip_cross_attention=False
+                        bs, forward_cross, skip_cross_attention=False
                     )
                     self.graphs_cross[bs] = graph_cross
 
@@ -1899,15 +1938,31 @@ class CPUGraphRunner:
                     prepared_forward_batch = self.prepare_replay(
                         forward_batch, skip=skip
                     )
-                    with forward_context(
-                        ForwardContext(attn_backend=self.model_runner.attn_backend),
-                        forward_batch=prepared_forward_batch,
-                    ):
-                        output = graphs[prepared_forward_batch.batch_size](
-                            prepared_forward_batch.input_ids,
-                            prepared_forward_batch.positions,
-                            prepared_forward_batch,
-                        )
+                    try:
+                        with (
+                            forward_context(
+                                ForwardContext(
+                                    attn_backend=self.model_runner.attn_backend
+                                ),
+                                forward_batch=prepared_forward_batch,
+                            ),
+                            self._get_skip_guard_context(prepared_forward_batch),
+                        ):
+                            output = graphs[prepared_forward_batch.batch_size](
+                                prepared_forward_batch.input_ids,
+                                prepared_forward_batch.positions,
+                                prepared_forward_batch,
+                            )
+                    except RuntimeError as e:
+                        if "skip_guard_eval_unsafe" in str(e):
+                            logger.error(
+                                "Unexpected recompilation triggered while replaying static CPU decode graph "
+                                "with skip_guard_eval_unsafe enabled (batch_size=%s). This usually indicates "
+                                "an uncompiled control-flow branch or dynamo cache invalidation during replay. "
+                                "Disable SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE to diagnose.",
+                                prepared_forward_batch.batch_size,
+                            )
+                        raise
             if forward_batch.batch_size in graphs:
                 return output
 
