@@ -82,6 +82,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
+    SYSTEM_BLOCK_LABEL,
     custom_tool_description,
     custom_tool_names,
     custom_tool_parameters,
@@ -91,6 +92,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     encode_custom_tool_input,
     encode_reasoning_state,
     label_developer_content,
+    label_instruction_content,
     namespace_function_names,
     namespace_functions,
     response_tool_name,
@@ -99,6 +101,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
+    flat_namespace_tool_name,
 )
 from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
 from sglang.srt.entrypoints.openai.serving_chat import (
@@ -485,14 +488,32 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         tool_adapter = None
         tool_adapter_cls = self._tool_adapter_cls
-        # Muse's template renders namespaces itself; for the other models, without
-        # a shell tool the Beam adapter only flattens namespace members.
+        # Muse / native-namespace renderers render namespaces themselves, and
+        # Harmony has its own tool-name wire format; for the other models,
+        # without a shell tool the Beam adapter only flattens namespace members.
         if (
             tool_adapter_cls is None
+            and not self.use_harmony
             and self.tool_call_parser != "muse"
+            and not self._renders_natively(request)
             and any(tool.type == "namespace" for tool in request.tools)
             and not any(tool.type == "shell" for tool in request.tools)
         ):
+            if any(
+                tool.type == "namespace"
+                and (
+                    tool.defer_loading is True
+                    or any(
+                        isinstance(member, dict) and member.get("defer_loading") is True
+                        for member in (tool.tools or [])
+                    )
+                )
+                for tool in request.tools
+            ):
+                return self.create_error_response(
+                    "Deferred namespace tools (defer_loading=true) are not supported by this model",
+                    param="tools",
+                )
             tool_adapter_cls = BeamToolAdapter
         if tool_adapter_cls is not None:
             try:
@@ -2125,14 +2146,23 @@ class OpenAIServingResponses(OpenAIServingChat):
             else:
                 raw = "{}"
             name = message.get("name")
-            if tool_call_parser == "muse" and message.get("namespace"):
-                name = f"{message['namespace']}.{name}"
+            if message.get("namespace"):
+                if tool_call_parser == "muse":
+                    name = f"{message['namespace']}.{name}"
+                else:
+                    name = flat_namespace_tool_name(message["namespace"], name)
             return cls._chat_tool_call_message(message, name, raw)
         if msg_type == "custom_tool_call":
             # Replay through the same single-string shim the tool was offered as.
+            name = message.get("name")
+            if message.get("namespace"):
+                if tool_call_parser == "muse":
+                    name = f"{message['namespace']}.{name}"
+                else:
+                    name = flat_namespace_tool_name(message["namespace"], name)
             return cls._chat_tool_call_message(
                 message,
-                message.get("name"),
+                name,
                 encode_custom_tool_input(message.get("input") or ""),
             )
         if msg_type in ("function_call_output", "custom_tool_call_output"):
@@ -2287,15 +2317,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                 }
             )
 
+        explicit_system_ids: set[int] = set()
         for input_item in self._response_input_history(request):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
+            raw_role = (
+                input_item.get("role")
+                if isinstance(input_item, dict)
+                else getattr(input_item, "role", None)
+            )
             normalized = self._normalize_response_message_for_chat(
                 input_item,
                 tool_call_parser=self.tool_call_parser,
                 keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
+                if raw_role == "system":
+                    explicit_system_ids.add(id(normalized))
                 messages.append(normalized)
 
         # One Responses-API assistant turn maps to multiple input items
@@ -2307,16 +2345,59 @@ class OpenAIServingResponses(OpenAIServingChat):
         if self.supports_inline_system:
             return messages
 
+        def _merge_user_contents(first: Any, second: Any) -> Any:
+            if first is None or first == "":
+                return second
+            if second is None or second == "":
+                return first
+            if isinstance(first, str) and isinstance(second, str):
+                return f"{first}\n\n{second}"
+
+            def _as_parts(c: Any) -> list:
+                if isinstance(c, list):
+                    return list(c)
+                if isinstance(c, str) and c:
+                    return [{"type": "text", "text": c}]
+                return []
+
+            return _as_parts(first) + _as_parts(second)
+
         # Most chat templates expect a single leading ``system`` message;
         # coalesce the ``instructions`` + ``developer`` entries that precede the
-        # conversation. A later one stays in place as a (labelled) user turn,
-        # so an appended instruction keeps the history prefix and its KV cache.
+        # conversation. A later one stays in place as a (labelled) user turn
+        # (keeping tool calls contiguous with their results, and merging into
+        # an adjacent user turn so strict alternation templates still render).
         system_chunks: list[str] = []
         other_msgs: list = []
+        pending_instructions: list = []
+
+        def _flush_pending_to_prev_or_new() -> None:
+            if not pending_instructions:
+                return
+            combined = pending_instructions[0]
+            for extra in pending_instructions[1:]:
+                combined = _merge_user_contents(combined, extra)
+            pending_instructions.clear()
+            if (
+                other_msgs
+                and isinstance(other_msgs[-1], dict)
+                and other_msgs[-1].get("role") == "user"
+            ):
+                prev = dict(other_msgs[-1])
+                prev["content"] = _merge_user_contents(prev.get("content"), combined)
+                other_msgs[-1] = prev
+            else:
+                other_msgs.append({"role": "user", "content": combined})
+
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
                 if other_msgs:
-                    other_msgs.append({**m, "role": "user"})
+                    content = m.get("content")
+                    if id(m) in explicit_system_ids:
+                        content = label_instruction_content(
+                            content, SYSTEM_BLOCK_LABEL
+                        )
+                    pending_instructions.append(content)
                     continue
                 content = m.get("content")
                 if isinstance(content, str):
@@ -2328,7 +2409,37 @@ class OpenAIServingResponses(OpenAIServingChat):
                             if isinstance(text, str):
                                 system_chunks.append(text)
             else:
+                if (
+                    pending_instructions
+                    and isinstance(m, dict)
+                    and m.get("role") == "tool"
+                    and other_msgs
+                    and isinstance(other_msgs[-1], dict)
+                    and (
+                        other_msgs[-1].get("role") == "tool"
+                        or (
+                            other_msgs[-1].get("role") == "assistant"
+                            and other_msgs[-1].get("tool_calls")
+                        )
+                    )
+                ):
+                    other_msgs.append(m)
+                    continue
+                if pending_instructions and isinstance(m, dict) and m.get("role") == "user":
+                    combined = pending_instructions[0]
+                    for extra in pending_instructions[1:]:
+                        combined = _merge_user_contents(combined, extra)
+                    pending_instructions.clear()
+                    other_msgs.append(
+                        {
+                            **m,
+                            "content": _merge_user_contents(combined, m.get("content")),
+                        }
+                    )
+                    continue
+                _flush_pending_to_prev_or_new()
                 other_msgs.append(m)
+        _flush_pending_to_prev_or_new()
         if system_chunks:
             return [
                 {"role": "system", "content": "\n\n".join(system_chunks)}
@@ -2749,9 +2860,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         tool_adapter=None,
     ) -> AsyncGenerator[str, None]:
         pending: list[dict] = []
+        chat_tools = self._response_tools_to_chat_tools(request)
         can_call_tools = (
-            bool(self._response_tools_to_chat_tools(request))
-            and request.effective_tool_choice() != "none"
+            self._tool_call_parsing_enabled(request, chat_tools)
+            or self._uses_required_tool_json(request, chat_tools)
         )
         async for event in self._responses_stream_generator_non_harmony(
             request,

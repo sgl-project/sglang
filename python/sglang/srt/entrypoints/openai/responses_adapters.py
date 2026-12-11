@@ -211,10 +211,11 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
 
 
 DEVELOPER_BLOCK_LABEL = "Developer instructions:"
+SYSTEM_BLOCK_LABEL = "System instructions:"
 
 
-def label_developer_content(content: Any) -> Any:
-    """Prefix a ``developer`` message's text with its tier label.
+def label_instruction_content(content: Any, label: str = DEVELOPER_BLOCK_LABEL) -> Any:
+    """Prefix a ``developer`` or late ``system`` message's text with its tier label.
 
     Chat templates recognize system/user/assistant/tool, so a developer message
     collapses to ``system``. Labelling the block keeps the tier legible instead
@@ -222,15 +223,19 @@ def label_developer_content(content: Any) -> Any:
     it as one more conversational turn and let a later user message win.
     """
     if isinstance(content, str):
-        return f"{DEVELOPER_BLOCK_LABEL}\n{content}"
+        return f"{label}\n{content}"
     if isinstance(content, list):
         for index, part in enumerate(content):
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 labelled = dict(part)
-                labelled["text"] = f"{DEVELOPER_BLOCK_LABEL}\n{part['text']}"
+                labelled["text"] = f"{label}\n{part['text']}"
                 return [*content[:index], labelled, *content[index + 1 :]]
-        return [{"type": "input_text", "text": DEVELOPER_BLOCK_LABEL}, *content]
+        return [{"type": "input_text", "text": label}, *content]
     return content
+
+
+def label_developer_content(content: Any) -> Any:
+    return label_instruction_content(content, DEVELOPER_BLOCK_LABEL)
 
 
 _REASONING_STATE_PREFIX = "sglang-reasoning-v1."

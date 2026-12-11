@@ -1422,7 +1422,66 @@ def test_inline_instruction_keeps_history_prefix(
     )
     assert after[: len(before)] == before
     assert after[len(before)]["role"] == ("system" if preserve else "user")
-    assert after[len(before)]["content"] == "Developer instructions:\nNew instruction"
+    if preserve:
+        assert after[len(before)]["content"] == "Developer instructions:\nNew instruction"
+        assert after[len(before) + 1]["content"] == "Next turn"
+    else:
+        assert [m["role"] for m in after] == ["system", "user", "assistant", "user"]
+        assert (
+            after[len(before)]["content"]
+            == "Developer instructions:\nNew instruction\n\nNext turn"
+        )
+
+
+def test_late_system_and_tool_interleaved_instruction_on_non_inline():
+    """On non-inline templates, a late explicit system update keeps a System
+    instructions label, and a developer update between a function call and its
+    output stays after the tool output so call/result remain contiguous."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    late_sys = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "system", "content": "System update"},
+                {"role": "user", "content": "Next"},
+            ],
+        )
+    )
+    assert [m["role"] for m in late_sys] == ["system", "user", "assistant", "user"]
+    assert late_sys[-1]["content"] == "System instructions:\nSystem update\n\nNext"
+
+    tool_interleaved = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable",
+            input=[
+                {"role": "user", "content": "Run"},
+                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {"role": "developer", "content": "Keep brief"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"role": "user", "content": "Done"},
+            ],
+        )
+    )
+    assert [m["role"] for m in tool_interleaved] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "user",
+    ]
+    assert tool_interleaved[-1]["content"] == "Developer instructions:\nKeep brief\n\nDone"
 
 
 @pytest.mark.parametrize("stream", [False, True])
