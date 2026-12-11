@@ -21,8 +21,8 @@ Options:
 | `--sglang-dir` | Directory that contains the `sglang` package. |
 | `--scandir` | Paths to read instead of the defaults, relative to the two trees. |
 | `--qr-quant` | Regime to ask for, any name: `FP` (default), `FP8`, `INT8`, `INT6`, `INT4`, `INT3`, ... See "Who competes at `--qr-quant`" below. The `regime` column says what each class runs. |
-| `--skip` | Class names to mark as skipped, as a full name or the class name alone. It adds to the classes skipped by default. |
-| `--no-default-skips` | Classify the classes that are skipped by default as competing. See "Skipped by default" below. |
+| `--skip` | Class names to mark as skipped, as a full name or the class name alone. |
+| `--no-default-skips` | Classify the classes in the default skip list as competing. That list is empty, so this changes nothing. |
 | `--output` | CSV file to write. Default `aiter_comms.csv` in the current directory. |
 
 The script prints the scan (the communicators of each tree, the QuickReduce regimes and the FlyDSL quantizations), then a table with one row per class, then the number of rows written.
@@ -82,15 +82,9 @@ FlyDSL's INT8 is not in this AITER pin, so `INT8` never runs on FlyDSL. `--skip`
 
 ### Skipped by default
 
-Three classes are left out of every sweep, because timing them costs time and yields nothing. `--no-default-skips` puts all three back in the competition, and `--skip` adds to them.
+No class is left out of a sweep for its name. The tuner runs on more than one architecture, so a class written for another device still competes, and one that fails to open on this machine is reported as a skip for that run. `--skip` is how a run leaves a class out by name. `--no-default-skips` changes nothing while the list is empty.
 
-| Class | Why |
-| --- | --- |
-| `CustomAllReduceV2` | Hangs the `torchrun` on most runs, so each attempt costs a whole `--run-timeout`. |
-| `HpuCommunicator` | Habana Gaudi, not a GPU this tuner runs on. |
-| `XpuCommunicator` | Intel XPU, not a GPU this tuner runs on. |
-
-`QuickAllReduceInt4` is deliberately not in this list: it still competes, which keeps AITER trees that ship no `FlyQuickAllReduce` usable.
+`QuickAllReduceInt4` competes, which keeps AITER trees that ship no `FlyQuickAllReduce` usable.
 
 Sizes are decided per size. A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
 
@@ -296,7 +290,7 @@ The worker averages nothing; `summarize_allreduce` does, and it prefers `dev_us`
 | `--warmup` | Warmup calls (eager) or replays (graph) per size, before the timed iterations. Default 20. |
 | `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph, so the launch and synchronize costs of the host pass are shared over them. Default 10. The `calls` column says which it was. |
 | `--no-device-time` | Skip the device pass. `dev_us` is then empty and the summary falls back to the host times for that whole mode. |
-| `--no-default-skips` | Time the classes that are skipped by default too. |
+| `--no-default-skips` | Time the classes in the default skip list too. The list is empty, so this changes nothing. |
 | `--timeout` | Seconds the worker may make no progress before every rank writes its stack and rank 0 prints the tails. Default 20, `0` turns it off. The worker beats a watchdog every time the ranks meet, so a dump means it is stuck, not that it is slow. The dumps go to `ALLREDUCE_TUNE_STACK_DIR`, default `/tmp/ar-tune-stacks`. |
 
 **After each round.** `gather_iterations` all-gathers every rank's frame onto rank 0, which stamps it with the time the round ended and keeps it in memory. If the gathered frame is empty, rank 0 broadcasts that and every rank leaves the loop together. `TimedBenchmark.write` runs in a `finally`, so the rounds that finished are written even when a later one raises.
