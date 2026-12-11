@@ -161,17 +161,19 @@ def _case_accept_sampling_row_split(tc):
                         block_verification=block_verification,
                     )
                     torch.manual_seed(5)
-                    ref = [x.clone() for x in dspark_accept.accept_sampling(**kw)]
+                    ref = tuple(x.clone() for x in dspark_accept.accept_sampling(**kw))
+                    ref_next = torch.rand(1, device=DEVICE)
                     # A one-rank group runs the split's own coin draws and packing.
                     one_rank = types.SimpleNamespace(
-                        world_size=1, rank_in_group=0, all_gather=lambda x, dim: x
+                        world_size=1,
+                        rank_in_group=0,
+                        all_gather_into_tensor=lambda out, x: out.copy_(x),
                     )
                     torch.manual_seed(5)
                     split = dspark_accept._accept_sampling_split(group=one_rank, **kw)
-                    for got, want in zip(split, ref):
-                        tc.assertTrue(
-                            torch.equal(got.to(torch.int64), want.to(torch.int64))
-                        )
+                    split_next = torch.rand(1, device=DEVICE)
+                    tc._eq(split, ref)
+                    tc.assertTrue(torch.equal(split_next, ref_next))
                     torch.manual_seed(5)
                     uniform_samples = torch.rand((bs, gamma), device=DEVICE)
                     uniform_samples_final = torch.rand((bs,), device=DEVICE)
@@ -194,9 +196,10 @@ def _case_accept_sampling_row_split(tc):
                                         )
                                     ]
                                 )
-                        for k in range(3):
-                            got = torch.cat([p[k] for p in parts]).to(torch.int64)
-                            tc.assertTrue(torch.equal(got, ref[k].to(torch.int64)))
+                        tc._eq(
+                            tuple(torch.cat([p[k] for p in parts]) for k in range(3)),
+                            ref,
+                        )
 
 
 def _case_accept_sampling_split_gate(tc):
@@ -206,6 +209,15 @@ def _case_accept_sampling_split_gate(tc):
     # Far above any threshold, so only the group and sampling checks can refuse.
     many = 10**12
     tc.assertFalse(gate(group=None, sampling_info=dense, num_logits=many))
+    tc.assertFalse(
+        gate(
+            group=types.SimpleNamespace(world_size=1),
+            sampling_info=dense,
+            num_logits=many,
+        )
+    )
+    with envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(0):
+        tc.assertFalse(gate(group=group, sampling_info=dense, num_logits=0))
     with envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(1000):
         # The threshold counts the batch's logits, whatever the group size.
         for world_size in (2, 8):

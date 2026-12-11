@@ -119,6 +119,59 @@ class AcceptSampling:
         )
 
 
+def _prepare_uniform_samples(
+    uniform_samples: Optional[torch.Tensor],
+    uniform_samples_final: Optional[torch.Tensor],
+    *,
+    bs: int,
+    gamma: int,
+    uniform_width: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw missing coins and normalize caller-supplied coins for stride-1 kernels."""
+    if uniform_samples is None:
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+    else:
+        if uniform_samples.ndim != 2 or uniform_samples.shape[0] != bs:
+            raise ValueError(
+                f"uniform_samples must have shape ({bs}, {gamma}) or "
+                f"({bs}, {uniform_width}), got {tuple(uniform_samples.shape)}"
+            )
+        if uniform_samples.shape[1] == gamma and uniform_width > gamma:
+            # NPU indexes uniform_samples with stride candidates.shape[1]; trailing
+            # slot is unused because candidate slot 0 is the root.
+            padded = torch.zeros(
+                (bs, uniform_width), dtype=torch.float32, device=device
+            )
+            padded[:, :gamma].copy_(
+                uniform_samples.to(device=device, dtype=torch.float32)
+            )
+            uniform_samples = padded
+        elif uniform_samples.shape[1] != uniform_width:
+            raise ValueError(
+                f"uniform_samples must have width {gamma} or {uniform_width}, "
+                f"got {tuple(uniform_samples.shape)}"
+            )
+        else:
+            uniform_samples = uniform_samples.to(
+                device=device, dtype=torch.float32
+            ).contiguous()
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    else:
+        if tuple(uniform_samples_final.shape) != (bs,):
+            raise ValueError(
+                f"uniform_samples_final must have shape ({bs},), "
+                f"got {tuple(uniform_samples_final.shape)}"
+            )
+        uniform_samples_final = uniform_samples_final.to(
+            device=device, dtype=torch.float32
+        ).contiguous()
+    return uniform_samples, uniform_samples_final
+
+
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
@@ -157,14 +210,14 @@ def _accept_sampling_core(
             draft_token_num=verify_num_draft_tokens,
             device=device,
         )
-        if uniform_samples is None:
-            uniform_samples = torch.rand(
-                (bs, gamma), dtype=torch.float32, device=device
-            )
-        if uniform_samples_final is None:
-            uniform_samples_final = torch.rand(
-                (bs,), dtype=torch.float32, device=device
-            )
+        uniform_samples, uniform_samples_final = _prepare_uniform_samples(
+            uniform_samples,
+            uniform_samples_final,
+            bs=bs,
+            gamma=gamma,
+            uniform_width=gamma,
+            device=device,
+        )
         chain_speculative_sampling_split(
             predicts=predicts,
             accept_index=accept_index,
@@ -215,12 +268,14 @@ def _accept_sampling_core(
     # The NPU implementation uses the candidate width as its row stride.  The
     # last value is intentionally unused because candidate slot 0 is the root.
     uniform_width = candidates.shape[1] if _is_npu else gamma
-    if uniform_samples is None:
-        uniform_samples = torch.rand(
-            (bs, uniform_width), dtype=torch.float32, device=device
-        )
-    if uniform_samples_final is None:
-        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    uniform_samples, uniform_samples_final = _prepare_uniform_samples(
+        uniform_samples,
+        uniform_samples_final,
+        bs=bs,
+        gamma=gamma,
+        uniform_width=uniform_width,
+        device=device,
+    )
     sampling_fn = chain_speculative_sampling_triton
     if block_verification:
         # Startup validation rejects NPU, whose sampler has no block mode.
@@ -317,7 +372,13 @@ def _split_eligible(
 ) -> bool:
     # Pre-drawn coins indicate the caller already sliced requests (e.g. rows layout);
     # never split a second time.
-    if group is None or has_predrawn_coins or _is_npu or _SPLIT_ACCEPT:
+    if (
+        group is None
+        or group.world_size <= 1
+        or has_predrawn_coins
+        or _is_npu
+        or num_logits <= 0
+    ):
         return False
     # The sparse top-k path's tie-breaking and compiled top-p rescale can round
     # differently with the batch shape; only the dense path is per-request exact.
@@ -333,7 +394,7 @@ class _RequestSlice(msgspec.Struct, frozen=True):
 
     temperatures: torch.Tensor
     top_ps: torch.Tensor
-    top_ks: torch.Tensor
+    top_ks: Optional[torch.Tensor]
     min_ps: Optional[torch.Tensor]
     sampling_seeds: Optional[torch.Tensor]
     # The batch's SamplingFacts, which every slice shares.
@@ -359,6 +420,7 @@ def _accept_sampling_rows(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     seed = sampling_info.sampling_seeds
     min_ps = sampling_info.min_ps
+    top_ks = sampling_info.top_ks
     accept_fn = accept_sampling if local_accept_fn is None else local_accept_fn
     return accept_fn(
         candidates=candidates[start:end].contiguous(),
@@ -369,7 +431,7 @@ def _accept_sampling_rows(
         sampling_info=_RequestSlice(
             temperatures=sampling_info.temperatures[start:end],
             top_ps=sampling_info.top_ps[start:end],
-            top_ks=sampling_info.top_ks[start:end],
+            top_ks=None if top_ks is None else top_ks[start:end],
             min_ps=None if min_ps is None else min_ps[start:end],
             sampling_seeds=None if seed is None else seed[start:end],
             facts=sampling_info.facts,
@@ -432,13 +494,19 @@ def _accept_sampling_split(
         local[: end - start, 0] = correct_len.to(torch.int64)
         local[: end - start, 1] = bonus
         local[: end - start, 2] = cap_trim_lens.to(torch.int64)
-    gathered = group.all_gather(local, dim=0)[:bs]
+    # Pre-allocated plain buffer + all_gather_into_tensor avoids symmetric-memory
+    # pool allocations on attn_tp_group, which can diverge across DP replicas.
+    gathered = torch.empty(
+        (chunk * group.world_size, 3), dtype=torch.int64, device=device
+    )
+    group.all_gather_into_tensor(gathered, local)
+    gathered = gathered[:bs]
     # One fresh contiguous allocation per field, as the unsplit path returns:
     # callers broadcast them (NCCL rejects strided views), some overwriting in place.
     return (
-        gathered[:, 0].to(torch.int32),
+        gathered[:, 0].to(torch.int32, memory_format=torch.contiguous_format),
         gathered[:, 1].clone(memory_format=torch.contiguous_format),
-        gathered[:, 2].to(torch.int32),
+        gathered[:, 2].to(torch.int32, memory_format=torch.contiguous_format),
     )
 
 

@@ -43,10 +43,8 @@ class _Group:
         self.world_size = dist.get_world_size()
         self.rank_in_group = dist.get_rank()
 
-    def all_gather(self, input_, dim=0):
-        out = input_.new_empty((input_.shape[0] * self.world_size,) + input_.shape[1:])
-        dist.all_gather_into_tensor(out, input_)
-        return out
+    def all_gather_into_tensor(self, output_, input_):
+        dist.all_gather_into_tensor(output_, input_)
 
 
 def _time_ms(fn, *, iters, warmup, l2_flush):

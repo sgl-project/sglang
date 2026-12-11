@@ -136,6 +136,7 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
+    _split_accept_group = None
 
     def __init__(
         self,

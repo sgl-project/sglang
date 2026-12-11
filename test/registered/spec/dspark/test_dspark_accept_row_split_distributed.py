@@ -31,10 +31,8 @@ class _NcclGroup:
         self.rank_in_group = rank
         self._group = group
 
-    def all_gather(self, input_, dim=0):
-        out = input_.new_empty((input_.shape[0] * WORLD_SIZE,) + input_.shape[1:])
-        dist.all_gather_into_tensor(out, input_, group=self._group)
-        return out
+    def all_gather_into_tensor(self, output_, input_):
+        dist.all_gather_into_tensor(output_, input_, group=self._group)
 
 
 def _inputs(device, bs, t):
@@ -97,29 +95,36 @@ def _run_rank(rank, rendezvous):
         reset_context()
         device = torch.device("cuda", rank)
         group = _NcclGroup(rank, nccl_group)
-        # bs=5 leaves rank 1 a shorter slice than rank 0.
-        kw = _inputs(device, bs=5, t=6)
-        # tp_size > 1 selects the deterministic top-p renorm, as on the split ranks.
-        # A batch this small falls below the default threshold; split it anyway.
-        with (
-            get_context().override_server_args(tp_size=WORLD_SIZE),
-            envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(0),
-        ):
-            assert dspark_accept._split_eligible(
-                group=group,
-                sampling_info=kw["sampling_info"],
-                num_logits=kw["target_logits"].numel(),
-            )
-            torch.manual_seed(5)
-            ref = [x.clone() for x in dspark_accept.accept_sampling(**kw)]
-            torch.manual_seed(5)
-            split = dspark_accept.AcceptSampling.execute(split_group=group, **kw)
-        for got, want in zip(split, ref):
-            assert got.dtype == want.dtype
-            assert torch.equal(got, want)
-            # The TP-sync step: GroupCoordinator.broadcast falls back to this outside graphs.
-            dist.broadcast(got, src=0, group=nccl_group)
-        torch.cuda.synchronize()
+        # bs=5 leaves rank 1 a shorter slice; bs=1 exercises an empty trailing rank.
+        for bs in (5, 1):
+            kw = _inputs(device, bs=bs, t=6)
+            # tp_size > 1 selects the deterministic top-p renorm, as on the split ranks.
+            # A batch this small falls below the default threshold; split it anyway.
+            with (
+                get_context().override_server_args(tp_size=WORLD_SIZE),
+                envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.override(0),
+            ):
+                assert dspark_accept._split_eligible(
+                    group=group,
+                    sampling_info=kw["sampling_info"],
+                    num_logits=kw["target_logits"].numel(),
+                )
+                torch.manual_seed(5)
+                ref = [x.clone() for x in dspark_accept.accept_sampling(**kw)]
+                ref_next = torch.rand(1, device=device)
+                torch.manual_seed(5)
+                split = dspark_accept.AcceptSampling.execute(split_group=group, **kw)
+                split_next = torch.rand(1, device=device)
+            # Run collectives before assertions so a mismatch never deadlocks peers.
+            for got in split:
+                # The TP-sync step: GroupCoordinator.broadcast falls back to this outside graphs.
+                dist.broadcast(got, src=0, group=nccl_group)
+            torch.cuda.synchronize()
+            assert torch.equal(split_next, ref_next)
+            for got, want in zip(split, ref):
+                assert got.dtype == want.dtype
+                assert got.is_contiguous()
+                assert torch.equal(got, want)
     finally:
         reset_context()
         dist.destroy_process_group(nccl_group)
