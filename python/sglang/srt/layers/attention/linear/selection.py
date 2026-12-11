@@ -22,6 +22,16 @@ from sglang.srt.utils.log_utils import rank0_log
 GDN_ATTN_BACKEND_CLASS = "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend"
 
 
+class GdnPrefillGraphCapture(msgspec.Struct, frozen=True, kw_only=True):
+    """The breakable prefill CUDA graph a launch captures the GDN extend in."""
+
+    # Token buckets, after the runner's TP/CP alignment.
+    buckets: tuple[int, ...]
+    # The most tokens the runner puts in one captured request; None means the
+    # model's whole context.
+    max_context_size: Optional[int]
+
+
 class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
     """The launch configuration the kernel choice reads."""
 
@@ -34,6 +44,10 @@ class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
     dynamic_chunking: bool
     two_batch_overlap: bool
     full_prefill_cuda_graph: bool
+    # Set when the launch captures the GDN extend inside a breakable prefill
+    # CUDA graph; the SM90 prefill default reads it. See
+    # ``_gdn_prefill_graph_capture``.
+    gdn_prefill_graph_capture: Optional[GdnPrefillGraphCapture] = None
 
     @classmethod
     def from_published(cls) -> LinearAttnLaunch:
@@ -58,6 +72,9 @@ class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
             full_prefill_cuda_graph=(
                 graph_config is not None
                 and graph_config.prefill.backend == CudaGraphBackend.FULL
+            ),
+            gdn_prefill_graph_capture=_gdn_prefill_graph_capture(
+                execution=execution, graph_config=graph_config
             ),
         )
 
@@ -84,6 +101,10 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     linear_key_head_dim: Optional[int] = None
     linear_value_head_dim: Optional[int] = None
     state_dtype: Optional[torch.dtype] = None
+    # GDN only, read by the SM90 prefill default below: the config's chunk size
+    # and the model's context length.
+    mamba_chunk_size: Optional[int] = None
+    context_len: Optional[int] = None
     # KDA only: the safe-gate lower bound, None when the gate is unbounded.
     kda_gate_lower_bound: Optional[float] = None
 
@@ -290,8 +311,126 @@ def _gdn_prefill_default(
     if not platform.flashinfer_gdn_prefill_available():
         return None
 
+    if sm_major == 9 and _captures_gdn_extend(launch=launch, model=model):
+        # The capture was benchmarked on SM90 only.
+        rank0_log("Using Triton GDN prefill for breakable CUDA graph capture.")
+        return None
     rank0_log(f"Defaulting SM{sm_major}0 GDN prefill backend to FlashInfer.")
     return "flashinfer"
+
+
+def _gdn_prefill_graph_capture(
+    execution, graph_config
+) -> Optional[GdnPrefillGraphCapture]:
+    """Whether the launch captures the GDN extend inside a breakable prefill
+    CUDA graph, read from the published configuration alone.
+
+    These are the conditions ``capture_prefill_graph`` and
+    ``GDNAttnBackend.supports_prefill_graph_extend`` test against the launch
+    configuration. The request-pool size is known only once the pools are
+    built, so it is left to ``_gdn_prefill_default``.
+    """
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get():
+        return None
+    from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
+    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+        get_prefill_num_tokens_to_capture,
+    )
+    from sglang.srt.runtime_context import (
+        get_lora,
+        get_memory,
+        get_parallel,
+        get_spec,
+    )
+
+    # What GDNAttnBackend.supports_prefill_graph_extend() reads from the launch.
+    # MIS keeps the GDN layers breaking out of the graph, and it requires a
+    # Triton prefill: selecting Triton for a capture that never happens would
+    # hide validate_gdn_mis_backend's error and start the server on an eager
+    # Triton extend instead.
+    if execution.features.enable_mis:
+        return None
+    # A draft runs its GDN extend eagerly, and a Triton target beside a
+    # FlashInfer draft is not a covered combination.
+    if get_spec().speculative_algorithm is not None:
+        return None
+    # The page-major pool hands the backend strided state views.
+    if get_memory().enable_page_major_kv_layout:
+        return None
+
+    # What capture_prefill_graph() reads: a breakable prefill CUDA graph
+    # with buckets to capture. The graph settings are unset in configs
+    # published without CUDA graph resolution.
+    if graph_config is None:
+        return None
+    prefill = graph_config.prefill
+    if prefill.backend != CudaGraphBackend.BREAKABLE or not prefill.bs:
+        return None
+    # a LoRA configuration it can capture,
+    if get_lora().enable_lora:
+        from sglang.srt.lora.backend.lora_registry import get_backend_from_name
+
+        lora_backend = get_backend_from_name(get_lora().lora_backend)
+        if get_parallel().attn_dp_enabled or not (
+            lora_backend.supports_prefill_cuda_graph
+        ):
+            return None
+    # and no pipeline parallelism with prefill CP, which it keeps on the graph
+    # only for the configurations that support it.
+    parallel = get_parallel()
+    if parallel.enable_prefill_cp and parallel.pp_size > 1:
+        return None
+    return GdnPrefillGraphCapture(
+        buckets=tuple(get_prefill_num_tokens_to_capture(prefill.bs)),
+        max_context_size=prefill.max_context_size,
+    )
+
+
+def _captures_gdn_extend(
+    *, launch: LinearAttnLaunch, model: LinearAttnModelFacts
+) -> bool:
+    """Whether every prefill CUDA graph bucket of this launch captures this
+    model's GDN extend, whatever the request-pool size turns out to be.
+
+    FlashInfer's extend runs eagerly in the breaks of a breakable prefill CUDA
+    graph; Triton's is captured and replays without host work. Uncaptured,
+    Triton's extend is the slower of the two, so it is the default only where
+    the capture is certain.
+    """
+    capture = launch.gdn_prefill_graph_capture
+    if capture is None:
+        return False
+    # The capture's state-track rows assume the delta-rule chunk size. The
+    # constant is absent where the CPU engine does not import the kernel.
+    if model.mamba_chunk_size != _fla_chunk_size():
+        return False
+    context_len = model.context_len
+    if not context_len:
+        return False
+    # The runner captures a bucket as ceil(bucket / context) synthetic requests
+    # while the GDN tables of a bucket hold min(bucket, request-pool size, env
+    # cap) rows. A bucket is one request in every pool when it has at most as
+    # many tokens as the runner puts in one request; a larger bucket's capture
+    # depends on the request-pool size, which no launch fact gives.
+    context = min(capture.max_context_size or context_len, context_len)
+    if any(bucket > context for bucket in capture.buckets):
+        return False
+    from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+        buckets_keep_chunk_o_block_size,
+    )
+
+    # The graph replays a bucket for every smaller token count, so a bucket
+    # must not change the chunk_fwd_o block size the eager break would pick.
+    return buckets_keep_chunk_o_block_size(list(capture.buckets))
+
+
+def _fla_chunk_size() -> Optional[int]:
+    # Imported lazily: the backend module loads the GDN kernels.
+    from sglang.srt.layers.attention.linear import gdn_backend
+
+    return getattr(gdn_backend, "FLA_CHUNK_SIZE", None)
 
 
 def _kda_prefill_default(
@@ -348,6 +487,11 @@ def linear_attn_model_facts(
             linear_key_head_dim=getattr(gdn, "linear_key_head_dim", None),
             linear_value_head_dim=getattr(gdn, "linear_value_head_dim", None),
             state_dtype=state_dtype_of(),
+            # Read as GDNAttnBackend reads them.
+            mamba_chunk_size=getattr(
+                model_config.hf_text_config, "mamba_chunk_size", 64
+            ),
+            context_len=getattr(model_config, "context_len", None),
         )
     if (kda := hybrid_kda_config(model_config)) is not None:
         return LinearAttnModelFacts(
