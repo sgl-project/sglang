@@ -2993,6 +2993,39 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertEqual(order, expected_order)
                     self.assertEqual(arguments, expected_args)
 
+    def test_inkling_falls_back_to_chat_template_without_tml(self):
+        """A torch build that cannot bind tml-renderers serves the checkpoint's Jinja
+        chat template instead of failing startup."""
+        import sglang.srt.entrypoints.openai.chat_encoding as chat_encoding
+
+        hf_config = Mock()
+        hf_config.architectures = ["Inkling2ForConditionalGeneration"]
+        tokenizer = Mock(chat_template="{{ messages }}")
+
+        with patch.object(
+            chat_encoding, "_tml_renderers_available", return_value=False
+        ):
+            self.assertIsNone(
+                chat_encoding.resolve_chat_encoding_spec(
+                    hf_config=hf_config, tokenizer=tokenizer
+                )
+            )
+            # Without a Jinja template there is nothing to fall back to.
+            self.assertEqual(
+                chat_encoding.resolve_chat_encoding_spec(
+                    hf_config=hf_config, tokenizer=Mock(chat_template=None)
+                ),
+                "inkling2",
+            )
+
+        with patch.object(chat_encoding, "_tml_renderers_available", return_value=True):
+            self.assertEqual(
+                chat_encoding.resolve_chat_encoding_spec(
+                    hf_config=hf_config, tokenizer=tokenizer
+                ),
+                "inkling2",
+            )
+
     def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
         from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
