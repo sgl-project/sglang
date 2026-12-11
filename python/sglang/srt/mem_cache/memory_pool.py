@@ -3883,7 +3883,11 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
             dtype=torch.uint64,
             device=self.device,
         )
-        self.data_ptrs = torch.cat([self.k_data_ptrs, self.v_data_ptrs], dim=0)
+        self.data_ptrs = torch.tensor(
+            [buffer.data_ptr() for buffer in self.k_buffer + self.v_buffer],
+            dtype=torch.uint64,
+            device=self.device,
+        )
         self.data_strides = torch.tensor(
             [x.stride(0) * x.dtype.itemsize for x in self.k_buffer + self.v_buffer],
             device=self.device,
@@ -4285,7 +4289,11 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
             dtype=torch.uint64,
             device=self.device,
         )
-        self.data_ptrs = torch.cat([self.k_data_ptrs, self.v_data_ptrs], dim=0)
+        self.data_ptrs = torch.tensor(
+            [buffer.data_ptr() for buffer in self.k_buffer + self.v_buffer],
+            dtype=torch.uint64,
+            device=self.device,
+        )
         self.data_strides = torch.tensor(
             [x.stride(0) * x.dtype.itemsize for x in self.k_buffer + self.v_buffer],
             device=self.device,
