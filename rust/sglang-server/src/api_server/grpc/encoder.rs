@@ -24,7 +24,6 @@ use tonic::{Code, Request, Response, Status};
 use crate::utils::sock::bind_tcp_listener;
 
 const MIB: usize = 1024 * 1024;
-const MAX_STREAMS_PER_CONNECTION: u32 = 128;
 const HANDOFF_BUDGET_EXHAUSTED: &str = "encoder handoff budget exhausted";
 
 #[pyclass]
@@ -156,10 +155,20 @@ pub(crate) struct EncoderGrpcListener {
 #[pymethods]
 impl EncoderGrpcListener {
     #[new]
-    fn new(address: &str, submit: Py<PyAny>, pending_mib: u32) -> PyResult<Self> {
+    fn new(
+        address: &str,
+        submit: Py<PyAny>,
+        pending_mib: u32,
+        max_concurrent_streams: u32,
+    ) -> PyResult<Self> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&(pending_mib as usize)) {
             return Err(PyValueError::new_err(
                 "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB must be a positive encoder handoff budget",
+            ));
+        }
+        if max_concurrent_streams == 0 {
+            return Err(PyValueError::new_err(
+                "SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS must be positive",
             ));
         }
         let mut listener = Err(io::Error::new(
@@ -211,7 +220,8 @@ impl EncoderGrpcListener {
                     .max_decoding_message_size(limit)
                     .max_encoding_message_size(limit);
                     let service = InterceptedService::new(service, move |request: Request<()>| {
-                        // Avoid reading or decoding the body when every unit is in use.
+                        // The charge is unknown at this point. A free unit can
+                        // still admit a small part even if a larger one failed.
                         if pending.available_permits() == 0 {
                             return Err(Status::resource_exhausted(HANDOFF_BUDGET_EXHAUSTED));
                         }
@@ -233,7 +243,7 @@ impl EncoderGrpcListener {
                         let _ = closed_tx.send(());
                     };
                     if let Err(error) = tonic::transport::Server::builder()
-                        .max_concurrent_streams(Some(MAX_STREAMS_PER_CONNECTION))
+                        .max_concurrent_streams(Some(max_concurrent_streams))
                         .add_service(service)
                         .serve_with_incoming_shutdown(incoming, async {
                             let _ = closed_rx.await;

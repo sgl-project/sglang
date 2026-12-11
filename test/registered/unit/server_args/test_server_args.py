@@ -5133,16 +5133,18 @@ class TestGrpcServerArgs(CustomTestCase):
                     self._args(allowed_local_media_paths="/media")
                 )
 
-    def test_encoder_native_grpc_requires_valid_handoff_budget(self):
-        for invalid in (0, 2**32):
-            with (
-                self.subTest(budget=invalid),
-                envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB.override(invalid),
-                self.assertRaisesRegex(
-                    ValueError, "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB"
-                ),
-            ):
-                handle_grpc_args(self._args(encoder_only=True, grpc_port=50051))
+    def test_encoder_native_grpc_requires_valid_limits(self):
+        for setting in (
+            "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB",
+            "SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS",
+        ):
+            for invalid in (0, 2**32):
+                with (
+                    self.subTest(setting=setting, value=invalid),
+                    getattr(envs, setting).override(invalid),
+                    self.assertRaisesRegex(ValueError, setting),
+                ):
+                    handle_grpc_args(self._args(encoder_only=True, grpc_port=50051))
 
     def test_env_grpc_port_enables_native(self):
         sa = self._args(port=30000)

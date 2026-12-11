@@ -320,10 +320,12 @@ def handle_grpc_args(server_args: Any):
                     "--encoder-only with --grpc-port serves native gRPC alongside HTTP; "
                     "--grpc-mode and managed --sidecar are unsupported in this mode."
                 )
-            if not 1 <= envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB.get() < 2**32:
-                raise ValueError(
-                    "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB must be between 1 and 4294967295."
-                )
+            for setting in (
+                "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB",
+                "SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS",
+            ):
+                if not 1 <= getattr(envs, setting).get() < 2**32:
+                    raise ValueError(f"{setting} must be between 1 and 4294967295.")
             return
         if cfg.api_key or cfg.admin_api_key:
             raise ValueError(

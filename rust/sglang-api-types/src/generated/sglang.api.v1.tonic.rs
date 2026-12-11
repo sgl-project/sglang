@@ -5189,8 +5189,8 @@ pub mod encoder_service_client {
         /// Encode one modality on the addressed replica. With zmq_to_scheduler the
         /// send can wait for Prefill to register. Submit the matching Generate
         /// concurrently. The reply carries no tensors. RESOURCE_EXHAUSTED means
-        /// the encoder handoff budget is temporarily full. A decoded part larger
-        /// than the entire budget returns INVALID_ARGUMENT.
+        /// the encoder handoff budget has insufficient capacity for this part.
+        /// A decoded part larger than the entire budget returns INVALID_ARGUMENT.
         pub async fn encode(
             &mut self,
             request: impl tonic::IntoRequest<super::EncodeRequest>,
@@ -5223,8 +5223,8 @@ pub mod encoder_service_server {
         /// Encode one modality on the addressed replica. With zmq_to_scheduler the
         /// send can wait for Prefill to register. Submit the matching Generate
         /// concurrently. The reply carries no tensors. RESOURCE_EXHAUSTED means
-        /// the encoder handoff budget is temporarily full. A decoded part larger
-        /// than the entire budget returns INVALID_ARGUMENT.
+        /// the encoder handoff budget has insufficient capacity for this part.
+        /// A decoded part larger than the entire budget returns INVALID_ARGUMENT.
         async fn encode(
             &self,
             request: tonic::Request<super::EncodeRequest>,

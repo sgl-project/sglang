@@ -1,12 +1,16 @@
 """CPU wire test. Requires the native _server extension, grpcio and grpcio-tools."""
 
 import asyncio
+import signal
+import struct
+import sys
 import tempfile
 import threading
 import unittest
 from contextlib import AsyncExitStack, suppress
 from importlib.resources import files
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import patch
 
 import grpc
@@ -18,6 +22,7 @@ from sglang.srt.disaggregation.encoder.native_grpc import (
     load_encoder_grpc_listener,
     serve_encoder_grpc,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -235,7 +240,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         await call
         self.assertEqual([part["req_id"] for part in self.calls], ["r_local_part_0"])
 
-    async def test_shutdown_finishes_when_client_disconnects_during_drain(self):
+    async def test_shutdown_finishes_after_abrupt_client_disconnect(self):
         loop = asyncio.get_running_loop()
         received = asyncio.Event()
         closed = loop.create_future()
@@ -246,7 +251,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             if len(pending_completions) == 100:
                 loop.call_soon_threadsafe(received.set)
 
-        listener = self.listener_cls("127.0.0.1:0", hold_parts, 256)
+        listener = self.listener_cls("127.0.0.1:0", hold_parts, 256, 200)
         port = listener.port
 
         def close_listener():
@@ -260,20 +265,68 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         # The failure case is a native thread join that cannot be canceled.
         # Keep the regression bounded even when that join never returns.
         closer = threading.Thread(target=close_listener, daemon=True)
+        client_code = dedent("""\
+            import asyncio
+            import sys
+
+            import grpc
+
+            async def run():
+                async with grpc.aio.insecure_channel(sys.argv[1]) as channel:
+                    rpc = channel.unary_unary("/sglang.api.v1.EncoderService/Encode")
+                    await asyncio.gather(*(rpc(bytes.fromhex(arg), timeout=20)
+                                           for arg in sys.argv[2:]))
+
+            asyncio.run(run())
+            """)
+        client = None
         try:
-            async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
-                rpc = self._rpc(channel)
-                calls = [rpc(self._image(rid=f"r{i}"), timeout=12) for i in range(100)]
-                await asyncio.wait_for(received.wait(), 3)
-                closer.start()
-                await self._wait_for_port_to_close(port)
-                self.assertFalse(closed.done())
-                self.assertTrue(all(not call.done() for call in calls))
-                # Closing the channel cancels all 100 streams during the drain.
+            requests = [
+                self._image(rid=f"r{i}").SerializeToString().hex() for i in range(100)
+            ]
+            client = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", client_code, f"127.0.0.1:{port}", *requests
+            )
+            await asyncio.wait_for(received.wait(), 5)
+            closer.start()
+            await self._wait_for_port_to_close(port)
+            self.assertFalse(closed.done())
+            self.assertIsNone(client.returncode)
+            # Tear down the connection with all streams still open. A graceful
+            # client close can send per-stream resets before closing its socket.
+            client.kill()
+            self.assertEqual(await asyncio.wait_for(client.wait(), 3), -signal.SIGKILL)
         finally:
+            if client is not None and client.returncode is None:
+                client.kill()
+                await asyncio.wait_for(client.wait(), 3)
             if closer.ident is None:
                 closer.start()
             await asyncio.wait_for(asyncio.shield(closed), 5)
+
+    async def test_stream_limit_is_advertised_to_clients(self):
+        with envs.SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS.override(7):
+            async with serve_encoder_grpc(
+                "127.0.0.1:0", http_server._encode_part, self.listener_cls
+            ) as port:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    async with asyncio.timeout(3):
+                        # The connection preface consists of the magic string
+                        # followed by the client's empty SETTINGS frame.
+                        writer.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                        writer.write(b"\0\0\0\x04\0\0\0\0\0")
+                        await writer.drain()
+                        header = await reader.readexactly(9)
+                        self.assertEqual(header[3], 0x04)  # SETTINGS
+                        length = int.from_bytes(header[:3], "big")
+                        settings = dict(
+                            struct.iter_unpack("!HI", await reader.readexactly(length))
+                        )
+                        self.assertEqual(settings[0x03], 7)  # MAX_CONCURRENT_STREAMS
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
 
     async def test_pending_python_submission_does_not_block_rust_reactor(self):
         """A blocked submission cannot delay validation on another connection."""
@@ -287,7 +340,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 for _, completion in batch:
                     completion.finish(200, "")
 
-        listener = self.listener_cls("127.0.0.1:0", submit, 256)
+        listener = self.listener_cls("127.0.0.1:0", submit, 256, 200)
         try:
             target = f"127.0.0.1:{listener.port}"
             async with (
@@ -323,7 +376,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             for _, completion in batch:
                 completion.finish(200, "")
 
-        listener = self.listener_cls("127.0.0.1:0", submit, 66)
+        listener = self.listener_cls("127.0.0.1:0", submit, 66, 200)
         try:
             target = f"127.0.0.1:{listener.port}"
             async with (
@@ -380,7 +433,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
 
     async def test_part_larger_than_the_entire_budget_is_invalid(self):
         submissions = []
-        listener = self.listener_cls("127.0.0.1:0", submissions.extend, 1)
+        listener = self.listener_cls("127.0.0.1:0", submissions.extend, 1, 200)
         try:
             async with grpc.aio.insecure_channel(
                 f"127.0.0.1:{listener.port}"
@@ -395,6 +448,47 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 self.assertIn("1 MiB handoff budget", oversized.exception.details())
             self.assertEqual(submissions, [])
         finally:
+            await asyncio.to_thread(listener.close)
+
+    async def test_partial_handoff_budget_can_admit_a_smaller_part(self):
+        loop = asyncio.get_running_loop()
+        submitted = asyncio.Event()
+        held = []
+
+        def submit(batch):
+            for part, completion in batch:
+                if part.rid == "large":
+                    held.append((part, completion))
+                    loop.call_soon_threadsafe(submitted.set)
+                else:
+                    completion.finish(200, "")
+
+        listener = self.listener_cls("127.0.0.1:0", submit, 4, 200)
+        try:
+            async with grpc.aio.insecure_channel(
+                f"127.0.0.1:{listener.port}"
+            ) as channel:
+                rpc = self._rpc(channel)
+                sources = ("A" * (2 * 1024 * 1024),)
+                active = rpc(self._image(sources, rid="large"), timeout=8)
+                await asyncio.wait_for(submitted.wait(), 3)
+
+                # A large part uses three units. The last unit cannot fit
+                # another large part, but can still admit a small one.
+                with self.assertRaises(grpc.aio.AioRpcError) as exhausted:
+                    await rpc(self._image(sources, rid="another-large"), timeout=3)
+                self.assertEqual(
+                    exhausted.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED
+                )
+                raw_rpc = channel.unary_unary("/sglang.api.v1.EncoderService/Encode")
+                with self.assertRaises(grpc.aio.AioRpcError) as malformed:
+                    await raw_rpc(b"\xff", timeout=3)
+                self.assertEqual(malformed.exception.code(), grpc.StatusCode.INTERNAL)
+                await rpc(self._image(rid="small"), timeout=3)
+                held.pop()[1].finish(200, "")
+                await active
+        finally:
+            held.clear()
             await asyncio.to_thread(listener.close)
 
 
