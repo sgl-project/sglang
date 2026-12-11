@@ -148,7 +148,7 @@ class TpPeerPartials:
         # written by the peer: calls whose partial it has finished
         self.flag = None
         self.peer_flag = None
-        # dtype -> (mine, theirs) on NVLink, or (mine, recv, peer_recv) on PCIe
+        # dtype -> (mine, theirs) on NVLink/pull, or (mine, recv, peer_recv) on PCIe push
         self.buffers = {}
         self.calls = 0
         self.failed = False
@@ -161,6 +161,7 @@ class TpPeerPartials:
         import ctypes
 
         from sglang.multimodal_gen.runtime.platforms.cuda import (
+            NonNvmlCudaPlatform,
             device_id_to_physical_device_id,
         )
 
@@ -200,9 +201,18 @@ class TpPeerPartials:
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
         self.group = group
-        physical_devices = sorted(device_id_to_physical_device_id(d) for d in devices)
-        if not current_platform.is_full_nvlink(physical_devices):
-            self.copy_stream = torch.cuda.Stream()
+        if not isinstance(current_platform, NonNvmlCudaPlatform):
+            try:
+                physical_devices = sorted(
+                    device_id_to_physical_device_id(d) for d in devices
+                )
+                if not current_platform.is_full_nvlink(physical_devices):
+                    self.copy_stream = torch.cuda.Stream()
+            except Exception as e:
+                logger.info(
+                    "TP peer partials topology lookup unavailable (%s); keeping pull mode",
+                    e,
+                )
         self.inited = True
 
     def ready(self, tp_group) -> bool:
