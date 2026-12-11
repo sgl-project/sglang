@@ -699,5 +699,166 @@ def test_grouped_conv_supports_runtime_block_sizes():
         torch.testing.assert_close(actual, expected)
 
 
+def test_candidate_lm_head_dtype_validation(monkeypatch):
+    from sglang.srt.models.dflash import _get_candidate_lm_head_dtype
+
+    for val, expected in [("", ""), ("bf16", "bf16"), ("FP8", "fp8"), (" fp8 ", "fp8")]:
+        monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", val)
+        assert _get_candidate_lm_head_dtype() == expected
+
+    monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", "int4")
+    with pytest.raises(ValueError, match="SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE"):
+        _get_candidate_lm_head_dtype()
+
+
+def test_fp8_candidate_head_cache_invalidation_and_slicing():
+    from sglang.srt.models.dflash import _get_fp8_candidate_head_cache
+
+    torch.manual_seed(0)
+    lm_head = torch.nn.Linear(32, 48, bias=False, dtype=torch.bfloat16)
+
+    c1 = _get_fp8_candidate_head_cache(lm_head, num_org=32)
+    assert c1.weight_fp8_t.shape == (32, 32)
+    assert c1.weight_fp8_t.dtype == torch.float8_e4m3fn
+    assert c1.weight_scale_t.shape == (1, 32)
+    assert c1.weight_scale_t.dtype == torch.float32
+
+    # Repeated lookup hits the cache object without requantizing.
+    c2 = _get_fp8_candidate_head_cache(lm_head, num_org=32)
+    assert c2 is c1
+
+    # Different org_vocab slice rebuilds the cache.
+    c3 = _get_fp8_candidate_head_cache(lm_head, num_org=48)
+    assert c3 is not c1
+    assert c3.weight_fp8_t.shape == (32, 48)
+
+    # In-place weight update (e.g. RL weight reload) invalidates via _version.
+    with torch.no_grad():
+        lm_head.weight.mul_(2.0)
+    c4 = _get_fp8_candidate_head_cache(lm_head, num_org=48)
+    assert c4 is not c3
+    assert c4.weight_version != c3.weight_version
+
+    # Parameter replacement invalidates via data_ptr.
+    lm_head.weight = torch.nn.Parameter(lm_head.weight.detach().clone())
+    c5 = _get_fp8_candidate_head_cache(lm_head, num_org=48)
+    assert c5 is not c4
+    assert c5.weight_ptr != c4.weight_ptr
+
+
+def test_project_candidate_logits_fp8_dispatch_and_fallback(monkeypatch):
+    from sglang.srt.models import dflash as dflash_mod
+
+    lm_head = torch.nn.Linear(32, 40, bias=False, dtype=torch.bfloat16)
+    hidden = torch.randn(4, 32, dtype=torch.bfloat16)
+    expected = torch.matmul(hidden, lm_head.weight[:32].T)
+
+    # Enabled on CPU: real FP8 helper declines and falls back cleanly to dense.
+    monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", "fp8")
+    out_cpu_fallback = dflash_mod._project_candidate_logits(
+        hidden, lm_head, num_org=32, use_quant_head=False
+    )
+    torch.testing.assert_close(out_cpu_fallback, expected)
+
+    # Disabled ("", "bf16"): dense path, FP8 helper never invoked.
+    for val in ("", "bf16"):
+        monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", val)
+        called = []
+        monkeypatch.setattr(
+            dflash_mod,
+            "_fp8_project_candidate_logits",
+            lambda h, head, *, num_org: called.append(num_org) or None,
+        )
+        out = dflash_mod._project_candidate_logits(
+            hidden, lm_head, num_org=32, use_quant_head=False
+        )
+        assert called == []
+        torch.testing.assert_close(out, expected)
+
+    # Enabled and FP8 helper returns logits: uses FP8 result directly.
+    monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", "fp8")
+    called = []
+    sentinel = torch.full((4, 32), 7.0, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        dflash_mod,
+        "_fp8_project_candidate_logits",
+        lambda h, head, *, num_org: called.append(num_org) or sentinel,
+    )
+    out_fp8 = dflash_mod._project_candidate_logits(
+        hidden, lm_head, num_org=32, use_quant_head=False
+    )
+    assert called == [32]
+    assert out_fp8 is sentinel
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_fp8_candidate_lm_head_cuda_parity_and_graph_replay(monkeypatch):
+    """On CUDA, FP8 candidate lm_head matches BF16 logits and replays in a graph."""
+    from sglang.srt.models import dflash as dflash_mod
+
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("FP8 scaled_mm requires SM90+")
+
+    torch.manual_seed(0)
+    lm_head = torch.nn.Linear(256, 512, bias=False, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(14, 256, dtype=torch.bfloat16, device="cuda")
+
+    monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", "")
+    ref = dflash_mod._project_candidate_logits(
+        hidden, lm_head, num_org=480, use_quant_head=False
+    )
+    unaligned_ref = dflash_mod._project_candidate_logits(
+        hidden, lm_head, num_org=470, use_quant_head=False
+    )
+
+    monkeypatch.setenv("SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE", "fp8")
+    out = dflash_mod._project_candidate_logits(
+        hidden, lm_head, num_org=480, use_quant_head=False
+    )
+    assert out.shape == ref.shape and out.dtype == torch.bfloat16
+    cos = torch.nn.functional.cosine_similarity(
+        ref.float().flatten(), out.float().flatten(), dim=0
+    )
+    assert cos.item() > 0.995
+    # Top-1 of BF16 must stay inside FP8 top-16 candidates.
+    ref_top1 = ref.argmax(dim=-1, keepdim=True)
+    fp8_top16 = out.topk(16, dim=-1).indices
+    assert (fp8_top16 == ref_top1).any(dim=-1).all()
+
+    # Non-16-aligned vocab width falls back cleanly to exact dense projection.
+    unaligned_out = dflash_mod._project_candidate_logits(
+        hidden, lm_head, num_org=470, use_quant_head=False
+    )
+    torch.testing.assert_close(unaligned_out, unaligned_ref)
+
+    # CUDA Graph capture & replay must read updated hidden values without error.
+    h_buf = hidden.clone()
+    out_buf = torch.empty_like(out)
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        for _ in range(3):
+            out_buf.copy_(
+                dflash_mod._project_candidate_logits(
+                    h_buf, lm_head, num_org=480, use_quant_head=False
+                )
+            )
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf.copy_(
+            dflash_mod._project_candidate_logits(
+                h_buf, lm_head, num_org=480, use_quant_head=False
+            )
+        )
+    h_buf.neg_()
+    graph.replay()
+    torch.cuda.synchronize()
+    cos_neg = torch.nn.functional.cosine_similarity(
+        (-ref).float().flatten(), out_buf.float().flatten(), dim=0
+    )
+    assert cos_neg.item() > 0.995
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
