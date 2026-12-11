@@ -63,7 +63,6 @@ dependencies = [
   "orjson",
   "outlines==0.1.11",
   "packaging",
-  "pandas",  # sglang.auto_tune keeps its raw results and summaries as frames
   "partial_json_parser",
   # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic.
   "pillow<13",

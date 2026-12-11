@@ -1,0 +1,167 @@
+"""Tests of the communicator scan: which classes are planned, left out by name, how a forwarding class is read, and
+whether the image imports the source that was scanned. CPU only, nothing is scanned except a temporary source file:
+
+    python3 test/registered/unit/auto_tune/test_aiter_comms.py
+"""
+
+import contextlib
+import importlib
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from sglang.auto_tune.aiter_comms import (
+    DEFAULT_SKIP,
+    AiterScan,
+    backend_plan,
+    classification_rows,
+    scan_sglang,
+    skip_reason,
+    tree_commit,
+    unmatched_skips,
+    unscanned_source,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+
+
+# The scan's skip rules. Nothing is scanned: the classes are given by name.
+V2 = (
+    "sglang.srt.distributed.device_communicators.custom_all_reduce_v2.CustomAllReduceV2"
+)
+HPU = "sglang.srt.distributed.device_communicators.hpu_communicator.HpuCommunicator"
+XPU = "sglang.srt.distributed.device_communicators.xpu_communicator.XpuCommunicator"
+CUSTOM = "aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce"
+INT4 = "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4"
+
+
+class DefaultSkipTest(CustomTestCase):
+    def test_nothing_is_left_out_for_its_name(self):
+        # The tuner runs on more than one architecture, so these compete and fail per run.
+        self.assertEqual(DEFAULT_SKIP, {})
+        for qualname in (V2, HPU, XPU, CUSTOM, INT4):
+            with self.subTest(qualname=qualname):
+                self.assertIsNone(skip_reason(qualname))
+                self.assertIsNone(skip_reason(qualname, default_skips=False))
+
+    def test_a_named_skip_matches_the_class_name_and_not_a_longer_one(self):
+        self.assertEqual(
+            skip_reason("some.other.package.CustomAllReduceV2", ["CustomAllReduceV2"]),
+            "named in --skip",
+        )
+        self.assertIsNone(
+            skip_reason("pkg.MyCustomAllReduceV2Wrapper", ["CustomAllReduceV2"])
+        )
+
+
+class NamedSkipTest(CustomTestCase):
+    def test_skip_takes_a_full_name_or_a_bare_class_name(self):
+        self.assertEqual(skip_reason(INT4, ["QuickAllReduceInt4"]), "named in --skip")
+        self.assertEqual(skip_reason(INT4, [INT4]), "named in --skip")
+
+    def test_a_full_name_does_not_match_the_same_class_in_another_package(self):
+        self.assertIsNone(skip_reason(CUSTOM, ["other.package.CustomAllreduce"]))
+
+    def test_the_run_naming_a_class_is_its_own_reason_even_for_a_default_one(self):
+        self.assertEqual(skip_reason(V2, ["CustomAllReduceV2"]), "named in --skip")
+
+    def test_skip_still_applies_when_the_default_skips_are_off(self):
+        self.assertEqual(
+            skip_reason(INT4, ["QuickAllReduceInt4"], default_skips=False),
+            "named in --skip",
+        )
+
+    def test_entries_that_matched_nothing_are_reported(self):
+        found = [CUSTOM, INT4]
+        self.assertEqual(
+            unmatched_skips(found, ["QuickAllReduceInt4", "Typo", "x.Y"]),
+            ("Typo", "x.Y"),
+        )
+        self.assertEqual(unmatched_skips(found, []), ())
+
+
+class ForwardingClassTest(CustomTestCase):
+    """A class that forwards its all-reduce to parts it holds, like CustomAllReduceV2, is a backend and competes."""
+
+    SOURCE = (
+        "class RoutingCommunicator:\n"
+        "    def all_reduce(self, inp):\n"
+        "        if self.inbox is not None:\n"
+        "            return self.inbox.all_reduce(inp)\n"
+        "        return self.ring.all_reduce(inp)\n"
+    )
+
+    def scan(self, tmp):
+        comms = Path(tmp) / "sglang" / "comms"
+        comms.mkdir(parents=True)
+        (comms / "dispatch.py").write_text(self.SOURCE)
+        return scan_sglang(tmp, ["sglang/comms"])
+
+    def test_it_is_planned_and_not_skipped_with_or_without_the_default_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sglang = self.scan(tmp)
+        for default_skips in (True, False):
+            plan, skipped, _, _ = backend_plan(
+                AiterScan(None, (), (), (), ()),
+                sglang,
+                "FP",
+                default_skips=default_skips,
+            )
+            self.assertEqual(
+                [name.split(".")[-1] for name in plan], ["RoutingCommunicator"]
+            )
+            self.assertEqual(skipped, ())
+
+    def test_the_csv_row_is_planned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sglang = self.scan(tmp)
+        (row,) = classification_rows(AiterScan(None, (), (), (), ()), sglang, "FP")
+        self.assertEqual(row["status"], "planned")
+
+
+class ImportedSourceTest(CustomTestCase):
+    """The worker reads a class's attributes as the scanned source declares them, so the import must be that source."""
+
+    @contextlib.contextmanager
+    def importable(self, tmp):
+        """A package under ``tmp``, importable while the block runs."""
+        root = Path(tmp) / "scanned_package_under_test"
+        root.mkdir(parents=True)
+        (root / "__init__.py").write_text("")
+        sys.path.insert(0, tmp)
+        importlib.invalidate_caches()
+        try:
+            yield root.name
+        finally:
+            sys.path.remove(tmp)
+            sys.modules.pop(root.name, None)
+            importlib.invalidate_caches()
+
+    def test_a_directory_that_is_not_a_checkout_has_no_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(tree_commit(tmp), "")
+
+    def test_an_import_from_inside_the_scanned_tree_is_the_source_that_was_read(self):
+        with tempfile.TemporaryDirectory() as tmp, self.importable(tmp) as package:
+            self.assertEqual(unscanned_source(package, tmp), "")
+
+    def test_an_import_from_another_tree_with_no_shared_commit_is_refused(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            self.importable(tmp) as package,
+            tempfile.TemporaryDirectory() as other,
+        ):
+            why = unscanned_source(package, other)
+            self.assertIn(package, why)
+            self.assertIn("no git commit", why)
+
+    def test_a_package_this_image_does_not_have_is_left_to_the_per_class_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(unscanned_source("no_such_package_under_test", tmp), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
