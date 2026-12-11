@@ -1722,8 +1722,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # are written in-place (e.g. RL weight updates), restore the ND
         # format tag so the linear bytes are interpreted correctly. No-op
         # when no NPU kernel is attached.
-        if _is_npu and getattr(layer, "w13_kernel", None) is not None:
-            layer.w13_kernel.restore_weights_before_loading(layer)
+        if _is_npu:
+            for prefix in ("w13", "w2"):
+                kernel = getattr(layer, f"{prefix}_kernel", None)
+                if kernel is not None:
+                    kernel.restore_weights_before_loading(layer, prefix)
 
         if not self.use_flashinfer_trtllm_moe:
             return
