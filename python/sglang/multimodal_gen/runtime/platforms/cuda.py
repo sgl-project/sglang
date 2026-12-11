@@ -65,7 +65,24 @@ def device_id_to_physical_device_id(device_id: int) -> int:
             )
             raise RuntimeError(msg)
         physical_device_id = device_ids[device_id]
-        return int(physical_device_id)
+        if not physical_device_id.startswith("GPU-"):
+            return int(physical_device_id)
+        pynvml.nvmlInit()
+        try:
+            matches = [
+                i
+                for i in range(pynvml.nvmlDeviceGetCount())
+                if pynvml.nvmlDeviceGetUUID(
+                    pynvml.nvmlDeviceGetHandleByIndex(i)
+                ).startswith(physical_device_id)
+            ]
+        finally:
+            pynvml.nvmlShutdown()
+        if len(matches) != 1:
+            raise ValueError(
+                f"Cannot uniquely resolve CUDA_VISIBLE_DEVICES entry {physical_device_id!r}"
+            )
+        return matches[0]
     else:
         return device_id
 
