@@ -566,10 +566,6 @@ def _merged_experts_fused_moe_lora_add_impl(
                 "num_warps": 4,
                 "num_stages": 4,
             }
-        # Tuned rows can carry the base runner's USE_TMA flag, which these
-        # non-TMA launches reject; copy so the cached table row keeps it.
-        cfg = dict(cfg)
-        cfg.pop("USE_TMA", None)
         return cfg
 
     def _align_block_size(
@@ -692,6 +688,10 @@ def _merged_experts_fused_moe_lora_add_impl(
         experts_shared_outer_loras_b,
         b_stage_config["BLOCK_SIZE_M"],
     )
+    if "USE_TMA" in b_stage_config:
+        # The base runner's tuning flag is not a kernel argument; copy so the
+        # cached table row keeps it.
+        b_stage_config = {k: v for k, v in b_stage_config.items() if k != "USE_TMA"}
 
     invoke_fused_moe_kernel(
         intermediate.view(-1, max_lora_rank),

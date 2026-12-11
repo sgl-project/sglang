@@ -334,8 +334,8 @@ class TestAlignBlockSizeJitSentinelBucket(_AlignBlockSizeSentinelBucketBase):
 
 @unittest.skipUnless(is_cuda(), "CUDA required")
 class TestVirtualExpertsTunedRowWithTmaFlag(CustomTestCase):
-    """A tuned row carrying USE_TMA (any value) must launch the LoRA kernels
-    exactly as the same row without it, and stay intact in the shared table."""
+    """A tuned row carrying USE_TMA (either value) must run the LoRA kernels
+    like the same row without it, and stay intact in the shared table."""
 
     def test_use_tma_is_dropped_before_launch(self):
         import sglang.kernels.ops.lora.moe.trtllm_lora_temp.virtual_experts as temp
@@ -403,7 +403,7 @@ class TestVirtualExpertsTunedRowWithTmaFlag(CustomTestCase):
                 expected = run(module, dict(row))
                 actual = run(module, tuned_row)
                 self.assertGreater(expected.abs().max().item(), 0.1)
-                # The split-K shrink accumulates with atomics, so reruns differ by rounding.
+                # The split-K shrink adds with atomics, so reruns differ by rounding.
                 torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
                 self.assertEqual(tuned_row, dict(row, USE_TMA=use_tma))
 

@@ -415,10 +415,6 @@ def _get_stage_config(
             "num_warps": 4,
             "num_stages": 4,
         }
-    # Tuned rows can carry the base runner's USE_TMA flag, which these
-    # non-TMA launches reject; copy so the cached table row keeps it.
-    cfg = dict(cfg)
-    cfg.pop("USE_TMA", None)
     return cfg
 
 
@@ -934,6 +930,10 @@ def _merged_experts_fused_moe_lora_add_impl(
             "broadcasted LoRA-A intermediates require the rank-specialized "
             "direct expand kernel"
         )
+        if "USE_TMA" in b_stage_config:
+            # The base runner's tuning flag is not a kernel argument; copy so
+            # the cached table row keeps it.
+            b_stage_config = {k: v for k, v in b_stage_config.items() if k != "USE_TMA"}
         invoke_fused_moe_kernel(
             intermediate_flat,
             lora_b_virtual,
