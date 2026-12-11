@@ -103,7 +103,7 @@ def shard_group_layout(
     dp_size = len(ranks) // attn_tp
     if len(ranks) % attn_tp != 0 or dp_size % group_size != 0:
         raise ValueError(
-            f"--kda-dwdp-size {group_size} must divide the attention-DP size "
+            f"--dense-dwdp-size {group_size} must divide the attention-DP size "
             f"{dp_size} (TP {len(ranks)}, attention TP {attn_tp})"
         )
     groups_per_slice = dp_size // group_size
