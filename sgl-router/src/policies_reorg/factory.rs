@@ -23,6 +23,7 @@ use crate::state::{
 use super::{
     admission::AdmissionLimits,
     cache_aware::{CacheAwarePolicy, CacheSource},
+    load_based::LoadBasedPolicy,
     power_of_two::PowerOfTwoPolicy,
     session_aware::SessionAwarePolicy,
     Policy, Stage,
@@ -146,10 +147,13 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
     ensure!(
         matches!(
             model.policy,
-            PolicyKind::PowerOfTwo | PolicyKind::CacheAware | PolicyKind::SessionAware
+            PolicyKind::PowerOfTwo
+                | PolicyKind::LoadBased
+                | PolicyKind::CacheAware
+                | PolicyKind::SessionAware
         ),
         "--policy {} requires --chat-routing legacy; the default routing supports \
-         power_of_two, cache_aware and session_aware",
+         power_of_two, load_based, cache_aware and session_aware",
         model.policy
     );
     ensure!(
@@ -330,6 +334,10 @@ impl Groups<'_> {
             spec.affinity.is_none() || kind != PolicyKind::PowerOfTwo,
             "bucket {bucket:?} {stage:?} sets affinity on a power_of_two group"
         );
+        ensure!(
+            spec.affinity.is_none() || kind != PolicyKind::LoadBased,
+            "bucket {bucket:?} {stage:?} sets affinity on a load_based group"
+        );
         let affinity = match &spec.affinity {
             Some(spec) => spec.or(&self.affinity)?,
             None => self.affinity.clone(),
@@ -345,6 +353,12 @@ impl Groups<'_> {
                 let mut policy = SessionAwarePolicy::new(self.store(), load);
                 policy.admission = admission;
                 policy.config = affinity;
+                Arc::new(policy)
+            }
+            PolicyKind::LoadBased => {
+                let source = self.model.tokenizer_path.is_some().then(|| self.source());
+                let mut policy = LoadBasedPolicy::new(load, source);
+                policy.admission = admission;
                 Arc::new(policy)
             }
             PolicyKind::CacheAware => {

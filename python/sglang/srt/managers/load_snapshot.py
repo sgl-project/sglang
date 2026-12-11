@@ -202,6 +202,15 @@ class QueueMetrics(msgspec.Struct, array_like=True):
     prealloc_ready: int
 
 
+class PrefetchLoadStats(msgspec.Struct, frozen=True):
+    """L3 prefetch queue depth and cumulative transfer counters."""
+
+    num_waiting_prefetch_tokens: int = 0
+    total_prefetch_tokens: int = 0
+    total_prefetch_busy_us: int = 0
+    total_prefetch_reqs: int = 0
+
+
 # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
 # scalar returned under "core".
 _SECTION_FIELDS = frozenset(
@@ -259,6 +268,12 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # sglang:hicache_backup_dropped_tokens_total). None without storage metrics.
     total_backuped_tokens: Optional[int] = None
     total_backup_dropped_tokens: Optional[int] = None
+    total_prefill_steps: int = 0
+    # L3 prefetch queue & cumulative transfer counters
+    num_waiting_prefetch_tokens: int = 0
+    total_prefetch_tokens: int = 0
+    total_prefetch_busy_us: int = 0
+    total_prefetch_reqs: int = 0
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
 

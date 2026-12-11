@@ -53,7 +53,7 @@ impl fmt::Debug for CacheSource {
 }
 
 impl CacheSource {
-    async fn lookup(
+    pub(crate) async fn lookup(
         &self,
         tokens: Option<&[u32]>,
         namespace: &CacheNamespace,

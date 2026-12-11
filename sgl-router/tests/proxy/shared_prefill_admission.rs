@@ -314,6 +314,7 @@ async fn chat_commits_the_admitted_prefill_backup() {
             total_prefill_uncached_tokens,
             total_prefill_busy_us,
         }),
+        telemetry: None,
     };
     fixture.ctx.engine_reported_load.set(
         &fixture.workers[0].url,
@@ -374,6 +375,7 @@ async fn capacity_exhaustion_does_not_return_503() {
                     total_prefill_uncached_tokens: 1,
                     total_prefill_busy_us: 1,
                 }),
+                telemetry: None,
             },
             Instant::now(),
         );
@@ -457,6 +459,7 @@ async fn chat_records_cache_candidates_exhausted() {
                 total_prefill_uncached_tokens: 1,
                 total_prefill_busy_us: 1,
             }),
+            telemetry: None,
         },
         Instant::now(),
     );

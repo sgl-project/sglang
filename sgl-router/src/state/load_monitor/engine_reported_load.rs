@@ -35,6 +35,28 @@ pub struct NativeCacheRankLoad {
     pub total_prefill_busy_us: u64,
 }
 
+/// Optional per-rank L3 prefetch and adaptive step counters (wire fields 11..17).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RankTelemetry {
+    pub num_waiting_prefetch_tokens: u64,
+    pub total_prefetch_tokens: u64,
+    pub total_prefetch_busy_us: u64,
+    pub total_prefill_steps: u64,
+    pub total_decode_steps: u64,
+    pub total_decode_busy_us: u64,
+    pub total_prefetch_reqs: u64,
+}
+
+/// Aggregated per-worker monotonic counters read on demand by adaptive policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerTelemetry {
+    pub rank_count: u32,
+    pub captured_at: Instant,
+    pub total_prefill_uncached_tokens: u64,
+    pub total_prefill_busy_us: u64,
+    pub telemetry: RankTelemetry,
+}
+
 /// Per-scheduler runtime load snapshot. Mirrors the Python `LoadStat` in
 /// `managers/scheduler_components/load_publisher.py`, published on the
 /// worker's dedicated load socket (separate from KV-cache events).
@@ -56,6 +78,8 @@ pub struct LoadStat {
     /// V3 native Cache-Aware semantics. `None` means the publisher is an old
     /// four-field #34608 producer or sent a truncated extension.
     pub native_cache: Option<NativeCacheRankLoad>,
+    /// Optional trailing L3 prefetch and adaptive step counters (wire fields 11..17).
+    pub telemetry: Option<RankTelemetry>,
 }
 
 /// Engine-reported request and KV counters for one worker, summed across DP ranks.
@@ -285,6 +309,18 @@ impl<'de> Deserialize<'de> for LoadStat {
                         })
                     }
                 };
+                let telemetry = match (native_cache.as_ref(), seq.next_element::<u64>()?) {
+                    (Some(_), Some(num_waiting_prefetch_tokens)) => Some(RankTelemetry {
+                        num_waiting_prefetch_tokens,
+                        total_prefetch_tokens: seq.next_element()?.unwrap_or(0),
+                        total_prefetch_busy_us: seq.next_element()?.unwrap_or(0),
+                        total_prefill_steps: seq.next_element()?.unwrap_or(0),
+                        total_decode_steps: seq.next_element()?.unwrap_or(0),
+                        total_decode_busy_us: seq.next_element()?.unwrap_or(0),
+                        total_prefetch_reqs: seq.next_element()?.unwrap_or(0),
+                    }),
+                    _ => None,
+                };
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(LoadStat {
                     num_running_reqs,
@@ -292,6 +328,7 @@ impl<'de> Deserialize<'de> for LoadStat {
                     num_tokens,
                     max_total_num_tokens,
                     native_cache,
+                    telemetry,
                 })
             }
         }
@@ -641,6 +678,92 @@ impl EngineReportedLoadTable {
         }
     }
 
+    /// Aggregates fresh monotonic counters per worker on demand (not called on
+    /// the default `capture_snapshot` path so non-adaptive policies pay zero cost).
+    pub fn fresh_worker_telemetry(&self, now: Instant) -> HashMap<String, WorkerTelemetry> {
+        #[derive(Clone, Copy)]
+        struct RankSample {
+            prefill_tokens: u64,
+            prefill_busy_us: u64,
+            telemetry: RankTelemetry,
+            at: Instant,
+        }
+
+        let mut by_url: HashMap<String, HashMap<u32, RankSample>> = HashMap::new();
+        for entry in self.by_rank.iter() {
+            let (at, load) = (entry.value().at, &entry.value().load);
+            if now.saturating_duration_since(at) > self.freshness {
+                continue;
+            }
+            if let Some(native) = load.native_cache.as_ref() {
+                by_url.entry(entry.key().0.clone()).or_default().insert(
+                    entry.key().1,
+                    RankSample {
+                        prefill_tokens: native.total_prefill_uncached_tokens,
+                        prefill_busy_us: native.total_prefill_busy_us,
+                        telemetry: load.telemetry.unwrap_or_default(),
+                        at,
+                    },
+                );
+            }
+        }
+        let mut expected: HashMap<String, Vec<u32>> = HashMap::new();
+        for entry in self.expected.iter() {
+            expected
+                .entry(entry.key().0.clone())
+                .or_default()
+                .push(entry.key().1);
+        }
+        by_url
+            .into_iter()
+            .filter_map(|(url, ranks)| {
+                let required: Vec<u32> = expected
+                    .remove(&url)
+                    .unwrap_or_else(|| ranks.keys().copied().collect());
+                let mut acc = RankTelemetry::default();
+                let (mut pf_tokens, mut pf_us, mut oldest) = (0u64, 0u64, None::<Instant>);
+                for rank in &required {
+                    let sample = *ranks.get(rank)?;
+                    let tel = sample.telemetry;
+                    pf_tokens = pf_tokens.saturating_add(sample.prefill_tokens);
+                    pf_us = pf_us.saturating_add(sample.prefill_busy_us);
+                    acc.num_waiting_prefetch_tokens = acc
+                        .num_waiting_prefetch_tokens
+                        .saturating_add(tel.num_waiting_prefetch_tokens);
+                    acc.total_prefetch_tokens = acc
+                        .total_prefetch_tokens
+                        .saturating_add(tel.total_prefetch_tokens);
+                    acc.total_prefetch_busy_us = acc
+                        .total_prefetch_busy_us
+                        .saturating_add(tel.total_prefetch_busy_us);
+                    acc.total_prefill_steps = acc
+                        .total_prefill_steps
+                        .saturating_add(tel.total_prefill_steps);
+                    acc.total_decode_steps = acc
+                        .total_decode_steps
+                        .saturating_add(tel.total_decode_steps);
+                    acc.total_decode_busy_us = acc
+                        .total_decode_busy_us
+                        .saturating_add(tel.total_decode_busy_us);
+                    acc.total_prefetch_reqs = acc
+                        .total_prefetch_reqs
+                        .saturating_add(tel.total_prefetch_reqs);
+                    oldest = Some(oldest.map_or(sample.at, |o| o.min(sample.at)));
+                }
+                Some((
+                    url,
+                    WorkerTelemetry {
+                        rank_count: required.len() as u32,
+                        captured_at: oldest?,
+                        total_prefill_uncached_tokens: pf_tokens,
+                        total_prefill_busy_us: pf_us,
+                        telemetry: acc,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// Drop every rank entry (and the expected mark) for a worker. Called on
     /// worker removal so a re-added worker does not leave stale load behind.
     pub fn forget_worker(&self, url: &str) {
@@ -666,6 +789,7 @@ mod tests {
             num_tokens: 0,
             max_total_num_tokens: 0,
             native_cache: None,
+            telemetry: None,
         }
     }
 
@@ -724,6 +848,34 @@ mod tests {
                 .is_none(),
             "short frames must never be promoted to complete native monitor data"
         );
+    }
+
+    #[test]
+    fn load_wire_matches_python_golden_bytes() {
+        // Exact hex pinned in test/registered/unit/managers/test_loadstat_wire.py
+        // (`test_loadstat_golden_bytes`) so Python and Rust agree on the 18-slot wire format.
+        const GOLDEN_HEX: &str =
+            "dc0012a84c6f6164537461740703cd0400cd200002000000000000000000000000";
+        let bytes: Vec<u8> = (0..GOLDEN_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&GOLDEN_HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let decoded = decode_load_stat(&bytes).expect("Python golden LoadStat frame must decode");
+        assert_eq!(decoded.num_running_reqs, 7);
+        assert_eq!(decoded.num_waiting_reqs, 3);
+        assert_eq!(decoded.num_tokens, 1024);
+        assert_eq!(decoded.max_total_num_tokens, 8192);
+        assert_eq!(
+            decoded.native_cache,
+            Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: 0,
+                num_total_tokens: 0,
+                max_running_requests: 0,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            })
+        );
+        assert_eq!(decoded.telemetry, Some(RankTelemetry::default()));
     }
 
     fn with_tokens(num_tokens: u64) -> LoadStat {

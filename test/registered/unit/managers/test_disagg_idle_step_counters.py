@@ -452,6 +452,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
         scheduler.total_prefill_busy_us = 0
         scheduler.total_prefill_uncached_tokens = 0
+        scheduler.total_prefill_steps = 0
         scheduler.decode_moment_totals = [0.0] * 6
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = None
