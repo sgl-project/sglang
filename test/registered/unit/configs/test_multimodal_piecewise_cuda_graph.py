@@ -14,7 +14,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
@@ -48,6 +48,7 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             return_logprob=False,
             input_ids=[1, 2, 3, 4],
             extend_prefix_lens_cpu=[0],
+            bidir_blocks=None,
         )
 
     def test_breakable_prefill_with_cached_prefix_by_device(self):

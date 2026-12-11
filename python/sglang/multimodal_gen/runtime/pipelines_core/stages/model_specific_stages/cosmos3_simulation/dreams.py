@@ -34,7 +34,6 @@ from sglang.multimodal_gen.configs.models.dits.cosmos_dreams import (
     CosmosDreamsUnifiedActionContract,
     load_unified_normalizer,
 )
-from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     disable_spatial_parallel_decode,
@@ -50,7 +49,9 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos_dreams import (
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
-from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
@@ -794,12 +795,12 @@ class CausalDecodeQueue:
         *,
         device: torch.device,
         stream: torch.cuda.Stream | None = None,
-        fast_path: bool = False,
+        quality: str = "exact",
         encoder: EncodeWhileDecoding | None = None,
     ) -> None:
         self.vae = vae
+        self.quality = quality
         self.device = device
-        self.fast_path = fast_path
         self.encoder = encoder
         self.stream = stream or torch.cuda.Stream(device=device)
         self.outputs: list[torch.Tensor] = []
@@ -839,7 +840,7 @@ class CausalDecodeQueue:
         with (
             torch.cuda.stream(self.stream),
             torch.no_grad(),
-            use_vae_fast_path(self.vae, self.fast_path),
+            use_vae_decode_quality(self.vae, self.quality),
         ):
             video = self.vae.causal_decode(self._denormalize(latents))
             if self.encoder is not None:
@@ -1511,7 +1512,7 @@ class CosmosDreamsRolloutStage(PipelineStage):
             self.vae,
             device=device,
             stream=self._decode_stream,
-            fast_path=quality_allows(batch.sampling_params.quality, "lossless"),
+            quality=batch.sampling_params.quality,
             encoder=self._streamed_encoder(batch, device),
         )
 

@@ -638,10 +638,12 @@ class AnthropicServing:
 
         # sgl-router's /v1/messages (protocol/anthropic/request.rs) places
         # inline system text the same way; keep the two in step.
+        leading_system = 0
         if self._merge_inline_system:
             for msg in anthropic_request.messages:
                 if msg.role != "system":
-                    continue
+                    break
+                leading_system += 1
                 text = _extract_system_text(msg.content)
                 if text:
                     system_parts.append(text)
@@ -667,9 +669,26 @@ class AnthropicServing:
                 openai_messages.append({"role": "user", "content": list(parts)})
             parts.clear()
 
+        def _attach_inline_system(text: Optional[str]) -> None:
+            if not text:
+                return
+            note = f"<system>{text}</system>"
+            prev = openai_messages[-1] if openai_messages else None
+            if prev is not None and prev.get("role") in ("user", "tool"):
+                content = prev.get("content")
+                if isinstance(content, str):
+                    prev["content"] = f"{content}\n\n{note}" if content else note
+                    return
+                if isinstance(content, list):
+                    content.append({"type": "text", "text": note})
+                    return
+            openai_messages.append({"role": "user", "content": note})
+
         # Convert messages
-        for msg in anthropic_request.messages:
+        for index, msg in enumerate(anthropic_request.messages):
             if msg.role == "system" and self._merge_inline_system:
+                if index >= leading_system:
+                    _attach_inline_system(_extract_system_text(msg.content))
                 continue
             if isinstance(msg.content, str):
                 openai_messages.append({"role": msg.role, "content": msg.content})
@@ -807,6 +826,7 @@ class AnthropicServing:
             )
 
         chat_request = ChatCompletionRequest(**request_data)
+        chat_request._is_anthropic_messages = True
 
         if anthropic_request.thinking is not None:
             if anthropic_request.thinking.budget_tokens is not None:
@@ -1413,6 +1433,8 @@ class AnthropicServing:
 
             # Usage-only chunk (empty choices with usage info)
             if not chunk.choices and chunk.usage:
+                for frame in _ensure_message_started(chunk.usage):
+                    yield frame
                 continue
 
             if not chunk.choices:
@@ -1441,13 +1463,9 @@ class AnthropicServing:
                 or (delta.content is not None and delta.content != "")
                 or chunk.usage
             )
-            # The finish_reason chunk should also flip message_started so a
-            # zero-content completion (the path that previously fired the
-            # 'Backend produced no content' error) emits the standard
-            # message_start before [DONE] closes the stream.
-            if (
-                has_delta_payload or choice.finish_reason is not None
-            ) and not message_started:
+            # A finish-only chunk carries no usage; the usage summary or
+            # [DONE] starts the message instead.
+            if has_delta_payload and not message_started:
                 yield _emit(_message_start_event(chunk.usage))
                 message_started = True
 
