@@ -79,7 +79,7 @@ CUDA_VISIBLE_DEVICES=0,1 sglang generate \
 
 Confirm `[Diffusion BCG] captured` in the log, then compare warmed request latency with eager execution on the same GPUs. Capture time and graph memory are additional startup costs. Add other served resolutions to `--warmup-resolutions`; a request with an uncaptured signature falls back to eager.
 
-FLUX.1-dev uses a fixed 512-token T5 conditioning sequence, so changing `--bcg-text-buckets` does not create additional prompt-length graphs. BCG captures graphs only at the quality level of the warmup request, which is the server's default request level (`lossless`) unless `--warmup-sampling-params '{"quality": "exact"}'` sets it, as in the command above. A request at any other level (for example `high`, which mounts request-gated DiT fusions) has no captured graph and runs eager. FLUX.2 and quantized transformer overrides require separate validation.
+FLUX.1-dev uses a fixed 512-token T5 conditioning sequence, so changing `--bcg-text-buckets` does not create additional prompt-length graphs. The command above warms only `quality=exact`; requests at other quality levels run eagerly with this configuration. FLUX.2 and quantized transformer overrides require separate validation.
 
 ## 4. API Usage
 
