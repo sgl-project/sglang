@@ -224,7 +224,7 @@ def test_bcg_live_bounds_keep_ring_and_ulysses_lengths_separate(monkeypatch):
         )
         assert ring.call_args.kwargs["real_seq_len"] == 9
         pipeline = Mock(return_value=q)
-        monkeypatch.setattr(h3, "_minimax_h3_pipelined_dense_attention", pipeline)
+        monkeypatch.setattr(h3, "_minimax_h3_pipelined_attention", pipeline)
         monkeypatch.setenv("SGLANG_DIFFUSION_FLASHINFER_ULYSSES", "false")
         monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -1010,18 +1010,17 @@ def test_ascend_fa_scopes_quantization_to_dit_blocks(prefix, precision, expected
 
 
 def test_npu_falls_back_from_pipelined_attention(monkeypatch):
-    from sglang.multimodal_gen import envs
     from sglang.multimodal_gen.runtime import platforms
     from sglang.multimodal_gen.runtime.distributed import parallel_state
     from sglang.multimodal_gen.runtime.distributed.device_communicators import (
         ipc_a2a_multi,
     )
     from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
-        _minimax_h3_pipelined_dense_attention,
+        _minimax_h3_pipelined_attention,
     )
     from sglang.multimodal_gen.runtime.platforms.npu import NPUPlatformBase
 
-    monkeypatch.setattr(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
     # The public name is resolved by module __getattr__. Patching it would
     # leave a concrete attribute behind when monkeypatch restores its value.
     monkeypatch.setattr(platforms, "_current_platform", NPUPlatformBase())
@@ -1042,7 +1041,7 @@ def test_npu_falls_back_from_pipelined_attention(monkeypatch):
         side_effect=AssertionError("NPU queried CUDA"),
     ):
         assert (
-            _minimax_h3_pipelined_dense_attention(
+            _minimax_h3_pipelined_attention(
                 attention,
                 q,
                 q,

@@ -2,6 +2,7 @@
 title: Qwen3.5
 metatags:
     description: "Deploy Qwen3.5 with SGLang - flagship Qwen model with unified vision-language foundation, hybrid architecture, and scalable reasoning."
+modalities: [text]
 ---
 
 import { Qwen35Deployment } from '/src/snippets/autoregressive/qwen35-deployment.jsx'
@@ -111,9 +112,11 @@ docker pull lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261109
 
 For the full Docker setup and other installation methods, please refer to the [official SGLang installation guide](../../../docs/get-started/install).
 
+For the Atlas A3 setup and checkpoints, see [Ascend NPU deployment](#3-4-ascend-npu-deployment).
+
 ## 3. Model Deployment
 
-This section provides deployment configurations optimized for different hardware platforms including NVIDIA GPUs, AMD GPUs, Intel Arc Pro B-Series GPUs(codename: BMG (Battlemage)), and Intel Xeon CPUs.
+This section provides deployment configurations optimized for different hardware platforms including NVIDIA GPUs, AMD GPUs, Intel Arc Pro B-Series GPUs(codename: BMG (Battlemage)), Intel Xeon CPUs, and Ascend NPUs.
 
 ### 3.1 Basic Configuration
 
@@ -378,6 +381,23 @@ A few notes on the command:
 - Without `--kv-cache-dtype fp8_e4m3`, concurrency 24 and 32 are bound by device KV capacity on MI300X. The flag carries the same accuracy caveat as the FP8 KV cache warning in section 3.2.
 - `SGLANG_USE_AITER=1` is already the default in the ROCm image, and the benchmark ran with it. Set it explicitly outside the image: AITER allreduce fusion and the AITER MoE path need it. `AITER_FLYDSL_FORCE` is not set because it already defaults to `1` in the image's AITER build.
 - `--speculative-algorithm EAGLE` is the same algorithm the command generator in section 3.1 emits as `NEXTN`; SGLang resolves `NEXTN` to `EAGLE`.
+
+### 3.4 Ascend NPU deployment
+
+The Atlas A3 recipes use `swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060` and run prefill and decode in the same instance; each card exposes two dies:
+
+- **397B-A17B**: 8 cards / 16 dies, W4A8, TP16. Weights: [Eco-Tech W4A8 MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp).
+- **122B-A10B**: 4 cards / 8 dies, BF16, TP8. Weights: [Qwen/Qwen3.5-122B-A10B](https://www.modelscope.cn/models/Qwen/Qwen3.5-122B-A10B).
+- **35B-A3B**: 4 cards / 8 dies, BF16, TP8 (tutorial also validates a 1-card / 2-die startup). Weights: [Qwen/Qwen3.5-35B-A3B](https://www.modelscope.cn/models/Qwen/Qwen3.5-35B-A3B).
+- **27B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-27B](https://www.modelscope.cn/models/Qwen/Qwen3.5-27B).
+- **9B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-9B](https://www.modelscope.cn/models/Qwen/Qwen3.5-9B).
+- **4B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-4B](https://www.modelscope.cn/models/Qwen/Qwen3.5-4B).
+- **2B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-2B](https://www.modelscope.cn/models/Qwen/Qwen3.5-2B).
+- **0.8B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-0.8B](https://www.modelscope.cn/models/Qwen/Qwen3.5-0.8B).
+
+The five dense recipes keep multimodal input enabled, matching the validated NPU test configurations. The **Speculative Decoding (MTP)** selector also applies to Atlas A3, and every A3 recipe defaults to NEXTN on.
+
+Select the size and **Atlas A3** in the [command generator](#3-1-basic-configuration), set `MODEL_PATH`, and run the generated command inside that image. Host setup and verification are in the [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b) tutorials; the dense recipes use the same image and host setup. See the matching [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) best-practice pages for tuning and benchmarks.
 
 ## 4. Model Invocation
 

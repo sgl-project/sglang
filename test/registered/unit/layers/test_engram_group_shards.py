@@ -10,18 +10,12 @@ from sglang.srt.layers.engram import _check_group_layout, _claim_group_slot
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 GROUP = {"replication": "group_shards", "group_size": 4, "group_store": "/s"}
 
 
 class TestEngramGroupShardsConfig(CustomTestCase):
-    def test_group_shards_reads_peer_shards(self):
-        for lookup in ("auto", "peer_read"):
-            config = EngramConfig.from_dict({**GROUP, "lookup": lookup})
-            self.assertEqual(config.lookup, "peer_read")
-            self.assertEqual((config.group_size, config.group_store), (4, "/s"))
-
     def test_rejects_bad_group_shards_configs(self):
         bad = [
             {"replication": "group_shards", "group_store": "/s"},

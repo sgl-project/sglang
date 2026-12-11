@@ -409,7 +409,7 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             token_ids_logprob: (),
             stream: req.stream,
             return_sampling_mask: req.return_sampling_mask,
-            return_flat_raw_top_logprobs: false,
+            return_flat_raw_top_logprobs: req.flat_top_logprobs.prompt,
             return_hidden_states: req.return_hidden_states,
             return_routed_experts: false,
             routed_experts_start_len: 0,
@@ -1197,6 +1197,12 @@ mod tests {
             top_logprobs_num: 3,
             return_hidden_states: true,
             stream: true,
+            // Only the prompt flag reaches the scheduler.
+            flat_top_logprobs: crate::message::request::FlatTopLogprobs {
+                prompt: true,
+                output: false,
+                b64: true,
+            },
             ..Default::default()
         };
         let bytes = TokenizedGenerateReqInput::from(&req).encode().unwrap();
@@ -1223,7 +1229,7 @@ mod tests {
         );
         assert_eq!(
             arr[15].as_bool(),
-            Some(false),
+            Some(true),
             "return_flat_raw_top_logprobs at idx 15"
         );
         assert_eq!(
@@ -1238,7 +1244,7 @@ mod tests {
     }
 
     /// A session turn lands at Python's slots: the top-level `session_id` at
-    /// idx 20 and `SessionParams` at idx 21 as the positional 5-array its
+    /// idx 20 and `SessionParams` at idx 21 as the positional 6-array its
     /// `array_like` struct decodes.
     #[test]
     fn header_session_params_are_positional() {
@@ -1251,6 +1257,7 @@ mod tests {
                 offset: None,
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             }),
             ..Default::default()
         };
@@ -1265,6 +1272,7 @@ mod tests {
                 "turn-1".into(),
                 rmpv::Value::Nil,
                 rmpv::Value::Nil,
+                true.into(),
                 true.into()
             ])
         );

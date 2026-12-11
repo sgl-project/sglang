@@ -175,6 +175,7 @@ class LTX2PipelineConfig(PipelineConfig):
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
     generator_device: str = "cpu"
+    light_decoder_arch: str | None = "taeltx2"
     dit_config: LTX2Config = field(default_factory=LTX2Config)
 
     # Distilled checkpoints are trained against one fixed sigma schedule rather
@@ -203,6 +204,7 @@ class LTX2PipelineConfig(PipelineConfig):
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
             keep_resident_min_available_gb=70,
             keep_resident_components=("dit",),
             auto_cfg_parallel_degree_by_num_gpus=((4, 1), (8, 1)),
@@ -675,6 +677,9 @@ class LTX2PipelineConfig(PipelineConfig):
 @dataclasses.dataclass
 class LTX23PipelineConfig(LTX2PipelineConfig):
     """Configuration overrides for LTX-2.3."""
+
+    # taeltx2 targets the LTX-2 VAE only
+    light_decoder_arch: str | None = None
 
     # original-mode lora swaps invalidate post-warmup timing calibration
     supports_auto_residency: bool = False

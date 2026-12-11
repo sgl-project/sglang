@@ -196,11 +196,14 @@ impl CoreOutput {
             extras.in_lp_idx = delta_extras.in_lp_idx.clone();
             extras.in_lp_txt = delta_extras.in_lp_txt.clone();
         }
+        // The values, ids and weights are slices of the frame: cloning them
+        // copies no elements.
         if !delta_extras.in_top_lens.is_empty() {
             extras.in_top_val = delta_extras.in_top_val.clone();
             extras.in_top_idx = delta_extras.in_top_idx.clone();
             extras.in_top_lens = delta_extras.in_top_lens.clone();
             extras.in_top_txt = delta_extras.in_top_txt.clone();
+            extras.in_top_weights = delta_extras.in_top_weights.clone();
         }
         if !delta_extras.in_tid_lens.is_empty() {
             extras.in_tid_val = delta_extras.in_tid_val.clone();
@@ -282,6 +285,8 @@ pub(crate) enum HealthStatus {
     Healthy,
     NotReady,
     Stalled,
+    /// A runtime thread died of a panic; no probe was sent.
+    ThreadPanicked,
     /// A graceful drain has begun; no probe was sent.
     Draining,
 }
@@ -408,32 +413,32 @@ impl CoreOutput {
         }
         if !extras.out_top_lens.is_empty() {
             meta.output_top_logprobs = ragged_logprob_rows(
-                &extras.out_top_val,
-                &extras.out_top_idx,
+                |j| extras.out_top_val.get(j).copied(),
+                |j| extras.out_top_idx.get(j).copied(),
                 &extras.out_top_lens,
                 opt_texts(&extras.out_top_txt),
             );
         }
         if !extras.in_top_lens.is_empty() {
             meta.input_top_logprobs = ragged_logprob_rows(
-                &extras.in_top_val,
-                &extras.in_top_idx,
+                |j| extras.in_top_val.get(j),
+                |j| extras.in_top_idx.get(j),
                 &extras.in_top_lens,
                 opt_texts(&extras.in_top_txt),
             );
         }
         if !extras.out_tid_lens.is_empty() {
             meta.output_token_ids_logprobs = ragged_logprob_rows(
-                &extras.out_tid_val,
-                &extras.out_tid_idx,
+                |j| extras.out_tid_val.get(j).copied(),
+                |j| extras.out_tid_idx.get(j).copied(),
                 &extras.out_tid_lens,
                 opt_texts(&extras.out_tid_txt),
             );
         }
         if !extras.in_tid_lens.is_empty() {
             meta.input_token_ids_logprobs = ragged_logprob_rows(
-                &extras.in_tid_val,
-                &extras.in_tid_idx,
+                |j| extras.in_tid_val.get(j).copied(),
+                |j| extras.in_tid_idx.get(j).copied(),
                 &extras.in_tid_lens,
                 opt_texts(&extras.in_tid_txt),
             );
@@ -504,10 +509,10 @@ fn logprob_entries(
 }
 
 /// Ragged top-k / requested-token rows: one per position, null where that
-/// position's length is zero.
+/// position's length is zero. `value(j)` and `token_id(j)` read entry `j`.
 fn ragged_logprob_rows(
-    values: &[f32],
-    token_ids: &[i32],
+    value: impl Fn(usize) -> Option<f32>,
+    token_id: impl Fn(usize) -> Option<i32>,
     lengths: &[u32],
     texts: Option<&[String]>,
 ) -> Vec<api::NullableTopLogprobs> {
@@ -521,8 +526,8 @@ fn ragged_logprob_rows(
             let entries = (offset..offset + length)
                 .filter_map(|j| {
                     Some(logprob_entry(
-                        *values.get(j)?,
-                        *token_ids.get(j)?,
+                        value(j)?,
+                        token_id(j)?,
                         texts.and_then(|texts| texts.get(j)),
                     ))
                 })
@@ -612,7 +617,7 @@ pub(crate) fn frame_metadata_case(name: &str) -> (serde_json::Value, Vec<ChunkEv
     let data = bytes(&case["data"]);
     let framed = frame_decode_batch_cols(&bytes(&case["header"]), &[data.as_slice()]);
     let mut events = Vec::new();
-    assert!(for_each_chunk(&framed[1..], |event| events.push(event)).ok);
+    assert!(for_each_chunk(&framed.slice(1..), |event| events.push(event)).ok);
     (case, events)
 }
 
@@ -709,13 +714,23 @@ mod tests {
             serde_json::json!([[-0.5f32, 10, "a"], [-1.5f32, 20, "b"]])
         );
         assert_eq!(
-            json(&ragged_logprob_rows(&[-0.3], &[9], &[0, 1], None)),
+            json(&ragged_logprob_rows(
+                |_| Some(-0.3),
+                |_| Some(9),
+                &[0, 1],
+                None
+            )),
             serde_json::json!([null, [[-0.3f32, 9, null]]])
         );
         // The NaN sentinel (the Python `None` logprob for the first prompt
         // token) is a null logprob with its token id preserved.
         assert_eq!(
-            json(&ragged_logprob_rows(&[f32::NAN], &[7], &[1], None)),
+            json(&ragged_logprob_rows(
+                |_| Some(f32::NAN),
+                |_| Some(7),
+                &[1],
+                None
+            )),
             serde_json::json!([[[null, 7, null]]])
         );
         assert!(opt_texts(&[]).is_none());
