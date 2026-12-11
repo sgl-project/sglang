@@ -423,6 +423,15 @@ class SamplingParams:
     #
     # It intentionally participates in the dynamic-batch signature.
     quality: str = "lossless"
+    # Which network decodes the final latents: "full" (the model's VAE) or
+    # "light", the lightweight decoder the server loaded with
+    # --light-decoder-path. "light" changes the output and is never implied by
+    # a quality level; None takes the server's --default-vae-decoder.
+    vae_decoder: str | None = None
+    # Send a preview every N denoising steps, decoded from the denoised
+    # estimate by the light decoder (0: none). Previews leave the output
+    # unchanged; the video API serves the latest one while the job runs.
+    preview_interval: int = 0
 
     # Frame interpolation
     enable_frame_interpolation: bool = False
@@ -824,6 +833,19 @@ class SamplingParams:
 
         self.quality = normalize_quality(self.quality)
         self.lora = normalize_request_lora(self.lora)
+        if self.vae_decoder not in (None, "full", "light"):
+            raise ValueError(
+                f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
+            )
+        if (
+            isinstance(self.preview_interval, bool)
+            or not isinstance(self.preview_interval, int)
+            or self.preview_interval < 0
+        ):
+            raise ValueError(
+                "preview_interval must be a non-negative int, "
+                f"got {self.preview_interval!r}"
+            )
 
         if self.allow_dynamic_batching is not None and not isinstance(
             self.allow_dynamic_batching, bool
@@ -1080,6 +1102,18 @@ class SamplingParams:
 
         if task_type.is_visual_gen():
             self._adjust_visual_fields(server_args, pipeline_config)
+            self._adjust_vae_decoder(pipeline_config)
+
+    def _adjust_vae_decoder(self, pipeline_config):
+        if self.vae_decoder is None:
+            self.vae_decoder = getattr(pipeline_config, "default_vae_decoder", "full")
+        if (self.vae_decoder == "light" or self.preview_interval) and not getattr(
+            pipeline_config, "light_decoder_path", None
+        ):
+            raise ValueError(
+                'vae_decoder="light" and previews need a light decoder; start '
+                "the server with --light-decoder-path"
+            )
 
     def _adjust_output_path(self, server_args):
         if self.output_path is None:
@@ -1221,7 +1255,10 @@ class SamplingParams:
 
         backend = kwargs.pop("backend", None)
         model_id = kwargs.pop("model_id", None)
-        model_info = get_model_info(model_path, backend=backend, model_id=model_id)
+        revision = kwargs.pop("revision", None)
+        model_info = get_model_info(
+            model_path, backend=backend, model_id=model_id, revision=revision
+        )
         sampling_params: SamplingParams = model_info.sampling_param_cls(**kwargs)
         return sampling_params
 
@@ -1245,6 +1282,7 @@ class SamplingParams:
                     model_path,
                     backend=server_args.backend,
                     model_id=server_args.model_id,
+                    revision=getattr(server_args, "revision", None),
                 )
         except (AttributeError, ValueError):
             # Handle safetensors files or other cases where model_index.json is not available
@@ -1555,6 +1593,17 @@ class SamplingParams:
                 "also enable model-owned approximate paths. 'extra-high' is "
                 "accepted as the former name of 'lossless'. Support and "
                 "validated deployment constraints are model-specific."
+            ),
+        )
+        add_argument(
+            "--vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            help=(
+                "Decoder for the final latents: 'full' runs the model's VAE; "
+                "'light' runs the lightweight decoder loaded with "
+                "--light-decoder-path, cheaper but approximate. Unset takes "
+                "--default-vae-decoder."
             ),
         )
         add_argument(

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
     from sglang.srt.layers.moe.utils import MoeRunnerBackendLike, RoutingMethodType
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 class QuantizeMethodBase(ABC):
