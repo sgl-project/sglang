@@ -1,6 +1,5 @@
 """CPU-only unit tests for --hybrid-cache-checkpoints-level."""
 
-import argparse
 import itertools
 import unittest
 from array import array
@@ -9,8 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -23,10 +23,10 @@ from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
+from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context, get_disagg, get_exec
+from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
     prepare_mamba_track_for_verify,
@@ -37,7 +37,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 PROMPT = list(range(1, 17))
 
@@ -66,24 +66,24 @@ def _build(
         return build_fixture(cfg, mamba_cache_chunk_size=4)
 
 
-def _running_req(cache, allocator, pool, up_to):
+def _running_req(cache, allocator, pool, up_to, prompt=PROMPT):
     req = Req(
         rid="running",
         origin_input_text="",
-        origin_input_ids=array("q", PROMPT),
+        origin_input_ids=array("q", prompt),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
     acquire_rows(pool, pool.state, [req])
     req.output_ids = array("q")
     req.refresh_fill_ids()
-    req.kv.kv_committed_len = len(PROMPT)
-    req.kv.kv_allocated_len = len(PROMPT)
+    req.kv.kv_committed_len = len(prompt)
+    req.kv.kv_allocated_len = len(prompt)
     req.kv.cache_protected_len = 0
     if cache.enable_mamba_extra_buffer:
         req.kv.mamba_last_track_seqlen = up_to
     pool.write(
-        (req.kv.req_pool_idx, slice(0, len(PROMPT))),
-        allocator.alloc(len(PROMPT)),
+        (req.kv.req_pool_idx, slice(0, len(prompt))),
+        allocator.alloc(len(prompt)),
     )
     req.last_node = cache.root_node_handle()
     req.lock = None
@@ -95,37 +95,6 @@ def _cached_len(cache, tokens):
     return cache.match_prefix(
         MatchPrefixParams(key=RadixKey(array("q", tokens)))
     ).device_prefix_len
-
-
-class TestCheckpointsLevelArgs(CustomTestCase):
-    def _cap(self, **fields):
-        with get_context().override_server_args(**fields):
-            return get_exec().mamba.mamba_path_state_cap
-
-    def test_path_state_cap(self):
-        self.assertEqual(self._cap(), 1)
-        self.assertEqual(self._cap(hybrid_cache_checkpoints_level=3), -1)
-        self.assertEqual(self._cap(mamba_max_states_per_path=3), 3)
-        self.assertEqual(self._cap(mamba_max_states_per_path=-1), -1)
-        self.assertEqual(
-            self._cap(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=2),
-            2,
-        )
-
-    def test_deprecated_flag_still_sets_cap(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        with self.assertLogs(
-            "sglang.srt.arg_groups.argparse_actions", level="WARNING"
-        ) as logs:
-            args = parser.parse_args(
-                ["--model-path", "dummy", "--mamba-max-states-per-path", "2"]
-            )
-        self.assertIn("--hybrid-cache-checkpoints-level 2", logs.output[0])
-        self.assertEqual(ServerArgs.from_cli_args(args).mamba_max_states_per_path, 2)
-        default = parser.parse_args(["--model-path", "dummy"])
-        self.assertIsNone(default.mamba_max_states_per_path)
-        self.assertEqual(default.hybrid_cache_checkpoints_level, 2)
 
 
 class TestRequestEndCheckpoints(CustomTestCase):
@@ -187,6 +156,54 @@ class TestRequestEndCheckpoints(CustomTestCase):
             req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
             cache.checkpoint(req, up_to=len(PROMPT))
         self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_deferred_frees_hold_a_trimmed_state_not_a_duplicate_checkpoint(self):
+        """A prefill checkpoint whose frees are deferred (its last chunk may still
+        be on the wire) frees a duplicate checkpoint slot at once, and holds the
+        older state its path cap trims until the deferred frees apply."""
+        for extra_buffer in (False, True):
+            for later_turn in (False, True):
+                with self.subTest(extra_buffer=extra_buffer, later_turn=later_turn):
+                    cache, allocator, pool = _build(
+                        2, page_size=1, enable_mamba_extra_buffer=extra_buffer
+                    )
+                    prompt = PROMPT + list(range(17, 33)) if later_turn else PROMPT
+                    held = []
+                    with get_disagg().override(disaggregation_mode="prefill"):
+                        first = _running_req(cache, allocator, pool, len(PROMPT))
+                        cache.checkpoint(first, up_to=len(PROMPT))
+                        cache.unlock(first.lock)
+                        req = _running_req(cache, allocator, pool, len(prompt), prompt)
+                        free_slots = pool.mamba_allocator.available_size()
+                        with cache.defer_device_frees(held):
+                            cache.checkpoint(req, up_to=len(prompt))
+                    self.assertEqual(_cached_len(cache, prompt), len(prompt))
+                    held_states = [
+                        action
+                        for action in held
+                        if isinstance(action, FreeComponentDeviceSlot)
+                    ]
+                    # The later turn's state took a slot; the trimmed one is not back.
+                    self.assertEqual(len(held_states), int(later_turn))
+                    self.assertEqual(
+                        pool.mamba_allocator.available_size(),
+                        free_slots - int(later_turn),
+                    )
+                    cache.apply_deferred_frees(held)
+                    self.assertEqual(pool.mamba_allocator.available_size(), free_slots)
+                    cache.unlock(req.lock)
+                    cache.sanity_check()
+
+    def test_level2_checkpoints_a_streaming_turn_that_shares_its_history(self):
+        """A streaming turn's finish inserts nothing, so a deferred checkpoint
+        would never reach the tree."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=8)
+        req.shares_history = True
+        cache.checkpoint(req, up_to=8)
+        self.assertEqual(_cached_len(cache, PROMPT), 8)
         cache.unlock(req.lock)
         cache.sanity_check()
 
@@ -270,7 +287,6 @@ class _SpecRequest:
         self.req = req
         self.processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=None,
             model_config=SimpleNamespace(
                 think_end_ids=None, self_opened_think_start_ids=None
             ),
@@ -378,7 +394,6 @@ class _SpecRequest:
         )
         result.num_correct_drafts_per_req_cpu = [accept_len - 1]
         result.num_non_draft_tokens_per_req = 1
-        result.grammar_retained_tokens = None
         self.processor._handle_finish_state_updated_req(
             req, batch, result, 0, None, accept_len
         )

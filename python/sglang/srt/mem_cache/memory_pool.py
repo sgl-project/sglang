@@ -31,7 +31,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, fields
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -48,6 +48,7 @@ from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
+    set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_dcp_sharded_triton,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -59,7 +60,6 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
-    is_fp8_fnuz,
     saturate_to_fp8_range,
 )
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
@@ -78,6 +78,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
@@ -85,7 +86,7 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_flags, get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_platform
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
@@ -97,14 +98,16 @@ from sglang.srt.utils import (
     is_xpu,
     next_power_of_2,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
+from sglang.srt.utils.device import get_device_sm
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MHABufferInfo
 
 
@@ -123,15 +126,28 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
+
+
+# The fused FP8 prefix-valid commit kernel (set_kv_buffer_prefix_valid_tiled_fp8)
+# compiles fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
+# (Ampere, e.g. RTX 3090) cannot build it and must fall back to the eager
+# quantization path below instead of crashing. ROCm's fp8 types are unaffected,
+# so gate by HIP first and apply the SM89+ threshold only on CUDA. Evaluated
+# lazily (at first dispatch, not at import) so we never initialize CUDA at
+# import time and poison fork() startup (see get_device_sm's comment).
+@lru_cache(maxsize=1)
+def _fp8_fused_prefix_valid_supported() -> bool:
+    return _is_hip or get_device_sm() >= 89
+
+
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
-_is_fp8_fnuz = is_fp8_fnuz()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
 # silently ignored and the legacy NHD layout is used.
-_use_aiter = bool(envs.SGLANG_USE_AITER.get()) and _is_hip
+_use_aiter = use_aiter()
 
 if _is_xpu:
     from sgl_kernel import store_cache_xpu
@@ -153,6 +169,82 @@ def conv_window_dedup_enabled(
         and not is_kda
         and (speculative_eagle_topk is None or speculative_eagle_topk <= 1)
     )
+
+
+def check_linear_lossless_verify(
+    *,
+    speculative_eagle_topk: Optional[int],
+    is_kda: bool,
+    enable_linear_replayssm_spec: bool,
+) -> None:
+    """Reject configurations the lossless GDN tuple verify cannot serve.
+
+    The replay applies the accepted steps of one linear draft chain with the
+    GDN scalar gate. KVCacheConfigurator only enables it where this holds;
+    the pool re-checks so a direct construction cannot silently fall back.
+    """
+    if speculative_eagle_topk != 1:
+        raise ValueError(
+            "enable_linear_lossless_verify requires a linear draft chain "
+            f"(speculative_eagle_topk == 1), got {speculative_eagle_topk!r}."
+        )
+    if is_kda:
+        raise ValueError(
+            "enable_linear_lossless_verify supports GDN layers only (KDA has a "
+            "per-channel gate and its own verify kernels)."
+        )
+    if enable_linear_replayssm_spec:
+        raise ValueError(
+            "enable_linear_lossless_verify and enable_linear_replayssm_spec are "
+            "mutually exclusive."
+        )
+
+
+def spec_intermediate_bytes_per_req(
+    cache_params,
+    speculative_num_draft_tokens: int,
+    *,
+    speculative_eagle_topk: Optional[int] = None,
+    enable_linear_lossless_verify: bool = False,
+) -> int:
+    """Bytes of per-request target-verify scratch that MambaPool really allocates.
+
+    The stock KV budget charges `mamba_cache_per_req * draft_tokens`, i.e. one
+    full (conv + [HV, V, K] SSM) snapshot per draft token. Two layouts here are
+    far smaller than that, so the budget over-reserves and the freed memory just
+    sits idle instead of becoming KV cache:
+
+      * SSM: the lossless tuple checkpoint keeps (u, k, g) per step --
+        HV*(V + K + 1) instead of HV*V*K, ~64x smaller at V=K=128.
+      * conv: the deduplicated sliding window keeps (D + Kconv - 2) shared
+        columns instead of D separate (Kconv - 1)-wide windows.
+
+    Mirrors MambaPool.__init__ exactly; keep the two in sync. Not used under
+    --enable-linear-replayssm-spec (that path has its own ring accounting).
+    """
+    d = int(speculative_num_draft_tokens)
+    shape = cache_params.shape
+    num_layers = len(cache_params.layers)
+    is_kda = cache_params.is_kda
+
+    conv_itemsize = cache_params.dtype.conv.itemsize
+    if not shape.disable_conv_window_dedup and conv_window_dedup_enabled(
+        _is_npu, _is_cpu, speculative_eagle_topk, is_kda
+    ):
+        # One shared [dim, D + Kconv - 2] buffer per (layer, slot); step t is an
+        # overlapping as_strided view at columns [t, t + Kconv - 1).
+        conv_numel = sum(dim * (d + width - 1) for dim, width in shape.conv)
+    else:
+        conv_numel = sum(dim * width * d for dim, width in shape.conv)
+
+    hv, v_dim, k_dim = shape.temporal
+    if enable_linear_lossless_verify:
+        # fp32 (u, k, g) tuples regardless of the state dtype.
+        ssm_bytes = hv * (v_dim + k_dim + 1) * d * torch.float32.itemsize
+    else:
+        ssm_bytes = hv * v_dim * k_dim * d * cache_params.dtype.temporal.itemsize
+
+    return (conv_numel * conv_itemsize + ssm_bytes) * num_layers
 
 
 def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
@@ -189,7 +281,14 @@ def _set_kv_buffer_impl(
             size_limit=size_limit,
         )
 
-    if _is_xpu and v_row_dim == row_dim:
+    # store_cache_xpu needs contiguous caches; strided views (unified-memory pool)
+    # take the indexed-copy path below.
+    if (
+        _is_xpu
+        and v_row_dim == row_dim
+        and k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+    ):
         return store_cache_xpu(
             k.view(-1, row_dim),
             v.view(-1, row_dim),
@@ -233,6 +332,8 @@ def _set_kv_buffer_prefix_valid_impl(
     commit_lens: torch.Tensor,
     row_dim: int,
     store_dtype: torch.dtype,
+    page_size: int = 1,
+    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -280,6 +381,8 @@ def _set_kv_buffer_prefix_valid_impl(
         int(loc_2d.shape[1]),
         ROW_BYTES=row_bytes,
         BYTES_PER_TILE=bytes_per_tile,
+        PAGE=page_size,
+        HEAD_BYTES=head_dim * store_dtype.itemsize,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -297,6 +400,8 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
     row_dim: int,
     k_scale_is_tensor: bool = False,
     v_scale_is_tensor: bool = False,
+    page_size: int = 1,
+    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -346,9 +451,17 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         FP8_MAX=torch.finfo(k_cache.dtype).max,
         K_SCALE_IS_TENSOR=k_scale_is_tensor,
         V_SCALE_IS_TENSOR=v_scale_is_tensor,
+        PAGE=page_size,
+        HEAD_ELEMS=head_dim,
         num_warps=num_warps,
         num_stages=2,
     )
+
+
+@lru_cache(maxsize=1)
+def _fp8_no_scale_fused() -> bool:
+    # The fused writer's Triton FP8 store needs SM89+ on CUDA.
+    return _is_hip or torch.cuda.get_device_capability() >= (8, 9)
 
 
 def _resolve_fused_scale(
@@ -403,7 +516,7 @@ class ReqToTokenPool:
     def __init__(
         self,
         size: int,
-        max_context_len: int,
+        row_width: int,
         device: str,
         enable_memory_saver: bool,
     ):
@@ -415,15 +528,22 @@ class ReqToTokenPool:
         # +1 padding row at index 0: cuda-graph padded batches default
         # req_pool_indices to 0, so dummy reads/writes land here harmlessly.
         self._alloc_size = size + 1
-        self.max_context_len = max_context_len
         self.device = device
         with memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             self.req_to_token = torch.zeros(
-                (self._alloc_size, max_context_len), dtype=torch.int32, device=device
+                (self._alloc_size, row_width), dtype=torch.int32, device=device
             )
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
         self._aux_cache: Any = None
+
+    @property
+    def row_width(self) -> int:
+        """The KV positions a row holds; the builders size it to the model
+        context plus room for over-allocation and drafts. A speculative step
+        can read past the model context, so attention tables indexed by KV
+        position are sized to this width."""
+        return self.req_to_token.shape[1]
 
     def write(self, indices, values):
         self.req_to_token[indices] = values
@@ -528,6 +648,9 @@ class MambaPool:
     # Slot-lifecycle side states (see ple_state_pool.SlotIndexedState);
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
+    replayssm_is_mamba2 = False
+    # Verify scratch rows are batch positions (stable request rows under PP spec).
+    verify_scratch_by_request_unit = False
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -546,12 +669,15 @@ class MambaPool:
         #   replayssm_g: [num_layers, num_slots, HV, L]  (fp32)
         # Under GDN spec verify, rawv/rawk hold compact D/K low parts and beta is
         # None. KDA uses the same fields for its raw-input fold window.
+        # Mamba2 SSD spec verify keeps FlashInfer's per-slot ring in rawv (x),
+        # rawk (B) and g (processed dt), and a zero int32 cursor per slot.
         replayssm_d: Optional[torch.Tensor] = None
         replayssm_k: Optional[torch.Tensor] = None
         replayssm_g: Optional[torch.Tensor] = None
         replayssm_rawv: Optional[torch.Tensor] = None
         replayssm_rawk: Optional[torch.Tensor] = None
         replayssm_beta: Optional[torch.Tensor] = None
+        replayssm_cursor: Optional[torch.Tensor] = None
 
         def at_layer_idx(self, layer: int):
             kwargs = {}
@@ -582,6 +708,15 @@ class MambaPool:
         # full-state snapshots are never produced or consumed.
         intermediate_ssm: Optional[torch.Tensor]
         intermediate_conv_window: List[torch.Tensor]
+        # Lossless GDN tuple ring (enable_linear_lossless_verify); None
+        # otherwise. fp32 whatever the state dtype, so the replay sees exactly
+        # the values the verify kernel computed.
+        #   intermediate_ssm_u: [num_layers, spec_slots, D, HV, V]
+        #   intermediate_ssm_k: [num_layers, spec_slots, D, HV, K]
+        #   intermediate_ssm_g: [num_layers, spec_slots, D, HV]
+        intermediate_ssm_u: Optional[torch.Tensor] = None
+        intermediate_ssm_k: Optional[torch.Tensor] = None
+        intermediate_ssm_g: Optional[torch.Tensor] = None
 
     def _detect_conv_window_axis(
         self, conv_state_shape: List[Tuple[int, int]], win_len: int
@@ -651,6 +786,43 @@ class MambaPool:
         )
         return phys, view
 
+    def _allocate_mamba2_replay_ring(
+        self,
+        *,
+        cache_params: BaseLinearStateParams,
+        num_mamba_layers: int,
+        num_slots: int,
+        num_draft_tokens: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+            mamba2_replayssm_ring_len,
+        )
+
+        hv, v_dim, k_dim = cache_params.shape.temporal
+        ring_len = mamba2_replayssm_ring_len(num_draft_tokens)
+        lead = (num_mamba_layers, num_slots)
+        x_ring = torch.zeros(
+            lead + (hv, ring_len, v_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        b_ring = torch.zeros(
+            lead + (cache_params.mamba2_local_groups, ring_len, k_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        dt_ring = torch.zeros(
+            lead + (hv, ring_len), dtype=torch.float32, device=self.device
+        )
+        cursor = torch.zeros(lead, dtype=torch.int32, device=self.device)
+        logger.info(
+            "Mamba2 ReplaySSM spec ring allocated (slots=%d, ring_len=%d): %.3fGB",
+            num_slots,
+            ring_len,
+            get_tensor_size_bytes([x_ring, b_ring, dt_ring, cursor]) / GB,
+        )
+        return x_ring, b_ring, dt_ring, cursor
+
     def __init__(
         self,
         *,
@@ -666,6 +838,7 @@ class MambaPool:
         linear_replayssm_cache_len: int = 16,
         envelope_layout: bool = False,
         enable_linear_replayssm_spec: bool = False,
+        enable_linear_lossless_verify: bool = False,
         replayssm_request_ring: bool = False,
         allocate_intermediate_ssm: bool = True,
     ):
@@ -690,10 +863,16 @@ class MambaPool:
         # fold-every-commit for KDA. The shared g allocation gates on
         # `_replayssm_on`.
         self.enable_linear_replayssm_spec = enable_linear_replayssm_spec
-        self.replayssm_spec_fold = bool(
-            enable_linear_replayssm_spec and cache_params.is_kda
+        self.replayssm_is_mamba2 = bool(
+            enable_linear_replayssm_spec and cache_params.is_mamba2_ssd
         )
-        _replayssm_on = enable_linear_replayssm or enable_linear_replayssm_spec
+        self.replayssm_spec_fold = bool(
+            enable_linear_replayssm_spec
+            and (cache_params.is_kda or self.replayssm_is_mamba2)
+        )
+        _replayssm_on = (
+            enable_linear_replayssm or enable_linear_replayssm_spec
+        ) and not self.replayssm_is_mamba2
         self.replayssm_request_ring = False
 
         # for disagg with nvlink
@@ -778,6 +957,22 @@ class MambaPool:
             # (--enable-linear-replayssm-spec) shares this allocation.
             replayssm_d = replayssm_k = replayssm_g = None
             replayssm_rawv = replayssm_rawk = replayssm_beta = None
+            replayssm_cursor = None
+            if self.replayssm_is_mamba2:
+                assert speculative_num_draft_tokens is not None
+                if speculative_eagle_topk not in (None, 1):
+                    raise ValueError(
+                        "--enable-linear-replayssm-spec for Mamba2 requires a "
+                        f"linear draft chain, got topk={speculative_eagle_topk}."
+                    )
+                replayssm_rawv, replayssm_rawk, replayssm_g, replayssm_cursor = (
+                    self._allocate_mamba2_replay_ring(
+                        cache_params=cache_params,
+                        num_mamba_layers=num_mamba_layers,
+                        num_slots=size + 1,
+                        num_draft_tokens=speculative_num_draft_tokens,
+                    )
+                )
             if _replayssm_on:
                 hv, v_dim, k_dim = temporal_state_shape
                 h_k = getattr(cache_params.shape, "num_k_heads_per_tp", hv)
@@ -864,13 +1059,13 @@ class MambaPool:
                             raise ValueError(
                                 f"spec-verify ring length must be a power of two, got {L}"
                             )
-                        if (
-                            speculative_num_draft_tokens is not None
-                            and L < 2 * speculative_num_draft_tokens
-                        ):
+                        # Fold-every-commit restarts at offset zero, so needs one window.
+                        min_ring_len = (speculative_num_draft_tokens or 0) * (
+                            1 if self.replayssm_spec_fold else 2
+                        )
+                        if L < min_ring_len:
                             raise ValueError(
-                                f"spec-verify ring too small: {L} < "
-                                f"2 * {speculative_num_draft_tokens} (early-flush margin)"
+                                f"spec-verify ring too small: {L} < {min_ring_len}"
                             )
                     replayssm_rawv = torch.zeros(
                         size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
@@ -918,8 +1113,47 @@ class MambaPool:
                 # KDA verify kernel takes intermediate_states_buffer=None (skips the
                 # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit
                 # replays the ring into the checkpoint instead. This is the memory win.
+                # Lossless GDN tuple verify (enable_linear_lossless_verify):
+                # keep each draft step's (u, k, g) tuple instead of a full
+                # [HV, V, K] snapshot -- ~K x smaller -- and replay the accepted
+                # state at commit. The replay is a linear chain, so this requires
+                # speculative_eagle_topk == 1 (checked here and by the caller).
+                # The tuples stand in for the snapshots, so allocate_intermediate_ssm
+                # gates them too.
+                lossless_verify = (
+                    enable_linear_lossless_verify and allocate_intermediate_ssm
+                )
+                if lossless_verify:
+                    check_linear_lossless_verify(
+                        speculative_eagle_topk=speculative_eagle_topk,
+                        is_kda=cache_params.is_kda,
+                        enable_linear_replayssm_spec=enable_linear_replayssm_spec,
+                    )
+                intermediate_ssm_u_cache = None
+                intermediate_ssm_k_cache = None
+                intermediate_ssm_g_cache = None
                 if enable_linear_replayssm_spec or not allocate_intermediate_ssm:
                     intermediate_ssm_state_cache = None
+                elif lossless_verify:
+                    intermediate_ssm_state_cache = None
+                    num_heads, value_dim, key_dim = temporal_state_shape
+                    tuple_shape = (
+                        num_mamba_layers,
+                        spec_state_size + 1,
+                        speculative_num_draft_tokens,
+                        num_heads,
+                    )
+                    intermediate_ssm_u_cache = torch.zeros(
+                        size=(*tuple_shape, value_dim),
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    intermediate_ssm_k_cache = torch.zeros(
+                        size=(*tuple_shape, key_dim), dtype=torch.float32, device=device
+                    )
+                    intermediate_ssm_g_cache = torch.zeros(
+                        size=tuple_shape, dtype=torch.float32, device=device
+                    )
                 else:
                     intermediate_ssm_state_cache = torch.zeros(
                         size=(
@@ -1010,12 +1244,16 @@ class MambaPool:
                     temporal=temporal_state,
                     intermediate_ssm=intermediate_ssm_state_cache,
                     intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_ssm_u=intermediate_ssm_u_cache,
+                    intermediate_ssm_k=intermediate_ssm_k_cache,
+                    intermediate_ssm_g=intermediate_ssm_g_cache,
                     replayssm_d=replayssm_d,
                     replayssm_k=replayssm_k,
                     replayssm_g=replayssm_g,
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    replayssm_cursor=replayssm_cursor,
                 )
                 intermediate_ssm_gb = (
                     get_tensor_size_bytes(intermediate_ssm_state_cache) / GB
@@ -1032,6 +1270,13 @@ class MambaPool:
                     # over-reports its logical, un-deduplicated size).
                     f"intermediate_conv_window_cache size: {get_tensor_size_bytes(self._intermediate_conv_window_phys) / GB:.2f}GB "
                 )
+                if lossless_verify:
+                    logger.info(
+                        "Lossless GDN tuple cache is on: (u, k, g) ring "
+                        f"{get_tensor_size_bytes([intermediate_ssm_u_cache, intermediate_ssm_k_cache, intermediate_ssm_g_cache]) / GB:.3f}GB "
+                        f"for {spec_state_size + 1} spec slots x "
+                        f"{speculative_num_draft_tokens} draft tokens."
+                    )
             else:
                 self.mamba_cache = self.State(
                     conv=conv_state,
@@ -1042,6 +1287,7 @@ class MambaPool:
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    replayssm_cursor=replayssm_cursor,
                 )
                 logger.info(
                     f"Mamba Cache is allocated. "
@@ -1311,12 +1557,16 @@ class MambaPool:
         {
             "intermediate_ssm",
             "intermediate_conv_window",
+            "intermediate_ssm_u",
+            "intermediate_ssm_k",
+            "intermediate_ssm_g",
             "replayssm_d",
             "replayssm_k",
             "replayssm_g",
             "replayssm_rawv",
             "replayssm_rawk",
             "replayssm_beta",
+            "replayssm_cursor",
         }
     )
 
@@ -1430,7 +1680,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         size: int,
         mamba_size: int,
         mamba_spec_state_size: int,
-        max_context_len: int,
+        row_width: int,
         device: str,
         enable_memory_saver: bool,
         cache_params: BaseLinearStateParams,
@@ -1446,6 +1696,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         mamba_envelope_layout: bool = False,
         enable_linear_replayssm_spec: bool = False,
         allocate_intermediate_ssm: bool = True,
+        enable_linear_lossless_verify: bool = False,
         short_conv_layer_ids: Optional[List[int]] = None,
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
@@ -1454,7 +1705,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
     ):
         super().__init__(
             size=size,
-            max_context_len=max_context_len,
+            row_width=row_width,
             device=device,
             enable_memory_saver=enable_memory_saver,
         )
@@ -1486,6 +1737,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             mamba_envelope_layout=mamba_envelope_layout,
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            enable_linear_lossless_verify=enable_linear_lossless_verify,
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             ngram_context_len=ngram_context_len,
@@ -1508,6 +1760,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         mamba_envelope_layout: bool = False,
         enable_linear_replayssm_spec: bool = False,
         allocate_intermediate_ssm: bool = True,
+        enable_linear_lossless_verify: bool = False,
         short_conv_layer_ids: Optional[List[int]] = None,
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
@@ -1528,6 +1781,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             linear_replayssm_cache_len=linear_replayssm_cache_len,
             envelope_layout=mamba_envelope_layout,
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
+            enable_linear_lossless_verify=enable_linear_lossless_verify,
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
         )
@@ -1947,6 +2201,8 @@ class KvBufferDesc:
 
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
+    # Only the MLA pool's own door can be written by an external kernel.
+    supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
     rows_are_dcp_collapsed: bool = False
 
@@ -2013,6 +2269,25 @@ class KVCache(abc.ABC):
         """How each token sub-pool of this pool names a slot when no allocator
         translates: by the pool's own id, keyed by sub-pool name."""
         return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
+
+    def reset_request_rows(self, rows: List[int]) -> None:
+        """Request rows ``rows`` were handed out to new requests: reset what the
+        pool keeps per request row. A static pool's storage calls this at the
+        next forward, on the forward stream, outside every CUDA graph: after
+        the previous owners' last forward, which may still be in flight when the
+        rows change hands, and before the new owners' first.
+
+        The default does nothing, and no pool overrides the call yet. A pool
+        made of other pools forwards it when a member pool overrides it."""
+
+    def prepare_backup(self, reqs: List[Req]) -> None:
+        """A retraction backup is about to copy the KV pages of ``reqs``: write
+        into the pages what the pool keeps per request row and a request resumed
+        from the copy must find there. Called outside every CUDA graph, before
+        the copy is submitted.
+
+        The default does nothing, and no pool overrides the call yet. A pool
+        made of other pools forwards it when a member pool overrides it."""
 
     @cached_property
     def layer_router(self) -> KVLayerRouter:
@@ -2204,11 +2479,13 @@ def _set_mha_kv_buffer_prefix_valid(
             f"head_dim={pool.head_dim} v_head_dim={pool.v_head_dim}."
         )
 
-    # No scale on ROCm: the eager fallback below is a plain saturating cast, which the fused kernel does
-    # bit-exactly at scale 1.0 (one launch instead of five per layer).
+    page_size = pool.page_size if pool.use_hnd else 1  # HND: address rows by page.
+
+    # No scale: the eager fallback below is a plain saturating cast, which the fused kernel does
+    # bit-exactly at scale 1.0 (one launch instead of five per layer), where it can store FP8.
     fused_k_scale = (
         1.0
-        if _is_hip and k_scale is None
+        if k_scale is None and _fp8_no_scale_fused()
         else _resolve_fused_scale(
             k_scale,
             getattr(layer, "k_scale", None),
@@ -2217,7 +2494,7 @@ def _set_mha_kv_buffer_prefix_valid(
     )
     fused_v_scale = (
         1.0
-        if _is_hip and v_scale is None
+        if v_scale is None and _fp8_no_scale_fused()
         else _resolve_fused_scale(
             v_scale,
             getattr(layer, "v_scale", None),
@@ -2230,6 +2507,7 @@ def _set_mha_kv_buffer_prefix_valid(
         and pool.dtype == fp8_dtype
         and fused_k_scale is not None
         and fused_v_scale is not None
+        and _fp8_fused_prefix_valid_supported()
     ):
         _set_kv_buffer_prefix_valid_impl_fp8(
             cache_k,
@@ -2243,6 +2521,8 @@ def _set_mha_kv_buffer_prefix_valid(
             row_dim=pool.row_dim,
             k_scale_is_tensor=isinstance(k_scale, torch.Tensor) and k_scale.is_cuda,
             v_scale_is_tensor=isinstance(v_scale, torch.Tensor) and v_scale.is_cuda,
+            page_size=page_size,
+            head_dim=pool.head_dim,
         )
         return
 
@@ -2275,10 +2555,14 @@ def _set_mha_kv_buffer_prefix_valid(
         commit_lens,
         row_dim=pool.row_dim,
         store_dtype=pool.store_dtype,
+        page_size=page_size,
+        head_dim=pool.head_dim,
     )
 
 
 class MHATokenToKVPool(KVCache, MHAKVView):
+    _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
+
     def __init__(
         self,
         size: int,
@@ -2342,14 +2626,17 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         #   K: (num_blocks, H, D_k // X, page, X)  V: (num_blocks, H, page // X, D_v, X),
         #   X = 16 / dtype_bytes — AITER-only (ignored elsewhere, no consumer kernel).
         # HND and vectorized_5d are mutually exclusive; HND takes precedence.
-        self.use_hnd = envs.SGLANG_USE_HND_KVCACHE.get()
+        self.use_hnd = (
+            kv_cache_layout == "hnd"
+            if kv_cache_layout is not None
+            else envs.SGLANG_USE_HND_KVCACHE.get()
+        )
         self.use_native_move_kv_cache = envs.SGLANG_NATIVE_MOVE_KV_CACHE.get()
-        if kv_cache_layout is not None:
+        if kv_cache_layout is not None and not self.use_hnd:
             # Explicit physical-layout selector wins over the platform default.
             # This is a label only; layouts that change buffer identity (e.g. the
             # page-granularity envelope) live in a dedicated pool subclass
             # (PageMajorMHATokenToKVPool) rather than in branches here.
-            self.use_hnd = False
             self.kv_cache_layout = kv_cache_layout
         elif self.use_hnd:
             total_slots = self.size + self.page_size
@@ -2749,6 +3036,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         ]
                         self.k_buffer = [buf[0, :rows] for buf in fused]
                         self.v_buffer = [buf[1, :rows] for buf in fused]
+                        self._kv_fused, self._kv_rows = fused, rows
                     else:
                         self.k_buffer = [_zeros(k_shape) for _ in range(self.layer_num)]
                         self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
@@ -2802,6 +3090,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Map owner tensors (in ``_build_kv_buffer_descs`` order) to k/v_buffer."""
         self.k_buffer = tensors[: self.layer_num]
         self.v_buffer = tensors[self.layer_num :]
+        self._kv_fused = None
 
     def _alloc_post_capture_buffers(self):
         dev = torch.device(self.device)
@@ -3148,11 +3437,16 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
             return
 
+        k_cache, v_cache = self.k_buffer[layer_idx], self.v_buffer[layer_idx]
+        if self._kv_fused is not None and torch.compiler.is_compiling():
+            # Slice here: two pre-made views of one tensor make Inductor clone it.
+            fused = self._kv_fused[layer_idx]
+            k_cache, v_cache = fused[0, : self._kv_rows], fused[1, : self._kv_rows]
         _set_kv_buffer_impl(
             cache_k,
             cache_v,
-            self.k_buffer[layer_idx],
-            self.v_buffer[layer_idx],
+            k_cache,
+            v_cache,
             loc,
             row_dim=self.row_dim,
             store_dtype=self.store_dtype,
@@ -3972,6 +4266,14 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
                     )
                     for _ in range(self.layer_num)
                 ]
+                self.dq_k_buffer = self.dq_v_buffer = None
+                if self.layer_num and mxfp8_kv_via_bf16(platform=get_platform()):
+                    self.dq_k_buffer = torch.zeros(
+                        (m, n, k), dtype=torch.bfloat16, device=self.device
+                    )
+                    self.dq_v_buffer = torch.zeros(
+                        (m, n, v), dtype=torch.bfloat16, device=self.device
+                    )
 
         self.k_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.k_buffer],
@@ -3997,6 +4299,8 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
         del self.v_buffer
         del self.k_scale_buffer
         del self.v_scale_buffer
+        del self.dq_k_buffer
+        del self.dq_v_buffer
 
     def _get_key_buffer(self, layer_id: int):
         return self.k_buffer[layer_id - self.start_layer]
@@ -4245,6 +4549,9 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
             v_size_bytes += get_tensor_size_bytes(v_cache)
         for v_scale in self.v_scale_buffer:
             v_size_bytes += get_tensor_size_bytes(v_scale)
+        if self.dq_k_buffer is not None:
+            k_size_bytes += get_tensor_size_bytes(self.dq_k_buffer)
+            v_size_bytes += get_tensor_size_bytes(self.dq_v_buffer)
         return k_size_bytes, v_size_bytes
 
 
@@ -4278,6 +4585,7 @@ class HybridLinearKVPool(KVCache):
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
         kv_scale_ue8m0: bool = False,
+        fp8_cast_on_write: bool = False,
         start_layer: Optional[int] = None,
         full_kv_pool_class: Optional[type] = None,
         quant_method=None,
@@ -4366,6 +4674,7 @@ class HybridLinearKVPool(KVCache):
                 max_running_requests=max_running_requests,
                 skip_topk_layers=skip_topk_layers,
                 kv_scale_ue8m0=kv_scale_ue8m0,
+                fp8_cast_on_write=fp8_cast_on_write,
                 **hisparse_kwargs,
                 use_fp4_indexer=use_fp4_indexer,
             )
@@ -4424,6 +4733,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "kv_scale_ue8m0", False)
 
     @property
+    def use_fp4_indexer(self) -> bool:
+        return getattr(self.full_kv_pool, "use_fp4_indexer", False)
+
+    @property
     def kv_cache_dim(self):
         return getattr(self.full_kv_pool, "kv_cache_dim", None)
 
@@ -4471,8 +4784,9 @@ class HybridLinearKVPool(KVCache):
         """Global layer ids aligned with the full-attention KV buffers."""
         layer_ids = list(self.full_attention_layer_id_mapping)
         if self.use_mla and _is_npu and layer_ids:
-            data_ptrs, _, _ = self.get_contiguous_buf_infos()
-            return layer_ids * (len(data_ptrs) // len(layer_ids))
+            # The child numbers compact full-attention layers; transfer peers
+            # pair entries by model layer, including owned-only CP shards.
+            return [layer_ids[i] for i in self.full_kv_pool.get_kv_layer_ids()]
         return layer_ids if self.use_mla else layer_ids * 2
 
     def get_state_buf_infos(self):
@@ -4629,6 +4943,9 @@ class HybridLinearKVPool(KVCache):
         k_scale: float = 1.0,
         v_scale: float = 1.0,
         dcp_kv_mask: Optional[torch.Tensor] = None,
+        *,
+        cp_gathered_full: bool = False,
+        cp_gathered_chunk: bool = False,
     ):
         # Write-location info lives in the metadata (`KVWriteLoc`). `full_loc` is the
         # unified pool's pre-translated PHYSICAL loc (None for a static pool, where
@@ -4654,11 +4971,20 @@ class HybridLinearKVPool(KVCache):
             # MLA pools whose set_kv_buffer takes no layer_id_override (the
             # FP4 and NPU ones) address the layer by `layer.layer_id`.
             with self._transfer_id_context(layer):
+                cp_kwargs = (
+                    dict(
+                        cp_gathered_full=cp_gathered_full,
+                        cp_gathered_chunk=cp_gathered_chunk,
+                    )
+                    if cp_gathered_full or cp_gathered_chunk
+                    else {}
+                )
                 self.full_kv_pool.set_kv_buffer(
                     layer,
                     write_loc,
                     cache_k,
                     cache_v,
+                    **cp_kwargs,
                 )
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
@@ -4745,6 +5071,13 @@ class HybridLinearKVPool(KVCache):
         self._wait_for_layer(layer_id)
         layer_id = self._transfer_full_attention_id(layer_id)
         return self.full_kv_pool.get_index_k_with_scale_buffer(layer_id)
+
+    def get_index_k_fp4_buffers(
+        self, layer_id: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self._wait_for_layer(layer_id)
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_fp4_buffers(layer_id)
 
     def get_broadcastable_index_k_with_scale_buffer(
         self, layer_id: int
@@ -4858,6 +5191,7 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
 class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
+    fp8_cast_on_write = False
 
     def __init__(
         self,
@@ -5040,6 +5374,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             return 1
         return get_parallel().attn_dcp_size
 
+    @property
+    def supports_external_mla_kv_write(self) -> bool:
+        """Whether an external kernel may write the rows this pool's MLA door writes."""
+        return (
+            type(self).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
+            and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
+            and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
+            and not self.requires_physical_write_loc
+            and self._write_loc_dcp_span == get_parallel().attn_dcp_size
+        )
+
+    def owned_write_rows(self, loc: torch.Tensor) -> torch.Tensor:
+        """``loc`` as this rank's rows, -1 at the reserved slot 0 or another rank's."""
+        span = self._write_loc_dcp_span
+        owned = (loc % span == get_parallel().attn_dcp_rank) & (loc != 0)
+        return torch.where(owned, loc // span, -1)
+
     def _scatter_mla_rows(
         self,
         dst_buffer: torch.Tensor,
@@ -5133,6 +5484,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # NoPE bytes are [FP8 values | one FP32 scale per 128 values].
             # RoPE bytes contain the raw BF16 tail and may have zero width.
             self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
+        elif (
+            self.fp8_cast_on_write
+            and cache_k_nope.dtype == torch.bfloat16
+            and cache_k_rope is not None
+            and cache_k_rope.dtype == torch.bfloat16
+            and cache_k_rope.numel() > 0
+        ):
+            world = self._write_loc_dcp_span
+            rank = get_parallel().attn_dcp_rank if world > 1 else 0
+            set_mla_kv_buffer_cast_triton(
+                dst_buffer.view(self.dtype),
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=world,
+                dcp_rank=rank,
+            )
         else:
             if cache_k_nope.dtype != self.dtype:
                 cache_k_nope = cache_k_nope.to(self.dtype)
@@ -5228,6 +5596,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         tgt_loc_flat = tgt_loc.view(-1).long()
         src_loc_flat = src_loc.view(-1).long()
         for kv_cache in self.kv_buffer:
+            # Layers that read another layer's latent rows hold 0-row placeholders.
+            if kv_cache.shape[0] == 0:
+                continue
             kv_cache[tgt_loc_flat] = kv_cache[src_loc_flat]
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
@@ -5435,6 +5806,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
     rope_storage_dtype = torch.bfloat16  # rope is always stored in bf16
     # The fp8 index-K layout; __init__ sets the instance value.
     use_fp4_indexer = False
+    index_k_fp4 = False
 
     @staticmethod
     def index_bytes_per_token_for(
@@ -5471,13 +5843,20 @@ class DSATokenToKVPool(MLATokenToKVPool):
         tail_extra_slots: int = 0,
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
+        skip_kv_layers: Optional[List[bool]] = None,
         dcp_replicated: bool = False,
         kv_scale_ue8m0: bool = False,
+        fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
     ):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
         )
+        # Set before super().__init__, which allocates the latent buffers.
+        self.skip_kv_layers = (
+            list(skip_kv_layers) if skip_kv_layers is not None else [False] * layer_num
+        )
+        assert len(self.skip_kv_layers) == layer_num
 
         super().__init__(
             size,
@@ -5495,6 +5874,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_replicated=dcp_replicated,
         )
         self.kv_scale_ue8m0 = kv_scale_ue8m0
+        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write.
+        self.fp8_cast_on_write = (
+            fp8_cast_on_write
+            and _is_cuda
+            and dtype == torch.float8_e4m3fn
+            and not self.dsa_kv_cache_store_fp8
+        )
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
@@ -5532,6 +5918,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
         assert len(self.skip_topk_layers) == layer_num
 
         physical_page_size = self.index_page_size
+        self.index_k_fp4 = (
+            _is_gfx95_supported and get_exec().kernel.enable_dsa_fp4_indexer
+        )
+        if self.index_k_fp4:
+            from sglang.kernels.ops.attention.dsa.fp4_index_hip import check_pool
+
+            check_pool(dcp_replicated, index_kpool, physical_page_size)
         if _is_hip:
             if aiter_can_use_preshuffle_paged_mqa():
                 assert physical_page_size % 16 == 0, (
@@ -5563,7 +5956,33 @@ class DSATokenToKVPool(MLATokenToKVPool):
         )
         self._finalize_allocation_log(size)
 
+    def _create_buffers(self):
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ):
+                # KV-sharing consumers read their provider's latent rows, so they
+                # get a 0-row placeholder that keeps kv_buffer index-aligned by layer.
+                self.kv_buffer = [
+                    torch.zeros(
+                        (
+                            0 if skip else self.layer_buffer_rows(i),
+                            1,
+                            self.kv_cache_dim,
+                        ),
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for i, skip in enumerate(self.skip_kv_layers)
+                ]
+
     def _create_index_key_cache(self) -> IndexKeyCache:
+        if self.index_k_fp4:
+            from sglang.srt.mem_cache.index_key_cache_hip import Fp4IndexKeyCache
+
+            return Fp4IndexKeyCache(self, self.index_buf_size)
         return IndexKeyCache(self, self.index_buf_size)
 
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
@@ -5606,12 +6025,21 @@ class DSATokenToKVPool(MLATokenToKVPool):
                     self.index_key_cache.buffer[i] for i in index_buffer_layer_ids
                 ),
                 key_layout=(
-                    IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
+                    IndexKeyLayout.PAGED_FP4_KEYS
+                    if self.index_k_fp4
+                    else IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
                     if self.use_fp4_indexer
                     else IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
                 ),
             ),
         )
+        if self.index_k_fp4:
+            from sglang.kernels.ops.attention.dsa.fp4_index_hip import scale_pool_info
+
+            scales = [
+                self.index_key_cache.scale_buffer[i] for i in index_buffer_layer_ids
+            ]
+            return (*kv_infos, index_info, scale_pool_info(index_info, scales))
         return (*kv_infos, index_info)
 
     @property
@@ -5772,6 +6200,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         return self.index_key_cache.get_local_buffer(layer_id)
 
+    def get_index_k_fp4_buffers(
+        self, layer_id: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.index_key_cache.get_fp4_buffers(layer_id)
+
     def get_index_k_scale_buffer(
         self,
         layer_id: int,
@@ -5882,6 +6315,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
         kv_size_bytes = super().get_kv_size_bytes()
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
+        if self.index_k_fp4:  # the FP4 keys' exponents
+            for scales in self.index_key_cache.scale_buffer:
+                kv_size_bytes += get_tensor_size_bytes(scales)
         return kv_size_bytes
 
 
@@ -6562,9 +6998,17 @@ class MiniMaxSparseKVPool(KVCache):
             layer_ids=sorted(self.sparse_layer_id_mapping)
         )
 
+    def get_kv_layer_ids(self) -> list[int]:
+        """Global layer id of each get_sparse_kv_buf_infos() entry (K, then V)."""
+        return sorted(self.sparse_layer_id_mapping) * 2
+
     def get_dense_kv_state_buf_infos(self):
         # Dense KV uses logical device slots, independently of sparse host slots.
         return self._get_layer_kv_buf_infos(layer_ids=sorted(self._dense_layer_ids))
+
+    def get_dense_kv_state_layer_ids(self) -> list[int]:
+        """Global layer id of each get_dense_kv_state_buf_infos() entry (K, then V)."""
+        return sorted(self._dense_layer_ids) * 2
 
     def _get_layer_kv_buf_infos(self, *, layer_ids):
         buffers = [self.get_key_buffer(layer_id) for layer_id in layer_ids] + [
@@ -6574,6 +7018,12 @@ class MiniMaxSparseKVPool(KVCache):
             [buffer.data_ptr() for buffer in buffers],
             [buffer.nbytes for buffer in buffers],
             [buffer[0].nbytes * self.page_size for buffer in buffers],
+        )
+
+    def get_index_k_state_layer_ids(self) -> list[int]:
+        """Global layer id of each get_index_k_state_buf_infos() entry."""
+        return sorted(
+            self.index_k_layer_id_mapping, key=self.index_k_layer_id_mapping.get
         )
 
     def get_index_k_state_buf_infos(self):
