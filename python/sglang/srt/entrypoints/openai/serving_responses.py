@@ -2464,9 +2464,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if other_msgs:
                     content = m.get("content")
                     if id(m) in explicit_system_ids:
-                        content = label_instruction_content(
-                            content, SYSTEM_BLOCK_LABEL
-                        )
+                        content = label_instruction_content(content, SYSTEM_BLOCK_LABEL)
                     pending_instructions.append(content)
                     continue
                 content = m.get("content")
@@ -2495,7 +2493,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ):
                     other_msgs.append(m)
                     continue
-                if pending_instructions and isinstance(m, dict) and m.get("role") == "user":
+                if (
+                    pending_instructions
+                    and isinstance(m, dict)
+                    and m.get("role") == "user"
+                ):
                     combined = pending_instructions[0]
                     for extra in pending_instructions[1:]:
                         combined = _merge_user_contents(combined, extra)
@@ -2957,10 +2959,9 @@ class OpenAIServingResponses(OpenAIServingChat):
     ) -> AsyncGenerator[str, None]:
         pending: list[dict] = []
         chat_tools = self._response_tools_to_chat_tools(request)
-        can_call_tools = (
-            self._tool_call_parsing_enabled(request, chat_tools)
-            or self._uses_required_tool_json(request, chat_tools)
-        )
+        can_call_tools = self._tool_call_parsing_enabled(
+            request, chat_tools
+        ) or self._uses_required_tool_json(request, chat_tools)
         response_id = request.request_id
         stream_owner: object | None = None
         if self.enable_response_store and request.store:

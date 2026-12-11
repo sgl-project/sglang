@@ -457,8 +457,34 @@ def test_namespace_fallback_skips_native_and_harmony_and_rejects_deferred():
     # Deferred namespace tool / member is rejected on generic templates.
     async def check_deferred():
         for bad in [
-            [{"type": "namespace", "name": "crm", "defer_loading": True, "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}],
-            [{"type": "namespace", "name": "crm", "tools": [{"type": "function", "name": "lookup", "defer_loading": True, "parameters": {"type": "object"}}]}],
+            [
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "defer_loading": True,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "lookup",
+                            "parameters": {"type": "object"},
+                        }
+                    ],
+                }
+            ],
+            [
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "lookup",
+                            "defer_loading": True,
+                            "parameters": {"type": "object"},
+                        }
+                    ],
+                }
+            ],
         ]:
             resp = await serving.create_responses(
                 ResponsesRequest(model="x", store=False, input="Go", tools=bad)
@@ -553,9 +579,7 @@ def test_namespace_only_streaming_without_tool_parser_does_not_buffer():
             payload = json.loads(ev.split("data: ", 1)[1])
             seen.append(payload)
             if payload["type"] == "response.output_text.delta":
-                assert not any(
-                    p["type"] == "response.completed" for p in seen
-                )
+                assert not any(p["type"] == "response.completed" for p in seen)
         assert any(p["type"] == "response.output_text.delta" for p in seen)
 
     with patch.object(serving, "_apply_conversation_template", side_effect=render):
