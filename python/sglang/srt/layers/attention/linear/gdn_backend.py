@@ -67,6 +67,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_schedule,
+    get_spec,
     mamba_cache_chunk_size,
 )
 from sglang.srt.utils import (
@@ -79,6 +80,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.common import is_pin_memory_available, rank0_log
+GDN_VERIFY_CONV_EPILOGUE = os.environ.get("SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE", "0") == "1"
 
 # One-launch target-verify glue (conv + ReplaySSM circular spec + gated norm)
 # for the GDN layers; SGLANG_GDN_FUSED_VERIFY_GLUE=0 restores the stock chain.
@@ -767,6 +769,66 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else 0
         )
         self._ucache_fused_norm_logged = False
+        # SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE: the verify conv as the in_proj epilogue; why not ('' when it runs)
+        self._conv_epi_why = "switch off"
+        if GDN_VERIFY_CONV_EPILOGUE and not self.is_draft_worker:
+            self._conv_epi_why = self._conv_epi_unsupported()
+            if self._conv_epi_why:
+                logger.warning("SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE not taken: %s", self._conv_epi_why)
+
+    def _conv_epi_unsupported(self) -> str:
+        pool = self.state_pool
+        conv = pool.mamba_cache.conv
+        spec = get_spec()
+        if self._gdn_ucache is None:
+            return "needs --enable-gdn-replayssm-ucache (the commit it promotes in)"
+        if getattr(pool, "verify_conv_xsave", None) is None:
+            return "the state pool has no xsave rows"
+        if os.environ.get("Q38_GDN_FRONT") != "1" or not self._ucache_fused_norm_enabled:
+            return "needs Q38_GDN_FRONT=1 and the u-cache fused norm (the verify path it feeds)"
+        if os.environ.get("SGLANG_Q38_MID_ROWS_GEMM") != "1":
+            return "needs SGLANG_Q38_MID_ROWS_GEMM=1 (the mid_rows in_proj it replaces)"
+        if (_GDN_FUSED_VERIFY_GLUE or os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
+                or os.environ.get("Q38_GDN_INPROJ_CONV") == "1"):
+            return "another verify front is on (fused glue / MK_GDN / Q38_GDN_INPROJ_CONV)"
+        if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
+            return "the post-verify graphs would capture one commit branch"
+        if pp_spec_stable_rows_enabled():
+            return "PP stable spec rows"
+        if spec.speculative_num_draft_tokens != 4 or (spec.speculative_eagle_topk or 1) > 1:
+            return "needs a 4-token linear draft chain"
+        if pool.replayssm_cache_base is not None or pool.replayssm_spec_fold:
+            return "the ReplaySSM spec commit owns the conv rollback"
+        if (len(conv) != 1 or conv[0].dtype != torch.bfloat16 or tuple(conv[0].shape[2:]) != (10240, 3)
+                or not conv[0].is_contiguous()):
+            return f"conv pool {[tuple(c.shape) for c in conv]} {conv[0].dtype} (needs one bf16 [.., 10240, 3], attn TP 1)"
+        return ""
+
+    def verify_conv_epilogue_rows(self, layer=None) -> int:
+        """The padded verify rows when this verify runs the conv as the in_proj epilogue, else 0. Decided from the
+        forward metadata, which the model, a graph replay (glue-graph metadata included) and the commit all share."""
+        if self._conv_epi_why:
+            return 0
+        m = (self.forward_metadata.query_start_loc.shape[0] - 1) * 4
+        from sglang.kernels.ops.attention.q38_gdn_front.promote_x import verify_conv_epilogue_rows_ok
+
+        return m if verify_conv_epilogue_rows_ok(m, 4) else 0
+
+    def verify_inproj_conv(self, layer, x, weight):
+        """(conv_out [M, C], out [M, N]): the in_proj with the verify conv as its epilogue; out[:, :C] is not
+        written, the conv pool is not written, the raw rows go to this layer's xsave for the commit."""
+        from sglang.kernels.ops.gemm.mid_rows import mid_plan
+        from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import mid_mm_conv_bf16
+        from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
+
+        batch = x.shape[0] // 4
+        mpad, plan = mid_plan(x.shape[0], weight.shape[0], weight.shape[1])
+        return mid_mm_conv_bf16(
+            x, weight, plan, layer.conv_weights, self.state_layer_cache(layer.layer_id).conv[0],
+            self.forward_metadata.mamba_cache_indices[:batch], self.verify_intermediate_state_indices[:batch],
+            self.state_pool.verify_conv_xsave[self.state_layer(layer.layer_id).view_layer_id], 4,
+            mpad=mpad, pad_slot_id=PAD_SLOT_ID, pdl=True,
+        )
 
     def _prefill_state_copy_supported(self) -> bool:
         if not envs.SGLANG_ENABLE_GDN_PREFILL_FUSED_STATE_COPY.get():

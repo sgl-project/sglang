@@ -15,6 +15,7 @@
 
 import logging
 import math
+import os
 from typing import Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
@@ -46,6 +47,59 @@ MAX_STOP_REGEX_LEN = 256
 MAX_STOP_REGEX_COUNT = 32
 
 logger = logging.getLogger(__name__)
+
+_head_shard_guard_logged = False
+
+
+def head_shard_on() -> bool:
+    return os.environ.get("SGLANG_Q38_HEAD_SHARD", "0") == "1"
+
+
+def _check_head_shard_request(sp: "SamplingParams") -> None:
+    """SGLANG_Q38_HEAD_SHARD keeps only the top-K verify logits per row, so the
+    verify asserts unless a request is greedy or sparse-samplable within K."""
+    global _head_shard_guard_logged
+    if not head_shard_on():
+        return
+    k = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_K", "20"))
+    if not _head_shard_guard_logged:
+        _head_shard_guard_logged = True
+        logger.info("HEAD_SHARD request guard armed: K=%d", k)
+    full_logits = {
+        "frequency_penalty": sp.frequency_penalty != 0.0,
+        "presence_penalty": sp.presence_penalty != 0.0,
+        "repetition_penalty": sp.repetition_penalty != 1.0,
+        "min_new_tokens": sp.min_new_tokens > 0,
+        "logit_bias": bool(sp.logit_bias),
+        "json_schema/regex/ebnf/structural_tag": any(
+            x is not None for x in (sp.json_schema, sp.regex, sp.ebnf, sp.structural_tag)
+        ),
+        "watermark": sp.watermark is not None,
+    }
+    used = [name for name, on in full_logits.items() if on]
+    if used:
+        raise ValueError(
+            f"This server (SGLANG_Q38_HEAD_SHARD) keeps only the top-{k} logits and "
+            f"does not support {', '.join(used)}."
+        )
+    if sp.top_k == 1 or sp.temperature < _SAMPLING_EPS:
+        # greedy output ignores both; set, they would push a batch mixing greedy and
+        # top-k rows off the compact top-k verify branch
+        sp.min_p = 0.0
+        sp.sampling_seed = None
+        return
+    sparse = os.environ.get("SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING", "0").lower()
+    if not (
+        sparse in ("1", "true", "yes", "y")
+        and 1 < sp.top_k <= k
+        and sp.min_p == 0.0
+        and sp.sampling_seed is None
+    ):
+        raise ValueError(
+            f"This server (SGLANG_Q38_HEAD_SHARD) accepts only greedy requests or "
+            f"1 < top_k <= {k} with min_p 0 and no sampling_seed; got top_k={sp.top_k}, "
+            f"min_p={sp.min_p}, sampling_seed={sp.sampling_seed}."
+        )
 
 
 # Private transport from the OpenAI request renderer to scheduler-side
@@ -264,6 +318,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             raise ValueError(
                 f"top_k must be -1 (disable) or at least 1, got {self.top_k}."
             )
+        _check_head_shard_request(self)
         if not -2.0 <= self.frequency_penalty <= 2.0:
             raise ValueError(
                 f"frequency_penalty must be in [-2, 2], got {self.frequency_penalty}."

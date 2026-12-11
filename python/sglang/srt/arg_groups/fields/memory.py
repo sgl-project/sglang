@@ -125,6 +125,10 @@ class Memory(msgspec.Struct):
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",
     ] = 0.8
+    hicache_host_pin_stagger_secs: A[
+        float,
+        "Seconds each worker waits per slot (its first CUDA_VISIBLE_DEVICES index) before allocating and pinning its HiCache host pool, so workers sharing a host do not pin large pools at once. 0 disables the wait.",
+    ] = 0.0
     hicache_write_policy: A[
         str,
         Arg(

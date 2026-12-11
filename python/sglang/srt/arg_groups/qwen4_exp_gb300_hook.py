@@ -3,7 +3,7 @@
 The kernel and scheduling switches below are the values the GB300 deployments of
 this model run with, keyed on the server's layout. Each is set only when the
 environment does not already name it, and only on SM103, so every other device
-keeps its defaults.
+keeps its defaults. SGLANG_QWEN4_EXP_GB300_DEFAULTS=0 turns the whole set off.
 """
 
 import logging
@@ -24,6 +24,11 @@ _DP_SMALL = "dp_small"  # decode with DP attention, at most 16 running requests 
 _TP = "tp"  # decode over TP/EP without DP attention
 # Per-rank running requests up to which a DP-attention decode runs the small-batch set.
 _SMALL_BATCH_PER_RANK = 16
+# Per-rank running requests up to which a DP-attention decode above the small-batch set also takes the
+# MoE route-front tables and the K21 draft-extend scorer (tuned at 32 requests per rank).
+_MID_BATCH_PER_RANK = 32
+# The master switch: SGLANG_QWEN4_EXP_GB300_DEFAULTS=0 applies none of the defaults below.
+_MASTER_SWITCH = "SGLANG_QWEN4_EXP_GB300_DEFAULTS"
 
 _GB300_ENV_DEFAULTS = (
     # Every layout.
@@ -307,6 +312,94 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_QWEN_MOE_FUSED_FINALIZE_GATE_MAX_TOKENS": "16384",
         "SGLANG_QWEN_MOE_NVFP4_PREQUANT_OVERLAP": "1",
     }),
+    # PD workers (prefill and DP-attention decode).
+    ((_PREFILL, _DP, _DP_SMALL,), {
+        "SGLANG_GC_FREEZE_INTERVAL_S": "1",
+        "SGLANG_Q38_GATE_EARLY_PDL": "1",
+        "SGLANG_Q38_MOE_TILE32_ROWS": "768:1024",
+    }),
+    # DP-attention decode: Lamport DP collectives, packed MoE gather, HC folds, head shard, TRT QSA kernels.
+    ((_DP, _DP_SMALL,), {
+        "SGLANG_Q38_DP_LAMPORT": "1",
+        "SGLANG_Q38_DP_OWNER_TOPK": "1",
+        "SGLANG_Q38_DP_PACKED_GATHER": "1",
+        "SGLANG_Q38_DP_PACKED_GATHER_MAX_ROWS": "208",
+        "SGLANG_Q38_DP_RS_FINALIZE": "1",
+        "SGLANG_Q38_DP_RS_FINALIZE_FIT": "1",
+        "SGLANG_Q38_DP_RS_FINALIZE_SPLIT": "1",
+        "SGLANG_Q38_DP_RS_INJECT": "1",
+        "SGLANG_Q38_DP_RS_INJECT_LOGIT": "1",
+        "SGLANG_Q38_DRAFT_EXTEND_LAST_ROW": "1",
+        "SGLANG_Q38_HC_ATTN_TP_GATE": "1",
+        "SGLANG_Q38_HC_INJECT_NORM": "1",
+        "SGLANG_Q38_HC_INJECT_NORM_ANY_A2A": "1",
+        "SGLANG_Q38_HC_OUT_PROJ_FOLD": "1",
+        "SGLANG_Q38_HC_PDL_CHAIN": "1",
+        "SGLANG_Q38_HC_TC_FIRST": "1",
+        "SGLANG_Q38_HC_UP_GATE_MEAN": "trt",
+        "SGLANG_Q38_HEAD_SHARD": "1",
+        "SGLANG_Q38_HEAD_SHARD_K": "20",
+        "SGLANG_Q38_HEAD_SHARD_MERGE": "1",
+        "SGLANG_Q38_HEAD_SHARD_OVER_PINS": "1",
+        "SGLANG_Q38_HEAD_SHARD_PEER": "1",
+        "SGLANG_Q38_HEAD_SHARD_TOPK1": "1",
+        "SGLANG_Q38_INJECT_PDL_TRIGGER": "1",
+        "SGLANG_Q38_MID_ROWS_GEMM": "1",
+        "SGLANG_Q38_MID_ROWS_INPROJ_MAX_ROWS": "256",
+        "SGLANG_Q38_MOE_DEFAULT_TACTIC": "fp8_block:1024",
+        "SGLANG_Q38_QSA_DENSE16_SCORER": "1",
+        "SGLANG_Q38_QSA_GROUP_ATTN_TP": "1",
+        "SGLANG_Q38_QSA_K21_MIN_REQUESTS": "3",
+        "SGLANG_Q38_QSA_TRT_DECODE_TOPK": "1",
+        "SGLANG_Q38_QSA_TRT_VERIFY": "1",
+        "SGLANG_Q38_QSA_TRT_VERIFY_GLUE": "1",
+        "SGLANG_Q38_QSA_VERIFY_SCORE_ROWS4": "1",
+        "SGLANG_Q38_QSA_VERIFY_SCORE_ROWS4_EARLY": "0",
+        "SGLANG_Q38_ROUTER_NOPDL_MIN_M": "128",
+        "SGLANG_Q38_SHARED_EXPERT_FOLD": "1",
+    }),
+    # DP-attention decode above 16 running requests per rank.
+    ((_DP,), {
+        "SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS": "12",
+        "SGLANG_Q38_HC_OUT_PROJ_FOLD_ROWS": "17:128",
+    }),
+    # DP-attention decode with at most 16 running requests per rank.
+    ((_DP_SMALL,), {
+        "SGLANG_Q38_DP_START_CONST": "1",
+        "SGLANG_Q38_DRAFT_EXTEND_NO_GRAPH_INPUTS": "1",
+        "SGLANG_Q38_DRAFT_GLUE": "1",
+        "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE": "1",
+        "SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS": "5",
+        "SGLANG_Q38_HC_OUT_PROJ_FOLD_ROWS": "12:128",
+        "SGLANG_Q38_HC_QSA_FOLD": "1",
+        "SGLANG_Q38_HC_TM64": "1",
+        "SGLANG_Q38_HC_UP_GATE_RELEASE": "1",
+        "SGLANG_Q38_HEAD_GEMM_FOLD": "1",
+        "SGLANG_Q38_LOAD_FAST": "1",
+        "SGLANG_Q38_LOAD_KEY_FILTER": "1",
+        "SGLANG_Q38_LOAD_SLAB": "1",
+        "SGLANG_Q38_MID_ROWS_OUT_MIN_ROWS": "12",
+        "SGLANG_Q38_MID_ROWS_ROUTER": "1",
+        "SGLANG_Q38_MOE_LOWM_FC2": "1",
+        "SGLANG_Q38_MOE_ROUTE_FRONT_EP_TILES": "1",
+        "SGLANG_Q38_MOE_ROUTE_FRONT_ROWS": "32,64,96,128,160,192,224,256,288,320,352,384,416,448,480,512,544,576",
+        "SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_ROWS": "32,64,96,128,160,192,224,256,288,320,352,384,416,448,480,512,544,576",
+        "SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_TACTICS": "32:8:67,64:8:77,96:8:80,128:16:66,160:32:102,192:16:94,224:16:67,256:32:107,288:16:92,320:16:76,352:16:72,384:16:67,416:64:14,448:64:14,480:64:14,512:64:14,544:32:294,576:32:317",
+        "SGLANG_Q38_MOE_ROUTE_FRONT_TACTICS": "32:8:67,64:8:77,96:8:80,128:16:66,160:32:102,192:16:94,224:16:67,256:32:107,288:16:92,320:16:76,352:16:72,384:16:67,416:64:14,448:64:14,480:64:14,512:64:14,544:32:294,576:32:317",
+        "SGLANG_Q38_QSA_BLOCK_TABLE_CACHE": "1",
+        "SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE": "1",
+        "SGLANG_Q38_QSA_K21_DRAFT_EXTEND": "1",
+        "SGLANG_Q38_QSA_K21_PDL": "1",
+        "SGLANG_Q38_QSA_KV_CAST_IN_PREPARE": "1",
+        "SGLANG_Q38_QSA_TRT_PROLOGUE": "1",
+        "SGLANG_Q38_QSA_TRT_SPLITK_GQA": "1",
+        "SGLANG_Q38_QSA_TRT_VERIFY_TOPK": "1",
+        "SGLANG_Q38_SHARED_EXPERT_FIRST": "1",
+        "SGLANG_Q38_SPEC_FEWER_LAUNCHES": "1",
+        "SGLANG_Q38_SPEC_FUSED_STASH": "1",
+        "SGLANG_Q38_SPEC_GLUE": "1",
+        "SGLANG_Q38_SPEC_SCALAR_CACHE": "1",
+    }),
     # Aggregated single GPU.
     ((_TP1,), {
         "SGLANG_HICACHE_COMPRESS": "kv,idx",
@@ -318,17 +411,34 @@ _GB300_ENV_DEFAULTS = (
 )
 
 
+# DP-attention decode (_DP) with at most _MID_BATCH_PER_RANK running requests per rank.
+_DP_MID_DEFAULTS = {
+    "SGLANG_Q38_MOE_ROUTE_FRONT_ROWS": "48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832",
+    "SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_ROWS": "16,32",
+    "SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_TACTICS": "16:8:307,32:16:67",
+    "SGLANG_Q38_MOE_ROUTE_FRONT_TACTICS": "48:8:307,64:8:307,80:8:307,96:16:92,112:16:92,128:16:95,144:16:92,160:16:92,176:16:92,192:16:92,208:16:92,224:16:92,240:16:92,256:16:93,320:32:317,384:32:317,448:32:316,512:32:316,576:64:83,640:64:83,704:64:83,768:64:83,832:64:83",
+    "SGLANG_Q38_QSA_K21_DRAFT_EXTEND": "1",
+}
+
+
 def _layout(cfg: Any) -> str:
     if cfg.disaggregation_mode == "prefill":
         return _PREFILL
-    dp = cfg.attn_dp_size if cfg.attn_dp_size > 1 else (
+    if _dp_size(cfg) > 1:
+        return _DP_SMALL if _per_rank_requests(cfg) <= _SMALL_BATCH_PER_RANK else _DP
+    return _TP if cfg.tp_size > 1 else _TP1
+
+
+def _dp_size(cfg: Any) -> int:
+    return cfg.attn_dp_size if cfg.attn_dp_size > 1 else (
         cfg.dp_size if cfg.enable_dp_attention else 1
     )
-    if dp > 1:
-        mrr = cfg.max_running_requests
-        small = mrr is not None and mrr // dp <= _SMALL_BATCH_PER_RANK
-        return _DP_SMALL if small else _DP
-    return _TP if cfg.tp_size > 1 else _TP1
+
+
+def _per_rank_requests(cfg: Any) -> float:
+    """Running requests per attention-DP rank (inf when --max-running-requests is unset)."""
+    mrr = cfg.max_running_requests
+    return float("inf") if mrr is None else mrr // _dp_size(cfg)
 
 
 def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
@@ -348,11 +458,15 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
 
     if not is_sm103():
         return
+    if os.environ.get(_MASTER_SWITCH, "1") == "0":
+        logger.info(f"Qwen4-Exp GB300 environment defaults: off ({_MASTER_SWITCH}=0).")
+        return
     layout = _layout(cfg)
+    sets = [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
+    if layout == _DP and _per_rank_requests(cfg) <= _MID_BATCH_PER_RANK:
+        sets.append(_DP_MID_DEFAULTS)
     applied = 0
-    for layouts, defaults in _GB300_ENV_DEFAULTS:
-        if layout not in layouts:
-            continue
+    for defaults in sets:
         for name, value in defaults.items():
             if name not in os.environ:
                 os.environ[name] = value

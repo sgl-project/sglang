@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import os
 from contextlib import ExitStack
 from typing import Optional
 
@@ -23,8 +24,23 @@ from sglang.srt.utils import add_prefix, is_npu
 
 logger = logging.getLogger(__name__)
 
+# SGLANG_L44_ELFOLD (default off): the input fusion's broadcast add and layer 0's hc_norm in one kernel.
+_L44_ELFOLD = __import__("os").environ.get("SGLANG_L44_ELFOLD", "0") == "1"
+# L69 stk5: HEADGEM mtp_entry and ELFOLD fuse the same MTP-entry add+norm via different side state; never both.
+assert not (_L44_ELFOLD and __import__("os").environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"), "set only one of SGLANG_L44_ELFOLD / SGLANG_Q38_HEAD_GEMM_FOLD"
+
+
+_HEAD_GEMM_FOLD = os.environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"  # L42: see hyperconnection.py
+_l42_zero_gate = None
+
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+    def checkpoint_key_filter(self, name: str) -> bool:
+        return "mtp" in name or name in (
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+        )
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -114,7 +130,58 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
         encoder_inputs = self.fc_hidden(decoder_view)
+        if _HEAD_GEMM_FOLD and input_embeds.dim() == 2 and input_embeds.dtype == torch.bfloat16:
+            # L42: the add and the first read's HC norm in one kernel (2 sigmoid(0) = 1); the read takes the norm.
+            from sglang.kernels.ops.gemm.hc_mix_splitk import hc_inject_norm
+
+            global _l42_zero_gate
+            rows = input_embeds.shape[0]
+            if _l42_zero_gate is None or _l42_zero_gate.shape[0] < rows or _l42_zero_gate.device != input_embeds.device:
+                _l42_zero_gate = torch.zeros(max(rows, 4096), self.hc_count, dtype=torch.bfloat16, device=input_embeds.device)
+            hc = self.model.layers[0].attn_hyper_connection
+            fused, normed = hc_inject_norm(
+                encoder_inputs.reshape(rows, -1), input_embeds.contiguous(), _l42_zero_gate[:rows],
+                hc.hc_norm.weight, hc.hc_norm.variance_epsilon, self.hc_count,
+            )
+            hc._fold_entry = (fused, normed)
+            return fused.view(orig_shape)
+        if _L44_ELFOLD:
+            fused = self._l44_elfold_add_norm(input_embeds, encoder_inputs, orig_shape)
+            if fused is not None:
+                return fused
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
+
+    def _l44_elfold_add_norm(self, addend, encoder_inputs, orig_shape):
+        """Returns the fused sum (bit-identical to the add) and leaves layer 0's normalized streams for
+        its attn mix (GatedResidual._mtp_prenorm); None keeps the stock add."""
+        mixer = self.model.layers[self.model.start_layer].attn_hyper_connection
+        mixer._mtp_prenorm = None
+        norm = mixer.hc_norm
+        rows = addend.shape[0]
+        if not (
+            len(orig_shape) == 2
+            and rows > 0
+            and addend.shape == (rows, self.hidden_size)
+            and encoder_inputs.shape == (rows, self.hc_count, self.hidden_size)
+            and addend.is_cuda
+            and addend.dtype == encoder_inputs.dtype == norm.weight.dtype == torch.bfloat16
+            and addend.is_contiguous()
+            and encoder_inputs.is_contiguous()
+            and mixer.config.hc_per_branch_norm
+            and norm._jit_group_size == self.hidden_size
+            and norm.weight.numel() == self.hc_count * self.hidden_size
+        ):
+            return None
+        from sglang.kernels.ops.layernorm.l44_add_grouped_gemma_rmsnorm import (
+            add_grouped_gemma_rmsnorm,
+        )
+
+        hidden = encoder_inputs.view(orig_shape)
+        normed = add_grouped_gemma_rmsnorm(
+            hidden, addend, norm.weight, self.hidden_size, norm.variance_epsilon
+        )
+        mixer._mtp_prenorm = (hidden, normed)
+        return hidden
 
     def _fuse_standard(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor

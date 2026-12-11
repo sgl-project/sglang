@@ -19,6 +19,7 @@ the tensor core's fp32 accumulation order over the 128 products differs from mma
 
 from __future__ import annotations
 
+import logging
 import os
 
 import cuda.bindings.driver as cuda
@@ -42,6 +43,10 @@ EPI = int(os.environ.get("SGLANG_QSA_K21_VSCORE_EPI", "1") or 1)
 QUOTA = int(os.environ.get("SGLANG_QSA_K21_VSCORE_QUOTA", "0") or 0)
 # > 0: the persistent kernel (VerifyScoreK21P) with this many CTAs per SM.
 PERSIST = int(os.environ.get("SGLANG_QSA_K21_VSCORE_PERSIST", "0") or 0)
+# L57 (SGLANG_Q38_QSA_K21_PDL=1): the persistent kernel launches with PDL; its context_lens prefix scan, barrier init and
+# TMEM alloc overlap the prologue, and its trigger lets the top-k launch early. q, keys and logits only after the wait.
+K21_PDL = os.environ.get("SGLANG_Q38_QSA_K21_PDL", "0") == "1"
+logging.getLogger(__name__).info("L57_K21_PDL switch=%d (SGLANG_Q38_QSA_K21_PDL)", int(K21_PDL))
 
 _M = 128  # keys per tile (MMA M)
 _ROWS = 4  # verify rows per request
@@ -334,10 +339,11 @@ class VerifyScoreK21P:
     contiguous ranges; each ring stage carries its tile's keys and its request's q (TMA, L2-resident),
     so a range may cross requests without draining the pipeline. MMA N = 32 (the zero heads 4-7 too)."""
 
-    def __init__(self, k_stages: int, epi: int):
+    def __init__(self, k_stages: int, epi: int, pdl: bool = False):
         assert k_stages >= 2
         self.k_stages = k_stages
         self.epi = epi
+        self.pdl = bool(pdl)
 
     @cute.jit
     def __call__(
@@ -379,7 +385,8 @@ class VerifyScoreK21P:
         self._kernel(
             tiled_mma, smem_layout_k, smem_layout_q, k_tma_atom, k_tma_tensor, page_layout, q_tma_atom, q_tma_tensor,
             qbox_layout, page_table, context_lens, logits, scale, inv_scale, min_scored, requests,
-        ).launch(grid=(grid, 1, 1), block=(_THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)
+        ).launch(grid=(grid, 1, 1), block=(_THREADS, 1, 1), stream=stream, min_blocks_per_mp=1,
+                 **({"use_pdl": True} if self.pdl else {}))
 
     @cute.jit
     def _find(self, prefix: cute.Tensor, x: cutlass.Int32, requests: cutlass.Int32):
@@ -487,6 +494,10 @@ class VerifyScoreK21P:
             if warp_idx == _MMA_WARP:
                 cute.arch.alloc_tmem(_NQ * _ACC_STAGES, tmem_ptr_smem)
             cute.arch.sync_threads()
+            if cutlass.const_expr(self.pdl):
+                # Above: context_lens only (per-step metadata). q, the index keys (prologue) and logits: below.
+                cute.arch.griddepcontrol_wait()
+                cute.arch.griddepcontrol_launch_dependents()
 
             thr_mma = tiled_mma.get_slice(0)
             k_fragment = thr_mma.make_fragment_A(sK)
@@ -605,6 +616,16 @@ class VerifyScoreK21P:
 
 
 _COMPILED: dict = {}
+_PDL_LOGGED: set = set()
+
+
+def _log_pdl_once(rows: int) -> None:
+    mode = "capture" if torch.cuda.is_current_stream_capturing() else "eager"
+    if (mode, rows) in _PDL_LOGGED:
+        return
+    _PDL_LOGGED.add((mode, rows))
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    logging.getLogger(__name__).info("L57_K21_PDL engaged mode=%s rows=%d rank=%d", mode, rows, rank)
 
 
 def _meta(tensor: torch.Tensor, leading_dim: int):
@@ -656,11 +677,16 @@ def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, c
     if persist > 0 and requests <= _MAX_REQ:
         qrows = q.contiguous().view(torch.uint8).view(rows * 8, _D)
         grid = persist * torch.cuda.get_device_properties(q.device).multi_processor_count
-        key = ("p", q.device.index, k_stages, epi)
+        # PDL only when no conversion kernel runs between the prologue and this launch (its pre-wait reads).
+        pdl = (K21_PDL and q.is_contiguous() and page_table.dtype == torch.int32 and page_table.is_contiguous()
+               and context_lens.dtype == torch.int32 and context_lens.is_contiguous())
+        key = ("p", q.device.index, k_stages, epi) + (("pdl",) if pdl else ())
+        if pdl:
+            _log_pdl_once(rows)
         compiled = _COMPILED.get(key)
         if compiled is None:
             compiled = cute.compile(
-                VerifyScoreK21P(k_stages, epi), _meta(qrows, 1), _meta(keys, 1), _meta(pt, 1), _meta(cl, 0),
+                VerifyScoreK21P(k_stages, epi, pdl), _meta(qrows, 1), _meta(keys, 1), _meta(pt, 1), _meta(cl, 0),
                 _meta(logits, 1), 1.0, 1.0, 0, 1, 1,
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi --opt-level 3",

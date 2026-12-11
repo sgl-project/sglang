@@ -168,7 +168,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.sampling.custom_logit_processor import supports_sampling_mask
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import SamplingParams, head_shard_on
 from sglang.srt.sampling.watermarking.core import (
     redact_watermark_command_line,
     redact_watermark_secrets,
@@ -1568,6 +1568,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         sampling_params = self.sampling_params_class(**sampling_kwargs)
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.vocab_size)
+        if isinstance(obj, GenerateReqInput) and obj.return_logprob and head_shard_on():
+            raise ValueError(
+                "This server (SGLANG_Q38_HEAD_SHARD) keeps only the top-K logits and "
+                "does not support return_logprob."
+            )
         _validate_watermark_request(sampling_params)
 
         # Build return object

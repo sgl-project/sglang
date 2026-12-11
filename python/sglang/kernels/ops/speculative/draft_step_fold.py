@@ -121,24 +121,37 @@ def _finalize_and_embed(
 
 
 def finalize_next_input(
-    logits, positions, draft_tokens, column, slot, mrope_positions=None
+    logits,
+    positions,
+    draft_tokens,
+    column,
+    slot,
+    mrope_positions=None,
+    topk_ids=None,
 ):
-    """Original partial argmax plus finalization/gather into a capture-owned slot."""
+    """Original partial argmax plus finalization/gather into a capture-owned slot.
+    topk_ids (SGLANG_Q38_HEAD_SHARD): logits is then the row's [bs, 1] argmax value and
+    topk_ids its token id; they stand in for split 0, the other splits lose."""
     bs, vocab = logits.shape
     splits = slot.partial_values.shape[1]
     assert bs == slot.embedding.shape[0]
-    assert vocab <= slot.weight.shape[0]
-    assert splits == triton.cdiv(vocab, _DRAFT_TOPK1_BLOCK)
-    _draft_topk1_partial_argmax_kernel[(bs, splits)](
-        logits,
-        slot.partial_values,
-        slot.partial_indices,
-        logits.stride(0),
-        vocab,
-        splits,
-        BLOCK=_DRAFT_TOPK1_BLOCK,
-        num_warps=8,
-    )
+    if topk_ids is not None:
+        slot.partial_values.fill_(float("-inf"))
+        slot.partial_values[:, :1].copy_(logits)
+        slot.partial_indices[:, :1].copy_(topk_ids)
+    else:
+        assert vocab <= slot.weight.shape[0]
+        assert splits == triton.cdiv(vocab, _DRAFT_TOPK1_BLOCK)
+        _draft_topk1_partial_argmax_kernel[(bs, splits)](
+            logits,
+            slot.partial_values,
+            slot.partial_indices,
+            logits.stride(0),
+            vocab,
+            splits,
+            BLOCK=_DRAFT_TOPK1_BLOCK,
+            num_warps=8,
+        )
     _finalize_and_embed[(bs,)](
         slot.partial_values,
         slot.partial_indices,

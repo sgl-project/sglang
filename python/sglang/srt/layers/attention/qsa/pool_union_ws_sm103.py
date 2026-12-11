@@ -622,6 +622,99 @@ def _launch_ws(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, m_buf, l_
     )
 
 
+# L38: SGLANG_Q38_QSA_TRT_VERIFY=1 serves the verify with TRT-LLM's grouped e4m3 kernel (qsa_paged_sparse_gqa_fp8_verify,
+# vendored as l38_trtllm on PYTHONPATH): the token union built in shared memory from per-row bitmaps, so kernel U and
+# the merge (one-wave plans) go away; kernel 1 (new K/V write) stays. Our pool is viewed as [pages, kv heads, page, dim].
+_TRT_VERIFY = _env_flag("SGLANG_Q38_QSA_TRT_VERIFY")
+_TRT_PAGE = _env_num("SGLANG_Q38_QSA_TRT_VERIFY_PAGE", 64, int)
+# TRT's wide plan holds 4 rows' bitmaps only up to 262016 tokens a table row (its engine's max_seq_len); our
+# req_to_token rows are wider (>= 262144), so the table is cut there: a request past it would lose its tail.
+_TRT_MAX_TOKENS = _env_num("SGLANG_Q38_QSA_TRT_VERIFY_MAX_TOKENS", 262016, int)
+_TRT_COLS: dict = {}
+_TRT_LOGGED: set = set()
+if _TRT_VERIFY:
+    from sglang.kernels.ops.trtllm_cute import qsa_paged_sparse_gqa_fp8_verify as _trt_v
+    from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices as _trt_expand
+
+
+# L51: SGLANG_Q38_QSA_TRT_VERIFY_GLUE=1 builds the block table, request rows and column grid once per verify forward
+# (they are the same for every QSA layer) instead of once per layer, drops the no-op .long() casts the Triton
+# expand does not need, and returns TRT's output without the copy into a scratch `out` the caller did not pass.
+# A forward is detected by the layer that built an entry seeing it again (layers run in a fixed order).
+_L51_GLUE = _env_flag("SGLANG_Q38_QSA_TRT_VERIFY_GLUE")
+_L51_TABLES: dict = {}
+_L51_LOGGED: set = set()
+_L51_KEEP: list = []  # tables built under capture: a graph reads them, so they are never freed
+# SGLANG_Q38_QSA_BLOCK_TABLE_CACHE (default off): the verify block table + row index in one Triton launch (l44_btable.py),
+# bitwise equal to the torch gather // page above; replaces ~7 small launches per verify forward.
+_L44_BTABLE = _env_flag("SGLANG_Q38_QSA_BLOCK_TABLE_CACHE")
+_L44_BTABLE_LOGGED: set = set()
+if _L44_BTABLE:
+    from sglang.srt.layers.attention.qsa.block_table_cache import btable as _l44_btable
+
+
+def _trt_verify_tables(k_cache, req_to_token, row_requests, rows, width, page, device):
+    key = (device, req_to_token.data_ptr(), req_to_token.shape[1], row_requests.data_ptr(), rows, width, page)
+    ent = _L51_TABLES.get(key)
+    kp = k_cache.data_ptr()
+    if ent is None or ent[0] == kp:
+        cols = _TRT_COLS.get((device, req_to_token.shape[1]))
+        if cols is None:
+            cols = _TRT_COLS[(device, req_to_token.shape[1])] = torch.arange(
+                0, min(req_to_token.shape[1], _TRT_MAX_TOKENS), page, device=device)
+        if _L44_BTABLE and req_to_token.dtype == torch.int32 and req_to_token.stride(1) == 1 \
+                and row_requests.shape[0] == rows and rows % width == 0:
+            table, ridx = _l44_btable(req_to_token, row_requests, rows, width, page, _TRT_MAX_TOKENS)
+            if rows not in _L44_BTABLE_LOGGED:
+                _L44_BTABLE_LOGGED.add(rows)
+                logger.info("L44_BTABLE_ENGAGED rows=%d", rows)
+        else:
+            reqs = row_requests[::width].long()
+            table = (req_to_token[reqs[:, None], cols[None, :]] // page).contiguous()
+            ridx = torch.arange(rows // width, device=device, dtype=torch.int32).repeat_interleave(width)
+        owner = kp if ent is None else ent[0]
+        ent = _L51_TABLES[key] = (owner, table, ridx)
+        if torch.cuda.is_current_stream_capturing():
+            _L51_KEEP.append(ent)
+    return ent[1], ent[2]
+
+
+def _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions, width,
+                scale, ratio, out):
+    rows, (kv_heads, dim), page = q3.shape[0], k_cache.shape[1:], _TRT_PAGE
+    npages = k_cache.shape[0] // page
+    kc = k_cache[: npages * page].view(npages, page, kv_heads, dim).permute(0, 2, 1, 3)
+    vc = v_cache[: npages * page].view(npages, page, kv_heads, dim).permute(0, 2, 1, 3)
+    if _L51_GLUE:
+        table, ridx = _trt_verify_tables(k_cache, req_to_token, row_requests, rows, width, page, q3.device)
+        sel = _trt_expand(block_indices, query_positions, sequence_lens, compress_ratio=ratio,
+                          token_topk=block_indices.shape[1] * ratio)
+        if rows not in _L51_LOGGED:
+            _L51_LOGGED.add(rows)
+            logger.info("L51 TRT glue engaged rows=%d width=%d", rows, width)
+    else:
+        key = (q3.device, req_to_token.shape[1])
+        cols = _TRT_COLS.get(key)
+        if cols is None:
+            cols = _TRT_COLS[key] = torch.arange(0, min(req_to_token.shape[1], _TRT_MAX_TOKENS), page, device=q3.device)
+        reqs = row_requests[::width].long()
+        table = (req_to_token[reqs[:, None], cols[None, :]] // page).contiguous()
+        ridx = torch.arange(rows // width, device=q3.device, dtype=torch.int32).repeat_interleave(width)
+        sel = _trt_expand(block_indices, query_positions.long(), sequence_lens.long(), compress_ratio=ratio,
+                          token_topk=block_indices.shape[1] * ratio).to(torch.int32).contiguous()
+    if not _trt_v.takes_grouped(q3, kc, table, sel, page, width):
+        return None
+    if rows not in _TRT_LOGGED:
+        _TRT_LOGGED.add(rows)
+        logger.info("L38 TRT grouped verify engaged rows=%d width=%d requests=%d plan=%s", rows, width, rows // width,
+                    _trt_v.plan_launch(rows // width, kv_heads, sel.shape[1], _num_sms(q3.device)))
+    res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, sel, ridx, page, scale, width)
+    if out is None:
+        return res.view(rows, -1)
+    out.copy_(res.view(rows, -1))
+    return out
+
+
 def qsa_pool_union_decode_ws(
     q,
     k_cache,
@@ -659,10 +752,12 @@ def qsa_pool_union_decode_ws(
     qh = q3.shape[1]
     assert rows % width == 0
     assert q3.stride(2) == 1 and q3.stride(1) == dim
-    assert k_new.stride(-1) == 1 and k_new.shape[-1] * k_new.shape[-2] == kv_heads * dim
-    assert k_new.dtype == v_new.dtype == k_cache.dtype == v_cache.dtype or (
-        FUSED_FP8_KV_WRITE and k_new.dtype == v_new.dtype == torch.bfloat16 and k_cache.dtype == v_cache.dtype
-    )
+    if write_new_kv:
+        assert k_new.stride(-1) == 1 and k_new.shape[-1] * k_new.shape[-2] == kv_heads * dim
+        assert k_new.dtype == v_new.dtype == k_cache.dtype == v_cache.dtype or (
+            FUSED_FP8_KV_WRITE and k_new.dtype == v_new.dtype == torch.bfloat16 and k_cache.dtype == v_cache.dtype
+        )
+    out_given = out is not None
     if out is None:
         out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
     if rows == 0:
@@ -685,6 +780,11 @@ def qsa_pool_union_decode_ws(
             _qsa_write_new_kv[(rows, kv_heads)](
                 k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0), kv_heads, dim, pdl, num_warps=1, **pdl_kw
             )
+    if _TRT_VERIFY:
+        res = _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens,
+                          query_positions, width, scale, ratio, out if (out_given or not _L51_GLUE) else None)
+        if res is not None:
+            return res
     union._qsa_union_tokens[(requests,)](
         block_indices,
         block_indices.stride(0),

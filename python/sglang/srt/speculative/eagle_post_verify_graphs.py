@@ -221,6 +221,11 @@ class EaglePostVerifyGraphs:
             verify_input.prepared_out_cache_loc is not None,
             # the graphs read the verify logits in place; a runner may own several
             logits_output.next_token_logits.data_ptr(),
+            (
+                0
+                if logits_output.next_token_topk_ids is None
+                else logits_output.next_token_topk_ids.data_ptr()
+            ),
             # and with SGLANG_PERFLL_RS_D1 its hidden rows
             (
                 logits_output.hidden_states.data_ptr()
@@ -262,6 +267,7 @@ class EaglePostVerifyGraphs:
             need_top_p=bool(info.need_top_p_sampling),
             max_top_k=max_top_k,
             logits=logits_output.next_token_logits,
+            topk_ids=logits_output.next_token_topk_ids,
             vocab_shard=(
                 logits_output.next_token_logits_vocab_shard if _SHARDED_VERIFY else None
             ),
@@ -448,6 +454,7 @@ def _sample(slot: SimpleNamespace) -> tuple:
         SimpleNamespace(
             next_token_logits=slot.logits,
             next_token_logits_vocab_shard=slot.vocab_shard,
+            next_token_topk_ids=slot.topk_ids,
         ),
         uno_target_max_top_k=slot.max_top_k,
         simulated_acc_len=staged.get("sim_accept_len"),

@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
 import torch
@@ -130,6 +131,7 @@ def fast_sample(
     sampling_seed: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
+    need_p: bool = True,
 ):
     """Draw from ``probs`` with the exponential-race form of Gumbel-max.
 
@@ -206,6 +208,9 @@ def fast_sample(
             sample_index = scores.argmax(dim=-1, keepdim=True)
     else:
         sample_index = scores.topk(num_samples, dim=-1).indices
+    if not need_p:
+        # SGLANG_Q38_SPEC_FEWER_LAUNCHES: the caller drops sample_p; same draw, one gather fewer
+        return None, sample_index
     sample_p = probs.gather(1, sample_index)
     return sample_p, sample_index
 
@@ -1259,6 +1264,38 @@ def _verify_commit_step_indices(
     return last_correct_step_indices, mamba_steps_to_track
 
 
+# SGLANG_Q38_DRAFT_GLUE: EAGLE v2 arms the eager mamba commit onto a lowest-priority side
+# stream (the post-verify graphs' side commit, which DP attention disables) and joins it
+# after the draft extend; the draft model reads none of the committed state.
+_DRAFT_GLUE_DELAY_CYCLES = int(os.environ.get("SGLANG_Q38_DRAFT_GLUE_DEBUG_DELAY_CYCLES", "0"))
+_side_commit = None
+
+
+def arm_side_mamba_commit() -> None:
+    global _side_commit
+    if _side_commit is None:
+        _side_commit = SimpleNamespace(
+            stream=torch.cuda.Stream(priority=0), done=torch.cuda.Event(), armed=False,
+            pending=False,
+        )
+        logger.info(
+            "Q38_DRAFT_GLUE side mamba commit: side priority %d, forward priority %d, delay %d cycles",
+            _side_commit.stream.priority, torch.cuda.current_stream().priority,
+            _DRAFT_GLUE_DELAY_CYCLES,
+        )
+    _side_commit.armed = True
+
+
+def join_side_mamba_commit() -> None:
+    s = _side_commit
+    if s is None:
+        return
+    s.armed = False
+    if s.pending:
+        torch.cuda.current_stream().wait_event(s.done)
+        s.pending = False
+
+
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
     batch: ScheduleBatch,
@@ -1495,13 +1532,28 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices, mamba_steps_to_track = prepared_step_indices
 
         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
-            attn_backend.update_mamba_state_after_mtp_verify(
+            commit = lambda: attn_backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=last_correct_step_indices,
                 mamba_track_indices=batch.mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
                 model=model_runner.model,
                 req_pool_indices=batch.req_pool_indices[:bs],
             )
+            side = _side_commit
+            if side is None or not side.armed or torch.cuda.is_current_stream_capturing():
+                return commit()
+            side.stream.wait_stream(torch.cuda.current_stream())
+            # main-stream tensors the side stream reads: no reuse before it has run
+            for t in (last_correct_step_indices, mamba_steps_to_track,
+                      batch.mamba_track_indices, batch.req_pool_indices):
+                if t is not None:
+                    t.record_stream(side.stream)
+            with torch.cuda.stream(side.stream):
+                if _DRAFT_GLUE_DELAY_CYCLES:
+                    torch.cuda._sleep(_DRAFT_GLUE_DELAY_CYCLES)
+                commit()
+            side.done.record(side.stream)
+            side.pending = True
 
 
 def spec_prepare_for_decode(batch: ScheduleBatch) -> None:

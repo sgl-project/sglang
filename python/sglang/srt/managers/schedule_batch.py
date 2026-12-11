@@ -181,6 +181,10 @@ logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
 
+import os as _os
+
+_L70_HEAD_SHARD = _os.environ.get("SGLANG_Q38_HEAD_SHARD", "0") == "1"
+
 
 ReturnHiddenStatesMode = Union[bool, Literal["last"]]
 SamplingLogprobsMode = Literal["selected", "support"]
@@ -3933,6 +3937,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
+        if _L70_HEAD_SHARD and not self.sampling_info.is_all_greedy:
+            # SGLANG_Q38_HEAD_SHARD: filter_batch keeps a stale is_all_greedy; once the last top-k
+            # row leaves, the greedy rows must take the greedy verify (the top-K logits cannot feed the dense sampler)
+            if all(r.sampling_params.top_k <= 1 for r in self.reqs):
+                self.sampling_info.is_all_greedy = True
         if self.spec_info:
             self.spec_info.filter_batch(
                 new_indices=keep_indices_device,

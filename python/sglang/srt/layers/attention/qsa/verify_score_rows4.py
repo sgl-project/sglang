@@ -3,7 +3,8 @@ x index heads 0-3 in a single 128x16x128 dot per 128-key tile (grid requests x C
 the index prologue fold. Lengths, page table and the first tile's keys are read before
 griddepcontrol.wait; keys at compressed index >= len(row 0) - 2 (the only slots the fold can write
 this step) are re-read after it. The epilogue matches the grouped scorer: relu, 8-head tree sum with
-zero pads == (h0+h1)+(h2+h3), / scale."""
+zero pads == (h0+h1)+(h2+h3), / scale. `early` releases the dependent top-k at program start (TEP),
+else after the last store (attention-DP decode)."""
 import torch
 import triton
 import triton.language as tl
@@ -15,8 +16,8 @@ _W, _H, _D, _PAGE, _BN = 4, 4, 128, 16, 128
 @triton.jit
 def _verify_score_rows4_kernel(Q, K, PT, LEN, OUT, scale, q_sr, q_sh, k_sp, k_st, pt_sr, o_sr, max_pages,
                          min_scored_len, C: tl.constexpr, BN: tl.constexpr, PAGE: tl.constexpr,
-                         D: tl.constexpr, PDL: tl.constexpr):
-    if PDL:
+                         D: tl.constexpr, PDL: tl.constexpr, EARLY: tl.constexpr = True):
+    if PDL and EARLY:
         tl.extra.cuda.gdc_launch_dependents()
     g = tl.program_id(0)
     cta = tl.program_id(1)
@@ -58,6 +59,8 @@ def _verify_score_rows4_kernel(Q, K, PT, LEN, OUT, scale, q_sr, q_sh, k_sp, k_st
         tl.store(OUT + (base + r)[None, :] * o_sr + cols[:, None], s / scale,
                  mask=cols[:, None] < lens[None, :])
         tile += C
+    if PDL and not EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def applies(q: torch.Tensor, k_cache: torch.Tensor, rows_per_group: int, page_size: int, query_heads: int) -> bool:
@@ -77,7 +80,7 @@ def applies(q: torch.Tensor, k_cache: torch.Tensor, rows_per_group: int, page_si
     )
 
 
-def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, pdl=None):
+def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, pdl=None, early=True):
     rows = q.shape[0]
     pt = page_table.to(torch.int32)
     pt = pt if pt.stride(1) == 1 else pt.contiguous()
@@ -85,7 +88,7 @@ def score(q, k_cache, page_table, context_lens, logits, scale, min_scored_len, p
     _verify_score_rows4_kernel[(rows // _W, _C)](
         q, k_cache, pt, cl, logits, float(scale), q.stride(0), q.stride(1), k_cache.stride(0),
         k_cache.stride(1), pt.stride(0), logits.stride(0), pt.shape[1], int(min_scored_len),
-        C=_C, BN=_BN, PAGE=_PAGE, D=_D, PDL=_PDL if pdl is None else pdl,
+        C=_C, BN=_BN, PAGE=_PAGE, D=_D, PDL=_PDL if pdl is None else pdl, EARLY=early,
         num_warps=4, num_stages=1, launch_pdl=_PDL if pdl is None else pdl,
     )
     return logits

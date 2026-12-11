@@ -67,7 +67,11 @@ from sglang.srt.utils.device_timer import device_timer_ctx
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
-_GRAPH_INPUTS = envs.SGLANG_PERFLL_HOST_GRAPH_INPUTS.get()
+_GRAPH_INPUTS = envs.SGLANG_PERFLL_HOST_GRAPH_INPUTS.get() and os.environ.get("SGLANG_Q38_DRAFT_EXTEND_NO_GRAPH_INPUTS", "0") != "1"  # L70: never engages at DEP8 (padded rounds)
+
+_SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+if _SPEC_GLUE:
+    from sglang.kernels.ops.memory import spec_glue
 logger = logging.getLogger(__name__)
 _Q38C_EXTEND_TOP1_GRAPH = os.environ.get("SGLANG_Q38C_EXTEND_TOP1_GRAPH", "0") == "1"
 # the inputs the post-verify graph writes in place (SGLANG_PERFLL_RS_D1) stay out of the shared pool
@@ -556,14 +560,24 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch,
             )
 
+            # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
+            head_shard_ids = ret.next_token_topk_ids
             if graph_top1 is not None:
-                torch.argmax(
-                    ret.next_token_logits, dim=-1, keepdim=True, out=graph_top1[1]
-                )
+                if head_shard_ids is not None:
+                    graph_top1[1].copy_(head_shard_ids[:, :1])
+                else:
+                    torch.argmax(
+                        ret.next_token_logits, dim=-1, keepdim=True, out=graph_top1[1]
+                    )
             if full_frames:
                 from sglang.kernels.ops.speculative.draft_full_inputs import publish
 
-                torch.argmax(ret.next_token_logits, dim=-1, keepdim=True, out=full_topki)
+                if head_shard_ids is not None:
+                    full_topki.copy_(head_shard_ids[:, :1])
+                else:
+                    torch.argmax(
+                        ret.next_token_logits, dim=-1, keepdim=True, out=full_topki
+                    )
                 for frame in full_frames:
                     publish(
                         frame, token=full_topki, hidden=ret.hidden_states,
@@ -737,6 +751,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.num_accept_tokens.fill_(self.captured_req_width)
             buffers.extend_seq_lens.fill_(self.captured_req_width)
 
+        global_filled = False
         staged = inputs_staged or (
             _GRAPH_INPUTS
             and unpadded
@@ -784,14 +799,38 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 copy_srcs.append(forward_batch.spec_info.num_accept_tokens)
             copy_dsts.append(buffers.select_index[:raw_bs])
             copy_srcs.append(select_index)
-            refresh_track_indices(
-                buffers.mamba_track_indices,
-                forward_batch.mamba_track_indices,
-                raw_bs=raw_bs,
-                bs=bs,
-                copy_dsts=copy_dsts,
-                copy_srcs=copy_srcs,
-            )
+            # L44: constant writes become fields of this grouped copy — the track
+            # index zeroing (a memset) and the two global-count fills below.
+            track_zero = None
+            if (
+                _SPEC_GLUE
+                and buffers.mamba_track_indices is not None
+                and forward_batch.mamba_track_indices is None
+            ):
+                track = buffers.mamba_track_indices[:bs]
+                track_zero = spec_glue.const_like(track, 0)
+            if track_zero is None:
+                refresh_track_indices(
+                    buffers.mamba_track_indices,
+                    forward_batch.mamba_track_indices,
+                    raw_bs=raw_bs,
+                    bs=bs,
+                    copy_dsts=copy_dsts,
+                    copy_srcs=copy_srcs,
+                )
+            else:
+                copy_dsts.append(track)
+                copy_srcs.append(track_zero)
+            if _SPEC_GLUE and self.require_gathered_buffer:
+                pairs = [
+                    (buffers.global_num_tokens_gpu, bs * self.captured_req_width),
+                    (buffers.global_num_tokens_for_logprob_gpu, bs),
+                ]
+                pairs = [(buf, spec_glue.const_like(buf, v)) for buf, v in pairs]
+                if all(src is not None for _, src in pairs):
+                    copy_dsts += [dst for dst, _ in pairs]
+                    copy_srcs += [src for _, src in pairs]
+                    global_filled = True
             _grouped_foreach_copy_(copy_dsts, copy_srcs)
         if host_trace.ENABLED:
             host_trace.mark(host_trace.EXA)
@@ -810,7 +849,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         # TODO(ch-wan): support num_token_non_padded
-        if self.require_gathered_buffer:
+        if self.require_gathered_buffer and not global_filled:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)
             buffers.global_num_tokens_for_logprob_gpu.fill_(bs)
 
@@ -907,6 +946,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             ),
             q38c_draft_top1=(
                 self._q38c_extend_top1.get(shape_key) if raw_bs == bs == 1 else None
+            ),
+            next_token_topk_ids=(
+                None
+                if out.next_token_topk_ids is None
+                else out.next_token_topk_ids[:raw_bs]
             ),
         )
         out.q38_prepared_frames = full_frames

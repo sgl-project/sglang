@@ -574,17 +574,28 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     request must sample with a finite top-k within the compact limit."""
     if not _COMPACT_VERIFY_SAMPLING or batch.forward_mode.is_idle():
         return None
+    from sglang.srt.layers.logits_processor import _HEAD_SHARD
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
     top_ks = [req.sampling_params.top_k for req in batch.reqs]
-    if not top_ks or any(k <= 1 or k > _SPARSE_TOP_K_LIMIT for k in top_ks):
+    if not top_ks or any(k > _SPARSE_TOP_K_LIMIT for k in top_ks):
         return None
+    # SGLANG_Q38_HEAD_SHARD: a top_k 1 row samples column 0 of the merged top-K, the
+    # greedy argmax, so greedy rows share the compact branch with sampled rows
+    if any(k <= 1 for k in top_ks):
+        if not _HEAD_SHARD or all(k <= 1 for k in top_ks):
+            return None
     return max(top_ks)
 
 
 def _target_argmax(
-    logits: torch.Tensor, vocab_shard: Optional[VocabShard]
+    logits: torch.Tensor,
+    vocab_shard: Optional[VocabShard],
+    topk_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if topk_ids is not None:
+        # SGLANG_Q38_HEAD_SHARD: column 0 of the merged top-K is the argmax
+        return topk_ids[:, 0].contiguous()
     if vocab_shard is None:
         if SPEC_ROW_ARGMAX:
             return spec_row_argmax(logits, "verify target")
@@ -757,6 +768,17 @@ def eagle_sample(
         logits_output.next_token_logits = next_token_logits
         logits_output.next_token_logits_vocab_shard = vocab_shard = None
 
+    topk_ids = logits_output.next_token_topk_ids
+    if topk_ids is not None:
+        assert (
+            sampling_info.acc_additive_penalties is None
+            and sampling_info.acc_scaling_penalties is None
+            and sampling_info.logit_bias is None
+            and grammar_mask is None
+            and watermark_state is None
+            and not batch.return_logprob
+        ), "SGLANG_Q38_HEAD_SHARD keeps only the top-K of the verify logits"
+
     sanitize_nan_logits(next_token_logits, "verify: target model logits")
 
     # Apply penalty
@@ -861,11 +883,17 @@ def eagle_sample(
         init=not fused_verify,
     )
 
+    if topk_ids is not None:
+        assert greedy or sparse, (
+            "SGLANG_Q38_HEAD_SHARD needs all-greedy or top-k (1 < k <= "
+            "SGLANG_Q38_HEAD_SHARD_K) sampling for every request"
+        )
+
     # Sample tokens
     target_predict = None
     accept_lens = None
     if greedy:
-        target_predict = _target_argmax(next_token_logits, vocab_shard)
+        target_predict = _target_argmax(next_token_logits, vocab_shard, topk_ids)
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         if fused_verify:
             accept_lens, accept_index = _chain_accept(
@@ -978,13 +1006,26 @@ def eagle_sample(
             sample_uno_tree_target_tokens,
         )
 
-        target_predict = sample_uno_tree_target_tokens(
-            next_token_logits=next_token_logits,
-            sampling_info=sampling_info,
-            batch_size=bs,
-            verify_width=verify_input.draft_token_num,
-            max_top_k=uno_target_max_top_k,
-        )
+        if topk_ids is not None:
+            from sglang.srt.speculative.uno_utils import (
+                sample_uno_tree_target_tokens_from_topk,
+            )
+
+            target_predict = sample_uno_tree_target_tokens_from_topk(
+                topk_logits=next_token_logits,
+                topk_ids=topk_ids,
+                sampling_info=sampling_info,
+                batch_size=bs,
+                verify_width=verify_input.draft_token_num,
+            )
+        else:
+            target_predict = sample_uno_tree_target_tokens(
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                batch_size=bs,
+                verify_width=verify_input.draft_token_num,
+                max_top_k=uno_target_max_top_k,
+            )
         if fused_verify:
             _chain_accept(
                 predict=predict,
@@ -1152,9 +1193,9 @@ def eagle_sample(
 
             # Use target argmax as the synthetic bonus for non-greedy requests.
             if target_predict is None or sparse_bonus_argmax or vocab_shard is not None:
-                target_predict = _target_argmax(next_token_logits, vocab_shard).reshape(
-                    bs, verify_input.draft_token_num
-                )
+                target_predict = _target_argmax(
+                    next_token_logits, vocab_shard, topk_ids
+                ).reshape(bs, verify_input.draft_token_num)
         if chain:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,

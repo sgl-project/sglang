@@ -195,7 +195,7 @@ SGL_DEVICE void qsa_gemma_norm_row(
 }
 
 struct QsaIndexQPrepParams {
-  const void* qk;                 // [tokens, (num_q_heads + 1) * kHeadDim]
+  const void* qk;                 // [tokens, (num_q_heads + 1) * kHeadDim], row stride qk_stride
   void* q_out;                    // [tokens, q_heads_padded, kHeadDim]
   const void* weight;             // [kHeadDim]
   const float* cos_sin_cache;     // [positions_capacity, rotary_dim]
@@ -205,6 +205,7 @@ struct QsaIndexQPrepParams {
   void* key_state_buffer;         // [slots, kHeadDim]
   int64_t* rope_position_buffer;  // [slots, 3]
   int64_t positions_stride;
+  int64_t qk_stride;  // elements between token rows (fused QKV rows when strided)
   int32_t num_axes;
   int32_t num_q_heads;
   int32_t q_heads_padded;
@@ -230,7 +231,7 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
 
   device::PDLWaitPrimary<kUsePDL>();
 
-  const int64_t qk_row = static_cast<int64_t>(token) * (params.num_q_heads + 1) * kHeadDim;
+  const int64_t qk_row = static_cast<int64_t>(token) * params.qk_stride;
   const int64_t loc = params.cache_loc[token];
   int64_t pos[3];
 #pragma unroll
@@ -399,7 +400,7 @@ void qsa_index_q_prep(
   device.set_options<kDLCUDA>();
   constexpr int64_t D = kHeadDim;
 
-  TensorMatcher({tokens, (num_q_heads + 1) * D}).with_dtype<T>().with_device(device).verify(qk);
+  TensorMatcher({tokens, (num_q_heads + 1) * D}).with_dtype<T>().with_device(device).with_strides({-1, 1}).verify(qk);
   auto heads_padded = SymbolicSize{"heads_padded"};
   TensorMatcher({tokens, heads_padded, D}).with_dtype<TOut>().with_device(device).verify(q_out);
   TensorMatcher({D}).with_dtype<T>().with_device(device).verify(weight);
@@ -432,6 +433,7 @@ void qsa_index_q_prep(
       .key_state_buffer = key_state_buffer.data_ptr(),
       .rope_position_buffer = static_cast<int64_t*>(rope_position_buffer.data_ptr()),
       .positions_stride = positions.stride(0),
+      .qk_stride = qk.stride(0),
       .num_axes = static_cast<int32_t>(num_axes),
       .num_q_heads = static_cast<int32_t>(num_q_heads),
       .q_heads_padded = static_cast<int32_t>(q_heads_padded),

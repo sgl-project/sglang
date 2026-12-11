@@ -199,6 +199,7 @@ def _gdn_in_proj_pin_configured() -> bool:
 
 _GDN_IN_PROJ_PIN = _gdn_in_proj_pin_configured()
 _GDN_UCACHE_FUSED_NORM = envs.SGLANG_ENABLE_GDN_UCACHE_FUSED_NORM.get()
+_GDN_VERIFY_CONV_EPILOGUE = os.environ.get("SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE", "0") == "1"
 _gdn_decode_fused_proj_conv = (
     _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 )
@@ -1101,9 +1102,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     return gdn_outproj_batchsplit(projected_input, self.out_proj.weight)
                 return self.out_proj(projected_input)[0]
 
-        projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-            hidden_states
-        )
+        verify_conv = None
+        if _GDN_VERIFY_CONV_EPILOGUE and forward_batch.forward_mode.is_target_verify():
+            # SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE: the verify conv runs as the in_proj epilogue; out[:, :C] stays unwritten
+            verify_conv, fused_out = self._verify_inproj_conv(hidden_states)
+        if verify_conv is not None:
+            projected_states_qkvz = fused_out[:, : self._fused_in_proj_qkvz_width]
+            projected_states_ba = fused_out[:, self._fused_in_proj_qkvz_width :]
+        else:
+            projected_states_qkvz, projected_states_ba = self._forward_input_proj(
+                hidden_states
+            )
 
         if _is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu":
             from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -1186,6 +1195,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 self.head_k_dim,
                 self.head_v_dim,
             )
+            if verify_conv is not None:
+                mixed_qkv = verify_conv
         else:
             query, key, value, z, b, a = self.fix_query_key_value_ordering(
                 projected_states_qkvz, projected_states_ba
@@ -1248,6 +1259,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 a=a,
                 b=b,
                 gdn_ucache_norm=(z, self.norm.weight, self.norm.eps),
+                **({"q38_conv_applied": True} if verify_conv is not None else {}),
             )
             if isinstance(attn_result, tuple):
                 normalized = attn_result[0]  # [tokens, HV, V] rows, gated and normalized
@@ -1325,6 +1337,36 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         output, _ = self.out_proj(core_attn_out)
         return output
+
+    def _verify_inproj_conv(self, hidden_states):
+        """(conv_out, in_proj out) when the GDN backend engages the conv epilogue for this verify, else (None, None)."""
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        backend = get_attn_backend()
+        backend = getattr(backend, "linear_attn_backend", backend)
+        rows = backend.verify_conv_epilogue_rows(self.attn)
+        if not rows:
+            return None, None
+        w = self._fused_in_proj_weight
+        # The backend already chose the conv epilogue for this verify: a layer that cannot take it must fail loudly.
+        if not (
+            rows == hidden_states.shape[0] and hidden_states.dim() == 2
+            and hidden_states.dtype == torch.bfloat16 and self.attn_tp_size == 1
+            and w is not None and w.dtype == torch.bfloat16 and tuple(w.shape) == (16480, 2560)
+            and self._fused_in_proj_qkvz_width == 16384
+            and self.activation in ("silu", "swish") and self.attn.bias is None
+            and not getattr(backend, "supports_packed_verify", False)
+        ) or not (
+            _GDN_UCACHE_FUSED_NORM and self.norm.group_size is None and self.norm.bias is None
+            and self.norm.norm_before_gate and self.norm.activation == "sigmoid"
+            and self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+        ):
+            raise ValueError(
+                f"GDN_VERIFY_CONV_EPILOGUE engaged at {rows} rows but layer {self.layer_id} cannot take it "
+                f"(hidden {tuple(hidden_states.shape)}, attn TP {self.attn_tp_size}, in_proj "
+                f"{None if w is None else (tuple(w.shape), w.dtype)})"
+            )
+        return backend.verify_inproj_conv(self.attn, hidden_states.contiguous(), w)
 
     def _fused_verify_glue_eligible(self, hidden_states, forward_batch):
         if not (
@@ -1721,9 +1763,11 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         k = k_by_head.view(k.shape)
         return q, k
 
-    def forward_prepare_cuda_fused(self, positions, hidden_states, kv_fold=None):
-        """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
-        qkv, _ = self.qkv_proj(hidden_states)
+    def forward_prepare_cuda_fused(self, positions, hidden_states, kv_fold=None, qkv=None):
+        """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave.
+        ``qkv``: a precomputed (possibly row-strided) qkv_proj output to use instead."""
+        if qkv is None:
+            qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1

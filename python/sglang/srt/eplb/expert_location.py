@@ -374,6 +374,15 @@ class ExpertLocationMetadata:
             )
         # Every replica on every rank: logical_to_all_physical_map may narrow the
         # dispatch candidates to one replica, but the loaders must fill every slot.
+        cache = getattr(self, "_load_l2p", None)
+        if cache is not None:
+            d = cache.get(layer_id)
+            if d is None:
+                d = {}
+                for p, l in enumerate(cpu_map[layer_id].tolist()):
+                    d.setdefault(l, []).append(p)
+                cache[layer_id] = d
+            return list(d.get(logical_expert_id, ()))
         return (cpu_map[layer_id] == logical_expert_id).nonzero().flatten().tolist()
 
 

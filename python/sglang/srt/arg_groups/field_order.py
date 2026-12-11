@@ -567,5 +567,6 @@ POSITIONAL_FIELD_ORDER = (
     "ple_offload_shared_name",
     "ple_offload_shared_role",
     "hicache_mamba_size_gb",
+    "hicache_host_pin_stagger_secs",
 )
 # fmt: on

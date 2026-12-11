@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
+import os
+
 import torch
 
 from sglang.srt.environ import envs
@@ -46,6 +48,10 @@ if TYPE_CHECKING:
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
 _FIELD_COPY = envs.SGLANG_PERFLL_HOST_FIELD_COPY.get()
 _FILL_PLAN = envs.SGLANG_PERFLL_HOST_FILL_PLAN.get()
+
+_SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+if _SPEC_GLUE:
+    from sglang.kernels.ops.memory import spec_glue
 
 
 def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
@@ -230,6 +236,11 @@ class GraphSlot:
     source_fn: Optional[
         Callable[[ForwardBatch, FillContext], Optional[torch.Tensor]]
     ] = None
+    # SGLANG_Q38_SPEC_GLUE: ``(buffer, fb, ctx) -> (dst, constant src) | None``; a pair
+    # joins the grouped copy and replaces this slot's ``post_fill``.
+    l44_pair: Optional[Callable[[torch.Tensor, ForwardBatch, FillContext], Any]] = (
+        None
+    )
 
     # runtime
     buffer: Optional[torch.Tensor] = field(default=None, repr=False)
@@ -473,7 +484,7 @@ class CudaGraphBufferRegistry:
             plan = self._fill_plans.get(key)
             if plan is None:
                 plan = self._fill_plans[key] = self._build_fill_plan(ctx, skip_slots=skip_slots)
-            self._fill_with_plan(plan, forward_batch, ctx)
+            self._fill_with_plan(plan, forward_batch, ctx, skip_slots)
             return
 
         # Phase 1: reset padded regions where it matters (none when neither
@@ -534,6 +545,11 @@ class CudaGraphBufferRegistry:
             else:
                 gpu_dsts.append(dst)
                 gpu_srcs.append(src)
+        paired = (
+            self._l44_pairs(forward_batch, ctx, skip_slots, gpu_dsts, gpu_srcs)
+            if _SPEC_GLUE
+            else ()
+        )
         if gpu_dsts:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in zip(cpu_dsts, cpu_srcs):
@@ -546,9 +562,30 @@ class CudaGraphBufferRegistry:
                 or slot.buffer is None
                 or slot.post_fill is None
                 or slot.name in skip_slots
+                or slot.name in paired
             ):
                 continue
             slot.post_fill(slot.buffer, forward_batch, ctx)
+
+    def _l44_pairs(self, forward_batch, ctx, skip_slots, dsts, srcs) -> set:
+        """Append the constant-source copies that stand in for post_fill hooks;
+        returns the names of the slots they cover."""
+        paired = set()
+        for slot in self._slots.values():
+            if (
+                slot.l44_pair is None
+                or not slot.enabled
+                or slot.buffer is None
+                or slot.name in skip_slots
+            ):
+                continue
+            pair = slot.l44_pair(slot.buffer, forward_batch, ctx)
+            if pair is None:
+                continue
+            dsts.append(pair[0])
+            srcs.append(pair[1])
+            paired.add(slot.name)
+        return paired
 
     def copy_slots(self, sources: Dict[str, torch.Tensor]) -> None:
         """``fill_from`` for an unpadded batch, by slot name: no padding reset or hooks,
@@ -589,7 +626,7 @@ class CudaGraphBufferRegistry:
                 post_fills.append(slot)
         return resets, copies, post_fills
 
-    def _fill_with_plan(self, plan: tuple, forward_batch, ctx: FillContext) -> None:
+    def _fill_with_plan(self, plan: tuple, forward_batch, ctx: FillContext, ctx_skip=frozenset()) -> None:
         resets, copies, post_fills = plan
         for slot, raw_n, padded_n in resets:
             slot.reset_padding(raw_n, padded_n)
@@ -611,12 +648,15 @@ class CudaGraphBufferRegistry:
             else:
                 gpu_dsts.append(dst)
                 gpu_srcs.append(src)
+        # L70: keep L44 GLUE's constant-source pairs under the plan (else each post_fill is its own fill kernel)
+        paired = self._l44_pairs(forward_batch, ctx, ctx_skip, gpu_dsts, gpu_srcs) if _SPEC_GLUE else ()
         if gpu_dsts:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in cpu_pairs:
             dst.copy_(src)
         for slot in post_fills:
-            slot.post_fill(slot.buffer, forward_batch, ctx)
+            if slot.name not in paired:
+                slot.post_fill(slot.buffer, forward_batch, ctx)
 
     def extract_buffer(
         self,
@@ -794,6 +834,7 @@ def build_decode_registry(
     if enable_num_token_non_padded:
         from sglang.srt.model_executor.forward_batch_info import (
             compute_local_num_token_non_padded,
+            compute_local_num_token_non_padded_cpu,
         )
 
         def _num_token_non_padded_post_fill(buf, fb, ctx):
@@ -820,6 +861,26 @@ def build_decode_registry(
                 )
             )
 
+        def _num_token_non_padded_pair(buf, fb, ctx):
+            # The host twin of the device count gives the same clamp result.
+            count = fb.global_num_token_non_padded_cpu
+            if fb.global_num_token_non_padded is None or count is None:
+                return None
+            sharded = not enable_prefill_cp and attn_tp_sharded_fn(
+                ctx.padded_num_tokens
+            )
+            value = compute_local_num_token_non_padded_cpu(
+                global_num_token_non_padded=int(count),
+                num_tokens_per_dp=ctx.padded_num_tokens,
+                sharded=sharded,
+            )
+            if spec_glue.CHECK:
+                assert int(fb.global_num_token_non_padded) == int(count), (
+                    "L44: global_num_token_non_padded device/host mismatch"
+                )
+            src = spec_glue.const_like(buf, value)
+            return None if src is None else (buf, src)
+
         slots.append(
             GraphSlot(
                 "num_token_non_padded",
@@ -828,6 +889,7 @@ def build_decode_registry(
                 axis="none",
                 copy_from_fb=False,
                 post_fill=_num_token_non_padded_post_fill,
+                l44_pair=_num_token_non_padded_pair,
             )
         )
 
@@ -839,6 +901,12 @@ def build_decode_registry(
             # Only the gathered (DP) path writes a value; otherwise left as init.
             if require_gathered_buffer:
                 buf.fill_(ctx.padded_num_tokens)
+
+        def _global_num_tokens_pair(buf, fb, ctx):
+            if not require_gathered_buffer:
+                return None
+            src = spec_glue.const_like(buf, ctx.padded_num_tokens)
+            return None if src is None else (buf, src)
 
         _global_shape = (
             (lambda _bs, _mt: (num_dp_ranks,))
@@ -857,6 +925,7 @@ def build_decode_registry(
                     axis="none",
                     copy_from_fb=False,
                     post_fill=_global_num_tokens_post_fill,
+                    l44_pair=_global_num_tokens_pair,
                 )
             )
 

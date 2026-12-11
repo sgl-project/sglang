@@ -2118,6 +2118,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return dataclasses.replace(
                 output,
                 next_token_logits=next_token_logits,
+                next_token_topk_ids=(
+                    output.next_token_topk_ids[: self.raw_num_token]
+                    if output.next_token_topk_ids is not None
+                    else None
+                ),
                 full_logits=full_logits,
                 hidden_states=(
                     output.hidden_states[: self.raw_num_token]

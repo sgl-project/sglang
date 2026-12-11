@@ -18,10 +18,14 @@ differ at the BF16-ulp level: not bitwise for the draft; target-verified tokens 
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from sglang.srt.layers.attention.qsa import pool_union_decode as union
 from sglang.srt.layers.attention.qsa import pool_union_ws
+
+_DRAFT_EXTEND_GLUE = os.environ.get("SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE", "0") == "1"
 
 WIDTH = 4
 
@@ -53,6 +57,15 @@ def attend(
 ) -> torch.Tensor:
     """Writes k/v_new at loc and returns the rows' sparse attention [rows, QH * D], as the stock store + packed
     trtllm decode over token_indices would (up to rounding)."""
+    if _DRAFT_EXTEND_GLUE:
+        from sglang.srt.layers.attention.qsa import draft_extend_glue
+
+        out = draft_extend_glue.attend(
+            q=q, k_new=k_new, v_new=v_new, k_cache=k_cache, v_cache=v_cache, loc=loc, req_to_token=req_to_token,
+            row_requests=row_requests, token_indices=token_indices, scale=scale, width=WIDTH,
+        )
+        if out is not None:
+            return out
     blocks = block_indices_of(token_indices, ratio=ratio, block_topk=block_topk)
     ws = pool_union_ws
     if torch.cuda.get_device_capability(q.device) == (10, 3):

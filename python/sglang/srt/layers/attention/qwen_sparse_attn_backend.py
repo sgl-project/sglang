@@ -85,6 +85,19 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # Default off, read once: MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
+# L44, default off, read once: the verify/draft fallback hands BF16 K/V to _qsa_fused_kv_prepare, which
+# casts them while it writes the pool and packs (bitwise the stock k.to/v.to), saving two torch casts a layer.
+_L44_KV_CAST_IN_PREPARE = os.environ.get("SGLANG_Q38_QSA_KV_CAST_IN_PREPARE", "0") == "1"
+# SGLANG_L44_ELFOLD (default off): MTP draft decode keeps BF16 k/v into _qsa_fused_kv_prepare (needs
+# SGLANG_Q38_QSA_KV_CAST_IN_PREPARE); draft extend writes them with one E4M3 cast write instead of 2 casts + store.
+_L44_ELFOLD = os.environ.get("SGLANG_L44_ELFOLD", "0") == "1"
+_L44_ELFOLD_LOGGED = set()
+
+
+def _l44_elfold_once(part, rows):
+    if (part, rows) not in _L44_ELFOLD_LOGGED:  # once per row count, at graph capture
+        _L44_ELFOLD_LOGGED.add((part, rows))
+        logger.info("L44_ELFOLD_ENGAGED part=%s rows=%d", part, rows)
 # Default 0 = off, read once: cap on the context tokens one union-prefill pack holds; larger batches
 # are packed and attended in request groups (see _qsa_union_chunk_prefill). 2097152 = 2 GiB per BF16 K or V.
 _K14_UNION_PACK_MAX_TOKENS = int(os.environ.get("SGLANG_K14_UNION_PACK_MAX_TOKENS", "0") or 0)
@@ -147,6 +160,21 @@ _QSA_POOL_DECODE_MAX_ROWS = 64
 # Row cap of the GB300 TEP E4M3 pool verify path.
 _QSA_POOL_E4M3_MAX_ROWS = 64
 # Opt-in FP8 pool-read verify attention (qsa/pool_union_decode.py); off by default, read once.
+# L57 (opt-in): a target verify over an E4M3 pool runs TRT's CuTe split-K sparse GQA (qsa/l57_gqa_splitk_cute.py,
+# vendored qsa_sparse_gqa_splitk_cute) on the pool in place: req_to_token as a one-token block table, the expanded
+# selection, the output gate in its merge. 1 = groups past eight q heads a KV head (DEP8 24/2); 2 = every group.
+_L57_TRTS_GQA = int(os.environ.get("SGLANG_Q38_QSA_TRT_SPLITK_GQA", "0") or 0)
+_L57_TRTS_MAX_ROWS = int(os.environ.get("SGLANG_Q38_QSA_TRT_SPLITK_GQA_MAX_ROWS", "128") or 128)
+_QSA_GROUP_ATTN_TP = os.environ.get("SGLANG_Q38_QSA_GROUP_ATTN_TP", "0") == "1"
+
+
+def _qsa_attn_tp1() -> bool:
+    """TP1 attention: whole-model TP 1, or attention-DP ranks with attention TP 1 (SGLANG_Q38_QSA_GROUP_ATTN_TP)."""
+    p = get_parallel()
+    return (p.attn_tp_size if _QSA_GROUP_ATTN_TP else p.tp_size) == 1
+_L57_TRT_TOPK_CHECK = int(os.environ.get("SGLANG_L57_TRT_TOPK_CHECK", "0") or 0)
+_l57_check_done = []
+_l57_trts_logged = set()
 _QSA_FP8_POOL_VERIFY = os.environ.get("SGLANG_QSA_FP8_POOL_VERIFY", "").strip().lower() in (
     "1",
     "true",
@@ -414,6 +442,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 get_parallel().tp_size == 1
                 or (get_parallel().tp_size == 4
                     and os.environ.get("SGLANG_Q38C_MK_MTP", "0") == "1")
+                # SGLANG_Q38_DRAFT_GLUE: DP attention packs the draft's KV per rank, as TP1 does
+                or (os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
+                    and get_parallel().attn_tp_size == 1)
             )
             and get_spec().speculative_num_steps == 3
             and get_spec().speculative_eagle_topk == 1
@@ -2031,8 +2062,16 @@ class QwenSparseAttnBackend(AttentionBackend):
     def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices, output_gate=None, kv_prestored=False):
         prefix = self._fused_kv_prefix(
             q, k, v, layer, forward_batch, indices,
-            defer_fp8_cast=qsa_pool_decode.FUSED_FP8_KV_WRITE
-            and forward_batch.forward_mode.is_target_verify(),
+            defer_fp8_cast=(
+                qsa_pool_decode.FUSED_FP8_KV_WRITE
+                and forward_batch.forward_mode.is_target_verify()
+            )
+            or (
+                _L44_ELFOLD
+                and _L44_KV_CAST_IN_PREPARE
+                and forward_batch.forward_mode.is_decode()
+                and not (_K14_MTP_POOL_DECODE and get_parallel().tp_size == 1)
+            ),
         )
         if prefix is None:
             return None
@@ -2190,9 +2229,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                 return output, True
             return output
         if (
+            _L57_TRTS_GQA
+            and mode.is_target_verify()
+            and is_sm100_supported()
+            and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
+            and rows <= _L57_TRTS_MAX_ROWS
+            and kc.dtype == vc.dtype == torch.float8_e4m3fn
+            and q.dtype == torch.bfloat16
+            and (_L57_TRTS_GQA == 2 or layer.tp_q_head_num // kc.shape[1] > 8)
+            and self._uses_block_indices(indices)
+            and indexer is not None
+            and indexer.decode_logical_positions is not None
+        ):
+            return self._l57_trts_verify(q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices,
+                                         output_gate, kv_prestored)
+        if (
             _QSA_FP8_POOL_VERIFY
             and mode.is_target_verify()
-            and get_parallel().tp_size == 1
+            and _qsa_attn_tp1()
             and is_sm100_supported()
             and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
             and _qsa_pool_decode_enabled()
@@ -2207,9 +2261,16 @@ class QwenSparseAttnBackend(AttentionBackend):
                     union, q, k, v, kc, vc, loc, layer, forward_batch, metadata,
                     indices, width, kv_prestored,
                 )
-        if k.dtype != kc.dtype:  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
+        if k.dtype != kc.dtype and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
+            _L44_KV_CAST_IN_PREPARE
+            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and get_parallel().tp_size == 1)
+            and k.stride(-1) == v.stride(-1) == 1
+            and (k.dim() == 2 or k.stride(-2) == v.stride(-2) == kc.shape[-1])
+        ):
             k = k.to(kc.dtype)
             v = v.to(vc.dtype)
+        if _L44_ELFOLD and k.dtype != kc.dtype and mode.is_decode():
+            _l44_elfold_once("cast", rows)
         if (
             _K14_MTP_POOL_DECODE
             and mode.is_decode()
@@ -2243,6 +2304,67 @@ class QwenSparseAttnBackend(AttentionBackend):
             trtllm_decode,
             new_kv=(k, v, loc, width),
         )
+
+    def _l57_trts_verify(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, output_gate,
+                         kv_prestored):
+        """SGLANG_Q38_QSA_TRT_SPLITK_GQA: the verify's sparse GQA on TRT's split-K kernel over the E4M3 pool in place."""
+        from sglang.srt.layers.attention.qsa import gqa_splitk_cute as trts
+        from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
+
+        rows = indices.shape[0]
+        row_requests = metadata.row_req_pool_indices
+        if row_requests is None:
+            row_requests = forward_batch.req_pool_indices
+        if not kv_prestored:
+            if k.dtype != kc.dtype:  # deferred by _fused_kv_prefix (SGLANG_QSA_FUSED_FP8_KV_WRITE): one cast write
+                qsa_pool_decode.write_new_kv_e4m3(
+                    kc, vc, k.reshape(rows, -1), v.reshape(rows, -1), loc, rows, kc.shape[1], kc.shape[2], True,
+                    {"launch_pdl": True},
+                )
+            else:
+                k3, v3 = k.reshape(rows, -1), v.reshape(rows, -1)
+                qsa_pool_decode._qsa_write_new_kv[(rows, kc.shape[1])](
+                    kc, vc, k3, v3, loc, k3.stride(0), v3.stride(0), kc.shape[1], kc.shape[2], True,
+                    num_warps=1, launch_pdl=True,
+                )
+        sel = getattr(indices, "_draft_extend_tokens", None)  # SGLANG_Q38_QSA_TRT_VERIFY_TOPK: the top-k launch already expanded
+        if sel is None or _L57_TRT_TOPK_CHECK > len(_l57_check_done):
+            own = expand_qsa_block_indices(
+                indices, metadata.indexer_metadata.decode_logical_positions, metadata.sequence_lengths,
+                self.compress_ratio, indices.shape[1] * self.compress_ratio,
+            ).to(torch.int32)
+            if sel is not None and not torch.cuda.is_current_stream_capturing():
+                _l57_check_done.append(1)
+                same = (sel.sort(dim=1).values == own.sort(dim=1).values).all(dim=1)
+                logger.info("L57 trt topk check %d/%d rows=%d token sets equal %d/%d",
+                            len(_l57_check_done), _L57_TRT_TOPK_CHECK, rows, int(same.sum()), rows)
+            if sel is None:
+                sel = own
+        gate = None
+        if (
+            output_gate is not None
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.shape[0] == rows
+            and output_gate.stride(-1) == 1
+            and output_gate.numel() == rows * layer.tp_q_head_num * layer.head_dim
+        ):
+            gate = output_gate.reshape(rows, layer.tp_q_head_num * layer.head_dim)
+        q3 = q.reshape(rows, layer.tp_q_head_num, layer.head_dim)
+        out = trts.sparse_gqa_decode(
+            q3, kc.unsqueeze(2), vc.unsqueeze(2), self.req_to_token_pool.req_to_token, sel,
+            row_requests, 1, layer.scaling, output_gate=gate, max_rows=_L57_TRTS_MAX_ROWS,
+        ).reshape(rows, -1)
+        key = (rows, getattr(indices, "_draft_extend_tokens", None) is not None)
+        if key not in _l57_trts_logged:
+            _l57_trts_logged.add(key)
+            logger.info("L57 trts splitk engaged rows=%d q_heads=%d kv_heads=%d width=%d gate=%s pre_sel=%s",
+                        rows, layer.tp_q_head_num, kc.shape[1], sel.shape[1], gate is not None,
+                        getattr(indices, "_draft_extend_tokens", None) is not None)
+        if output_gate is not None:
+            if gate is None:
+                return out, False
+            return out, True
+        return out
 
     def _qsa_fp8_pool_verify(
         self, union, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, width,
@@ -2318,9 +2440,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                 union_output = self._qsa_draft_extend_union(q, k, v, layer, forward_batch, topk_indices)
                 if union_output is not None:
                     return union_output
-            self.kv_layers.layer(layer.layer_id).store(
-                layer, forward_batch.out_cache_loc, k, v
-            )
+            if not (_L44_ELFOLD and self._l44_elfold_store(k, v, layer, forward_batch)):
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, forward_batch.out_cache_loc, k, v
+                )
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         num_output_rows = q.shape[0]
         num_valid_rows = topk_indices.shape[0]
@@ -2492,6 +2615,53 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._pad_extend_output(output, num_output_rows)
 
+    def _l44_elfold_store(self, k, v, layer, forward_batch):
+        """SGLANG_L44_ELFOLD: a draft extend's BF16 k/v go into the FP8 pool through one cast write
+        (_qsa_write_new_kv_e4m3, checked equal to torch's cast) instead of two casts + store_kvcache.
+        False keeps the stock store."""
+        loc = forward_batch.out_cache_loc
+        if not (
+            forward_batch.forward_mode.is_draft_extend_v2()
+            and self._fused_kv_pool_eligible
+            and k is not None
+            and v is not None
+            and k.is_cuda
+            and k.dtype == v.dtype == torch.bfloat16
+            and isinstance(loc, torch.Tensor)
+            and loc.ndim == 1
+            and loc.is_contiguous()
+            and 0 < loc.numel() == k.shape[0] == v.shape[0]
+        ):
+            return False
+        kc = self.token_to_kv_pool.layer_router.read(layer.layer_id).key()
+        vc = self.token_to_kv_pool.layer_router.read(layer.layer_id).value()
+        if not (
+            kc.ndim == 3
+            and vc.shape == kc.shape
+            and kc.is_contiguous()
+            and vc.is_contiguous()
+            and kc.dtype == vc.dtype == torch.float8_e4m3fn
+        ):
+            return False
+        rows, (heads, dim) = loc.numel(), kc.shape[1:]
+        flat = []
+        for t in (k, v):
+            if t.numel() != rows * heads * dim or t.stride(-1) != 1:
+                return False
+            if t.dim() == 3 and not (t.shape[1:] == (heads, dim) and t.stride(1) == dim):
+                return False
+            if t.dim() not in (2, 3):
+                return False
+            flat.append(t.as_strided((rows, heads * dim), (t.stride(0), 1)))
+        if not qsa_pool_decode.write_new_kv_e4m3_ok(kc, vc):
+            return False
+        qsa_pool_decode._qsa_write_new_kv_e4m3[(rows, heads)](
+            kc, vc, flat[0], flat[1], loc, flat[0].stride(0), flat[1].stride(0), heads, dim, False,
+            num_warps=1,
+        )
+        _l44_elfold_once("cast", rows)
+        return True
+
     def _k14_extend_selected(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows):
         """SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN (with SGLANG_K14_DRAFT_EXTEND_PRUNE): write every row's new
         K/V, then attend only each request's select_index row (the one the lm_head and the next draft step
@@ -2550,7 +2720,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.is_cuda
             and k is not None
             and v is not None
-            and get_parallel().tp_size == 1
+            and _qsa_attn_tp1()
             and is_sm100_supported()
             and isinstance(indices, torch.Tensor)
             and profile is not None

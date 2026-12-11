@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import warnings
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -92,6 +93,10 @@ _skip_attn_backend_init_warned = False
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
+_SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+_L44_SC = os.environ.get("SGLANG_Q38_SPEC_SCALAR_CACHE", "") == "1"
+if _L44_SC:
+    from sglang.srt.model_executor import scalar_cache
 
 logger = logging.getLogger(__name__)
 _mrope_text_device_logged = False
@@ -962,15 +967,33 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         pin_memory = is_pin_memory_available(device)
-        self.global_num_tokens_gpu = torch.tensor(
-            global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
-        ).to(device, non_blocking=True)
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
-        self.global_num_tokens_for_logprob_gpu = torch.tensor(
-            global_num_tokens_for_logprob,
-            dtype=torch.int64,
-            pin_memory=pin_memory,
-        ).to(device, non_blocking=True)
+        hit = (
+            scalar_cache.get_counts(device, global_num_tokens, global_num_tokens_for_logprob, self.batch_size)
+            if _L44_SC
+            else None
+        )
+        if hit is not None:
+            self.global_num_tokens_gpu, self.global_num_tokens_for_logprob_gpu = hit
+        elif _SPEC_GLUE:
+            # One pinned staging tensor and one HtoD copy for both lists (L44).
+            n = len(global_num_tokens)
+            both = torch.tensor(
+                list(global_num_tokens) + list(global_num_tokens_for_logprob),
+                dtype=torch.int64,
+                pin_memory=pin_memory,
+            ).to(device, non_blocking=True)
+            self.global_num_tokens_gpu = both[:n]
+            self.global_num_tokens_for_logprob_gpu = both[n:]
+        else:
+            self.global_num_tokens_gpu = torch.tensor(
+                global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+            ).to(device, non_blocking=True)
+            self.global_num_tokens_for_logprob_gpu = torch.tensor(
+                global_num_tokens_for_logprob,
+                dtype=torch.int64,
+                pin_memory=pin_memory,
+            ).to(device, non_blocking=True)
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
 
@@ -1393,11 +1416,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         else:
             num_tokens = 0
         if enable_num_token_non_padded():
-            self.global_num_token_non_padded = torch.tensor(
-                num_tokens,
-                dtype=torch.int32,
-                pin_memory=is_pin_memory_available(device),
-            ).to(device, non_blocking=True)
+            if _L44_SC:
+                self.global_num_token_non_padded = scalar_cache.get_ntnp(device, num_tokens, self.batch_size)
+            else:
+                self.global_num_token_non_padded = torch.tensor(
+                    num_tokens,
+                    dtype=torch.int32,
+                    pin_memory=is_pin_memory_available(device),
+                ).to(device, non_blocking=True)
         self.global_num_token_non_padded_cpu = num_tokens
 
     def set_local_num_token_non_padded(self, *, sharded: bool) -> None:
@@ -1812,6 +1838,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         assert self.global_num_tokens_cpu is not None
         assert self.global_num_tokens_for_logprob_cpu is not None
+        if _L44_SC:
+            scalar_cache.unshare(self)  # the eager padding below writes these in place
 
         self._original_batch_size = self.batch_size
         global_num_tokens = list(self.global_num_tokens_cpu)

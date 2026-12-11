@@ -782,6 +782,8 @@ class FutureMap:
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
         relay = self._relay
+        if _L70_FUSED_STASH and _l70_fused_stash(self, indices, payload, relay):
+            return
         if relay is not None and payload.bonus_tokens is relay.published_bonus:
             relay.published_bonus = None
         else:
@@ -810,3 +812,36 @@ class FutureMap:
             self.dsa_topk_indices_buf[indices] = payload.dsa_topk_indices.to(
                 self.dsa_topk_indices_buf.dtype
             )
+
+
+# SGLANG_Q38_SPEC_FUSED_STASH: the _stash scatters below (bonus, top-k p/index, hidden rows, draft
+# probs, DSA indices) as one Triton launch; same values, request pool indices are distinct.
+import logging as _l70_logging
+import os as _os
+
+_L70_FUSED_STASH = _os.environ.get("SGLANG_Q38_SPEC_FUSED_STASH", "0") == "1"
+_L70_STASH_LOGGED = False
+
+
+def _l70_fused_stash(fm, indices, payload, relay) -> bool:
+    global _L70_STASH_LOGGED
+    from sglang.srt.managers.fused_stash import fused_stash
+
+    skip_bonus = relay is not None and payload.bonus_tokens is relay.published_bonus
+    pairs = [] if skip_bonus else [(fm.output_tokens_buf, payload.bonus_tokens)]
+    if fm.need_topk and payload.topk_p is not None:
+        pairs += [(fm.topk_p_buf, payload.topk_p), (fm.topk_index_buf, payload.topk_index)]
+    if fm.need_hidden_states and payload.hidden_states is not None:
+        pairs.append((fm.hidden_states_buf, payload.hidden_states))
+    if fm.draft_probs_buf is not None and payload.draft_probs is not None:
+        pairs.append((fm.draft_probs_buf, payload.draft_probs))
+    if fm.dsa_topk_indices_buf is not None and payload.dsa_topk_indices is not None:
+        pairs.append((fm.dsa_topk_indices_buf, payload.dsa_topk_indices))
+    if not fused_stash(indices, pairs):
+        return False
+    if skip_bonus:
+        relay.published_bonus = None
+    if not _L70_STASH_LOGGED:
+        _L70_STASH_LOGGED = True
+        _l70_logging.getLogger(__name__).info("L70 fused stash engaged rows=%d fields=%d", indices.shape[0], len(pairs))
+    return True

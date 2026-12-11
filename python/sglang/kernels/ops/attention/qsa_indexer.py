@@ -88,7 +88,8 @@ def qsa_index_q_norm_rope_store(
     Parameters
     ----------
     qk              : CUDA bf16/fp16 [tokens, (num_q_heads + 1) * head_dim],
-                      contiguous fused index Q/K projection output
+                      fused index Q/K projection output; last dim contiguous,
+                      row stride may exceed the width (a slice of fused QKV rows)
     positions       : CUDA int64 [tokens] or [3, tokens] RoPE positions
                       (a strided trailing slice is accepted)
     cos_sin_cache   : CUDA fp32 [capacity, rotary_dim] RoPE cache

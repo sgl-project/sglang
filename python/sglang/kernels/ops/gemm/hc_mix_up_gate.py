@@ -42,6 +42,7 @@ def _hc_up_gate_kernel(
     BLOCK_J: tl.constexpr,
     BLOCK_K: tl.constexpr,
     USE_PDL: tl.constexpr,
+    RELEASE: tl.constexpr = False,
 ):
     # w is hc_mix_splitk.permute_pad_up_weight's layout: row j*4 + g, so one tile of 4*BLOCK_J rows.
     pid_j = tl.program_id(0)
@@ -63,6 +64,9 @@ def _hc_up_gate_kernel(
             is_pure=False,
             pack=1,
         )
+        if RELEASE:
+            # The consumer (a mid_rows GEMM) streams its static weight before its own wait.
+            tl.extra.cuda.gdc_launch_dependents()
         tl.extra.cuda.gdc_wait()
     acc = tl.zeros((BLOCK_M, 4 * BLOCK_J), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
@@ -98,6 +102,7 @@ def hc_up_gate(
     config: tuple[int, int, int, int, int],
     pdl: bool,
     out: torch.Tensor | None = None,
+    release: bool = False,
 ) -> torch.Tensor:
     """``t`` [rows, >= k] (silu'd low-rank activations), ``w_up_permuted`` [4 * hs, >= k] with rows j*4 + g,
     ``x`` [rows, 4 * hs]; the first ``k`` columns of ``t`` and the weight are the reduction.
@@ -132,6 +137,7 @@ def hc_up_gate(
         BLOCK_J=block_j,
         BLOCK_K=block_k,
         USE_PDL=pdl,
+        RELEASE=release and pdl,
         num_warps=num_warps,
         num_stages=num_stages,
         **({"launch_pdl": True} if pdl else {}),

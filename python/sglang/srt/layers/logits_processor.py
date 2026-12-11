@@ -101,6 +101,75 @@ def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.
     return torch.matmul(hidden_states.to(weight.dtype), weight.T)
 
 
+# SGLANG_Q38_HEAD_SHARD: under attention DP each tp rank computes V / tp of the vocabulary for
+# every rank's rows, keeps a local top-K and exchanges candidates, so the weight is read once
+# per step instead of tp times. Off by default.
+_HEAD_SHARD = os.environ.get("SGLANG_Q38_HEAD_SHARD", "0") == "1"
+_HEAD_SHARD_K = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_K", "20"))
+# SGLANG_Q38_HEAD_SHARD_OVER_PINS: let the head shard engage under SGLANG_BF16_GEMM_PIN_FILE (the pins then keep
+# serving their non-lm_head shapes; the full-vocab lm_head pins go unused). Off by default.
+_HEAD_SHARD_OVER_PINS = os.environ.get("SGLANG_Q38_HEAD_SHARD_OVER_PINS", "0") == "1"
+_head_shard_seen = set()
+# SGLANG_Q38_HEAD_SHARD_PEER: the same head shard with the two NCCL exchanges replaced by SM stores
+# into MNNVL peer buffers (q38_dp/head_shard_peer.py). Off by default.
+_HEAD_SHARD_PEER = os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER", "0") == "1"
+_HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "384"))
+_head_shard_peer = None
+
+
+def _get_head_shard_peer(dim: int):
+    """One peer buffer set per process (target and draft heads share it; calls are serial).
+    Collective over the tp group: built at LogitsProcessor init on every rank."""
+    global _head_shard_peer
+    if _head_shard_peer is None:
+        from sglang.srt.layers.q38_dp.head_shard_peer import PeerHeadShard
+
+        group = get_parallel().tp_group
+        _head_shard_peer = PeerHeadShard(
+            group.cpu_group, group.rank_in_group, group.world_size,
+            max_rows=_HEAD_SHARD_PEER_ROWS, dim=dim, max_k=max(_HEAD_SHARD_K, 1),
+            device=torch.device("cuda", torch.cuda.current_device()),
+        )
+        logger.info("HEAD_SHARD_PEER buffers: world=%d rows=%d dim=%d", group.world_size, _HEAD_SHARD_PEER_ROWS, dim)
+    return _head_shard_peer
+
+
+def head_shard_topk(
+    hidden: torch.Tensor, weight: torch.Tensor, k: int, group
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact top-k (values fp32, ids int64, descending) of hidden @ weight.T for this rank's
+    rows, from V / world columns per rank; hidden has the same row count on every rank."""
+    world, rank = group.world_size, group.rank_in_group
+    rows, dim = hidden.shape
+    shard = weight.shape[0] // world
+    gathered = torch.empty((world * rows, dim), dtype=hidden.dtype, device=hidden.device)
+    group.all_gather_into_tensor(gathered, hidden)
+    logits = torch.mm(gathered, weight[rank * shard : (rank + 1) * shard].T)
+    if k == 1:
+        val, idx = logits.max(dim=-1, keepdim=True)
+        val = val.float()
+    else:
+        from flashinfer import top_k as _top_k
+
+        val, idx = _top_k(logits.float(), k, sorted=True, deterministic=False)
+    # block j of the packed rows goes to rank j: [world, rows, 2k]
+    packed = torch.cat(
+        [val.float(), (idx.to(torch.int32) + rank * shard).view(torch.float32)], dim=-1
+    )
+    exchanged = torch.empty_like(packed)
+    group.all_to_all_single(exchanged.view(-1), packed.view(-1))
+    exchanged = exchanged.view(world, rows, 2 * k)
+    cand_val = exchanged[..., :k].permute(1, 0, 2).reshape(rows, world * k)
+    cand_id = (
+        exchanged.view(torch.int32)[..., k:].permute(1, 0, 2).reshape(rows, world * k)
+    )
+    if k == 1:
+        pos = cand_val.argmax(dim=-1, keepdim=True)
+        return cand_val.gather(1, pos), cand_id.gather(1, pos).to(torch.int64)
+    val, pos = torch.topk(cand_val, k, dim=-1)
+    return val, cand_id.gather(1, pos).to(torch.int64)
+
+
 class SamplingMaskStatus(IntEnum):
     """Ordered by severity so distributed MAX reaches one policy decision."""
 
@@ -239,6 +308,9 @@ class LogitsProcessorOutput:
     next_token_logits_vocab_shard: Optional[Any] = None
     # Selected-row FN draft-extend top1, owned by that captured graph.
     q38c_draft_top1: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # SGLANG_Q38_HEAD_SHARD: next_token_logits is then the exact merged top-K values
+    # [#seq, K] (descending) and this holds their token ids [#seq, K].
+    next_token_topk_ids: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -522,6 +594,22 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        self.head_shard = (
+            _HEAD_SHARD
+            and self.use_attn_tp_group
+            and get_parallel().tp_size > 1
+            and get_parallel().attn_dp_size == get_parallel().tp_size
+            and self.final_logit_softcapping is None
+            and self.logit_scale is None
+            and not return_full_logits
+            and not self.use_fp32_lm_head
+            and not self.use_fp32_lm_head_output
+            and not _Q38_LM_HEAD_ARTIFACTS
+            and (not _BF16_GEMM_PINS or _HEAD_SHARD_OVER_PINS)
+        )
+        self.head_shard_peer = (
+            _get_head_shard_peer(config.hidden_size) if self.head_shard and _HEAD_SHARD_PEER else None
+        )
 
         self.return_full_logits = return_full_logits
         self.enable_mis = get_exec().features.enable_mis
@@ -662,6 +750,34 @@ class LogitsProcessor(nn.Module):
                     hidden_states=hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
+            head_shard_k = self._head_shard_k(pruned_states, lm_head, logits_metadata)
+            if head_shard_k:
+                if (logits_metadata.forward_mode, head_shard_k) not in _head_shard_seen:
+                    _head_shard_seen.add((logits_metadata.forward_mode, head_shard_k))
+                    logger.info(
+                        "HEAD_SHARD path: mode=%s k=%d rows=%d",
+                        logits_metadata.forward_mode,
+                        head_shard_k,
+                        pruned_states.shape[0],
+                    )
+                if self.head_shard_peer is not None:
+                    values, ids = self.head_shard_peer.topk(
+                        pruned_states.contiguous(), lm_head.weight, head_shard_k
+                    )
+                else:
+                    values, ids = head_shard_topk(
+                        pruned_states,
+                        lm_head.weight,
+                        head_shard_k,
+                        get_parallel().tp_group,
+                    )
+                return LogitsProcessorOutput(
+                    next_token_logits=values,
+                    next_token_topk_ids=ids,
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             # Compute logits for both input and sampled tokens.
             logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             sampled_logits = (
@@ -695,6 +811,47 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
+
+    def _head_shard_k(
+        self,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> int:
+        """K of the head-shard top-K for this call (1: the draft argmax), 0 for the full path.
+        Every rank must decide alike, so only the global row counts and the mode decide."""
+        if not self.head_shard:
+            return 0
+        mode = logits_metadata.forward_mode
+        if getattr(self, "_q38_is_draft_lm_head", False):
+            if not (mode.is_decode() or mode.is_draft_extend_v2()):
+                return 0
+            k = 1
+        elif mode.is_target_verify():
+            k = _HEAD_SHARD_K
+        else:
+            return 0
+        weight = getattr(lm_head, "weight", None)
+        if (
+            weight is None
+            or weight.dtype != torch.bfloat16
+            or pruned_states.dtype != torch.bfloat16
+            or weight.shape[0] != self.vocab_size
+            or weight.shape[0] % get_parallel().tp_size != 0
+            or hasattr(lm_head, "set_lora")
+            or pruned_states.shape[0] == 0
+        ):
+            return 0
+        counts = logits_metadata.global_num_tokens_for_logprob_cpu
+        if counts is None:
+            equal = logits_metadata.global_num_tokens_for_logprob_gpu is not None
+        else:
+            equal = (
+                len(counts) == get_parallel().tp_size
+                and counts[0] > 0
+                and all(c == counts[0] for c in counts)
+            )
+        return k if equal else 0
 
     def _verify_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata

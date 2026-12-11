@@ -1,6 +1,9 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
 import math
+import re
+import os
+import types
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -37,9 +40,11 @@ from sglang.srt.layers.dp_attention import (
     attn_tp_all_reduce,
     dp_gather_replicate,
     dp_scatter,
+    get_dp_global_num_tokens,
     is_allocation_symmetric,
     is_dp_attention_enabled,
     is_sm103_tep,
+    set_dp_buffer_len,
 )
 from sglang.srt.layers.hyperconnection import (
     _HC_AR_COMBINE_NORM,
@@ -123,10 +128,26 @@ _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
+# L41: index_qk_proj rows appended to qkv_proj's weight (TRT layout [qkv | index]); graph decode
+# runs one GEMM and the indexer reads the index plane strided off the fused rows.
+_L41_IDXQK_FOLD = get_bool_env_var("SGLANG_L41_IDXQK_FOLD", "False")
+# fused GEMM only wins at <=16 indexer rows (fold-mb: +1.1-1.3 us/layer at 24-32 rows under overlap)
+_L41_IDXQK_FOLD_MAXROWS = int(os.environ.get("SGLANG_L41_IDXQK_FOLD_MAXROWS", "16"))
+_L41_FOLD_LOGGED = set()  # row counts already logged (per-row engage gate)
+# L38: TRT-style attention prologue (q/k norm+rope, gate, index fold, K/V append) on the side stream.
+_QSA_TRT_PROLOGUE = get_bool_env_var("SGLANG_Q38_QSA_TRT_PROLOGUE", "False")
+_L38_PRO_LOGGED: set = set()
 # In the MTP draft extend, only each request's last accepted row (select_index) feeds the
 # lm_head and the next draft step; the rows after attention run on those rows only.
 _K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
+# SGLANG_Q38_DRAFT_EXTEND_LAST_ROW: the same prune under attention DP; the DP gather sizes follow the kept rows.
+_L67_DRAFT_LAST = get_bool_env_var("SGLANG_Q38_DRAFT_EXTEND_LAST_ROW", "False")
+_K14_EXTEND_PRUNE = _K14_EXTEND_PRUNE or _L67_DRAFT_LAST
 _K14_LOGGED: set = set()
+
+_SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+if _SPEC_GLUE:
+    from sglang.kernels.ops.memory import spec_glue
 # SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT: see qsa_indexer.prefill_topk_output (read there too).
 _QSA_TOPK_BRIDGE_DIRECT = get_bool_env_var("SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT", "False")
 _QSA_TOPK_BRIDGE_LOGGED = [False]
@@ -1844,6 +1865,31 @@ class _MixStreams:
         )[0]
 
 
+_L1B_HC = os.environ.get("SGLANG_Q38_HC_INJECT_NORM", "0") == "1"
+_SHARED_EXPERT_FOLD = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FOLD", "0") == "1"
+if os.environ.get("SGLANG_Q38_DP_LAMPORT", "0") == "1":  # L42 arm B: Lamport DP gather / RS
+    from sglang.srt.layers.q38_dp import lamport as _dp_lamport
+
+    _dp_lamport.install()
+_RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"  # arm C (needs LAMPORT + SHARED_FOLD)
+_HC_FOLD = None
+if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_proj + MoE-side HC site in 3 launches (TRT DP_OUT_PROJ_INJECT)
+    from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
+# L42 (SGLANG_Q38_HC_QSA_FOLD=1): the L49 fold also at the attention o_proj (no-gate GEMM + HC inject; target layers only).
+_L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD", "0") == "1"
+_l42_qsa_seen = set()
+_L42_RSD = _RS_INJECT and os.environ.get("SGLANG_Q38_DP_RS_FINALIZE", "0") == "1"  # arm D: MoE finalize folded into the fused RS
+_L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_DP_PACKED_GATHER", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
+if _L47_PACK:
+    from sglang.srt.layers.q38_dp import packed_moe as _packed_moe
+
+    _packed_moe.install()
+_HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+_MID_ROWS_GEMM = os.environ.get("SGLANG_Q38_MID_ROWS_GEMM", "0") == "1"  # L48: mid_rows in_proj / out_proj + early release of the up kernel
+if _MID_ROWS_GEMM:
+    from sglang.kernels.ops.gemm.mid_rows import INPROJ_MAX_ROWS as _L48_INPROJ_MAX_ROWS
+
+
 @dataclass
 class _HCNorms:
     """Prepared norms for one layer invocation; never carried across PLE or PP.
@@ -2031,7 +2077,7 @@ class Qwen4ExpLayerExtensionMixin:
 
     @contextmanager
     def hc_norms(
-        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None
+        self, normalized_input, next_norm, partials=None, next_inject_weight=None, next_mix=None, rows=None
     ):
         norms = _HCNorms(
             attn_input=normalized_input,
@@ -2040,11 +2086,25 @@ class Qwen4ExpLayerExtensionMixin:
             next_inject_weight=next_inject_weight if next_norm is not None else None,
             next_mix=next_mix if next_norm is not None else None,
         )
-        # A prepared norm can only follow its residual without row movement (GB300 TEP:
-        # the EP MoE output is all-reduced over TP, so its rows stay in place).
+        # A prepared norm can only follow its residual without row movement.
+        # SGLANG_Q38_HC_INJECT_NORM: under attention-DP with attn_tp 1 the a2a hands each rank back its own rows,
+        # so the residual rows do not move between a write-back and the next read.
+        l1b_ok = (
+            _L1B_HC
+            and rows is not None
+            and rows >= int(os.environ.get("SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS", "129"))
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_dp_size > 1
+            and not get_attn_tp_context().input_scattered
+            and (not get_moe_a2a_backend().is_none()
+                 # L42 A/B: a2a none (DP gather + RS) also returns this rank's rows in order.
+                 or os.environ.get("SGLANG_Q38_HC_INJECT_NORM_ANY_A2A", "0") == "1")
+        )
         self._hc_norms = (
             norms
-            if get_parallel().attn_dp_size == 1
+            if l1b_ok
+            or get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
             and (get_parallel().moe_ep_size == 1 or is_sm103_tep())
             and not get_attn_tp_context().input_scattered
@@ -2071,15 +2131,38 @@ class Qwen4ExpLayerExtensionMixin:
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
         prepared = self._hc_norms is not None and self.ple is None
-        return self.attn_hyper_connection.mix(
+        out = self.attn_hyper_connection.mix(
             residual,
             normalized_input=self._hc_norms.attn_input if prepared else None,
             partials=self._hc_norms.attn_partials if prepared else None,
+            # L48: the mixer's in_proj is a mid_rows GEMM at 17..256 rows; let it stream its weight early.
+            release=_MID_ROWS_GEMM and 17 <= residual.shape[0] <= _L48_INPROJ_MAX_ROWS,
         )
+        # L49: the FFN write-back must take the L1B route (next_norm carried), as the fold's read state is (hc', None, gate).
+        qsa_fold = _L42_QSA_FOLD and "o_proj" in self._modules and not getattr(self, "_q38_mtp_is_nextn", False)
+        if _HC_FOLD is not None and self._hc_norms is not None and self._hc_norms.next_norm is not None and ("linear_attn" in self._modules or qsa_fold):
+            hc, _, gate = out[1]
+            norm_w = self.mlp_hyper_connection.hc_norm.weight
+            if (_HC_FOLD.LO <= hc.shape[0] <= _HC_FOLD.HI and hc.shape[0] % 4 == 0 and hc.is_contiguous() and gate is not None
+                    and gate.dim() == 2 and gate.dtype == torch.bfloat16 and gate.is_contiguous() and norm_w.dtype == torch.bfloat16):
+                _HC_FOLD.arm(self.o_proj.weight if qsa_fold else self.linear_attn.out_proj.weight, hc, gate, norm_w)
+        return out
 
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
+        if _HC_FOLD is not None:
+            fold = _HC_FOLD.combine(hidden_states)
+            if fold is not None:
+                if _L42_QSA_FOLD and "o_proj" in self._modules and hidden_states.shape[0] not in _l42_qsa_seen:
+                    _l42_qsa_seen.add(hidden_states.shape[0])
+                    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                    print(f"L42_QSA_FOLD_ENGAGED rank={rank} rows={hidden_states.shape[0]} layer={self.layer_id}", flush=True)
+                if _RS_INJECT:
+                    _dp_lamport.flush()
+                self._hc_norms.ffn_partials = None
+                hidden_states, self._hc_norms.ffn_input = fold
+                return hidden_states
         mlp_hc = self.mlp_hyper_connection
         (
             hidden_states,
@@ -2150,18 +2233,35 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _ffn_mix(self, residual):
         prepared = self._hc_norms is not None
+        if _HC_FOLD is not None and prepared:
+            folded = _HC_FOLD.mix(self._hc_norms.ffn_input, self.mlp_hyper_connection)
+            if folded is not None:
+                return folded[0], (residual, None, folded[1])
         return self.mlp_hyper_connection.mix(
             residual,
             normalized_input=self._hc_norms.ffn_input if prepared else None,
             partials=self._hc_norms.ffn_partials if prepared else None,
+            # L65: the next launch is the Lamport gather (PDL, waits first) up to its 512 rows.
+            **({"release": True} if _HC_PDL_CHAIN and 1 <= residual.shape[0] <= 512 else {}),
         )
 
     def _ffn_combine(self, hidden_states, residuals):
+        if _RS_INJECT and _dp_lamport.pending_for(hidden_states):
+            # Arm C keeps the RS deferred only into the L42 shared-fold + L1B inject_norm route.
+            # Arm C keeps the RS deferred only into the L1B inject_norm route (combine_and_normalize with
+            # bf16 gate logits); with a pending shared combine, only into the L42 shared fold.
+            pend = self.mlp._q38_shared_pending if self._shared_out_on else None
+            part = residuals[2]
+            l1b = self._hc_norms is not None and part is not None and part.dim() == 2 and part.dtype == torch.bfloat16
+            fold = (_SHARED_EXPERT_FOLD and pend[0].is_contiguous() and pend[1].is_contiguous()
+                    and pend[0].shape == pend[1].shape == hidden_states.shape) if pend is not None else True
+            if not (l1b and fold):
+                _dp_lamport.flush()
         if self._shared_out_on and self.mlp._q38_shared_pending is not None:
             hidden, shared = self.mlp._q38_shared_pending
             self.mlp._q38_shared_pending = None
             res, _, partials = residuals
-            if partials is not None:
+            if partials is not None and not (partials.dim() == 2 and partials.dtype == torch.bfloat16):
                 # _ffn_mix returns the native tuple unchanged: a non-None
                 # partial tensor is the native side-stream producer's result.
                 current = torch.cuda.current_stream()
@@ -2188,9 +2288,18 @@ class Qwen4ExpLayerExtensionMixin:
                 return shared_hc(hidden, self.mlp.shared_expert_gate.weight.squeeze(),
                                  shared, hidden_states, res, partials, self.layer_id)
             # No native side partials: retain the native gate/add and HC path.
-            from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
-            fused_gate_sigmoid_mul_add(hidden, self.mlp.shared_expert_gate.weight.squeeze(),
-                                       shared, hidden_states)
+            if (_SHARED_EXPERT_FOLD
+                and self._hc_norms is not None
+                and partials is not None and partials.dim() == 2 and partials.dtype == torch.bfloat16
+                and hidden.is_contiguous() and shared.is_contiguous()
+                and hidden.shape == shared.shape == hidden_states.shape):
+                # L42: the L1B inject_norm forms routed + sigmoid(hidden . w) * shared itself.
+                self.mlp_hyper_connection._folded_shared = (
+                    hidden, self.mlp.shared_expert_gate.weight.squeeze(), shared)
+            else:
+                from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
+                fused_gate_sigmoid_mul_add(hidden, self.mlp.shared_expert_gate.weight.squeeze(),
+                                           shared, hidden_states)
         if self._hc_norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
         (
@@ -2244,7 +2353,11 @@ class Qwen4ExpLayerExtensionMixin:
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if (_L47_PACK and self._hc_norms is not None and isinstance(self.mlp, Qwen2MoeSparseMoeBlock)
+                and (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify())):
+            _packed_moe.arm(self.mlp)  # the prepare's DP gather becomes the packed gather
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        l47 = _packed_moe.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
             and (
@@ -2265,13 +2378,36 @@ class Qwen4ExpLayerExtensionMixin:
             )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize,
+                # Arm D: take the runner's unfinalized output; the fused RS forms the finalize (+ gated
+                # shared partial) itself, else sgl materializes it before any reader of the placeholder.
+                stage = (
+                    _L42_RSD
+                    and self._hc_norms is not None
+                    and not ffn_exit.defer_moe_finalize
+                    and _dp_lamport.fin_rows_ok(hidden_states.shape[0], forward_batch)
+                    and self.mlp.supports_deferred_finalize
                 )
+                if l47 is not None:
+                    hidden_states = _packed_moe.moe(self.mlp, hidden_states, l47)
+                    stage = True
+                else:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        defer_finalize=ffn_exit.defer_moe_finalize or stage,
+                    )
+                if stage:
+                    hidden_states = _dp_lamport.stage_fin(hidden_states)
             else:
                 hidden_states = self.mlp(hidden_states)
+        if _RS_INJECT and self._hc_norms is not None:
+            _dp_lamport.arm_defer()  # arm C: this layer's RS may run fused into the next site's inject + norm
+            try:
+                return ffn_exit.finish(hidden_states)
+            finally:
+                _dp_lamport.disarm()
+                if _L42_RSD:
+                    _dp_lamport.finish_stage()  # a placeholder no RS took is materialized here
         return ffn_exit.finish(hidden_states)
 
 
@@ -2366,6 +2502,7 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
         *,
         projected_qk: Optional[torch.Tensor] = None,
+        trt_index_q: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
             rows = hidden_states.shape[0]
@@ -2392,6 +2529,7 @@ class Qwen4ExpAttentionDecoderLayer(
             positions=positions,
             forward_batch=forward_batch,
             projected_qk=projected_qk,
+            trt_index_q=trt_index_q,
         )
 
     def _compute_qsa_topk_indices_eager(
@@ -2401,6 +2539,7 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
         *,
         projected_qk: Optional[torch.Tensor] = None,
+        trt_index_q: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import (
             get_qsa_indexer_metadata,
@@ -2423,6 +2562,8 @@ class Qwen4ExpAttentionDecoderLayer(
         indexer_kwargs = {}
         if projected_qk is not None:
             indexer_kwargs["projected_qk"] = projected_qk
+        if trt_index_q is not None:
+            indexer_kwargs["trt_index_q"] = trt_index_q
         if _shards_rows_over_cp(forward_batch):
             # Prefill CP: this rank's rows select against the index keys of the
             # whole sequence, gathered in token order with the RoPE positions
@@ -2447,6 +2588,65 @@ class Qwen4ExpAttentionDecoderLayer(
                 topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
             )
         return topk_indices
+
+    def _l38_prologue_inputs(self, positions, hidden_states, forward_batch):
+        """SGLANG_Q38_QSA_TRT_PROLOGUE: trt_attn_prologue's operands when the indexer's fold would run on
+        these rows, with the FP8 K/V pool for target verify; else None (the stock path runs)."""
+        if not (
+            self.attn_output_gate
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and positions.dtype == torch.int64
+            and positions.stride(-1) == 1
+        ):
+            return None
+        from sglang.srt.layers.attention.qsa.glue import (
+            get_qsa_indexer_metadata,
+            resolve_qsa_sparse_backend,
+        )
+
+        backend = get_attn_backend()
+        sparse_backend = resolve_qsa_sparse_backend(backend)
+        should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
+        if should_reuse is not None and should_reuse(forward_batch):
+            return None
+        metadata = get_qsa_indexer_metadata(backend, self.layer_id, forward_batch)
+        args = self.indexer.trt_prologue_inputs(hidden_states, positions, forward_batch, metadata)
+        if args is None:
+            return None
+        if positions.dim() == 2:
+            # One axis map serves both planes; check once, outside capture, that they agree.
+            axis_ok = getattr(self, "_l38_axis_ok", None)
+            if axis_ok is None:
+                if torch.cuda.is_current_stream_capturing():
+                    return None
+                axis_ok = self._l38_axis_ok = bool(torch.equal(
+                    self.rotary_emb.axis_map.to(args["axis_map"]), args["axis_map"]))
+                if not axis_ok:
+                    logger.warning("L38 TRT prologue off: main and index mRoPE axis maps differ (layer %s)", self.layer_id)
+            if not axis_ok:
+                return None
+        kv_cache = None
+        if forward_batch.forward_mode.is_target_verify():
+            pool = sparse_backend.token_to_kv_pool
+            kc = pool.layer_router.read(self.attn.layer_id).key()
+            vc = pool.layer_router.read(self.attn.layer_id).value()
+            loc = forward_batch.out_cache_loc
+            if (
+                kc.dtype == torch.float8_e4m3fn
+                and vc.dtype == kc.dtype
+                and kc.ndim == 3
+                and vc.shape == kc.shape
+                and tuple(kc.shape[1:]) == (self.num_kv_heads, self.head_dim)
+                and kc.is_contiguous()
+                and vc.is_contiguous()
+                and isinstance(loc, torch.Tensor)
+                and loc.ndim == 1
+                and loc.numel() == hidden_states.shape[0]
+            ):
+                kv_cache = (kc, vc, loc)
+        args["kv_cache"] = kv_cache
+        return args
 
     def _qpf_bypass_observe(self, forward_batch, rows, reason, prestore=False):
         from sglang.srt.layers.attention.qsa.observability import observe
@@ -2505,6 +2705,73 @@ class Qwen4ExpAttentionDecoderLayer(
         output, _ = self.o_proj(output)
         return output
 
+    def _l41_fold_weights(self) -> bool:
+        """Re-point qkv_proj / index_qk_proj weights at row slices of one [qkv; index] tensor."""
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if not self.is_qsa:
+            return False
+        qkv, idx = self.qkv_proj, self.indexer.index_qk_proj
+        wq, wi = qkv.weight, idx.weight
+        if not (
+            isinstance(qkv.quant_method, UnquantizedLinearMethod)
+            and isinstance(idx.quant_method, UnquantizedLinearMethod)
+            and getattr(qkv, "bias", None) is None
+            and getattr(idx, "bias", None) is None
+            and wq.dtype == torch.bfloat16
+            and wi.dtype == torch.bfloat16
+            and wq.is_cuda
+            and wi.device == wq.device
+            and wq.dim() == 2
+            and tuple(wi.shape) == (640, wq.shape[1])
+            and wq.shape[0] % 8 == 0
+        ):
+            return False
+        n_qkv = wq.shape[0]
+        fused = torch.cat([wq.data, wi.data], 0)
+        wq.data = fused[:n_qkv]
+        wi.data = fused[n_qkv:]
+        self._l41_fold = (types.SimpleNamespace(weight=fused), n_qkv)
+        return True
+
+    def _l41_fold_rows(self, hidden_states, forward_batch) -> int:
+        """Indexer rows if this graph-decode call can take the fused GEMM, else 0."""
+        if getattr(self, "_l41_fold", None) is None:
+            return 0
+        mode = forward_batch.forward_mode
+        if not (
+            isinstance(hidden_states, torch.Tensor)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.attn_output_gate
+            and (mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2())
+        ):
+            return 0
+        from sglang.srt.layers.attention.qsa.glue import (
+            get_qsa_indexer_metadata,
+            resolve_qsa_sparse_backend,
+        )
+
+        backend = get_attn_backend()
+        should_reuse = getattr(
+            resolve_qsa_sparse_backend(backend), "should_reuse_mtp_sparse_indices", None
+        )
+        if should_reuse is not None and should_reuse(forward_batch):
+            return 0
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.runtime_context import get_forward
+
+        # qkv_proj.forward adds an SP all-gather or an output gather in these cases.
+        if self.qkv_proj.gather_output or (
+            get_forward().sp_active and get_group_rank_size(self.qkv_proj.tp_group)[1] > 1
+        ):
+            return 0
+        metadata = get_qsa_indexer_metadata(backend, self.layer_id, forward_batch)
+        rows = metadata.get_token_to_batch_idx().numel()
+        if not 0 < rows <= min(hidden_states.shape[0], _L41_IDXQK_FOLD_MAXROWS) or not self.indexer._use_fused_prep(hidden_states):
+            return 0
+        return rows
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -2535,6 +2802,9 @@ class Qwen4ExpAttentionDecoderLayer(
         attention_kwargs = {}
         projected_qk = None
         projection_nodes = None
+        l38_pro = None
+        if _QSA_TRT_PROLOGUE and overlap_indexer and not early_indexer:
+            l38_pro = self._l38_prologue_inputs(positions, hidden_states, forward_batch)
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
@@ -2594,7 +2864,7 @@ class Qwen4ExpAttentionDecoderLayer(
                     )
 
         kv_fold = None
-        if self.is_qsa and self.attn_output_gate and is_sm103_tep():
+        if l38_pro is None and self.is_qsa and self.attn_output_gate and is_sm103_tep():
             # GB300 TEP verify: the q/k norm-rope launch also writes the new K/V into the E4M3 pool.
             from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
 
@@ -2603,12 +2873,48 @@ class Qwen4ExpAttentionDecoderLayer(
             )
             if kv_fold is not None:
                 attention_kwargs["q38_kv_prestored"] = True
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            kv_fold=kv_fold,
-        )
+        if l38_pro is not None:
+            # L57 (DEP8, from the TEP4 port): L38's one-launch TRT-style prologue. Main stream: the QKV GEMM only; side stream:
+            # q/k norm+rope, gate copy, index fold and (target verify) the FP8 K/V append, then the indexer.
+            from sglang.srt.layers.attention.qsa.attn_prologue import trt_attn_prologue
+
+            qkv, _ = self.qkv_proj(hidden_states)
+            q_gate, k, v = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
+            if projected_qk is None:
+                with torch.cuda.stream(self.alt_stream):
+                    projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+            self.alt_stream.wait_stream(current_stream)
+            with torch.cuda.stream(self.alt_stream):
+                q, k, gate, trt_index_q = trt_attn_prologue(
+                    q_gate, k, v, projected_qk, positions,
+                    q_weight=self.q_norm.weight.data, k_weight=self.k_norm.weight.data,
+                    eps_q=self.q_norm.variance_epsilon, eps_k=self.k_norm.variance_epsilon,
+                    num_q_heads=self.num_heads, num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim, rotary_dim=self.rotary_emb.rotary_dim, **l38_pro,
+                )
+                topk_indices = self._compute_qsa_topk_indices(
+                    hidden_states, positions, forward_batch,
+                    projected_qk=projected_qk, trt_index_q=trt_index_q,
+                )
+            qkv.record_stream(self.alt_stream)
+            projected_qk.record_stream(self.alt_stream)
+            for t in (q, k, gate):
+                t.record_stream(current_stream)
+            gate = gate.view(gate.shape[0], -1)
+            if l38_pro["kv_cache"] is not None:
+                attention_kwargs["q38_kv_prestored"] = True
+            key = (str(forward_batch.forward_mode), l38_pro["kv_cache"] is not None, q.shape[0])
+            if key not in _L38_PRO_LOGGED:
+                _L38_PRO_LOGGED.add(key)
+                logger.info("L57 L38 prologue engaged layer=%s mode=%s rows=%d kv_store=%s",
+                            self.layer_id, key[0], key[2], key[1])
+        else:
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                kv_fold=kv_fold,
+            )
 
         if _Q38_QSA_KV_PRESTORE and self.is_qsa:
             if not overlap_indexer or not forward_batch.forward_mode.is_target_verify():
@@ -2623,7 +2929,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
 
         if overlap_indexer:
-            if projected_qk is not None:
+            if projected_qk is not None and l38_pro is None:
                 # There is no ordinary event between native index projection
                 # and QKV: their same-stream PDL chain stays intact. Join the
                 # capture here, then give the side stream a full projection
@@ -2645,7 +2951,7 @@ class Qwen4ExpAttentionDecoderLayer(
                     topk_indices = self._compute_qsa_topk_indices(
                         hidden_states, positions, forward_batch
                     )
-            if _Q38_QSA_KV_PRESTORE and forward_batch.forward_mode.is_target_verify():
+            if _Q38_QSA_KV_PRESTORE and l38_pro is None and forward_batch.forward_mode.is_target_verify():
                 # Persist main-QKV before joining the independent indexer.
                 from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
                 prestore = getattr(
@@ -2752,6 +3058,16 @@ class Qwen4ExpAttentionDecoderLayer(
         state = self._hc_state
         rows = stream.residual.shape[0] if stream is not None and stream.residual is not None else -1
         selected = getattr(forward_batch, "_k14_attn_selected", False)
+        if _L67_DRAFT_LAST and forward_batch.forward_mode.is_draft_extend_v2():
+            refusal = self._l67_refusal(forward_batch, select, stream, state, rows)
+            if refusal is not None:
+                key = ("refused", rows, refusal)
+                if key not in _K14_LOGGED:
+                    _K14_LOGGED.add(key)
+                    logger.info("L67_DRAFT_LAST_REFUSED rows=%d reason=%s", rows, refusal)
+                if selected:
+                    raise RuntimeError("K14: select_index-row attention without the matching stream gather")
+                return hidden_states
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
             or select is None
@@ -2767,7 +3083,8 @@ class Qwen4ExpAttentionDecoderLayer(
             or state.normed is None
             or state.normed.shape[0] != rows
             # Gate partials exist only at <= 128 rows (macro / side-stream gate); keep those batches stock.
-            or state.gate_partials is not None
+            # L67 checked them itself (row-major, cut below with the streams).
+            or (state.gate_partials is not None and not _L67_DRAFT_LAST)
             or self._hc_norms is None
             or self._hc_norms.attn_input is not None
         ):
@@ -2775,13 +3092,103 @@ class Qwen4ExpAttentionDecoderLayer(
                 raise RuntimeError("K14: select_index-row attention without the matching stream gather")
             return hidden_states
         select = select.to(torch.int64)
-        stream.residual = stream.residual.index_select(0, select)
-        state.normed = state.normed.index_select(0, select)
+        gathered = gathered_hidden = None
+        if _SPEC_GLUE:
+            # The same index_select calls as below, in one launch (L44).
+            sources = [stream.residual, state.normed]
+            if _L67_DRAFT_LAST and state.gate_partials is not None:
+                sources.append(state.gate_partials)
+            if not selected:
+                sources.append(hidden_states)
+            gathered = spec_glue.gather_rows_multi(sources, select)
+        if gathered is not None:
+            stream.residual, state.normed = gathered[0], gathered[1]
+            if _L67_DRAFT_LAST and state.gate_partials is not None:
+                state.gate_partials = gathered[2]
+            if not selected:
+                gathered_hidden = gathered[-1]
+        else:
+            stream.residual = stream.residual.index_select(0, select)
+            state.normed = state.normed.index_select(0, select)
+            if _L67_DRAFT_LAST and state.gate_partials is not None:
+                state.gate_partials = state.gate_partials.index_select(0, select)
         forward_batch._k14_pruned = True
+        dp_note = ""
+        if _L67_DRAFT_LAST and getattr(forward_batch, "global_dp_buffer_len", None):
+            dp_note = self._l67_shrink_dp_gather(forward_batch, select.numel())
         if rows not in _K14_LOGGED:  # once per row count, at graph capture
             _K14_LOGGED.add(rows)
             logger.info("K14 draft-extend prune engaged rows=%d kept=%d attn_selected=%s", rows, select.numel(), selected)
+            if _L67_DRAFT_LAST:
+                logger.info(
+                    "L67_DRAFT_LAST_ENGAGED rank=%d rows=%d kept=%d%s",
+                    get_parallel().tp_rank, rows, select.numel(), dp_note,
+                )
+        if gathered_hidden is not None:
+            return gathered_hidden
         return hidden_states if selected else hidden_states.index_select(0, select)
+
+    def _l67_refusal(self, forward_batch, select, stream, state, rows):
+        """Why the K14 prune cannot run on this batch (None when it can). Every input is the same on
+        all attention-DP ranks (graph row counts, the DP token lists, static config), so ranks agree."""
+        if select is None:
+            return "no_select_index"
+        if getattr(forward_batch, "_q38_full_tail", False):
+            return "full_tail"
+        if select.numel() >= rows:
+            return "nothing_to_cut"
+        if stream is None or stream.residual is None or stream.residual.shape[0] != rows:
+            return "stream_rows"
+        if stream.pending is not None:
+            return "stream_pending"
+        if stream.transport is not None:
+            return "stream_transport"
+        if state.normed is None or state.normed.shape[0] != rows:
+            return "normed_rows"
+        if state.gate_partials is not None:
+            if state.gate_partials.shape[0] != rows:
+                return "gate_partials_rows"
+            # Only the L1B wide mix makes the gate logits on the current stream (the others may use a side stream).
+            from sglang.srt.layers import hyperconnection as _hcmod
+
+            hc = self.attn_hyper_connection
+            if not (
+                _hcmod._HC_INJECT_NORM
+                and getattr(hc, "_jit_mix_ok", False)
+                and _hcmod._HC_INJECT_NORM_MIN_ROWS <= rows <= getattr(hc, "_splitk_mix_wide_max_rows", 0)
+            ):
+                return "gate_not_l1b"
+        if self._hc_norms is None:
+            return "no_hc_norms"
+        if self._hc_norms.attn_input is not None:
+            return "prepared_attn_input"
+        if getattr(forward_batch, "global_dp_buffer_len", None):
+            dp = get_parallel().attn_dp_size
+            if forward_batch.dp_padding_mode is None or not forward_batch.dp_padding_mode.is_max_len():
+                return "dp_not_max_len"
+            if get_parallel().attn_tp_size != 1 or get_parallel().attn_cp_size != 1:
+                return "attn_tp_or_cp"
+            counts = get_dp_global_num_tokens()
+            if counts is None or list(counts) != [rows] * dp:
+                return f"dp_counts={counts}"
+            kept = forward_batch.global_num_tokens_for_logprob_cpu
+            if kept is None or list(kept) != [select.numel()] * dp:
+                return f"dp_kept={kept}"
+            if forward_batch.global_num_tokens_for_logprob_gpu is None:
+                return "no_logprob_gpu_counts"
+        return None
+
+    def _l67_shrink_dp_gather(self, forward_batch, kept):
+        """The FFN's DP gather and scatter now move ``kept`` rows per rank: publish the logprob
+        (one row per request) counts as the gather sizes."""
+        dp = get_parallel().attn_dp_size
+        forward_batch.global_num_tokens_gpu = forward_batch.global_num_tokens_for_logprob_gpu
+        forward_batch.global_dp_buffer_len = kept * dp
+        forward_batch.dp_local_start_pos = forward_batch.dp_local_num_tokens = None
+        if forward_batch.global_num_tokens_cpu is not None:
+            forward_batch.global_num_tokens_cpu = [kept] * dp
+        set_dp_buffer_len(kept * dp, kept, True, [kept] * dp)
+        return f" dp_gather={kept}x{dp}"
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -2926,6 +3333,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     partials=gate_partials,
                     next_inject_weight=next_inject_weight,
                     next_mix=next_mix,
+                    rows=hidden_states.shape[0],
                 ) as norms,
             ):
                 hidden_states = layer(
@@ -3027,6 +3435,40 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
+
+    _L71_EXPERT_PROJ = re.compile(r"experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.")
+    _L71_EXPERT_KEY = re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.")
+
+    def checkpoint_key_filter(self, name: str) -> bool:
+        # Mirrors load_weights + FusedMoE.weight_loader: input_scale needs every expert.
+        if "mtp" in name:
+            return False
+        m = self._L71_EXPERT_KEY.search(name)
+        if m is None or name.endswith("input_scale"):
+            return True
+        if not hasattr(self, "_l71_moe"):
+            from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+            from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+            self._l71_meta = get_global_expert_location_metadata()
+            self._l71_moe = {
+                mod.layer_id: mod
+                for mod in self.modules()
+                if isinstance(mod, FusedMoE) and not getattr(mod, "is_draft", False)
+            }
+        moe = self._l71_moe.get(int(m.group(1)))
+        if moe is None:
+            return True
+        e = int(m.group(2))
+        if moe._has_fused_shared and e >= moe._num_global_routed:
+            return True
+        phys = (
+            self._l71_meta.logical_to_all_physical(moe.layer_id, e)
+            if moe.uses_expert_location and self._l71_meta is not None
+            else [e]
+        )
+        lo = moe._expert_storage_rank * moe._num_local_routed
+        return any(lo <= p < lo + moe._num_local_routed for p in phys)
 
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
@@ -3304,6 +3746,31 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_shard_params: Set[str] = set()
         skipped_visual_count = 0
 
+        _l71_fast = os.environ.get("SGLANG_Q38_LOAD_FAST") == "1"
+        _l71_meta = None
+        _l71_emap = {}
+        if _l71_fast:
+            from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+            _l71_meta = get_global_expert_location_metadata()
+            if _l71_meta is not None:
+                object.__setattr__(_l71_meta, "_load_l2p", {})
+            _l71_emap = {m[1]: m for m in expert_params_mapping}
+
+        _l71_slab = None
+        if os.environ.get("SGLANG_Q38_LOAD_SLAB") == "1":
+            from sglang.srt.model_loader.slab_loader import SlabLoader
+
+            _l71_slab = SlabLoader(self)
+
+        def _l71_mappings(name, mappings):
+            # the one mapping whose "experts.<id>.<proj>." occurs in name; the full scan otherwise
+            if not _l71_fast or mappings is not expert_params_mapping:
+                return mappings
+            m = self._L71_EXPERT_PROJ.search(name)
+            hit = _l71_emap.get(m.group(0)) if m else None
+            return (hit,) if hit is not None else mappings
+
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
@@ -3397,7 +3864,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if is_fused_expert
                     else expert_params_mapping
                 )
-                for mapping in current_expert_params_mapping:
+                for mapping in _l71_mappings(name, current_expert_params_mapping):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
@@ -3494,10 +3961,22 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
+        if _l71_meta is not None:
+            object.__setattr__(_l71_meta, "_load_l2p", None)
+        if _l71_slab is not None:
+            _l71_slab.close()
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
+
+        if _L41_IDXQK_FOLD:
+            folded = sum(
+                m._l41_fold_weights()
+                for m in self.modules()
+                if isinstance(m, Qwen4ExpAttentionDecoderLayer)
+            )
+            logger.info("L41_IDXQK_FOLD weights folded layers=%d", folded)
 
         _ple_codec.compress_offloaded_tables(self, Qwen4ExpPinnedHostEmbedding)
 
@@ -3517,3 +3996,5 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 EntryClass = [Qwen4ExpForConditionalGeneration]
+if os.environ.get("SGLANG_Q38_DP_LAMPORT", "0") == "1":
+    _dp_lamport.wrap_forward(Qwen4ExpForConditionalGeneration)

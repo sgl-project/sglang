@@ -11,6 +11,10 @@ from sglang.srt.utils import is_hip, is_sm103
 from sglang.srt.environ import envs
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+import os as _os
+
+# Release the dependent (o_proj) at the gate's start; it still waits for this grid before reading.
+_GATE_EARLY_PDL = _os.environ.get("SGLANG_Q38_GATE_EARLY_PDL", "0") == "1"
 
 _is_hip = is_hip()
 
@@ -44,10 +48,13 @@ def _fused_sigmoid_mul_kernel(
     s_ptr=None,
     QUANT: tl.constexpr = False,
     PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
     """Fuse sigmoid(gate) * attn_output into a single kernel."""
+    if EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
-    if PDL_SMALL:
+    if PDL_SMALL or EARLY:
         tl.extra.cuda.gdc_wait()
     pid_row = tl.program_id(0).to(tl.int64)
     pid_block = tl.program_id(1)
@@ -72,7 +79,7 @@ def _fused_sigmoid_mul_kernel(
         tl.store(s_ptr + pid_row, y_s)
     else:
         tl.store(output_ptr + attn_off, result, mask=mask)
-    if PDL_SMALL:
+    if PDL_SMALL and not EARLY:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -134,8 +141,9 @@ def fused_sigmoid_mul(
         BLOCK_H=block_h,
         num_warps=4,
         **kwargs,
-        launch_pdl=_PDL_SMALL,
+        launch_pdl=_PDL_SMALL or _GATE_EARLY_PDL,
         PDL_SMALL=_PDL_SMALL,
+        EARLY=_GATE_EARLY_PDL,
     )
     return (q, s) if quant else out
 

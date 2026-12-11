@@ -846,7 +846,7 @@ def _run_fp8_per_tensor_scale_moe(
             if runner_config.routed_scaling_factor is not None
             else 1.0
         ),
-        tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+        tune_max_num_tokens=_l17_tune(a_q.shape[0], "site1"),
         activation_type=quant_info.activation_type,
     )
     if use_routed_topk:
@@ -925,6 +925,77 @@ def _k46_install_fp8_tactic() -> None:
 
     fi_autotuner.AutoTuner.choose_one = choose_one
     logger.info("K46 MTP FP8 MoE tactic pin on: %s at >= %d tokens", want, _K46_MTP_FP8_MIN_TOKENS)
+
+
+
+# L17 (default off): SGLANG_Q38_L17_MOE_LOG=1 logs rows / tune_max_num_tokens / chosen tactic of every FlashInfer MoE call;
+# SGLANG_Q38_L17_TUNE_FIX selects how tune_max_num_tokens is derived (see lanes/L17/NOTES.md).
+_L17_LOG = os.environ.get("SGLANG_Q38_L17_MOE_LOG", "") == "1"
+_L17_FIX = os.environ.get("SGLANG_Q38_L17_TUNE_FIX", "").strip()
+# SGLANG_Q38_MOE_DEFAULT_TACTIC="fp8_block:1024": FlashInfer ops whose name contains the key use the C++ default
+# tactic (-1) instead of the autotune-cache tactic when the row count is <= the limit.
+_L17_DEF = [(kv.split(":")[0], int(kv.split(":")[1])) for kv in os.environ.get("SGLANG_Q38_MOE_DEFAULT_TACTIC", "").split(",") if kv]
+_L17_SEEN = set()
+_L17_HOOK = [False]
+
+
+def _l17_tune(rows, site):
+    tune = next_power_of_2(rows)
+    if _L17_FIX:
+        tune = _l17_apply_fix(rows, tune)
+    if _L17_LOG or _L17_DEF:
+        _l17_install()
+    if _L17_LOG:
+        k = (site, rows, tune)
+        if k not in _L17_SEEN:
+            _L17_SEEN.add(k)
+            logger.info("L17 CALL %s rows=%d tune_max=%d (default %d)", site, rows, tune, next_power_of_2(rows))
+    return tune
+
+
+def _l17_apply_fix(rows, tune):
+    return tune
+
+
+def _l17_install():
+    if _L17_HOOK[0]:
+        return
+    _L17_HOOK[0] = True
+    import flashinfer.autotuner as fa
+
+    orig = fa.AutoTuner.choose_one
+
+    def choose_one(self, custom_op, runners, tuning_config, inputs, **kwargs):
+        res = None
+        if _L17_DEF and len(runners) == 1 and not getattr(self, "is_tuning_mode", False):
+            for key, lim in _L17_DEF:
+                if key in custom_op and int(inputs[0].shape[0]) <= lim:
+                    res = (runners[0], -1)
+        if res is None:
+            res = orig(self, custom_op, runners, tuning_config, inputs, **kwargs)
+        try:
+            if _L17_LOG and "moe" in custom_op:
+                shp = tuple(tuple(t.shape) for t in inputs if hasattr(t, "shape"))[:6]
+                spec = tuning_config.dynamic_tensor_specs[0]
+                gb = spec.gen_tuning_buckets
+                gb = tuple(gb) if not callable(gb) else "callable"
+                m = inputs[spec.input_idx[0]].shape[spec.dim_idx[0]]
+                mb = spec.map_to_tuning_buckets(int(m))
+                k = (custom_op, shp, getattr(self, "is_tuning_mode", None), str(res[1]))
+                if k not in _L17_SEEN:
+                    _L17_SEEN.add(k)
+                    logger.info(
+                        "L17 CHOOSE %s tuning=%s in0=%s m=%d bucket=%s buckets=%s -> runner=%s tactic=%s",
+                        custom_op, getattr(self, "is_tuning_mode", None), shp[:3], m, mb,
+                        (gb if gb == "callable" else (gb[:3], gb[-3:], len(gb))),
+                        type(res[0]).__name__, res[1],
+                    )
+        except Exception as e:  # noqa: BLE001
+            logger.info("L17 CHOOSE hook error %r", e)
+        return res
+
+    fa.AutoTuner.choose_one = choose_one
+    logger.info("L17 choose_one hook on")
 
 
 def fused_experts_none_to_flashinfer_trtllm_fp8(
@@ -1078,7 +1149,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     else routing_method_type
                 ),
                 use_shuffled_weight=use_shuffled_weight,
-                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+                tune_max_num_tokens=_l17_tune(a_q.shape[0], "site2"),
             )
             if defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe
@@ -1142,7 +1213,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 ),
                 routing_method_type=routing_method_type,
                 use_shuffled_weight=use_shuffled_weight,
-                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+                tune_max_num_tokens=_l17_tune(a_q.shape[0], "site3"),
             )
             if defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_moe
@@ -1326,7 +1397,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 routed_scaling_factor=None,
                 routing_method_type=RoutingMethodType.TopK.value,
                 activation_type=ActivationType.Situ.value,
-                tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
+                tune_max_num_tokens=_l17_tune(x_quant.shape[0], "site4"),
                 output=symm_output,
                 do_finalize=not defer_finalize,
                 enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
@@ -1377,7 +1448,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
             norm_topk_prob=topk_output.topk_config.renormalize,
             local_expert_offset=quant_info.local_expert_offset,
             local_num_experts=quant_info.local_num_experts,
-            tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
+            tune_max_num_tokens=_l17_tune(x_quant.shape[0], "site5"),
             output=symm_output,
             enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
         )
@@ -1412,7 +1483,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         None,  # routed_scaling_factor
         1,  # routing_method_type, renormalize
         True,  # do finalize
-        tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
+        tune_max_num_tokens=_l17_tune(x_quant.shape[0], "site6"),
         output=symm_output,
         enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
     )[0]
@@ -1660,7 +1731,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     )
 
     # Fall back to routed path when topk was already materialized (e.g. sigmoid routing).
-    if not use_routed_topk and TopKOutputChecker.format_is_standard(topk_output):
+    if not use_routed_topk and (TopKOutputChecker.format_is_standard(topk_output)
+                                or TopKOutputChecker.format_is_packed(topk_output)):  # L47: owner-routed packed ids
         use_routed_topk = True
 
     # Deferred outputs keep the padded width, so padded weights always finalize.
@@ -1731,7 +1803,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             routing_method_type=1,  # Unused, but must be 1 to pass validation.
             do_finalize=not defer_finalize,
             activation_type=activation_type,
-            tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
+            tune_max_num_tokens=_l17_tune(hs_fp4.shape[0], "site7"),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         if not defer_finalize:
@@ -1785,7 +1857,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             ),
             do_finalize=not defer_finalize,
             activation_type=activation_type,
-            tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
+            tune_max_num_tokens=_l17_tune(hs_fp4.shape[0], "site8"),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         if not defer_finalize:
@@ -1950,7 +2022,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 ),
                 do_finalize=not defer_finalize,
                 enable_pdl=trtllm_moe_enable_pdl(hidden_states.shape[0]),
-                tune_max_num_tokens=next_power_of_2(hidden_states.shape[0]),
+                tune_max_num_tokens=_l17_tune(hidden_states.shape[0], "site9"),
                 activation_type=activation_type,
             )
             if defer_finalize:
@@ -1978,7 +2050,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 local_num_experts=runner_config.num_local_experts,
                 routing_method_type=runner_config.routing_method_type,
                 routed_scaling_factor=runner_config.routed_scaling_factor,
-                tune_max_num_tokens=next_power_of_2(hidden_states.shape[0]),
+                tune_max_num_tokens=_l17_tune(hidden_states.shape[0], "site10"),
                 activation_type=activation_type,
                 do_finalize=not defer_finalize,
             )
@@ -2130,3 +2202,485 @@ def fused_experts_flashinfer_to_flashinfer_trtllm(
 # build time even for LoRA); gated by the master switch so the upstream path is untouched.
 if _SGLANG_EXPERIMENTAL_LORA_OPTI:
     from sglang.srt.lora.trtllm_lora_temp import sgl_backend  # noqa: E402,F401
+
+
+# L44 route front (default off): a2a-none DEP decode. Every rank runs the MoE on the gathered rows with its own expert window.
+# For the listed row counts the stock routing (FlashInfer routingIndices*) is replaced by TRT's MoeRouteFront (routing only:
+# ids, BF16 weights, window tables) + FlashInfer's prepared-routing body at a pinned tactic ("rows:tile:config,..").
+#   SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_ROWS / SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_TACTICS: FromLogits call (trtllm_fp4_block_scale_moe), front reads the BF16 logits.
+#   SGLANG_Q38_MOE_ROUTE_FRONT_ROWS / SGLANG_Q38_MOE_ROUTE_FRONT_TACTICS: routed call with FO (L47 OWNK) packed int32 ids (trtllm_fp4_block_scale_routed_moe),
+#   front reads the packed words (packed32). Both: deferred finalize returns the stock triple; do_finalize=True finalizes into
+#   a fixed buffer and copies into the caller's output. SGLANG_L44_D2_CHECK=1 shadow-checks the FromLogits path.
+#   SGLANG_Q38_MOE_ROUTE_FRONT_EP_TILES=1: offer EP-sized MoE tiles to the tuner and to the front's tactic guard (ibc MT 6edadaf75f).
+def _l44_tac(name):
+    return {int(a): (int(b), int(c)) for a, b, c in (kv.split(":") for kv in os.environ.get(name, "").split(",") if kv)}
+
+
+_L44_TAC = _l44_tac("SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_TACTICS")
+_L44_R_TAC = _l44_tac("SGLANG_Q38_MOE_ROUTE_FRONT_TACTICS")
+_L44_STATE: dict = {}
+_L44_LOGGED: set = set()
+_L44_D2_ROWS = {int(r) for r in os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_ROWS", "").split(",") if r}
+_L44_R_ROWS = {int(r) for r in os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_ROWS", "").split(",") if r}
+_L44_D2_CHECK = os.environ.get("SGLANG_L44_D2_CHECK", "") == "1"
+_L44_PIN: list = []
+
+
+def _l44_route_logits_front(rows, tile, num_local, packed=False):
+    key = ("rlog", rows, tile, num_local, packed)
+    if key in _L44_STATE:
+        return _L44_STATE[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from sglang.kernels.ops.trtllm_cute.moe_route_front import ROUTE_CLUSTER, ROUTE_CLUSTER_WIDE, ROUTE_THREADS, MoeRouteFrontKernel
+
+    fast2 = 1 if rows >= 513 else 0
+    fn = None
+    for lean in ((True, False) if rows <= 256 else (False,)):
+        cfg = dict(num_rows=rows, k_extent=2560, num_experts=512, top_k=10, num_local=num_local, tile=tile, a_stride=2560,
+                   cluster=ROUTE_CLUSTER if lean else ROUTE_CLUSTER_WIDE, quant_clusters=7 if lean else 3,
+                   threads=ROUTE_THREADS, lean=lean)
+        if MoeRouteFrontKernel.supports(ids_in=packed, fast2=fast2, **cfg):
+            extra = dict(packed32=True) if packed else {}
+            kern = MoeRouteFrontKernel(use_pdl=True, fast2=fast2, route_only=True, ids_in=packed, early=not lean,
+                                       lean_wait=False, **extra, **cfg)
+            z = cutlass.Int64(0)
+            fn = cute.compile(kern, z, z, z, z, z, z, z, z, cutlass.Int32(0), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+            break
+    if fn is None:
+        logger.info("L44 front: shape not supported rows=%d tile=%d local=%d packed=%s", rows, tile, num_local, packed)
+    _L44_STATE[key] = fn
+    return fn
+
+
+def _l44_check_print():
+    cnt = _L44_STATE.get("chk")
+    if cnt is None or torch.cuda.is_current_stream_capturing():
+        return
+    import time
+
+    now = time.time()
+    if now - _L44_STATE.get("chk_t", 0.0) < 30.0:
+        return
+    _L44_STATE["chk_t"] = now
+    c = cnt.tolist()
+    logger.info("L44 D2 CHECK calls=%d rows=%d ids_rows_differ=%d weight_rows_differ=%d out_rows_differ=%d "
+                "active_differ=%d out_maxabs=%.4g", c[0], c[1], c[2], c[3], c[4], c[5], _L44_STATE["chk_max"].item())
+
+
+def _l44_check_thread(dev):
+    # graph replays never re-enter Python, so a side thread reads the device counters every 60 s (check arm only)
+    import threading
+    import time
+
+    def loop():
+        torch.cuda.set_device(dev)
+        st = torch.cuda.Stream(dev)
+        while True:
+            time.sleep(60)
+            with torch.cuda.stream(st):
+                c = _L44_STATE["chk"].tolist()
+                m = _L44_STATE["chk_max"].item()
+                wm = _L44_STATE["chk_wmax"].item()
+            logger.info("L44 D2 CHECK calls=%d rows=%d ids_rows_differ=%d weight_rows_differ=%d out_rows_differ=%d "
+                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm)
+
+    threading.Thread(target=loop, daemon=True, name="l44-check").start()
+
+
+def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
+    rows = logits.shape[0]
+    if "chk" not in _L44_STATE:
+        _L44_STATE["chk"] = torch.zeros(6, dtype=torch.int64, device=logits.device)
+        _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=logits.device)
+        _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=logits.device)
+        _l44_check_thread(logits.device)
+    cnt = _L44_STATE["chk"]
+    _L44_PIN.append([tile, config])
+    try:
+        ref = orig(**kw)
+    finally:
+        _L44_PIN.pop()
+    p = torch.softmax(logits.float(), dim=1)
+    rid = torch.topk(p, 10, dim=1).indices.sort(dim=1).values
+    fid = tids.long().sort(dim=1).values
+    ids_bad = (rid != fid).any(dim=1)
+    wd = (tw.float().sort(dim=1).values - ref[1].float().sort(dim=1).values).abs()
+    w_bad = wd.gt(0).any(dim=1)
+    torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
+
+    def fin(g, w, e):
+        e = e.view(rows, 10).long()
+        return (g[e.clamp(min=0)].float() * (w.float() * (e >= 0)).unsqueeze(-1)).sum(1)
+
+    a = fin(gemm2, tw, e2p)
+    b = fin(ref[0] if isinstance(ref[0], torch.Tensor) else torch.from_dlpack(ref[0]), ref[1], ref[2])
+    out_bad = (a != b).any(dim=1)
+    act_f = torch.zeros(512, dtype=torch.int32, device=logits.device).index_add_(
+        0, fid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
+    act_r = torch.zeros(512, dtype=torch.int32, device=logits.device).index_add_(
+        0, rid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
+    cnt += torch.stack([torch.ones((), dtype=torch.int64, device=logits.device), torch.full((), rows, dtype=torch.int64, device=logits.device),
+                        ids_bad.sum(), w_bad.sum(), out_bad.sum(), (act_f != act_r).long()])
+    torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
+
+
+def _l44_front_moe(form, rows_set, tac, kw, src, orig):
+    """Front + DA body for one call, or None (caller runs stock). form: "route front" (logits) / "routed front" (packed ids)."""
+    packed = form == "routed front"
+    rows = src.shape[0]
+    nl, off = kw.get("local_num_experts"), kw.get("local_expert_offset", 0)
+    fin = kw.get("do_finalize", True)
+    why = None
+    if rows not in rows_set or rows not in tac:
+        why = "rows"
+    elif not ((src.dtype == torch.int32 and tuple(src.shape) == (rows, 10)) if packed else
+              (src.dtype == torch.bfloat16 and tuple(src.shape) == (rows, 512))):
+        why = "input %s %s" % (src.dtype, tuple(src.shape))
+    elif not (src.is_contiguous() and kw.get("num_experts") == 512 and kw.get("top_k") == 10 and nl in (64, 128)
+              and off % nl == 0 and kw.get("routing_bias") is None and not kw.get("n_group") and not kw.get("topk_group")
+              and kw.get("per_token_scale") is None and kw["hidden_states"].dtype == torch.uint8
+              and (not fin or kw.get("output") is not None)):
+        why = "config"
+    elif torch.cuda.is_current_stream_capturing() and ("rlog", rows, tac[rows][0], nl, packed) not in _L44_STATE:
+        why = "first use in capture"
+    if why is not None:
+        if why != "rows":
+            _l44_not_taken(rows, why, form)
+        return None
+    from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+
+    from sglang.srt.layers.moe.moe_runner.q38_fused_routing import _stock_runner
+
+    tile, config = tac[rows]
+    fn = _l44_route_logits_front(rows, tile, nl, packed)
+    if fn is None:
+        return None
+    dev = src.device
+    tkey = ("d2tab", form, rows, tile, nl)  # shared by every MoE layer (one stream, consumed before the next layer), as K39
+    if tkey not in _L44_STATE:
+        if torch.cuda.is_current_stream_capturing():
+            _l44_not_taken(rows, "tables not built before capture", form)
+            return None
+        rem = rows * 10
+        ctas = min(nl, rem) + (rem - min(nl, rem)) // tile
+        sizes = [rows * 10, (ctas + 1) * tile, ctas, ctas, 1, 1]
+        tab = torch.zeros(sum(sizes) + 64, dtype=torch.int32, device=dev)
+        tw = torch.zeros((rows, 10), dtype=torch.bfloat16, device=dev)
+        tids = torch.zeros((rows, 10), dtype=torch.int32, device=dev)
+        e2p, p2t, cte, ctl, nct, npd = torch.split(tab[: sum(sizes)], sizes)
+        i32 = lambda n: torch.zeros(n, dtype=torch.int32, device=dev)  # noqa: E731
+        md = TrtllmMoERoutingMetadataSlot(
+            tile_n=tile, total_num_padded_tokens=npd, expanded_idx_to_permuted_idx=e2p, permuted_idx_to_token_idx=p2t,
+            expert_weights=tw, expert_count_histogram=i32(1024), num_tokens_per_expert=i32(512),
+            cta_idx_xy_to_batch_idx=cte, cta_idx_xy_to_mn_limit=ctl, num_non_exiting_ctas=nct)
+        out = torch.empty((rows, 2560), dtype=torch.bfloat16, device=dev)
+        logits = src if not packed else torch.zeros((rows, 512), dtype=torch.bfloat16, device=dev)
+        _L44_STATE[tkey] = (tab, tids, tw, md, e2p, out, logits)
+    tab, tids, tw, md, e2p, out, dummy = _L44_STATE[tkey]
+    mk = {k: v for k, v in kw.items() if k != "topk_ids"}
+    mk.update(output=out, do_finalize=fin)
+    if packed:
+        mk["routing_method_type"] = 4  # the DA body reads the front's tables; the routed call's placeholder type 1 is unused
+    inputs = MoeRunnerInputs(output=out, routing_logits=src if not packed else dummy, topk_ids=tids, expert_weights=tw,
+                             hidden_states=kw["hidden_states"], hidden_states_scale=kw["hidden_states_scale"],
+                             gemm1_lora_delta=None, per_token_scale=None)
+    runner, _, rkw = _stock_runner(mk, inputs)
+    rkw["do_finalize"] = fin
+    flat = inputs.to_list()
+    mdl = list(md.tensors())
+    wkey = ("d2ws", form, fin, rows, tile, config, nl)
+    if wkey not in _L44_STATE:
+        if torch.cuda.is_current_stream_capturing():
+            _l44_not_taken(rows, "workspace not built before capture", form)
+            return None
+        try:  # a tactic picked for a neighbouring row count may not exist at this one: fall back to stock for good
+            ok = [tile, config] in [[int(v) for v in t] for t in runner.get_valid_tactics(flat, None)]
+        except Exception:
+            ok = True
+        try:
+            if ok:
+                _L44_STATE[wkey] = runner.forward(flat, tactic=[tile, config], do_preparation=True, da_routing_metadata=mdl, **rkw)
+        except Exception as e:
+            logger.info("L44 %s workspace prepare failed rows=%d tactic=%d:%d: %r", form, rows, tile, config, e)
+            ok = False
+        if not ok:
+            rows_set.discard(rows)
+            _l44_not_taken(rows, "tactic %d:%d not valid at this row count" % (tile, config), form)
+            return None
+    import cuda.bindings.driver as cuda
+    import cutlass
+
+    z = cutlass.Int64(0)
+    fn(cutlass.Int64(src.data_ptr()), z, z, z, z, cutlass.Int64(tids.data_ptr()), cutlass.Int64(tw.data_ptr()),
+       cutlass.Int64(tab.data_ptr()), cutlass.Int32(off), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    res = runner.forward(flat, tactic=[tile, config], da_routing_metadata=mdl, da_body_workspace=_L44_STATE[wkey], **rkw)
+    _l44_d2_count(rows, nl, off, tile, config, form + (" fin" if fin else ""))
+    if fin:
+        kw["output"].copy_(out)
+        return [kw["output"]]
+    gemm2 = res[0] if isinstance(res[0], torch.Tensor) else torch.from_dlpack(res[0])
+    if _MOE_LOWM_FC2 and (tile, config) in _L44_LOWM_TK and _L44_STATE.get("lowm_ctx"):
+        gemm2 = _l44_lowm(kw, md, _L44_STATE[wkey], gemm2, _L44_LOWM_TK[(tile, config)], wkey, form)
+    if _L44_D2_CHECK and not packed:
+        _l44_check(kw, orig, src, tids, tw, e2p, gemm2, tile, config, nl, off)
+    return [gemm2, tw, e2p]
+
+
+# L44 low-M FC2 (default off, SGLANG_Q38_MOE_LOWM_FC2=1): for the front's deferred-finalize calls at a tile-8 tactic listed in
+# _L44_LOWM_TK, TRT's moe_lowm_fc2 (CuTe DSL, bit for bit the FC2 cubin of that tile K) re-runs FC2 into its own buffer,
+# which is returned as gemm2. Only inside FullCudaGraphBackend.capture_one (warmups + capture); after capture the FC2
+# cubin nodes that feed only lowm nodes are removed from the graph, so the graph runs FC1 -> lowm.
+_MOE_LOWM_FC2 = os.environ.get("SGLANG_Q38_MOE_LOWM_FC2") == "1"
+_L44_LOWM_TK = {(8, 80): 256}  # FC2 cubin of (8, 80) is ..._t128x8x256_... (L44/dep8/fc2b-X-175322/run.log)
+_L44_LOWM_FULL_EDGE = os.environ.get("SGLANG_Q38_MOE_LOWM_FC2_FULL_EDGE") == "1"
+
+
+def _l44_lowm(kw, md, ws, gemm2, tile_k, wkey, form):
+    cap = torch.cuda.is_current_stream_capturing()
+    okey = ("lowm_out",) + wkey
+    if cap and (okey not in _L44_STATE or "lowm_ready" not in _L44_STATE):  # compile + buffer need an eager call first
+        _l44_not_taken(gemm2.shape[0], "lowm: no eager call before capture", form)
+        return gemm2
+    try:
+        from sglang.kernels.ops.trtllm_cute.moe_lowm_fc2 import moe_lowm_fc2
+
+        if okey not in _L44_STATE:  # +64 rows: the microbench's clean run needed slack past the padded rows
+            _L44_STATE[okey] = torch.empty((gemm2.shape[0] + 64, gemm2.shape[1]), dtype=torch.bfloat16, device=gemm2.device)
+        out = _L44_STATE[okey]
+        nl, half_i = kw["local_num_experts"], kw["intermediate_size"] // 2
+        w2 = kw["gemm2_weights"].view(torch.uint8).reshape(nl, gemm2.shape[1], half_i)
+        w2_sf = kw["gemm2_weights_scale"].view(torch.uint8).reshape(nl, gemm2.shape[1], half_i // 8)
+        as_t = lambda x: x if isinstance(x, torch.Tensor) else torch.from_dlpack(x)  # noqa: E731
+        moe_lowm_fc2(as_t(ws[0]).view(torch.uint8), as_t(ws[1]).view(torch.uint8), w2, w2_sf, kw["output2_scale_scalar"],
+                     md.cta_idx_xy_to_batch_idx, md.cta_idx_xy_to_mn_limit, md.num_non_exiting_ctas.view(-1), out,
+                     cubin_k_tile=tile_k)
+    except Exception as e:
+        if cap:
+            raise
+        logger.info("L44 lowm failed rows=%d, staying on the FC2 cubin: %r", gemm2.shape[0], e)
+        _L44_LOWM_TK.clear()
+        return gemm2
+    _L44_STATE["lowm_ready"] = True
+    if cap:
+        _L44_STATE["lowm_cap"] = _L44_STATE.get("lowm_cap", 0) + 1
+    if ("lowm", form, gemm2.shape[0], cap) not in _L44_LOGGED:
+        _L44_LOGGED.add(("lowm", form, gemm2.shape[0], cap))
+        logger.info("L44 lowm engaged: %s rows=%d padded=%d tileK=%d capturing=%s", form, md.expert_weights.shape[0],
+                    gemm2.shape[0], tile_k, cap)
+    return out[: gemm2.shape[0]]
+
+
+def _l44_drv_ok(r):
+    import cuda.bindings.driver as drv
+
+    e = r[0] if isinstance(r, tuple) else r
+    if e != drv.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"CUDA driver error {e}")
+    return r
+
+
+def _l44_node_name(n):
+    import cuda.bindings.driver as drv
+
+    if _l44_drv_ok(drv.cuGraphNodeGetType(n))[1] != drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+        return ""
+    p = _l44_drv_ok(drv.cuGraphKernelNodeGetParams(n))[1]
+    for attr, getter in (("func", "cuFuncGetName"), ("kern", "cuKernelGetName")):
+        h = getattr(p, attr, None)
+        if h is None or int(h) == 0 or not hasattr(drv, getter):
+            continue
+        r = getattr(drv, getter)(h)
+        if r[0] == drv.CUresult.CUDA_SUCCESS:
+            return r[1].decode() if isinstance(r[1], bytes) else str(r[1])
+    return "?"
+
+
+def _l44_edges(graph):
+    import cuda.bindings.driver as drv
+
+    for name in ("cuGraphGetEdges", "cuGraphGetEdges_v2"):
+        f = getattr(drv, name, None)
+        if f is None:
+            continue
+        n = _l44_drv_ok(f(graph, 0))[-1]
+        r = _l44_drv_ok(f(graph, n))
+        if len(r) == 5:
+            return list(r[1]), list(r[2]), list(r[3])
+        return list(r[1]), list(r[2]), [None] * len(r[1])
+    raise RuntimeError("no cuGraphGetEdges")
+
+
+def _l44_add_edge(graph, a, b, ed):
+    import cuda.bindings.driver as drv
+
+    for name in ("cuGraphAddDependencies", "cuGraphAddDependencies_v2"):
+        f = getattr(drv, name, None)
+        if f is None:
+            continue
+        try:
+            return _l44_drv_ok(f(graph, [a], [b], [ed] if ed is not None else None, 1))
+        except TypeError:
+            return _l44_drv_ok(f(graph, [a], [b], 1))
+    raise RuntimeError("no cuGraphAddDependencies")
+
+
+def l44_lowm_drop_fc2(g, full_edge=None):
+    """Remove from torch CUDAGraph `g` (captured with keep_graph=True, not instantiated) every FC2 cubin kernel node whose
+    successors are all moe_lowm_fc2 nodes; each predecessor -> successor pair keeps the predecessor's edge data (PDL),
+    or a plain edge with full_edge. Returns (removed, lowm nodes)."""
+    import cuda.bindings.driver as drv
+
+    full_edge = _L44_LOWM_FULL_EDGE if full_edge is None else full_edge
+    graph = drv.CUgraph(g.raw_cuda_graph())
+    n = _l44_drv_ok(drv.cuGraphGetNodes(graph, 0))[-1]
+    nodes = list(_l44_drv_ok(drv.cuGraphGetNodes(graph, n))[1])
+    names = {int(x): _l44_node_name(x) for x in nodes}
+    lowm = {k for k, v in names.items() if "MoeLowMFc2" in v}
+    if not lowm:
+        return 0, 0
+    fr, to, ed = _l44_edges(graph)
+    ins, outs = {}, {}
+    for a, b, d in zip(fr, to, ed):
+        ins.setdefault(int(b), []).append((a, d))
+        outs.setdefault(int(a), []).append(b)
+    removed = 0
+    for x in nodes:
+        succ = outs.get(int(x), [])
+        if not names[int(x)].startswith("bmm_Bfloat16") or not succ or any(int(s) not in lowm for s in succ):
+            continue
+        _l44_drv_ok(drv.cuGraphDestroyNode(x))
+        for p, pe in ins.get(int(x), []):
+            for s in succ:
+                _l44_add_edge(graph, p, s, None if full_edge else pe)
+        removed += 1
+    return removed, len(lowm)
+
+
+def lowm_fc2_begin():
+    """FullCudaGraphBackend.capture_one: returns whether to capture with keep_graph=True; enables lowm for this shape."""
+    if not (_MOE_LOWM_FC2 and _L44_LOWM_TK):
+        return False
+    _L44_STATE["lowm_ctx"] = True
+    _L44_STATE["lowm_cap"] = 0
+    return True
+
+
+def lowm_fc2_end(g, shape_key):
+    _L44_STATE["lowm_ctx"] = False
+    calls = _L44_STATE.get("lowm_cap", 0)
+    removed, nlowm = l44_lowm_drop_fc2(g) if calls else (0, 0)
+    g.instantiate()
+    if calls or ("lowm_graph0",) not in _L44_LOGGED:
+        _L44_LOGGED.add(("lowm_graph0",))
+        logger.info("L44 lowm graph %s: lowm calls %d, lowm nodes %d, FC2 nodes removed %d, full_edge=%s", shape_key, calls,
+                    nlowm, removed, _L44_LOWM_FULL_EDGE)
+
+
+def _l44_installed_note():
+    if "installed" not in _L44_LOGGED:  # logged on the first call: at import time the worker may not have a log handler yet
+        _L44_LOGGED.add("installed")
+        logger.info("L44 front installed: d2 rows=%s tactics=%s routed rows=%s tactics=%s check=%s", sorted(_L44_D2_ROWS),
+                    _L44_TAC, sorted(_L44_R_ROWS), _L44_R_TAC, _L44_D2_CHECK)
+
+
+def _l44_d2_install():
+    import flashinfer.fused_moe as ffm
+
+    orig = ffm.trtllm_fp4_block_scale_moe
+    orig_r = ffm.trtllm_fp4_block_scale_routed_moe
+
+    def trtllm_fp4_block_scale_moe(*args, **kw):
+        _l44_installed_note()
+        if _L44_D2_CHECK:
+            _l44_check_print()
+        logits = kw.get("routing_logits")
+        res = None
+        if not args and logits is not None and _L44_D2_ROWS:
+            res = _l44_front_moe("route front", _L44_D2_ROWS, _L44_TAC, kw, logits, orig)
+        return orig(*args, **kw) if res is None else res
+
+    def trtllm_fp4_block_scale_routed_moe(*args, **kw):
+        _l44_installed_note()
+        ids = kw.get("topk_ids")
+        res = None
+        if not args and isinstance(ids, torch.Tensor) and _L44_R_ROWS:
+            res = _l44_front_moe("routed front", _L44_R_ROWS, _L44_R_TAC, kw, ids, orig_r)
+        return orig_r(*args, **kw) if res is None else res
+
+    ffm.trtllm_fp4_block_scale_moe = trtllm_fp4_block_scale_moe
+    ffm.trtllm_fp4_block_scale_routed_moe = trtllm_fp4_block_scale_routed_moe
+    if _L44_D2_CHECK:
+        _l44_pin_install()
+
+
+def _l44_not_taken(rows, why, form="route front"):
+    if (form, rows, why) not in _L44_LOGGED:
+        _L44_LOGGED.add((form, rows, why))
+        logger.info("L44 D2 %s not taken: rows=%d %s", form, rows, why)
+
+
+def _l44_d2_count(rows, nl, off, tile, config, form):
+    n = _L44_STATE.get(("d2count", form, rows), 0) + 1
+    _L44_STATE[("d2count", form, rows)] = n
+    cap = torch.cuda.is_current_stream_capturing()
+    if cap and ("cap", form, rows) not in _L44_LOGGED:  # first call recorded into a CUDA graph at this row count
+        _L44_LOGGED.add(("cap", form, rows))
+        n = -n
+    if n in (1, 48, 51) or n < 0:
+        logger.info("L44 D2 %s engaged: rows=%d local=%d offset=%d tile=%d config=%d calls=%d capturing=%s", form, rows, nl,
+                    off, tile, config, abs(n), cap)
+
+
+def _l44_pin_install():
+    from flashinfer.autotuner import AutoTuner
+
+    if _L44_STATE.get("pin_installed"):
+        return
+    _L44_STATE["pin_installed"] = True
+    orig_choose = AutoTuner.choose_one
+
+    def choose_one(self, custom_op, runners, *a, **k):
+        if _L44_PIN and custom_op == "flashinfer::trtllm_fp4_block_scale_moe":
+            return runners[0], list(_L44_PIN[-1])
+        return orig_choose(self, custom_op, runners, *a, **k)
+
+    AutoTuner.choose_one = choose_one
+
+
+def _l44_ep_tiles_install():
+    # FlashInfer 0.7.2 sizes tile candidates from num_tokens * top_k / num_local_experts, ep times too high under a2a-none EP,
+    # so tiles 8-32 are never offered at DEP8; also list the tactics for this rank's share of the rows (ibc MT, kept installed).
+    from flashinfer.fused_moe.backends.trtllm.sm100_runner import MoERunner
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+
+    stock = MoERunner.get_valid_tactics
+
+    def get_valid_tactics(self, inputs, profile):
+        tactics = stock(self, inputs, profile)
+        hs = MoeRunnerInputs.from_list(inputs).hidden_states
+        n = hs.shape[0]
+        local = -(-n * self.num_local_experts // self.num_experts)
+        if self.num_fused_shared_experts or local >= n:
+            return tactics
+        scaled = list(inputs)
+        scaled[next(j for j, x in enumerate(inputs) if x is hs)] = hs[:local]
+        seen = {tuple(int(v) for v in t) for t in tactics}
+        extra = [t for t in stock(self, scaled, profile) if tuple(int(v) for v in t) not in seen]
+        if extra and ("ep_tiles", n) not in _L44_LOGGED:  # logged at call time: at import the worker may have no log handler
+            _L44_LOGGED.add(("ep_tiles", n))
+            logger.info("L44 EP tiles engaged: rows=%d local=%d +%d tactics, tiles %s", n, self.num_local_experts, len(extra),
+                        sorted({int(t[0]) for t in extra}))
+        return list(tactics) + extra
+
+    MoERunner.get_valid_tactics = get_valid_tactics
+
+
+if os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_EP_TILES") == "1":
+    _l44_ep_tiles_install()
+if _L44_D2_ROWS or _L44_R_ROWS:
+    _l44_d2_install()

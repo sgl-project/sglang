@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Tuple
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -10,6 +12,10 @@ from triton.language.extra import libdevice
 from sglang.kernels.jit.utils import get_jit_cuda_arch, is_arch_support_pdl
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe import moe_route_radix
+
+# Rows >= this value launch the router without PDL (0 = off). Under attention-DP the
+# top-k overlaps the replicated shared-expert GEMMs and the early PDL launch slows it.
+_NOPDL_MIN_M = int(os.environ.get("SGLANG_Q38_ROUTER_NOPDL_MIN_M", "0"))
 
 _SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -505,6 +511,8 @@ def moe_fused_gate(
         # stream dependencies; keep PDL for the draft router and larger batches.
         arch = get_jit_cuda_arch()
         use_pdl = (arch.major, arch.minor) != (10, 3)
+    if use_pdl and _NOPDL_MIN_M and M >= _NOPDL_MIN_M:
+        use_pdl = False
     extra = {"launch_pdl": True} if use_pdl else {}
     # Dynamo cannot analyze the kernel (PDL inline asm), so it writes back every
     # pointer arg; aliasing an output as an unused arg's fallback clobbers it.

@@ -6684,6 +6684,20 @@ def run_scheduler_process(
             gc.collect()
             gc.freeze()
             logger.info(f"PERF-PF scheduler GC frozen: {gc.get_freeze_count()} objects")
+        if (gc_freeze_interval_s := envs.SGLANG_GC_FREEZE_INTERVAL_S.get()) > 0:
+            # Objects alive for one interval leave the collector's scans, so a full
+            # pass walks only recent allocations instead of every in-flight request.
+            import gc
+            import threading
+
+            def _periodic_gc_freeze():
+                while True:
+                    time.sleep(gc_freeze_interval_s)
+                    gc.freeze()
+
+            threading.Thread(
+                target=_periodic_gc_freeze, name="periodic-gc-freeze", daemon=True
+            ).start()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()

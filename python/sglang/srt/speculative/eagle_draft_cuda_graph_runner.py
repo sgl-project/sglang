@@ -66,6 +66,13 @@ if TYPE_CHECKING:
 
 _GREEDY_VARIANT = "greedy"
 _GRAPH_INPUTS = envs.SGLANG_PERFLL_HOST_GRAPH_INPUTS.get()
+# SGLANG_Q38_SPEC_FEWER_LAUNCHES: bitwise-safe launch removals (L70 bundle)
+import os as _os
+_SPEC_FEWER_LAUNCHES = _os.environ.get("SGLANG_Q38_SPEC_FEWER_LAUNCHES", "0") == "1"
+
+_SPEC_GLUE = _os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+if _SPEC_GLUE:
+    from sglang.kernels.ops.memory import spec_glue
 
 
 @dataclass
@@ -713,6 +720,21 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             srcs.append(spec_info.hidden_states)
             mask |= 16
+        self._l70_fills_folded = False
+        if _SPEC_FEWER_LAUNCHES and self.require_gathered_buffer:
+            # SGLANG_Q38_SPEC_FEWER_LAUNCHES: execute's two global-count fills as constant-source fields
+            from sglang.kernels.ops.memory import spec_glue
+
+            fills = [
+                spec_glue.const_like(buf, raw_bs * self.captured_req_width)
+                for buf in (
+                    buffers.global_num_tokens_gpu,
+                    buffers.global_num_tokens_for_logprob_gpu,
+                )
+            ]
+            if all(src is not None for src in fills):
+                srcs += fills
+                mask |= 128
         key = (raw_bs, mask)
         entry = self._planned_inputs.get(key, False)
         if entry is False:
@@ -720,6 +742,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 raw_bs=raw_bs, mask=mask
             )
         if entry is not None and (not srcs or entry[1](entry[0], srcs)):
+            self._l70_fills_folded = bool(mask & 128)
             return True
         # A refused layout keeps the default path from then on.
         self._planned_inputs[key] = None
@@ -750,6 +773,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             dsts.append(buffers.draft_probs[:raw_bs])
         if mask & 16:
             dsts.append(buffers.hidden_states[:raw_bs])
+        if mask & 128:
+            dsts += [buffers.global_num_tokens_gpu, buffers.global_num_tokens_for_logprob_gpu]
         return dsts, SmallFieldCopyPlan()
 
     # -----------------------------------------------------------------
@@ -847,6 +872,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         )
 
         inputs_staged = inputs_staged and bs == raw_bs
+        global_filled = False
         staged = frame is not None or (
             _GRAPH_INPUTS
             and bs == raw_bs
@@ -854,6 +880,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch, raw_bs=raw_bs, inputs_staged=inputs_staged
             )
         )
+        if staged and frame is None and _GRAPH_INPUTS:
+            if getattr(self, "_l70_fills_folded", False):
+                global_filled = True
         if not staged:
             # Common inputs — batch the small per-field device copies into a grouped
             # foreach copy (one foreach call per dtype pair) to cut launch overhead.
@@ -893,6 +922,19 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             ):
                 copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
                 copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+            if _SPEC_GLUE and self.require_gathered_buffer:
+                # The two global-count fills below as fields of this grouped copy.
+                pairs = [
+                    (buf, spec_glue.const_like(buf, bs * self.captured_req_width))
+                    for buf in (
+                        buffers.global_num_tokens_gpu,
+                        buffers.global_num_tokens_for_logprob_gpu,
+                    )
+                ]
+                if all(src is not None for _, src in pairs):
+                    copy_dsts += [dst for dst, _ in pairs]
+                    copy_srcs += [src for _, src in pairs]
+                    global_filled = True
             _grouped_foreach_copy_(copy_dsts, copy_srcs)
         if host_trace.ENABLED:
             host_trace.mark(host_trace.DXA)
@@ -937,7 +979,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             self.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
 
         # TODO(ch-wan): support num_token_non_padded
-        if self.require_gathered_buffer:
+        if self.require_gathered_buffer and not global_filled:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)
             buffers.global_num_tokens_for_logprob_gpu.fill_(
                 bs * self.captured_req_width

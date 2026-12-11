@@ -36,6 +36,16 @@ logger = logging.getLogger(__name__)
 _TOKEN_BASE = 1000
 # Used when the server sets neither --max-prefill-tokens nor --chunked-prefill-size.
 _DEFAULT_PREFILL_BUDGET = 8192
+# GB300 DP-attention decode warms up with the served model's default sampling, so
+# the top-k path is traced, when --preferred-sampling-params is unset.
+_SM103_DP_SAMPLING = {"temperature": 1.0, "top_k": 20, "top_p": 0.95}
+
+
+def _sm103_dp_attention() -> bool:
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.utils import is_sm103
+
+    return is_sm103() and get_parallel().attn_dp_enabled
 
 
 def run_decode_warmup(
@@ -45,7 +55,57 @@ def run_decode_warmup(
     prompt_len: int,
     sampling: Optional[dict],
 ) -> None:
-    """Run the warm-up rounds; raise if one fails or the pools do not come back."""
+    """Run the warm-up rounds; raise if one fails or the pools do not come back.
+
+    On GB300 with DP attention every DP rank runs the same rounds, each forward
+    behind the MLP-sync gather, then one skewed round (DP rank 0 at bs 1, the other
+    ranks on idle batches) for the idle-rank shapes."""
+    if not _sm103_dp_attention():
+        _run_rounds(
+            scheduler, batch_sizes=batch_sizes, prompt_len=prompt_len, sampling=sampling
+        )
+        return
+    from sglang.srt.disaggregation.late_cuda_context import (
+        maybe_open_late_cuda_context,
+    )
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.runtime_context import get_parallel
+
+    sampling = sampling or _SM103_DP_SAMPLING
+    _run_rounds(
+        scheduler, batch_sizes=batch_sizes, prompt_len=prompt_len, sampling=sampling
+    )
+    if _refusal(scheduler, scheduler.model_worker) is not None:
+        return
+    if get_parallel().attn_dp_rank == 0:
+        _run_rounds(
+            scheduler, batch_sizes=[1], prompt_len=prompt_len, sampling=sampling
+        )
+    else:
+        import torch
+
+        stream_ctx = (
+            scheduler.forward_stream_ctx if scheduler.enable_overlap else nullcontext()
+        )
+        with stream_ctx:
+            # Matches rank 0's prefill and decode forward.
+            for _ in range(2):
+                batch = scheduler.dp_attn_adapter.prepare_mlp_sync_batch(None)
+                with scheduler._forward_isolation(batch, overlap=False):
+                    scheduler.model_worker.forward_batch_generation(batch)
+        torch.cuda.synchronize()
+    # Open the late CUDA context before ready too.
+    if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+        maybe_open_late_cuda_context()
+
+
+def _run_rounds(
+    scheduler: Scheduler,
+    *,
+    batch_sizes: List[int],
+    prompt_len: int,
+    sampling: Optional[dict],
+) -> None:
     worker = scheduler.model_worker
     refusal = _refusal(scheduler, worker)
     if refusal is not None:
@@ -123,7 +183,7 @@ def _refusal(scheduler: Scheduler, worker) -> Optional[str]:
     if not isinstance(worker, EAGLEWorkerV2):
         return "the round drives the EAGLE v2 speculative worker only"
     parallel = get_parallel()
-    if parallel.pp_size > 1 or parallel.attn_dp_enabled:
+    if parallel.pp_size > 1 or (parallel.attn_dp_enabled and not _sm103_dp_attention()):
         return "pipeline or DP-attention ranks would not run the same rounds"
     if scheduler.enable_pdmux:
         return "pdmux"
@@ -243,6 +303,10 @@ def _dummy_req(scheduler: Scheduler, tree_cache, *, i, prompt_len, sampling, tag
         vocab_size=vocab,
     )
     req.skip_radix_cache_insert = True
+    if _sm103_dp_attention():
+        # As the scheduler sets it for a request without logprobs: the MLP-sync
+        # gather expects one logprob row per request.
+        req.logprob_start_len = -1
     req.init_next_round_input(tree_cache)
     req.lock = tree_cache.lock(req.last_node)
     req.extend_end = len(req.full_untruncated_fill_ids)
@@ -260,6 +324,8 @@ def _pool_text(scheduler: Scheduler) -> str:
 
 
 def _forward(scheduler: Scheduler, worker, batch):
+    if _sm103_dp_attention():
+        batch = scheduler.dp_attn_adapter.prepare_mlp_sync_batch(batch)
     with scheduler._forward_isolation(batch, overlap=False):
         return worker.forward_batch_generation(batch)
 

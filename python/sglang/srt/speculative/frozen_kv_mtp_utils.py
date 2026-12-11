@@ -133,6 +133,10 @@ def expand_for_topk_draft(forward_batch: ForwardBatch, topk: int) -> None:
     # Bump the GLOBAL scalar; the LOCAL count is derived from it when the draft
     # forward localizes (eager prep / graph replay).
     if forward_batch.global_num_token_non_padded is not None:
+        from sglang.srt.model_executor import scalar_cache
+
+        if scalar_cache.ENABLED:
+            scalar_cache.unshare(forward_batch)
         forward_batch.global_num_token_non_padded.fill_(positions.numel())
     if (
         forward_batch.mrope_positions is not None

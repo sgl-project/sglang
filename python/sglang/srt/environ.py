@@ -956,6 +956,8 @@ class Envs:
     SGLANG_PERFPF_SCHED_GC_FREEZE = EnvBool(False)
     # PERF-PF: API server and scheduler processes log every cyclic-GC pause of at least N ms (0 = off)
     SGLANG_PERFPF_GC_LOG_MS = EnvInt(0)
+    # Scheduler processes call gc.freeze() every N seconds while serving (0 = off)
+    SGLANG_GC_FREEZE_INTERVAL_S = EnvFloat(0)
     # TODO(yangminl): remove SGLANG_STAGING_USE_TORCH and the torch fallback in
     # staging_buffer.py once Triton kernels are fully validated in production.
     SGLANG_STAGING_USE_TORCH = EnvBool(False)

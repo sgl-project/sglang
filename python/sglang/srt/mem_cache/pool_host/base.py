@@ -27,7 +27,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
@@ -315,6 +315,22 @@ def synchronized(func):
     return wrapper
 
 
+_host_pin_staggered = False
+
+
+def _host_pin_stagger() -> None:
+    # Once per process: workers sharing a host pin their pools one after another,
+    # since pinning several large pools at once can exhaust host memory.
+    global _host_pin_staggered
+    step = get_memory().hicache_host_pin_stagger_secs
+    if step <= 0 or _host_pin_staggered:
+        return
+    _host_pin_staggered = True
+    slot = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or 0)
+    logger.info("HiCache host pool pin stagger: slot %d waits %.0f s", slot, slot * step)
+    time.sleep(slot * step)
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
@@ -391,6 +407,7 @@ class HostKVCache(abc.ABC):
         self.clear()
 
     def _allocate_host_buffer(self) -> None:
+        _host_pin_stagger()
         if self.size <= self.device_capacity_tokens:
             logger.warning(
                 "HiCache %s host pool (%d tokens) is smaller than the device pool (%d tokens);"

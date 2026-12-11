@@ -181,6 +181,47 @@ def draft_topk1_postprocess(
     return topk_p, topk_index
 
 
+def draft_topk1_from_ids(
+    topk_vals: torch.Tensor,
+    topk_ids: torch.Tensor,
+    positions: torch.Tensor,
+    draft_tokens: torch.Tensor | None = None,
+    draft_token_column: int = 0,
+    mrope_positions: torch.Tensor | None = None,
+):
+    """draft_topk1_postprocess for an argmax already reduced to token ids [bs, 1]
+    (SGLANG_Q38_HEAD_SHARD): only the finalize kernel runs, over one split."""
+    bs = topk_ids.shape[0]
+    write_draft_token = draft_tokens is not None
+    topk_vals = topk_vals[:bs, :1].contiguous()
+    topk_ids = topk_ids[:bs, :1].contiguous()
+    topk_p = torch.empty((bs, 1), dtype=torch.float32, device=topk_ids.device)
+    topk_index = torch.empty((bs, 1), dtype=torch.int64, device=topk_ids.device)
+    if bs == 0:
+        return topk_p, topk_index
+    _draft_topk1_finalize_kernel[(bs,)](
+        topk_vals,
+        topk_ids,
+        topk_p,
+        topk_index,
+        positions,
+        draft_tokens if write_draft_token else topk_index,
+        draft_tokens.stride(0) if write_draft_token else 0,
+        draft_token_column,
+        mrope_positions,
+        mrope_positions.stride(0) if mrope_positions is not None else 0,
+        mrope_positions.stride(1) if mrope_positions is not None else 0,
+        1,
+        WRITE_DRAFT_TOKEN=write_draft_token,
+        WRITE_MROPE=mrope_positions is not None,
+        BLOCK=1,
+        num_warps=1,
+        launch_pdl=_PDL_SMALL,
+        PDL_SMALL=_PDL_SMALL,
+    )
+    return topk_p, topk_index
+
+
 def draft_topk1_argmax_only(next_token_logits: torch.Tensor):
     """Select top-k=1 without mutating caller-owned positions."""
     # The upstream finalizer always advances positions. Draft-extend has already

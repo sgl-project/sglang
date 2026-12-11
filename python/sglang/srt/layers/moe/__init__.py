@@ -54,3 +54,7 @@ __all__ = [
     "get_deepep_config",
     "get_moe_ascend_ops_config",
 ]
+
+import os as _os
+if _os.environ.get("SGLANG_Q38_MOE_TILE32_ROWS"):
+    from sglang.srt.layers.moe import tile32_tactics  # noqa: F401  (L63 overlay)

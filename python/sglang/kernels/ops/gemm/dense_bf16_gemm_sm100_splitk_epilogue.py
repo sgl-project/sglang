@@ -340,7 +340,7 @@ def _sigmoid_f32(v):
 
 
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
-_EPILOGUE_MODES = ("none", "silu", "gate")
+_EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
 #: Named barrier for the gate epilogue's SMEM staging round-trip.
 _GATE_BARRIER_ID = 7
@@ -902,12 +902,18 @@ class SplitKDenseGemmKernel:
                         )
 
         if split_rank == OWNER_RANK:
-            if cutlass.const_expr(self.has_bias):
+            if cutlass.const_expr(self.has_bias and self.epilogue_mode != "silu_mask"):
                 rAcc.store(rAcc.load() + rBiasAcc.load())
 
             if cutlass.const_expr(self.epilogue_mode == "silu"):
                 scaled = rAcc.load() * self.epilogue_scale
                 rAcc.store(scaled * _sigmoid_f32(scaled))
+
+            # silu_mask: the "bias" operand is a per-N 0/1 mask; masked-off columns keep scale * acc (no silu).
+            if cutlass.const_expr(self.epilogue_mode == "silu_mask"):
+                scaled = rAcc.load() * self.epilogue_scale
+                mask = rBiasAcc.load()
+                rAcc.store(scaled * (_sigmoid_f32(scaled) * mask + (1.0 - mask)))
 
             if cutlass.const_expr(self.epilogue_mode == "gate"):
                 group = self.epilogue_group
@@ -1322,4 +1328,32 @@ def run_splitk_dense_gate(
         _from_dlpack_dynamic(out, 1),
         stream,
     )
+    return out
+
+
+def run_splitk_dense_silu_mask(
+    a,
+    b,
+    mask,
+    out,
+    pdl: bool,
+    tactic: SplitKTactic,
+    scale: float,
+    *,
+    max_m: int = _MAX_M,
+):
+    """``out = scale * (A @ B)`` with ``bf16(silu(.))`` on the columns where ``mask`` (bf16 [N], 1/0) is 1."""
+    validate_tactic(tactic, *_validate_runtime_tensors(a, b, mask, out), max_m=max_m)
+    cute_tensors = _to_cute_swap(a, b, out, mask)
+    compiled = _get_compiled_splitk_kernel(
+        dtype=a.dtype,
+        tactic=tactic,
+        use_pdl=pdl,
+        has_bias=True,
+        leading_dims=cute_tensors[4],
+        epilogue_mode="silu_mask",
+        epilogue_scale=scale,
+    )
+    stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
+    compiled(*cute_tensors[:4], stream)
     return out

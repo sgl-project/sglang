@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.3.post1/vllm/model_executor/layers/vocab_parallel_embedding.py
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
@@ -50,6 +51,9 @@ DEFAULT_VOCAB_PADDING_SIZE = 64
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_SPEC_GLUE = not _is_npu and os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
+if _SPEC_GLUE:
+    from sglang.kernels.ops.memory import spec_glue
 
 logger = logging.getLogger(__name__)
 
@@ -478,7 +482,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         if self.tp_size == 1:
             with symm_alloc:
-                output_parallel = self.quant_method.embedding(self, input_.long())
+                output_parallel = None
+                if _SPEC_GLUE and isinstance(self.quant_method, UnquantizedEmbeddingMethod):
+                    # Same rows as F.embedding, one vectorized gather (L44).
+                    output_parallel = spec_glue.embedding(self.weight, input_)
+                if output_parallel is None:
+                    output_parallel = self.quant_method.embedding(self, input_.long())
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel

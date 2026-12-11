@@ -55,6 +55,7 @@ def _qsa_fused_kv_prepare(
     PAGE: tl.constexpr,
     LOOKUP: tl.constexpr,
     TAIL: tl.constexpr,
+    MIXED: tl.constexpr = False,
 ):
     tiles = tl.cdiv(S, B) + 2
     pid = tl.program_id(0)
@@ -122,10 +123,21 @@ def _qsa_fused_kv_prepare(
         oldoff = slot[:, None] * H * D + head * D + d[None, :]
         nkoff = input_row.to(tl.int64)[:, None] * NK_STRIDE + head * D + d[None, :]
         nvoff = input_row.to(tl.int64)[:, None] * NV_STRIDE + head * D + d[None, :]
-        kp = tl.where(fresh[:, None], NK + nkoff, K + oldoff)
-        vp = tl.where(fresh[:, None], NV + nvoff, V + oldoff)
-        k = tl.load(kp, valid[:, None], 0.0)
-        v = tl.load(vp, valid[:, None], 0.0)
+        # MIXED: new rows arrive in BF16 over an FP8 cache (cast here, as the cache write below does);
+        # tiles without a fresh row (almost all of them) read only the cache.
+        if not MIXED:
+            kp = tl.where(fresh[:, None], NK + nkoff, K + oldoff)
+            vp = tl.where(fresh[:, None], NV + nvoff, V + oldoff)
+            k = tl.load(kp, valid[:, None], 0.0)
+            v = tl.load(vp, valid[:, None], 0.0)
+        elif tl.max((valid & fresh).to(tl.int32), axis=0) > 0:
+            newm = (valid & fresh)[:, None]
+            oldm = (valid & ~fresh)[:, None]
+            k = tl.where(newm, tl.load(NK + nkoff, newm, 0.0).to(OK.dtype.element_ty), tl.load(K + oldoff, oldm, 0.0))
+            v = tl.where(newm, tl.load(NV + nvoff, newm, 0.0).to(OV.dtype.element_ty), tl.load(V + oldoff, oldm, 0.0))
+        else:
+            k = tl.load(K + oldoff, valid[:, None], 0.0)
+            v = tl.load(V + oldoff, valid[:, None], 0.0)
         outoff = (row.to(tl.int64) * S + c[:, None]) * H * D + head * D + d[None, :]
         tl.store(OK + outoff, k, (c < S)[:, None])
         tl.store(OV + outoff, v, (c < S)[:, None])
@@ -228,5 +240,6 @@ def fused_kv_prepare(
         visible_page_size if compress_ratio > 1 else 0,
         lookup,
         indices.tail_width if lookup else 0,
+        **({"MIXED": True} if k.dtype != k_cache.dtype else {}),
         num_warps=4,
     )

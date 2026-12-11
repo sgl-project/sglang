@@ -245,6 +245,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     is_host_cpu_arm64,
     is_npu,
+    is_sm103,
     require_gathered_buffer,
     reserve_rope_cache_for_long_sequences,
     set_cuda_arch,
@@ -1471,6 +1472,38 @@ class ModelRunner:
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
         maybe_precompile_model_kernels_after_loading(self.model, self.device)
+        if (
+            is_sm103()
+            and not self.is_draft_worker
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            self._precompile_qsa_union_prefill()
+
+    def _precompile_qsa_union_prefill(self) -> None:
+        """Build the QSA union-prefill kernels before ready instead of at the first
+        long prefill; both n_kv parities, since Triton specializes ints on divisibility by 16."""
+        if torch.cuda.get_device_capability() == (10, 3):
+            from sglang.srt.layers.attention.qsa import union_prefill_sm103 as up
+        else:
+            return
+        if not (up.ENABLED and up.CPASYNC and up._GLUON):
+            return
+        tp = get_parallel().attn_tp_size
+        qh = self.model_config.num_attention_heads // tp
+        kvh = self.model_config.get_num_kv_heads(tp)
+        dev, i32, rows = torch.device("cuda", torch.cuda.current_device()), torch.int32, 16
+        for n_kv in (4096, 4097):
+            q = torch.zeros(rows, qh, 256, dtype=torch.bfloat16, device=dev)
+            k = torch.zeros(n_kv, kvh, 256, dtype=torch.bfloat16, device=dev)
+            v = torch.zeros_like(k)
+            idx = torch.arange(64, dtype=i32, device=dev).repeat(rows, 1).contiguous()
+            cu_q = torch.tensor([0, rows], dtype=i32, device=dev)
+            cu_k = torch.tensor([0, n_kv], dtype=i32, device=dev)
+            kv_lens = torch.tensor([n_kv], dtype=i32, device=dev)
+            up.union_prefill(
+                q, k, v, idx, cu_q, cu_k, kv_lens, 0.0625, extend_lens=[rows], kv_max=n_kv
+            )
+        torch.cuda.synchronize()
 
     def maybe_init_dwdp(self):
         if self.is_draft_worker:

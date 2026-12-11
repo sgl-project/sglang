@@ -465,12 +465,28 @@ def _bf16_splitk_gemm(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+_MID_ROWS_GEMM = os.environ.get("SGLANG_Q38_MID_ROWS_GEMM", "0") == "1"
+if _MID_ROWS_GEMM:
+    from sglang.kernels.ops.gemm.mid_rows import mid_gemm, mid_plan
+
+
+_HC_FOLD = None
+if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":
+    from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _HC_FOLD is not None and weight is _HC_FOLD.weight and bias is None and addend is None:
+        return _HC_FOLD.gemm(x, weight)
+    if _MID_ROWS_GEMM and bias is None and addend is None and x.dim() == 2:
+        mp_plan = mid_plan(x.shape[0], weight.shape[0], weight.shape[1])
+        if mp_plan is not None:
+            return mid_gemm(x.contiguous(), weight, mp_plan)
     if _bf16_gemm_pins_on and bias is None and addend is None:
         from sglang.srt.layers import bf16_gemm_pins
 

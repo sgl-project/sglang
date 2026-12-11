@@ -593,8 +593,43 @@ def is_allocation_symmetric() -> bool:
     return not is_dp_attention_enabled() or is_dp_max_padding()
 
 
+_L70_DP_START_CONST = get_bool_env_var("SGLANG_Q38_DP_START_CONST")
+_L70_DP_START_CHECK = get_bool_env_var("SGLANG_L70_DP_START_CHECK")
+_l70_start_cache: dict = {}
+
+
+def _l70_const_local_info(forward_batch):
+    # Max-len DP padding with equal per-rank counts: this rank's rows start at rank * count,
+    # a cached device scalar instead of a cumsum + scan per call (L70).
+    cpu, gpu = forward_batch.global_num_tokens_cpu, forward_batch.global_num_tokens_gpu
+    mode = forward_batch.dp_padding_mode
+    if cpu is None or gpu is None or len(cpu) != gpu.shape[0] or len(set(cpu)) != 1:
+        return None
+    if mode is None or not mode.is_max_len():
+        return None
+    if get_parallel().attn_tp_size != 1 or get_parallel().attn_cp_size != 1:
+        return None
+    dp_rank = dp_slot_in(cpu)
+    key = (gpu.device, dp_rank * int(cpu[0]))
+    capturing = torch.cuda.is_current_stream_capturing()
+    start = _l70_start_cache.get(key)
+    if start is None:
+        start = torch.full((), key[1], dtype=torch.int64, device=gpu.device)
+        if not capturing:
+            _l70_start_cache[key] = start
+    if _L70_DP_START_CHECK and not capturing:
+        ref = torch.cumsum(gpu, dim=0)[dp_rank - 1] if dp_rank else 0
+        if int(ref) != key[1]:
+            raise RuntimeError(f"L70 DP start const mismatch: cumsum {int(ref)} vs {key[1]} counts {list(cpu)}")
+    return start, gpu[dp_rank]
+
+
 def get_dp_local_info(forward_batch: ForwardBatch) -> Tuple[torch.Tensor, torch.Tensor]:
     # `get_dp_local_info` is only called in global DP gather and scatter. We use global DP rank here.
+    if forward_batch.dp_local_start_pos is None and _L70_DP_START_CONST:
+        info = _l70_const_local_info(forward_batch)
+        if info is not None:
+            forward_batch.dp_local_start_pos, forward_batch.dp_local_num_tokens = info
     if forward_batch.dp_local_start_pos is None:
         dp_rank = dp_slot_in(forward_batch.global_num_tokens_gpu)
         cumtokens = torch.cumsum(forward_batch.global_num_tokens_gpu, dim=0)

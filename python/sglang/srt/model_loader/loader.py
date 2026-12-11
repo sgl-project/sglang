@@ -419,6 +419,9 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
 
+        key_filter: Optional[Any] = None
+        """Checkpoint names the model will use; others are never read."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -430,6 +433,11 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "allow_patterns_overrides", None
                 ),
                 model_config=model_config,
+                key_filter=(
+                    getattr(model, "checkpoint_key_filter", None)
+                    if os.environ.get("SGLANG_Q38_LOAD_KEY_FILTER") == "1"
+                    else None
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -705,6 +713,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    key_filter=source.key_filter,
                 )
             else:
                 weights_iterator = safetensors_weights_iterator(

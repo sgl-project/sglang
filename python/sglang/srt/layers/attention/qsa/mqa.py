@@ -1712,6 +1712,25 @@ def _env_int(name: str, default: int) -> int:
     return int(v) if v not in (None, "") else default
 
 
+# Attention-DP decode: verify with <= 16 requests scores 4 rows x 4 heads in one MMA (verify_score_rows4);
+# _EARLY releases the dependent top-k at program start instead of after the last store.
+_QSA_VERIFY_SCORE_ROWS4 = os.environ.get("SGLANG_Q38_QSA_VERIFY_SCORE_ROWS4", "0") == "1"
+_QSA_VERIFY_SCORE_ROWS4_EARLY = os.environ.get("SGLANG_Q38_QSA_VERIFY_SCORE_ROWS4_EARLY", "1") == "1"
+
+
+# SGLANG_Q38_QSA_K21_MIN_REQUESTS=N (0 = off): target verify with N..16 requests also takes the K21
+# vscore instead of score_g4 / v7 (above 16 the grouped4 gate already routes to K21).
+_L57_K21_MIN_REQUESTS = int(os.environ.get("SGLANG_Q38_QSA_K21_MIN_REQUESTS", "") or 0)
+# SGLANG_Q38_QSA_K21_DRAFT_EXTEND=1: draft extend at 1..16 requests (>= K21_MIN_REQUESTS when set) also takes
+# K21 instead of the per-row scorer; logged as "L57 k21 low-request verify engaged rows=-<rows>".
+_L57_K21_DRAFT_EXTEND = os.environ.get("SGLANG_Q38_QSA_K21_DRAFT_EXTEND", "0") == "1"
+
+
+@functools.lru_cache(maxsize=None)
+def _log_l57_k21_low_once(rows: int) -> None:
+    logger.info("L57 k21 low-request verify engaged rows=%s", rows)
+
+
 def _v2_config(rows: int, rows_per_group: int, device: torch.device):
     import os
 
@@ -1885,6 +1904,25 @@ def tilelang_qsa_mqa_decode(
         scoring_dtype=scoring_dtype,
         device=q.device,
     )
+    if (
+        grouped4_only
+        and not grouped4
+        and _L57_K21_DRAFT_EXTEND
+        and rows_per_group == 4
+        and 0 < max(_L57_K21_MIN_REQUESTS, 1) <= rows // 4
+        and _QSA_K21_VSCORE
+        and scoring_dtype == torch.float8_e4m3fn
+    ):
+        # Draft extend below the grouped4 gate: same four-row windows as verify; K21 logits are
+        # bit-identical to the per-row kernel this replaces.
+        from sglang.srt.layers.attention.qsa import verify_score_k21
+
+        if verify_score_k21.applies(q_kernel, k_cache, rows_per_group, page_size):
+            _log_l57_k21_low_once(-rows)
+            return verify_score_k21.score(
+                q_kernel, k_cache, page_table, context_lens, logits,
+                float(score_scale or math.sqrt(head_dim)), min_scored_len,
+            )
     if grouped4_only and not grouped4:
         rows_per_group = 1
     if grouped4 and _QSA_K21_VSCORE and scoring_dtype == torch.float8_e4m3fn:
@@ -1906,6 +1944,34 @@ def tilelang_qsa_mqa_decode(
             return verify_score_rows4.score(
                 q_kernel, k_cache, page_table, context_lens, logits,
                 float(score_scale or math.sqrt(head_dim)), min_scored_len,
+            )
+    if (
+        not grouped4
+        and rows_per_group == 4
+        and 0 < _L57_K21_MIN_REQUESTS <= rows // 4
+        and _QSA_K21_VSCORE
+        and scoring_dtype == torch.float8_e4m3fn
+    ):
+        # Verify only (draft extend has rows_per_group 1 here); K21 logits are bit-identical to v7.
+        from sglang.srt.layers.attention.qsa import verify_score_k21
+
+        if verify_score_k21.applies(q_kernel, k_cache, rows_per_group, page_size):
+            _log_l57_k21_low_once(rows)
+            return verify_score_k21.score(
+                q_kernel, k_cache, page_table, context_lens, logits,
+                float(score_scale or math.sqrt(head_dim)), min_scored_len,
+            )
+    if not grouped4 and rows_per_group == 4 and _QSA_VERIFY_SCORE_ROWS4:
+        from sglang.srt.layers.attention.qsa import verify_score_rows4
+
+        if verify_score_rows4.applies(
+            q_kernel, k_cache, rows_per_group, page_size,
+            query_heads if num_query_heads is None else num_query_heads,
+        ):
+            return verify_score_rows4.score(
+                q_kernel, k_cache, page_table, context_lens, logits,
+                float(score_scale or math.sqrt(head_dim)), min_scored_len,
+                early=_QSA_VERIFY_SCORE_ROWS4_EARLY,
             )
     v2 = None if grouped4 else _v2_config(rows, rows_per_group, q.device)
     chain_ctas = _QSA_GROUPED4_VERIFY_CHAIN_CTAS

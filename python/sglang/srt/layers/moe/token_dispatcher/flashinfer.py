@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import enum
 import logging
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 
@@ -118,6 +118,7 @@ class FlashinferDispatchOutput(NamedTuple):
     # Provide an output tensor to fused_moe so it writes directly to our buffer
     moe_output: Optional[torch.Tensor] = None
     output_dtype: Optional[torch.dtype] = None
+    hidden_states_pre_quant: Optional[Tuple] = None
 
     @property
     def format(self) -> DispatchOutputFormat:

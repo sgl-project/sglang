@@ -4,6 +4,8 @@ import logging
 import os
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.runtime_context import get_parallel
 
@@ -269,3 +271,157 @@ def hc_mix_wide(
     return hc_up_gate(
         t, w_up_permuted_padded, hyper_input_normed, hidden_size, lowrank, config=up, pdl=True
     )
+
+
+# SGLANG_Q38_HC_INJECT_NORM: the block-inject gate dots ride the first GEMM (N 320 -> 324, no silu on the
+# last 4 columns), and the write-back + next norm is TRT-LLM's single-pass Triton row kernel.
+_INJECT_PAD = 336  # scratch row stride (elements): 32-byte multiple for the CuTe tensor alignment
+_wide_weights_cache = {}
+
+
+def hc_wide_weights(w_down: torch.Tensor, w_inject: torch.Tensor):
+    key = (w_down.data_ptr(), w_inject.data_ptr())
+    got = _wide_weights_cache.get(key)
+    if got is None:
+        n = w_down.shape[0] + w_inject.shape[0]
+        mask = torch.zeros(n, dtype=w_down.dtype, device=w_down.device)
+        mask[: w_down.shape[0]] = 1
+        got = (torch.cat([w_down.detach(), w_inject.detach()], 0).contiguous(), mask)
+        _wide_weights_cache[key] = got
+    return got
+
+
+def hc_mix_wide_gate(
+    x: torch.Tensor,
+    w_cat: torch.Tensor,
+    mask: torch.Tensor,
+    w_up_permuted_padded: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    release: bool = False,
+):
+    """hc_mix_wide whose down GEMM also emits the 4 block-inject gate logits (x @ w_inject.T / 4, bf16) in the
+    columns after the low-rank ones. Returns (mixed [rows, hidden], gate_logits [rows, 4])."""
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        run_splitk_dense_silu_mask,
+    )
+    from sglang.kernels.ops.gemm.hc_mix_up_gate import hc_up_gate
+
+    rows, k = x.shape
+    n = w_cat.shape[0]
+    lowrank = n - hc_count
+    key = (x.device, "inject")
+    buf = _wide_scratch_cache.get(key)
+    if buf is None:
+        buf = torch.zeros((WIDE_MAX_ROWS, _INJECT_PAD), dtype=x.dtype, device=x.device)
+        _wide_scratch_cache[key] = buf
+    t = buf[:rows]
+    down, up = _get_wide_tactics(rows, n, k)
+    run_splitk_dense_silu_mask(
+        x, w_cat.T, mask, t[:, :n], True, down, 1.0 / hc_count, max_m=WIDE_MAX_ROWS
+    )
+    mixed = hc_up_gate(
+        t, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True, release=release
+    )
+    return mixed, t[:, lowrank:n]
+
+
+@triton.jit
+def _hc_inject_norm_kernel(
+    hc_ptr, block_ptr, gate_ptr, weight_ptr, hc_out_ptr, normed_ptr,
+    stride_hc, stride_block, stride_gate, stride_out, stride_normed, eps,
+    hid_ptr, sgw_ptr, shared_ptr,
+    HC_COUNT: tl.constexpr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr,
+    PDL_TRIGGER: tl.constexpr = False, HAS_SHARED: tl.constexpr = False, PDL_WAIT: tl.constexpr = False,
+):
+    # Adapted from TensorRT-LLM qwen4_exp_hc_inject_norm._hc_inject_norm_kernel (Apache-2.0): one program per
+    # (row, stream); g = 2 * sigmoid(gate logit); hc_out = bf16(x + b * g); normed = Gemma RMSNorm of hc_out.
+    # PDL_TRIGGER releases the next PDL launch (the TC first GEMM streams its weight meanwhile);
+    # HAS_SHARED forms b = bf16(routed + sigmoid(hid . sgw) * shared), fused_gate_sigmoid_mul_add's arithmetic.
+    if PDL_TRIGGER:
+        tl.extra.cuda.gdc_launch_dependents()
+    if PDL_WAIT:  # launched with PDL; nothing is read before the predecessor completes
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // HC_COUNT
+    stream = (pid % HC_COUNT).to(tl.int32)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+    b = tl.load(block_ptr + row * stride_block + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_SHARED:
+        h = tl.load(hid_ptr + row * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(sgw_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        s = tl.load(shared_ptr + row * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
+        b = (tl.sigmoid(tl.sum(h * w, axis=0)) * s + b).to(block_ptr.dtype.element_ty).to(tl.float32)
+    offs = stream * HIDDEN + cols
+    x = tl.load(hc_ptr + row * stride_hc + offs, mask=mask, other=0.0).to(tl.float32)
+    g = 2.0 * tl.sigmoid(tl.load(gate_ptr + row * stride_gate + stream).to(tl.float32))
+    xr = (x + b * g).to(hc_out_ptr.dtype.element_ty)
+    tl.store(hc_out_ptr + row * stride_out + offs, xr, mask=mask)
+    x = xr.to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + eps)
+    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(normed_ptr + row * stride_normed + offs, (x * rstd * (1.0 + w)).to(normed_ptr.dtype.element_ty), mask=mask)
+
+
+_INJECT_PDL_TRIGGER = os.environ.get("SGLANG_Q38_INJECT_PDL_TRIGGER", "0") == "1"
+_HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+
+
+def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None):
+    """``shared`` = (hid [rows, H], shared-gate weight [H], shared [rows, H]) folds the MoE shared-expert combine."""
+    rows, width = hc.shape
+    hidden = width // hc_count
+    hc_out = torch.empty_like(hc)
+    normed = torch.empty_like(hc)
+    hid, sgw, sh = shared if shared is not None else (hc, hc, hc)
+    _hc_inject_norm_kernel[(rows * hc_count,)](
+        hc, block, gate_logits, weight, hc_out, normed,
+        hc.stride(0), block.stride(0), gate_logits.stride(0), hc_out.stride(0), normed.stride(0), eps,
+        hid, sgw, sh,
+        HC_COUNT=hc_count, HIDDEN=hidden, BLOCK=triton.next_power_of_2(hidden),
+        PDL_TRIGGER=_INJECT_PDL_TRIGGER if pdl_trigger is None else pdl_trigger, HAS_SHARED=shared is not None,
+        num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if _HC_PDL_CHAIN else {}))
+    return hc_out, normed
+
+
+# SGLANG_Q38_HC_TC_FIRST: TRT-LLM rc5's tcgen05 first GEMM (128-row M tile over the tokens, 48 weight
+# columns, 16-way cluster K split reduced through DSMEM, weight stages before griddepcontrol.wait, dependents released
+# at start) replaces the swap-AB split-K down (32-token tiles re-read the weight 4x at 120 rows).
+_TC_MAX_ROWS = 256
+_tc_tiles = None
+
+
+_UP_GATE_MEAN_TRT = os.environ.get("SGLANG_Q38_HC_UP_GATE_MEAN", "trt") == "trt"
+
+
+def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=None, release=False):
+    """hc_mix_wide_gate's contract via the TC first GEMM: (mixed [rows, hidden], gate logits [rows, hc]).
+    With ``w_up`` (the [C*H, R] up weight, unpermuted) and SGLANG_Q38_HC_UP_GATE_MEAN=trt (default) the second half is
+    TRT-LLM's tcgen05 up GEMM + gated mean (logits not rounded to bf16 before the sigmoid); else our Triton one."""
+    from sglang.srt.layers.q38_dp.hc_tc_first import tc_first
+    from sglang.kernels.ops.gemm.hc_mix_up_gate import hc_up_gate
+
+    global _tc_tiles
+    if _tc_tiles is None:
+        t = os.environ.get("SGLANG_Q38_HC_TC_TILE", "")  # "bn,ks" override, e.g. 48,16
+        _tc_tiles = tuple(int(v) for v in t.split(",")) if t else ()
+    rows = x.shape[0]
+    lowrank = w_cat.shape[0] - hc_count
+    from sglang.srt.layers.q38_dp import hc_tm64 as tm64
+
+    # TRT-LLM's 64-row M tile at 5..64 rows (SGLANG_Q38_HC_TM64), bitwise the 128-row kernels.
+    t64 = tm64.takes(rows) and not _tc_tiles
+    if t64:
+        low, gate = tm64.tc_first(x, w_cat, lowrank, hc_count, inject_logit=True)
+    else:
+        low, gate = tc_first(x, w_cat, lowrank, hc_count, inject_logit=True, tile=_tc_tiles or None)
+    if w_up is not None and _UP_GATE_MEAN_TRT:
+        from sglang.srt.layers.q38_dp.hc_up_gate_mean import _BLOCK_H, up_gate_mean
+
+        if t64:
+            return tm64.up_gate_mean(low, w_up, x, hc_count, _BLOCK_H, release_early=release), gate
+        return up_gate_mean(low, w_up, x, hc_count, release_early=release), gate
+    _, up = _get_wide_tactics(min(rows, WIDE_MAX_ROWS), w_cat.shape[0], x.shape[1])
+    mixed = hc_up_gate(low, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True, release=release)
+    return mixed, gate

@@ -40,6 +40,15 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
+_MOE_LOWM_FC2 = get_bool_env_var("SGLANG_Q38_MOE_LOWM_FC2")
+
+
+def _l44_fi():
+    from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+
+    return flashinfer_trtllm
+
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -156,6 +165,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             else None
         )
 
+        lowm = _MOE_LOWM_FC2 and _l44_fi().lowm_fc2_begin()  # L44 low-M FC2: warmups compile it, capture keeps the raw graph
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
@@ -179,7 +189,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph()
+        graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm else torch.cuda.CUDAGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -209,6 +219,8 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
+        if lowm:
+            _l44_fi().lowm_fc2_end(graph, shape_key)
         if profiler is not None:
             profiler.step()
 

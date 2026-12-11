@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import functools
 import logging
 from typing import Optional, Tuple
@@ -22,6 +23,18 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
 )
 from sglang.srt.layers.attention.qsa import verify_topk
+import os as _l38_os
+_L38_TRT_TOPK = _l38_os.environ.get("SGLANG_Q38_QSA_TRT_DECODE_TOPK", "0") == "1"
+# SGLANG_Q38_QSA_TRT_VERIFY_TOPK=1: the sampled verify top-k runs TRT's cluster top-k + token expansion in one launch;
+# its token selection rides on the block indices (._draft_extend_tokens) for the trts verify (SGLANG_Q38_QSA_TRT_SPLITK_GQA).
+_L57_TRT_TOPK = _l38_os.environ.get("SGLANG_Q38_QSA_TRT_VERIFY_TOPK", "0") == "1"
+_L57_TRT_TOPK_MAX_ROWS = int(_l38_os.environ.get("SGLANG_Q38_QSA_TRT_VERIFY_TOPK_MAX_ROWS", "37") or 37)
+# SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE: select_decode_tokens returns that expansion instead of expanding again (draft_extend_glue).
+_L57_DEXT_GLUE = _l38_os.environ.get("SGLANG_Q38_QSA_DRAFT_EXTEND_GLUE", "0") == "1"
+_l57_topk_logged = set()
+_QSA_TRT_PROLOGUE = _l38_os.environ.get("SGLANG_Q38_QSA_TRT_PROLOGUE", "0") == "1"
+# L38 dense16: TRT's flat index scorer on the BF16 cache for grouped (4-row) decode scoring (l38_dense16.py).
+_L38_DENSE16 = _l38_os.environ.get("SGLANG_Q38_QSA_DENSE16_SCORER", "0") == "1"
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
     _positive_env_int,
@@ -63,6 +76,16 @@ _PREFILL_TOPK_OUT: list = [None]
 # call returns without touching the cache. Same cache, same kernels: bitwise.
 _K46_ROPE_NOSYNC = os.environ.get("SGLANG_K46_QSA_ROPE_NOSYNC", "0").strip() == "1"
 _K46_ROPE_LOGGED = [False]
+# SGLANG_Q38_QSA_GROUP_ATTN_TP=1: gate the grouped verify scorer on attention TP, not
+# whole-model TP, so attention-DP (DEP) ranks with attn_tp_size 1 take the grouped path.
+_Q38_QSA_GROUP_ATTN_TP = os.environ.get("SGLANG_Q38_QSA_GROUP_ATTN_TP", "0") == "1"
+
+
+@functools.lru_cache(maxsize=None)
+def _log_l33_gate_once(rows_per_group: int, rows: int) -> None:
+    p = get_parallel()
+    logger.info("L33 scorer gate: switch=%s tp=%s attn_tp=%s rows=%s rows_per_group=%s",
+                _Q38_QSA_GROUP_ATTN_TP, p.tp_size, p.attn_tp_size, rows, rows_per_group)
 
 
 @functools.lru_cache(maxsize=1)
@@ -133,7 +156,9 @@ _QSA_SPLIT_TOPK_MAX_ROWS = 64
 
 def _qsa_grouped_tp_ok() -> bool:
     # GB300 TEP: the indexer is replicated and every rank holds every row, as at TP1.
-    return get_parallel().tp_size == 1 or is_sm103_tep()
+    # Attention DP with attention TP 1: each rank scores its own rows, as at TP1.
+    p = get_parallel()
+    return p.tp_size == 1 or is_sm103_tep() or (_Q38_QSA_GROUP_ATTN_TP and p.attn_tp_size == 1)
 
 
 @functools.lru_cache(maxsize=None)
@@ -145,6 +170,12 @@ def _qpf_enabled() -> bool:
     from sglang.srt.layers.attention.qsa.prologue_fold import QPF_ENABLED
 
     return QPF_ENABLED
+
+
+@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=None)
+def _log_l29_once(tp, rpg, rows, cap) -> None:
+    logger.info("L29 scorer gate: tp_size=%s rows_per_group=%s rows=%s max_requests=%s", tp, rpg, rows, cap)
 
 
 @functools.lru_cache(maxsize=None)
@@ -445,8 +476,8 @@ class QSAIndexer(MultiPlatformOp):
             return "empty_projected_rows"
         if not self._use_fused_prep(qk):
             return "fused_prep_ineligible"
-        if not qk.is_contiguous():
-            return "qk_not_contiguous"
+        if (qk.stride(-1) != 1 if _Q38_QSA_GROUP_ATTN_TP else not qk.is_contiguous()):
+            return "qk_last_dim_not_contiguous" if _Q38_QSA_GROUP_ATTN_TP else "qk_not_contiguous"
         if ring.dtype != qk.dtype or pool.index_state_dtype != qk.dtype:
             return "ring_dtype_mismatch"
         if not ring.is_contiguous():
@@ -474,10 +505,15 @@ class QSAIndexer(MultiPlatformOp):
         projected_qk: torch.Tensor | None,
         *,
         forward_batch=None,
+        trt_index_q: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor | None, torch.Tensor | None]:
         """h12: rev4's q_prep (project_qk's fused branch) and the graph compression
         (_compress_decode_cuda_graph's fused branch) as one launch. Returns (q, qk); q is None
         when the rows do not qualify, and qk (if projected here) is handed to the fallback."""
+        if trt_index_q is not None:
+            # SGLANG_Q38_QSA_TRT_PROLOGUE: the model's trt_attn_prologue already did this fold's work.
+            self._qpf_observe(forward_batch, metadata, hidden_states.shape[0], "ACTIVE", "l38_prologue")
+            return trt_index_q, projected_qk
         from sglang.srt.layers.attention.qsa import prologue_fold as qpf
 
         pool = metadata.token_to_kv_pool
@@ -507,7 +543,7 @@ class QSAIndexer(MultiPlatformOp):
         if (
             qk.shape[0] == 0
             or not self._use_fused_prep(qk)
-            or not qk.is_contiguous()
+            or (qk.stride(-1) != 1 if _Q38_QSA_GROUP_ATTN_TP else not qk.is_contiguous())
             or ring.dtype != qk.dtype
             or pool.index_state_dtype != qk.dtype
             or not ring.is_contiguous()
@@ -574,6 +610,79 @@ class QSAIndexer(MultiPlatformOp):
             )
             self._qpf_shadow_q_ref = ref[0]
         return q, qk
+
+    def trt_prologue_inputs(self, hidden_states, positions, forward_batch, metadata):
+        """SGLANG_Q38_QSA_TRT_PROLOGUE: _try_prologue_fold's operands for trt_attn_prologue, or None
+        unless the fold would run on exactly these rows (metadata only, no device reads)."""
+        if not _QSA_TRT_PROLOGUE:
+            return None
+        mode = forward_batch.forward_mode
+        is_target_verify = getattr(mode, "is_target_verify", lambda: False)()
+        is_draft_extend = getattr(mode, "is_draft_extend_v2", lambda: False)()
+        if not (
+            (mode.is_decode() or is_target_verify or is_draft_extend)
+            and metadata.is_cuda_graph
+        ):
+            return None
+        rows = metadata.get_token_to_batch_idx().numel()
+        pool = metadata.token_to_kv_pool
+        group_locs = metadata.graph_ring_group_locs
+        write_locs = metadata.graph_write_locs
+        state_slots = metadata.pending_ring_slots
+        if (
+            rows == 0
+            or rows != hidden_states.shape[0]
+            or rows != positions.shape[-1]
+            or pool is None
+            or state_slots is None
+            or state_slots.numel() < rows
+            or group_locs is None
+            or write_locs is None
+            or not self._use_fused_compress(pool)
+            or not self._use_fused_prep(hidden_states)
+            or not self.rotary_emb.is_neox_style
+        ):
+            return None
+        key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+        ring = key_state_buffer.view(key_state_buffer.shape[0], -1)
+        compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        compressed = compressed_buffer.view(compressed_buffer.shape[0], -1)
+        rope_buffer = pool.qsa_rope_position_buffer
+        if (
+            ring.dtype != hidden_states.dtype
+            or pool.index_state_dtype != hidden_states.dtype
+            or not ring.is_contiguous()
+            or ring.shape[1] != self.index_head_dim
+            or compressed.dtype != pool.qsa_compressed_dtype
+            or not compressed.is_contiguous()
+            or not rope_buffer.is_contiguous()
+            or not 0 < self.compress_ratio <= 16
+            or group_locs.dtype != torch.int32
+            or write_locs.dtype != torch.int32
+            or tuple(group_locs.shape) != (rows, self.compress_ratio)
+            or tuple(write_locs.shape) != (rows,)
+            or not group_locs.is_contiguous()
+        ):
+            return None
+        return dict(
+            cos_sin_cache=self.rotary_emb.cos_sin_cache,
+            axis_map=self._rope_axis_map(hidden_states.device),
+            iq_weight=self.q_layernorm.weight.data,
+            ik_weight=self.k_layernorm.weight.data,
+            eps_iq=self.q_layernorm.variance_epsilon,
+            eps_ik=self.k_layernorm.variance_epsilon,
+            cache_loc=state_slots[:rows],
+            ring=ring,
+            rope_buf=rope_buffer,
+            group_locs=group_locs,
+            write_locs=write_locs,
+            compressed=compressed,
+            compress_ratio=self.compress_ratio,
+            index_heads=self.index_n_heads,
+            index_heads_padded=((self.index_n_heads + 7) // 8) * 8,
+            index_head_dim=self.index_head_dim,
+            index_rotary_dim=self.rotary_emb.rotary_dim,
+        )
 
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
@@ -933,6 +1042,34 @@ class QSAIndexer(MultiPlatformOp):
             del logits, block_indices, selected
         return output
 
+    def _l57_trt_topk(self, logits, compressed_lengths, query_positions, sequence_lengths):
+        """TRT qsa_topk_expand_cluster: block top-k (same sets as fast_topk up to ties at the k-th score) and the
+        token selection expand_qsa_block_indices would build, in one launch. None outside its range."""
+        from sglang.srt.layers.attention.qsa import verify_topk_expand as tk
+
+        rows = logits.shape[0]
+        if (
+            logits.dtype != torch.float32
+            or logits.stride(1) != 1
+            or self.block_topk != 512
+            or rows > _L57_TRT_TOPK_MAX_ROWS
+            or not tk.supports(logits, min(_L57_TRT_TOPK_MAX_ROWS, tk.PAIR_MAX_ROWS))
+            or query_positions is None
+            or sequence_lengths is None
+            or query_positions.shape[0] != rows
+            or sequence_lengths.shape[0] != rows
+        ):
+            return None
+        ends = compressed_lengths if compressed_lengths.dtype == torch.int32 else compressed_lengths.to(torch.int32)
+        out = torch.empty((rows, self.block_topk), dtype=torch.int32, device=logits.device)
+        sel = tk.launch(logits, ends, query_positions, sequence_lengths, out, self.compress_ratio,
+                        self.token_topk)
+        out._draft_extend_tokens = sel
+        if rows not in _l57_topk_logged:
+            _l57_topk_logged.add(rows)
+            logger.info("L57 trt topk engaged rows=%d width=%d sel=%s", rows, logits.shape[1], tuple(sel.shape))
+        return out
+
     def select_decode_tokens(
         self,
         q: torch.Tensor,
@@ -983,6 +1120,20 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len, score_q4_requests, min_scored_len=self.block_topk,
             )
         else:
+            logits = None
+            if _L38_DENSE16 and use_fast_topk and max_model_len > 0:
+                from sglang.srt.layers.q38_dp import index_dense16 as _dense16
+
+                _d16_out = torch.empty(
+                    (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+                )
+                if _dense16.applies(q, compressed_cache, compressed_page_table, _d16_out,
+                                    rows_per_group, self.index_n_heads):
+                    logits = _dense16.score(
+                        q, compressed_cache, compressed_page_table, compressed_lengths,
+                        _d16_out, math.sqrt(q.shape[-1]),
+                    )
+        if logits is None:
             logits = qsa_mqa_decode(
                 q,
                 compressed_cache,
@@ -1024,19 +1175,28 @@ class QSAIndexer(MultiPlatformOp):
                     topk=self.block_topk,
                 )
             elif sampled_verify_topk and not use_mk:
-                block_indices = verify_topk.select(logits, compressed_lengths.to(torch.int32))
+                block_indices = None
+                if _L57_TRT_TOPK:
+                    block_indices = self._l57_trt_topk(logits, compressed_lengths, query_positions, sequence_lengths)
+                if block_indices is None:
+                    block_indices = verify_topk.select(logits, compressed_lengths.to(torch.int32))
             else:
                 if use_mk:
                     from sglang.kernels.ops.attention.q38_mk_topk import topk_mk as fast_topk
                 else:
                     from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-                block_indices = fast_topk(
-                    logits,
-                    compressed_lengths.to(torch.int32),
-                    topk=self.block_topk,
-                    row_starts=None,
-                )
+                block_indices = None
+                if _L38_TRT_TOPK and not use_mk:  # L38: TRT qsa_topk_expand_cluster (same block set, 120/120 rows in mb)
+                    from sglang.srt.layers.q38_dp.decode_topk import topk as _trt_decode_topk
+                    block_indices = _trt_decode_topk(logits, compressed_lengths, self.block_topk)
+                if block_indices is None:
+                    block_indices = fast_topk(
+                        logits,
+                        compressed_lengths.to(torch.int32),
+                        topk=self.block_topk,
+                        row_starts=None,
+                    )
             if _qsa_env_flag("SGLANG_QSA_SHADOW_CHECK", "0"):
                 _qsa_shadow_check(
                     q,
@@ -1056,6 +1216,12 @@ class QSAIndexer(MultiPlatformOp):
             )
         if defer_expansion:
             return (block_indices, logits) if return_logits else block_indices
+        if _L57_DEXT_GLUE:  # the TRT top-k already expanded (L57 dextglue)
+            from sglang.srt.layers.attention.qsa import draft_extend_glue
+
+            expanded = draft_extend_glue.topk_tokens(block_indices, self.token_topk + self.compress_ratio - 1)
+            if expanded is not None:
+                return (expanded, None) if return_logits else expanded
         expanded = expand_qsa_block_indices(
             block_indices,
             query_positions,
@@ -1165,6 +1331,7 @@ class QSAIndexer(MultiPlatformOp):
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
         projected_qk: torch.Tensor | None = None,
+        trt_index_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
@@ -1233,10 +1400,10 @@ class QSAIndexer(MultiPlatformOp):
             )
         is_decode_like = forward_mode.is_decode() or is_target_verify or is_draft_extend
         q = None
-        if is_decode_like and indexer_metadata.is_cuda_graph and _qpf_enabled():
+        if is_decode_like and indexer_metadata.is_cuda_graph and (_qpf_enabled() or trt_index_q is not None):
             q, projected_qk = self._try_prologue_fold(
                 hidden_states, positions, indexer_metadata, state_slots, projected_qk,
-                forward_batch=forward_batch,
+                forward_batch=forward_batch, trt_index_q=trt_index_q,
             )
         if is_decode_like and not indexer_metadata.is_cuda_graph and _qpf_enabled():
             self._qpf_observe(forward_batch, indexer_metadata, hidden_states.shape[0], "FALLBACK", "non_graph_path")
@@ -1309,7 +1476,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 (_Q38C_SCORE_Q4 or _Q38C_MK_QSA)
                 and (is_target_verify or is_draft_extend)
-                and (is_draft_extend or get_parallel().tp_size != 1
+                and (is_draft_extend or (get_parallel().attn_tp_size if _Q38_QSA_GROUP_ATTN_TP else get_parallel().tp_size) != 1
                      or not _qsa_env_flag("SGLANG_QSA_GROUPED_SCORE"))
                 and indexer_metadata.is_cuda_graph
                 and q.is_cuda
@@ -1413,6 +1580,7 @@ class QSAIndexer(MultiPlatformOp):
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
         projected_qk: torch.Tensor | None = None,
+        trt_index_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._forward_impl(
             hidden_states,
@@ -1421,6 +1589,7 @@ class QSAIndexer(MultiPlatformOp):
             indexer_metadata,
             cp_global_rope_positions,
             projected_qk=projected_qk,
+            trt_index_q=trt_index_q,
         )
 
     def forward_xpu(
