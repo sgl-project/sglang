@@ -1500,7 +1500,9 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         # model keeps its 64 * index_kpool page; the backend reads it as
         # 64-token pages.
         if page_size not in [16, 32, 64, 128] and not (
-            page_size % 64 == 0 and is_deepseek_dsa(model_config_of(view).hf_config)
+            page_size is not None
+            and page_size % 64 == 0
+            and is_deepseek_dsa(model_config_of(view).hf_config)
         ):
             logger.warning(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
