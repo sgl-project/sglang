@@ -550,6 +550,7 @@ class MlxTpModelWorker(TpModelWorker):
 
         for pending in (*pending_prefills, *pending_extends):
             async_args.extend(self._mlx_runner.cache_state_arrays([pending.cache]))
+            async_args.extend(getattr(pending, "_pending_pool_arrays", ()))
             async_args.extend(lazy_logprob_arrays(pending.lazy_logprobs))
         if pending_mixed_decode is not None:
             async_args.append(pending_mixed_decode.lazy_tokens)

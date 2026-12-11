@@ -8,6 +8,8 @@ import mlx.core as mx
 from mlx_lm.models.base import create_causal_mask
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sglang.srt.hardware_backend.mlx.kv_cache.attention_kv_pool import (
         MlxAttentionKVPool,
     )
@@ -279,6 +281,40 @@ class ContiguousAttentionKVCache:
         self.values = new_v
         self.max_seq_len = new_max
 
+    def bind_pooled_slots(
+        self,
+        pool: MlxAttentionKVPool,
+        full_pool_idx: int,
+        slot_ids: Sequence[int],
+        n_kv_heads: int,
+        head_dim: int,
+        dtype: mx.Dtype,
+    ) -> None:
+        """Bind this cache directly to shared pool slots without keeping contiguous KV."""
+        pool_quant_bits = (
+            pool.quant_bits if getattr(pool, "is_quantized", False) else None
+        )
+        if self._quant_bits != pool_quant_bits:
+            raise ValueError(
+                f"ContiguousAttentionKVCache quant_bits={self._quant_bits!r} "
+                f"does not match pool quant_bits={pool_quant_bits!r}."
+            )
+        if self._quant_bits is not None:
+            pool_group_size = getattr(pool, "quant_group_size", 64)
+            if self._quant_group_size != pool_group_size:
+                raise ValueError(
+                    f"ContiguousAttentionKVCache quant_group_size="
+                    f"{self._quant_group_size} does not match pool "
+                    f"quant_group_size={pool_group_size}."
+                )
+        slots = list(slot_ids)
+        self.keys = None
+        self.values = None
+        self.max_seq_len = self._initial_max_seq_len
+        self._materialized_offset = 0
+        self.offset = len(slots)
+        self._pool_ref = (pool, full_pool_idx, n_kv_heads, head_dim, dtype, slots)
+
     def record_pooled_token(
         self,
         pool: MlxAttentionKVPool,
@@ -409,6 +445,20 @@ class ContiguousAttentionKVCache:
         attend to; slicing it here costs one op instead of two.
         """
         self._materialize_pooled_tokens()
+        if self.keys is None and self._pool_ref is not None:
+            _, _, n_kv_heads, head_dim, dtype, _ = self._pool_ref
+            if self._quant_bits is not None:
+                return _alloc_quant_kv_pair(
+                    1,
+                    n_kv_heads,
+                    0,
+                    head_dim,
+                    dtype,
+                    self._quant_bits,
+                    self._quant_group_size,
+                )
+            empty = mx.zeros((1, n_kv_heads, 0, head_dim), dtype=dtype)
+            return empty, empty
         start = 0 if window is None else max(0, self.offset - window)
         if self._quant_bits is not None:
             return (
@@ -421,7 +471,7 @@ class ContiguousAttentionKVCache:
         )
 
     def reset(self) -> None:
-        """Reset for reuse, reclaiming swollen buffers if grown past initial size."""
+        """Reset for reuse, keeping allocated buffers unless grown past initial size."""
         self.offset = 0
         self._materialized_offset = 0
         self._pool_ref = None

@@ -768,6 +768,111 @@ class TestMlxQuantizedPerRequestCachesAndPoolSync(CustomTestCase):
                         self.assertTrue(mx.array_equal(mat_k[idx], orig_k[idx]))
                         self.assertTrue(mx.array_equal(mat_v[idx], orig_v[idx]))
 
+                # Also verify _sync_pool_backed_new_kv_to_pool handles quantized 3-tuples
+                new_slots = [4, 5]
+                runner._sync_pool_backed_new_kv_to_pool(pbc_list, new_slots)
+                mx.eval(*pool.all_buffers())
+                q_suf_k = mx.quantize(k_suffix, group_size=64, bits=bits)
+                pool_suf_k, _ = pool.get_kv(0, mx.array(new_slots, dtype=mx.int32))
+                mx.eval(*q_suf_k, *pool_suf_k)
+                for idx in range(3):
+                    self.assertTrue(
+                        mx.array_equal(
+                            pool_suf_k[idx], q_suf_k[idx][0].transpose(1, 0, 2)
+                        )
+                    )
+
+    def test_quantized_pool_bound_contiguous_cache_and_pool_direct_gate(self):
+        mx.random.seed(5)
+        for bits in (8, 4):
+            with self.subTest(bits=bits):
+                pool = MlxAttentionKVPool(
+                    pool_size=12,
+                    num_layers=1,
+                    n_kv_heads=2,
+                    head_dim=64,
+                    dtype=mx.float16,
+                    quant_bits=bits,
+                    quant_group_size=64,
+                )
+                raw_k = mx.random.normal((3, 2, 64)).astype(mx.float16)
+                raw_v = mx.random.normal((3, 2, 64)).astype(mx.float16)
+                qk = tuple(mx.quantize(raw_k, group_size=64, bits=bits))
+                qv = tuple(mx.quantize(raw_v, group_size=64, bits=bits))
+                slots_mx = mx.array([2, 4, 6], dtype=mx.int32)
+                pool.set_kv(0, slots_mx, qk, qv)
+                mx.eval(*pool.all_buffers())
+
+                # Mismatched unquantized cache cannot bind to quantized pool
+                unquant = ContiguousAttentionKVCache(max_seq_len=4)
+                with self.assertRaises(ValueError):
+                    unquant.bind_pooled_slots(pool, 0, [2, 4], 2, 64, mx.float16)
+                self.assertFalse(hasattr(unquant, "bits"))
+
+                # Empty bind returns empty quantized 3-tuples on get_kv()
+                empty_bound = ContiguousAttentionKVCache(
+                    max_seq_len=4, quant_bits=bits, quant_group_size=64
+                )
+                empty_bound.bind_pooled_slots(pool, 0, [], 2, 64, mx.float16)
+                ek, ev = empty_bound.get_kv()
+                self.assertIsInstance(ek, tuple)
+                self.assertEqual(len(ek), 3)
+                self.assertEqual(ek[0].shape, (1, 2, 0, 64 // (32 // bits)))
+                self.assertEqual(ev[1].shape, (1, 2, 0, 1))
+
+                # Non-empty bind exposes all 6 pool layer buffers to _cache_arrays
+                bound = ContiguousAttentionKVCache(
+                    max_seq_len=2, quant_bits=bits, quant_group_size=64
+                )
+                bound.bind_pooled_slots(pool, 0, [2, 4], 2, 64, mx.float16)
+                bound.record_pooled_token(pool, 0, 6, 2, 64, mx.float16)
+                arr_ids = {id(a) for a in MlxModelRunner._cache_arrays(bound)}
+                for buf in pool.all_buffers():
+                    self.assertIn(id(buf), arr_ids)
+
+                # Lazy hydration + write_token + growth + reset preserves .bits
+                k_tok = mx.random.normal((1, 2, 1, 64)).astype(mx.float16)
+                v_tok = mx.random.normal((1, 2, 1, 64)).astype(mx.float16)
+                bound.write_token(k_tok, v_tok)
+                got_k, got_v = bound.get_kv()
+                mx.eval(*got_k, *got_v)
+                self.assertEqual(bound.offset, 4)
+                self.assertGreater(bound.max_seq_len, 2)
+                for idx in range(3):
+                    self.assertTrue(
+                        mx.array_equal(
+                            got_k[idx][:, :, :3, :], qk[idx].transpose(1, 0, 2)[None]
+                        )
+                    )
+                    self.assertTrue(
+                        mx.array_equal(
+                            got_v[idx][:, :, :3, :], qv[idx].transpose(1, 0, 2)[None]
+                        )
+                    )
+                bound.reset()
+                self.assertIsNone(bound.keys)
+                self.assertTrue(hasattr(bound, "bits"))
+                self.assertEqual(bound.bits, bits)
+
+                # Quantized pool keeps _can_use_paged_decode_pool_direct() == False
+                runner = MlxModelRunner.__new__(MlxModelRunner)
+                runner.disable_radix_cache = False
+                runner._attention_kv_pool = pool
+                runner._cache_layout = SimpleNamespace(
+                    has_sliding_window_layers=False,
+                    num_full_attention_layers=1,
+                )
+                runner._aot_kernels = MlxAOTKernelSet(
+                    paged_decode_attn=MlxAOTPagedDecodeKernel(
+                        head_dim=64,
+                        num_qo_heads=4,
+                        num_kv_heads=2,
+                        paged_decode_attn=lambda *a, **kw: None,
+                        paged_decode_attn_write_kv=lambda *a, **kw: None,
+                    )
+                )
+                self.assertFalse(runner._can_use_paged_decode_pool_direct())
+
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
 class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
