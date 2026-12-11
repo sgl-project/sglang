@@ -822,6 +822,10 @@ pub struct PdRoleSwitchRequest {
     pub decode_cuda_graph_memory_gb: ::core::option::Option<f64>,
     #[prost(bool, tag = "4")]
     pub prepare_only: bool,
+    /// Per-rank decode staging capacity in MiB; omitted values retain the current
+    /// setting, initially SGLANG_DISAGG_STAGING_POOL_SIZE_MB.
+    #[prost(int64, optional, tag = "5")]
+    pub decode_staging_buffer_size_mb: ::core::option::Option<i64>,
 }
 /// Python's `PdRoleSwitchReqOutput`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

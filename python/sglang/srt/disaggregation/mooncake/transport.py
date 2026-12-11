@@ -91,14 +91,29 @@ class MooncakeTransport(Transport):
             ptrs, lens = zip(*new_regions)
             self._engine.batch_register(list(ptrs), list(lens))
 
-    def deregister(self, keys: Sequence[BufferKey]) -> None:
+    def deregister(
+        self, keys: Sequence[BufferKey], *, check_result: bool = False
+    ) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
-        released_regions = {
-            self._registrations.pop(key) for key in keys if key in self._registrations
+        released = {
+            key: self._registrations.pop(key)
+            for key in keys
+            if key in self._registrations
         }
-        unused_regions = released_regions - set(self._registrations.values())
+        unused_regions = set(released.values()) - set(self._registrations.values())
         if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            try:
+                ret = self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+                if check_result and ret != 0:
+                    raise RuntimeError(
+                        f"Mooncake buffer deregistration failed (ret={ret})"
+                    )
+            except Exception:
+                # Staging storage must stay registered/owned on an uncertain
+                # deregistration. Ordinary transport callers keep their behavior.
+                if check_result:
+                    self._registrations.update(released)
+                raise
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]
