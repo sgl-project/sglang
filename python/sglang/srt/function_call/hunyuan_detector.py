@@ -3,7 +3,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Set
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -127,6 +127,7 @@ class HunyuanDetector(BaseFormatDetector):
         def _close(open_tok: str) -> str:
             return "</" + open_tok[1:] if open_tok.startswith("<") else open_tok
 
+        self.think_end_token = _close(t["think"])
         self.bot_token = tool_calls
         self.eot_token = _close(tool_calls)
         self.tool_call_start_token = tool_call
@@ -573,6 +574,39 @@ class HunyuanDetector(BaseFormatDetector):
             begin=f"{self.bot_token}\n{self.tool_call_start_token}{name}{self.tool_sep_token}",
             end=f"{self.tool_call_end_token}\n{self.eot_token}",
             trigger=self.bot_token,
+        )
+
+    def get_structural_tag(
+        self,
+        tools=None,
+        tool_choice="auto",
+        thinking_mode=False,
+        parallel_tool_calls=True,
+    ):
+        named = isinstance(tool_choice, ToolChoice)
+        if self._has_tool_sep or (not named and tool_choice != "required"):
+            return None
+
+        from sglang.srt.function_call.hy4_structural_tag import get_hy4_forced_tool_tag
+
+        names = [
+            tool.function.name
+            for tool in tools or []
+            if not named or tool.function.name == tool_choice.function.name
+        ]
+        return get_hy4_forced_tool_tag(
+            names,
+            calls_open=self.bot_token,
+            calls_close=self.eot_token,
+            call_open=self.tool_call_start_token,
+            call_close=self.tool_call_end_token,
+            key_open=self.arg_key_start_token,
+            key_close=self.arg_key_end_token,
+            value_open=self.arg_value_start_token,
+            value_close=self.arg_value_end_token,
+            think_close=self.think_end_token,
+            thinking_mode=thinking_mode,
+            parallel_tool_calls=parallel_tool_calls,
         )
 
     def supports_structural_tag(self) -> bool:
