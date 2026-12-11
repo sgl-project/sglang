@@ -16,6 +16,7 @@ from sglang_simulator.simulation.sglang import (
     parallel,
     scheduler,
     sgl_kernel_hook,
+    speculative,
     unified_radix_cache,
 )
 
@@ -40,6 +41,7 @@ def install_simulator_hooks() -> None:
     sglang_simulator_hook.install_class_hooks(
         [
             scheduler.C_SchedulerHook,
+            speculative.C_SpeculativeTokenizerManagerHook,
             scheduler.C_ScheduleBatchHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
@@ -84,6 +86,14 @@ def install_simulator_runtime_hooks() -> None:
     SGLang modules that capture the KV class selector. Configuration probes may
     import the launcher without choosing a platform or initializing transport.
     """
+    from sglang_simulator.compat import is_cpu_engine_enabled
+
+    if is_cpu_engine_enabled():
+        import torch
+
+        # Both the CLI and in-process engine resolve model defaults before
+        # spawning workers. Match the capability shim installed by usercustomize.
+        torch.cuda.get_device_capability = lambda *_args, **_kwargs: (10, 0)
     install_simulator_hooks()
     disaggregation.install_transport_hooks()
 
