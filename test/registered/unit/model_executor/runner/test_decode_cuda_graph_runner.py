@@ -31,6 +31,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -314,6 +315,7 @@ class TestPrePlannedReplayRestage(CustomTestCase):
                 runner = self._runner(stream)
                 fb = SimpleNamespace(
                     needs_forward_metadata_init=lambda: False,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
                     input_ids=torch.tensor([5, 6, 7, 8]),
                     positions=torch.tensor([20, 21, 22, 23]),
                     input_embeds=None,
@@ -342,6 +344,7 @@ class TestPrePlannedReplayRestage(CustomTestCase):
         with torch.inference_mode():
             fb = SimpleNamespace(
                 needs_forward_metadata_init=lambda: False,
+                forward_mode=ForwardMode.TARGET_VERIFY,
                 input_ids=torch.tensor([5, 6, 7, 8]),
                 positions=torch.tensor([20, 21, 22, 23]),
                 input_embeds=None,
