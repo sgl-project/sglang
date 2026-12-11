@@ -269,6 +269,7 @@ def _select_row_kernel(
     FUSE_UNION: tl.constexpr,
     WIDEN: tl.constexpr,
     WB: tl.constexpr,
+    WRITE_TOPK: tl.constexpr,
     PREFIX: tl.constexpr = 0,
 ):
     # one program per extend token (row); the row's blocks are held as a power-of-two head [0, NA) plus a short
@@ -281,9 +282,9 @@ def _select_row_kernel(
     # pass.
     # WIDEN (dense attention path): program g also widens the request-major dense rows [g * w_rows, (g + 1) * w_rows)
     # ([n_req, kstride] fp16 K / V; w_rows is a multiple of WB and kstride of BLK, so a WB chunk lies in one request):
-    # memory traffic riding in this latency-bound kernel instead of a separate pass; and the first row of each tile
-    # writes the tile's (request, tile in request) for _attn_tma_kernel, the batch's last tile marks the ids after
-    # it up to n_tiles as past the batch (request n_req).
+    # memory traffic riding in this latency-bound kernel instead of a separate pass; and with several requests the
+    # first row of each tile writes the tile's (request, tile in request) for _attn_tma_kernel, the batch's last tile
+    # marks the ids after it up to n_tiles as past the batch (request n_req).
     # PDL: launched as a dependent of the score kernel; everything before gdc_wait() reads only inputs and writes
     # only buffers the score kernel does not touch.
     gdc_launch_dependents()
@@ -328,7 +329,7 @@ def _select_row_kernel(
     if r >= q_len:
         return
     if WIDEN:
-        if r % G_TILE == 0:
+        if (n_req > 1) & (r % G_TILE == 0):
             _write_tile_map(
                 tile_map,
                 tile0 + r // G_TILE,
@@ -350,7 +351,8 @@ def _select_row_kernel(
     bitv = 1 << (r % G_TILE)
     if nb <= TOPK_:
         offs_t = tl.arange(0, TOPK_)
-        tl.store(t_row + offs_t, tl.where(offs_t < nb, offs_t, -1))
+        if WRITE_TOPK:
+            tl.store(t_row + offs_t, tl.where(offs_t < nb, offs_t, -1))
         tl.atomic_or(
             bm + offs_t,
             tl.zeros((TOPK_,), dtype=tl.int32) + bitv,
@@ -370,6 +372,7 @@ def _select_row_kernel(
             NT,
             K_NONLOCAL,
             PREFIX,
+            WRITE_TOPK,
         )
     if not FUSE_UNION:
         return
@@ -426,6 +429,7 @@ def _select_row_hard(
     NT: tl.constexpr,
     K_NONLOCAL: tl.constexpr,
     PREFIX: tl.constexpr,
+    WRITE_TOPK: tl.constexpr,
 ):
     srow = score_ptr + row.to(tl.int64) * stride_sn
     offs_a = tl.arange(0, NA)
@@ -483,11 +487,12 @@ def _select_row_hard(
         sel_b = (kb > ans) | keep_b
     sel_a = sel_a | (offs_a == nb - 1)  # forced local block
     sel_b = sel_b | (offs_b == nb - 1)
-    n_a = tl.sum(sel_a.to(tl.int32), axis=0)
-    tl.store(t_row + tl.cumsum(sel_a.to(tl.int32), axis=0) - 1, offs_a, mask=sel_a)
-    tl.store(
-        t_row + n_a + tl.cumsum(sel_b.to(tl.int32), axis=0) - 1, offs_b, mask=sel_b
-    )
+    if WRITE_TOPK:
+        n_a = tl.sum(sel_a.to(tl.int32), axis=0)
+        tl.store(t_row + tl.cumsum(sel_a.to(tl.int32), axis=0) - 1, offs_a, mask=sel_a)
+        tl.store(
+            t_row + n_a + tl.cumsum(sel_b.to(tl.int32), axis=0) - 1, offs_b, mask=sel_b
+        )
     tl.atomic_or(
         bm + offs_a, tl.zeros((NA,), dtype=tl.int32) + bitv, mask=sel_a, sem="relaxed"
     )
@@ -591,12 +596,13 @@ def _attn_kernel(
     TRIVIAL: tl.constexpr,
     TOPK_: tl.constexpr,
     SPLIT: tl.constexpr,
+    WRITE_TOPK: tl.constexpr,
 ):
     # SPLIT (fewer tiles than SMs, e.g. a short extend after a long prefix): program_id(1) takes an even share of the
     # tile's union walk and writes its unnormalised (acc, m, l) to part_ptr; _merge_kernel combines the splits.
     # TRIVIAL (every row of the batch has <= TOPK_ visible blocks): no score / select pass ran; each token selects
     # all its blocks, so the tile's union is blocks 0 .. last with every token a member (blocks after a token's own
-    # block are causally masked anyway). This kernel then also writes topk_idx (0 .. nb - 1, -1 tail).
+    # block are causally masked anyway). This kernel then also writes topk_idx (0 .. nb - 1, -1 tail) if asked.
     # requests in batch order, each request's latest tiles first: they have the most union blocks (longest-job-first
     # evens out the tail)
     gdc_launch_dependents()  # PDL: the merge grid may start (it waits for this grid's partials)
@@ -617,17 +623,18 @@ def _attn_kernel(
     p_last = prefix + tl.minimum(q_len, (pid_t + 1) * G_) - 1
     if TRIVIAL:
         ucnt = p_last // BLK + 1
-        offs_g = pid_t * G_ + tl.arange(0, G_)
-        offs_tk = tl.arange(0, TOPK_)
-        nb_g = (prefix + offs_g) // BLK + 1
-        ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
-        tl.store(
-            topk_ptr
-            + (q_start + offs_g).to(tl.int64)[:, None] * TOPK_
-            + offs_tk[None, :],
-            ids,
-            mask=(offs_g < q_len)[:, None] & (pid_s == 0),
-        )
+        if WRITE_TOPK:
+            offs_g = pid_t * G_ + tl.arange(0, G_)
+            offs_tk = tl.arange(0, TOPK_)
+            nb_g = (prefix + offs_g) // BLK + 1
+            ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
+            tl.store(
+                topk_ptr
+                + (q_start + offs_g).to(tl.int64)[:, None] * TOPK_
+                + offs_tk[None, :],
+                ids,
+                mask=(offs_g < q_len)[:, None] & (pid_s == 0),
+            )
     else:
         gdc_wait()  # PDL (non-trivial selection): the select's unions complete and visible
         ucnt = tl.load(ucnt_ptr + tile)
@@ -852,15 +859,17 @@ def _widen_kernel(
     G_: tl.constexpr,
     TOPK_: tl.constexpr,
     UCAP_: tl.constexpr,
+    WRITE_TOPK: tl.constexpr,
 ):
     # e4m3 K / V of every position of a request -> dense position-indexed fp16 [B, max_k, D] (exact)
     # positions seq_len .. round_up(seq_len, BLK) - 1 are written as zeros (the TMA tiles read whole sub-blocks)
     pid = tl.program_id(0)
     pid_b = tl.program_id(1)
     if TRIVIAL:
-        # every row has <= TOPK_ visible blocks, so no score / select pass ran: write topk_idx (0 .. nb - 1, -1 tail),
+        # every row has <= TOPK_ visible blocks, so no score / select pass ran: write topk_idx if asked,
         # each attention tile's union (blocks 0 .. the tile's last, every token a member; causality masks the
-        # blocks after a token's own) and its tile_map entry here, program pid taking tiles pid, pid + grid, ...
+        # blocks after a token's own) and, with several requests, its tile_map entry here, program pid taking tiles
+        # pid, pid + grid, ...
         q_start = tl.load(cu_seqlens + pid_b)
         q_len = tl.load(cu_seqlens + pid_b + 1) - q_start
         if pid * G_ < q_len:
@@ -869,16 +878,19 @@ def _widen_kernel(
             offs_tk = tl.arange(0, TOPK_)
             offs_g = tl.arange(0, G_)
             for t in range(pid, tl.cdiv(q_len, G_), tl.num_programs(0)):
-                rows = t * G_ + offs_g
-                nb_g = (prefix + rows) // BLK + 1
-                ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
-                tl.store(
-                    topk_ptr
-                    + (q_start + rows).to(tl.int64)[:, None] * TOPK_
-                    + offs_tk[None, :],
-                    ids,
-                    mask=(rows < q_len)[:, None],
-                )
+                if WRITE_TOPK:
+                    rows = t * G_ + offs_g
+                    nb_g = (prefix + rows) // BLK + 1
+                    ids = tl.where(
+                        offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1
+                    )
+                    tl.store(
+                        topk_ptr
+                        + (q_start + rows).to(tl.int64)[:, None] * TOPK_
+                        + offs_tk[None, :],
+                        ids,
+                        mask=(rows < q_len)[:, None],
+                    )
                 uc = (prefix + tl.minimum(q_len, (t + 1) * G_) - 1) // BLK + 1
                 tile = tile0 + t
                 ub = tile.to(tl.int64) * UCAP_
@@ -889,18 +901,19 @@ def _widen_kernel(
                     mask=offs_tk < uc,
                 )
                 tl.store(ucnt_ptr + tile, uc)
-                _write_tile_map(
-                    tile_map,
-                    tile,
-                    pid_b,
-                    t,
-                    q_start,
-                    q_len,
-                    cu_seqlens,
-                    n_req,
-                    n_tiles,
-                    G_,
-                )
+                if n_req > 1:
+                    _write_tile_map(
+                        tile_map,
+                        tile,
+                        pid_b,
+                        t,
+                        q_start,
+                        q_len,
+                        cu_seqlens,
+                        n_req,
+                        n_tiles,
+                        G_,
+                    )
     seq_len = tl.load(seq_lens + pid_b)
     seq_pad = tl.cdiv(seq_len, BLK) * BLK
     if pid * BT >= seq_pad:
