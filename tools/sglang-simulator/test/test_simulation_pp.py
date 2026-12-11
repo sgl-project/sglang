@@ -93,6 +93,12 @@ def _make_hooked_runner(
     pp_rank: int,
     pp_size: int,
 ):
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+        install_load_utils_stub,
+    )
+
+    install_load_utils_stub()
+
     class _DummyRunner:
         def load_model(self):
             pass
@@ -127,6 +133,7 @@ def _make_hooked_runner(
     runner.simulation_mode = mode
     runner.simulation_ignore_cpu_overhead = False
     runner.simulation_pp_rank = pp_rank
+    runner.simulation_num_proposed_drafts = 0
     runner.simulation_pp_size = pp_size
     runner.pp_group = SimpleNamespace(is_last_rank=(pp_rank == pp_size - 1))
     return runner
@@ -286,7 +293,7 @@ def test_single_token_extend_and_mixed_prefill_count(tmp_path):
     )
 
     ext_one = _fake_forward_batch([1], [1023], is_extend=True, is_decode=False)
-    sb_ext = _local_batch(ext_one)
+    sb_ext = _local_batch(ext_one, num_proposed_drafts=0)
     assert sb_ext.prefill is True
     assert sb_ext.is_decode() is False
     assert sb_ext.is_prefill() is True
@@ -545,8 +552,16 @@ def test_aisimulate_pp_stage_and_p2p_conservation(monkeypatch):
     assert sum(stages_s) + 3 * comm_s == pytest.approx(full_s)
 
 
-def test_parallel_folds_intra_stage_tp_for_single_and_cross_node_pp():
+def test_parallel_folds_intra_stage_tp_for_single_and_cross_node_pp(monkeypatch):
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.simulation.sglang.hook_bootstrap import (
+        install_simulator_runtime_hooks,
+    )
+
+    install_simulator_runtime_hooks()
     from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
 
     base_kwargs = dict(
         model_path=str(ASSETS / "qwen3-8b"),
@@ -727,7 +742,9 @@ class _PPServingRunner:
             self.server_proc.wait()
 
 
-def _write_pp_replay_config(tmp_path: Path, *, pp_comm_ms: float = 2.0) -> Path:
+def _write_pp_replay_config(
+    tmp_path: Path, *, pp_comm_ms: float = 2.0, **config_overrides
+) -> Path:
     replay_table = tmp_path / "pp_replay.json"
     replay_table.write_text(json.dumps({}), encoding="utf-8")
     cfg = {
@@ -752,6 +769,7 @@ def _write_pp_replay_config(tmp_path: Path, *, pp_comm_ms: float = 2.0) -> Path:
             "backend_name": "sglang",
         },
     }
+    cfg.update(config_overrides)
     cfg_path = tmp_path / "pp_sim_config.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     return cfg_path
@@ -782,12 +800,25 @@ def test_pp2_serving_blocking(engine_args, tmp_path):
     assert metrics["input_throughput"] > 0
 
 
-def test_pp2_serving_offline_records_stage_latencies(tmp_path):
-    cfg_path = _write_pp_replay_config(tmp_path, pp_comm_ms=2.0)
+def test_pp2_serving_offline_records_stage_latencies_and_correct_drafts(tmp_path):
+    cfg_path = _write_pp_replay_config(
+        tmp_path,
+        pp_comm_ms=2.0,
+        output_length={"distribution": "poisson", "mean": 7},
+        spec_correct_drafts_histogram=[0.1, 0.2, 0.7],
+    )
     runner = _PPServingRunner(
         cfg_path,
         tmp_path,
-        engine_args=("--pp-size", "2", "--tp-size", "2"),
+        engine_args=(
+            "--pp-size",
+            "2",
+            "--tp-size",
+            "2",
+            "--random-seed",
+            "42",
+            "--skip-server-warmup",
+        ),
         mode="offline",
     )
     try:
@@ -796,7 +827,15 @@ def test_pp2_serving_offline_records_stage_latencies(tmp_path):
         runner.shutdown()
 
     assert metrics["completed"] == 3
-    assert metrics["total_output"] == 12
+    requests = [
+        json.loads(line)
+        for line in (runner.output_dir / "request.jsonl").read_text().splitlines()
+    ]
+    lengths = sorted(req["output_length"] for req in requests)
+    assert lengths == [7, 9, 9]
+    assert metrics["total_output"] == sum(lengths)
+    for req in requests:
+        assert len(req["gen_token_latencies"]) == req["output_length"]
     assert metrics["mean_ttft_ms"] >= 35.0
     iter_rows = [
         json.loads(line)
@@ -810,3 +849,29 @@ def test_pp2_serving_offline_records_stage_latencies(tmp_path):
     assert all(
         row.get("pp_comm_latency", 0.0) == pytest.approx(0.002) for row in iter_rows
     )
+
+    # A verify round emits one bonus token plus its accepted drafts. The
+    # next round for a continuing row must start after all of those KV slots.
+    verify_rows = [
+        (width, past, count)
+        for step in iter_rows
+        if "num_correct_drafts_per_req" in step
+        for (width, past), count in zip(
+            step["requests"], step["num_correct_drafts_per_req"], strict=True
+        )
+    ]
+    assert all(width == 3 and 0 <= count <= 2 for width, _, count in verify_rows)
+    assert (
+        sum(1 + count for _, _, count in verify_rows) + len(requests)
+        == metrics["total_output"]
+    )
+    accepted_tokens = sum(count for _, _, count in verify_rows)
+    assert accepted_tokens > 0
+    assert accepted_tokens == sum(
+        req["gen_token_latencies"].count(0) for req in requests
+    )
+    starts = collections.Counter(past for _, past, _ in verify_rows)
+    ends = collections.Counter(past + 1 + count for _, past, count in verify_rows)
+    assert starts + collections.Counter(
+        req["input_length"] + req["output_length"] - 1 for req in requests
+    ) == ends + collections.Counter(req["input_length"] for req in requests)
