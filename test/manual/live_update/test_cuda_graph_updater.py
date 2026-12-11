@@ -204,6 +204,17 @@ class TestCudaGraphUpdater(unittest.TestCase):
         self.assertEqual(canary(*_paired(silu_and_mul, gelu_tanh_and_mul)), ())
         self.assertEqual(canary(*_paired(silu_and_mul, silu_and_mul)), ())
 
+    def test_canary_refuses_incompatible_abi_without_crashing(self):
+        x = torch.randn(8, 2 * H, device="cuda", dtype=torch.bfloat16)
+        o = torch.empty(8, H, device="cuda", dtype=torch.bfloat16)
+        mismatches = canary(
+            [lambda: (silu_and_mul(x, o), o)[1]],
+            [lambda: torch.relu(o)],
+            labels=["abi_mismatch"],
+        )
+        self.assertEqual(mismatches, ("abi_mismatch",))
+        self.assertTrue(torch.equal(self._run(), self.base))
+
     def test_failed_verify_undoes_the_apply(self):
         def fail(gp):
             raise RuntimeError("forced verify failure")

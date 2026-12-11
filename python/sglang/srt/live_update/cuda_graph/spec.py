@@ -6,7 +6,8 @@ They import nothing from torch or the CUDA driver, so the parent process and CPU
 from __future__ import annotations
 
 import enum
-from typing import Optional
+import math
+from typing import Optional, Sequence
 
 import msgspec
 
@@ -46,6 +47,9 @@ COLLECTIVE_MARKERS = (
     "deepep",
     "deep_ep",
     "nvshmem",
+    "dcp_topk",
+    "multicast",
+    "nvls",
 )
 
 
@@ -71,13 +75,103 @@ class Launch(msgspec.Struct, frozen=True, kw_only=True):
 class LaunchOverride(msgspec.Struct, frozen=True, kw_only=True):
     """Replaces fields of each matching node's launch configuration; None keeps the node's value.
 
-    With a new ``block`` and no ``grid``, each grid dimension is scaled so the node launches at least as many
-    threads as it was captured with: kernels that map one thread to one item stay complete.
+    - ``grid`` sets a fixed grid on every matching node.
+    - ``grid_mul`` / ``grid_div`` scale each node's captured grid per axis: ``ceil(g * mul / div)``, so every
+      captured batch size scales independently (e.g. ``grid_div=(2, 1, 1)`` when a kernel doubles work per
+      warp and halves the grid).
+    - With a new ``block`` and no ``grid`` / ``grid_mul`` / ``grid_div``, each grid dimension is scaled so the
+      node launches at least as many threads as it was captured with: kernels that map one thread to one item
+      stay complete.
     """
 
     grid: Optional[tuple[int, int, int]] = None
     block: Optional[tuple[int, int, int]] = None
     smem: Optional[int] = None
+    grid_mul: Optional[tuple[int, int, int]] = None
+    grid_div: Optional[tuple[int, int, int]] = None
+
+    def resolve(self, src: Launch) -> Launch:
+        """Resolve the launch configuration for one node captured with ``src``."""
+        grid, block = src.grid, src.block
+        if self.grid is not None:
+            grid = self.grid
+        elif self.grid_mul is not None or self.grid_div is not None:
+            mul = self.grid_mul or (1, 1, 1)
+            div = self.grid_div or (1, 1, 1)
+            if any(m <= 0 for m in mul) or any(d <= 0 for d in div):
+                raise ValueError(f"grid_mul {mul} and grid_div {div} must be positive")
+            grid = tuple(-(-g * m // d) for g, m, d in zip(grid, mul, div))
+        elif self.block is not None:
+            grid = tuple(-(-g * b // nb) for g, b, nb in zip(grid, block, self.block))
+        if self.block is not None:
+            block = self.block
+        smem = self.smem if self.smem is not None else src.smem
+        return Launch(grid=grid, block=block, smem=smem)
+
+
+# Candidate rational factors (mul, div) per grid axis for infer_launch_override, simplest first.
+_GRID_FACTORS = (
+    (1, 1),
+    (1, 2),
+    (2, 1),
+    (1, 4),
+    (4, 1),
+    (1, 3),
+    (3, 1),
+    (1, 8),
+    (8, 1),
+    (2, 3),
+    (3, 2),
+    (3, 4),
+    (4, 3),
+)
+
+
+def infer_launch_override(
+    pairs: Sequence[tuple[Launch, Launch]],
+) -> Optional[LaunchOverride]:
+    """Infer a per-node ``LaunchOverride`` (constant block/smem plus per-axis rational grid scaling) that
+    reproduces every probed ``(old, new)`` launch pair; None when no scaling rule fits all pairs.
+
+    Requires at least two distinct old grids on any axis that scales, so a single shape cannot overfit.
+    Always pair an inferred override with ``probe.canary(..., launch=override)`` across multiple shapes.
+    """
+    if not pairs or all(lo == ln for lo, ln in pairs):
+        return None
+    blocks = {ln.block for _, ln in pairs}
+    smems = {ln.smem for _, ln in pairs}
+    if len(blocks) != 1 or len(smems) != 1:
+        return None
+    new_block, new_smem = blocks.pop(), smems.pop()
+    mul, div = [1, 1, 1], [1, 1, 1]
+    scaled = False
+    for axis in range(3):
+        if all(lo.grid[axis] == ln.grid[axis] for lo, ln in pairs):
+            continue
+        if len({lo.grid[axis] for lo, _ in pairs}) < 2:
+            return None
+        fit = next(
+            (
+                (m, d)
+                for m, d in _GRID_FACTORS
+                if math.gcd(m, d) == 1
+                and all(-(-lo.grid[axis] * m // d) == ln.grid[axis] for lo, ln in pairs)
+            ),
+            None,
+        )
+        if fit is None:
+            return None
+        mul[axis], div[axis] = fit
+        scaled = True
+    old_blocks = {lo.block for lo, _ in pairs}
+    old_smems = {lo.smem for lo, _ in pairs}
+    override = LaunchOverride(
+        block=new_block if old_blocks != {new_block} else None,
+        smem=new_smem if old_smems != {new_smem} else None,
+        grid_mul=tuple(mul) if scaled and any(m != 1 for m in mul) else None,
+        grid_div=tuple(div) if scaled and any(d != 1 for d in div) else None,
+    )
+    return override if all(override.resolve(lo) == ln for lo, ln in pairs) else None
 
 
 class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):

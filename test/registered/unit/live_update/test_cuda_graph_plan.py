@@ -2,15 +2,20 @@
 
 import unittest
 
+import msgspec
+
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
     GraphAction,
     GraphInventory,
+    GraphPlan,
     KernelRef,
     KernelSwap,
+    Launch,
     LaunchOverride,
     TopologyEdit,
+    infer_launch_override,
     is_collective,
 )
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
@@ -156,10 +161,64 @@ class TestCudaGraphPlan(CustomTestCase):
             "_ZN4vllm25cross_device_reduce_1stageI13__nv_bfloat16Li4EEEvPNS_8RankDataE",
             "allreduce_fusion_kernel_oneshot_lamport",
             "_ZN6sglang10custom_ar14all_reduce_kernel",
+            "_ZN6sglang14dcp_topk_merge12merge_kernelILi8ELi2048ELi256EEEvNS0_6ParamsE",
+            "nvls_multicast_reduce_bf16",
         ):
             self.assertTrue(is_collective(name), name)
         for name in (SILU.name, "rmsnorm_kernel", "fused_qknorm_half_warp"):
             self.assertFalse(is_collective(name), name)
+
+    def test_launch_override_grid_scaling_and_inference(self):
+        # Halving grid per node (e.g. 2 rows/warp -> 4 rows/warp): exact across even and odd grids.
+        ov = LaunchOverride(grid_div=(2, 1, 1))
+        self.assertEqual(
+            ov.resolve(Launch(grid=(16, 1, 1), block=(128, 1, 1))),
+            Launch(grid=(8, 1, 1), block=(128, 1, 1)),
+        )
+        self.assertEqual(
+            ov.resolve(Launch(grid=(7, 1, 1), block=(128, 1, 1))),
+            Launch(grid=(4, 1, 1), block=(128, 1, 1)),
+        )
+        # Round-trips through msgspec (used by TP plan gathering).
+        gp = plan_graph_update(
+            plan=_kernel_plan(),
+            inventory=INVENTORY,
+            swaps=[_swap(launcher_unchanged=False, launch=ov)],
+        )
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(msgspec.convert(msgspec.to_builtins(gp), GraphPlan), gp)
+
+        # Infer grid_div=(2, 1, 1) from multiple probed shapes.
+        pairs = [
+            (
+                Launch(grid=(g, 1, 1), block=(128, 1, 1)),
+                Launch(grid=(-(-g // 2), 1, 1), block=(128, 1, 1)),
+            )
+            for g in (3, 16, 128)
+        ]
+        self.assertEqual(
+            infer_launch_override(pairs), LaunchOverride(grid_div=(2, 1, 1))
+        )
+        # Non-rational / single-point scaling is not guessed.
+        self.assertIsNone(infer_launch_override(pairs[:1]))
+        self.assertIsNone(
+            infer_launch_override(
+                [
+                    (
+                        Launch(grid=(16, 1, 1), block=(128, 1, 1)),
+                        Launch(grid=(10, 1, 1), block=(128, 1, 1)),
+                    ),
+                    (
+                        Launch(grid=(128, 1, 1), block=(128, 1, 1)),
+                        Launch(grid=(77, 1, 1), block=(128, 1, 1)),
+                    ),
+                ]
+            )
+        )
+        with self.assertRaises(ValueError):
+            LaunchOverride(grid_div=(0, 1, 1)).resolve(
+                Launch(grid=(16, 1, 1), block=(128, 1, 1))
+            )
 
     def test_untrusted_templates_recapture(self):
         inventory = GraphInventory(

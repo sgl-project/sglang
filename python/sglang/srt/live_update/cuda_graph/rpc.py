@@ -150,11 +150,23 @@ def _commit(
     return dict(out, applied=True, receipt=receipt.summary())
 
 
+def _launch_override(p: dict) -> Optional[LaunchOverride]:
+    fields = {
+        k: tuple(p[k])
+        for k in ("grid", "block", "grid_mul", "grid_div")
+        if p.get(k) is not None
+    }
+    if p.get("smem") is not None:
+        fields["smem"] = int(p["smem"])
+    return LaunchOverride(**fields) if fields else None
+
+
 def _swap(step: GraphStep, p: dict) -> dict:
     """Swap ``old`` for ``new``. Unless ``canary`` is false, the launchers are also compared at ``canary_rows``
     and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE. A
     collective kernel is probed only at ``shapes`` and never canaried: the planner recaptures it."""
-    launch = LaunchOverride(block=tuple(p["block"])) if p.get("block") else None
+    launch = _launch_override(p)
+    infer = bool(p.get("infer_launch", False))
 
     def inputs() -> dict:
         if _rank() == p.get("fail_decide_on_rank", -1):
@@ -164,6 +176,7 @@ def _swap(step: GraphStep, p: dict) -> dict:
             _calls(p["old"], p),
             _calls(p["new"], p),
             launch=launch,
+            infer_launch=infer,
             pdl_safe=p.get("pdl_safe", False),
         )
         if is_collective(swap.old.name) or is_collective(swap.new.name):
@@ -177,11 +190,12 @@ def _swap(step: GraphStep, p: dict) -> dict:
                 _calls(p["old"], q),
                 _calls(p["new"], q),
                 launch=launch,
+                infer_launch=infer,
                 pdl_safe=p.get("pdl_safe", False),
             )
             olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
             labels = [f"{r}x{c}" for r, c in q["shapes"]]
-            mismatches = canary(olds, news, launch=launch, labels=labels)
+            mismatches = canary(olds, news, launch=swap.launch, labels=labels)
             if _rank() == p.get("mismatch_on_rank", -1):
                 mismatches += ("forced (mismatch_on_rank)",)
             swap = msgspec.structs.replace(swap, mismatches=mismatches)

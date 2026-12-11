@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import collections
 import logging
-import math
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -89,7 +88,16 @@ class GraphReceipt:
 
 
 def _matches(k: driver.KernelNode, ref: KernelRef) -> bool:
-    return k.func == ref.func or k.name == ref.name
+    return k.func == ref.func if ref.func else k.name == ref.name
+
+
+def _still_old(k: driver.KernelNode, swap: KernelSwap) -> bool:
+    """Whether ``k`` still launches the kernel ``swap`` replaced (works for same-name rebuilt .so swaps too)."""
+    if swap.old.name != swap.new.name:
+        return _matches(k, swap.old)
+    return bool(
+        swap.old.func and swap.old.func != swap.new.func and k.func == swap.old.func
+    )
 
 
 class CudaGraphUpdater:
@@ -286,14 +294,19 @@ class CudaGraphUpdater:
 
     def verify(self, gp: GraphPlan) -> None:
         """Raise if a registered graph still launches a kernel that a swap replaced."""
-        gone = [s.old for s in gp.swaps if s.old.name != s.new.name]
-        if not gone:
+        replaced = [
+            s
+            for s in gp.swaps
+            if s.old.name != s.new.name
+            or (s.old.func and s.new.func and s.old.func != s.new.func)
+        ]
+        if not replaced:
             return
         stale = sum(
             1
             for e in self.registry.entries()
             for k in driver.kernel_nodes(e.template)
-            if any(_matches(k, ref) for ref in gone)
+            if any(_still_old(k, s) for s in replaced)
         )
         if stale:
             raise RuntimeError(f"{stale} graph nodes still launch a replaced kernel")
@@ -316,34 +329,24 @@ class CudaGraphUpdater:
             if not nodes:
                 continue
             old, new = swap.old.func or nodes[0].func, swap.new.func
-            if driver.param_layout(old) != driver.param_layout(new):
-                reasons.append(
-                    f"{swap.new.name}: argument layout {driver.param_layout(old)} -> {driver.param_layout(new)}"
-                )
-            dims = ("WIDTH", "HEIGHT", "DEPTH")
-            if [driver.func_attr(old, f"REQUIRED_CLUSTER_{d}") for d in dims] != [
-                driver.func_attr(new, f"REQUIRED_CLUSTER_{d}") for d in dims
-            ]:
-                reasons.append(f"{swap.new.name}: compile-time cluster shape differs")
             launch = swap.launch
-            smem = (
-                launch.smem
-                if launch and launch.smem is not None
-                else max(k.params.sharedMemBytes for k in nodes)
+            if launch is not None:
+                try:
+                    resolved = [launch.resolve(k.launch) for k in nodes]
+                except ValueError as exc:
+                    reasons.append(f"{swap.new.name}: {exc}")
+                    continue
+                smem = max(r.smem for r in resolved)
+                block = max(
+                    (r.block for r in resolved),
+                    key=lambda b: b[0] * b[1] * b[2],
+                )
+            else:
+                smem = max(k.params.sharedMemBytes for k in nodes)
+                block = None
+            reasons += driver.swap_incompatibilities(
+                old, new, name=swap.new.name, smem=smem, block=block
             )
-            if smem > driver.func_attr(new, "MAX_DYNAMIC_SHARED_SIZE_BYTES"):
-                reasons.append(
-                    f"{swap.new.name}: nodes need {smem} B of dynamic shared memory"
-                )
-            if (
-                launch
-                and launch.block
-                and math.prod(launch.block)
-                > driver.func_attr(new, "MAX_THREADS_PER_BLOCK")
-            ):
-                reasons.append(
-                    f"{swap.new.name}: block {launch.block} exceeds its thread limit"
-                )
             if not swap.pdl_safe and swap.new.name not in serialized:
                 targets = {int(k.node) for k in nodes}
                 prog = sum(
