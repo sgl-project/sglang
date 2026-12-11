@@ -29,7 +29,7 @@ on:
         type: string
         required: false
       validation_only:
-        description: "CUDA: build and test without publishing wheels"
+        description: "Build (and, for CUDA, test) without publishing wheels, for every target"
         type: boolean
         required: false
         default: false
@@ -338,7 +338,7 @@ jobs:
 
   release-rocm720:
     needs: build-rocm-matrix
-    if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm720' }}
+    if: ${{ !inputs.validation_only && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm720') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -392,7 +392,7 @@ jobs:
 
   release-rocm1000:
     needs: build-rocm-matrix
-    if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm1000' }}
+    if: ${{ !inputs.validation_only && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm1000') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -510,6 +510,7 @@ jobs:
 
   release-musa43:
     needs: build-musa43
+    if: ${{ !inputs.validation_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
