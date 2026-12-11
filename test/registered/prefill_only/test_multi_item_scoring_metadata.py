@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.layers.mis_score_positions import mis_score_positions
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -49,6 +50,11 @@ def _run(fb, enable_mis=True):
 
 
 class TestMISMetadataBuild(CustomTestCase):
+    def test_score_rows_for_ragged_batch_with_empty_query(self):
+        delimiters = [torch.tensor([0, 1, 5]), torch.tensor([2, 5])]
+        rows = mis_score_positions(delimiters, [6, 8])
+        self.assertEqual(rows.tolist(), [-1, 0, 4, 7, 10])
+
     def test_single_sequence(self):
         # Docstring Case 1: query of 7 tokens then 3 single-token items, each
         # preceded by a delimiter at indices 7, 9, 11, 13 (seq len 14).

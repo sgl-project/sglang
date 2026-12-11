@@ -32,6 +32,7 @@ from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+    from sglang.srt.layers.radix_linear_attention import MISGatedOutput
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
@@ -548,6 +549,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         output_indices: Optional[torch.Tensor] = None,
         mis_final_state_indices: Optional[torch.Tensor] = None,
         mis_max_seq_len: Optional[int] = None,
+        mis_gated_output: Optional[MISGatedOutput] = None,
         use_qk_l2norm_in_kernel: bool = False,
         **kwargs,
     ) -> tuple:
@@ -570,6 +572,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 out=out,
                 output_indices=output_indices,
                 normalize_qk=use_qk_l2norm_in_kernel,
+                gated_output=mis_gated_output,
             )
         if out is not None or output_indices is not None or mis_max_seq_len is not None:
             raise ValueError("FlashInfer mapped GDN output requires MIS state routing")
@@ -668,6 +671,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         out: torch.Tensor,
         output_indices: torch.Tensor,
         normalize_qk: bool,
+        gated_output: Optional[MISGatedOutput],
     ) -> tuple:
         # Items read their query's shared slot. A negative final index suppresses
         # the store, even when several items read the same slot concurrently.
@@ -689,7 +693,21 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             use_cp=False,
             backend="flashinfer",
         )
-        out[0].index_copy_(0, output_indices, result)
+        if gated_output is None:
+            out[0].index_copy_(0, output_indices, result)
+        else:
+            from sglang.kernels.ops.layernorm.mapped_gated_rmsnorm import (
+                mapped_gated_rmsnorm,
+            )
+
+            mapped_gated_rmsnorm(
+                result,
+                output_indices,
+                gated_output.gates,
+                gated_output.weight,
+                gated_output.eps,
+                out[0],
+            )
         return out, None, None
 
     def _prefill_state_dtype(self, pool_state_dtype: torch.dtype) -> torch.dtype:

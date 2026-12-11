@@ -61,7 +61,10 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
-from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.radix_linear_attention import (
+    MISGatedOutput,
+    RadixLinearAttention,
+)
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1681,6 +1684,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_states=conv_states,
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
+                gated_output=kwargs.get("mis_gated_output"),
             )
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
@@ -1975,6 +1979,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         conv_states: torch.Tensor,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
+        gated_output: Optional[MISGatedOutput] = None,
     ) -> torch.Tensor:
         metadata = self.mis_metadata
         assert metadata is not None
@@ -2010,6 +2015,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     if self.mis_uses_flashinfer
                     else None
                 ),
+                gated_output=gated_output,
             )
 
         if (
@@ -2053,6 +2059,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             out=output,
             output_indices=metadata.item_token_indices,
             final_state_indices=batch_tensors.item_final_state_indices,
+            gated_output=gated_output,
         )
         return output
 
@@ -2074,6 +2081,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         out: Optional[torch.Tensor] = None,
         output_indices: torch.Tensor,
         final_state_indices: Optional[torch.Tensor] = None,
+        gated_output: Optional[MISGatedOutput] = None,
     ) -> torch.Tensor:
         if conv_states is not None:
             mixed_qkv = causal_conv1d_fn(
@@ -2124,6 +2132,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else {
                 "mis_final_state_indices": final_state_indices,
                 "mis_max_seq_len": max(seq_lens_cpu),
+                "mis_gated_output": gated_output,
             }
         )
         output, _, _ = self.kernel_dispatcher.extend(

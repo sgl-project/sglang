@@ -1,11 +1,16 @@
 # Faster multi-item scoring on Hopper
 
-`--enable-mis` uses gather-free branch convolution and the fused FP16
-gate/up projection plus SwiGLU on eligible Hopper Qwen3.5-0.8B workloads. The
-default Gated Delta Network (GDN) recurrence remains Triton to preserve
-candidate order. Full attention, candidate visibility, model weights, and
-scoring APIs are unchanged. Other models, shapes and precision modes retain
-their normal implementations.
+On Hopper, `--enable-mis` selects indexed FlashInfer Gated Delta Network
+(GDN) prefill for the dense FP16 Qwen3.5-0.8B geometry with FP32 recurrent
+state. The measured text-only configuration uses the fused kernels and
+score-row optimization below without additional flags. It still scores every
+candidate with the same model weights and attention mask. The API returns
+scores in the original input order; small numerical shifts can change the
+ranking of near ties.
+
+Automatic FlashInfer selection does not override an explicit backend or
+deterministic inference. `--linear-attn-prefill-backend triton` retains the
+previous ranking-preserving MIS path, including the Triton GEMM fusion.
 
 ## What changed and why it helps
 
@@ -18,46 +23,73 @@ their normal implementations.
   only valid tiles and no longer gathers candidate inputs or clones a separate
   convolution cache for each sibling. It preserves the original state-cache
   rounding when reading that query history.
-- **Fuse the gate/up projection and SwiGLU.** The Triton kernel applies SwiGLU
-  inside the GEMM epilogue for large unquantized FP16 MIS prefills (at least
-  1,024 rows, with TP=1 and deterministic inference off). It preserves the
-  FP16 rounding boundary before the gate and avoids materializing the
-  intermediate activations.
+- **Batch the indexed recurrence.** FlashInfer loads the query's recurrent
+  state by slot index and suppresses writes from sibling candidates, so
+  candidates can share the same starting state without cloning it. One
+  Triton kernel applies gated RMSNorm using each destination row's strided
+  gate and scatters directly into token order.
+- **Fuse the gate/up projection and SwiGLU.** The Hopper CuTe GEMM applies
+  SwiGLU in the epilogue for large unquantized FP16 prefills (at least 1,024
+  rows, with TP=1). This avoids materializing the intermediate gate/up
+  activations. Unlike the Triton version, the CuTe epilogue does not round
+  the two projections to FP16 before gating.
+- **Compute the final MLP only for score rows.** The attention stack still
+  processes every token. After the last attention layer, a token's MLP
+  result affects only that token; delimiter scoring reads just the preceding
+  rows. Only the logits-only text path gathers those rows. Embedding and
+  hidden-state consumers, quantized models, LoRA, and distributed layouts
+  keep the full final MLP.
 
 ## Measured impact
 
 Synthetic Qwen3.5-0.8B scoring replay: FP16, 50 candidates and about 5,100 tokens
 per request, three CUDA MPS replicas on one H200, and 180 offered req/s.
-Throughput counts completed requests. The two 60-second runs used identical
-traffic and MPS settings.
+Throughput counts completed requests. Each run offered the same seeded traffic
+for 60 seconds with a 30,000-token prefill budget and a 60,000-token pool per
+replica. The client dropped arrivals when its 100 total in-flight slots filled.
 
-| Variant | Completed req/s | p99 |
+| Variant | MPS active thread cap | Completed req/s | p99 |
+|---|---:|---:|---:|
+| Original Triton MIS baseline | 50% | 61.14 | 1.74 s |
+| Automatic Hopper MIS path | 50% | 79.85 (+30.6%) | 1.38 s |
+| Original Triton MIS baseline (earlier run) | None | 60.33 | 1.77 s |
+| Previous ranking-preserving default (earlier run) | None | 64.48 | 1.68 s |
+| Automatic Hopper MIS path | None | 80.18 (+32.9%) | 1.36 s |
+
+The automatic path exceeds the 78.74 req/s prototype with or without the
+50% cap. SGLang does not set `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`; it is a
+deployment setting, not a feature flag or a change to replica count. The
+uncapped run was about 1.33x the original baseline, not 2x.
+
+A serving trace for one 5,032-token, 50-candidate request confirmed 18
+gather-free convolutions, 36 indexed FlashInfer recurrence launches, 36
+mapped gated RMSNorm launches and 23 CuTe fused SwiGLU GEMMs. The remaining
+MLP processed 51 delimiter rows rather than all 5,032 token rows.
+
+### Score similarity
+
+We compared the actual default to the original Triton baseline on 128 seeded
+requests in waves of 1, 3 and 5. Each request ranked all 50 candidates by
+descending positive-label score, with ties broken by input order. Score
+errors count both labels on the [0, 1] scale.
+
+| Metric | Replay acceptance gate | Actual default |
 |---|---:|---:|
-| Original Triton MIS baseline | 60.33 | 1.77 s |
-| Ranking-preserving default | 64.48 (+6.9%) | 1.68 s |
+| Top result unchanged | All requests | 128 / 128 |
+| Pairwise ranking agreement (mean / worst request) | At least 95% per request | 99.85% / 99.43% |
+| Mean top-10 overlap | At least 95% | 99.77% |
+| Label scores within 0.002 absolute | At least 95% | 99.75% |
+| Maximum absolute score difference | At most 0.005 | 0.00404 |
 
-A separate serving trace confirmed both kernels dispatched: 18 gather-free
-convolutions and 24 fused SwiGLU GEMMs for one 50-candidate request.
+Of 128 lists, 110 had at least one rank change, but no candidate moved more
+than two places. The largest baseline score gap between two candidates
+that swapped was 0.00122. The p95 and p99 absolute score differences were
+0.000929 and 0.001676. This measures numerical agreement on a fixed
+synthetic replay, not ranking quality on real traffic.
 
-### Ranking parity
-
-The branch was checked against the original Triton baseline on 128 seeded
-requests in waves of 1, 3 and 5. Ranking compares the full list by descending
-positive-label score, with ties broken by input order. Score closeness counts
-both label scores within `atol=1e-4, rtol=1e-3` of the baseline.
-
-| Variant | Requests with changed order | Scores within tolerance |
-|---|---:|---:|
-| Gather-free convolution | 0 / 128 | 100%, bit-identical |
-| Gather-free convolution + Triton SwiGLU GEMM (default) | 0 / 128 | 100%, bit-identical |
-| Final MLP on score rows only | 47 / 128 | 98.23% |
-| Indexed FlashInfer GDN recurrence | 106 / 128 | 71.67% |
-| 78.74 req/s experimental stack | 110 / 128 | 71.94% |
-
-Final-score-row pruning and the experimental stack are not enabled. The
-indexed FlashInfer recurrence remains available via
-`--linear-attn-prefill-backend flashinfer`, but it is not selected
-automatically for MIS. The runtime does not set an MPS thread cap.
+The explicit Triton path reproduced all baseline scores bit-for-bit on the
+same replay. The 51 targeted backend policy, GDN output, GEMM epilogue and
+delimiter-metadata tests passed.
 
 ## QKVZ projection and convolution experiment
 

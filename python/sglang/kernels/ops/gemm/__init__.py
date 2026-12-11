@@ -298,7 +298,7 @@ _FP8_SCALED_MM = register_fused_op(Fp8ScaledMMOp(), __name__, "_FP8_SCALED_MM")
 register_op(
     "gemm.dual_gemm_swiglu",
     KernelBackend.CUTE_DSL,
-    spec.CUDA_SM10X,
+    spec.CUDA_SM10X | spec.CUDA_SM90_ONLY,
     module="cutedsl_dual_gemm",
 )
 register_op(

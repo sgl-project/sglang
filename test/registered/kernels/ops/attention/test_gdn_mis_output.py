@@ -20,6 +20,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.radix_linear_attention import MISGatedOutput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -61,23 +62,46 @@ class TestGDNMISOutput(CustomTestCase):
             cu_seqlens=cu,
             inplace_update=False,
         )
-        actual, _, _ = FlashInferGDNKernel().extend(
+        kernel = FlashInferGDNKernel()
+        kwargs = dict(
+            ssm_states=state,
+            cache_indices=slot_ids,
+            query_start_loc=cu,
+            output_indices=out_ids,
+            mis_final_state_indices=torch.full_like(slot_ids, -1),
+            mis_max_seq_len=65,
+        )
+        actual, _, _ = kernel.extend(q, k, v, g, beta, out=out, **kwargs)
+        torch.testing.assert_close(actual[:, out_ids], ref, rtol=6e-3, atol=3e-4)
+        torch.testing.assert_close(actual[:, :2], out.new_full(out[:, :2].shape, 5))
+        torch.testing.assert_close(actual[:, -2:], out.new_full(out[:, -2:].shape, 5))
+
+        gates = torch.randn(total + 4, heads * 2, dim, device=device, dtype=v.dtype)[
+            :, :heads
+        ]
+        weight = torch.randn(dim, device=device, dtype=v.dtype)
+        gated, _, _ = kernel.extend(
             q,
             k,
             v,
             g,
             beta,
-            ssm_states=state,
-            cache_indices=slot_ids,
-            query_start_loc=cu,
-            out=out,
-            output_indices=out_ids,
-            mis_final_state_indices=torch.full_like(slot_ids, -1),
-            mis_max_seq_len=65,
+            out=torch.full_like(out, 5),
+            mis_gated_output=MISGatedOutput(gates, weight, 1e-6),
+            **kwargs,
         )
-        torch.testing.assert_close(actual[:, out_ids], ref, rtol=6e-3, atol=3e-4)
-        torch.testing.assert_close(actual[:, :2], out.new_full(out[:, :2].shape, 5))
-        torch.testing.assert_close(actual[:, -2:], out.new_full(out[:, -2:].shape, 5))
+        x = actual[0, out_ids].float()
+        expected = (
+            x
+            * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+            * weight.float()
+            * torch.nn.functional.silu(gates[out_ids].float())
+        )
+        torch.testing.assert_close(
+            gated[0, out_ids], expected.half(), atol=2e-4, rtol=2e-3
+        )
+        torch.testing.assert_close(gated[:, :2], actual[:, :2])
+        torch.testing.assert_close(gated[:, -2:], actual[:, -2:])
         torch.testing.assert_close(state, before, rtol=0, atol=0)
 
     @torch.inference_mode()

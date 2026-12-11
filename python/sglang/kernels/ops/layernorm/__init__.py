@@ -31,6 +31,13 @@ for _fn in (
 del _fn
 
 
+register_op(
+    "layernorm.mapped_gated_rmsnorm",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+)
+
+
 # Public entry points inventoried by logical operator group (RFC #29630).
 # The rmsnorm family: one JIT template for plain / fused residual-add / fp8 per-tensor quant.
 for _fn in ("rmsnorm", "fused_add_rmsnorm", "rmsnorm_quant", "fused_add_rmsnorm_quant"):
