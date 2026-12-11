@@ -138,11 +138,15 @@ class TestDeferredItemsKeepTheirEncoderRank(CustomTestCase):
         parallel = SimpleNamespace(
             attn_tp_size=2, attn_tp_rank=1, attn_tp_group=self.group
         )
-        patcher = patch(
-            "sglang.srt.multimodal.mm_utils.get_parallel", return_value=parallel
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (
+            ("get_parallel", parallel),
+            ("get_mm", SimpleNamespace(mm_feature_transport="cuda_ipc")),
+        ):
+            patcher = patch(
+                f"sglang.srt.multimodal.mm_utils.{name}", return_value=value
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def _encode(self, items, grids):
         def load_local(indices):

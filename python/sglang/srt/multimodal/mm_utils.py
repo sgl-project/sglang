@@ -45,7 +45,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import flatten_nested_list
 
 logger = logging.getLogger(__name__)
@@ -669,18 +669,14 @@ def run_dp_sharded_mrope_vision_model(
     # GPU_1 tp_rank_local = 1
     tp_rank_local = get_parallel().attn_tp_rank
 
-    # patches_per_image = [1000, 100, 200, 50]
-    patches_per_image = [math.prod(grid_thw) for grid_thw in grid_thw_list]
-    # print(f"{patches_per_image = }")
-    # patches_per_image = [0, 1000, 1100, 1300, 1350]
-    cum_patches_per_image = [0, *itertools.accumulate(patches_per_image)]
-
     # Get load balancing assignment with all metadata
     # image_to_tp_rank = [0, 2, 1, 3]
     # gpu_sample_counts = [1, 3]
     # grouped_pixel_values_len = [1000, 350]
     if lb_assignment is None:
-        lb_assignment = get_dp_encoder_lb_assignment(patches_per_image, tp_size)
+        lb_assignment = get_dp_encoder_lb_assignment(
+            [math.prod(grid_thw) for grid_thw in grid_thw_list], tp_size
+        )
     image_to_tp_rank, gpu_sample_counts, _ = lb_assignment
 
     # cu_gpu_sample_counts = [0, 1, 4]
@@ -698,6 +694,10 @@ def run_dp_sharded_mrope_vision_model(
             pixel_values_local = load_local_pixel_values(image_idxs_local)
         else:
             assert pixel_values is not None
+            cum_patches_per_image = [
+                0,
+                *itertools.accumulate(math.prod(grid) for grid in grid_thw_list),
+            ]
             pixel_values_local = torch.cat(
                 [
                     pixel_values[
@@ -864,15 +864,18 @@ def run_dp_sharded_vision_model_on_items(
     instead of when the request finishes.
     """
     parallel = get_parallel()
+    # Only a CUDA IPC proxy is reconstructed on the encoding rank alone.
+    if parallel.attn_tp_size == 1 or get_mm().mm_feature_transport != "cuda_ipc":
+        return run_dp_sharded_mrope_vision_model(
+            vision_model, None, grid_thw_list, **kwargs
+        )
     pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
     # Decided before encoding, while every rank still holds the same proxies.
     to_pin = [
         rank is None and _defers_feature_reconstruction(item)
         for item, rank in zip(items, pinned_ranks)
     ]
-    if parallel.attn_tp_size == 1 or not any(
-        pin or rank is not None for pin, rank in zip(to_pin, pinned_ranks)
-    ):
+    if not any(pin or rank is not None for pin, rank in zip(to_pin, pinned_ranks)):
         return run_dp_sharded_mrope_vision_model(
             vision_model, None, grid_thw_list, **kwargs
         )
