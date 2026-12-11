@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
+
+from sglang.srt.runtime_context import get_stream
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -42,28 +45,40 @@ def vp_group_verify_plan(
     has_target_shard: bool,
     has_draft_shard: bool,
 ) -> tuple[bool, bool]:
-    """Agree across VP ranks on ``(use_vp_sharded, gather_draft_fallback)`` on CPU."""
+    """Agree across VP ranks on ``(use_vp_sharded, gather_draft_fallback)``."""
     if group.world_size <= 1:
         use_sharded = bool(can_vp_sharded)
         return use_sharded, (not use_sharded and bool(need_draft_fallback))
-    buf = torch.tensor(
-        [
-            0 if can_vp_sharded else 1,
-            int(need_draft_fallback),
-            int(has_target_shard),
-            int(has_draft_shard),
-        ],
-        dtype=torch.int32,
+    # These flags are host metadata. A dedicated stream can exchange them
+    # without waiting for unrelated kernels queued on the forward stream.
+    use_cuda = group.device.type == "cuda"
+    stream = (
+        torch.cuda.stream(get_stream("dspark_verify_plan"))
+        if use_cuda
+        else nullcontext()
     )
-    torch.distributed.all_reduce(
-        buf, op=torch.distributed.ReduceOp.SUM, group=group.cpu_group
-    )
-    if any(count not in (0, group.world_size) for count in buf[2:].tolist()):
+    with stream:
+        flags = torch.tensor(
+            [
+                int(not can_vp_sharded),
+                int(need_draft_fallback),
+                int(has_target_shard),
+                int(has_draft_shard),
+            ],
+            dtype=torch.int32,
+            device=group.device if use_cuda else "cpu",
+        )
+        torch.distributed.all_reduce(
+            flags,
+            op=torch.distributed.ReduceOp.SUM,
+            group=group.device_group if use_cuda else group.cpu_group,
+        )
+        vetoes, fallbacks, targets, drafts = flags.tolist()
+    if any(count not in (0, group.world_size) for count in (targets, drafts)):
         raise RuntimeError(
             "LM-head VP peers produced inconsistent verify or draft layouts."
         )
-    use_sharded = int(buf[0].item()) == 0
-    return use_sharded, (not use_sharded and int(buf[1].item()) > 0)
+    return vetoes == 0, vetoes != 0 and fallbacks > 0
 
 
 def pack_and_gather_verify_meta(

@@ -68,6 +68,7 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
             def __init__(self, world_size: int):
                 self.world_size = world_size
                 self.cpu_group = object()
+                self.device = torch.device("cpu")
 
         # Peer rows: [cannot_vp_sharded, need_draft_fallback].
         cases = [
