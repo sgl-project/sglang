@@ -8,6 +8,10 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
+from sglang.kernels.ops.elementwise.inkling2_loop import (
+    FUSED_3K_MAX_TOKENS,
+    can_use_fused_cross_pass_controller,
+)
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
@@ -151,9 +155,38 @@ class Inkling2DecoderLayer(nn.Module):
         if messages is not None:
             # Later passes mix a separate message into each of the Q, K and V inputs,
             # so a local layer's single input stream splits into three.
+            dests = streams * 3 if self.is_local else streams
+            norm_w = self.attn_norm.weight if self.is_local else self._qkv_norm_weight
+            norm_eps = self.attn_norm.eps if self.is_local else self.q_input_norm.eps
+            norms_ok = (
+                self.attn_norm.pre_weight is None
+                and self.attn_norm.output_dtype == torch.bfloat16
+                if self.is_local
+                else all(
+                    n.pre_weight is None
+                    and n.eps == norm_eps
+                    and n.output_dtype == torch.bfloat16
+                    for n in (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+                )
+            )
+            if norms_ok and can_use_fused_cross_pass_controller(
+                messages.blocks,
+                dests,
+                self.controller_weights,
+                norm_w,
+            ):
+                out = messages.mix_and_norm(
+                    self.layer_id - self.config.loop_core_layers.start,
+                    dests,
+                    self.controller_weights,
+                    "attn",
+                    norm_w,
+                    norm_eps=norm_eps,
+                )
+                return AttentionSources(*out.unbind(0))
             mixed = messages.mix(
                 self.layer_id - self.config.loop_core_layers.start,
-                streams * 3 if self.is_local else streams,
+                dests,
                 self.controller_weights,
                 "attn",
             )
@@ -326,14 +359,31 @@ class Inkling2DecoderLayer(nn.Module):
             mlp_input = None
         if mlp_input is None:
             mlp_input = state.mlp_input(self.layer_id, attention, rows)
-            if messages is not None:
-                mlp_input = messages.mix(
+            if messages is not None and can_use_fused_cross_pass_controller(
+                messages.blocks,
+                (mlp_input,),
+                self.controller_weights,
+                self.mlp_norm.weight,
+                pre_weight=self.mlp_norm.pre_weight,
+                output_dtype=self.mlp_norm.output_dtype,
+            ):
+                mlp_input = messages.mix_and_norm(
                     self.layer_id - self.config.loop_core_layers.start,
                     (mlp_input,),
                     self.controller_weights,
                     "mlp",
+                    self.mlp_norm.weight,
+                    norm_eps=self.mlp_norm.eps,
                 )[0]
-            mlp_input = self.mlp_norm(mlp_input)
+            else:
+                if messages is not None:
+                    mlp_input = messages.mix(
+                        self.layer_id - self.config.loop_core_layers.start,
+                        (mlp_input,),
+                        self.controller_weights,
+                        "mlp",
+                    )[0]
+                mlp_input = self.mlp_norm(mlp_input)
         mlp = self.mlp(
             mlp_input,
             forward_batch,
@@ -462,6 +512,7 @@ class Inkling2CausalLLM(nn.Module):
                 torch.zeros(shape, dtype=torch.float32)
             )
         self.loop_scaled_queries = None
+        self.loop_h_scratch = None
         self.norm = RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -544,9 +595,15 @@ class Inkling2CausalLLM(nn.Module):
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
         updating in place on reload so captured graphs keep their pointers."""
-        if get_platform().is_sm120:
+        if get_platform().is_sm120 or self.config.loop_config is not None:
             for layer in self.layers:
-                if not layer.is_local and layer._qkv_norm_weight is None:
+                if (
+                    not layer.is_local
+                    and layer._qkv_norm_weight is None
+                    and layer.q_input_norm.weight is not None
+                    and layer.k_input_norm.weight is not None
+                    and layer.v_input_norm.weight is not None
+                ):
                     params = (
                         layer.q_input_norm.weight,
                         layer.k_input_norm.weight,
@@ -569,6 +626,14 @@ class Inkling2CausalLLM(nn.Module):
         for layer in self.layers:
             if layer.controllers is not None and layer.controller_weights is None:
                 layer.controller_weights = stack_controller_weights(layer.controllers)
+        if self.loop_h_scratch is None:
+            self.loop_h_scratch = torch.zeros(
+                (3, FUSED_3K_MAX_TOKENS, self.config.loop_config["gate_rank"]),
+                dtype=torch.float32,
+                device=self.loop_scaled_queries.device,
+            )
+        else:
+            self.loop_h_scratch.zero_()
 
     def _capture(self, captures, visit, state):
         if captures is not None and visit in self.layers_to_capture:
@@ -590,7 +655,9 @@ class Inkling2CausalLLM(nn.Module):
         for pass_idx in range(num_passes):
             if pass_idx:
                 bank = (*state.blocks[len(prelude_blocks) + 1 :], state.partial)
-                messages = LoopMessageBank(bank, self.loop_scaled_queries)
+                messages = LoopMessageBank(
+                    bank, self.loop_scaled_queries, h_scratch=self.loop_h_scratch
+                )
                 state = Inkling2AttnResState(
                     self.attn_res, prelude_partial, list(prelude_blocks)
                 )

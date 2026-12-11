@@ -3,7 +3,10 @@ from typing import Literal
 import torch
 from torch import nn
 
-from sglang.kernels.ops.elementwise.inkling2_loop import message_controllers
+from sglang.kernels.ops.elementwise.inkling2_loop import (
+    fused_cross_pass_controller,
+    message_controllers,
+)
 from sglang.srt.runtime_context import get_platform
 
 CONTROLLER_MODULES = ("attn", "k", "v", "mlp")
@@ -44,10 +47,17 @@ def scaled_loop_queries(queries: torch.Tensor, kv_queries: torch.Tensor):
 
 
 class LoopMessageBank:
-    def __init__(self, blocks: tuple[torch.Tensor, ...], scaled_queries: torch.Tensor):
+    def __init__(
+        self,
+        blocks: tuple[torch.Tensor, ...],
+        scaled_queries: torch.Tensor,
+        *,
+        h_scratch: torch.Tensor | None = None,
+    ):
         assert blocks and scaled_queries.dtype == torch.float32
         self.blocks = [x.contiguous() for x in blocks]
         self.scaled_queries = scaled_queries
+        self.h_scratch = h_scratch
 
     def mix(
         self,
@@ -69,4 +79,25 @@ class LoopMessageBank:
             tuple(d.float() for d in destinations),
             messages,
             *(w[rows] for w in weights),
+        )
+
+    def mix_and_norm(
+        self,
+        layer: int,
+        destinations: tuple[torch.Tensor, ...],
+        weights: tuple[torch.Tensor, ...],
+        side: Literal["attn", "mlp"],
+        norm_weight: torch.Tensor,
+        *,
+        norm_eps: float = 1e-6,
+    ) -> torch.Tensor:
+        rows = _SIDE_ROWS[side]
+        return fused_cross_pass_controller(
+            self.blocks,
+            self.scaled_queries[layer, rows],
+            destinations,
+            *(w[rows] for w in weights),
+            norm_weight,
+            h_scratch=self.h_scratch,
+            norm_eps=norm_eps,
         )
