@@ -16,6 +16,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
 )
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -383,6 +384,143 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             )
             should_elide.assert_called_once_with(
                 is_draft_worker=True, kv_cache_dtype=torch.bfloat16
+            )
+
+    def test_fp8_sparse_mtp_prices_kv_rows_compact_scales_and_native_draft(
+        self,
+    ):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        page_size = 128
+        packed_row_bytes = 656
+        copy_sfa_module = (
+            "sgl_kernel_npu.operators.attention."
+            "fused_quant_scatter_copy_sparse_flash_attention_v2"
+        )
+        copy_sfa = Mock(spec=["validate_fused_fp8_kv_layout"])
+        model = _make_glm51_model_config()
+        model.context_len = 8192
+        model.kv_lora_rank = 512
+        model.qk_rope_head_dim = 64
+        model.num_attention_heads = 4
+        model.linear_attn_registry_result = None
+        model.hf_config.model_type = "glm_moe_dsa"
+        model.hf_config.index_topk = 2048
+        model.hf_config.index_n_heads = 64
+        model.hf_config.indexer_types = ["normal", "shared", "normal", "shared"]
+        mr = SimpleNamespace(
+            model_config=model,
+            layer_info=SimpleNamespace(
+                start_layer=0, end_layer=4, num_effective_layers=4
+            ),
+            use_mla_backend=True,
+            is_draft_worker=False,
+            modelslim_cache_layout=None,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_dtype_str="fp8_e4m3",
+            page_size=page_size,
+            attn_dp_size=1,
+            sparse_kv_budget_plan=None,
+            spec_algorithm=SimpleNamespace(
+                is_eagle=lambda: True, is_dflash_family=lambda: False
+            ),
+            spec_aux_config=SimpleNamespace(eagle_draft_num_layers=1),
+            fused_entry_bytes=lambda _: None,
+        )
+
+        with (
+            get_context().override_server_args(
+                attention_backend="ascend",
+                enable_dsa_cache_layer_split=False,
+                enable_hisparse=False,
+                enable_hierarchical_cache=False,
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="ascend",
+                disaggregation_decode_extra_slots=3,
+                max_running_requests=4,
+                page_size=page_size,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=2,
+                speculative_num_draft_tokens=3,
+                speculative_eagle_topk=1,
+            ),
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(8192),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
+                return_value=True,
+            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+            patch("sglang.srt.mem_cache.kv_cache_configurator._is_npu", True),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
+            ),
+            get_parallel().override(
+                tp_size=1, attn_tp_size=1, attn_dp_size=1, attn_cp_size=1
+            ),
+        ):
+            mr.server_args = get_server_args()
+            cfg = DefaultPoolConfigurator(mr)
+
+            # Two compact target Indexer-K owners retain one FP32 scale per
+            # token. The native one-layer draft keeps a packed 656-byte KV row
+            # and its own full 132-byte quantized Indexer-K row.
+            target_indexer_bytes = 2 * (128 + torch.float32.itemsize)
+            draft_bytes = packed_row_bytes + 128 + torch.float32.itemsize
+            self.assertEqual(
+                cfg._compute_cell_size(mr, num_layers=4), target_indexer_bytes
+            )
+            self.assertEqual(cfg._cell_size, target_indexer_bytes + draft_bytes)
+            self.assertEqual(cfg._fixed_overhead_bytes, 0)
+
+            with patch.dict("sys.modules", {copy_sfa_module: copy_sfa}):
+                cfg.calculate_pool_sizes(1 << 30, page_size)
+            copy_sfa.validate_fused_fp8_kv_layout.assert_called_with(
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                index_head_dim=128,
+                page_size=page_size,
+            )
+            plan = mr.sparse_kv_budget_plan
+            self.assertTrue(plan.uses_fp8_kv)
+            self.assertEqual(plan.kv_cache_dim, 576)
+            self.assertEqual(plan.kv_bytes_per_token, packed_row_bytes)
+            self.assertEqual(plan.prefill_workspace_bytes, 0)
+            self.assertEqual(plan.copy_sfa_query_heads, 8)
+            self.assertEqual(plan.request_rows, 8)
+            self.assertEqual(plan.resident_rows, 5)
+            self.assertEqual(
+                plan.resident_buffers["device_k_buffer"].shape,
+                (5, 8192, 1, packed_row_bytes),
+            )
+            self.assertEqual(plan.resident_buffers["device_k_buffer"].dtype, torch.int8)
+            self.assertNotIn("device_v_buffer", plan.resident_buffers)
+            self.assertEqual(plan.device_kv_bytes, 5 * 4 * 8192 * packed_row_bytes)
+
+            index_pages = 3
+            index_k = torch.empty(
+                (index_pages, page_size, 1, 128), dtype=torch.float8_e4m3fn
+            )
+            index_pool = SimpleNamespace(
+                start_layer=0,
+                kv_cache_dim=plan.kv_cache_dim,
+                indexer_layer_ids=(0, 2),
+                get_index_k_buffer=lambda layer_id: index_k,
+            )
+            with self.assertRaisesRegex(ValueError, "Packed FP8 KV row width"):
+                plan.bind_index_k_pool(index_pool)
+            index_pool.kv_cache_dim = packed_row_bytes
+            plan.bind_index_k_pool(index_pool)
+            self.assertEqual(
+                plan.host_kv_spec.shape,
+                (index_pages * page_size, 1, packed_row_bytes),
+            )
+            self.assertEqual(plan.host_kv_spec.dtype, torch.int8)
+            self.assertEqual(
+                plan.host_kv_bytes,
+                index_pages * page_size * 4 * packed_row_bytes,
             )
 
     def test_glm_dsa_model_enables_sparse_kv_offload(self):

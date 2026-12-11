@@ -19,10 +19,10 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
 )
 from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 class TestNPUIndexerLayerLayout(CustomTestCase):

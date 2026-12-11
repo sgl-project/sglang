@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
 PACKED_ROW_BYTES = 656
 
@@ -20,7 +20,7 @@ PACKED_ROW_BYTES = 656
 @contextmanager
 def _load_fp8_classes(prepare_metadata):
     path = (
-        Path(__file__).parents[4]
+        Path(__file__).parents[5]
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
     )
     package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
