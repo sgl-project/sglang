@@ -1160,37 +1160,31 @@ class TestSnapshotLoader(CustomTestCase):
             self._lookup_as_rank_1(source)
         self.assertTrue(transport.closed)
 
-    def test_a_snapshot_spec_records_the_rocm_moe_layout_whatever_the_transport(self):
+    def test_rocm_moe_layout_changes_snapshot_lookup_key(self):
         from sglang.srt.layers.quantization import unquant
         from sglang.srt.platforms import current_platform
-        from sglang.srt.weight_cache.transport import weight_cache_quant_hash
 
-        def quant_hash(**kwargs):
-            return weight_cache_quant_hash(
-                "", None, transport=None, moe_runner_backend="auto", **kwargs
-            )
+        def lookup_key(*, use_aiter, skip_aiter=False):
+            source = _Source(LoadConfig())
+            with (
+                mock.patch.multiple(
+                    unquant, _use_aiter=use_aiter, _skip_aiter_unquant=skip_aiter
+                ),
+                mock.patch.object(source, "_find_committed", return_value=None) as find,
+            ):
+                self.assertIsNone(_pre_load(source, _model_config()))
+            return find.call_args.kwargs["group_tag"]
 
-        with (
-            mock.patch.object(current_platform, "is_rocm", return_value=True),
-            mock.patch.object(unquant, "_skip_aiter_unquant", False),
-        ):
-            with mock.patch.object(unquant, "_use_aiter", True):
-                shuffled = quant_hash(any_transport=True)
-            with mock.patch.object(unquant, "_use_aiter", False):
-                row_major = quant_hash(any_transport=True)
-                ipc = quant_hash()
-        self.assertNotEqual(shuffled, row_major)
-        # Without a vmm_fd transport the IPC fingerprint stays as it was.
-        self.assertNotIn(ipc, (shuffled, row_major))
         with (
             _topology(),
+            mock.patch.object(current_platform, "is_rocm", return_value=True),
             mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
-            mock.patch.object(
-                snapshot_loader, "build_load_spec", wraps=build_load_spec
-            ) as build,
         ):
-            _pre_load(_Source(LoadConfig()), _model_config())
-        self.assertIs(build.call_args.kwargs["any_transport"], True)
+            shuffled = lookup_key(use_aiter=True)
+            row_major = lookup_key(use_aiter=False)
+            deterministic = lookup_key(use_aiter=True, skip_aiter=True)
+        self.assertNotEqual(shuffled, row_major)
+        self.assertEqual(row_major, deterministic)
 
     def test_pre_load_check_votes_on_build_failure_before_lookup(self):
         source = _Source(LoadConfig())

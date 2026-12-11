@@ -20,7 +20,10 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend, resolve_moe_runner_backen
 from sglang.srt.layers.quantization import get_quantization_config
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
-from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
+from sglang.srt.layers.quantization.unquant import (
+    aiter_unquantized_moe_preshuffle_enabled,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     DefaultModelLoader,
@@ -28,11 +31,11 @@ from sglang.srt.model_loader.loader import (
     RunaiModelStreamerLoader,
 )
 from sglang.srt.model_loader.utils import get_model_architecture
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_lora, get_model, get_parallel
 
-from .protocol import compute_env_stamp, resolve_cache_quantization
+from .protocol import compute_env_stamp, hash_quant_config, resolve_cache_quantization
 from .schema import LoadSpec
-from .transport import weight_cache_quant_hash
 
 if TYPE_CHECKING:
     import torch
@@ -183,16 +186,13 @@ def build_load_spec(
     checkpoint_id: str,
     device: torch.device,
     draft_model_idx: Optional[int] = None,
-    transport: Optional[str] = None,
-    any_transport: bool = False,
 ) -> LoadSpec:
     """Describe the weights this rank is about to load.
 
     Call it after the parallel groups and the GEMM backends are initialized, and
     before the model is built: construction and loading rewrite the HF and
-    quantization configs. For IPC, pass the daemon's transport so HIP VMM
-    peers also compare the unquantized expert weight layout. A snapshot, which
-    any transport may serve, passes ``any_transport`` to compare it always.
+    quantization configs. On ROCm, the spec includes the unquantized expert
+    weight layout so caches can compare it before transferring weights.
     """
     quant_method, quant_config = resolve_cache_quantization(model_config)
     architectures = model_config.hf_config.architectures
@@ -208,6 +208,16 @@ def build_load_spec(
     ):
         swap_ab = use_cutedsl_moe_swap_ab(device)
 
+    rocm_moe_weight_layout = None
+    if not quant_method and current_platform.is_rocm():
+        # This is the process's packing choice. The weight loader checks each
+        # layer's eligibility before applying the shuffle.
+        rocm_moe_weight_layout = (
+            "aiter_16x16"
+            if aiter_unquantized_moe_preshuffle_enabled(moe_runner)
+            else "row_major"
+        )
+
     return LoadSpec(
         # Model config.
         checkpoint_id=checkpoint_id,
@@ -219,13 +229,7 @@ def build_load_spec(
         draft_model_idx=draft_model_idx,
         # Quantization config.
         quant_method=quant_method,
-        quant_config_hash=weight_cache_quant_hash(
-            quant_method,
-            quant_config,
-            transport=transport,
-            any_transport=any_transport,
-            moe_runner_backend=moe_runner.value,
-        ),
+        quant_config_hash=hash_quant_config(quant_config),
         quant_files_hash=_quant_files_hash(model_config, quant_method),
         weight_files=_weight_files(model_config),
         # Parallel config: the layout.
@@ -269,6 +273,8 @@ def build_load_spec(
         lora_backend=str(get_lora().lora_backend) if get_lora().enable_lora else "",
         # Environment.
         **compute_env_stamp(),
+        # ROCm-specific preparation.
+        rocm_moe_weight_layout=rocm_moe_weight_layout,
     )
 
 

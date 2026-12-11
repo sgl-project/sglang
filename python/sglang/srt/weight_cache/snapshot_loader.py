@@ -161,7 +161,6 @@ def pre_load_check(
             checkpoint_id=checkpoint_id,
             device=device_config.device,
             draft_model_idx=loader.load_config.draft_model_idx,
-            any_transport=True,
         )
         if settings is None:
             settings = snapshot_settings()

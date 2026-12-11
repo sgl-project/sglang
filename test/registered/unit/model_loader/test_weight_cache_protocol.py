@@ -60,7 +60,6 @@ from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
-    weight_cache_quant_hash,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -107,7 +106,6 @@ def _make_load_spec(
     *,
     checkpoint_id="rev1",
     draft_model_idx=None,
-    transport=None,
     **context,
 ):
     with _runtime_context(**context):
@@ -116,7 +114,6 @@ def _make_load_spec(
             checkpoint_id=checkpoint_id,
             device=torch.device("cpu"),
             draft_model_idx=draft_model_idx,
-            transport=transport,
         )
 
 
@@ -236,6 +233,8 @@ class TestLoadSpec(CustomTestCase):
                 ),
                 # Environment.
                 *("device_capability", "torch_version", "code_versions"),
+                # ROCm-specific preparation.
+                "rocm_moe_weight_layout",
             ),
         )
 
@@ -662,7 +661,6 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ):
                 return _make_load_spec(
                     _model_config(dtype=torch.bfloat16),
-                    transport=VMM_FD_BACKEND,
                     moe_runner_backend=runner.value,
                 )
 
@@ -688,7 +686,11 @@ class TestDaemonProtocolVersion(CustomTestCase):
                             "config": msgspec.to_builtins(engine_config),
                         }
                     )
-                    self.assertNotEqual(
+                    self.assertEqual(
+                        daemon_config.rocm_moe_weight_layout, "aiter_16x16"
+                    )
+                    self.assertEqual(engine_config.rocm_moe_weight_layout, "row_major")
+                    self.assertEqual(
                         daemon_config.quant_config_hash, engine_config.quant_config_hash
                     )
                     self.assertEqual(response["status"], "mismatch")
@@ -701,7 +703,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         from sglang.srt.layers.quantization import unquant
         from sglang.srt.platforms import current_platform
 
-        hashes = set()
+        layouts = set()
         for runtime_flag in (MoeRunnerBackend.AUTO, MoeRunnerBackend.TRITON):
             with (
                 mock.patch.object(current_platform, "is_rocm", return_value=True),
@@ -712,12 +714,10 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     get_moe_runner_backend=mock.Mock(return_value=runtime_flag),
                 ),
             ):
-                hashes.add(
-                    _make_load_spec(
-                        transport=VMM_FD_BACKEND, moe_runner_backend="triton"
-                    ).quant_config_hash
+                layouts.add(
+                    _make_load_spec(moe_runner_backend="triton").rocm_moe_weight_layout
                 )
-        self.assertEqual(len(hashes), 1)
+        self.assertEqual(layouts, {"row_major"})
 
     def _loader_fetch(self, handle_request=None, error=None):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -768,7 +768,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(response["transport_backend"], TORCH_IPC_BACKEND)
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
 
-    def test_loader_negotiates_hip_vmm_weight_fingerprint_before_mapping(self):
+    def test_loader_sends_rocm_weight_fingerprint_before_mapping(self):
         from sglang.srt.layers.quantization import unquant
         from sglang.srt.weight_cache import ipc_loader
 
@@ -794,15 +794,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                     ) as choose_backend,
                     mock.patch.object(ipc_loader, "check_hip_vmm_support"),
                 ):
-                    expected_hash = hash_quant_config(None)
-                    if rocm and announced == VMM_FD_BACKEND:
-                        expected_hash = weight_cache_quant_hash(
-                            "",
-                            None,
-                            transport=VMM_FD_BACKEND,
-                            moe_runner_backend=self.daemon.config["moe_runner_backend"],
-                        )
-                        self.assertNotEqual(expected_hash, hash_quant_config(None))
+                    expected_layout = "row_major" if rocm else None
 
                     def handle_request(conn):
                         handshake = recv_msg(conn)
@@ -813,7 +805,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                         send_msg(conn, reply)
                         fetch = recv_msg(conn)
                         self.assertEqual(
-                            fetch["config"]["quant_config_hash"], expected_hash
+                            fetch["config"]["rocm_moe_weight_layout"], expected_layout
                         )
                         send_msg(conn, {"status": "ok", "transport_backend": served})
 

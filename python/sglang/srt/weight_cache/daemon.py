@@ -387,7 +387,6 @@ class WeightCacheDaemon:
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
                 device=torch.device(current_platform.device_type, self.gpu_id),
-                transport=self.transport_name,
             )
         )
 

@@ -96,6 +96,12 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # sglang and the kernel libraries that repack weights, "name=version;...".
     code_versions: str = ""
 
+    # ROCm-specific preparation. Unquantized MoE weights can be preshuffled
+    # without changing their shape or dtype. Compare the layout before moving
+    # weights, regardless of which transport will serve them.
+    # None for quantized loads and other platforms.
+    rocm_moe_weight_layout: Optional[Literal["aiter_16x16", "row_major"]] = None
+
     def __post_init__(self):
         if not self.checkpoint_id:
             raise ValueError("A load spec requires a checkpoint ID")
