@@ -51,6 +51,11 @@ def _relabel(x, TILE: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
+def _first(a, b):
+    return a
+
+
+@triton.jit
 def _relabelled_keys(TILE: tl.constexpr):
     # vr[p]: the key held at B-operand position p (the inverse view of _relabel on an index vector).
     p = tl.arange(0, TILE)
@@ -268,7 +273,8 @@ def _step(
             "e4m3",
             tlx.zeros((32, BM), tl.float32, layout=mma),
         )
-        l_i = l_i + tl.max(lt, axis=0)
+        # The rows are bitwise equal (same MFMA inputs), so any row is the sum: a max over them costs ~13 VALU per tile.
+        l_i = l_i + tl.reduce(lt, 0, _first)
     else:
         l_i = l_i + tl.sum(p, axis=0)
     vt = tlx.require_layout(
