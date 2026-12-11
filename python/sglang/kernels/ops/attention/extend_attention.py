@@ -34,6 +34,51 @@ from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
+_cu_count_cache: dict[int, int] = {}
+
+
+def _device_cu_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cu = _cu_count_cache.get(idx)
+    if cu is None:
+        cu = torch.cuda.get_device_properties(idx).multi_processor_count
+        _cu_count_cache[idx] = cu
+    return cu
+
+
+def _shares_cus(batch: int, num_workgroups: int, cu_count: int) -> bool:
+    # Tuned for gfx950 8-wave BLOCK_M=128 FP8 full-attention extend: batch==1
+    # always uses waves_per_eu=4; multi-request enables it from 4 workgroups/CU
+    # (two rounds of pairs) so unequal cached lengths refill CUs as workgroups finish.
+    return batch == 1 or num_workgroups >= 4 * cu_count
+
+
+def _gfx950_extend_waves_per_eu(
+    *,
+    batch_size: int,
+    grid: tuple[int, ...],
+    num_warps: int,
+    head_dim_qk: int,
+    head_dim_v: int,
+    k_dtype: torch.dtype,
+    v_dtype: torch.dtype,
+    sliding_window_size: int,
+    device: torch.device,
+) -> int:
+    # head_dim <= 128 fits inside the 128 VGPR/wave budget of waves_per_eu=4 on gfx950;
+    # wider head dims (192/256) exceed it and spill heavily or abort in register allocation.
+    if (
+        _is_gfx95
+        and num_warps == 8
+        and max(head_dim_qk, head_dim_v) <= 128
+        and k_dtype == torch.float8_e4m3fn
+        and v_dtype == torch.float8_e4m3fn
+        and sliding_window_size < 0
+        and _shares_cus(batch_size, math.prod(grid), _device_cu_count(device))
+    ):
+        return 4
+    return 1
+
 
 logger = logging.getLogger(__name__)
 
@@ -1202,7 +1247,21 @@ def extend_attention_fwd(
 
     extra_kargs = {}
     if _is_hip:
-        extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
+        extra_kargs = {
+            "waves_per_eu": _gfx950_extend_waves_per_eu(
+                batch_size=batch_size,
+                grid=grid,
+                num_warps=num_warps,
+                head_dim_qk=Lq,
+                head_dim_v=Lv,
+                k_dtype=k_buffer.dtype,
+                v_dtype=v_buffer.dtype,
+                sliding_window_size=sliding_window_size,
+                device=k_buffer.device,
+            ),
+            "matrix_instr_nonkdim": 16,
+            "kpack": 2,
+        }
 
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
