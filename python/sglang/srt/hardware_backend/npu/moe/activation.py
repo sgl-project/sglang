@@ -135,6 +135,17 @@ def try_npu_clipped_swiglu(
     return out
 
 
+def npu_clipped_swiglu(hidden_states: torch.Tensor, limit: float) -> torch.Tensor:
+    """Clip gate/up before SiLU on NPU, using fused kernel with FP32 fallback."""
+    fused = try_npu_clipped_swiglu(hidden_states, limit)
+    if fused is not None:
+        return fused
+    gate, up = hidden_states.float().chunk(2, dim=-1)
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return (F.silu(gate) * up).to(hidden_states.dtype)
+
+
 class NPUSwigluWithLimit(BaseActivation):
     """Clip gate/up before SiLU, keeping the floating output dtype."""
 
@@ -142,13 +153,7 @@ class NPUSwigluWithLimit(BaseActivation):
         self.limit = float(limit)
 
     def _apply_activation(self, hidden_states: torch.Tensor):
-        fused = try_npu_clipped_swiglu(hidden_states, self.limit)
-        if fused is not None:
-            return fused, None
-        gate, up = hidden_states.float().chunk(2, dim=-1)
-        gate = gate.clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
-        return (F.silu(gate) * up).to(hidden_states.dtype), None
+        return npu_clipped_swiglu(hidden_states, self.limit), None
 
 
 def _clipped_swiglu_quant(
