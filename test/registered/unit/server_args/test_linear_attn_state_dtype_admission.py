@@ -144,7 +144,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             ("kimi kda", KimiLinearConfig(), None),
             (
                 "bailing kda",
-                BailingHybridConfig(short_conv_kernel_size=4),
+                BailingHybridConfig(short_conv_kernel_size=4, layer_group_size=4),
                 None,
             ),
             ("gdn", Qwen3NextConfig(), "flashinfer"),
@@ -164,7 +164,10 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         """ReplaySSM decodes on Triton or Helion; a bf16 state keeps it accepted."""
         for name, hf_config in (
             ("gdn", Qwen3NextConfig()),
-            ("kda", BailingHybridConfig(short_conv_kernel_size=4)),
+            (
+                "kda",
+                BailingHybridConfig(short_conv_kernel_size=4, layer_group_size=4),
+            ),
         ):
             for source in ({"mamba_ssm_dtype": "bfloat16"}, {"env_dtype": "bfloat16"}):
                 with self.subTest(model=name, source=source):

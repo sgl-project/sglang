@@ -110,6 +110,9 @@ The maintained tests define the supported first-version scope:
   paged decode and device, host, and storage cache hits;
 - [`test/test_simulation_sglang_serving.py`](test/test_simulation_sglang_serving.py):
   BLOCKING HTTP serving with Replay for independent DP and multi-node attention DP;
+- [`test/test_simulation_pp.py`](test/test_simulation_pp.py):
+  pipeline parallelism (`--pp-size`) with intra-stage TP/EP folding, per-stage
+  predictors, and BLOCKING / OFFLINE serving;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
   request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
@@ -233,6 +236,64 @@ on both hosts. Add `--node-rank 0` on the first and `--node-rank 1` on the secon
 Use `--host 0.0.0.0 --port 30000` to make the HTTP endpoint accessible and point
 the serving benchmark at `http://<node-0-ip>:30000`. Workers use system wall
 time for shared forward deadlines and assume each host already runs NTP.
+
+### Pipeline parallelism (`--pp-size > 1`)
+
+Pipeline parallelism (`--pp-size > 1`) is supported in both `BLOCKING` and
+`OFFLINE` modes, including intra-stage TP/EP folding (e.g.
+`--pp-size 2 --tp-size 4 --ep-size 4` runs two native PP scheduler processes
+while budgeting weights and KV cache against the full TP/EP topology) and
+multi-node PP when `pp_size % nnodes == 0`. Non-last stages exchange
+lightweight causal timing metadata through native `PPProxyTensors` with zero
+activation tensor payloads.
+
+End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simulate on CPU):
+
+1. **Collect per-stage traces** on real GPUs with
+   [`sglang-simulator-collect`](src/sglang_simulator/tools/collect_baseline/README.md)
+   using the target `--pp-size` / `--tp-size` / `--ep-size` (single-node or
+   multi-node). Each stage writes `TP0-PP<rank>*.schedule_batch.jsonl` with
+   `pp_rank`, `pp_size`, and `prefill_count`.
+2. **Train per-stage predictors** with
+   [`sglang-simulator-train`](src/sglang_simulator/tools/train_ml_time_predictor/README.md):
+   ```bash
+   for rank in 0 1; do
+     sglang-simulator-train \
+       --data-root /path/to/baseline-pp2 \
+       --pp-rank "$rank" \
+       --forward-modes 1 2 3 \
+       --feature-schema v2 \
+       --loss l2 \
+       --out-dir "/path/to/predictor-pp${rank}"
+   done
+   ```
+   Configure `stage_database_paths` (or role-specific
+   `prefill_stage_database_paths` / `decode_stage_database_paths`) alongside
+   `pp_comm_ms` / `decode_pp_comm_ms` in `sim_config.json`. Alternatively, a
+   single `database_path` (or `aisimulate`) splits latency proportionally across
+   stages via native `get_pp_indices` / `SGLANG_PP_LAYER_PARTITION` or explicit
+   `stage_weights`.
+3. **Run PP simulation on a single CPU host** — even when simulating a
+   multi-node GPU PP deployment (e.g. 2 nodes × 8 GPUs with
+   `--pp-size 2 --tp-size 8`), omit `--nnodes` on the CPU simulator and supply
+   the cross-node inter-stage latency via `pp_comm_ms` / `decode_pp_comm_ms`:
+   ```bash
+   CUDA_VISIBLE_DEVICES="" SGLANG_USE_CPU_ENGINE=1 \
+   SGLANG_SIMULATOR_CONFIG_PATH=/path/to/sim_config.json \
+   SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING \
+   python3 -m sglang_simulator.simulation.sglang.launch_server \
+     --model-path /path/to/model \
+     --sim-config-path /path/to/sim_config.json \
+     --pp-size 2 --tp-size 4 --ep-size 4 \
+     --host 127.0.0.1 --port 30000 \
+     --max-total-tokens <from /server_info> \
+     --page-size <from /server_info> \
+     --kv-cache-dtype <from /server_info> \
+     --disable-overlap-schedule
+   ```
+   Use `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` with `SGLANG_SIMULATOR_OUTPUT_DIR`
+   and `benchmark/simulator/bench_serving.py --simulator-mode offline` to export
+   per-step `stage_latencies` and `pp_comm_latency` in `iteration.jsonl`.
 
 When comparing a CPU simulation with a CUDA deployment, copy the resolved
 KV dtype, page size and placement settings from the real server's
