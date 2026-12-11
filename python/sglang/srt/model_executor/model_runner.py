@@ -724,6 +724,11 @@ class ModelRunner:
             get_model_runner=lambda: self,
             weight_scope=self.weight_update_scope,
         )
+        # Collective over PP: every stage runs this constructor, so every stage
+        # agrees here, before any update can arrive. A draft runner under PP>1
+        # may exist on the last stage only (PP+spec), so it keeps its local verdict.
+        if not (self.is_draft_worker and get_parallel().pp_size > 1):
+            self.weight_updater.agree_gfx942_group32_fp8_rejection()
 
     def init_spec_aux_hidden_state(self):
         self.spec_aux_config: SpecAuxHiddenStateConfig = (
