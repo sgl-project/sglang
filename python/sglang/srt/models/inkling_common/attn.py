@@ -23,6 +23,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.kernels.comm import (
     get_ar_buffer,
@@ -519,6 +520,7 @@ class InklingAttention(nn.Module):
             sfv=sfv,
             page_size=getattr(pool, "page_size", 128),
             log_scaling_tau=log_scaling_tau,
+            inter_rows=self.k_sconv.verify_scratch_rows(forward_batch),
         )
         return q, k, v, do_store, q_descale
 
@@ -772,6 +774,12 @@ class InklingAttention(nn.Module):
             and self.head_dim == 128
             and (_prologue_verify or _prologue_decode or _prologue_extend)
             and envs.SGLANG_OPT_USE_INKLING_FUSED_ATTN_PROLOGUE.get()
+            # Verify window saves are 16-byte stores; the unfused convs write any
+            # layout.
+            and (
+                not _prologue_verify
+                or get_attn_backend().sconv_intermediate_windows_aligned(16)
+            )
         )
         # Fold tau into the prologue's q path (in-kernel, bit-exact vs the
         # external scale; lands BEFORE MXFP8 quantization there).
