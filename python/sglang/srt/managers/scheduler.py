@@ -7859,14 +7859,15 @@ class Scheduler(
         return ExpertDistributionReqOutput()
 
     def open_session(self, recv_req: OpenSessionReqInput):
-        if (
-            recv_req.streaming
-            and get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser"
+        if recv_req.streaming and get_exec().dllm.dllm_algorithm in (
+            "NemotronFastDiffuser",
+            "NemotronLinearSpec",
         ):
             logger.warning(
-                "NemotronFastDiffuser does not support streaming sessions. "
+                "%s does not support streaming sessions. "
                 "Open an ordinary session (streaming=false) or pass stream=true "
-                "without a session."
+                "without a session.",
+                get_exec().dllm.dllm_algorithm,
             )
             output = OpenSessionReqOutput(session_id=recv_req.session_id, success=False)
         else:

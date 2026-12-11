@@ -1169,12 +1169,13 @@ class TokenizerControlMixin:
     ):
         self.auto_create_handle_loop()
         if obj.streaming:
-            if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
-                from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
-                    NemotronFastDiffuser,
-                )
+            algorithm = get_exec().dllm.dllm_algorithm
+            if algorithm in ("NemotronFastDiffuser", "NemotronLinearSpec"):
+                from sglang.srt.dllm.algorithm import get_algorithm_cls
 
-                raise ValueError(NemotronFastDiffuser.STREAMING_SESSION_UNSUPPORTED_MSG)
+                raise ValueError(
+                    get_algorithm_cls(algorithm).STREAMING_SESSION_UNSUPPORTED_MSG
+                )
             if not get_serving().enable_streaming_session:
                 raise ValueError(
                     "Streaming sessions are disabled. "

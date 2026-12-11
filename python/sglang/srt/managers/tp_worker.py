@@ -25,6 +25,7 @@ from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.dllm.config import NEMOTRON_DIFFUSION_ALGORITHMS
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -335,12 +336,13 @@ class TpModelWorker(BaseTpWorker):
         self.model_runner_list: List[ModelRunner] = []
 
         self._init_model_config()
-        if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
-            from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
-                NemotronFastDiffuser,
-            )
+        algorithm = get_exec().dllm.dllm_algorithm
+        if algorithm in NEMOTRON_DIFFUSION_ALGORITHMS:
+            from sglang.srt.dllm.algorithm import get_algorithm_cls
 
-            NemotronFastDiffuser.validate_worker_device(self.server_args, self.gpu_id)
+            get_algorithm_cls(algorithm).validate_worker_device(
+                self.server_args, self.gpu_id
+            )
         self._init_model_runner()
 
         if is_multi_layer_eagle:

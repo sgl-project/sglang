@@ -13,7 +13,7 @@ def _nemotron_labs_diffusion_overrides(server_args: Any, hf_config: Any) -> dict
     # A supported default keeps dLLM validation from replacing split backends.
     platform = get_platform()
     if (
-        cfg.dllm_algorithm == "NemotronFastDiffuser"
+        cfg.dllm_algorithm in ("NemotronFastDiffuser", "NemotronLinearSpec")
         and cfg.attention_backend is None
         and (platform.is_cuda or (cfg.use_ray and cfg.device == "cuda"))
         and not platform.is_hip

@@ -776,6 +776,7 @@ class TboForwardBatchPreparer:
             "is_prefill_only",
             "contains_last_prefill_chunk",
             "spec_algorithm",
+            "dllm_is_causal",
             "capture_hidden_mode",
             "defer_logits_to_eager",  # forward-level flag, inherited by both child batches
             "full_prefill_cuda_graph_capture",  # forward-level flag, inherited by both child batches

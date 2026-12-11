@@ -13,6 +13,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import NemotronFastDiffuser
+from sglang.srt.dllm.algorithm.nemotron_linear_spec import NemotronLinearSpec
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -68,6 +69,39 @@ def _measure_visible_output_ids_peak_bytes(num_tokens: int = 8192) -> tuple[int,
 
 
 class TestNemotronFastDiffuser(CustomTestCase):
+    def test_inherited_errors_name_the_selected_algorithm(self):
+        """Invalid options must name the selected algorithm, not its base class."""
+        with patch(
+            "sglang.srt.dllm.algorithm.nemotron_fast_diffuser.get_platform",
+            return_value=SimpleNamespace(is_cuda=True, is_hip=False, is_sail=False),
+        ):
+            for algorithm in (NemotronFastDiffuser, NemotronLinearSpec):
+                with self.subTest(algorithm=algorithm.__name__):
+                    args = self._launch_args()
+                    args._model_config = SimpleNamespace(quantization=None)
+                    algorithm.configure_server_args(args)
+                    args.enable_lora = True
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"^{algorithm.__name__} does not support LoRA or quantized weights$",
+                    ):
+                        algorithm.configure_server_args(args)
+
+                    config = DllmConfig(
+                        algorithm=algorithm.__name__,
+                        algorithm_config={},
+                        block_size=4,
+                        mask_id=0,
+                        max_running_requests=1,
+                        first_done_first_out_mode=True,
+                    )
+                    algorithm(config)
+                    config.algorithm_config = {"unknown_option": True}
+                    with self.assertRaisesRegex(
+                        ValueError, f"^Unknown {algorithm.__name__} options:"
+                    ):
+                        algorithm(config)
+
     def _launch_args(self, **overrides):
         return SimpleNamespace(
             **{
@@ -1648,6 +1682,106 @@ class TestNemotronFastDiffuser(CustomTestCase):
         final = algorithm.run(runner, remaining, states[1:])
         self.assertEqual(final[2], [4])
         self.assertEqual(remaining.input_ids.tolist(), [0, 1, 2, 0])
+
+
+class TestNemotronLinearSpec(CustomTestCase):
+    def test_beam_shared_context_preserves_flashinfer_graph_variants(self):
+        """Self-speculation needs both attention modes when beam sharing is enabled."""
+        from sglang.srt.beam_search.shared_context_backend import (
+            BeamSharedContextFlashInferAttnBackend,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.attention_registry import (
+            create_flashinfer_backend,
+        )
+        from sglang.srt.layers.attention.nemotron_linear_spec_backend import (
+            NemotronLinearSpecFlashInferBackend,
+        )
+
+        runner = SimpleNamespace(
+            use_mla_backend=False,
+            init_new_workspace=False,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["NemotronLabsDiffusionModel"]),
+            ),
+        )
+        with (
+            get_context().override_server_args(dllm_algorithm="NemotronLinearSpec"),
+            envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+            patch.object(
+                NemotronLinearSpecFlashInferBackend, "__init__", return_value=None
+            ),
+            patch.object(
+                BeamSharedContextFlashInferAttnBackend, "__init__", return_value=None
+            ),
+        ):
+            backend = create_flashinfer_backend(runner)
+            self.assertIsInstance(backend, NemotronLinearSpecFlashInferBackend)
+
+    def test_verification_commits_only_matching_prefix_and_carries_correction(self):
+        algorithm = NemotronLinearSpec(
+            DllmConfig(
+                algorithm="NemotronLinearSpec",
+                algorithm_config={},
+                block_size=4,
+                mask_id=0,
+                max_running_requests=3,
+                first_done_first_out_mode=True,
+                requires_separate_context_encoding=True,
+                retains_causal_prefix=True,
+            )
+        )
+        embedding = torch.nn.Embedding(8, 2)
+        context_tokens = torch.tensor([4, 5, 6])
+        draft_tokens = torch.tensor([[7, 1, 2, 3]] * 3)
+        verify_tokens = torch.tensor([[6, 2, 3, 7], [1, 6, 3, 7], [1, 2, 3, 7]])
+        phases = []
+
+        def logits(tokens):
+            return torch.nn.functional.one_hot(tokens, num_classes=8).float() * 20
+
+        def forward(batch, pp_proxy_tensors=None):
+            if not batch.forward_mode.is_dllm_extend():
+                output = LogitsProcessorOutput(next_token_logits=logits(context_tokens))
+            else:
+                phases.append(batch.dllm_is_causal)
+                torch.testing.assert_close(
+                    batch.input_embeds, embedding(batch.input_ids)
+                )
+                if batch.dllm_is_causal:
+                    self.assertEqual(
+                        batch.input_ids.view(3, 4).tolist(),
+                        [[4, 1, 2, 3], [5, 1, 2, 3], [6, 1, 2, 3]],
+                    )
+                    tokens = verify_tokens
+                else:
+                    self.assertEqual(
+                        batch.input_ids.view(3, 4).tolist(),
+                        [[4, 0, 0, 0], [5, 0, 0, 0], [6, 0, 0, 0]],
+                    )
+                    tokens = draft_tokens
+                output = LogitsProcessorOutput(
+                    next_token_logits=None, full_logits=logits(tokens).flatten(0, 1)
+                )
+            return SimpleNamespace(logits_output=output, can_run_graph=False)
+
+        runner = SimpleNamespace(
+            forward=forward,
+            model=SimpleNamespace(get_input_embeddings=lambda: embedding),
+        )
+        context = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        states = algorithm.run(runner, context)[3]
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DLLM_EXTEND,
+            input_ids=torch.zeros(12, dtype=torch.int64),
+            batch_size=3,
+            dllm_is_causal=False,
+        )
+        result = algorithm.run(runner, batch, states)
+        self.assertEqual(phases, [False, True])
+        self.assertEqual(result[2], [1, 2, 4])
+        self.assertEqual([state["seed"].item() for state in result[3]], [6, 6, 7])
+        self.assertFalse(batch.dllm_is_causal)
 
 
 if __name__ == "__main__":
