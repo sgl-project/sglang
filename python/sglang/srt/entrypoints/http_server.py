@@ -22,7 +22,6 @@ import base64
 import copy
 import dataclasses
 import errno
-import fcntl
 import inspect
 import io
 import ipaddress
@@ -38,9 +37,10 @@ import traceback
 import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from http import HTTPStatus
+from pathlib import Path
 from typing import (
     Annotated,
     Any,
@@ -268,6 +268,7 @@ class _GlobalState:
     tokenizer_manager: Union[TokenizerManager, MultiTokenizerRouter]
     template_manager: TemplateManager
     scheduler_info: Dict
+    vlm_warmup_dir: Optional[str] = None
 
 
 _global_state: Optional[_GlobalState] = None
@@ -331,6 +332,7 @@ async def init_multi_tokenizer() -> ServerArgs:
         _GlobalState(
             tokenizer_manager=tokenizer_manager,
             template_manager=template_manager,
+            vlm_warmup_dir=scheduler_info.pop("vlm_warmup_dir", None),
             scheduler_info=scheduler_info,
         )
     )
@@ -2687,23 +2689,41 @@ def _vlm_warmup_dp_ranks() -> List[Optional[int]]:
     return [None]
 
 
-def _claims_vlm_coverage_warmup() -> bool:
-    """Whether this tokenizer worker sends the coverage warmup: the first worker of
-    the server to take the lock does."""
-    if get_serving().tokenizer_worker_num == 1:
-        return True
-    lock_path = os.path.join(
-        tempfile.gettempdir(),
-        f"sglang-vlm-warmup-{get_serving().port}-{get_main_process_id()}.lock",
-    )
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+@contextmanager
+def _vlm_coverage_turn(timeout: float):
+    """Run optional coverage once, between mandatory warmup and readiness."""
+    workers = get_serving().tokenizer_worker_num
+    if workers == 1:
+        yield True
+        return
+
+    directory = Path(_global_state.vlm_warmup_dir)
+    done = directory / "done"
+    deadline = time.monotonic() + timeout
+    # Arriving here means this worker's mandatory request has succeeded.
+    (directory / f"ready-{uuid.uuid4().hex}").touch()
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(lock_fd)
-        return False
-    # lock_fd stays open: a worker that warms up later must not claim it again.
-    return True
+        (directory / "claimed").touch(exist_ok=False)
+    except FileExistsError:
+        # Budget for both the remaining mandatory requests and the coverage
+        # request. A crashed sender must not block startup indefinitely.
+        while not done.exists():
+            if time.monotonic() >= deadline + timeout:
+                raise TimeoutError("Waiting for VLM coverage warmup to finish")
+            time.sleep(0.05)
+        yield False
+        return
+
+    try:
+        # A coverage request could otherwise fill a worker's last queue slot.
+        while len(list(directory.glob("ready-*"))) < workers:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Waiting for mandatory VLM warmups")
+            time.sleep(0.05)
+        yield True
+    finally:
+        # Coverage is best effort. Release peers even on an HTTP error.
+        done.touch()
 
 
 def _post_vlm_coverage_warmup(
@@ -2759,37 +2779,38 @@ def _send_vlm_coverage_warmup(
         dp_ranks = [None] if pd_prefill else _vlm_warmup_dp_ranks()
         if image_count == 1 and dp_ranks == [None]:
             return
-        if not _claims_vlm_coverage_warmup():
-            return
-        vlm_warmup = _vlm_warmup_generate_request(
-            model_info,
-            max_new_tokens=1,
-            image_urls=_vlm_coverage_warmup_image_urls(model_info, image_count),
-        )
-        if pd_prefill:
-            status_codes = asyncio.run(
-                _send_disaggregation_warmup_requests(
-                    url=url,
-                    headers=headers,
-                    ssl_verify=ssl_verify,
-                    timeout=timeout,
-                    vlm_warmup=vlm_warmup,
+        with _vlm_coverage_turn(timeout) as send:
+            if not send:
+                return
+            vlm_warmup = _vlm_warmup_generate_request(
+                model_info,
+                max_new_tokens=1,
+                image_urls=_vlm_coverage_warmup_image_urls(model_info, image_count),
+            )
+            if pd_prefill:
+                status_codes = asyncio.run(
+                    _send_disaggregation_warmup_requests(
+                        url=url,
+                        headers=headers,
+                        ssl_verify=ssl_verify,
+                        timeout=timeout,
+                        vlm_warmup=vlm_warmup,
+                    )
                 )
-            )
-            failures = [
-                f"DP rank {dp_rank}: HTTP {code}"
-                for dp_rank, code in enumerate(status_codes)
-                if code != 200
-            ]
-        else:
-            failures = _post_vlm_coverage_warmup(
-                url=url + "/generate",
-                json_data=vlm_warmup,
-                dp_ranks=dp_ranks,
-                headers=headers,
-                timeout=timeout,
-                verify=ssl_verify,
-            )
+                failures = [
+                    f"DP rank {dp_rank}: HTTP {code}"
+                    for dp_rank, code in enumerate(status_codes)
+                    if code != 200
+                ]
+            else:
+                failures = _post_vlm_coverage_warmup(
+                    url=url + "/generate",
+                    json_data=vlm_warmup,
+                    dp_ranks=dp_ranks,
+                    headers=headers,
+                    timeout=timeout,
+                    verify=ssl_verify,
+                )
     except Exception as e:
         failures = [repr(e)]
     if failures:
@@ -3513,12 +3534,16 @@ def _setup_and_run_http_server(
         # If it is multi-tokenizer mode, we need to write the arguments to shared memory
         # for other worker processes to read.
         app.is_single_tokenizer_mode = False
+        # These workers are spawned independently. Give only this server's
+        # workers a shared place to coordinate startup, including on port reuse.
+        warmup_dir = tempfile.TemporaryDirectory(prefix="sglang-vlm-warmup-")
         multi_tokenizer_args_shm = write_data_for_multi_tokenizer(
             port_args,
             server_args,
             {
                 **scheduler_infos[0],
                 "startup_time": tokenizer_manager.startup_time,
+                "vlm_warmup_dir": warmup_dir.name,
             },
         )
 
@@ -3704,6 +3729,7 @@ def _setup_and_run_http_server(
             )
     finally:
         if get_serving().tokenizer_worker_num > 1:
+            warmup_dir.cleanup()
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
             unlink_pushed_counts(port_args.instance_id)

@@ -5,6 +5,9 @@ import io
 import logging
 import re
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -233,17 +236,67 @@ def test_the_coverage_warmup_reaches_only_the_ranks_the_one_image_warmup_missed(
     assert sorted(posted, key=str) == expected
 
 
-def test_one_tokenizer_worker_sends_the_coverage_warmup(tmp_path):
-    """Each tokenizer worker runs the warmup; a coverage warmup from every one of
-    them could overflow a small request queue."""
-    serving = SimpleNamespace(tokenizer_worker_num=2, port=30000)
+@pytest.mark.parametrize("fail_coverage", [False, True])
+def test_coverage_waits_for_all_workers_and_releases_peers(tmp_path, fail_coverage):
+    started = threading.Event()
+    release = threading.Event()
+
+    def worker():
+        with http_server._vlm_coverage_turn(timeout=5) as send:
+            if send:
+                started.set()
+                assert release.wait(5)
+                if fail_coverage:
+                    raise RuntimeError("coverage failed")
+            return send
+
     with (
-        patch.object(http_server, "get_serving", return_value=serving),
-        patch.object(http_server, "get_main_process_id", return_value=123),
-        patch.object(http_server.tempfile, "gettempdir", return_value=str(tmp_path)),
+        patch.object(
+            http_server,
+            "get_serving",
+            return_value=SimpleNamespace(tokenizer_worker_num=2),
+        ),
+        patch.object(
+            http_server, "_global_state", SimpleNamespace(vlm_warmup_dir=str(tmp_path))
+        ),
+        ThreadPoolExecutor(max_workers=2) as pool,
     ):
-        assert http_server._claims_vlm_coverage_warmup()
-        assert not http_server._claims_vlm_coverage_warmup()
+        first = pool.submit(worker)
+        try:
+            deadline = time.monotonic() + 5
+            while not (tmp_path / "claimed").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert not started.is_set()
+            second = pool.submit(worker)
+            assert started.wait(5)
+            assert not second.done()
+        finally:
+            release.set()
+        if fail_coverage:
+            with pytest.raises(RuntimeError, match="coverage failed"):
+                first.result(timeout=5)
+        else:
+            assert first.result(timeout=5)
+        assert not second.result(timeout=5)
+
+
+def test_missing_worker_skips_coverage_even_for_late_arrivals(tmp_path):
+    with (
+        patch.object(
+            http_server,
+            "get_serving",
+            return_value=SimpleNamespace(tokenizer_worker_num=2),
+        ),
+        patch.object(
+            http_server, "_global_state", SimpleNamespace(vlm_warmup_dir=str(tmp_path))
+        ),
+    ):
+        with pytest.raises(TimeoutError, match="mandatory"):
+            with http_server._vlm_coverage_turn(timeout=0):
+                pytest.fail("coverage ran before mandatory warmup")
+        with http_server._vlm_coverage_turn(timeout=0) as send:
+            assert not send
 
 
 def test_every_data_parallel_encoder_model_sets_use_data_parallel():
