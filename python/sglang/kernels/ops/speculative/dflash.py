@@ -471,6 +471,97 @@ def _selector_walk_kernel(
         previous = index
 
 
+@triton.jit
+def _score_edges_kernel(
+    pred_table_ptr,
+    succ_table_ptr,
+    candidate_ptr,
+    unary_ptr,
+    hidden_ptr,
+    anchor_ptr,
+    out_ptr,
+    slots: tl.constexpr,
+    top_k: tl.constexpr,
+    rank: tl.constexpr,
+):
+    # One program per (request, slot): score[p, c] = unary[c] + <A[pred[p]] * h, B[cand[c]]>, with pred the anchor
+    # token at slot 0 and the previous slot's candidates after it.
+    b = tl.program_id(0)
+    e = tl.program_id(1)
+    row = b * slots + e
+    k = tl.arange(0, top_k)
+    r = tl.arange(0, rank)
+    if e == 0:
+        pred = tl.load(anchor_ptr + b + k * 0)
+    else:
+        pred = tl.load(candidate_ptr + (row - 1) * top_k + k)
+    a = tl.load(pred_table_ptr + pred.to(tl.int64)[:, None] * rank + r[None, :])
+    h = tl.load(hidden_ptr + row * rank + r)
+    # The reference's rounding points: the product in the tables' dtype, then an FP32-accumulated contraction
+    # rounded back to it, then the add in the unary logits' dtype.
+    weighted = (a.to(tl.float32) * h.to(tl.float32)[None, :]).to(a.dtype)
+    cand = tl.load(candidate_ptr + row * top_k + k)
+    keys = tl.load(succ_table_ptr + cand.to(tl.int64)[:, None] * rank + r[None, :])
+    edge = tl.dot(weighted, tl.trans(keys)).to(a.dtype)
+    unary = tl.load(unary_ptr + row * top_k + k)
+    score = edge.to(unary.dtype) + unary[None, :]
+    tl.store(
+        out_ptr + row * top_k * top_k + k[:, None] * top_k + k[None, :],
+        score.to(out_ptr.dtype.element_ty),
+    )
+
+
+def score_edges_triton_applies(predecessor_table, candidate_ids, hidden, top_k) -> bool:
+    rank = predecessor_table.shape[1]
+    return (
+        hidden.is_cuda
+        and candidate_ids.dim() == 3
+        and candidate_ids.shape[2] == top_k
+        and top_k >= 16
+        and top_k & (top_k - 1) == 0
+        and rank >= 16
+        and rank & (rank - 1) == 0
+        and predecessor_table.is_contiguous()
+        and hidden.shape == (*candidate_ids.shape[:2], rank)
+    )
+
+
+def score_edges_triton(
+    *,
+    predecessor_table,
+    successor_table,
+    candidate_ids,
+    unary_logits,
+    hidden,
+    anchor_token_ids,
+    top_k,
+):
+    """``models.dflash._score_edges`` in one launch, bitwise equal to its eager form: score[b, e, p, c] =
+    unary[b, e, c] + <predecessor_table[pred[b, e, p]] * hidden[b, e], successor_table[candidate_ids[b, e, c]]>."""
+    batch, slots, _ = candidate_ids.shape
+    rank = predecessor_table.shape[1]
+    out_dtype = torch.promote_types(unary_logits.dtype, hidden.dtype)
+    out = torch.empty(
+        (batch, slots, top_k, top_k), dtype=out_dtype, device=hidden.device
+    )
+    if batch == 0:
+        return out
+    _score_edges_kernel[(batch, slots)](
+        predecessor_table,
+        successor_table.contiguous(),
+        candidate_ids.contiguous(),
+        unary_logits.contiguous(),
+        hidden.contiguous(),
+        anchor_token_ids.contiguous(),
+        out,
+        slots=slots,
+        top_k=top_k,
+        rank=rank,
+        num_warps=4,
+    )
+    return out
+
+
 def selector_walk_triton(
     *,
     candidate_ids,

@@ -17,6 +17,8 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
+    score_edges_triton,
+    score_edges_triton_applies,
     selector_walk_triton,
 )
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
@@ -2100,6 +2102,19 @@ class CandidateSelector(nn.Module):
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
+        if score_edges_triton_applies(
+            self.predecessor_codebook, candidate_ids, hidden, self.top_k
+        ):
+            # One launch instead of three Inductor kernels and a batched GEMM; bitwise equal.
+            return score_edges_triton(
+                predecessor_table=self.predecessor_codebook,
+                successor_table=self.successor_codebook,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                hidden=hidden,
+                anchor_token_ids=anchor_token_ids,
+                top_k=self.top_k,
+            )
         return _score_edges(
             predecessor_table=self.predecessor_codebook,
             successor_table=self.successor_codebook,
