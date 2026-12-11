@@ -36,6 +36,7 @@ from sglang.srt.models.minimax_m3 import (
     MiniMaxM3Model,
     MiniMaxM3SparseForCausalLM,
     build_minimax_fused_qkv_index,
+    collect_routed_experts_weights,
     get_spec_layer_idx_from_weight_name,
 )
 from sglang.srt.models.minimax_vl_common import (
@@ -334,6 +335,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 aux_hidden_states,
             )
         return hidden_states
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        # Looked up per layer on access: a post-load pass may replace a parameter's storage.
+        return collect_routed_experts_weights(self.model)
 
     @property
     def start_layer(self):

@@ -17,6 +17,7 @@
 
 import dataclasses
 import logging
+from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
@@ -71,6 +72,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
+    filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_num_fused_shared_experts,
@@ -562,6 +564,18 @@ class MiniMaxM3MoE(nn.Module):
             return self.forward_deepep(hidden_states, forward_batch)
         else:
             return self.forward_normal(hidden_states)
+
+    def get_moe_weights(self):
+        """Per-slot expert tensors EPLB moves when it rebalances this layer."""
+        # Fused shared-expert slots follow each rank's routed slots and stay put.
+        num_routed = self.experts.num_local_experts - self.num_fused_shared_experts
+        return [
+            x.data[:num_routed]
+            for _, x in self.experts.named_parameters()
+            if filter_moe_weight_param_global_expert(
+                "", x, self.experts.num_local_experts
+            )
+        ]
 
     def forward_mega_moe(
         self,
@@ -2289,6 +2303,37 @@ class MiniMaxM3Model(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+class _RoutedExpertsWeights(Mapping):
+    """Per sparse layer, the expert tensors EPLB moves on a rebalance.
+
+    Each layer's tensors are collected when looked up, so a chunk sees the
+    current storage and builds views only for the layers it moves."""
+
+    def __init__(self, model: "MiniMaxM3Model"):
+        self._layers = model.layers
+        self._layer_ids = [
+            layer_id
+            for layer_id in range(model.start_layer, model.end_layer)
+            if isinstance(model.layers[layer_id].mlp, MiniMaxM3MoE)
+        ]
+
+    def __getitem__(self, layer_id: int):
+        if layer_id not in self._layer_ids:
+            raise KeyError(layer_id)
+        return self._layers[layer_id].mlp.get_moe_weights()
+
+    def __iter__(self):
+        return iter(self._layer_ids)
+
+    def __len__(self) -> int:
+        return len(self._layer_ids)
+
+
+def collect_routed_experts_weights(model: "MiniMaxM3Model") -> Mapping:
+    """Per sparse layer, the expert tensors EPLB moves on a rebalance."""
+    return _RoutedExpertsWeights(model)
+
+
 class MiniMaxM3SparseForCausalLM(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
@@ -2334,6 +2379,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             self.lm_head = PPMissingLayer()
 
         self.capture_aux_hidden_states = False
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        # Looked up per layer on access: a post-load pass may replace a parameter's storage.
+        return collect_routed_experts_weights(self.model)
 
     def get_input_embeddings(self):
         return self.model.get_input_embeddings()
