@@ -528,69 +528,70 @@ jobs:
 #      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 #      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
 #      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
-  nightly-poc-multi-node-tests:
-    name: multi-node-poc
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,')) }}
-    needs: [set-image-config]
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        test_config:
-          - name: cp_vs_nocp_ttft
-            prefill_size: 2
-            decode_size: 2
-            router_size: 1
-            test_case: test/registered/npu/basic_function/cp/test_npu_cp_vs_nocp_ttft.py
-            test_type: 'perf'
-            prefill_decode_deployment: 'separation'
-    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
-    with:
-      ref: ${{ inputs.ref || '' }}
-      runner: linux-amd64-cpu-4
-      test_type: ${{ matrix.test_config.test_type || 'perf' }}
-      test_config_name: ${{ matrix.test_config.name }}
-      prefill_size: ${{ matrix.test_config.prefill_size }}
-      decode_size: ${{ matrix.test_config.decode_size }}
-      router_size: ${{ matrix.test_config.router_size }}
-      test_case: ${{ matrix.test_config.test_case }}
-      image: ${{ needs.set-image-config.outputs.image_a3 }}
-      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
-      transformers_version: ''
-      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
-      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
-      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
-#  nightly-poc-multi-node-mix-tests:
-#    name: multi-node-mix-poc
-#    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-mix-tests,')) }}
+#  nightly-poc-multi-node-tests:
+#    name: multi-node-poc
+#    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,')) }}
 #    needs: [set-image-config]
 #    strategy:
 #      fail-fast: false
 #      max-parallel: 1
 #      matrix:
 #        test_config:
-#          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline
-#            node_size: 4
-#            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline.py
+#          - name: cp_vs_nocp_ttft
+#            prefill_size: 2
+#            decode_size: 2
+#            router_size: 1
+#            test_case: test/registered/npu/basic_function/cp/test_npu_cp_vs_nocp_ttft.py
 #            test_type: 'perf'
-#          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking
-#            node_size: 4
-#            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking.py
-#            test_type: 'perf'
+#            prefill_decode_deployment: 'separation'
 #    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
 #    with:
 #      ref: ${{ inputs.ref || '' }}
 #      runner: linux-amd64-cpu-4
 #      test_type: ${{ matrix.test_config.test_type || 'perf' }}
 #      test_config_name: ${{ matrix.test_config.name }}
-#      node_size: ${{ matrix.test_config.node_size }}
+#      prefill_size: ${{ matrix.test_config.prefill_size }}
+#      decode_size: ${{ matrix.test_config.decode_size }}
+#      router_size: ${{ matrix.test_config.router_size }}
 #      test_case: ${{ matrix.test_config.test_case }}
 #      image: ${{ needs.set-image-config.outputs.image_a3 }}
-#      prefill_decode_deployment: 'mix'
+#      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
 #      transformers_version: ''
 #      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 #      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
+#      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+
+  nightly-poc-multi-node-mix-tests:
+    name: multi-node-mix-poc
+    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-mix-tests,')) }}
+    needs: [set-image-config]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        test_config:
+          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_baseline.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill_pp_dynamic_chunking.py
+            test_type: 'perf'
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      runner: linux-amd64-cpu-4
+      test_type: ${{ matrix.test_config.test_type || 'perf' }}
+      test_config_name: ${{ matrix.test_config.name }}
+      node_size: ${{ matrix.test_config.node_size }}
+      test_case: ${{ matrix.test_config.test_case }}
+      image: ${{ needs.set-image-config.outputs.image_a3 }}
+      prefill_decode_deployment: 'mix'
+      transformers_version: ''
+      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
+      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
 
 #  check-all-jobs:
 #    if: ${{ !cancelled() }}
