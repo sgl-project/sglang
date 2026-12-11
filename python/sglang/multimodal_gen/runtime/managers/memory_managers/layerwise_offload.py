@@ -1132,6 +1132,10 @@ class LayerwiseOffloadManager:
         # the page cache decides what stays resident. Used when the copies would
         # not fit; see _plan_layer_hosting.
         self._mapped_cpu_weights: Dict[int, Dict[str, torch.Tensor]] = {}
+        # layer_idx -> names of those whose tensor an update allocated here; the
+        # others are a file mapping, which may be read-only, or a caller's
+        # tensor, and are replaced rather than written
+        self._owned_mapped_weights: Dict[int, Set[str]] = {}
         self._mapped_bytes = 0
         # mps keeps the original CPU tensor for each layer instead of building a
         # second flattened host copy
@@ -1506,6 +1510,7 @@ class LayerwiseOffloadManager:
             self._consolidated_cpu_weights[layer_idx] = {}
             self._strided_cpu_weights[layer_idx] = {}
             self._mapped_cpu_weights[layer_idx] = {}
+            self._owned_mapped_weights[layer_idx] = set()
             self._weight_metadata[layer_idx] = {}
 
             hosting = layer_hosting.get(layer_idx, "pinned")
@@ -2442,6 +2447,7 @@ class LayerwiseOffloadManager:
         self._consolidated_cpu_weights.clear()
         self._strided_cpu_weights.clear()
         self._mapped_cpu_weights.clear()
+        self._owned_mapped_weights.clear()
         self._mps_cpu_weights.clear()
         self._weight_metadata.clear()
         self._prefetch_events.clear()
@@ -2589,25 +2595,22 @@ class LayerwiseOffloadManager:
             if not src.is_contiguous():
                 src = src.contiguous()
             if meta.get("mapped", False):
-                # mmap is read-only; own a new CPU buffer and reuse it later.
                 existing = self._mapped_cpu_weights[layer_idx].get(name)
-                owned = (
-                    existing is not None
-                    and existing.device.type == "cpu"
-                    and tuple(existing.shape) == tuple(meta["shape"])
-                    and existing.dtype == dtype
-                    and not self._mapped_regions.holds(existing)
-                )
-                if src.device.type == "cpu":
-                    host_weight = existing if owned else src
-                    if owned:
-                        existing.copy_(src)
-                elif owned:
+                owned = self._owned_mapped_weights.setdefault(layer_idx, set())
+                if name in owned and src.data_ptr() == existing.data_ptr():
+                    # the caller wrote this manager's own buffer in place
+                    host_weight = existing
+                elif src.device.type == "cpu":
+                    # kept as it is, as at load: a new checkpoint stays mapped
+                    host_weight = src
+                    owned.discard(name)
+                elif name in owned:
                     host_weight = existing
                     self._issue_host_copy(host_weight, src)
                 else:
                     host_weight = torch.empty(meta["shape"], dtype=dtype)
                     self._issue_host_copy(host_weight, src)
+                    owned.add(name)
                 self._mapped_cpu_weights[layer_idx][name] = host_weight
                 self._mapped_store_dirty = True
                 self._courier_inflight.discard(layer_idx)
@@ -2651,6 +2654,18 @@ class LayerwiseOffloadManager:
             return False
         meta_layer = self._weight_metadata.get(layer_idx)
         return bool(meta_layer and name in meta_layer)
+
+    def cpu_weight_is_writable(self, name: str) -> bool:
+        """True if ``name``'s CPU tensor is a buffer of this manager's own, which
+        an update may write in place and then pass to ``update_cpu_weights``.
+        A weight kept as a file mapping may be read-only, and the MPS store
+        keeps the tensors it is given, so an update replaces those instead."""
+        if self._synchronous_mps or not self.has_cpu_weight(name):
+            return False
+        layer_idx = self._match_layer_idx(name)
+        if not self._weight_metadata[layer_idx][name].get("mapped", False):
+            return True
+        return name in self._owned_mapped_weights.get(layer_idx, ())
 
     def iter_cpu_weights(self):
         """Yield (name, tensor) pairs from consolidated CPU buffers.
