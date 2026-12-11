@@ -30,6 +30,7 @@ def test_eagle_mm_embeddings_survive_in_place_target_updates(algorithm):
     forward_batch = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         contains_mm_inputs=lambda: True,
+        rids=["draft-mm"],
         mm_inputs=[SimpleNamespace()],
         extend_prefix_lens_cpu=[0],
         extend_seq_lens_cpu=[4],

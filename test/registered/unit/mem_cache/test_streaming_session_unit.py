@@ -88,6 +88,7 @@ class _FakeReq:
     def __init__(
         self, session_id: str, req_pool_idx: int, committed: int, allocated: int
     ):
+        self.rid = f"{session_id}-{req_pool_idx}"
         self.session = SimpleNamespace(
             session_id=session_id,
             streaming=True,
