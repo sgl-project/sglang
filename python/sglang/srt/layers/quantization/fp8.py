@@ -126,6 +126,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
+    get_cuda_version,
     get_device_capability,
     is_cpu,
     is_cuda,
@@ -1855,6 +1856,24 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and self.block_quant
             and not self.is_fp4_expert
         )
+        # Dense FP8 and the FP4 Humming W4A16 runner keep working on pre-Ada
+        # GPUs. Every other FP8 MoE runner quantizes the activations and reduces
+        # with an FP8 ``tl.dot`` that cannot be compiled without native FP8
+        # tensor cores, so it would only fail later, after weight loading and
+        # CUDA-graph capture. In particular, the LoRA and FP4 Marlin runners
+        # themselves require SM90+, so exempting them would only defer failure.
+        humming_w4a16 = self.is_fp4_expert and (
+            self._configured_runner_backend.is_humming()
+        )
+        if _is_cuda and not cutlass_fp8_supported() and not humming_w4a16:
+            major, minor = get_device_capability()
+            cuda_major, cuda_minor = get_cuda_version()
+            raise ValueError(
+                "FP8 MoE requires a GPU with native FP8 tensor cores "
+                "(SM89 with CUDA 12.4+, or SM90+ with CUDA 12.0+), but this "
+                f"device is SM{major}{minor} with CUDA {cuda_major}.{cuda_minor}. "
+                "Use a BF16 checkpoint, or a W4A16 / INT8 MoE checkpoint, instead."
+            )
         if self._configured_runner_backend.is_cutlass():
             assert cutlass_fp8_supported(), (
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"

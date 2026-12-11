@@ -31,6 +31,17 @@ NUM_EXPERTS = 8
 NUM_LOCAL_EXPERTS = 4
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _fp8_hardware_supported():
+    # Fp8MoEMethod rejects devices without native FP8 tensor cores. These tests
+    # only cover dispatcher policies, so advertise support whatever the suite
+    # happens to run on.
+    from sglang.srt.layers.quantization import fp8 as fp8_module
+
+    with patch.object(fp8_module, "cutlass_fp8_supported", return_value=True):
+        yield
+
+
 @pytest.fixture
 def ep2_rank0(monkeypatch):
     monkeypatch.setattr(standard, "get_device", lambda: "cpu")

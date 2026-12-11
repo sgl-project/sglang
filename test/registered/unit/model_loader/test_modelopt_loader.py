@@ -399,6 +399,17 @@ class TestModelOptFp4LoaderSelection(CustomTestCase):
 
 
 class TestModelOptMixedPrecisionConfig(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # Mixed-precision dispatch tests construct Fp8MoEMethod without testing
+        # its device guard; keep them independent of the local CUDA capability.
+        self.enterContext(
+            patch(
+                "sglang.srt.layers.quantization.fp8.cutlass_fp8_supported",
+                return_value=True,
+            )
+        )
+
     def test_decision_fused_projections_keep_checkpoint_quantization(self):
         """Split checkpoint layers must not create BF16 fused runtime weights."""
         layers = {}

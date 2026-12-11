@@ -107,6 +107,14 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
         init_single_process_dist(master_port=29634)
         torch.set_default_device("cuda")
 
+    def setUp(self):
+        super().setUp()
+        # Construction must remain testable on pre-Ada CUDA, but the Triton
+        # forward cases below still require real native FP8 tensor cores.
+        self.enterContext(
+            patch.object(fp8_module, "cutlass_fp8_supported", return_value=True)
+        )
+
     @contextmanager
     def _runtime(self, backend, tp_size, tp_rank):
         with (
@@ -185,6 +193,10 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
         self.assertLess(tp2_err, 1.02 * tp1_err)
         return method
 
+    @unittest.skipUnless(
+        fp8_module.cutlass_fp8_supported(),
+        "Triton FP8 MoE forward needs native FP8 tensor cores",
+    )
     def test_triton(self):
         # TP splits w13 along N and w2 along K; only those are refined.
         method = self._assert_ranks_match_tp1(
@@ -197,6 +209,10 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
         with self.assertRaises(NotImplementedError):
             select_comparable_weight(method)
 
+    @unittest.skipUnless(
+        fp8_module.cutlass_fp8_supported(),
+        "Triton FP8 MoE forward needs native FP8 tensor cores",
+    )
     def test_triton_down_tma(self):
         # A tuned down config with USE_TMA pre-quantizes the down activation;
         # its groups must follow w2's refined K block.
