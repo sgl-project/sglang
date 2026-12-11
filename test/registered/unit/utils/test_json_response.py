@@ -1,7 +1,7 @@
 import unittest
 
 import numpy as np
-import orjson
+from sglang import json_codec as orjson
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 

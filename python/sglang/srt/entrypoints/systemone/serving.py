@@ -11,10 +11,10 @@ from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
-import orjson
+from sglang import json_codec as orjson
 import pybase64
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from PIL import Image
 
 from sglang.srt.entrypoints.openai.serving_decisions import (

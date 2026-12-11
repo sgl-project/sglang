@@ -10,7 +10,7 @@ from json.decoder import WHITESPACE
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
-import orjson
+from sglang import json_codec as orjson
 import partial_json_parser
 from jsonschema import Draft202012Validator
 from partial_json_parser.core.options import Allow

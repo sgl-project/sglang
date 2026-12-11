@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 import msgspec
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (

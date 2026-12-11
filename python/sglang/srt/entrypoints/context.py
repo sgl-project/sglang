@@ -4,7 +4,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Union
 
-import orjson
+from sglang import json_codec as orjson
 
 logger = logging.getLogger(__name__)
 

@@ -36,7 +36,7 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, U
 import aiohttp
 import msgspec
 import numpy as np
-import orjson
+from sglang import json_codec as orjson
 import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase

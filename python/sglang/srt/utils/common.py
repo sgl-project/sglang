@@ -54,7 +54,7 @@ from unittest import SkipTest
 from unittest.case import _ShouldStop
 
 import numpy as np
-import orjson
+from sglang import json_codec as orjson
 import torch
 from packaging import version as pkg_version
 from torch.utils._contextlib import _DecoratorContextManager

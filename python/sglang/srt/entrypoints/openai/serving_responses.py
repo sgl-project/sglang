@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, 
 import jinja2
 import msgspec
 import openai.types.responses as openai_responses_types
-import orjson
+from sglang import json_codec as orjson
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,

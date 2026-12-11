@@ -3,9 +3,9 @@ import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import orjson
+from sglang import json_codec as orjson
 import pytest
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,

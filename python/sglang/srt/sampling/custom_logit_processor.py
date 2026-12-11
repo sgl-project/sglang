@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 import dill
 import msgspec
-import orjson
+from sglang import json_codec as orjson
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD

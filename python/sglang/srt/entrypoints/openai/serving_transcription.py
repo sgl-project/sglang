@@ -30,7 +30,8 @@ import uuid
 from typing import TYPE_CHECKING, AsyncGenerator, List, Optional, Union
 
 from fastapi import Request, WebSocket
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 
 from sglang.srt.entrypoints.openai.audio_chunking import split_audio_energy_aware
 from sglang.srt.entrypoints.openai.protocol import (

@@ -14,7 +14,7 @@ from logging.handlers import TimedRotatingFileHandler
 from multiprocessing import parent_process
 from typing import List, Optional, Union
 
-import orjson
+from sglang import json_codec as orjson
 import torch
 import torch.distributed as dist
 

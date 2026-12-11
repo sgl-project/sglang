@@ -1,4 +1,4 @@
-import orjson
+from sglang import json_codec as orjson
 
 from sglang.srt.entrypoints.openai.protocol import ToolChoice
 from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallItem

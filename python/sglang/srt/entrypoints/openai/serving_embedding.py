@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import jinja2
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 
 from sglang.srt.entrypoints.openai.protocol import (
     EmbeddingObject,

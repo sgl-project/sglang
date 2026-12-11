@@ -52,7 +52,7 @@ from typing import (
 
 import aiohttp
 import numpy as np
-import orjson
+from sglang import json_codec as orjson
 import requests
 import setproctitle
 import torch
@@ -73,7 +73,8 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
@@ -492,9 +493,9 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses orjson, for the tens-of-MB multimodal
+    """Request whose ``json()`` uses json_codec, for the tens-of-MB multimodal
     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
+    on bare NaN/Infinity: those 400 instead of parsing.
     """
 
     async def json(self) -> Any:

@@ -57,7 +57,7 @@ from typing import (
 
 import msgspec
 import msgspec.structs
-import orjson
+from sglang import json_codec as orjson
 
 A = Annotated
 

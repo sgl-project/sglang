@@ -6,7 +6,7 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
 from sglang.srt.entrypoints.openai.protocol import (
