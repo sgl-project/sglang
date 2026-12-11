@@ -6,9 +6,9 @@ import torch
 
 from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
 from sglang.srt.layers.communication.kda_dwdp.layout import UnitLayout
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=2, stage="weekly", runner_config="cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 class TestKdaVmmSlots(unittest.TestCase):
