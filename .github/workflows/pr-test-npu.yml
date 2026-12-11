@@ -185,7 +185,9 @@ jobs:
         timeout-minutes: 10
         run: |
           cd test
-          python3 run_suite.py --hw npu --suite extra-a-test-npu
+          python3 run_suite.py --hw npu --suite extra-a-test-npu \
+            --fork-worker-batch-size 20 \
+            --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils
 
   # Coverage-mode-only counterpart of the extra-a PR gate above. Stays on
   # ubuntu-latest like the gate (its UTs mock the NPU stack and need a CPU
@@ -196,7 +198,7 @@ jobs:
     needs: [set-image-config]
     if: ${{ inputs.coverage_mode == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       SGLANG_IS_IN_CI: true
     steps:
@@ -235,7 +237,7 @@ jobs:
           pip install coverage==7.8.*
 
       - name: Run test with coverage
-        timeout-minutes: 15
+        timeout-minutes: 40
         run: |
           # Hosted runners cannot write the shared disk, so stage locally;
           # run_tests_with_coverage.sh derives RUN_DIR/date tag from run-level

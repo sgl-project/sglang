@@ -22,6 +22,7 @@ from sglang.srt.layers.quantization.quark.quark import (
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
+from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -475,6 +476,7 @@ class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
         with (
             envs.SGLANG_USE_AITER.override(use_aiter),
             patch.object(quark_config_mod, "is_hip", return_value=rocm),
+            override_platform(is_hip=rocm),
             patch.object(quark_config_mod, "is_gfx95_supported", return_value=gfx95),
             patch.object(
                 quark_config_mod,

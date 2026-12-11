@@ -66,11 +66,12 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import is_gfx95_supported, is_pin_memory_available
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -448,7 +449,7 @@ class GDNKernelDispatcher:
             self.tree_verify_kernel = xpu_kernel
             self.verify_kernel_is_flashinfer = False
         elif verify_backend.is_aiter():
-            if not (is_hip() and envs.SGLANG_USE_AITER.get()):
+            if not use_aiter():
                 raise ValueError(
                     "--linear-attn-verify-backend aiter requires ROCm with "
                     "SGLANG_USE_AITER=1"
@@ -1656,7 +1657,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mamba_pool=mamba_pool,
                     layer_cache=mamba_cache_params,
                     cache_indices=cache_indices,
-                    replay_indices=self.forward_metadata.replayssm_ring_indices,
+                    replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
                 )

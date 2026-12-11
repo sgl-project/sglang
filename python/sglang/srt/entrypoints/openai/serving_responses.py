@@ -891,6 +891,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             chat_template_kwargs=request.chat_template_kwargs,
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
+        self._prepare_reasoning_effort(chat_request)
         if native:
             self._prepare_native_responses_prompt(request, chat_request)
 

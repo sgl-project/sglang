@@ -6,11 +6,10 @@ These cover the pure-Python logic that the GPU end-to-end test
 
   - length-prefixed socket framing (send_msg/recv_msg) over socketpair()
   - protocol version checks before config or weight transfer
-  - CacheConfig compatibility matching / (de)serialization
-  - quant-config hashing and method-name extraction
-  - daemon spawn configuration and socket/ready path derivation
-  - the IPC quantization allowlist (the gate that keeps silently-wrong
-    quant methods off the zero-copy path)
+  - LoadSpec: its sections, builder, digests and schema validation
+  - the LoadSpec comparison between a daemon and its engines
+  - quant-config hashing
+  - socket and ready path derivation
   - stale-vs-live daemon file cleanup
 
 They intentionally require no CUDA, no model download, and no daemon
@@ -18,20 +17,33 @@ process, so they run in the fast CPU suite and would catch a regression
 in any of these branches before it reaches the expensive GPU path.
 """
 
+import contextlib
+import json
 import os
 import socket
 import struct
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import torch
+from safetensors.torch import save_file
+from transformers import LlamaConfig, PretrainedConfig
 
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
+from sglang.srt.weight_cache.daemon import WeightCacheDaemon
+from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 from sglang.srt.weight_cache.protocol import (
     PROTOCOL_VERSION,
-    CacheConfig,
     ProtocolVersionError,
     check_protocol_version,
     cleanup_stale_daemon_files,
@@ -39,9 +51,11 @@ from sglang.srt.weight_cache.protocol import (
     get_socket_path,
     handshake_with_daemon,
     hash_quant_config,
+    load_spec_mismatches,
     recv_msg,
     send_msg,
 )
+from sglang.srt.weight_cache.schema import LoadSpec
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
@@ -54,34 +68,60 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
-def _make_cache_config(**overrides) -> CacheConfig:
-    base = dict(
-        model_path="/models/demo",
-        model_arch="LlamaForCausalLM",
-        tp_size=2,
-        tp_rank=0,
-        pp_size=1,
-        pp_rank=0,
-        dp_size=1,
-        ep_size=1,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-        moe_ep_rank=0,
-        attn_dp_size=1,
-        enable_dp_lm_head=False,
-        attn_cp_size=1,
-        moe_dense_tp_size=None,
-        moe_a2a_backend="none",
-        moe_runner_backend="triton",
-        quant_method="",
-        quant_config_hash="",
-        dtype="torch.float16",
-        revision="",
-        device_capability="8.0",
-        torch_version="2.5.1",
+def _model_config(
+    *,
+    hf_config=None,
+    model_path="m",
+    revision=None,
+    quantization=None,
+    dtype=torch.float32,
+    is_draft_model=False,
+):
+    return SimpleNamespace(
+        hf_config=PretrainedConfig() if hf_config is None else hf_config,
+        model_path=model_path,
+        revision=revision,
+        quantization=quantization,
+        dtype=dtype,
+        is_draft_model=is_draft_model,
     )
-    base.update(overrides)
-    return CacheConfig(**base)
+
+
+@contextlib.contextmanager
+def _runtime_context(*, tp_size=2, tp_rank=0, **server_args):
+    with (
+        get_context().override_server_args(tp_size=tp_size, **server_args),
+        get_parallel().override(
+            tp_rank=tp_rank,
+            pp_rank=0,
+            moe_dp_rank=0,
+            moe_ep_rank=0,
+            moe_dp_group=SimpleNamespace(world_size=1),
+        ),
+    ):
+        yield
+
+
+def _make_load_spec(
+    model_config=None,
+    *,
+    checkpoint_id="rev1",
+    draft_model_idx=None,
+    transport=None,
+    **context,
+):
+    with _runtime_context(**context):
+        return build_load_spec(
+            model_config or _model_config(),
+            checkpoint_id=checkpoint_id,
+            device=torch.device("cpu"),
+            draft_model_idx=draft_model_idx,
+            transport=transport,
+        )
+
+
+def _make_message(**overrides):
+    return msgspec.to_builtins(msgspec.structs.replace(_make_load_spec(), **overrides))
 
 
 class TestProtocolFraming(CustomTestCase):
@@ -157,6 +197,319 @@ class TestTransportBackend(CustomTestCase):
             b.close()
 
 
+class TestLoadSpec(CustomTestCase):
+    def test_fields_in_section_order(self):
+        self.assertEqual(
+            LoadSpec.__struct_fields__,
+            (
+                # Model config.
+                *("checkpoint_id", "model_arch", "model_class", "hf_config_hash"),
+                "dtype",
+                *("role", "draft_model_idx"),
+                # Quantization config.
+                *("quant_method", "quant_config_hash", "quant_files_hash"),
+                "weight_files",
+                # Parallel config: the layout.
+                *("tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size"),
+                *("attn_dp_size", "attn_cp_size", "moe_cp_size", "moe_dense_tp_size"),
+                *("enable_dp_lm_head", "pp_layer_partition"),
+                # Parallel config: this rank's shard.
+                *("tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank"),
+                # Expert placement config.
+                *("ep_num_redundant_experts", "enable_eplb", "init_expert_location"),
+                "expert_placement",
+                # Kernel config.
+                *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
+                *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
+                *("flashinfer_cutedsl_swap_ab", "enable_fp32_lm_head"),
+                # Environment.
+                *("device_capability", "torch_version"),
+            ),
+        )
+
+    def test_wire_schema_round_trips_and_rejects_unknown_fields(self):
+        spec = _make_load_spec()
+        wire = msgspec.json.encode(spec)
+        self.assertEqual(msgspec.json.decode(wire, type=LoadSpec), spec)
+        with self.assertRaisesRegex(msgspec.ValidationError, "model_path"):
+            msgspec.convert({**msgspec.to_builtins(spec), "model_path": "m"}, LoadSpec)
+        with self.assertRaises(AttributeError):
+            spec.dtype = "torch.float16"
+
+    def test_every_model_and_quantization_field_changes_both_digests(self):
+        class OtherModel:
+            pass
+
+        self.enterContext(
+            mock.patch(
+                "sglang.srt.weight_cache.config.get_model_architecture",
+                return_value=(OtherModel, "OtherModel"),
+            )
+        )
+        base = _make_load_spec()
+        quant_config = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+        checkpoint = tempfile.TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        with open(os.path.join(checkpoint.name, "hf_quant_config.json"), "w") as f:
+            f.write("{}")
+        Path(checkpoint.name, "model.safetensors").touch()
+        other = _make_load_spec(
+            _model_config(
+                model_path=checkpoint.name,
+                hf_config=PretrainedConfig(
+                    architectures=["OtherModel"], quantization_config=quant_config
+                ),
+                dtype=torch.bfloat16,
+                quantization="fp8",
+                is_draft_model=True,
+            ),
+            checkpoint_id="rev2",
+            draft_model_idx=1,
+        )
+        self.assertEqual(other.role, "draft")
+        self.assertTrue(other.model_class.endswith(".OtherModel"))
+        self.assertEqual(other.model_arch, "OtherModel")
+        self.assertEqual(other.dtype, "torch.bfloat16")
+        self.assertEqual(other.quant_method, "fp8")
+        self.assertEqual(other.quant_config_hash, hash_quant_config(quant_config))
+        self.assertEqual(other.draft_model_idx, 1)
+        # Change each field in isolation. Several inputs change the HF hash too.
+        fields = LoadSpec.__struct_fields__
+        for field in fields[: fields.index("tp_size")]:  # model and quantization
+            with self.subTest(field=field):
+                self.assertNotEqual(getattr(base, field), getattr(other, field))
+                changed = msgspec.structs.replace(
+                    base, **{field: getattr(other, field)}
+                )
+                for include_rank in (True, False):
+                    self.assertNotEqual(
+                        base.digest(include_rank=include_rank),
+                        changed.digest(include_rank=include_rank),
+                    )
+
+    def test_quantization_config_files_of_a_local_checkpoint_are_hashed(self):
+        def spec(recipe, name="hf_quant_config.json", quantization="modelopt_fp8"):
+            with tempfile.TemporaryDirectory() as checkpoint:
+                Path(checkpoint, "model.safetensors").touch()
+                if recipe is not None:
+                    with open(os.path.join(checkpoint, name), "w") as f:
+                        f.write(recipe)
+                return _make_load_spec(
+                    _model_config(model_path=checkpoint, quantization=quantization)
+                )
+
+        head = spec('{"quantization": {"exclude_modules": ["lm_head"]}}')
+        mlp = spec('{"quantization": {"exclude_modules": ["model.layers.0.mlp"]}}')
+        # The method name and the HF config are equal: only the file differs.
+        self.assertEqual(
+            load_spec_mismatches(msgspec.to_builtins(head), msgspec.to_builtins(mlp)),
+            {"quant_files_hash": (head.quant_files_hash, mlp.quant_files_hash)},
+        )
+        for include_rank in (True, False):
+            self.assertNotEqual(
+                head.digest(include_rank=include_rank),
+                mlp.digest(include_rank=include_rank),
+            )
+        # The same bytes in another directory are the same recipe.
+        self.assertEqual(
+            head, spec('{"quantization": {"exclude_modules": ["lm_head"]}}')
+        )
+        # The sidecar is read for an unquantized request too; other files are not.
+        self.assertEqual(
+            spec("{}", quantization=None).quant_files_hash,
+            spec("{}").quant_files_hash,
+        )
+        for none in (spec(None), spec("{}", name="config.json"), _make_load_spec()):
+            self.assertEqual(none.quant_files_hash, "")
+
+    def test_quantization_config_files_are_chosen_as_the_loader_chooses_them(self):
+        def file_hash(files, directory="ckpt", method_files=()):
+            with tempfile.TemporaryDirectory() as tmp:
+                checkpoint = os.path.join(tmp, directory)
+                os.mkdir(checkpoint)
+                for name, content in files.items():
+                    if content is None:  # a link whose target is gone
+                        os.symlink(os.path.join(tmp, "absent"), f"{checkpoint}/{name}")
+                    else:
+                        with open(os.path.join(checkpoint, name), "w") as f:
+                            f.write(content)
+                method = SimpleNamespace(get_config_filenames=lambda: method_files)
+                with (
+                    mock.patch(
+                        "sglang.srt.weight_cache.config.get_quantization_config",
+                        return_value=method,
+                    ),
+                    # only the quantization files count here (the loader cannot
+                    # glob a directory named like "ckpt[1]")
+                    mock.patch(
+                        "sglang.srt.weight_cache.config._weight_files", return_value=""
+                    ),
+                ):
+                    return _make_load_spec(
+                        _model_config(model_path=checkpoint, quantization="fp8")
+                    ).quant_files_hash
+
+        sidecar = file_hash({"hf_quant_config.json": "a"})
+        self.assertNotEqual(sidecar, "")
+        # The directory name is taken literally, not as a glob pattern.
+        self.assertEqual(
+            file_hash({"hf_quant_config.json": "a"}, directory="ckpt[1]"), sidecar
+        )
+        # A file the loader does not look for is never opened or counted.
+        self.assertEqual(
+            file_hash({"hf_quant_config.json": "a", "old_hf_quant_config.json": None}),
+            sidecar,
+        )
+        self.assertEqual(file_hash({"old_hf_quant_config.json": "b"}), "")
+        # The method's own config files count, by the suffix the loader matches.
+        own = ["quantize_config.json"]
+        a = file_hash({"quantize_config.json": "a"}, method_files=own)
+        b = file_hash({"quantize_config.json": "b"}, method_files=own)
+        self.assertEqual(len({"", a, b}), 3)
+        self.assertEqual(file_hash({"quantize_config.json": "a"}), "")
+
+    def test_staged_checkpoint_keeps_the_spec(self):
+        base = _make_load_spec()
+        staged = _make_load_spec(
+            _model_config(
+                hf_config=PretrainedConfig(name_or_path="/tmp/staging"),
+                model_path="/tmp/staging",
+                revision="release-alias",
+            )
+        )
+        self.assertEqual(base, staged)
+        overridden = _make_load_spec(
+            _model_config(hf_config=PretrainedConfig(hidden_size=128))
+        )
+        self.assertNotEqual(base.hf_config_hash, overridden.hf_config_hash)
+
+    def test_checkpoint_id_is_required(self):
+        with self.assertRaisesRegex(ValueError, "checkpoint ID"):
+            _make_load_spec(checkpoint_id="")
+
+    def test_daemon_checkpoint_id_names_the_requested_path_and_revision(self):
+        for revision in (None, "v2"):
+            with get_context().override_server_args(model_path="/m", revision=revision):
+                self.assertEqual(json.loads(path_checkpoint_id()), ["/m", revision])
+
+    def test_a_draft_is_another_load_than_its_target(self):
+        # One checkpoint and one config, as for a standalone draft of the
+        # target's own architecture: the role is the only field that differs.
+        target = _make_load_spec()
+        draft = _make_load_spec(_model_config(is_draft_model=True))
+        self.assertEqual(
+            load_spec_mismatches(
+                msgspec.to_builtins(target), msgspec.to_builtins(draft)
+            ),
+            {"role": ("target", "draft")},
+        )
+        for include_rank in (True, False):
+            self.assertNotEqual(
+                target.digest(include_rank=include_rank),
+                draft.digest(include_rank=include_rank),
+            )
+
+    def test_the_resolved_model_class_is_part_of_the_spec(self):
+        def spec(model_impl, is_generation=True):
+            hf_config = LlamaConfig(
+                architectures=["LlamaForCausalLM"],
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                vocab_size=256,
+            )
+            model_config = _model_config(hf_config=hf_config)
+            model_config.hf_text_config = hf_config
+            model_config.model_impl = model_impl
+            model_config.is_generation = is_generation
+            model_config.is_multimodal = False
+            return _make_load_spec(model_config)
+
+        # One architecture string, two classes with other weight layouts.
+        native, generic = spec("auto"), spec("transformers")
+        self.assertEqual(
+            load_spec_mismatches(
+                msgspec.to_builtins(native), msgspec.to_builtins(generic)
+            ),
+            {"model_class": (native.model_class, generic.model_class)},
+        )
+        self.assertTrue(generic.model_class.endswith(".TransformersForCausalLM"))
+        # Another request that resolves the same class is the same load.
+        self.assertEqual(spec("sglang"), native)
+        # The same request can resolve another class.
+        embedding = spec("transformers", is_generation=False)
+        self.assertTrue(embedding.model_class.endswith(".TransformersEmbeddingModel"))
+
+    def test_an_unknown_role_is_refused(self):
+        fields = msgspec.to_builtins(_make_load_spec())
+        with self.assertRaisesRegex(ValueError, "^Unknown model role 'verifier'$"):
+            LoadSpec(**{**fields, "role": "verifier"})
+        with self.assertRaisesRegex(msgspec.ValidationError, "Invalid enum value"):
+            msgspec.convert({**fields, "role": "verifier"}, LoadSpec)
+
+    def test_parallel_config_comes_from_the_runtime_context(self):
+        spec = _make_load_spec(tp_size=4, tp_rank=3)
+        self.assertEqual((spec.tp_size, spec.tp_rank), (4, 3))
+        self.assertEqual((spec.pp_size, spec.pp_rank), (1, 0))
+
+    def test_pp_layer_partition_is_part_of_the_layout(self):
+        def spec(partition, pp_size=2):
+            with mock.patch.dict(os.environ):
+                os.environ.pop("SGLANG_PP_LAYER_PARTITION", None)
+                if partition is not None:
+                    os.environ["SGLANG_PP_LAYER_PARTITION"] = partition
+                return _make_load_spec(pp_size=pp_size)
+
+        even, uneven = spec("2,2"), spec("1,3")
+        self.assertEqual(
+            (even.pp_layer_partition, uneven.pp_layer_partition), ("2,2", "1,3")
+        )
+        for include_rank in (True, False):
+            self.assertNotEqual(
+                even.digest(include_rank=include_rank),
+                uneven.digest(include_rank=include_rank),
+            )
+        # Read as get_pp_indices reads it: the same integers are the same layout,
+        # a single stage ignores the variable, and a malformed list is an error.
+        self.assertEqual(spec("+1, 03"), uneven)
+        self.assertIsNone(spec(None).pp_layer_partition)
+        self.assertIsNone(spec("1,3", pp_size=1).pp_layer_partition)
+        for malformed in ("1 2,3", "1,3,", "4"):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    spec(malformed)
+
+    def test_moe_backends_come_from_the_published_config(self):
+        # A dense model's engine never initializes the MoE flags; the daemon does.
+        spec = _make_load_spec(moe_runner_backend="triton")
+        self.assertEqual(spec.moe_runner_backend, "triton")
+        self.assertEqual(get_moe_runner_backend().value, "auto")
+
+    def test_rank_changes_only_the_shard_digest(self):
+        spec = _make_load_spec()
+        for field in ("tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank"):
+            with self.subTest(field=field):
+                peer = msgspec.structs.replace(spec, **{field: 1})
+                self.assertNotEqual(spec.digest(), peer.digest())
+                self.assertEqual(
+                    spec.digest(include_rank=False), peer.digest(include_rank=False)
+                )
+
+    def test_shared_load_settings_change_both_digests(self):
+        spec = _make_load_spec()
+        for other in (
+            _make_load_spec(tp_size=4),
+            msgspec.structs.replace(spec, flashinfer_cutedsl_swap_ab=True),
+            msgspec.structs.replace(spec, fp4_gemm_runner_backend="flashinfer_trtllm"),
+        ):
+            self.assertNotEqual(spec.digest(), other.digest())
+            self.assertNotEqual(
+                spec.digest(include_rank=False), other.digest(include_rank=False)
+            )
+
+
 class TestProtocolVersion(CustomTestCase):
     def _socket_pair(self):
         client, daemon = socket.socketpair()
@@ -218,7 +571,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         # Test the real socket handler without model or GPU setup.
         self.daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
         self.daemon.gpu_id = 0
-        self.daemon.config = _make_cache_config()
+        self.daemon.config = _make_message()
         self.daemon.state_entries = {}
         self.daemon.preloaded_weights_bytes = 0
         backend = TorchIpcTransportBackend()
@@ -252,7 +605,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 {
                     "type": "fetch_state",
                     "protocol_version": version,
-                    "config": self.daemon.config.to_dict(),
+                    "config": self.daemon.config,
                 },
             )
             response = recv_msg(client)
@@ -262,7 +615,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
     def test_matching_handshake_and_fetch_share_one_connection(self):
         response = self._fetch_after_handshake(PROTOCOL_VERSION)
         self.assertEqual(response["status"], "ok")
-        self.assertEqual(response["config"], self.daemon.config.to_dict())
+        self.assertEqual(response["config"], self.daemon.config)
         self.assertEqual(response["entries"], {})
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
 
@@ -275,15 +628,10 @@ class TestDaemonProtocolVersion(CustomTestCase):
             with mock.patch.multiple(
                 unquant, _use_aiter=use_aiter, _skip_aiter_unquant=deterministic
             ):
-                return _make_cache_config(
-                    dtype="torch.bfloat16",
+                return _make_load_spec(
+                    _model_config(dtype=torch.bfloat16),
+                    transport=VMM_FD_BACKEND,
                     moe_runner_backend=runner.value,
-                    quant_config_hash=weight_cache_quant_hash(
-                        "",
-                        None,
-                        transport=VMM_FD_BACKEND,
-                        moe_runner_backend=runner.value,
-                    ),
                 )
 
         with mock.patch.object(current_platform, "is_rocm", return_value=True):
@@ -300,12 +648,12 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 ),
             ):
                 with self.subTest(runner=daemon_config.moe_runner_backend):
-                    self.daemon.config = daemon_config
+                    self.daemon.config = msgspec.to_builtins(daemon_config)
                     response = self._exchange(
                         {
                             "type": "fetch_state",
                             "protocol_version": PROTOCOL_VERSION,
-                            "config": engine_config.to_dict(),
+                            "config": msgspec.to_builtins(engine_config),
                         }
                     )
                     self.assertNotEqual(
@@ -333,9 +681,9 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 ),
             ):
                 hashes.add(
-                    weight_cache_quant_hash(
-                        "", None, transport=VMM_FD_BACKEND, moe_runner_backend="triton"
-                    )
+                    _make_load_spec(
+                        transport=VMM_FD_BACKEND, moe_runner_backend="triton"
+                    ).quant_config_hash
                 )
         self.assertEqual(len(hashes), 1)
 
@@ -343,27 +691,6 @@ class TestDaemonProtocolVersion(CustomTestCase):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
         from sglang.srt.weight_cache import ipc_loader
 
-        config = self.daemon.config
-        model_config = SimpleNamespace(
-            model_path=config.model_path,
-            hf_config=SimpleNamespace(
-                architectures=[config.model_arch], quantization_config=None
-            ),
-            quantization=None,
-            revision=None,
-            dtype=config.dtype,
-        )
-        parallel = SimpleNamespace(**config.to_dict(), moe_ep_size=config.ep_size)
-        execution = SimpleNamespace(
-            moe=SimpleNamespace(
-                moe_a2a_backend=config.moe_a2a_backend,
-                moe_runner_backend=config.moe_runner_backend,
-            )
-        )
-        env_stamp = {
-            "device_capability": config.device_capability,
-            "torch_version": config.torch_version,
-        }
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
@@ -383,30 +710,29 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
                 socket_path=socket_path,
             )
+            model_config = _model_config()
+            device_config = SimpleNamespace(device=torch.device("cpu"))
+            # The engine builds the daemon's LoadSpec (_make_message) itself.
             with (
                 ThreadPoolExecutor(max_workers=1) as executor,
-                mock.patch.multiple(
-                    ipc_loader,
-                    get_parallel=mock.Mock(return_value=parallel),
-                    get_exec=mock.Mock(return_value=execution),
-                    compute_env_stamp=mock.Mock(return_value=env_stamp),
+                _runtime_context(),
+                mock.patch.object(
+                    ipc_loader, "path_checkpoint_id", return_value="rev1"
                 ),
             ):
                 daemon = executor.submit(serve_client)
                 if error is None:
-                    response = loader._fetch_from_cache(
-                        model_config, device_config=None
-                    )
+                    response = loader._fetch_from_cache(model_config, device_config)
                 else:
                     with self.assertRaisesRegex(RuntimeError, error):
-                        loader._fetch_from_cache(model_config, device_config=None)
+                        loader._fetch_from_cache(model_config, device_config)
                     response = None
                 daemon.result(timeout=5)
         return response
 
     def test_loader_fetches_from_the_daemon(self):
         response = self._loader_fetch()
-        self.assertEqual(response["config"], self.daemon.config.to_dict())
+        self.assertEqual(response["config"], self.daemon.config)
         self.assertEqual(response["transport_backend"], TORCH_IPC_BACKEND)
         self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
 
@@ -442,7 +768,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                             "",
                             None,
                             transport=VMM_FD_BACKEND,
-                            moe_runner_backend=self.daemon.config.moe_runner_backend,
+                            moe_runner_backend=self.daemon.config["moe_runner_backend"],
                         )
                         self.assertNotEqual(expected_hash, hash_quant_config(None))
 
@@ -496,38 +822,196 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertEqual(self._exchange({"type": "ping"})["status"], "ok")
         response = self._exchange({"type": "query_config"})
         self.assertEqual(response["status"], "ok")
-        self.assertEqual(response["config"], self.daemon.config.to_dict())
+        self.assertEqual(response["config"], self.daemon.config)
         self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
 
 
-class TestCacheConfig(CustomTestCase):
-    def test_any_field_difference_breaks_match(self):
-        base = _make_cache_config()
+class TestLoadSpecMismatches(CustomTestCase):
+    def test_any_field_difference_is_reported(self):
+        base = _make_message()
         for field, value in (
+            ("checkpoint_id", "/models/other"),
+            ("hf_config_hash", "changed"),
+            ("dtype", "torch.bfloat16"),
+            ("quant_method", "fp8"),
+            ("quant_config_hash", "changed"),
             ("tp_rank", 1),
-            ("moe_dp_rank", 1),
             ("moe_ep_rank", 1),
             ("attn_dp_size", 2),
             ("moe_dense_tp_size", 1),
             ("moe_a2a_backend", "mooncake"),
             ("moe_runner_backend", "flashinfer_trtllm_routed"),
-            ("dtype", "torch.bfloat16"),
-            ("quant_method", "fp8"),
-            ("model_path", "/models/other"),
-            ("revision", "v2"),
-            ("device_capability", "9.0"),
-            ("torch_version", "2.4.0"),
+            ("fp8_gemm_runner_backend", "cutlass"),
+            ("device_capability", "0.0"),
+            ("torch_version", "0.0.0"),
         ):
-            self.assertFalse(
-                base.matches(_make_cache_config(**{field: value})),
-                msg=f"{field} difference should break match",
+            with self.subTest(field=field):
+                other = {**base, field: value}
+                self.assertEqual(
+                    load_spec_mismatches(base, other), {field: (base[field], value)}
+                )
+
+    def test_missing_extra_and_older_fields_are_reported(self):
+        base = _make_message()
+        missing = dict(base)
+        del missing["moe_dense_tp_size"]  # None on both sides by .get()
+        self.assertEqual(
+            load_spec_mismatches(base, missing), {"moe_dense_tp_size": (None, None)}
+        )
+        extra = {**base, "new_field": 1}
+        self.assertEqual(load_spec_mismatches(base, extra), {"new_field": (None, 1)})
+        # An older engine sends the flat CacheConfig.
+        older = {"model_path": "m", "revision": "", "tp_rank": 0}
+        self.assertIn("checkpoint_id", load_spec_mismatches(base, older))
+
+    def test_daemon_serves_only_a_matching_engine(self):
+        daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+        daemon.gpu_id = 0
+        daemon.config = _make_message()
+        daemon.state_entries = {}
+        daemon.preloaded_weights_bytes = 0
+        daemon.transport_backend = mock.Mock(name="torch_ipc")
+        for engine_config, served in (
+            (_make_message(tp_rank=1), False),
+            (_make_message(), True),
+        ):
+            with self.subTest(served=served):
+                a, b = socket.socketpair()
+                try:
+                    send_msg(
+                        b,
+                        {
+                            "type": "fetch_state",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "config": engine_config,
+                        },
+                    )
+                    daemon._handle_connection(a)
+                    send = daemon.transport_backend.send_fetch_state_response
+                    self.assertEqual(send.called, served)
+                    if not served:
+                        response = recv_msg(b)
+                        self.assertEqual(response["status"], "mismatch")
+                        self.assertEqual(response["daemon_config"], daemon.config)
+                finally:
+                    a.close()
+                    b.close()
+
+
+class TestEngineFetchesFromTheDaemon(CustomTestCase):
+    """The engine's request and its handling of the reply, over a real socket."""
+
+    def _daemon(self, *, model_config=None, **overrides):
+        model_config = model_config or _model_config()
+        with _runtime_context(
+            model_path=model_config.model_path,
+            revision=model_config.revision,
+            load_format=LoadFormat.AUTO.value,
+        ):
+            spec = build_load_spec(
+                model_config,
+                checkpoint_id=path_checkpoint_id(),
+                device=torch.device("cpu"),
+            )
+        daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+        daemon.gpu_id = 0
+        daemon.config = msgspec.to_builtins(msgspec.structs.replace(spec, **overrides))
+        daemon.state_entries = {}
+        daemon.preloaded_weights_bytes = 0
+        daemon.transport_backend = TorchIpcTransportBackend()
+        return daemon
+
+    def _fetch(self, daemon, *, model_config=None):
+        model_config = model_config or _model_config()
+        loader = WeightCacheModelLoader(LoadConfig(load_format=LoadFormat.IPC_CACHE))
+        with tempfile.TemporaryDirectory() as tmp:
+            loader.socket_path = os.path.join(tmp, "daemon.sock")
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(loader.socket_path)
+            server.listen(1)
+            server.settimeout(10)  # a fetch that never connects ends the thread
+
+            def serve():
+                conn, _ = server.accept()
+                with conn:
+                    daemon._handle_connection(conn)
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                with _runtime_context(
+                    model_path=model_config.model_path,
+                    revision=model_config.revision,
+                    load_format=LoadFormat.IPC_CACHE.value,
+                ):
+                    return loader._fetch_from_cache(
+                        model_config,
+                        SimpleNamespace(device=torch.device("cpu")),
+                    )
+            finally:
+                thread.join(10)
+                server.close()
+
+    def test_a_matching_daemon_serves_the_engine(self):
+        daemon = self._daemon()
+        result = self._fetch(daemon)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["config"], daemon.config)
+
+    def test_the_daemon_serves_an_engine_with_a_different_context_length(self):
+        daemon_config = _model_config(hf_config=PretrainedConfig(context_len=8192))
+        engine_config = _model_config(hf_config=PretrainedConfig(context_len=4096))
+        daemon = self._daemon(model_config=daemon_config)
+
+        result = self._fetch(daemon, model_config=engine_config)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(engine_config.hf_config.context_len, 4096)
+
+    def test_a_mismatch_raises_with_daemon_and_engine_values(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._fetch(self._daemon(tp_rank=1))
+        self.assertIn("Daemon config mismatch", str(ctx.exception))
+        self.assertIn("'tp_rank': (1, 0)", str(ctx.exception))
+
+    def test_a_daemon_that_loaded_the_target_refuses_a_draft(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._fetch(self._daemon(), model_config=_model_config(is_draft_model=True))
+        self.assertIn("{'role': ('target', 'draft')}", str(ctx.exception))
+
+    def test_daemon_rejects_a_checkpoint_path_and_revision_collision(self):
+        with tempfile.TemporaryDirectory() as folder:
+            model = _model_config(model_path=str(Path(folder) / "m"), revision="v2")
+            other = _model_config(model_path=str(Path(folder) / "m@v2"))
+            weight_stats = []
+            for config, value in ((model, 1.0), (other, 2.0)):
+                directory = Path(config.model_path)
+                directory.mkdir()
+                weight_file = directory / "model.safetensors"
+                save_file({"weight": torch.full((1,), value)}, str(weight_file))
+                os.utime(weight_file, ns=(1_000_000_000, 1_000_000_000))
+                weight_stats.append(weight_file.stat())
+            self.assertEqual(weight_stats[0].st_size, weight_stats[1].st_size)
+            self.assertEqual(weight_stats[0].st_mtime_ns, weight_stats[1].st_mtime_ns)
+
+            daemon = self._daemon(model_config=model)
+            raw_loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+            source = DefaultModelLoader.Source(model.model_path, model.revision)
+            with _runtime_context(model_path=model.model_path, revision=model.revision):
+                weights = dict(raw_loader._get_weights_iterator(source))
+            daemon.state_entries = daemon.transport_backend.prepare_export(
+                {"weight": (weights["weight"], True)}
             )
 
-    def test_dict_round_trip(self):
-        cfg = _make_cache_config(quant_method="fp8", quant_config_hash="abc123")
-        restored = CacheConfig.from_dict(cfg.to_dict())
-        self.assertTrue(cfg.matches(restored))
-        self.assertEqual(cfg.to_dict(), restored.to_dict())
+            result = self._fetch(daemon, model_config=model)
+            imported = daemon.transport_backend.import_tensor(
+                result["entries"]["weight"]
+            )
+            torch.testing.assert_close(imported, torch.ones(1))
+            with self.assertRaisesRegex(
+                RuntimeError, "Daemon config mismatch.*'checkpoint_id'"
+            ):
+                self._fetch(daemon, model_config=other)
 
 
 class TestQuantConfigHashing(CustomTestCase):
@@ -620,19 +1104,315 @@ class TestCleanupStaleDaemonFiles(CustomTestCase):
                 child.wait(timeout=5)
 
 
-class TestLoaderProtocolVersion(CustomTestCase):
-    def _model_config(self):
-        hf_config = SimpleNamespace(
-            architectures=["LlamaForCausalLM"], quantization_config=None
+class TestLoadSpecRecordsTheExpertPlacement(CustomTestCase):
+    def test_another_placement_is_another_spec(self):
+        """The EPLB algorithm, redundant experts and --init-expert-location
+        decide it; the daemon and the engine compute it before loading."""
+        from sglang.srt.weight_cache import config
+
+        def placement(physical_to_logical_map):
+            metadata = (
+                None
+                if physical_to_logical_map is None
+                else SimpleNamespace(
+                    physical_to_logical_map=torch.tensor(physical_to_logical_map)
+                )
+            )
+            with mock.patch(
+                "sglang.srt.eplb.expert_location.get_global_expert_location_metadata",
+                lambda: metadata,
+            ):
+                return config._expert_placement()
+
+        self.assertEqual(placement(None), "")
+        self.assertEqual(placement([[0, 1, 2]]), placement([[0, 1, 2]]))
+        self.assertNotEqual(placement([[0, 1, 2]]), placement([[2, 1, 0]]))
+        self.assertNotEqual(placement([[0, 1, 2]]), placement([[0], [1], [2]]))
+
+
+class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        published = get_context().override_server_args(model_path="dummy")
+        published.install()
+        self.addCleanup(published.restore)
+
+    def test_the_files_a_load_format_reads(self):
+        """A daemon reading the .pt files of a directory and an engine that
+        would read its .safetensors files load other weights."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            for name, data in (
+                ("model.safetensors", b"s" * 8),
+                ("model.pt", b"p" * 8),
+            ):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(data)
+            auto = weight_files_of(folder, None, "auto")
+            self.assertEqual(auto, weight_files_of(folder, None, "auto"))
+            self.assertEqual(auto, weight_files_of(folder + "/.", None, "auto"))
+            self.assertNotEqual(auto, weight_files_of(folder, None, "pt"))
+            with open(os.path.join(folder, "model.safetensors"), "ab") as f:
+                f.write(b"more")
+            self.assertNotEqual(auto, weight_files_of(folder, None, "auto"))
+        self.assertEqual(weight_files_of("org/model", None, "auto"), "")
+
+    def test_checkpoint_fingerprint_skips_verification(self):
+        from sglang.srt.model_loader.loader import RunaiModelStreamerLoader
+        from sglang.srt.utils import model_file_verifier, runai_utils
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            shard = Path(folder, "model.safetensors")
+            shard.write_bytes(b"weights")
+            model_config = _model_config(model_path=folder)
+            checksum_source = "checksums.json"
+            for load_format, loader_cls in (
+                (LoadFormat.AUTO, DefaultModelLoader),
+                (LoadFormat.RUNAI_STREAMER, RunaiModelStreamerLoader),
+            ):
+                with (
+                    self.subTest(load_format=load_format),
+                    _runtime_context(model_path=folder, model_checksum=checksum_source),
+                    mock.patch.object(model_file_verifier, "verify") as verify,
+                    mock.patch.object(
+                        runai_utils, "list_safetensors", return_value=[str(shard)]
+                    ),
+                ):
+                    self.assertTrue(weight_files_of(folder, None, load_format.value))
+                    verify.assert_not_called()
+
+                    loader = loader_cls(LoadConfig(load_format=load_format))
+                    loader.download_model(model_config)
+                    verify.assert_called_once_with(
+                        model_path=folder, checksums_source=checksum_source
+                    )
+
+    def test_a_copy_of_the_same_files_matches(self):
+        """A re-downloaded or rsynced checkpoint keeps the names and sizes of
+        its files, not their modification times."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as copy,
+        ):
+            for folder, mtime in ((first, 1_000_000_000), (copy, 2_000_000_000)):
+                path = Path(folder, "model.safetensors")
+                path.write_bytes(b"s" * 8)
+                os.utime(path, ns=(mtime, mtime))
+            self.assertEqual(
+                weight_files_of(first, None, "auto"),
+                weight_files_of(copy, None, "auto"),
+            )
+
+    def test_a_format_that_finds_none_of_its_files_fails_as_the_load_would(self):
+        """Unlike a format that reads no checkpoint file, which has the
+        fingerprint of its name alone."""
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "model.safetensors").write_bytes(b"s" * 8)
+            with self.assertRaisesRegex(RuntimeError, "Cannot find any model weights"):
+                weight_files_of(folder, None, "pt")
+            self.assertTrue(weight_files_of(folder, None, "dummy"))
+
+
+class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
+    def test_a_format_that_selects_no_checkpoint_file_still_has_a_fingerprint(self):
+        """The daemon serves every load format. A store (presharded,
+        sharded_state), a remote source and dummy read no file of the
+        checkpoint directory: their fingerprint is the format alone, so a
+        daemon and an engine match only when they name the same format."""
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.weight_cache import daemon as daemon_module
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        self.assertFalse(hasattr(daemon_module, "check_daemon_load_format"))
+        published = get_context().override_server_args(model_path="dummy")
+        published.install()
+        self.addCleanup(published.restore)
+        formats = ("presharded", "sharded_state", "remote", "remote_instance", "dummy")
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "model.safetensors")
+            with open(path, "wb") as f:
+                f.write(b"s" * 8)
+            before = {fmt: weight_files_of(folder, None, fmt) for fmt in formats}
+            with open(path, "ab") as f:
+                f.write(b"more")
+            after = {fmt: weight_files_of(folder, None, fmt) for fmt in formats}
+            auto = weight_files_of(folder, None, "auto")
+        self.assertEqual(before, after)  # no checkpoint file is in it
+        self.assertEqual(len(set(before.values())), len(formats))
+        self.assertNotIn("", before.values())
+        self.assertNotIn(auto, before.values())
+
+    def test_daemon_starts_with_a_local_runai_checkpoint(self):
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.layers import moe
+        from sglang.srt.layers.quantization import fp4_utils, fp8_utils, unquant
+        from sglang.srt.model_loader.loader import RunaiModelStreamerLoader
+        from sglang.srt.runtime_context import (
+            ParallelContext,
+            RuntimeContext,
+            use_context,
         )
-        return SimpleNamespace(
-            model_path="/models/demo",
-            hf_config=hf_config,
-            quantization=None,
-            revision=None,
-            dtype="torch.float16",
+        from sglang.srt.utils import runai_utils
+        from sglang.srt.weight_cache import daemon
+        from sglang.srt.weight_cache.config import weight_files_of
+
+        with tempfile.TemporaryDirectory() as folder:
+            shard = Path(folder, "model-00001-of-00001.safetensors")
+            unindexed = Path(folder, "extra.safetensors")
+            save_file({"weight": torch.ones(1, 1)}, shard)
+            save_file({"weight": torch.zeros(1, 1)}, unindexed)
+            Path(folder, "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"weight": shard.name}})
+            )
+            model_config = _model_config(model_path=folder)
+            model = torch.nn.Linear(1, 1, bias=False)
+            with (
+                use_context(RuntimeContext(ParallelContext())),
+                get_context().override_server_args(
+                    model_path=folder, load_format="runai_streamer"
+                ) as server_args,
+                get_parallel().override(moe_dp_group=SimpleNamespace(world_size=1)),
+                mock.patch.object(
+                    daemon, "current_platform", device_type="cpu"
+                ) as platform,
+                mock.patch.object(torch, "set_num_threads"),
+                mock.patch.object(torch.cuda, "memory_reserved", return_value=0),
+                mock.patch.object(WeightCacheDaemon, "_init_distributed"),
+                mock.patch.object(
+                    WeightCacheDaemon, "_initialize_eplb_expert_location_metadata"
+                ),
+                mock.patch.object(moe, "initialize_moe_config"),
+                mock.patch.object(fp4_utils, "initialize_fp4_gemm_config"),
+                mock.patch.object(fp8_utils, "initialize_fp8_gemm_config"),
+                mock.patch.object(unquant, "initialize_bf16_gemm_config"),
+                mock.patch.object(
+                    ModelConfig, "from_server_args", return_value=model_config
+                ),
+                mock.patch(
+                    "sglang.srt.model_loader.loader.resolve_model_shared_experts",
+                    return_value=SharedExpertsConfig(),
+                ),
+                mock.patch.object(
+                    runai_utils,
+                    "list_safetensors",
+                    return_value=[str(shard), str(unindexed)],
+                ) as list_safetensors,
+                mock.patch.object(
+                    RunaiModelStreamerLoader, "load_model", return_value=model
+                ) as load_model,
+            ):
+                platform.is_cuda_alike.return_value = True
+                platform.get_device_uuid.return_value = "cpu-runai"
+                cache = WeightCacheDaemon(server_args, gpu_id=0, tp_rank=0, pp_rank=0)
+                cache.load()
+
+                list_safetensors.assert_called_once_with(path=folder)
+                load_model.assert_called_once()
+                self.assertIn("weight", cache.state_entries)
+                fingerprint = cache.config["weight_files"]
+                self.assertTrue(fingerprint)
+                unindexed.unlink()
+                list_safetensors.return_value = [str(shard)]
+                self.assertEqual(
+                    fingerprint, weight_files_of(folder, None, "runai_streamer")
+                )
+                save_file({"weight": torch.ones(2, 2)}, shard)
+                self.assertNotEqual(
+                    fingerprint, weight_files_of(folder, None, "runai_streamer")
+                )
+
+
+class TestDaemonPlacesExpertsLikeTheEngine(CustomTestCase):
+    def test_the_initial_map_is_set_without_eplb(self):
+        """ModelRunner.maybe_init_expert_location_metadata always sets it: a
+        static --init-expert-location map places the experts without EPLB too."""
+        from sglang.srt.runtime_context import get_context, get_parallel
+        from sglang.srt.weight_cache import daemon
+
+        placed = []
+        with (
+            get_context().override_server_args(model_path="dummy"),  # no EPLB
+            get_parallel().override(moe_ep_rank=0),
+            mock.patch(
+                "sglang.srt.eplb.expert_location."
+                "compute_initial_expert_location_metadata",
+                lambda model_config, moe_ep_rank: (model_config, moe_ep_rank),
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.set_global_expert_location_metadata",
+                placed.append,
+            ),
+        ):
+            daemon.WeightCacheDaemon._initialize_eplb_expert_location_metadata(
+                None, "config"
+            )
+        self.assertEqual(placed, [("config", 0)])
+
+
+class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
+    """While the weight cache is active the weights are the daemon's, shared
+    with every co-attached engine: in-place writers refuse."""
+
+    @staticmethod
+    def _weight_cache(mode="client"):
+        from sglang.srt.runtime_context import get_context
+
+        return get_context().override_server_args(
+            model_path="dummy", weight_cache_mode=mode
         )
 
+    def test_moving_experts_refuses(self):
+        from sglang.srt.eplb import expert_location_updater as updater
+
+        with (
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "moving experts"),
+        ):
+            updater.ExpertLocationUpdater().update({}, None, [], nnodes=1, rank=0)
+
+    def test_the_checker_reset_refuses(self):
+        from sglang.srt.model_executor import weight_checker
+
+        weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+        checker = weight_checker.WeightChecker.__new__(weight_checker.WeightChecker)
+        with (
+            mock.patch.object(
+                weight_checker.WeightChecker,
+                "_model_state",
+                lambda self: [("w", weight)],
+            ),
+            self._weight_cache(),
+            self.assertRaisesRegex(RuntimeError, "reset_tensors"),
+        ):
+            checker._reset_tensors()
+        self.assertTrue(torch.equal(weight, torch.ones(2)))
+
+    def test_a_weight_update_session_refuses(self):
+        """The scheduler asks every runner before it restores any weight."""
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        updater = weight_updater.WeightUpdater.__new__(weight_updater.WeightUpdater)
+        with self._weight_cache():
+            rejection = updater.load_rejection("begin_weight_update")
+        self.assertRegex(
+            rejection, r"^\[weight_cache\] begin_weight_update is not supported"
+        )
+
+    def test_writers_run_while_the_weight_cache_is_off(self):
+        from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
+
+        with self._weight_cache("off"):
+            assert_weight_cache_inactive("reset_tensors")
+
+
+class TestLoaderProtocolVersion(CustomTestCase):
     def test_old_daemon_does_not_trigger_a_disk_fallback(self):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
         from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
@@ -663,17 +1443,17 @@ class TestLoaderProtocolVersion(CustomTestCase):
                         ThreadPoolExecutor(max_workers=1) as executor,
                         mock.patch.object(loader, "_fallback_load") as fallback,
                         mock.patch(
-                            "sglang.srt.weight_cache.ipc_loader.get_parallel"
-                        ) as get_parallel,
+                            "sglang.srt.weight_cache.ipc_loader.build_load_spec"
+                        ) as build_load_spec,
                     ):
                         daemon = executor.submit(reply_as_old_daemon, listener)
                         with self.assertRaises(ProtocolVersionError):
                             loader.load_model(
-                                model_config=self._model_config(), device_config=None
+                                model_config=_model_config(), device_config=None
                             )
                         daemon.result(timeout=5)
                     fallback.assert_not_called()
-                    get_parallel.assert_not_called()
+                    build_load_spec.assert_not_called()
 
 
 if __name__ == "__main__":

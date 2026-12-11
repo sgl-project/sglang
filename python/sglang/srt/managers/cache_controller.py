@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
-    from sglang.srt.mem_cache.pool_host import HostKVCache
+    from sglang.srt.mem_cache.pool_host import HostKVCache, PoolEntry
 
 from sglang.srt.arg_groups.hicache_hook import UNIFIED_KEY_SCHEME_STORAGE_BACKENDS
 from sglang.srt.arg_groups.kv_shard_hook import (
@@ -723,9 +723,17 @@ class HiCacheController:
         self.prefetch_sync_thread = None
         self.backup_thread = None
 
-    # A subclass whose attach continues registering host pools after super()
-    # returns fires on_host_pools_registered() itself, once.
-    _registers_host_pools_after_super_attach = False
+    def _register_storage_pool(self, entry: PoolEntry) -> None:
+        if self._uses_unified_keys() and entry is not self.mem_pool_host.anchor_entry:
+            suffixes, chunk_spans = self._unified_sidecar_chunks(
+                entry,
+                model_name=self.storage_config.model_name,
+                attn_cp_size=self.storage_config.attn_cp_size,
+            )
+            self.storage_backend.register_unified_sidecar(
+                str(entry.name), suffixes, chunk_spans
+            )
+        self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
 
     def attach_storage_backend(
         self,
@@ -733,6 +741,7 @@ class HiCacheController:
         prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
+        host_pools: Optional[list[PoolEntry]] = None,
     ):
         """Attach (enable) storage backend at runtime.
 
@@ -755,6 +764,14 @@ class HiCacheController:
                 f"The unified key scheme supports the "
                 f"{', '.join(UNIFIED_KEY_SCHEME_STORAGE_BACKENDS)} storage "
                 f"backends; got {storage_backend!r}."
+            )
+        if (
+            key_scheme == "unified"
+            and storage_backend == "file"
+            and self._is_hybrid_pool_group()
+        ):
+            raise NotImplementedError(
+                "Unified file storage does not support sidecar pools."
             )
         if get_parallel().attn_dcp_size > 1:
             if self.host_memory_mode == "buffer_only":
@@ -839,8 +856,9 @@ class HiCacheController:
                 storage_backend, self.storage_config, self.storage_host_pool
             )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
-            if not self._registers_host_pools_after_super_attach:
-                self.storage_backend.on_host_pools_registered()
+            for entry in host_pools or ():
+                self._register_storage_pool(entry)
+            self.storage_backend.on_host_pools_registered()
 
             self.enable_storage = True
             # todo: threshold policy for prefetching
@@ -1005,6 +1023,7 @@ class HiCacheController:
         # DeepSeekV4TokenToKVPool has compressed MLA-style rank-replicated cache
         # data. storage only needs rank 0 to write it back.
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
         device = self.mem_pool_device
         router = getattr(device, "layer_router", None)
@@ -1055,7 +1074,30 @@ class HiCacheController:
                 or attn_cp_size == 1
                 or parallel.attn_tp_rank == 0
             )
-        unified_plan = self._build_unified_plan(model_name, attn_cp_size)
+        unified_plan = unified_pool_plans = None
+        if (
+            isinstance(device, (DeepSeekV4TokenToKVPool, DSATokenToKVPool))
+            and get_memory().hicache_storage_key_scheme == "unified"
+        ):
+            if attn_cp_size > 1 or dcp_size > 1:
+                raise NotImplementedError(
+                    "DeepSeek native page_unified storage does not support CP or DCP."
+                )
+            from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
+
+            build = (
+                hybrid_pool_assembler.build_dsv4_unified_pool_plans
+                if is_compressed_mla_model
+                else hybrid_pool_assembler.build_dsa_unified_pool_plans
+            )
+            unified_pool_plans = build(
+                model_name or "",
+                self.mem_pool_device,
+                self.mem_pool_host,
+                self.page_size,
+            )
+        else:
+            unified_plan = self._build_unified_plan(model_name, attn_cp_size)
         unified_chunk_spans = None
         if unified_plan is not None:
             # Keys are layer-major/head-minor; the physical page is head-major.
@@ -1088,6 +1130,7 @@ class HiCacheController:
             extra_config=storage_backend_extra_config,
             unified_suffixes=(unified_plan.suffixes if unified_plan else None),
             unified_chunk_spans=unified_chunk_spans,
+            unified_pool_plans=unified_pool_plans,
             dcp_size=dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
             logical_page_size=self.page_size if dcp_size > 1 else None,
@@ -1109,12 +1152,14 @@ class HiCacheController:
             if anchor_entry is not None
             else self.mem_pool_device
         )
+        hybrid = self._is_hybrid_pool_group()
         return self._plan_unified_pool(
             self.storage_host_pool,
             device_pool,
             model_name,
             attn_cp_size,
-            hybrid_entry=anchor_entry if self._is_hybrid_pool_group() else None,
+            hybrid_entry=anchor_entry if hybrid else None,
+            object_tag="full" if hybrid else "",
         )
 
     @staticmethod
