@@ -33,6 +33,8 @@ def test_musa_fa3_backend_has_flash_attn_func():
     # so every VL model died at vision warmup with NameError on MUSA.
     sentinel = object()
     original_fai = sys.modules.get("flash_attn_interface", sentinel)
+    # restored after the reload, so later tests keep the classes they were built on
+    original_vision = dict(vars(vision))
     real_is_musa, real_is_cuda = srt_utils.is_musa, srt_utils.is_cuda
     calls = []
 
@@ -61,7 +63,8 @@ def test_musa_fa3_backend_has_flash_attn_func():
             sys.modules.pop("flash_attn_interface", None)
         else:
             sys.modules["flash_attn_interface"] = original_fai
-        importlib.reload(vision)
+        vars(vision).clear()
+        vars(vision).update(original_vision)
 
     ((args, kwargs),) = calls
     assert all(a is q for a in args)
