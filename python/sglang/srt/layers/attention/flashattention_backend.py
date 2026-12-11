@@ -396,6 +396,19 @@ class FlashAttentionBackend(AttentionBackend):
                 f"the fa3 backend runs head_dim {model_head_dim} layers on FA4. "
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
+        # FlashAttention on SM8x takes FP16/BF16 inputs only, so an FP8 cache
+        # would fail at the first forward. The dtype can also come from the
+        # checkpoint (kv_cache_quant_algo FP8) with --kv-cache-dtype auto.
+        if (
+            device_capability[0] is not None
+            and device_capability[0] < 9
+            and self.kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        ):
+            raise ValueError(
+                "FlashAttention on SM8x supports only FP16 and BF16 inputs, so the "
+                f"fa3 backend cannot read a {self.kv_cache_dtype_str} KV cache. "
+                "Use --kv-cache-dtype bf16, or --attention-backend triton on SM89."
+            )
         self._init_flash_attention_functions(device_capability)
 
         # Store head info for precomputing FA3 scheduler metadata
