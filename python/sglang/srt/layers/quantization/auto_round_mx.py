@@ -184,9 +184,7 @@ def _from_native_mxfp_config(cls, config: dict[str, Any]):
     default = scheme(bits)
     default["targets"] = ["Linear"]
     groups["group_0"] = default
-    for index, (target, override) in enumerate(
-        extra_config.items(), start=1
-    ):
+    for index, (target, override) in enumerate(extra_config.items(), start=1):
         override_bits = int(override.get("bits", bits))
         override_type = str(override.get("data_type", "mx_fp")).lower()
         if override_bits >= 16 or override_type in {"float", "fp", "bf16"}:
