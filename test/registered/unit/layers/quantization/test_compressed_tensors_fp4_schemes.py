@@ -333,7 +333,7 @@ class TestW4A4Fp4ApplyWeights(CustomTestCase):
                 torch.zeros(x.shape[0], x.shape[1] // 16, dtype=torch.uint8),
             )
 
-        def fp4_gemm(x_fp4, w, x_sf, w_sf, alpha, out_dtype, n):
+        def fp4_gemm(x_fp4, w, x_sf, w_sf, alpha, out_dtype, n, batch_invariant):
             self.gemm_inputs.append(x_fp4)
             return torch.zeros(x_fp4.shape[0], n, dtype=out_dtype)
 

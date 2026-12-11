@@ -40,6 +40,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.fp4_utils import (
     fp4_quantize,
     get_fp4_gemm_runner_backend,
+    use_flashinfer_bi_fp4_gemm,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -125,6 +126,7 @@ def _sglang_fp4_gemm_fake(
     out_dtype: torch.dtype,
     out_features: int,
     quant_mode: str = "w4a4",
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     M = input.shape[-2]
     N = int(out_features)
@@ -141,6 +143,7 @@ def fp4_gemm(
     out_dtype: torch.dtype,
     out_features: int,
     quant_mode: str = "w4a4",
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     from sglang.kernels.ops.gemm import try_qwen3x_nvfp4_gemm
 
@@ -165,7 +168,15 @@ def fp4_gemm(
     backend = fp4_backend.get_flashinfer_backend()
     if quant_mode == "w4a4":
         return flashinfer_fp4_gemm(
-            input, weight, input_sf, weight_sf, alpha, out_dtype, backend=backend
+            input,
+            weight,
+            input_sf,
+            weight_sf,
+            alpha,
+            out_dtype,
+            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
+            backend="auto" if batch_invariant else backend,
+            batch_invariant=batch_invariant,
         )
     elif quant_mode == "w4a16":
         from flashinfer import mm_bf16_fp4
@@ -2251,6 +2262,7 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
                 layer.alpha,
                 output_dtype,
                 w_n,
+                batch_invariant=use_flashinfer_bi_fp4_gemm(x_fp4.device),
             )
 
             # Slice output to remove N-dimension padding

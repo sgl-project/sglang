@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 from sglang.srt.layers.quantization.fp4_utils import (
     fp4_quantize,
     get_fp4_gemm_runner_backend,
+    use_flashinfer_bi_fp4_gemm,
 )
 from sglang.srt.layers.quantization.modelopt_quant import (
     enable_flashinfer_fp4_gemm,
@@ -175,6 +176,7 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsLinearScheme):
             layer.alpha,
             output_dtype,
             w_n,
+            batch_invariant=use_flashinfer_bi_fp4_gemm(x_fp4.device),
         )
         if bias is not None:
             out = out + bias

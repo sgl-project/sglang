@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization import fp8_utils
+from sglang.srt.layers.quantization import batch_invariant_quant, fp8_utils
 from sglang.srt.layers.quantization.fp8 import (
     Fp8MoEMethod,
     _is_cuda,
@@ -83,6 +83,18 @@ class TestFlashinferBmmBiasEpilogueGate(unittest.TestCase):
         for rows, uses_epilogue in ((min_rows - 1, False), (min_rows, True)):
             with self.subTest(rows=rows):
                 self.assertIs(self._uses_epilogue(rows), uses_epilogue)
+
+    def test_batch_invariant_gemm_never_takes_the_epilogue(self):
+        """With FlashInfer's batch-invariant GEMM selected, a biased call keeps one
+        kernel at every row count: the torch._scaled_mm epilogue from the threshold
+        on would make a row's bits depend on the batch it is in."""
+        min_rows = fp8_utils._FP8_BIAS_EPILOGUE_MIN_ROWS
+        with patch.object(
+            batch_invariant_quant, "use_flashinfer_bi_gemm", return_value=True
+        ):
+            for rows in (min_rows - 1, min_rows):
+                with self.subTest(rows=rows):
+                    self.assertFalse(self._uses_epilogue(rows))
 
     def _uses_epilogue(self, rows):
         output = torch.zeros((rows, 3), dtype=torch.bfloat16)

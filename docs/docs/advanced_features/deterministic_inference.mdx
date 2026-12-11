@@ -205,7 +205,13 @@ On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic infe
 
 ## Quantization
 
-On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic inference runs MXFP8 activation quantization and the dense MXFP8 GEMM through FlashInfer's batch-invariant kernels (`mxfp8_quantize(..., batch_invariant=True)`, `mm_mxfp8(..., batch_invariant=True)`) instead of the previous quantizer and the pinned GEMM tactic: a row's bits depend neither on the batch it is in nor on autotuning. Kernels that fuse the quantization into an activation, norm or routing kernel are not used under the mode (the unfused kernel runs, then the quantizer). Weights keep SGLang's quantizer (they are quantized once), and the DeepGEMM-layout MXFP8 paths, the TRT-LLM dense backend and SM120 are unchanged. Shapes FlashInfer's batch-invariant kernels do not accept raise at startup with FlashInfer's `BatchInvariantUnsupportedError`; `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` restores the previous kernels (the MXFP8 activation quantizer and the pinned dense GEMM tactic). NVFP4 activation quantization follows the same route in a later change.
+On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic inference runs the following on FlashInfer's batch-invariant kernels, so a row's bits depend neither on the batch it is in nor on autotuning:
+
+- **MXFP8**: activation quantization and the dense GEMM (`mxfp8_quantize(..., batch_invariant=True)`, `mm_mxfp8(..., batch_invariant=True)`) instead of the previous quantizer and the pinned GEMM tactic. Kernels that fuse the quantization into an activation, norm or routing kernel are not used under the mode (the unfused kernel runs, then the quantizer). Weights keep SGLang's quantizer (they are quantized once), and the DeepGEMM-layout MXFP8 paths and the TRT-LLM dense backend are unchanged.
+- **Per-tensor FP8** (ModelOpt FP8 linears): the dense GEMM (`bmm_fp8(..., batch_invariant=True)`) instead of cuBLAS, which picks its kernel from the row count. A biased linear keeps this GEMM at every row count instead of changing to the `torch._scaled_mm` bias epilogue from 8192 rows.
+- **NVFP4 with static scales** (ModelOpt and compressed-tensors W4A4 linears): the dense GEMM (`mm_fp4(..., batch_invariant=True)`) instead of the `--fp4-gemm-backend` kernel; the default CuTe-DSL GEMM is not batch-invariant on SM107. `--fp4-gemm-backend flashinfer_trtllm` keeps the TRT-LLM GEMM (its weights are in its own layout), and `--quantization nvfp4_online` and weight-only NVFP4 (W4A16) are unchanged.
+
+For per-tensor FP8 and NVFP4 only the dense GEMM changes: activation quantization and MoE layers are unchanged. SM120 is unchanged for every format. Shapes FlashInfer's batch-invariant kernels do not accept raise at startup with FlashInfer's `BatchInvariantUnsupportedError`; `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` restores the previous kernels.
 
 ## Verification
 
