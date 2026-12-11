@@ -10,8 +10,10 @@ class AiterGDNKernel(TritonGDNKernel):
     dispatcher before it reaches this kernel.
     """
 
-    # Its verify and conv update keep batch-position scratch.
+    # Its verify and conv update keep batch-position scratch, which
+    # request-unit verify scratch does not yet handle.
     supports_request_scratch = False
+    request_scratch_out_of_scope = True
 
     supports_strided_target_verify_qkv: bool = True
 

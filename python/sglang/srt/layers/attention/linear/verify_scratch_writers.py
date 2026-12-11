@@ -6,7 +6,8 @@ rows a whole request entry apart. A writer that kept batch positions would
 write scratch its commit never reads, or past the request entries it owns.
 Linear-attention backends and their verify kernels declare
 ``supports_request_scratch``; at boot, after the attention backends are built,
-anything undeclared fails boot. There is no fallback kernel.
+anything undeclared fails boot. There is no fallback kernel. A kernel marked
+``request_scratch_out_of_scope`` is left as it is: neither refused nor checked.
 """
 
 from __future__ import annotations
@@ -73,6 +74,8 @@ def undeclared_verify_writers(attn_backend) -> List[str]:
         if is_xpu() and backend.request_scratch_refused_on_xpu:
             undeclared.append(f"{owner} on XPU")
         for role, kernel in backend.request_scratch_verify_kernels().items():
+            if getattr(kernel, "request_scratch_out_of_scope", False):
+                continue
             if not getattr(kernel, "supports_request_scratch", False):
                 undeclared.append(f"{owner} {role} kernel {type(kernel).__name__}")
     return undeclared

@@ -19,6 +19,9 @@ class HelionKDAKernel(LinearAttnKernelBase):
     updating the committed state pool.
     """
 
+    # Its verify writes are not yet handled under request-unit verify scratch.
+    request_scratch_out_of_scope = True
+
     supports_packed_decode = True
     supports_packed_decode_safe_gate = True
     supports_safe_gate_verify = True

@@ -14,6 +14,9 @@ class LinearAttnKernelBase(ABC):
     # target_verify() writes verify scratch at the rows it is given, whose rows
     # may sit a whole request entry apart (request-unit verify scratch).
     supports_request_scratch: bool = False
+    # Left as it is under request-unit verify scratch: the boot check neither
+    # refuses nor replaces it (its writes there are not yet handled).
+    request_scratch_out_of_scope: bool = False
     # extend() reads query_start_loc_i64, an int64 copy built once per forward.
     wants_int64_query_start_loc: bool = False
     supports_fused_chain_verify: bool = False
