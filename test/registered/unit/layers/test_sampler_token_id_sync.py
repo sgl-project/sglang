@@ -1,8 +1,7 @@
-"""Sampler._sync_token_ids_across_tp reduces sampled token ids with min across a two-rank TP group."""
+"""Sampled token IDs and their logprobs must agree after TP synchronization."""
 
 import socket
 import unittest
-from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -17,11 +16,12 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
 from sglang.srt.layers.sampler import Sampler
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 register_cpu_ci(est_time=32, suite="base-a-test-cpu")
-
-_GRAMMAR_BATCH = SimpleNamespace(grammars=[object()])
 
 
 def _free_port() -> int:
@@ -31,9 +31,11 @@ def _free_port() -> int:
 
 
 def _sampler(group) -> Sampler:
-    # Only the attribute _sync_token_ids_across_tp reads; the constructor needs a model.
+    # The constructor needs a distributed runtime; use the real TP group directly.
     s = Sampler.__new__(Sampler)
+    torch.nn.Module.__init__(s)
     s.tp_sync_group = group
+    s.output_logprob_processor = OutputLogprobProcessor()
     return s
 
 
@@ -42,15 +44,30 @@ def _two_rank_worker(rank: int, port: int, results) -> None:
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
     )
     try:
-        ids = torch.tensor([5, 1, 7]) if rank == 0 else torch.tensor([3, 4, 7])
-        _sampler(dist.group.WORLD)._sync_token_ids_across_tp(ids, _GRAMMAR_BATCH)
+        # Each rank loses one local argmax to MIN; the last row already agrees.
+        local_ids = [5, 1, 7] if rank == 0 else [3, 4, 7]
+        logits = torch.zeros(3, 8)
+        logits[torch.arange(3), local_ids] = 2.0
+        output = LogitsProcessorOutput(next_token_logits=logits)
+        info = SamplingBatchInfo.greedy(3, vocab_size=8, device="cpu")
+        info.grammars = [object()] * 3
+        ids = _sampler(dist.group.WORLD).forward(
+            output,
+            info,
+            return_logprob=True,
+            top_logprobs_nums=[0] * 3,
+            token_ids_logprobs=[None] * 3,
+            positions=torch.arange(3),
+        )
+        expected = logits.log_softmax(dim=-1)[torch.arange(3), ids]
+        torch.testing.assert_close(output.next_token_logprobs, expected)
         results[rank] = ids.tolist()
     finally:
         dist.destroy_process_group()
 
 
 class TestSamplerTokenIdSync(CustomTestCase):
-    def test_two_rank_group_still_reduces_with_min(self):
+    def test_logprobs_follow_min_reduced_token_ids(self):
         ctx = mp.get_context("fork")
         with ctx.Manager() as manager:
             results = manager.dict()
