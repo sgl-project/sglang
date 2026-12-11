@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, List, Optional, Union
 
+import numpy as np
 import torch
 from PIL import Image
 from transformers import BaseImageProcessor, ProcessorMixin
@@ -493,10 +494,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             text_len = start - st
             if text_len > 0:
                 position_segments.append(
-                    torch.arange(text_len, dtype=dtype, device=device)
-                    .view(1, -1)
-                    .expand(3, -1)
-                    + next_pos
+                    np.broadcast_to(
+                        np.arange(next_pos, next_pos + text_len), (3, text_len)
+                    )
                 )
                 next_pos += text_len
 
@@ -511,41 +511,35 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if num_image_tokens != end - start + 1:
                 return None
 
-            t_index = (
-                torch.arange(llm_grid_t, dtype=dtype, device=device)
-                .view(-1, 1)
-                .expand(llm_grid_t, llm_grid_h * llm_grid_w)
-                .reshape(-1)
-            )
-            h_index = (
-                torch.arange(llm_grid_h, dtype=dtype, device=device)
-                .view(1, -1, 1)
-                .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-                .reshape(-1)
-            )
-            w_index = (
-                torch.arange(llm_grid_w, dtype=dtype, device=device)
-                .view(1, 1, -1)
-                .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-                .reshape(-1)
-            )
-            position_segments.append(
-                torch.stack([t_index, h_index, w_index]) + next_pos
-            )
+            grid_shape = (llm_grid_t, llm_grid_h, llm_grid_w)
+            t_index = np.broadcast_to(
+                np.arange(llm_grid_t).reshape(-1, 1, 1), grid_shape
+            ).reshape(-1)
+            h_index = np.broadcast_to(
+                np.arange(llm_grid_h).reshape(1, -1, 1), grid_shape
+            ).reshape(-1)
+            w_index = np.broadcast_to(
+                np.arange(llm_grid_w).reshape(1, 1, -1), grid_shape
+            ).reshape(-1)
+            position_segments.append(np.stack([t_index, h_index, w_index]) + next_pos)
             next_pos += max(llm_grid_t, llm_grid_h, llm_grid_w)
             st = end + 1
 
         if st < input_len:
             text_len = input_len - st
             position_segments.append(
-                torch.arange(text_len, dtype=dtype, device=device)
-                .view(1, -1)
-                .expand(3, -1)
-                + next_pos
+                np.broadcast_to(np.arange(next_pos, next_pos + text_len), (3, text_len))
             )
 
-        mrope_positions = torch.cat(position_segments, dim=1).unsqueeze(1)
-        mrope_position_delta = (mrope_positions.max() + 1 - input_len).reshape(1, 1)
+        # Built in numpy: this runs on the tokenizer's event loop,
+        # where a torch op over a long prompt would enter the intra-op thread pool.
+        positions = np.concatenate(position_segments, axis=1)
+        mrope_positions = (
+            torch.from_numpy(positions).to(dtype=dtype, device=device).unsqueeze(1)
+        )
+        mrope_position_delta = torch.tensor(
+            [[int(positions.max()) + 1 - input_len]], dtype=dtype, device=device
+        )
         return mrope_positions, mrope_position_delta
 
     @classmethod
@@ -1036,12 +1030,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             for grid, offset in zip(image_grid_thw, offsets)
         ]
-        input_ids = torch.tensor(input_ids_list, dtype=torch.long)
         mrope_result = self._compute_image_only_mrope_positions_from_offsets(
-            input_len=input_ids.numel(),
+            input_len=len(input_ids_list),
             mm_items=template_items,
-            dtype=input_ids.dtype,
-            device=input_ids.device,
+            dtype=torch.long,
+            device=torch.device("cpu"),
         )
         if mrope_result is None:
             mrope_result = self.compute_mrope_positions(input_ids_list, template_items)
