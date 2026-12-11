@@ -2038,6 +2038,11 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Static-template DDTree branching width for DFLASH (1 disables tree drafting;
+    # values > 1, e.g. 3, enable device-side static-template DDTree verification).
+    SGLANG_DFLASH_DDTREE_TOP_B = EnvInt(1)
+    # Optional slot-0 top1-top2 log-prob margin for DDTree linear fast-path (<= 0 disables).
+    SGLANG_DFLASH_DDTREE_GAP_THRESHOLD = EnvFloat(0.0)
     # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
