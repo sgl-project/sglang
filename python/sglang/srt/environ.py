@@ -1218,8 +1218,8 @@ class Envs:
     # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
     # vendored tlx.ops collectives (kernels/ops/communication/tlx_collectives_*) instead of RCCL / aiter. Their symmetric
     # workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that allocated): 160 fits the reduce-scatter
-    # of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled reads are link-bound from about 8 MB per
-    # rank, where RCCL's all-gather is faster.
+    # of a 16K-token chunk. Larger transfers stay on RCCL / aiter. From 1 MiB per rank the pull gives each program
+    # one peer (~375 GB/s inbound on 8 x MI355X, ahead of RCCL and aiter's custom all-gather at 16-32 MB).
     SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
     # gfx950 Muse Spark decode steps: the FP32 vocab-shard logits gather before the final softcap (target verify of
     # sampled batches) and the DFlash context fc's column-slice gather run pulled TLX all-gathers on their own workspace
@@ -1231,7 +1231,7 @@ class Envs:
     # reduce-scatter (sequence-parallel prefill) or all-reduce (decode / verify) of zero-padded local lookups.
     SGLANG_ROCM_MUSE_PEER_EMBEDDING = EnvBool(False)
     SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
-    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
+    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(32 << 20)
     # With SGLANG_USE_TLX_SP_COLLECTIVES, the larger token-shard all-gathers (the MXFP4 MoE input rows) run the TLX push
     # all-gather (kernels/ops/communication/tlx_push_all_gather.py, an 8 MB-per-rank uncached receive slot) instead of
     # aiter's custom all-gather.
