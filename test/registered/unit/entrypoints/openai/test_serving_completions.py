@@ -130,6 +130,17 @@ class ServingCompletionTestCase(unittest.TestCase):
 
     # ---------- echo-handling ----------
 
+    def test_echo_with_logprobs_scores_prompt_without_warning(self):
+        """echo + logprobs returns prompt logprobs, so no log line may deny it."""
+        req = CompletionRequest(
+            model="x", prompt="Hello", max_tokens=1, echo=True, logprobs=5
+        )
+        with self.assertNoLogs(
+            "sglang.srt.entrypoints.openai.serving_completions", level="WARNING"
+        ):
+            internal, _ = self.sc._convert_to_internal_request(req)
+        self.assertEqual(internal.logprob_start_len, 0)
+
     # ---------- response_format handling ----------
 
     def test_response_format_json_schema_missing_schema(self):

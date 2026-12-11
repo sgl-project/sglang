@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
@@ -43,8 +42,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.parser.template_manager import TemplateManager
 
-logger = logging.getLogger(__name__)
-
 
 class OpenAIServingCompletion(OpenAIServingBase):
     """Handler for /v1/completion requests"""
@@ -74,18 +71,12 @@ class OpenAIServingCompletion(OpenAIServingBase):
         raw_request: Request = None,
     ) -> tuple[GenerateReqInput, CompletionRequest]:
         """Convert OpenAI completion request to internal format"""
-        # NOTE: with openai API, the prompt's logprobs are always not computed
-        if request.echo and request.logprobs is not None:
-            logger.warning(
-                "Echo is not compatible with logprobs. "
-                "To compute logprobs of input prompt, please use the native /generate API."
-            )
         # Process prompt
         prompt = request.prompt
         if self.template_manager.completion_template_name is not None:
             prompt = generate_completion_prompt_from_request(request)
 
-        # Set logprob start length based on echo and logprobs
+        # echo with logprobs >= 1 also scores the prompt; otherwise only the output.
         if request.echo and request.logprobs:
             logprob_start_len = 0
         else:
