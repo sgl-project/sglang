@@ -1,80 +1,40 @@
-name: Isolated native LTX HQ comparison
-run-name: "Diagnostic only: native LTX-2.3 HQ, one H100, two stacks"
+name: Isolated native Wan720 comparison
+run-name: "Diagnostic only: Wan 720p conditioning, one H100 pair"
 on: workflow_dispatch
-
 permissions:
   contents: read
-  actions: read
-
 jobs:
   compare:
-    if: github.repository == 'sgl-project/sglang' && github.ref == 'refs/heads/codex/torch215-hq-h100-doctor-1209'
-    runs-on: 1-gpu-h100
-    timeout-minutes: 110
+    if: github.repository == 'sgl-project/sglang' && github.ref == 'refs/heads/codex/torch215-wan720-h100-1211'
+    runs-on: 2-gpu-h100
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Allocate private storage and check hardware
-        shell: bash
+      - name: Create private scratch
         run: |
           set -euo pipefail
           umask 077
-          root=$(mktemp -d "$RUNNER_TEMP/ltx-hq-$GITHUB_RUN_ID-XXXXXXXX")
-          printf 'HQ_DIAG_ROOT=%s\nHQ_PROBE_PATH=%s\n' "$root" "$GITHUB_WORKSPACE/scripts/ci/diagnostics/hq_h100/probe" >> "$GITHUB_ENV"
-          mkdir -m 700 "$root/report" "$root/cuda-cache"
-          export CUDA_CACHE_PATH="$root/cuda-cache"
-          /opt/sglang-ci-py3.12/bin/python -I -B - <<'PY'
-          import torch
-          count = torch.cuda.device_count()
-          if count != 1 or "H100" not in torch.cuda.get_device_name(0):
-              raise SystemExit(f"Need exactly one assigned H100, got {count} visible GPU(s)")
-          print(torch.cuda.get_device_name(0))
-          PY
-          df -h "$root"
-      - name: Obtain and verify the two historical native media references
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          umask 077
-          for id in 15905063678 16116087389; do
-            curl --fail --silent --show-error --location --retry 2 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              "$GITHUB_API_URL/repos/sgl-project/sglang/actions/artifacts/$id/zip" -o "$HQ_DIAG_ROOT/$id.zip"
-          done
-          /opt/sglang-ci-py3.12/bin/python -I -B scripts/ci/diagnostics/hq_h100/endpoints.py "$HQ_DIAG_ROOT" --extract
-      - name: Observe the first stage-1 forward on both native stacks
-        timeout-minutes: 98
-        run: bash scripts/ci/diagnostics/hq_h100/run.sh
-      - name: Verify both historical MP4s and their decoded streams independently
-        if: ${{ !cancelled() && env.HQ_DIAG_ROOT != '' }}
-        run: |
-          /opt/sglang-ci-py3.12/bin/python -I -B scripts/ci/diagnostics/hq_h100/endpoints.py "$HQ_DIAG_ROOT"
-      - name: Retain diagnostic summaries only
-        if: ${{ !cancelled() && env.HQ_DIAG_ROOT != '' }}
+          root=$(mktemp -d "$RUNNER_TEMP/wan720-$GITHUB_RUN_ID-XXXXXXXX")
+          mkdir -m 700 "$root/report" "$root/preflight"
+          printf 'WAN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - name: Validate both native controls before the conditioning-only intervention
+        timeout-minutes: 111
+        run: bash scripts/ci/diagnostics/wan_h100/run.sh
+      - name: Upload numerical verdicts only
+        if: ${{ !cancelled() && env.WAN_ROOT != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: h100-ltx-hq-summaries
-          path: |
-            ${{ env.HQ_DIAG_ROOT }}/report/driver-failure.json
-            ${{ env.HQ_DIAG_ROOT }}/report/capture-A.json
-            ${{ env.HQ_DIAG_ROOT }}/report/capture-B.json
-            ${{ env.HQ_DIAG_ROOT }}/report/driver-A.json
-            ${{ env.HQ_DIAG_ROOT }}/report/driver-B.json
-            ${{ env.HQ_DIAG_ROOT }}/report/endpoints.json
-            ${{ env.HQ_DIAG_ROOT }}/report/first-dit.json
-          if-no-files-found: warn
+          name: wan720-h100-verdicts
+          if-no-files-found: error
           retention-days: 5
-      - name: Delete this run's scratch, never shared weights or environments
-        if: ${{ always() && env.HQ_DIAG_ROOT != '' }}
-        shell: bash
-        run: |
-          python3 -I -B - <<'PY'
-          import os, shutil
-          from pathlib import Path
-          root = Path(os.environ["HQ_DIAG_ROOT"])
-          if root.is_symlink() or root.parent.resolve() != Path(os.environ["RUNNER_TEMP"]).resolve() or not root.name.startswith("ltx-hq-" + os.environ["GITHUB_RUN_ID"] + "-"):
-              raise SystemExit("Refusing unknown scratch directory")
-          shutil.rmtree(root)
-          PY
+          path: |
+            ${{ env.WAN_ROOT }}/report/status.json
+            ${{ env.WAN_ROOT }}/report/A.json
+            ${{ env.WAN_ROOT }}/report/B.json
+            ${{ env.WAN_ROOT }}/report/D.json
+            ${{ env.WAN_ROOT }}/report/comparison.json
+      - name: Clean up only this allocation
+        if: ${{ always() && env.WAN_ROOT != '' }}
+        run: python3 -I -B scripts/ci/diagnostics/wan_h100/cleanup.py

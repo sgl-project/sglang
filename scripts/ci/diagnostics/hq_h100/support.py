@@ -300,14 +300,14 @@ def arm_cache(root, label):
         )
 
 
-def pytest_status(xml, rc, phases=None):
+def pytest_status(xml, rc, phases=None, *, case=CASE, cls="TestDiffusionServerOneGpu"):
     tree = ET.parse(xml)
     cases = tree.findall(".//testcase")
     require(
         len(cases) == 1
-        and cases[0].get("name") == f"test_diffusion_generation[{CASE}]"
-        and cases[0].get("classname", "").endswith("TestDiffusionServerOneGpu"),
-        "not exactly the native HQ node",
+        and cases[0].get("name") == f"test_diffusion_generation[{case}]"
+        and cases[0].get("classname", "").endswith(cls),
+        "not exactly the requested native node",
     )
     require(
         not tree.findall(".//skipped") and not tree.findall(".//error"),
@@ -322,7 +322,10 @@ def pytest_status(xml, rc, phases=None):
                 ("call", "failed" if rc else "passed"),
                 ("teardown", "passed"),
             ]
-            and all(r["testcase"].endswith(NODE_SUFFIX) for r in phases),
+            and all(
+                r["testcase"].endswith(f"::{cls}::test_diffusion_generation[{case}]")
+                for r in phases
+            ),
             "unexpected native pytest phases",
         )
     if rc == 0 and not failures:
@@ -342,8 +345,8 @@ def pytest_status(xml, rc, phases=None):
         )
         msg = phases[1]["error"]
     msg = re.sub(r"^(?:Failed|(?:[\w.]+\.)?PerformanceValidationError): ", "", msg)
-    head = f"[request 1/1] Diffusion testcase '{CASE}' failed "
-    consistency = f"Consistency check failed for {CASE}:"
+    head = f"[request 1/1] Diffusion testcase '{case}' failed "
+    consistency = f"Consistency check failed for {case}:"
     perf = r"Validation failed for '[^'\n]+'\."
     categories = re.findall(r"(?:^|\n|(?<=\[request 1/1\]) )\[([^\]\n]+)\]", msg)
     require(
@@ -485,7 +488,7 @@ def verdict(root, label, trace, rc, revision, uuid):
     )
 
 
-def native_failure(work, data):
+def native_failure(work, data, node_suffix=NODE_SUFFIX):
     """Project only closed enums from the HQ records; never publish native error text."""
     phases = work / "artifacts/diffusion-test-summary.json"
     if not phases.is_file():
@@ -504,7 +507,7 @@ def native_failure(work, data):
         for row in records:
             when, status = row["phase"], row["status"]
             if (
-                not row["testcase"].endswith(NODE_SUFFIX)
+                not row["testcase"].endswith(node_suffix)
                 or when not in expected
                 or when in by_phase
                 or status not in ("passed", "failed", "skipped")
