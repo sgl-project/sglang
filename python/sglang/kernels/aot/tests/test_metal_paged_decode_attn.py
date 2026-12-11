@@ -137,20 +137,28 @@ def _make_poisoned_quant_pool_inputs(
         seed=seed,
         with_sinks=with_sinks,
     )
-    # Replace slot 0 NaNs temporarily so mx.quantize only touches valid data,
-    # then poison slot 0 scales/biases with NaN to ensure slot 0 is never read.
     raw_k[0:1] = mx.zeros((1, num_kv_heads, head_dim), dtype=dtype)
     raw_v[0:1] = mx.zeros((1, num_kv_heads, head_dim), dtype=dtype)
     k_q, k_s, k_b = mx.quantize(raw_k, group_size=group_size, bits=bits)
     v_q, v_s, v_b = mx.quantize(raw_v, group_size=group_size, bits=bits)
 
     nan_meta = mx.full(k_s[0:1].shape, float("nan"), dtype=dtype)
-    k_s[0:1] = nan_meta
-    k_b[0:1] = nan_meta
-    v_s[0:1] = nan_meta
-    v_b[0:1] = nan_meta
+    k_s[0:1], k_b[0:1], v_s[0:1], v_b[0:1] = nan_meta, nan_meta, nan_meta, nan_meta
     mx.eval(k_q, k_s, k_b, v_q, v_s, v_b)
-    return q, k_q, k_s, k_b, v_q, v_s, v_b, page_table, seq_lens, sinks
+    return q, (k_q, k_s, k_b, v_q, v_s, v_b), page_table, seq_lens, sinks
+
+
+def _dequant_qpool(qpool, num_kv_heads: int, head_dim: int, dtype, bits: int):
+    import mlx.core as mx
+
+    k_q, k_s, k_b, v_q, v_s, v_b = qpool
+    nan_slot = mx.full((1, num_kv_heads, head_dim), float("nan"), dtype=dtype)
+    k_deq = mx.dequantize(k_q[1:], k_s[1:], k_b[1:], group_size=64, bits=bits)
+    v_deq = mx.dequantize(v_q[1:], v_s[1:], v_b[1:], group_size=64, bits=bits)
+    return (
+        mx.concatenate([nan_slot, k_deq.astype(dtype)], axis=0),
+        mx.concatenate([nan_slot, v_deq.astype(dtype)], axis=0),
+    )
 
 
 @unittest.skipUnless(
@@ -366,6 +374,27 @@ class TestMetalPagedDecodeAttn(unittest.TestCase):
             mx.allclose(k_pool_skip[write_slots_list[0]], before_k, atol=1e-5).item()
         )
 
+    def _run_no_leak_loop(self, invoke, *, evaluate: bool, label: str):
+        import mlx.core as mx
+
+        for _ in range(10):
+            res = invoke()
+            mx.eval(*(res if isinstance(res, tuple) else (res,)))
+            del res
+        gc.collect()
+        mx.synchronize()
+        baseline = mx.get_active_memory()
+
+        for _ in range(1000):
+            res = invoke()
+            if evaluate:
+                mx.eval(*(res if isinstance(res, tuple) else (res,)))
+            del res
+        gc.collect()
+        mx.synchronize()
+        delta = mx.get_active_memory() - baseline
+        self.assertEqual(delta, 0, f"{label} grew by {delta} bytes")
+
     def _assert_no_leak(self, *, evaluate: bool, write_kv: bool):
         import mlx.core as mx
         from sgl_kernel.metal import paged_decode_attn, paged_decode_attn_write_kv
@@ -421,26 +450,10 @@ class TestMetalPagedDecodeAttn(unittest.TestCase):
                 sinks=sinks,
             )
 
-        for _ in range(10):
-            res = invoke()
-            mx.eval(*(res if isinstance(res, tuple) else (res,)))
-            del res
-        gc.collect()
-        mx.synchronize()
-        baseline = mx.get_active_memory()
-
-        for _ in range(1000):
-            res = invoke()
-            if evaluate:
-                mx.eval(*(res if isinstance(res, tuple) else (res,)))
-            del res
-        gc.collect()
-        mx.synchronize()
-        delta = mx.get_active_memory() - baseline
-        self.assertEqual(
-            delta,
-            0,
-            f"active memory grew by {delta} bytes (evaluate={evaluate}, write_kv={write_kv})",
+        self._run_no_leak_loop(
+            invoke,
+            evaluate=evaluate,
+            label=f"active memory (evaluate={evaluate}, write_kv={write_kv})",
         )
 
     def test_no_memory_leak(self):
@@ -449,17 +462,48 @@ class TestMetalPagedDecodeAttn(unittest.TestCase):
                 with self.subTest(evaluate=evaluate, write_kv=write_kv):
                     self._assert_no_leak(evaluate=evaluate, write_kv=write_kv)
 
+    def _quant_invoke(
+        self, fn, q, qpool, pt, sl, *, nq, nk, hd, bits, sinks=None, write_args=None
+    ):
+        kw = dict(
+            head_dim=hd,
+            num_qo_heads=nq,
+            num_kv_heads=nk,
+            scale=1.0 / math.sqrt(hd),
+            bits=bits,
+            group_size=64,
+            sinks=sinks,
+        )
+        if write_args is not None:
+            kn, vn, ws = write_args
+            return fn(q, kn, vn, *qpool, pt, sl, ws, **kw)
+        return fn(q, *qpool, pt, sl, **kw)
+
+    def _assert_quant_ref(self, got, q, qpool, pt, sl, nk, hd, dtype, bits, sinks):
+        import mlx.core as mx
+
+        kd, vd = _dequant_qpool(qpool, nk, hd, dtype, bits)
+        ref = _reference_paged_decode(
+            q, kd, vd, pt, sl, scale=1.0 / math.sqrt(hd), sinks=sinks
+        )
+        mx.eval(got, ref)
+        atol, rtol = _tolerances(dtype)
+        self.assertFalse(mx.isnan(got).any().item())
+        self.assertTrue(
+            mx.allclose(
+                got.astype(mx.float32), ref.astype(mx.float32), atol=atol, rtol=rtol
+            ).item()
+        )
+
     def test_quant_1pass_and_2pass_match_dequant_reference(self):
         import mlx.core as mx
         from sgl_kernel.metal import paged_decode_attn_quant
 
         configs = [
-            # 1-pass cases
             (8, 4, [1, 7, 33, 64], 8, 8, 64, mx.float32, False),
             (4, 4, [3, 19, 64, 128], 16, 4, 128, mx.float16, False),
             (8, 4, [5, 16, 31, 48], 16, 2, 256, mx.float16, False),
             (4, 4, [4, 12, 32, 64], 12, 4, 128, mx.bfloat16, True),
-            # 2-pass Split-KV ragged cases
             (
                 8,
                 8,
@@ -476,76 +520,33 @@ class TestMetalPagedDecodeAttn(unittest.TestCase):
         ]
         for idx, (bits, bs, slens, nq, nk, hd, dtype, with_sinks) in enumerate(configs):
             with self.subTest(
-                bits=bits,
-                bs=bs,
-                slens=slens,
-                nq=nq,
-                nk=nk,
-                hd=hd,
-                dtype=dtype,
-                sinks=with_sinks,
+                bits=bits, hd=hd, dtype=dtype, sinks=with_sinks, max_l=max(slens)
             ):
-                q, k_q, k_s, k_b, v_q, v_s, v_b, page_table, seq_lens, sinks = (
-                    _make_poisoned_quant_pool_inputs(
-                        batch_size=bs,
-                        seq_lens_list=slens,
-                        num_qo_heads=nq,
-                        num_kv_heads=nk,
-                        head_dim=hd,
-                        dtype=dtype,
-                        bits=bits,
-                        seed=500 + idx,
-                        with_sinks=with_sinks,
-                    )
-                )
-                scale = 1.0 / math.sqrt(hd)
-                got = paged_decode_attn_quant(
-                    q,
-                    k_q,
-                    k_s,
-                    k_b,
-                    v_q,
-                    v_s,
-                    v_b,
-                    page_table,
-                    seq_lens,
-                    head_dim=hd,
+                q, qpool, pt, sl, sinks = _make_poisoned_quant_pool_inputs(
+                    batch_size=bs,
+                    seq_lens_list=slens,
                     num_qo_heads=nq,
                     num_kv_heads=nk,
-                    scale=scale,
+                    head_dim=hd,
+                    dtype=dtype,
                     bits=bits,
-                    group_size=64,
-                    sinks=sinks,
+                    seed=500 + idx,
+                    with_sinks=with_sinks,
                 )
-                # Independent reference: dequantize valid slots and compute exact float SDPA
-                k_deq = mx.dequantize(
-                    k_q[1:], k_s[1:], k_b[1:], group_size=64, bits=bits
-                )
-                v_deq = mx.dequantize(
-                    v_q[1:], v_s[1:], v_b[1:], group_size=64, bits=bits
-                )
-                nan_slot = mx.full((1, nk, hd), float("nan"), dtype=dtype)
-                k_pool_deq = mx.concatenate([nan_slot, k_deq.astype(dtype)], axis=0)
-                v_pool_deq = mx.concatenate([nan_slot, v_deq.astype(dtype)], axis=0)
-                ref = _reference_paged_decode(
+                got = self._quant_invoke(
+                    paged_decode_attn_quant,
                     q,
-                    k_pool_deq,
-                    v_pool_deq,
-                    page_table,
-                    seq_lens,
-                    scale=scale,
+                    qpool,
+                    pt,
+                    sl,
+                    nq=nq,
+                    nk=nk,
+                    hd=hd,
+                    bits=bits,
                     sinks=sinks,
                 )
-                mx.eval(got, ref)
-                atol, rtol = _tolerances(dtype)
-                self.assertFalse(mx.isnan(got).any().item())
-                self.assertTrue(
-                    mx.allclose(
-                        got.astype(mx.float32),
-                        ref.astype(mx.float32),
-                        atol=atol,
-                        rtol=rtol,
-                    ).item()
+                self._assert_quant_ref(
+                    got, q, qpool, pt, sl, nk, hd, dtype, bits, sinks
                 )
 
     def test_quant_write_kv_mx_dequantize_compatibility_and_skip_sentinel(self):
@@ -558,214 +559,137 @@ class TestMetalPagedDecodeAttn(unittest.TestCase):
             (8, 2, [4, 32], 8, 4, 64, mx.float32, False),
             (4, 2, [8, 40], 8, 2, 256, mx.float16, True),
         ]
-        for idx, (bits, bs, prefix_lens, nq, nk, hd, dtype, with_sinks) in enumerate(
-            cases
-        ):
+        for idx, (bits, bs, plens, nq, nk, hd, dtype, with_sinks) in enumerate(cases):
             with self.subTest(bits=bits, hd=hd, dtype=dtype, sinks=with_sinks):
-                valid_lens = [length + 1 for length in prefix_lens]
-                q, k_q, k_s, k_b, v_q, v_s, v_b, page_table, seq_lens, sinks = (
-                    _make_poisoned_quant_pool_inputs(
-                        batch_size=bs,
-                        seq_lens_list=valid_lens,
-                        num_qo_heads=nq,
-                        num_kv_heads=nk,
-                        head_dim=hd,
-                        dtype=dtype,
-                        bits=bits,
-                        seed=600 + idx,
-                        with_sinks=with_sinks,
-                    )
+                vlens = [length + 1 for length in plens]
+                q, qpool, pt, sl, sinks = _make_poisoned_quant_pool_inputs(
+                    batch_size=bs,
+                    seq_lens_list=vlens,
+                    num_qo_heads=nq,
+                    num_kv_heads=nk,
+                    head_dim=hd,
+                    dtype=dtype,
+                    bits=bits,
+                    seed=600 + idx,
+                    with_sinks=with_sinks,
                 )
-                write_slots_list = [
-                    int(page_table[i, valid_lens[i] - 1].item()) for i in range(bs)
-                ]
-                write_slots = mx.array(write_slots_list, dtype=mx.int32)
+                w_list = [int(pt[i, vlens[i] - 1].item()) for i in range(bs)]
+                wslots = mx.array(w_list, dtype=mx.int32)
                 k_new = mx.random.normal((bs, nk, hd)).astype(dtype) * 0.5
                 v_new = mx.random.normal((bs, nk, hd)).astype(dtype) * 0.5
-                # Exercise constant (g_max == g_min) and all-negative groups in slot 0 of batch
                 k_new[0, 0, :64] = mx.zeros((64,), dtype=dtype)
                 v_new[0, 0, :64] = mx.full((64,), -1.5, dtype=dtype)
                 if hd >= 128:
                     k_new[0, 0, 64:128] = -mx.abs(k_new[0, 0, 64:128]) - 0.5
-                mx.eval(k_new, v_new, write_slots)
+                mx.eval(k_new, v_new, wslots)
 
-                scale = 1.0 / math.sqrt(hd)
-                got, k_qn, k_sn, k_bn, v_qn, v_sn, v_bn = (
-                    paged_decode_attn_quant_write_kv(
-                        q,
-                        k_new,
-                        v_new,
-                        k_q,
-                        k_s,
-                        k_b,
-                        v_q,
-                        v_s,
-                        v_b,
-                        page_table,
-                        seq_lens,
-                        write_slots,
-                        head_dim=hd,
-                        num_qo_heads=nq,
-                        num_kv_heads=nk,
-                        scale=scale,
-                        bits=bits,
-                        group_size=64,
-                        sinks=sinks,
-                    )
+                got, *qnew = paged_decode_attn_quant_write_kv(
+                    q,
+                    k_new,
+                    v_new,
+                    *qpool,
+                    pt,
+                    sl,
+                    wslots,
+                    head_dim=hd,
+                    num_qo_heads=nq,
+                    num_kv_heads=nk,
+                    scale=1.0 / math.sqrt(hd),
+                    bits=bits,
+                    group_size=64,
+                    sinks=sinks,
                 )
-                mx.eval(got, k_qn, k_sn, k_bn, v_qn, v_sn, v_bn)
-
-                # Verify mx.dequantize and mx.quantized_matmul compatibility on written slots
-                slots_mx = mx.array(write_slots_list, dtype=mx.int32)
-                k_deq_written = mx.dequantize(
-                    k_qn[slots_mx],
-                    k_sn[slots_mx],
-                    k_bn[slots_mx],
+                k_qn, k_sn, k_bn = qnew[0], qnew[1], qnew[2]
+                k_dw = mx.dequantize(
+                    k_qn[wslots], k_sn[wslots], k_bn[wslots], group_size=64, bits=bits
+                ).astype(dtype)
+                v_dw = mx.dequantize(
+                    qnew[3][wslots],
+                    qnew[4][wslots],
+                    qnew[5][wslots],
                     group_size=64,
                     bits=bits,
                 ).astype(dtype)
-                v_deq_written = mx.dequantize(
-                    v_qn[slots_mx],
-                    v_sn[slots_mx],
-                    v_bn[slots_mx],
-                    group_size=64,
-                    bits=bits,
-                ).astype(dtype)
-                mx.eval(k_deq_written, v_deq_written)
-
-                # Quantization accuracy bound: half-step of quantized bin width
                 step_tol = (1.0 / 255.0 if bits == 8 else 1.0 / 15.0) * 4.0 + (
                     2e-2 if dtype == mx.bfloat16 else 5e-3
                 )
+                mx.eval(got, k_dw, v_dw)
                 self.assertLess(
                     mx.max(
-                        mx.abs(
-                            k_deq_written.astype(mx.float32) - k_new.astype(mx.float32)
-                        )
+                        mx.abs(k_dw.astype(mx.float32) - k_new.astype(mx.float32))
                     ).item(),
                     step_tol,
                 )
                 self.assertLess(
                     mx.max(
-                        mx.abs(
-                            v_deq_written.astype(mx.float32) - v_new.astype(mx.float32)
-                        )
+                        mx.abs(v_dw.astype(mx.float32) - v_new.astype(mx.float32))
                     ).item(),
                     step_tol,
                 )
-                # Constant/zero groups must round-trip exactly
                 self.assertEqual(
-                    mx.max(mx.abs(k_deq_written[0, 0, :64].astype(mx.float32))).item(),
-                    0.0,
+                    mx.max(mx.abs(k_dw[0, 0, :64].astype(mx.float32))).item(), 0.0
                 )
                 self.assertAlmostEqual(
-                    mx.max(
-                        mx.abs(v_deq_written[0, 0, :64].astype(mx.float32) + 1.5)
-                    ).item(),
+                    mx.max(mx.abs(v_dw[0, 0, :64].astype(mx.float32) + 1.5)).item(),
                     0.0,
                     places=2,
                 )
 
-                # Compatibility with mx.quantized_matmul (RadixCache / pure-MLX fallback path)
-                q_probe = q[:, :nk, None, :]
+                qp = q[:, :nk, None, :]
                 mm_q = mx.quantized_matmul(
-                    q_probe,
-                    k_qn[slots_mx][:, :, None, :],
-                    k_sn[slots_mx][:, :, None, :],
-                    k_bn[slots_mx][:, :, None, :],
+                    qp,
+                    k_qn[wslots][:, :, None, :],
+                    k_sn[wslots][:, :, None, :],
+                    k_bn[wslots][:, :, None, :],
                     transpose=True,
                     group_size=64,
                     bits=bits,
                 )
-                mm_ref = q_probe @ k_deq_written[:, :, None, :].swapaxes(-1, -2)
+                mm_ref = (qp @ k_dw[:, :, None, :].swapaxes(-1, -2)).astype(mx.float32)
                 mx.eval(mm_q, mm_ref)
                 atol, rtol = _tolerances(dtype)
                 self.assertTrue(
                     mx.allclose(
-                        mm_q.astype(mx.float32),
-                        mm_ref.astype(mx.float32),
-                        atol=max(atol, 5e-3),
-                        rtol=rtol,
+                        mm_q.astype(mx.float32), mm_ref, atol=max(atol, 5e-3), rtol=rtol
                     ).item()
                 )
+                self._assert_quant_ref(got, q, qnew, pt, sl, nk, hd, dtype, bits, sinks)
 
-                # Verify attention output matches reference over the dequantized updated pool
-                k_deq_all = mx.dequantize(
-                    k_qn[1:], k_sn[1:], k_bn[1:], group_size=64, bits=bits
-                ).astype(dtype)
-                v_deq_all = mx.dequantize(
-                    v_qn[1:], v_sn[1:], v_bn[1:], group_size=64, bits=bits
-                ).astype(dtype)
-                nan_slot = mx.full((1, nk, hd), float("nan"), dtype=dtype)
-                ref = _reference_paged_decode(
-                    q,
-                    mx.concatenate([nan_slot, k_deq_all], axis=0),
-                    mx.concatenate([nan_slot, v_deq_all], axis=0),
-                    page_table,
-                    seq_lens,
-                    scale=scale,
-                    sinks=sinks,
-                )
-                mx.eval(ref)
-                self.assertFalse(mx.isnan(got).any().item())
-                self.assertTrue(
-                    mx.allclose(
-                        got.astype(mx.float32),
-                        ref.astype(mx.float32),
-                        atol=atol,
-                        rtol=rtol,
-                    ).item()
-                )
-
-                # Negative write_slots sentinel skips write without modifying pool
-                skip_slots = mx.array([-1] * bs, dtype=mx.int32)
-                before_kq = mx.array(k_qn[write_slots_list[0]])
-                before_ks = mx.array(k_sn[write_slots_list[0]])
-                before_kb = mx.array(k_bn[write_slots_list[0]])
-                mx.eval(before_kq, before_ks, before_kb)
-                _, k_qs, k_ss, k_bs, _, _, _ = paged_decode_attn_quant_write_kv(
+                before = [mx.array(arr[w_list[0]]) for arr in qnew[:3]]
+                mx.eval(*before)
+                _, k_qs, k_ss, k_bs, *_ = paged_decode_attn_quant_write_kv(
                     q,
                     mx.full(k_new.shape, 99.0, dtype=dtype),
                     mx.full(v_new.shape, -99.0, dtype=dtype),
-                    k_qn,
-                    k_sn,
-                    k_bn,
-                    v_qn,
-                    v_sn,
-                    v_bn,
-                    page_table,
-                    seq_lens,
-                    skip_slots,
+                    *qnew,
+                    pt,
+                    sl,
+                    mx.array([-1] * bs, dtype=mx.int32),
                     head_dim=hd,
                     num_qo_heads=nq,
                     num_kv_heads=nk,
-                    scale=scale,
+                    scale=1.0 / math.sqrt(hd),
                     bits=bits,
                     group_size=64,
                     sinks=None,
                 )
                 mx.eval(k_qs, k_ss, k_bs)
-                self.assertTrue(
-                    mx.array_equal(k_qs[write_slots_list[0]], before_kq).item()
-                )
-                self.assertTrue(
-                    mx.array_equal(k_ss[write_slots_list[0]], before_ks).item()
-                )
-                self.assertTrue(
-                    mx.array_equal(k_bs[write_slots_list[0]], before_kb).item()
-                )
+                for cur, prev in zip((k_qs, k_ss, k_bs), before, strict=True):
+                    self.assertTrue(mx.array_equal(cur[w_list[0]], prev).item())
 
-    def _assert_quant_no_leak(self, *, bits: int, evaluate: bool, write_kv: bool):
+    def test_quant_no_memory_leak(self):
         import mlx.core as mx
         from sgl_kernel.metal import (
             paged_decode_attn_quant,
             paged_decode_attn_quant_write_kv,
         )
 
-        bs, nq, nk, hd = 4, 8, 4, 64
-        slens = [16, 64, 300, 600]
-        q, k_q, k_s, k_b, v_q, v_s, v_b, page_table, seq_lens, sinks = (
-            _make_poisoned_quant_pool_inputs(
+        bs, nq, nk, hd, slens = 4, 8, 4, 64, [16, 64, 300, 600]
+        k_new = mx.random.normal((bs, nk, hd)).astype(mx.float16)
+        v_new = mx.random.normal((bs, nk, hd)).astype(mx.float16)
+        mx.eval(k_new, v_new)
+        for bits in (8, 4):
+            q, qpool, pt, sl, sinks = _make_poisoned_quant_pool_inputs(
                 batch_size=bs,
                 seq_lens_list=slens,
                 num_qo_heads=nq,
@@ -776,87 +700,48 @@ class TestMetalPagedDecodeAttn(unittest.TestCase):
                 seed=700 + bits,
                 with_sinks=True,
             )
-        )
-        k_new = mx.random.normal((bs, nk, hd)).astype(mx.float16)
-        v_new = mx.random.normal((bs, nk, hd)).astype(mx.float16)
-        write_slots = mx.array(
-            [int(page_table[i, slens[i] - 1].item()) for i in range(bs)],
-            dtype=mx.int32,
-        )
-        mx.eval(k_new, v_new, write_slots)
-        scale = 1.0 / math.sqrt(hd)
-
-        def invoke():
-            if write_kv:
-                return paged_decode_attn_quant_write_kv(
-                    q,
-                    k_new,
-                    v_new,
-                    k_q,
-                    k_s,
-                    k_b,
-                    v_q,
-                    v_s,
-                    v_b,
-                    page_table,
-                    seq_lens,
-                    write_slots,
-                    head_dim=hd,
-                    num_qo_heads=nq,
-                    num_kv_heads=nk,
-                    scale=scale,
-                    bits=bits,
-                    group_size=64,
-                    sinks=sinks,
-                )
-            return paged_decode_attn_quant(
-                q,
-                k_q,
-                k_s,
-                k_b,
-                v_q,
-                v_s,
-                v_b,
-                page_table,
-                seq_lens,
-                head_dim=hd,
-                num_qo_heads=nq,
-                num_kv_heads=nk,
-                scale=scale,
-                bits=bits,
-                group_size=64,
-                sinks=sinks,
+            wslots = mx.array(
+                [int(pt[i, slens[i] - 1].item()) for i in range(bs)], dtype=mx.int32
             )
-
-        for _ in range(10):
-            res = invoke()
-            mx.eval(*(res if isinstance(res, tuple) else (res,)))
-            del res
-        gc.collect()
-        mx.synchronize()
-        baseline = mx.get_active_memory()
-
-        for _ in range(1000):
-            res = invoke()
-            if evaluate:
-                mx.eval(*(res if isinstance(res, tuple) else (res,)))
-            del res
-        gc.collect()
-        mx.synchronize()
-        delta = mx.get_active_memory() - baseline
-        self.assertEqual(
-            delta,
-            0,
-            f"quant active memory grew by {delta} bytes (bits={bits}, evaluate={evaluate}, write_kv={write_kv})",
-        )
-
-    def test_quant_no_memory_leak(self):
-        for bits in (8, 4):
+            mx.eval(wslots)
             for evaluate in (False, True):
                 for write_kv in (False, True):
                     with self.subTest(bits=bits, evaluate=evaluate, write_kv=write_kv):
-                        self._assert_quant_no_leak(
-                            bits=bits, evaluate=evaluate, write_kv=write_kv
+                        fn = (
+                            paged_decode_attn_quant_write_kv
+                            if write_kv
+                            else paged_decode_attn_quant
+                        )
+                        w_args = (k_new, v_new, wslots) if write_kv else None
+
+                        def _invoke(
+                            f=fn,
+                            wa=w_args,
+                            q0=q,
+                            qp=qpool,
+                            p=pt,
+                            s=sl,
+                            b=bits,
+                            sk=sinks,
+                        ):
+                            return self._quant_invoke(
+                                f,
+                                q0,
+                                qp,
+                                p,
+                                s,
+                                nq=nq,
+                                nk=nk,
+                                hd=hd,
+                                bits=b,
+                                sinks=sk,
+                                write_args=wa,
+                            )
+
+                        self._run_no_leak_loop(
+                            _invoke,
+                            evaluate=evaluate,
+                            label=f"quant mem (bits={bits}, eval={evaluate}, write={write_kv})",
                         )
 
 

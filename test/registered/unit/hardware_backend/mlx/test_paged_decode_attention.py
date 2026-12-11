@@ -38,8 +38,8 @@ def _has_metal_paged_decode():
 
 if _HAS_MLX:
     import mlx.core as mx
-    import mlx.nn as nn
     import torch
+    from mlx import nn
     from mlx_lm.models import llama
 
     import sglang.srt.hardware_backend.mlx.aot as mlx_aot
@@ -153,20 +153,15 @@ class TestMlxPagedDecodeRegistryAndSafety(CustomTestCase):
             self.assertFalse(_build_paged_decode_attn_kernel(inputs).enabled)
 
     def test_quantized_kernel_exposure_and_old_metallib_fallback(self):
-        attn = SimpleNamespace(n_heads=8, n_kv_heads=2, head_dim=128)
-        inputs = MlxAOTKernelBuildInputs(sample_attn=attn, n_kv_heads=2, head_dim=128)
-        r2t = ReqToTokenPool(
-            size=2, row_width=32, device="cpu", enable_memory_saver=False
-        )
-        r2t.req_to_token[0, :3] = torch.tensor([1, 2, 3], dtype=torch.int32)
-        quant_pool = MlxAttentionKVPool(
-            pool_size=16,
-            num_layers=1,
+        inputs = MlxAOTKernelBuildInputs(
+            sample_attn=SimpleNamespace(n_heads=8, n_kv_heads=2, head_dim=128),
             n_kv_heads=2,
             head_dim=128,
-            dtype=mx.float16,
-            quant_bits=8,
-            quant_group_size=64,
+        )
+        r2t = ReqToTokenPool(2, 32, device="cpu", enable_memory_saver=False)
+        r2t.req_to_token[0, :3] = torch.tensor([1, 2, 3], dtype=torch.int32)
+        qpool = MlxAttentionKVPool(
+            16, 1, 2, 128, mx.float16, quant_bits=8, quant_group_size=64
         )
         c0 = ContiguousAttentionKVCache(
             max_seq_len=16, quant_bits=8, quant_group_size=64
@@ -174,19 +169,14 @@ class TestMlxPagedDecodeRegistryAndSafety(CustomTestCase):
         c0.offset = 2
 
         if _has_metal_paged_decode():
-            kernel = _build_paged_decode_attn_kernel(inputs)
-            self.assertTrue(kernel.enabled)
-            self.assertTrue(kernel.supports_quantized)
-            self.assertIsNotNone(kernel.paged_decode_attn_quant)
-            self.assertIsNotNone(kernel.paged_decode_attn_quant_write_kv)
+            kl = _build_paged_decode_attn_kernel(inputs)
+            self.assertTrue(kl.enabled and kl.supports_quantized)
+            self.assertIsNotNone(kl.paged_decode_attn_quant_write_kv)
 
-        # Older .metallib without quant ops must keep float paged decode enabled
-        # while reporting supports_quantized == False and skipping quant contexts.
+        noop = lambda *a, **kw: None
         with (
             patch.object(
-                mlx_aot,
-                "_load_metal_paged_decode_attn",
-                return_value=(lambda *a, **kw: None, lambda *a, **kw: None),
+                mlx_aot, "_load_metal_paged_decode_attn", return_value=(noop, noop)
             ),
             patch.object(
                 mlx_aot,
@@ -194,60 +184,32 @@ class TestMlxPagedDecodeRegistryAndSafety(CustomTestCase):
                 return_value=(None, None),
             ),
         ):
-            old_kernel = _build_paged_decode_attn_kernel(inputs)
-            self.assertTrue(old_kernel.enabled)
-            self.assertFalse(old_kernel.supports_quantized)
+            old_k = _build_paged_decode_attn_kernel(inputs)
+        self.assertTrue(old_k.enabled and not old_k.supports_quantized)
 
-        old_kset = MlxAOTKernelSet(
-            rope=MlxAOTRoPEKernel(
-                base=10000.0,
-                config={
-                    "head_dim": 128,
-                    "rope_dim": 128,
-                    "num_qo_heads": 8,
-                    "num_kv_heads": 2,
-                },
-                rope_pool_fused=lambda *a, **kw: None,
-            ),
-            paged_decode_attn=old_kernel,
+        rk = MlxAOTRoPEKernel(
+            base=10000.0,
+            config={
+                "head_dim": 128,
+                "rope_dim": 128,
+                "num_qo_heads": 8,
+                "num_kv_heads": 2,
+            },
+            rope_pool_fused=noop,
         )
-        ctx_old = MlxAOTKernelContext.from_decode(
-            aot_kernels=old_kset,
-            kv_pool=quant_pool,
-            req_ids=["r0"],
-            req_pool_idx={"r0": 0},
-            req_to_token_pool=r2t,
-            layer_caches=[[c0]],
-            req_owned_lens={"r0": 3},
-        )
-        self.assertIsNone(ctx_old.rope)
-        self.assertIsNone(ctx_old.paged_decode)
-
-        quant_kset = MlxAOTKernelSet(
-            rope=old_kset.rope,
-            paged_decode_attn=MlxAOTPagedDecodeKernel(
-                head_dim=128,
-                num_qo_heads=8,
-                num_kv_heads=2,
-                paged_decode_attn=lambda *a, **kw: None,
-                paged_decode_attn_write_kv=lambda *a, **kw: None,
-                paged_decode_attn_quant=lambda *a, **kw: None,
-                paged_decode_attn_quant_write_kv=lambda *a, **kw: None,
-            ),
-        )
-        self.assertTrue(quant_kset.paged_decode_attn.supports_quantized)
-        ctx_q = MlxAOTKernelContext.from_decode(
-            aot_kernels=quant_kset,
-            kv_pool=quant_pool,
-            req_ids=["r0"],
-            req_pool_idx={"r0": 0},
-            req_to_token_pool=r2t,
-            layer_caches=[[c0]],
-            req_owned_lens={"r0": 3},
-        )
-        # Critical SGLANG_MLX_USE_CUSTOM_ROPE=1 gate: rope context is NEVER built for quantized pool
-        self.assertIsNone(ctx_q.rope)
-        self.assertIsNotNone(ctx_q.paged_decode)
+        qk = MlxAOTPagedDecodeKernel(128, 8, 2, noop, noop, noop, noop)
+        for pk, exp_pd in ((old_k, False), (qk, True)):
+            ctx = MlxAOTKernelContext.from_decode(
+                aot_kernels=MlxAOTKernelSet(rope=rk, paged_decode_attn=pk),
+                kv_pool=qpool,
+                req_ids=["r0"],
+                req_pool_idx={"r0": 0},
+                req_to_token_pool=r2t,
+                layer_caches=[[c0]],
+                req_owned_lens={"r0": 3},
+            )
+            self.assertIsNone(ctx.rope)
+            self.assertEqual(ctx.paged_decode is not None, exp_pd)
 
     def test_unowned_slots_are_not_read_or_written(self):
         req_to_token_pool = ReqToTokenPool(
@@ -675,185 +637,129 @@ class TestMlxPagedDecodeExecution(CustomTestCase):
 
     def test_wrapper_quantized_paged_decode_matches_sdpa_and_gates_rope(self):
         class _QuantGatedAttn(nn.Module):
-            def __init__(self, n_heads=8, n_kv_heads=2, head_dim=64):
+            def __init__(self):
                 super().__init__()
-                self.n_heads = n_heads
-                self.n_kv_heads = n_kv_heads
-                self.head_dim = head_dim
-                self.scale = 1.0 / math.sqrt(head_dim)
-                self.q_proj = nn.Linear(
-                    n_heads * head_dim, 2 * n_heads * head_dim, bias=False
-                )
-                self.k_proj = nn.Linear(
-                    n_heads * head_dim, n_kv_heads * head_dim, bias=False
-                )
-                self.v_proj = nn.Linear(
-                    n_heads * head_dim, n_kv_heads * head_dim, bias=False
-                )
-                self.o_proj = nn.Linear(
-                    n_heads * head_dim, n_heads * head_dim, bias=False
-                )
-                self.q_norm = nn.RMSNorm(head_dim)
-                self.k_norm = nn.RMSNorm(head_dim)
-                self.rope = nn.RoPE(dims=head_dim, traditional=False, base=10000.0)
+                self.n_heads, self.n_kv_heads, self.head_dim = 8, 2, 64
+                self.scale = 1.0 / math.sqrt(64)
+                self.q_proj = nn.Linear(512, 1024, bias=False)
+                self.k_proj = nn.Linear(512, 128, bias=False)
+                self.v_proj = nn.Linear(512, 128, bias=False)
+                self.o_proj = nn.Linear(512, 512, bias=False)
+                self.q_norm, self.k_norm = nn.RMSNorm(64), nn.RMSNorm(64)
+                self.rope = nn.RoPE(dims=64, traditional=False, base=10000.0)
 
         from mlx.utils import tree_map
 
+        plens, rids = [4, 17, 300], ["r0", "r1", "r2"]
+        owned = {rid: plens[i] + 1 for i, rid in enumerate(rids)}
         for bits in (8, 4):
-            with self.subTest(bits=bits):
-                mx.random.seed(200 + bits)
-                inner = _QuantGatedAttn()
-                inner.update(
-                    tree_map(lambda w: w.astype(mx.float16), inner.parameters())
+            mx.random.seed(200 + bits)
+            inner = _QuantGatedAttn()
+            inner.update(tree_map(lambda w: w.astype(mx.float16), inner.parameters()))
+            mx.eval(inner.parameters())
+            wrap = MLXAttentionWrapper(inner, layer_idx=0)
+            r2t = ReqToTokenPool(4, 512, device="cpu", enable_memory_saver=False)
+            pool = MlxAttentionKVPool(
+                512, 1, 2, 64, mx.float16, quant_bits=bits, quant_group_size=64
+            )
+            c_sdpa, c_paged, cur = [], [], 1
+            for i, plen in enumerate(plens):
+                kp = mx.random.normal((1, 2, plen, 64)).astype(mx.float16) * 0.2
+                vp = mx.random.normal((1, 2, plen, 64)).astype(mx.float16) * 0.2
+                cs = ContiguousAttentionKVCache(
+                    2, 64, 512, mx.float16, quant_bits=bits, quant_group_size=64
                 )
-                mx.eval(inner.parameters())
-                wrapper = MLXAttentionWrapper(inner, layer_idx=0)
-
-                bs = 3
-                prefix_lens = [4, 17, 300]
-                r2t = ReqToTokenPool(
-                    size=4, row_width=512, device="cpu", enable_memory_saver=False
+                cs.update_and_fetch(kp, vp)
+                c_sdpa.append(cs)
+                slots = list(range(cur, cur + plen + 1))
+                cur += plen + 1
+                r2t.req_to_token[i, : plen + 1] = torch.tensor(slots, dtype=torch.int32)
+                pool.set_kv(
+                    0,
+                    mx.array(slots[:plen], dtype=mx.int32),
+                    mx.quantize(kp[0].transpose(1, 0, 2), group_size=64, bits=bits),
+                    mx.quantize(vp[0].transpose(1, 0, 2), group_size=64, bits=bits),
                 )
-                pool = MlxAttentionKVPool(
-                    pool_size=512,
-                    num_layers=1,
-                    n_kv_heads=2,
-                    head_dim=64,
-                    dtype=mx.float16,
-                    quant_bits=bits,
-                    quant_group_size=64,
+                cp = ContiguousAttentionKVCache(
+                    max_seq_len=512, quant_bits=bits, quant_group_size=64
                 )
+                cp.bind_pooled_slots(pool, 0, slots[:plen], 2, 64, mx.float16)
+                c_paged.append(cp)
+            mx.eval(*pool.all_buffers())
+            x = mx.random.normal((3, 1, 512)).astype(mx.float16) * 0.2
 
-                caches_sdpa = []
-                caches_paged = []
-                slot_cursor = 1
-                for i, plen in enumerate(prefix_lens):
-                    k_pref = mx.random.normal((1, 2, plen, 64)).astype(mx.float16) * 0.2
-                    v_pref = mx.random.normal((1, 2, plen, 64)).astype(mx.float16) * 0.2
-                    c_s = ContiguousAttentionKVCache(
-                        n_kv_heads=2,
-                        head_dim=64,
-                        max_seq_len=512,
-                        dtype=mx.float16,
-                        quant_bits=bits,
-                        quant_group_size=64,
-                    )
-                    c_s.update_and_fetch(k_pref, v_pref)
-                    caches_sdpa.append(c_s)
-
-                    slots = list(range(slot_cursor, slot_cursor + plen + 1))
-                    slot_cursor += plen + 1
-                    r2t.req_to_token[i, : plen + 1] = torch.tensor(
-                        slots, dtype=torch.int32
-                    )
-                    qk = mx.quantize(
-                        k_pref[0].transpose(1, 0, 2), group_size=64, bits=bits
-                    )
-                    qv = mx.quantize(
-                        v_pref[0].transpose(1, 0, 2), group_size=64, bits=bits
-                    )
-                    pool.set_kv(0, mx.array(slots[:plen], dtype=mx.int32), qk, qv)
-
-                    c_p = ContiguousAttentionKVCache(
-                        max_seq_len=512, quant_bits=bits, quant_group_size=64
-                    )
-                    c_p.bind_pooled_slots(pool, 0, slots[:plen], 2, 64, mx.float16)
-                    caches_paged.append(c_p)
-                mx.eval(*pool.all_buffers())
-
-                x = mx.random.normal((bs, 1, 8 * 64)).astype(mx.float16) * 0.2
-                mx.eval(x)
-
+            ksets = {}
+            for pd_on in (False, True):
                 with (
-                    envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(False),
+                    envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(pd_on),
                     envs.SGLANG_MLX_USE_CUSTOM_ROPE.override(True),
                 ):
-                    kset_off = MLX_AOT_KERNEL_REGISTRY.build_kernel_set(
+                    ksets[pd_on] = MLX_AOT_KERNEL_REGISTRY.build_kernel_set(
                         sample_attn=inner, n_kv_heads=2, head_dim=64
                     )
-                with (
-                    envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(True),
-                    envs.SGLANG_MLX_USE_CUSTOM_ROPE.override(True),
-                ):
-                    kset_on = MLX_AOT_KERNEL_REGISTRY.build_kernel_set(
-                        sample_attn=inner, n_kv_heads=2, head_dim=64
-                    )
-                self.assertTrue(kset_on.paged_decode_attn.supports_quantized)
-
-                rids = ["r0", "r1", "r2"]
-                req_pool_idx = {"r0": 0, "r1": 1, "r2": 2}
-                owned = {rid: prefix_lens[i] + 1 for i, rid in enumerate(rids)}
-
-                ctx_off = BatchedDecodeContext.from_decode(
-                    caches=[[c] for c in caches_sdpa],
-                    req_ids=rids,
-                    aot_kernels=kset_off,
-                    kv_pool=pool,
-                    req_pool_idx=req_pool_idx,
-                    req_to_token_pool=r2t,
-                    attention_layer_indices=[0],
-                    attention_pool_index_by_layer={0: 0},
-                    full_kv_pool_index_by_layer={0: 0},
-                    req_owned_lens=owned,
-                )
-                ctx_on = BatchedDecodeContext.from_decode(
-                    caches=[[c] for c in caches_paged],
-                    req_ids=rids,
-                    aot_kernels=kset_on,
-                    kv_pool=pool,
-                    req_pool_idx=req_pool_idx,
-                    req_to_token_pool=r2t,
-                    attention_layer_indices=[0],
-                    attention_pool_index_by_layer={0: 0},
-                    full_kv_pool_index_by_layer={0: 0},
-                    req_owned_lens=owned,
-                )
-                self.assertIsNone(ctx_on.aot.rope)
-                self.assertIsNotNone(ctx_on.aot.paged_decode)
-
-                # Even if a caller forcefully injects a rope context, wrapper guards it off.
-                fake_rope_fn = MagicMock(
-                    side_effect=AssertionError(
-                        "rope_pool_fused must not run on quantized KV"
-                    )
-                )
-                ctx_on.aot.rope = SimpleNamespace(
-                    kernel=MlxAOTRoPEKernel(
-                        base=10000.0,
-                        config={
-                            "head_dim": 64,
-                            "rope_dim": 64,
-                            "num_qo_heads": 8,
-                            "num_kv_heads": 2,
-                        },
-                        rope_pool_fused=fake_rope_fn,
-                    ),
-                    kv_pool=pool,
-                    new_token_slots=mx.array(
-                        ctx_on.aot.paged_decode.new_token_slots_list, dtype=mx.int32
-                    ),
-                )
-
-                out_off = wrapper._batched_decode(x, ctx_off)
-                out_on = wrapper._batched_decode(x, ctx_on)
-                mx.eval(out_off, out_on, *pool.all_buffers())
-
-                fake_rope_fn.assert_not_called()
-                for i, c in enumerate(caches_paged):
-                    self.assertIsNone(c.keys)
-                    self.assertIsNone(c.values)
-                    self.assertEqual(c._materialized_offset, 0)
-                    self.assertEqual(c.offset, prefix_lens[i] + 1)
-
-                tol = 4e-3 if bits == 8 else 2e-2
+            self.assertTrue(ksets[True].paged_decode_attn.supports_quantized)
+            kw = {
+                "req_ids": rids,
+                "req_pool_idx": {"r0": 0, "r1": 1, "r2": 2},
+                "req_to_token_pool": r2t,
+                "attention_layer_indices": [0],
+                "attention_pool_index_by_layer": {0: 0},
+                "full_kv_pool_index_by_layer": {0: 0},
+                "req_owned_lens": owned,
+            }
+            ctx_off = BatchedDecodeContext.from_decode(
+                caches=[[c] for c in c_sdpa],
+                aot_kernels=ksets[False],
+                kv_pool=pool,
+                **kw,
+            )
+            ctx_on = BatchedDecodeContext.from_decode(
+                caches=[[c] for c in c_paged],
+                aot_kernels=ksets[True],
+                kv_pool=pool,
+                **kw,
+            )
+            self.assertIsNone(ctx_on.aot.rope)
+            fake_rope = MagicMock(
+                side_effect=AssertionError("rope_pool_fused forbidden")
+            )
+            ctx_on.aot.rope = SimpleNamespace(
+                kernel=MlxAOTRoPEKernel(
+                    10000.0,
+                    {
+                        "head_dim": 64,
+                        "rope_dim": 64,
+                        "num_qo_heads": 8,
+                        "num_kv_heads": 2,
+                    },
+                    fake_rope,
+                ),
+                kv_pool=pool,
+                new_token_slots=mx.array(
+                    ctx_on.aot.paged_decode.new_token_slots_list, dtype=mx.int32
+                ),
+            )
+            out_off, out_on = (
+                wrap._batched_decode(x, ctx_off),
+                wrap._batched_decode(x, ctx_on),
+            )
+            mx.eval(out_off, out_on, *pool.all_buffers())
+            fake_rope.assert_not_called()
+            for i, c in enumerate(c_paged):
                 self.assertTrue(
-                    mx.allclose(
-                        out_on.astype(mx.float32),
-                        out_off.astype(mx.float32),
-                        atol=tol,
-                        rtol=tol,
-                    ).item()
+                    c.keys is None
+                    and c.values is None
+                    and (c._materialized_offset, c.offset) == (0, plens[i] + 1)
                 )
+            tol = 4e-3 if bits == 8 else 2e-2
+            self.assertTrue(
+                mx.allclose(
+                    out_on.astype(mx.float32),
+                    out_off.astype(mx.float32),
+                    atol=tol,
+                    rtol=tol,
+                ).item()
+            )
 
 
 if __name__ == "__main__":
