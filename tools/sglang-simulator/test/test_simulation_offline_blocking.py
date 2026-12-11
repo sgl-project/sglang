@@ -41,6 +41,15 @@ def _run_mode(mode, tmp_path, config_path):
                 arrivals = sorted(
                     req["created_time"] for req in map(json.loads, requests)
                 )
+            trace_metrics = runner.benchmark(
+                case_dir / "benchmark-trace.json", workload="timestamp_trace"
+            )
+            assert_decode_metrics(trace_metrics)
+            with (runner.output_dir / "request.jsonl").open() as requests:
+                trace_arrivals = sorted(
+                    req["created_time"] for req in map(json.loads, requests)
+                )
+            assert trace_arrivals == pytest.approx([0, 0.075, 0.250])
     finally:
         runner.shutdown()
     return metrics, arrivals
@@ -127,11 +136,18 @@ def test_offline_idle_host_work_is_counted_once(
 
     class Scheduler:
         server_args = SimpleNamespace(disaggregation_mode="null")
+        sim_draft_distribution = SimpleNamespace(enabled=False)
         disagg_decode_prealloc_queue = None
         disagg_decode_transfer_queue = None
 
         def __init__(self):
             pass
+
+        def _create_generation_req(self, *args, **kwargs):
+            raise AssertionError("The idle clock test does not submit requests")
+
+        def init_req_max_new_tokens(self, req):
+            raise AssertionError("The idle clock test does not initialize requests")
 
         def _prefetch_kvcache(self):
             pass
