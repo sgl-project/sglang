@@ -9,10 +9,7 @@ bit-identical attention: only the address of a row differs between them.
 import pytest
 import torch
 
-from sglang.kernels.ops.attention.decode_attention import (
-    _kv_page_size,
-    decode_attention_fwd,
-)
+from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
 from sglang.kernels.ops.attention.extend_attention import (
     extend_attention_fwd,
     extend_attention_fwd_unified,
@@ -20,6 +17,7 @@ from sglang.kernels.ops.attention.extend_attention import (
 from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
 from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
+from sglang.kernels.ops.kvcache.paged_rows import kernel_page_size
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=70, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -55,8 +53,9 @@ def _placements(k_rows: torch.Tensor, v_rows: torch.Tensor) -> dict:
     }
 
 
-# Packed rows take the kernels' flat path; only unpacked pages take the paged one.
-_KERNEL_PAGE_SIZE = {"flat": 1, "token_major": 1, "layer_major": _PAGE}
+# Only the layer-major placement's pages are not packed: its rows sit a real
+# page stride apart, which the kernels must follow.
+_VIEW_PAGE_SIZE = {"flat": 1, "token_major": 1, "layer_major": _PAGE}
 
 
 def _kv_rows(seed: int):
@@ -78,7 +77,7 @@ def _indices(seq_lens: list[int], gen: torch.Generator):
 def _run_each_placement(k_rows, v_rows, run) -> dict:
     outputs = {}
     for name, (k, v) in _placements(k_rows, v_rows).items():
-        assert _kv_page_size(k, v, _PAGE) == _KERNEL_PAGE_SIZE[name], name
+        assert kernel_page_size(k, v) == _VIEW_PAGE_SIZE[name], name
         outputs[name] = run(k, v)
     return outputs
 

@@ -245,13 +245,15 @@ def _mla_launch_plan(
 
 
 def _kv_page_size(k_buffer, v_buffer, page_size: int) -> int:
-    """The kernels' ``PAGE_SIZE``: 1, their flat path, unless a paged
-    ``[pages, page_size, heads, dim]`` view's pages are not packed (`paged_rows`)."""
+    """The kernels' ``PAGE_SIZE``: the backend's page size, which a paged
+    ``[pages, page_size, heads, dim]`` view whose pages are not packed must
+    match. Packed rows are addressed alike at any page size; they keep the
+    page split, which decodes large batches faster than the flat path."""
     view_page_size = kernel_page_size(k_buffer, v_buffer)
     assert view_page_size in (1, page_size), (
         f"a KV view of page size {view_page_size} read with page_size={page_size}"
     )
-    return view_page_size
+    return page_size
 
 
 def _extract_kv_strides(buf, page_size: int):
