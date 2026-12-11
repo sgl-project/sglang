@@ -57,11 +57,13 @@ def test_qsa_topk_ragged_ties_and_graph(topk: int) -> None:
 
 
 @pytest.mark.parametrize("topk", [512, 2048])
-def test_qsa_topk_small_smem_fallback_matches_flashinfer(
+def test_qsa_topk_small_smem_fallback_is_exact(
     monkeypatch: pytest.MonkeyPatch, topk: int
 ) -> None:
     # GPUs below FilteredTopK's 128 KiB of shared memory (SM86, SM89, SM120) take
-    # the torch fallback; it must select exactly what FlashInfer selects.
+    # the torch fallback. Check it, eagerly and under CUDA-graph replay, against an
+    # exact CPU reference on every GPU; where FlashInfer can serve the call, check
+    # FlashInfer against the same reference.
     torch.manual_seed(0)
     lengths = [0, 1, 31, 511, 512, 513, 2047, 2048, 2049, 4000]
     logits = torch.randint(0, 64, (len(lengths), 4096), device="cuda").float()
@@ -69,25 +71,32 @@ def test_qsa_topk_small_smem_fallback_matches_flashinfer(
     logits[:, 1::11] = -0.0
     starts = torch.arange(len(lengths), dtype=torch.int32, device="cuda") * 9
     ends = starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    reference = None
+    # A stable sort keeps equal scores (-0.0 and +0.0 included) in column order,
+    # so the smaller column wins, as with TopKTieBreak.SMALL.
+    host = logits.cpu()
+    expected = torch.full((len(lengths), topk), -1, dtype=torch.int32)
+    for row, length in enumerate(lengths):
+        start = row * 9
+        window = host[row, start : start + length]
+        order = torch.argsort(window, descending=True, stable=True)
+        count = min(length, topk)
+        expected[row, :count] = order[:count].sort().values.to(torch.int32)
+    expected = expected.cuda()
     if qsa_kernel_module._flashinfer_graph_safe_topk_supported(
         torch.cuda.current_device(), topk
     ):
         reference = qsa_fast_topk(logits, starts, ends, topk)
+        torch.testing.assert_close(reference, expected, rtol=0, atol=0)
     monkeypatch.setattr(
         qsa_kernel_module, "_flashinfer_graph_safe_topk_supported", lambda *_: False
     )
     actual = qsa_fast_topk(logits, starts, ends, topk)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = qsa_fast_topk(logits, starts, ends, topk)
     graph.replay()
-    torch.testing.assert_close(captured, actual, rtol=0, atol=0)
-    if reference is not None:
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-    for row, length in enumerate(lengths):
-        count = min(length, topk)
-        assert (actual[row, :count] >= 0).all() and (actual[row, count:] == -1).all()
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
 def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
