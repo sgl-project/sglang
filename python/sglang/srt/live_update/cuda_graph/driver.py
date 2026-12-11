@@ -11,7 +11,7 @@ import ctypes
 import functools
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 from sglang.srt.live_update.cuda_graph.spec import Launch, LaunchOverride
 
@@ -320,11 +320,17 @@ def capturing_graph(stream: int):
     return res[2]
 
 
+def node_kind(node) -> str:
+    t = ok(cu.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+        return "kernel"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
+        return "memset"
+    return "other"
+
+
 def is_kernel_node(node) -> bool:
-    return (
-        ok(cu.cuGraphNodeGetType(node), "cuGraphNodeGetType")
-        == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-    )
+    return node_kind(node) == "kernel"
 
 
 def kernel_node_at(node) -> KernelNode:
@@ -334,41 +340,154 @@ def kernel_node_at(node) -> KernelNode:
     )
 
 
+def memset_params(node):
+    return ok(cu.cuGraphMemsetNodeGetParams(node), "cuGraphMemsetNodeGetParams")
+
+
+def set_memset_params(node, params) -> None:
+    ok(cu.cuGraphMemsetNodeSetParams(node, params), "cuGraphMemsetNodeSetParams")
+
+
+def add_kernel_node(graph, deps: list, params):
+    return ok(
+        cu.cuGraphAddKernelNode(graph, deps, len(deps), params),
+        "cuGraphAddKernelNode",
+    )
+
+
+def add_memset_node(graph, deps: list, params):
+    ctx = ok(cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    return ok(
+        cu.cuGraphAddMemsetNode(graph, deps, len(deps), params, ctx),
+        "cuGraphAddMemsetNode",
+    )
+
+
+def destroy_node(node) -> None:
+    ok(cu.cuGraphDestroyNode(node), "cuGraphDestroyNode")
+
+
+def ordered_subgraph_nodes(graph, subset) -> list:
+    """Order ``subset`` of nodes in ``graph`` as a single-entry, single-exit linear chain of kernel/memset nodes.
+
+    Raises ``ValueError`` if any node is neither kernel nor memset, if internal edges are not a single chain,
+    or if any external edge enters/exits an interior node of the chain.
+    """
+    subset = list(subset)
+    if not subset:
+        return []
+    by_id = {}
+    for n in subset:
+        if node_kind(n) not in ("kernel", "memset"):
+            raise ValueError("op recorded a node that is neither kernel nor memset")
+        by_id[int(n)] = n
+    if len(subset) == 1:
+        return [subset[0]]
+    nxt: dict[int, int] = {}
+    has_in: set[int] = set()
+    ext_in: set[int] = set()
+    ext_out: set[int] = set()
+    for f, t, _ in edges(graph):
+        fi, ti = int(f), int(t)
+        f_in, t_in = fi in by_id, ti in by_id
+        if f_in and t_in:
+            if fi in nxt or ti in has_in:
+                raise ValueError("op subgraph is not a single linear chain")
+            nxt[fi] = ti
+            has_in.add(ti)
+        elif t_in:
+            ext_in.add(ti)
+        elif f_in:
+            ext_out.add(fi)
+    roots = [nid for nid in by_id if nid not in has_in]
+    if len(roots) != 1:
+        raise ValueError("op subgraph has no unique entry node")
+    ordered_ids = []
+    cur: Optional[int] = roots[0]
+    while cur is not None:
+        ordered_ids.append(cur)
+        cur = nxt.get(cur)
+    if len(ordered_ids) != len(by_id):
+        raise ValueError("op subgraph is disconnected")
+    entry_id, exit_id = ordered_ids[0], ordered_ids[-1]
+    if ext_in - {entry_id} or ext_out - {exit_id}:
+        raise ValueError("external edges connect to an interior node of the op chain")
+    return [by_id[nid] for nid in ordered_ids]
+
+
+def splice_chain(
+    graph,
+    old_nodes: Sequence,
+    new_specs: Sequence,
+    *,
+    pdl_safe: bool = True,
+) -> list:
+    """Replace a single-entry, single-exit linear chain ``old_nodes`` in ``graph`` with ``new_specs`` (N -> M).
+
+    Each item in ``new_specs`` must expose ``.kind`` (``"kernel"`` or ``"memset"``), ``.params``, and (for
+    kernels) ``.src_node``. Returns the newly created ``CUgraphNode`` handles in launch order.
+    """
+    if not old_nodes or not new_specs:
+        raise ValueError("cannot splice an empty chain")
+    old_ids = {int(n) for n in old_nodes}
+    entry_id, exit_id = int(old_nodes[0]), int(old_nodes[-1])
+    in_edges: list[tuple] = []
+    out_edges: list[tuple] = []
+    for f, t, d in edges(graph):
+        fi, ti = int(f), int(t)
+        f_in, t_in = fi in old_ids, ti in old_ids
+        if f_in and t_in:
+            continue
+        if t_in:
+            if ti != entry_id:
+                raise ValueError("cannot splice chain with external edge into interior node")
+            in_edges.append((f, d))
+        elif f_in:
+            if fi != exit_id:
+                raise ValueError("cannot splice chain with external edge out of interior node")
+            out_edges.append((t, d))
+    for n in old_nodes:
+        destroy_node(n)
+    created: list = []
+    for spec in new_specs:
+        deps = [created[-1]] if created else []
+        if spec.kind == "kernel":
+            n = add_kernel_node(graph, deps, spec.params)
+            if spec.src_node is not None:
+                copy_node_attributes(n, spec.src_node)
+        elif spec.kind == "memset":
+            n = add_memset_node(graph, deps, spec.params)
+        else:
+            raise ValueError(f"unsupported spliced node kind: {spec.kind}")
+        created.append(n)
+    first_is_kernel = new_specs[0].kind == "kernel"
+    last_is_kernel = new_specs[-1].kind == "kernel"
+    for pred, d in in_edges:
+        use_d = (
+            None
+            if (d is not None and is_programmatic(d) and (not pdl_safe or not first_is_kernel))
+            else d
+        )
+        add_edge(graph, pred, created[0], use_d)
+    for succ, d in out_edges:
+        use_d = (
+            None
+            if (d is not None and is_programmatic(d) and not last_is_kernel)
+            else d
+        )
+        add_edge(graph, created[-1], succ, use_d)
+    return created
+
+
 def linear_kernel_nodes(graph) -> list[KernelNode]:
     """Return all nodes of a single-stream throwaway capture in exact launch order.
 
     Raises ``ValueError`` if the graph contains non-kernel nodes (e.g. memset/memcpy) or branches.
     """
-    all_nodes = nodes(graph)
-    if not all_nodes:
-        return []
-    kernel_type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-    by_id = {}
-    for n in all_nodes:
-        if ok(cu.cuGraphNodeGetType(n), "cuGraphNodeGetType") != kernel_type:
-            raise ValueError("re-launched op recorded a non-kernel node")
-        by_id[int(n)] = n
-    if len(all_nodes) == 1:
-        return [kernel_node_at(all_nodes[0])]
-    nxt: dict[int, int] = {}
-    has_in: set[int] = set()
-    for f, t, _ in edges(graph):
-        fi, ti = int(f), int(t)
-        if fi in nxt or ti in has_in:
-            raise ValueError("re-launched op graph is not a single linear chain")
-        nxt[fi] = ti
-        has_in.add(ti)
-    roots = [nid for nid in by_id if nid not in has_in]
-    if len(roots) != 1:
-        raise ValueError("re-launched op graph has no unique root")
-    ordered = []
-    cur: Optional[int] = roots[0]
-    while cur is not None:
-        ordered.append(kernel_node_at(by_id[cur]))
-        cur = nxt.get(cur)
-    if len(ordered) != len(all_nodes):
-        raise ValueError("re-launched op graph is disconnected")
-    return ordered
+    ordered = ordered_subgraph_nodes(graph, nodes(graph))
+    if any(node_kind(n) != "kernel" for n in ordered):
+        raise ValueError("re-launched op recorded a non-kernel node")
+    return [kernel_node_at(n) for n in ordered]
 
 
 def destroy_graph(graph) -> None:
