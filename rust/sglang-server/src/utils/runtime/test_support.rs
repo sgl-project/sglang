@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use super::{Runtime, start};
 use crate::message::config::{
-    DeploymentInfo, RuntimeConfig, RustServerEndpoint, RustServerServerArgs, ServerArgs,
+    ApiKeys, AuthLevel, DeploymentInfo, RuntimeConfig, RustServerEndpoint, RustServerServerArgs,
+    ServerArgs,
 };
 use crate::message::response::{BatchHeader, frame_decode_batch_cols};
 use crate::{AbortHook, GenerateHook};
@@ -21,6 +22,9 @@ pub struct SchedulerlessServer(Runtime);
 pub struct Extensions {
     pub generate_hook: Option<Arc<dyn GenerateHook>>,
     pub abort_hook: Option<Arc<dyn AbortHook>>,
+    /// The package's declared route auth levels (see
+    /// `Server::start_with_extensions`).
+    pub auth_levels: std::collections::HashMap<String, AuthLevel>,
 }
 
 /// One message that reached the scheduler: its type (`AbortReq`,
@@ -71,6 +75,10 @@ impl SchedulerlessServer {
                 skip_tokenizer_init: true,
                 skip_server_warmup: true,
                 deployment_info,
+                api_keys: ApiKeys {
+                    declared_levels: extensions.auth_levels,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             generate_hook: extensions.generate_hook,
