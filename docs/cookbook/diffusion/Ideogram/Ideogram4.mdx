@@ -15,10 +15,10 @@ import { config } from '/src/snippets/configs/Ideogram/ideogram4.jsx';
 
 ## 1. Quick start
 
-Set up your GPU environment using the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation), then install the diffusion package from the branch for [PR #56757](https://github.com/sgl-project/sglang/pull/56757).
+Set up your GPU environment using the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation), then install SGLang with diffusion support from the upstream `main` branch.
 
 ```bash
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/mickqian/sglang.git@codex/diffusion-generation-editing#subdirectory=python'
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@main#subdirectory=python'
 ```
 
 Set `HF_TOKEN` with access to the gated Ideogram repositories. Install `bitsandbytes>=0.46.1` and `accelerate>=1.1.0` for NF4 and the shared NF4 text encoder.
