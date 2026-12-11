@@ -17,7 +17,7 @@ use super::generate_hook::{
     GenerateFrameHook, GenerateFrameInfo, GenerateFrameKeys, GenerateHook, GenerateTerminal,
 };
 use super::pre_generate::HeldGeneration;
-use super::request_headers::apply_header_overrides;
+use super::request_headers::{apply_header_overrides, prefill_received_ts};
 use crate::api_server::core::flat_top_logprobs::{self, FrameKeys, TopLogprobKeys};
 use crate::api_server::core::{
     CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
@@ -846,13 +846,15 @@ fn decode_body(
         // handler runs).
         Err(rejection) => return Err((StatusCode::BAD_REQUEST, rejection.body_text(), false)),
     };
-    let overrides = if state.server_args.enable_request_header_overrides {
-        match apply_header_overrides(&mut body, headers) {
-            Ok(applied) => Some(applied),
+    let (overrides, prefill_received_ts) = if state.server_args.enable_request_header_overrides {
+        match apply_header_overrides(&mut body, headers)
+            .and_then(|applied| Ok((Some(applied), prefill_received_ts(headers)?)))
+        {
+            Ok(read) => read,
             Err(error) => return Err((StatusCode::BAD_REQUEST, error, false)),
         }
     } else {
-        None
+        (None, None)
     };
     let client_sampling_params = state
         .generate_hook
@@ -868,7 +870,10 @@ fn decode_body(
         snapshot: state.core.snapshot_body(&body, Some(raw_body), headers),
         started_at,
     };
-    let (payloads, is_batch) = generate_requests(state, body)?;
+    let (mut payloads, is_batch) = generate_requests(state, body)?;
+    for payload in &mut payloads {
+        payload.prefill_received_ts = prefill_received_ts;
+    }
     Ok(DecodedBody {
         payloads,
         is_batch,
@@ -932,6 +937,7 @@ pub(super) fn generate_requests(
     let sampling_logprobs_mode = body.get("sampling_logprobs_mode").cloned();
     let bidir_prefix_len = body.get("bidir_prefix_len").cloned();
     let flat_top_logprobs = flat_top_logprobs_of(&body);
+    let refused = crate::message::request::check_refused_body_fields(&body);
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
     let mut body: api::GenerateRequest = match serde_json::from_value(body) {
@@ -943,10 +949,12 @@ pub(super) fn generate_requests(
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
     // Request normalization only returns validation failures.
-    let (mut requests, is_batch) = into_requests(body, &state.generation_policy).map_err(|e| {
-        tracing::warn!(error = %e, "rejected request");
-        (StatusCode::BAD_REQUEST, e.to_string(), stream)
-    })?;
+    let (mut requests, is_batch) = refused
+        .and_then(|()| into_requests(body, &state.generation_policy))
+        .map_err(|e| {
+            tracing::warn!(error = %e, "rejected request");
+            (StatusCode::BAD_REQUEST, e.to_string(), stream)
+        })?;
     // Python refuses a mode without `return_sampling_mask=true`, and
     // `into_requests` refused the mask.
     let batch = is_batch.then_some(requests.len());
@@ -1357,7 +1365,7 @@ fn json_response(status: StatusCode, json: String) -> Response {
 mod tests {
     use super::*;
     use crate::message::buffers::{BufferData, BufferStore};
-    use crate::message::request::RequestKind;
+    use crate::message::request::{REFUSED_BODY_FIELDS, RequestKind};
     use crate::message::response::{ChunkEvent, ResponseItem};
     use crate::tokenizer_manager::wiring::TmEvent;
     use crate::utils::error::Error;
@@ -2029,6 +2037,13 @@ mod tests {
             openai_chat: None,
         });
         let app = routes().with_state(state.clone());
+        // Each field Python acts on outside the schema, set.
+        let refused_fields = REFUSED_BODY_FIELDS.map(|field| {
+            (
+                serde_json::json!({"text": "hi", field: true}),
+                format!("{field} is not supported by the Rust server"),
+            )
+        });
         for (body, message) in [
             (
                 serde_json::json!({"text": "hi", "input_ids": [1]}),
@@ -2058,7 +2073,19 @@ mod tests {
                 }),
                 "return_sampling_mask is not supported by the Rust server",
             ),
-        ] {
+            (
+                serde_json::json!({"text": ["a", "b"], "token_indices_to_pool": [null, [0]]}),
+                "token_indices_to_pool is not supported by the Rust server",
+            ),
+            (
+                serde_json::json!({"text": "hi", "watermark": {"enabled": true}}),
+                "watermark is not supported by the Rust server",
+            ),
+        ]
+        .map(|(body, message)| (body, message.to_owned()))
+        .into_iter()
+        .chain(refused_fields)
+        {
             for stream in [false, true] {
                 let mut body = body.clone();
                 body["stream"] = stream.into();
@@ -2099,7 +2126,7 @@ mod tests {
                 }
                 let rejections = logs.rejections();
                 assert!(
-                    matches!(rejections.as_slice(), [line] if line.contains("WARN") && line.contains(message)),
+                    matches!(rejections.as_slice(), [line] if line.contains("WARN") && line.contains(&message)),
                     "{rejections:?}"
                 );
             }
@@ -2129,11 +2156,35 @@ mod tests {
             matches!(rejections.as_slice(), [line] if line.contains("ERROR") && line.contains(message)),
             "{rejections:?}"
         );
-        // A mode Python reads as unset passes.
+        // A mode or field Python reads as unset passes, as do the fields
+        // Python acts on only under a flag Rust-server mode refuses at startup,
+        // and `mm_content_hashes`, which only verify the media.
+        let unset_fields = REFUSED_BODY_FIELDS.iter().flat_map(|field| {
+            [
+                serde_json::json!(null),
+                serde_json::json!(false),
+                serde_json::json!(""),
+                serde_json::json!({"enabled": false}),
+                serde_json::json!([null, false, {"enabled": false}]),
+            ]
+            .map(|value| serde_json::json!({"text": "hi", *field: value}))
+        });
         for body in [
             serde_json::json!({"text": "hi", "sampling_logprobs_mode": null}),
             serde_json::json!({"text": ["a", "b"], "sampling_logprobs_mode": [null, null, "support"]}),
-        ] {
+            serde_json::json!({
+                "text": "hi",
+                "lora_id": "x",
+                "return_routed_experts": true,
+                "routed_experts_start_len": 1,
+                "return_indexer_topk": true,
+                "multi_item_delimiter_indices": [1],
+                "mm_content_hashes": [["sha256:0"]],
+            }),
+        ]
+        .into_iter()
+        .chain(unset_fields)
+        {
             assert!(generate_requests(&state, body.clone()).is_ok(), "{body}");
         }
         // A body the schema refuses is refused as such first, unlogged, as
