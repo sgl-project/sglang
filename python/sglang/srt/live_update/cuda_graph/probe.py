@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional, Sequence
 
+import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
@@ -87,6 +88,18 @@ def canary(
     return tuple(bad)
 
 
+def verify_swap(
+    swap: KernelSwap,
+    old: Sequence[Callable[[], torch.Tensor]],
+    new: Sequence[Callable[[], torch.Tensor]],
+    *,
+    labels: Sequence[str] = (),
+) -> KernelSwap:
+    """Run ``canary`` for ``swap`` (applying ``swap.launch``) and record the result as ``canary_verified``."""
+    mismatches = canary(old, new, launch=swap.launch, labels=labels)
+    return msgspec.structs.replace(swap, mismatches=mismatches, canary_verified=True)
+
+
 def _single(fn: Callable[[], object]) -> tuple[KernelRef, Launch]:
     launches = probe(fn)
     if len(launches) != 1:
@@ -103,6 +116,7 @@ def swap_from_probes(
     launch: Optional[LaunchOverride] = None,
     infer_launch: bool = False,
     pdl_safe: bool = False,
+    covered_functions: Sequence[str] = (),
 ) -> KernelSwap:
     """A KernelSwap from calls of the old and the new op at the same shapes, pairwise."""
     pairs = [(_single(o), _single(n)) for o, n in zip(old, new, strict=True)]
@@ -119,4 +133,5 @@ def swap_from_probes(
         launch=launch,
         launcher_unchanged=unchanged,
         pdl_safe=pdl_safe,
+        covered_functions=tuple(covered_functions),
     )

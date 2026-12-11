@@ -52,14 +52,10 @@ def plan_graph_update(
                 "attention backends are rebuilt; graphs read the old backends' buffers",
             )
         )
-    for fn in plan.functions:
-        if Stage.GRAPHS in fn.stages:
-            votes.append(
-                (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
-            )
 
     kept_swaps: list[KernelSwap] = []
     kept_edits: list[TopologyEdit] = []
+    verified_covered: set[str] = set()
     for edit in edits:
         name = edit.kernel.name
         n = inventory.kernel_nodes.get(name, 0)
@@ -77,14 +73,14 @@ def plan_graph_update(
             votes.append(
                 (GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}")
             )
-    if plan.kernel_paths:
-        if swaps is None:
-            votes.append(
-                (
-                    GraphAction.RECAPTURE,
-                    "the kernel adapter cannot map its builds to kernel functions",
-                )
+    if plan.kernel_paths and swaps is None:
+        votes.append(
+            (
+                GraphAction.RECAPTURE,
+                "the kernel adapter cannot map its builds to kernel functions",
             )
+        )
+    if plan.kernel_paths or swaps:
         for swap in swaps or ():
             n = inventory.kernel_nodes.get(swap.old.name, 0)
             if n == 0:
@@ -117,6 +113,8 @@ def plan_graph_update(
                 )
                 continue
             kept_swaps.append(swap)
+            if swap.canary_verified:
+                verified_covered.update(swap.covered_functions)
             if not swap.pdl_safe and inventory.pdl_in_edges.get(swap.old.name, 0):
                 # The new kernel may read its input before the producer finishes: make the edges full ones.
                 kept_edits.append(
@@ -136,6 +134,11 @@ def plan_graph_update(
                         f"{n} nodes of {swap.old.name} -> {swap.new.name}",
                     )
                 )
+    for fn in plan.functions:
+        if Stage.GRAPHS in fn.stages and fn.function not in verified_covered:
+            votes.append(
+                (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
+            )
     if (kept_swaps or kept_edits) and inventory.unpatchable:
         votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
     if not votes:

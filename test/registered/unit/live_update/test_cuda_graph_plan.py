@@ -220,6 +220,76 @@ class TestCudaGraphPlan(CustomTestCase):
                 Launch(grid=(16, 1, 1), block=(128, 1, 1))
             )
 
+    def test_canary_verified_swap_covers_its_wrapper_function(self):
+        wrapper = "kernels/ops/activation.py::silu_and_mul"
+        model_fn = "srt/models/qwen3.py::MLP.forward"
+        wrap_fn = FunctionPlan(
+            function=wrapper,
+            level=Level.MODEL_FORWARD,
+            stages={Stage.FWD: (), Stage.GRAPHS: ()},
+        )
+        other_fn = FunctionPlan(
+            function=model_fn,
+            level=Level.MODEL_FORWARD,
+            stages={Stage.FWD: (), Stage.GRAPHS: ()},
+        )
+        plan = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=(wrap_fn,),
+        )
+        # Verified swap covering the edited wrapper patches cleanly.
+        verified = _swap(canary_verified=True, covered_functions=(wrapper,))
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=INVENTORY, swaps=[verified]).action,
+            GraphAction.PATCH,
+        )
+        # Wrapper-only Python dispatch edit (no .cuh change) also patches when covered and verified.
+        wrapper_only = Plan(
+            level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), functions=(wrap_fn,)
+        )
+        self.assertIs(
+            plan_graph_update(
+                plan=wrapper_only, inventory=INVENTORY, swaps=[verified]
+            ).action,
+            GraphAction.PATCH,
+        )
+        # Without canary_verified, a covered wrapper still recaptures.
+        unverified = _swap(canary_verified=False, covered_functions=(wrapper,))
+        self.assertIs(
+            plan_graph_update(
+                plan=plan, inventory=INVENTORY, swaps=[unverified]
+            ).action,
+            GraphAction.RECAPTURE,
+        )
+        # A canary mismatch or zero matching graph nodes does not exempt the wrapper.
+        failed = _swap(
+            canary_verified=True,
+            mismatches=("8x6144",),
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            plan_graph_update(plan=plan, inventory=INVENTORY, swaps=[failed]).action,
+            GraphAction.RECAPTURE,
+        )
+        self.assertIs(
+            plan_graph_update(
+                plan=plan, inventory=GraphInventory(graphs=4), swaps=[verified]
+            ).action,
+            GraphAction.RECAPTURE,
+        )
+        # Any uncovered Stage.GRAPHS function (e.g. model/layer code) still forces RECAPTURE.
+        mixed = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=(wrap_fn, other_fn),
+        )
+        gp = plan_graph_update(plan=mixed, inventory=INVENTORY, swaps=[verified])
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        self.assertIn(model_fn, gp.reasons[0])
+
     def test_untrusted_templates_recapture(self):
         inventory = GraphInventory(
             graphs=4, kernel_nodes={SILU.name: 112}, unpatchable=("CUDA graph dedup",)

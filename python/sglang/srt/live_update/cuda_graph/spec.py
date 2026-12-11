@@ -191,6 +191,12 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Canary (probe.canary): shapes at which an old launch repointed at ``new`` computes something else than
     # ``new``'s own launch on the same inputs. Any entry means the arguments do not mean the same to ``new``.
     mismatches: tuple[str, ...] = ()
+    # True once ``probe.verify_swap`` ran ``probe.canary`` for this swap.
+    canary_verified: bool = False
+    # Python wrapper functions (in ``Plan.functions`` format) that this swap's old/new wrapper probes cover.
+    # Only functions claimed here — and only when the swap is kept and ``canary_verified`` with no mismatches —
+    # are exempted from forcing RECAPTURE on Stage.GRAPHS; any other changed Stage.GRAPHS function recaptures.
+    covered_functions: tuple[str, ...] = ()
 
 
 class EditKind(str, enum.Enum):
