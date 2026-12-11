@@ -46,6 +46,10 @@ class FixedAnchorMetadataTests(unittest.TestCase):
                 batch.seq_lens.add_(8)
             else:
                 backend.forward_metadata.seq_lens = batch.seq_lens + 8
+            if batch.seq_lens_cpu is not None:
+                backend.forward_metadata.seq_lens_cpu_list = (
+                    batch.seq_lens_cpu.int().tolist()
+                )
 
         backend.init_forward_metadata_out_graph = init_out_graph
         return backend, AnchorAscendForward(backend)
@@ -98,6 +102,7 @@ class FixedAnchorMetadataTests(unittest.TestCase):
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=1,
             seq_lens=torch.tensor([37]),
+            seq_lens_cpu=torch.tensor([45]),
             req_pool_indices=torch.tensor([0]),
             out_cache_loc=torch.arange(8),
         )
@@ -115,6 +120,7 @@ class FixedAnchorMetadataTests(unittest.TestCase):
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=1,
             seq_lens=torch.tensor([37]),
+            seq_lens_cpu=torch.tensor([45]),
             req_pool_indices=torch.tensor([0]),
             out_cache_loc=torch.arange(8),
         )
@@ -133,11 +139,57 @@ class FixedAnchorMetadataTests(unittest.TestCase):
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=1,
             seq_lens=torch.tensor([37]),
+            seq_lens_cpu=torch.tensor([45]),
             req_pool_indices=torch.tensor([0]),
             out_cache_loc=torch.arange(8),
         )
         with self.assertRaisesRegex(RuntimeError, r"dense.*prefix \+ 8"):
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        self.assertEqual(adapter.fixed_preparations, 0)
+
+    def test_capture_retains_strict_device_length_validation(self):
+        backend, _ = self.make_adapter()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=1,
+            seq_lens=torch.tensor([37]),
+            seq_lens_cpu=torch.tensor([45]),
+            req_pool_indices=torch.tensor([0]),
+            out_cache_loc=torch.arange(8),
+        )
+        with patch("torch.equal", wraps=torch.equal) as equal:
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        self.assertEqual(equal.call_count, 2)
+
+    def test_replay_validates_dense_metadata_without_torch_equal(self):
+        backend, adapter = self.make_adapter()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=1,
+            seq_lens=torch.tensor([37]),
+            seq_lens_cpu=torch.tensor([45]),
+            req_pool_indices=torch.tensor([0]),
+            out_cache_loc=torch.arange(8),
+        )
+        with patch("torch.equal", side_effect=AssertionError("replay host sync")):
             backend.init_forward_metadata_out_graph(batch)
+            backend.init_forward_metadata_in_graph(batch)
+        self.assertEqual(batch.seq_lens.item(), 45)
+        self.assertEqual(adapter.fixed_preparations, 1)
+
+    def test_replay_rejects_independent_metadata_storage_without_torch_equal(self):
+        backend, adapter = self.make_adapter(native_offset=False)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=1,
+            seq_lens=torch.tensor([37]),
+            seq_lens_cpu=torch.tensor([45]),
+            req_pool_indices=torch.tensor([0]),
+            out_cache_loc=torch.arange(8),
+        )
+        with patch("torch.equal", side_effect=AssertionError("replay host sync")):
+            with self.assertRaisesRegex(RuntimeError, r"dense.*prefix \+ 8"):
+                backend.init_forward_metadata_out_graph(batch)
         self.assertEqual(adapter.fixed_preparations, 0)
 
     def test_capture_dispatches_fixed_attention_without_host_lengths(self):

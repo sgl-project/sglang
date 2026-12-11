@@ -190,7 +190,7 @@ class AnchorAscendForward:
         def init_forward_metadata_out_graph(batch, in_capture=False):
             verify_prefix = (
                 batch.seq_lens[: batch.batch_size].clone()
-                if batch.forward_mode.is_target_verify()
+                if in_capture and batch.forward_mode.is_target_verify()
                 else None
             )
             original_init_out_graph(batch, in_capture=in_capture)
@@ -199,15 +199,25 @@ class AnchorAscendForward:
                 and batch.forward_mode.is_target_verify()
             )
             if self.fixed_mode:
-                expected = verify_prefix + self.slots
-                metadata_lens = getattr(
-                    getattr(backend, "forward_metadata", None), "seq_lens", None
-                )
-                if (
-                    metadata_lens is None
-                    or not torch.equal(batch.seq_lens[: batch.batch_size], expected)
-                    or not torch.equal(metadata_lens[: batch.batch_size], expected)
-                ):
+                metadata = getattr(backend, "forward_metadata", None)
+                metadata_lens = getattr(metadata, "seq_lens", None)
+                valid = metadata_lens is not None
+                if valid and in_capture:
+                    expected = verify_prefix + self.slots
+                    valid = torch.equal(
+                        batch.seq_lens[: batch.batch_size], expected
+                    ) and torch.equal(metadata_lens[: batch.batch_size], expected)
+                elif valid:
+                    seq_lens_cpu = getattr(batch, "seq_lens_cpu", None)
+                    metadata_lens_cpu = getattr(metadata, "seq_lens_cpu_list", None)
+                    valid = (
+                        metadata_lens.data_ptr() == batch.seq_lens.data_ptr()
+                        and seq_lens_cpu is not None
+                        and metadata_lens_cpu is not None
+                        and metadata_lens_cpu
+                        == seq_lens_cpu[: batch.batch_size].int().tolist()
+                    )
+                if not valid:
                     raise RuntimeError(
                         "Ascend DMTP fixed graphs require dense target-verify metadata: "
                         f"out-graph batch and metadata seq_lens must equal prefix + {self.slots}"
