@@ -305,8 +305,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             for flow in self._external_flows.values()
             if flow.load is not None and not flow.load_completed
         ]
-        ready_loads = self.lmcache_connector.ready_prefix_count(
-            [f.load for f in load_flows]
+        ready_loads, ready_stores = self.lmcache_connector.ready_prefix_counts(
+            [flow.load for flow in load_flows],
+            [pending.operation for pending in self._pending_stores],
         )
         for flow in load_flows[:ready_loads]:
             assert flow.load is not None
@@ -325,9 +326,6 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             else:
                 self._finish_successful_load(flow)
 
-        ready_stores = self.lmcache_connector.ready_prefix_count(
-            [pending.operation for pending in self._pending_stores]
-        )
         for _ in range(ready_stores):
             pending = self._pending_stores.pop(0)
             rid = pending.operation.request_id
