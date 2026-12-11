@@ -5,7 +5,7 @@ import requests
 import torch
 
 from sglang.srt.server_args import set_global_server_args_for_scheduler
-from sglang.srt.utils import get_device, kill_process_tree
+from sglang.srt.utils import get_device, is_xpu, kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -25,9 +25,10 @@ def check_quant_method(model_path: str):
     from sglang.srt.layers.quantization.utils import get_dynamic_override
     from sglang.srt.model_loader import get_model
     from sglang.srt.server_args import ServerArgs
+    from sglang.srt.distributed.parallel_state import get_default_distributed_backend
     from sglang.test.layer_ut_utils import init_single_process_dist
 
-    init_single_process_dist(backend="nccl")
+    init_single_process_dist(backend=get_default_distributed_backend(get_device()))
     monkey_patch_vllm_parallel_state()
 
     server_args = ServerArgs(model_path=model_path, dtype=torch.float16)
@@ -40,16 +41,22 @@ def check_quant_method(model_path: str):
         model_config=model_config, load_config=load_config, device_config=device_config
     )
 
-    from sglang.srt.layers.quantization.gptq import GPTQMarlinLinearMethod
+    from sglang.srt.layers.quantization.gptq import (
+        GPTQLinearMethod,
+        GPTQMarlinLinearMethod,
+    )
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    # XPU has no Marlin; GPTQXPUConfig serves the same checkpoint with GPTQLinearMethod.
+    quant_method_cls = GPTQLinearMethod if is_xpu() else GPTQMarlinLinearMethod
 
     for name, submodule in model.named_modules():
         if name == "lm_head":
-            assert isinstance(submodule.quant_method, GPTQMarlinLinearMethod)
+            assert isinstance(submodule.quant_method, quant_method_cls)
         elif name == "model.layers.0.self_attn.qkv_proj":
             # The first layer is quantized using bits=4, group_size=128
             # desc_act=True
-            assert isinstance(submodule.quant_method, GPTQMarlinLinearMethod)
+            assert isinstance(submodule.quant_method, quant_method_cls)
             config = submodule.quant_method.quant_config
             assert config.weight_bits == 4
             assert config.group_size == 128
@@ -57,7 +64,7 @@ def check_quant_method(model_path: str):
         elif name == "model.layers.1.self_attn.qkv_proj":
             # The second layer is quantized using bits=8, group_size=32
             # desc_act=False
-            assert isinstance(submodule.quant_method, GPTQMarlinLinearMethod)
+            assert isinstance(submodule.quant_method, quant_method_cls)
             config = submodule.quant_method.quant_config
             assert get_dynamic_override(config, layer_name=name, key="bits") == 8
             assert get_dynamic_override(config, layer_name=name, key="group_size") == 32
@@ -88,7 +95,9 @@ class TestGPTQModelDynamicWithMarlin(CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=["--dtype", "bfloat16"],
+            other_args=["--dtype", "bfloat16"]
+            # Decode graphs are opt-in on XPU; eager bs=1 decode is host-bound.
+            + (["--cuda-graph-backend-decode", "full"] if is_xpu() else []),
         )
 
     @classmethod
@@ -121,7 +130,8 @@ class TestGPTQModelDynamicWithMarlin(CustomTestCase):
 
         throughput = max_tokens / (tok - tic)
         print(f"Throughput: {throughput} tokens/s")
-        assert throughput >= 140
+        # Arc Pro B60 measures ~114 tok/s with the decode graph; the 8-bit layers run dequantized.
+        assert throughput >= (90 if is_xpu() else 140)
 
     def test_gptq_marlin_module(self):
         check_quant_method(self.MODEL_PATH)
