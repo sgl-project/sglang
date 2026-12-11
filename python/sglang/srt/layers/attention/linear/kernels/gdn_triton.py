@@ -99,11 +99,25 @@ class TritonGDNKernel(LinearAttnKernelBase):
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
         )
 
+    # Per-instance pin for uses_state_checkpoints; None follows the flag. The base class
+    # declares a plain attribute that callers and tests assign or patch on an instance.
+    _uses_state_checkpoints_override: Optional[bool] = None
+
     @property
     def uses_state_checkpoints(self) -> bool:
         # The gfx950 Gluon prefill writes prefix-cache states as packed checkpoints
         # (maybe_build_flashinfer_checkpoint_plan) instead of per-chunk states.
+        if self._uses_state_checkpoints_override is not None:
+            return self._uses_state_checkpoints_override
         return _gfx950_gdn_prefill_enabled() and not is_batch_invariant_mode_enabled()
+
+    @uses_state_checkpoints.setter
+    def uses_state_checkpoints(self, value: bool) -> None:
+        self._uses_state_checkpoints_override = value
+
+    @uses_state_checkpoints.deleter
+    def uses_state_checkpoints(self) -> None:
+        self._uses_state_checkpoints_override = None
 
     def packed_decode(
         self,

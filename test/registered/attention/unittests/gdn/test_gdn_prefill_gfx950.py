@@ -8,6 +8,7 @@ checkpoints. Each case compares the same inputs against the FLA chunk path (flag
 
 import itertools
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -130,6 +131,17 @@ class TestGDNPrefillGfx950Switch(CustomTestCase):
         gdn_triton._gfx950_gdn_prefill_enabled.cache_clear()
         with envs.SGLANG_ROCM_GFX950_GDN_PREFILL.override(True):
             self.assertTrue(gdn_triton.TritonGDNKernel().uses_state_checkpoints)
+
+    def test_instance_patch_pins_and_restores_the_switch(self):
+        # test_gdn_prefill_graph.py pins the attribute on an instance with patch.object.
+        gdn_triton._gfx950_gdn_prefill_enabled.cache_clear()
+        with envs.SGLANG_ROCM_GFX950_GDN_PREFILL.override(False):
+            kernel = gdn_triton.TritonGDNKernel()
+            for pinned in (True, False):
+                with patch.object(kernel, "uses_state_checkpoints", pinned):
+                    self.assertIs(kernel.uses_state_checkpoints, pinned)
+                self.assertFalse(kernel.uses_state_checkpoints)
+            self.assertFalse(gdn_triton.TritonGDNKernel().uses_state_checkpoints)
 
 
 if __name__ == "__main__":
