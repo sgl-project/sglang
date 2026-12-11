@@ -11,6 +11,7 @@ the total_pixels and min_pixels bounds, and an explicit resized size.
 """
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import av
@@ -29,9 +30,12 @@ from transformers import (
 )
 
 from sglang.srt.multimodal.qwen_vl_media_processing import (
+    _GPU_VIDEO_CHUNK_BUDGET_BYTES,
     preprocess_qwen3_vl_video_sync,
     qwen3_vl_video_gpu_chunk_frames,
     qwen3_vl_video_gpu_chunks,
+    qwen3_vl_video_gpu_resize_frames,
+    resize_qwen3_vl_video_frames,
 )
 from sglang.srt.multimodal.token_space_mm_process.models import qwen_vl
 from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
@@ -309,6 +313,7 @@ def test_chunk_host_copy_waits_for_its_chunk_while_the_next_one_runs():
             metadata={},
             processor_kwargs={"device": "cuda"},
             chunk_frames=2,
+            resize_frames=None,
             pixel_values_dtype=None,
             retry_on_cpu=False,
         )
@@ -337,6 +342,93 @@ def test_gpu_chunks_hold_whole_temporal_patches(source_size, target_size):
         )
         assert 2 <= chunk_frames <= num_frames
         assert chunk_frames == num_frames or chunk_frames % 2 == 0
+
+
+@pytest.mark.parametrize(
+    "source_size, chunk_frames, resize_frames",
+    [((4320, 7680), 2, 1), ((2160, 3840), 4, 4)],
+    ids=["8K", "4K"],
+)
+def test_a_temporal_patch_over_the_budget_resizes_a_frame_at_a_time(
+    source_size, chunk_frames, resize_frames
+):
+    """A call takes at least one temporal patch, and the two frames of an 8K
+    patch exceed the budget in one resize; one 8K frame fits it."""
+    sizes = dict(source_size=source_size, target_size=(720, 1280))
+    assert (
+        qwen3_vl_video_gpu_chunk_frames(num_frames=64, temporal_patch_size=2, **sizes)
+        == chunk_frames
+    )
+    assert qwen3_vl_video_gpu_resize_frames(**sizes) == resize_frames
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the budget is GPU memory")
+def test_an_8k_patch_resized_a_frame_at_a_time_is_bitwise_and_within_the_budget():
+    """Frames resize independently, so resizing an 8K temporal patch a frame at
+    a time must give the same pixels, in the budget its patch exceeds at once."""
+    torch.manual_seed(0)
+    frames = torch.randint(0, 256, (2, 3, 4320, 7680), dtype=torch.uint8, device="cuda")
+    size = (720, 1280)
+
+    def resize_with_peak(frames_per_call):
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        resized = resize_qwen3_vl_video_frames(
+            frames, size, frames_per_call=frames_per_call
+        )
+        torch.cuda.synchronize()
+        return resized, torch.cuda.max_memory_allocated() - base
+
+    whole, whole_peak = resize_with_peak(None)
+    split, split_peak = resize_with_peak(
+        qwen3_vl_video_gpu_resize_frames(source_size=(4320, 7680), target_size=size)
+    )
+    assert torch.equal(split, whole)
+    assert split_peak <= _GPU_VIDEO_CHUNK_BUDGET_BYTES < whole_peak, (
+        split_peak,
+        whole_peak,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="frames on the GPU")
+def test_whole_video_out_of_gpu_memory_without_a_device_kwarg_retries_on_the_cpu(
+    video_path,
+):
+    """Frames decoded on the GPU are processed there with no `device` kwarg; an
+    OOM there must fall back to the CPU like one on an explicit GPU device."""
+    hf_processor = _hf_processor()
+    strategy = QwenTokenSpaceProcessStrategy(Qwen3VLConfig(), hf_processor)
+    sample = qwen_vl.sample_qwen3_vl_video
+    devices = []
+
+    class _OutOfMemoryOnTheGpu:
+        def __getattr__(self, name):
+            return getattr(hf_processor.video_processor, name)
+
+        def __call__(self, videos, **kwargs):
+            devices.append(kwargs.get("device"))
+            if kwargs.get("device") != "cpu":
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            return hf_processor.video_processor(videos, **kwargs)
+
+    def sample_on_gpu(*args, **kwargs):
+        frames, metadata, size = sample(*args, **kwargs)
+        return frames.cuda(), metadata, size
+
+    with (
+        patch.object(qwen_vl, "sample_qwen3_vl_video", sample_on_gpu),
+        patch("sglang.srt.multimodal.serving_preprocessing.platforms"),
+    ):
+        output = strategy.process_video(
+            VideoDecoderWrapper(video_path),
+            SimpleNamespace(video_processor=_OutOfMemoryOnTheGpu()),
+            {},
+            nframes=6,
+        )
+
+    assert devices == [None, "cpu"]
+    assert output["pixel_values_videos"].device.type == "cpu"
 
 
 def test_gpu_chunks_split_a_video_into_near_equal_calls():
