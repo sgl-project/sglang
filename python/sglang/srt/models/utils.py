@@ -14,23 +14,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
 from sglang.srt.runtime_context import get_spec
-from sglang.srt.utils import (
-    is_cuda,
-    is_hip,
-    is_npu,
-)
-
-if TYPE_CHECKING:
-    pass
-
-_is_cuda = is_cuda()
-_is_hip = is_hip()
+from sglang.srt.utils import is_npu
 
 
 def keeps_no_quant_config(hf_config, quant_config) -> None:

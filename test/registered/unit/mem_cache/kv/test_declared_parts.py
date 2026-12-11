@@ -21,10 +21,13 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
     MHAGeometry,
     StateGeometry,
+    StateLifetime,
     StateReplay,
     TensorPartDecl,
+    WindowLifetime,
     kv_layer_decls,
     with_state_ple,
     with_state_replay,
@@ -1443,7 +1446,7 @@ class TestDeclaredParts(CustomTestCase):
                 # the forward resolved it, the row is rebound to another unit,
                 # which a commit reading the live table would pick up.
                 ring_ids = runner.runner_ids.request_ids()
-                resolved = forward_slots.ring
+                resolved = forward_slots.request_units
                 self.assertNotIn(int(resolved[0]), (row, int(physical_active[0])))
                 storage.release_rows([row])
                 spare = row + 1
@@ -1746,10 +1749,11 @@ class TestDeclaredParts(CustomTestCase):
                         ),
                         num_runners=1,
                         ctx=PlacementContext(
-                            host_names=("full", "window_16", "mamba")
-                            if target_state
-                            else ("full", "window_16"),
-                            target_windows=(16,),
+                            target_lifetimes=(
+                                FullLifetime(),
+                                WindowLifetime(window=16),
+                            )
+                            + ((StateLifetime(),) if target_state else ()),
                         ),
                         store_dtype=torch.bfloat16,
                     ).placement
@@ -2304,6 +2308,7 @@ class TestDeclaredParts(CustomTestCase):
             supports_mamba=lambda: False,
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             evict_for_alloc=lambda *args, **kwargs: EvictResult(),
         )
@@ -2679,7 +2684,11 @@ class TestDeclaredParts(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", "window_16", "mamba"), target_windows=(16,)
+                target_lifetimes=(
+                    FullLifetime(),
+                    WindowLifetime(window=16),
+                    StateLifetime(),
+                )
             ),
             store_dtype=torch.bfloat16,
         ).placement
@@ -2998,7 +3007,10 @@ class TestDeclaredParts(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=factor),
+                    ctx=PlacementContext(
+                        target_lifetimes=(FullLifetime(), StateLifetime()),
+                        dcp_size=factor,
+                    ),
                     store_dtype=torch.bfloat16,
                 ).placement
                 storage, plan, _ = _build(
@@ -3104,7 +3116,9 @@ class TestDeclaredParts(CustomTestCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full", "window_16")),
+            ctx=PlacementContext(
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=16))
+            ),
             store_dtype=torch.bfloat16,
         ).placement
         storage, plan, _ = _build(fused_draft=placement)
@@ -3463,6 +3477,11 @@ class TestDeclaredParts(CustomTestCase):
                 StateSlotStrategy(
                     extra_buffer=True, overlap=True, lazy=True, skip_decode_lock=True
                 ),
+                3,
+                1,
+            ),
+            (
+                StateSlotStrategy(extra_buffer=True, overlap=True, lazy=True),
                 4,
                 1,
             ),
