@@ -81,18 +81,13 @@ _QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
 # The environment variable a QuickReduce module reads to pick its regime
 # (``AITER_QUICK_REDUCE_QUANTIZATION`` in AITER, ``ROCM_...`` in SGLang).
 _QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
-# Classes the scan finds that a sweep does not time, and why. They are left
-# out of every run unless it passes ``--no-default-skips``, which puts them
-# back in the competition. ``--skip`` adds to this list and is how a class is
-# left out for a reason this one does not cover, such as being obsolete on
-# the AITER pin under test, or an accuracy that is not acceptable.
-# QuickAllReduceInt4 is deliberately not here: it still competes, which keeps
-# AITER trees that have no FlyQuickAllReduce usable.
-DEFAULT_SKIP: Dict[str, str] = {
-    "CustomAllReduceV2": "hangs the torchrun on most runs, which costs the sweep a --run-timeout each time",
-    "HpuCommunicator": "Habana Gaudi, not a GPU this tuner runs on",
-    "XpuCommunicator": "Intel XPU, not a GPU this tuner runs on",
-}
+# Classes the scan finds that a sweep does not time, and why. Empty on purpose:
+# the tuner runs on more than one architecture, so no class is dropped for the
+# device it was written for, and one that hangs is kept so it can be debugged.
+# ``--skip`` is how a run leaves a class out, for example when it is obsolete
+# on the AITER pin under test or its accuracy is not acceptable.
+# ``--no-default-skips`` puts the classes named here back in.
+DEFAULT_SKIP: Dict[str, str] = {}
 
 
 @dataclass(frozen=True)
@@ -694,7 +689,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dest="default_skips",
         action="store_false",
         help="Classify the classes the tuner leaves out by default as the tuner would with this flag: "
-        + "; ".join(f"{name} ({why})" for name, why in DEFAULT_SKIP.items())
+        + (
+            "; ".join(f"{name} ({why})" for name, why in DEFAULT_SKIP.items())
+            or "none at the moment, --skip still leaves a class out"
+        )
         + ".",
     )
     parser.add_argument(
