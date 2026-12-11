@@ -1902,10 +1902,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
             assert TopKOutputChecker.format_is_standard(topk_output)
             topk_weights, topk_ids, _ = topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
             moe_runner_config = self.moe_runner_config
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
+            )
             output = sgl_fused_experts(
                 x,
                 layer.w13_weight,

@@ -2083,7 +2083,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 topk_weights = torch.ones_like(topk_weights)
             # after the reset to 1, so dropped slots still end at weight 0
             topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
             )
             output = fused_experts(
                 x,

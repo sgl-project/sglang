@@ -1327,7 +1327,9 @@ def fused_moe(
     if _is_xpu and not get_moe_runner_backend().is_triton():
         topk_weight, topk_ids, _ = topk_output
         topk_weight, topk_ids = route_dropped_experts_to_local(
-            topk_weights=topk_weight, topk_ids=topk_ids
+            topk_weights=topk_weight,
+            topk_ids=topk_ids,
+            moe_runner_config=moe_runner_config,
         )
         from sgl_kernel import fused_experts as sgl_fused_experts
 
