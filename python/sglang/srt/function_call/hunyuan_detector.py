@@ -324,6 +324,19 @@ class HunyuanDetector(BaseFormatDetector):
                         return schema
         return None
 
+    @staticmethod
+    def _decode_escaped_object_text(raw: str) -> str:
+        """Undo one JSON string escape layer, preserving the inner JSON text."""
+        if not re.match(r'^\s*\{\s*\\"', raw):
+            return raw
+        try:
+            text = json.loads('"' + raw + '"')
+            if isinstance(json.loads(text), dict):
+                return text
+        except (ValueError, RecursionError):
+            pass
+        return raw
+
     def _parse_pairs(self, text: str, name: str, tools: List[Tool]) -> Dict[str, Any]:
         pairs = {k.strip(): v for k, v in self.func_args_regex.findall(text)}
         schema = self._oneof_schema(name, tools)
@@ -334,10 +347,20 @@ class HunyuanDetector(BaseFormatDetector):
             }
 
         properties = resolve_schema_properties(schema, pairs)
-        return {
-            key: self._convert_value(raw, self._get_types(properties.get(key, {})))
-            for key, raw in pairs.items()
-        }
+        result = {}
+        for key, raw in pairs.items():
+            field = properties.get(key, {})
+            types = self._get_types(field)
+            if field.get("type") == "string" and raw.lstrip().startswith("{"):
+                branch_types = set()
+                for branch in schema["oneOf"]:
+                    prop = get_schema_properties(branch).get(key)
+                    if isinstance(prop, dict):
+                        branch_types.update(self._get_types(prop))
+                if branch_types == {"object", "string"}:
+                    raw = self._decode_escaped_object_text(raw)
+            result[key] = self._convert_value(raw, types)
+        return result
 
     # Non-streaming
     # ------------------------------------------------------------------

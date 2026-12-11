@@ -22,9 +22,15 @@ class TestHunyuanOneOf(unittest.TestCase):
         tools = [Tool(function=Function(name="acme", parameters={"oneOf": branches}))]
         plain = json.dumps({"value": "hello"})
         escaped = json.dumps(plain)[1:-1]
+        path = json.dumps({"path": r"C:\Users\test", "text": 'say "hello"'})
+        invalid = r"{\"value\": missing}"
         for kind, raw, expected in [
             ("other", plain, plain),
-            ("other", escaped, escaped),
+            ("other", escaped, plain),
+            ("other", path, path),
+            ("other", json.dumps(path)[1:-1], path),
+            ("other", invalid, invalid),
+            ("other", r"C:\Users\test", r"C:\Users\test"),
             ("acme", plain, {"value": "hello"}),
         ]:
             for reverse in (False, True):
