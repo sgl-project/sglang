@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_packed_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -48,6 +49,82 @@ COMPRESS_RATIO = 4
 TOKEN_TOPK = 2048
 BLOCK_TOPK = TOKEN_TOPK // COMPRESS_RATIO
 FINAL_TOPK = TOKEN_TOPK + COMPRESS_RATIO - 1
+
+
+@pytest.mark.parametrize(
+    "query_heads,kv_heads,head_dim", [(1, 1, 128), (3, 1, 256), (24, 2, 256)]
+)
+@pytest.mark.parametrize("lengths", [(1,), (1, 127, 128, 129, 257)])
+def test_qsa_packed_decode_matches_variable_length_reference(
+    query_heads, kv_heads, head_dim, lengths
+):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(2026)
+    device = "cuda"
+    batch = len(lengths)
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32, device=device)
+    kv_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+    q = torch.randn(batch, query_heads, head_dim, device=device, dtype=torch.bfloat16)
+    k = torch.randn(
+        sum(lengths), kv_heads, head_dim, device=device, dtype=torch.bfloat16
+    )
+    v = torch.randn_like(k)
+
+    def selection(row_lengths):
+        selected = torch.full((batch, 259), -1, device=device, dtype=torch.int32)
+        for row, length in enumerate(row_lengths):
+            # Packed decode stores valid indices in a prefix, then -1 padding.
+            count = min(length, 130)
+            selected[row, :count] = torch.randperm(length, device=device)[:count].to(
+                torch.int32
+            )
+        return selected
+
+    indices = selection(lengths)
+
+    def run():
+        return sparse_gqa_packed_decode_triton(
+            q, k, v, indices, cu_q, cu_k, kv_lens, head_dim**-0.5
+        )
+
+    def reference(row_lengths):
+        expected = torch.empty_like(q)
+        offset = 0
+        for row, length in enumerate(row_lengths):
+            slots = indices[row][indices[row] >= 0].long() + offset
+            keys = (
+                k.index_select(0, slots)
+                .float()
+                .repeat_interleave(query_heads // kv_heads, dim=1)
+            )
+            values = (
+                v.index_select(0, slots)
+                .float()
+                .repeat_interleave(query_heads // kv_heads, dim=1)
+            )
+            scores = torch.einsum("hd,khd->hk", q[row].float(), keys) * head_dim**-0.5
+            expected[row] = torch.einsum("hk,khd->hd", scores.softmax(-1), values)
+            offset += length
+        return expected
+
+    torch.testing.assert_close(run(), reference(lengths), rtol=2e-2, atol=2e-2)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for replay_lengths in (lengths[::-1], lengths):
+        # Replay must read updated device metadata and data, not capture values.
+        cu_k.copy_(torch.tensor([0, *accumulate(replay_lengths)], device=device))
+        kv_lens.copy_(torch.tensor(replay_lengths, device=device))
+        indices.copy_(selection(replay_lengths))
+        q.neg_()
+        k.copy_(torch.randn_like(k))
+        v.copy_(torch.randn_like(v))
+        graph.replay()
+        torch.testing.assert_close(
+            captured, reference(replay_lengths), rtol=2e-2, atol=2e-2
+        )
 
 
 def test_qsa_chunk_prefill_accepts_fp8_cached_prefix():

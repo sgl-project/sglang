@@ -6008,6 +6008,102 @@ class TestAccessKeyRedaction(CustomTestCase):
         self._assert_no_secret(repr(server_args))
 
 
+class TestQwen4ExpEncoderDisaggregation(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.mkdtemp(prefix="qwen4_exp_epd_", dir=os.getcwd())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        with open(os.path.join(directory, "config.json"), "w") as handle:
+            json.dump(
+                {
+                    "architectures": ["Qwen4ExpForConditionalGeneration"],
+                    "model_type": "qwen4_exp",
+                    "text_config": {
+                        "model_type": "qwen4_exp_text",
+                        "hidden_size": 16,
+                        "intermediate_size": 32,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 2,
+                        "num_hidden_layers": 2,
+                        "head_dim": 8,
+                        "vocab_size": 128,
+                        "max_position_embeddings": 2048,
+                        "layer_types": ["full_attention", "full_attention"],
+                    },
+                    "vision_config": {
+                        "hidden_size": 16,
+                        "intermediate_size": 32,
+                        "num_heads": 2,
+                        "depth": 2,
+                        "out_hidden_size": 16,
+                    },
+                },
+                handle,
+            )
+        self.directory = directory
+        self.parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(self.parser)
+
+    def _parse(self, role_args):
+        return ServerArgs.from_cli_args(
+            self.parser.parse_args(
+                [
+                    "--model-path",
+                    self.directory,
+                    "--device",
+                    "cuda",
+                    "--random-seed",
+                    "42",
+                    "--mamba-radix-cache-strategy",
+                    "no_buffer",
+                    "--disable-overlap-schedule",
+                ]
+                + role_args
+            )
+        )
+
+    def test_encoder_and_language_roles_resolve(self):
+        for role_args in (
+            ["--encoder-only"],
+            ["--language-only"],
+            ["--language-only", "--disaggregation-mode", "prefill"],
+            ["--language-only", "--disaggregation-mode", "decode"],
+        ):
+            with self.subTest(role_args=role_args), patch.dict(os.environ):
+                args = self._parse(role_args)
+                args.resolve_once()
+                self.assertEqual(
+                    resolution_result(args, "encoder_transfer_backend"),
+                    "zmq_to_scheduler",
+                )
+
+    def test_conflicting_roles_are_rejected(self):
+        cases = [
+            (
+                ["--encoder-only", "--language-only"],
+                "Cannot set --encoder-only and --language-only together",
+            ),
+            *[
+                (
+                    ["--encoder-only", "--disaggregation-mode", mode],
+                    "Cannot set --encoder-only and --disaggregation-mode",
+                )
+                for mode in ("prefill", "decode")
+            ],
+            *[
+                (
+                    ["--language-model-only", role],
+                    f"--language-model-only cannot be combined with {role}",
+                )
+                for role in ("--encoder-only", "--language-only")
+            ],
+        ]
+        for role_args, message in cases:
+            with self.subTest(role_args=role_args), patch.dict(os.environ):
+                with self.assertRaisesRegex(ValueError, message):
+                    self._parse(role_args).resolve_once()
+
+
 class TestNoneMeansUnset(CustomTestCase):
     """A valued field the resolution rewrites carries `None` for "not set".
 
