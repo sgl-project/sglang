@@ -13,7 +13,7 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 import unittest
 from array import array
 from types import MethodType, SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
@@ -1084,6 +1084,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             "lmcache.integration.sglang.unified_lmcache_mp_connector"
         )
         fake_conn.UnifiedLMCacheMPConnector = object
+        fake_conn.pack_token_prefix = Mock()
         fake_modules = {
             "lmcache": types.ModuleType("lmcache"),
             "lmcache.integration": types.ModuleType("lmcache.integration"),
