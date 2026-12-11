@@ -115,10 +115,15 @@ ARG TORCH_MEMORY_SAVER_REF=a5c99f11b18ebb8e9fda71a68812e476ae49e417
 RUN TMS_PLATFORM=xpu pip install --no-cache-dir --no-build-isolation \
     git+https://github.com/fzyzcjy/torch_memory_saver.git@${TORCH_MEMORY_SAVER_REF}
 
-# Mooncake transfer engine for PD disaggregation, built with icpx (the XPU TUs
-# use -fsycl). TENT carries the XPU path: on one node it copies KV card to card
-# through Level Zero IPC (kvcache-ai/Mooncake#4379), so no RDMA NIC is needed.
-# WITH_STORE=OFF: the store does not build with icpx at this commit.
+# Mooncake transfer engine for PD disaggregation and Mooncake store for HiCache
+# L3, built with icpx (the XPU TUs use -fsycl). TENT carries the XPU path: on one
+# node it copies KV card to card through Level Zero IPC (kvcache-ai/Mooncake#4379),
+# so no RDMA NIC is needed. The store builds with icpx at this commit; the Rust
+# bindings are not used by sglang, so WITH_STORE_RUST stays off. cmake --install
+# puts mooncake_master in bin but leaves mooncake_client (the standalone store
+# service the HiCache tests launch) in the build tree, so it is installed by hand.
+# Both link libtent_metrics/libasio from /usr/local/lib, which needs an ldconfig
+# after the install (mooncake_client's build-tree RUNPATH is gone with /tmp/Mooncake).
 ARG MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
 ARG MOONCAKE_COMMIT=c67a88f381f69e869045f353539e90c76e738830
 RUN git clone ${MOONCAKE_REPO} /tmp/Mooncake && \
@@ -135,14 +140,19 @@ RUN git clone ${MOONCAKE_REPO} /tmp/Mooncake && \
         -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
         -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
         -DUSE_XPU=ON -DUSE_TENT=ON \
-        -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF \
+        -DWITH_STORE=ON -DWITH_STORE_RUST=OFF \
         -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF && \
     cmake --build build -j "$(nproc)" && \
     cmake --install build && \
+    install -m 755 build/mooncake-store/src/mooncake_client /usr/local/bin/ && \
+    ldconfig && \
     cd / && rm -rf /tmp/Mooncake /usr/local/go && \
     sed -i '\|/usr/local/go/bin|d' /root/.bashrc && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    python -c "import mooncake.engine"
+    python -c "import mooncake.engine, mooncake.store, mooncake.http_metadata_server" && \
+    for bin in mooncake_master mooncake_client; do \
+        command -v "$bin" && ! ldd "$(command -v "$bin")" | grep 'not found' || exit 1; \
+    done
 
 # UCX with the Level Zero (ze) and mlx5 transports, then NIXL on top of it, for
 # the NIXL PD transfer backend. --with-ze=yes builds ZE copy and ZE IPC.
@@ -154,7 +164,7 @@ ARG UCX_COMMIT=d76cd54b62b64d263e5e588e91871085dc4da7b2
 ARG UCX_INSTALL_DIR=/opt/ucx
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        autoconf automake libtool pkg-config libibverbs-dev && \
+        autoconf automake libtool pkg-config libibverbs-dev libaio-dev && \
     git clone ${UCX_REPO} /tmp/ucx && \
     cd /tmp/ucx && \
     git checkout ${UCX_COMMIT} && \
@@ -192,6 +202,8 @@ RUN for pkg in meson ninja pybind11 meson-python patchelf pyyaml tomlkit; do \
     ninja -C /tmp/absl_build install && \
     rm -rf /tmp/abseil-cpp-${ABSEIL_VERSION} /tmp/absl_build
 
+# libaio-dev (installed with the UCX build deps) gives NIXL's POSIX plugin the Linux AIO
+# queue, which works where Docker's default seccomp profile blocks io_uring.
 # NIXL's documented source install: the nixl-cu12 Python package, the C++ libraries
 # and plugins, then the nixl meta package. The Python package keeps a RUNPATH to the
 # meson prefix for libnixl_common and friends, so both builds must share NIXL_PREFIX.
@@ -219,7 +231,12 @@ RUN export PKG_CONFIG_PATH=${ABSEIL_PREFIX}/lib/pkgconfig:${UCX_INSTALL_DIR}/lib
     pip install --no-cache-dir --no-deps build/src/bindings/python/nixl-meta/nixl-*-py3-none-any.whl && \
     xargs -r pip uninstall -y < /tmp/nixl-build-only.txt && \
     cd / && rm -rf /tmp/nixl /tmp/nixl-build-only.txt
-RUN python -c "import nixl; nixl.nixl_agent('agent1')"
+# The HiCache L3 tests start POSIX with the Linux AIO queue (Docker's seccomp blocks
+# io_uring); the plugin loads without libaio, so start the backend to fail the build instead.
+RUN python -c "from nixl._api import nixl_agent, nixl_agent_config; \
+a = nixl_agent('agent1', nixl_agent_config(backends=[])); \
+assert 'POSIX' in a.get_plugin_list(), a.get_plugin_list(); \
+a.create_backend('POSIX', {'use_aio': 'true'})"
 
 # The PD tests launch sgl-router between the prefill and decode servers, built
 # from the same clone as the sglang install above.
