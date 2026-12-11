@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
     parallel_compile,
 )
+from sglang.kernels.jit.utils.arch import _jit_cuda_version
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -41,7 +42,8 @@ _MAX_TABULATED_ROWS = 4096
 _EXACT_ROWS = 64
 # The sample kernel runs 256 threads per CTA
 _SAMPLE_THREADS = 256
-_MAX_SUPPORTED_VOCAB_SIZE = _MAX_CLUSTER * max(_THREADS_OPTIONS) * _MAX_ELEMS_PER_THREAD
+# CUDA gridDim.y limit; mirrors `kMaxGridDimY` in `softmax.cuh` and `softmax_sample.cuh`.
+_MAX_GRID_DIM_Y = 65535
 
 
 class _Config(NamedTuple):
@@ -94,26 +96,83 @@ def _jit_softmax_sample_module(
     )
 
 
-def _vec_size() -> int:
-    # fp32 elements per vector; mirrors `kMaxVecBytes`
-    return current_arch().max_vec_bytes // 4
+def _vec_size(arch=None) -> int:
+    # fp32 elements per vector; mirrors `device::kMaxVecBytes` in `utils.cuh`,
+    # which enables 256-bit (32 B) loads only when both SM >= 10.0 and nvcc >= 12.9.
+    if arch is None:
+        arch = current_arch()
+    cuda = arch.cuda
+    if cuda is not None and cuda.major >= 10 and _jit_cuda_version() < (12, 9):
+        return 4
+    return arch.max_vec_bytes // 4
 
 
 _INPUT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
-def can_softmax(logits: torch.Tensor, out: Optional[torch.Tensor] = None) -> bool:
-    if out is not None:
-        if out.dtype != torch.float32 or out.shape != logits.shape:
-            return False
-        if out is not logits and not can_softmax(out):
-            return False
-    if logits.dtype not in _INPUT_DTYPES or logits.ndim != 2:
+def _max_schedulable_cluster(arch=None) -> int:
+    """Largest cluster size <= `_MAX_CLUSTER` schedulable on the current CUDA device."""
+    if arch is None:
+        arch = current_arch()
+    cuda = arch.cuda
+    if cuda is None:
+        return 0
+    limit = _MAX_CLUSTER if cuda.supports_cluster else 1
+    for cluster in range(limit, 0, -1):
+        if _cluster_capacity(cluster, 1) > 0:
+            return cluster
+    return 0
+
+
+def _max_supported_vocab_size(
+    threads_options: tuple[int, ...], vec_size: Optional[int] = None, arch=None
+) -> int:
+    if arch is None:
+        arch = current_arch()
+    if vec_size is None:
+        vec_size = _vec_size(arch)
+    max_cluster = _max_schedulable_cluster(arch)
+    max_elems_per_thread = (_MAX_ELEMS_PER_THREAD // vec_size) * vec_size
+    return max_cluster * max(threads_options) * max_elems_per_thread
+
+
+def can_softmax(
+    logits: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    temperatures: Optional[torch.Tensor] = None,
+    *,
+    rows_per_request: int = 1,
+) -> bool:
+    if logits.dtype not in _INPUT_DTYPES or logits.ndim != 2 or not logits.is_cuda:
         return False
-    vec_size = _vec_size()
-    _, vocab_size = logits.shape
+    num_rows, vocab_size = logits.shape
+    if num_rows > _MAX_GRID_DIM_Y or rows_per_request <= 0:
+        return False
+    if temperatures is not None and (
+        temperatures.dtype != torch.float32
+        or temperatures.device != logits.device
+        or not temperatures.is_contiguous()
+        or temperatures.numel() * rows_per_request != num_rows
+    ):
+        return False
+    arch = current_arch()
+    vec_size = _vec_size(arch)
+    if out is not None:
+        if out is logits:
+            if out.dtype != torch.float32:
+                return False
+        elif (
+            out.dtype != torch.float32
+            or out.shape != logits.shape
+            or out.device != logits.device
+            or out.stride(0) % vec_size != 0
+            or out.stride(1) != 1
+            or out.data_ptr() % (vec_size * 4) != 0
+        ):
+            return False
+    max_vocab_size = _max_supported_vocab_size(_THREADS_OPTIONS, vec_size, arch)
     return (
-        0 < vocab_size <= _MAX_SUPPORTED_VOCAB_SIZE
+        0 < vocab_size <= max_vocab_size
         and vocab_size % vec_size == 0
         and logits.stride(0) % vec_size == 0
         and logits.stride(1) == 1
@@ -138,8 +197,9 @@ def _cluster_capacity(cluster_size: int, blocks_per_sm: int) -> int:
 
 
 def can_softmax_sample(vocab_size: int) -> bool:
-    max_vocab_size = _MAX_CLUSTER * _SAMPLE_THREADS * _MAX_ELEMS_PER_THREAD
-    return 0 < vocab_size <= max_vocab_size and vocab_size % _vec_size() == 0
+    vec_size = _vec_size()
+    max_vocab_size = _max_supported_vocab_size((_SAMPLE_THREADS,), vec_size)
+    return 0 < vocab_size <= max_vocab_size and vocab_size % vec_size == 0
 
 
 def _candidates(vocab_size: int, threads_options: tuple[int, ...]) -> list[_Config]:
@@ -147,8 +207,9 @@ def _candidates(vocab_size: int, threads_options: tuple[int, ...]) -> list[_Conf
     cuda = current_arch().cuda
     assert cuda is not None, "only support CUDA implementation for now"
     max_cluster = _MAX_CLUSTER if cuda.supports_cluster else 1
-    num_vecs = vocab_size // _vec_size()
-    max_vecs_per_thread = _MAX_ELEMS_PER_THREAD // _vec_size()
+    vec_size = _vec_size()
+    num_vecs = vocab_size // vec_size
+    max_vecs_per_thread = _MAX_ELEMS_PER_THREAD // vec_size
     configs = []
     for threads in threads_options:
         for cluster in range(1, max_cluster + 1):
@@ -257,10 +318,19 @@ def _build_dispatch(
     mods = parallel_compile(functools.partial(build, *k, *extra_args) for k in keys)
     built = dict(zip(keys, mods))
     occupancy = {}
+    schedulable_candidates = []
     for c in candidates:
-        occupancy[c] = built[module_key(c)].occupancy()
+        occ = built[module_key(c)].occupancy()
         if c.cluster_size > 1:
-            occupancy[c] = min(occupancy[c], _MAX_CLUSTER_CTAS_PER_SM)
+            occ = min(occ, _MAX_CLUSTER_CTAS_PER_SM)
+        if occ > 0 and _cluster_capacity(c.cluster_size, occ) > 0:
+            occupancy[c] = occ
+            schedulable_candidates.append(c)
+    if not schedulable_candidates:
+        raise ValueError(
+            f"softmax: vocab_size {vocab_size} has no schedulable candidate on this device"
+        )
+    candidates = schedulable_candidates
     # Tabulate the choice per row count into (last row of a run, config) tiers
     max_rows: list[int] = []
     configs: list[_Config] = []
