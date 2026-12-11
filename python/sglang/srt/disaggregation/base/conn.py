@@ -132,8 +132,18 @@ class KVArgs:
     rust_http_port: Optional[int]
     # for pp prefill
     pp_rank: int
+    # This stage's first entry in a peer's KV list: its first layer, or where the
+    # KV list holds full-attention layers only, the count of those before it.
     prefill_start_layer: int
-    # Absolute end layer (exclusive) for this prefill PP stage. Needed to
+    # This stage's first entry in a peer's sliding-window state list, which an
+    # SWA hybrid keeps apart from its full-attention KV list.
+    prefill_swa_start_layer: int
+    # An SWA hybrid's full-attention and sliding-window layers across every PP
+    # stage: the length of the K block in each of those two lists.
+    hidden_full_kv_layers: Optional[int] = None
+    hidden_swa_kv_layers: Optional[int] = None
+    # Absolute end layer (exclusive) for this prefill PP stage, a model layer id
+    # also where prefill_start_layer is an entry offset. Needed to
     # reconstruct PP sub-ranges when kv_data_ptrs does not use a flat
     # layer-indexed layout (e.g. DeepSeek V4's buffer-type-organized flat
     # list).
