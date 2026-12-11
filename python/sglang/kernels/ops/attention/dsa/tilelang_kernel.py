@@ -1380,21 +1380,17 @@ def tilelang_sparse_fwd(
             threads=threads,
         )
         out = kernel_combine(partial_o_batched, partial_lse_batched)
-    elif tail_dim == 0 and topk_lengths is not None:
-        # Counts describe the compact live prefix of each row. A graph may
-        # replay the same query shape with completely different prefix lengths.
-        kernel = sparse_attention_fwd_kernel_v1(
-            num_heads, d_v, tail_dim, topk, sm_scale=sm_scale, use_topk_lengths=True
-        )
-        out = kernel(
-            q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0), topk_lengths
-        )
     else:
         kernel_factory = (
             sparse_attention_fwd_kernel_v1
             if tail_dim == 0
             else sparse_attention_fwd_kernel_v2
         )
+        kernel_inputs = (q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))
+        if tail_dim == 0 and topk_lengths is not None:
+            # Pass live prefix lengths as a tensor so graph replay can update them.
+            kernel_factory = functools.partial(kernel_factory, use_topk_lengths=True)
+            kernel_inputs += (topk_lengths,)
         # Bound each SM12x block to 18 KiB of Q and 72 KiB of double-buffered
         # KV, leaving room for scratch/barriers within its 99 KiB limit.
         # Additional heads use separate blocks with the same shared layout.
@@ -1410,7 +1406,7 @@ def tilelang_sparse_fwd(
             )
         else:
             kernel = kernel_factory(num_heads, d_v, tail_dim, topk, sm_scale=sm_scale)
-        out = kernel(q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))  # type: ignore
+        out = kernel(*kernel_inputs)  # type: ignore
     return out
 
 
