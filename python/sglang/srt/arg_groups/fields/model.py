@@ -184,6 +184,24 @@ class Model(msgspec.Struct):
         str,
         "A dictionary in JSON string format used to override default model configurations.",
     ] = "{}"
+    training_free_loop: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Training-free looped transformer (arXiv:2605.23872), as a JSON "
+                "object: iterate decoder layers [start, end) k times at inference "
+                "with the anchored damped-Euler update. Keys: start, end, k "
+                '(default 2), mode ("block": the window per iteration, default; '
+                '"layer": each layer k times), anchor_beta (default 0.0), '
+                'decode_mode ("full": decode steps loop too, default; "bypass": '
+                'prefill only) and cache_strategy (the K/V the cache keeps: "first"; '
+                '"last"; "last_iteration", default). Example: '
+                '\'{"start":12,"end":15,"k":2,"anchor_beta":0.35}\'. Supported '
+                "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs; other "
+                "models fail at startup. Default: off."
+            )
+        ),
+    ] = None
     inkling2_loop_num_passes: A[
         Optional[int],
         Arg(

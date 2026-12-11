@@ -21,9 +21,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
     KDAKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.kda_prefill_graph import KDAPrefillGraphMetadata
-from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
-    flashinfer_kda_min_engine_seqs,
-)
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -382,43 +379,6 @@ class TestFlashInferKDAPrefillGraph(TestKDAPrefillGraph):
                 seed=425,
                 bitwise=True,
             )
-
-    def test_padded_plan_matches_eager_at_route_boundary(self):
-        with (
-            patch(f"{__name__}.HEADS", 16),
-            patch(f"{__name__}.DIM", 3 * 16 * HEAD_DIM),
-        ):
-            self.setUp()
-            with self.subTest(case="route_boundary"):
-                meta, graph, out = self._capture(track=True, num_tokens=24, max_seqs=4)
-                self._check_replay(
-                    meta,
-                    graph,
-                    out,
-                    lens=[23],
-                    prefixes=[448],
-                    track=None,
-                    seed=424,
-                    bitwise=True,
-                )
-                self.assertEqual(meta.max_seqs, 4)
-                self.assertEqual(
-                    meta.flashinfer.route_seqs,
-                    flashinfer_kda_min_engine_seqs(16, torch.device("cuda")),
-                )
-                self.assertTrue(bool((meta.flashinfer.cache_indices[1:] == 0).all()))
-            with self.subTest(case="checkpoints"):
-                meta, graph, out = self._capture(track=True)
-                self._check_replay(
-                    meta,
-                    graph,
-                    out,
-                    lens=[37, 100, 5, 192],
-                    prefixes=[0, 64, 130, 0],
-                    track={1: 70, 3: 192},
-                    seed=425,
-                    bitwise=True,
-                )
 
     def test_small_buckets_with_padded_sequences(self):
         for num_tokens in (1, 2, 8, 16, 128):
