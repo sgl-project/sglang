@@ -240,6 +240,8 @@ def _joint_fused_kernel(
         if pn >= POOL_TILES:
             routed = tl.atomic_add(CNT + ROUTED, 1, sem="relaxed", scope="gpu")
             if routed >= TILES - POOL_TILES - ROUTERS:
+                # Scalar volatile loads: stock ConvertToBufferOps rewrites only tensor loads (and so erases tensor
+                # spin-waits, triton-lang/triton-ext#201), so both waits survive on any Triton, uTLX or not.
                 while (
                     tl.load(CNT + ROUTED, cache_modifier=".cv", volatile=True)
                     < TILES - POOL_TILES

@@ -170,3 +170,25 @@ def test_joint_fused_bitwise(use_tlx, m, quant):
             ("scores", "ids", "expert_input", "mxfp4", "mxfp4_scales"), ref, got
         ):
             assert torch.equal(_bits(r), _bits(o)), name
+
+
+def test_joint_fused_waits_survive_compilation():
+    """The joint kernel's two spin-waits must stay in the compiled kernel on any Triton. Stock ConvertToBufferOps
+    erases a spin-wait on a volatile *tensor* load (triton-lang/triton-ext#201); these load scalars, which it keeps."""
+    import sglang.kernels.ops.moe.joint_router_pooler_topk_fused as joint
+
+    x = torch.randn(8, _K, device="cuda", dtype=torch.bfloat16)
+    packed = torch.zeros(4608, _K, device="cuda", dtype=torch.bfloat16)
+    bias = torch.zeros(256, device="cuda")
+    norm = torch.ones(4096, device="cuda", dtype=torch.bfloat16)
+    joint_router_pooler_topk_fused(
+        x, packed, bias, norm, 1.7, 2.5, 1e-6, None, use_tlx=False
+    )
+    compiled = [
+        c
+        for dev in joint._joint_fused_kernel.device_caches.values()
+        for c in dev[0].values()
+    ]
+    assert compiled
+    for c in compiled:
+        assert c.asm["ttgir"].count("scf.while") == 2
