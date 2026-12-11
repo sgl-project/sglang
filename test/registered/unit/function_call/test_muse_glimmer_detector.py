@@ -229,6 +229,25 @@ class TestMuseGlimmerDetector(CustomTestCase):
             self.assertEqual(streamed, text)
             self.assertEqual(detector._buffer, "", "text stranded in the buffer")
 
+    def test_unframed_prose_starting_with_to_equals_keeps_leading_text(self):
+        """Unframed prose that starts with ``to=...`` and later quotes
+        ``<|message|>`` is content in full, non-streaming and streaming."""
+        for text in (
+            "to=user is a recipient. <|message|> precedes <atem:function_calls> syntax.",
+            "to=foo<x <|message|> y",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.parse(text), (text, []))
+                self.assert_streaming_matches(text)
+
+    def test_control_framed_tool_call_and_answer_still_parse(self):
+        text = "to=functions.get_weather<|message|>" + atem(DOUBLED, city="Paris")
+        self.assertEqual(self.parse(text), ("", [("get_weather", {"city": "Paris"})]))
+        self.assert_streaming_matches(text)
+        answer = "to=user<|message|>Hello there<|eot|>"
+        self.assertEqual(self.parse(answer), ("Hello there", []))
+        self.assert_streaming_matches(answer)
+
     def test_unframed_atem_is_content_not_a_call(self):
         """Deliberately stricter than the vendor; see ``_is_tool_channel``."""
         text = atem(DOUBLED, city="Paris")
