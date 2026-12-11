@@ -83,9 +83,13 @@ def _rel_to_mod_name(rel_path: str) -> str:
 
 
 def _is_triton_jit_obj(obj: Any) -> bool:
-    tname = type(obj).__name__
-    return tname in ("JITFunction", "Autotuner", "Heuristics", "CachedKernel") or (
-        hasattr(obj, "fn") and hasattr(obj, "src") and hasattr(obj, "cache")
+    """Identify Triton JIT wrapper objects strictly by concrete type name so scanning
+    module globals never invokes ``__getattr__`` on ``LazyImport`` proxies."""
+    return type(obj).__name__ in (
+        "JITFunction",
+        "Autotuner",
+        "Heuristics",
+        "CachedKernel",
     )
 
 
@@ -105,6 +109,8 @@ def _copy_jit_dict_in_place(
 ) -> None:
     """Update ``dst_obj.__dict__`` from ``src_obj.__dict__``, preserving live object identity,
     ``pre_run_hooks``, ``device_caches`` bound-method factory, and module helper bindings."""
+    if dst_obj is src_obj:
+        return
     saved_hooks = list(getattr(dst_obj, "pre_run_hooks", ()) or ())
     dst_obj.__dict__.clear()
     dst_obj.__dict__.update(src_obj.__dict__)
@@ -179,6 +185,30 @@ def _clear_triton_runtime_caches(jit_obj: Any) -> None:
         dc = getattr(node, "device_caches", None)
         if isinstance(dc, dict):
             dc.clear()
+        # Reset Triton 3.8's memoized dependency hash to None (never delete `hash`,
+        # which Triton 3.8's `cache_key` reads directly!) so unchanged callers re-hash
+        # updated cross-file device helpers instead of reloading stale disk binaries.
+        if "_hash" in getattr(node, "__dict__", {}):
+            node._hash = None
+        if "hash" in getattr(node, "__dict__", {}):
+            node.hash = None
+
+
+def _clear_all_sglang_triton_caches() -> int:
+    """Clear compiled Triton specializations across all loaded ``sglang.*`` modules so
+    unchanged caller kernels (e.g. ``mla_buffer.py`` calling ``paged_rows.py``) recompile
+    against updated device helpers before CUDA Graph recapture."""
+    cleared = 0
+    seen: set[int] = set()
+    for mname, mod in list(sys.modules.items()):
+        if not mname.startswith("sglang.") or type(mod) is not types.ModuleType:
+            continue
+        for val in list(mod.__dict__.values()):
+            if _is_triton_jit_obj(val) and id(val) not in seen:
+                seen.add(id(val))
+                _clear_triton_runtime_caches(val)
+                cleared += 1
+    return cleared
 
 
 class TritonKernelAdapter(KernelAdapter):
@@ -188,6 +218,7 @@ class TritonKernelAdapter(KernelAdapter):
 
     def __init__(self) -> None:
         self._saved_state: dict[tuple[str, str], dict[str, Any]] = {}
+        self._tx_seq = 0
 
     def owns(self, path: str) -> bool:
         return path.endswith(".py") and path.startswith(
@@ -283,10 +314,22 @@ class TritonKernelAdapter(KernelAdapter):
                         _triton_jit_function_registry.pop(rk, None)
                     _triton_jit_function_registry.update(st["registry"])
                 setattr(mod_obj, "_lu_triton_digest", st.get("prev_digest", ""))
+                _clear_all_sglang_triton_caches()
                 continue
 
-            new_src = Path(kb.path).read_text(encoding="utf-8")
+            # Support both staged kb.path (direct unit tests) and committed mod_file
+            # (after LiveUpdateManager._commit_live discards staged_tree and writes source_tree)!
+            src_path = (
+                Path(kb.path) if kb.path and Path(kb.path).is_file() else Path(mod_file)
+            )
+            raw_bytes = src_path.read_bytes()
+            if kb.digest and hashlib.sha256(raw_bytes).hexdigest() != kb.digest:
+                raise RuntimeError(
+                    f"Triton source {src_path} digest mismatch before activate"
+                )
+            new_src = raw_bytes.decode("utf-8")
             prev_lc = linecache.cache.get(mod_file)
+            prev_digest_before = getattr(mod_obj, "_lu_triton_digest", "") or "baseline"
             prev_reg = (
                 {
                     k: v
@@ -353,7 +396,9 @@ class TritonKernelAdapter(KernelAdapter):
                             ):
                                 setattr(m, attr, new_val)
 
-            old_tag = f"prev_{id(mod_obj)}_{len(self._saved_state)}"
+            # Deterministic rank-identical & monotonic undo digest (collision-free across A->B->A->B!)
+            self._tx_seq += 1
+            old_tag = f"prev_{self._tx_seq}_{kb.digest[:12]}_{prev_digest_before[:12]}"
             self._saved_state[(kb.name, old_tag)] = {
                 "linecache": prev_lc,
                 "chains": saved_chains,
@@ -363,6 +408,7 @@ class TritonKernelAdapter(KernelAdapter):
                 "prev_digest": getattr(mod_obj, "_lu_triton_digest", ""),
             }
             setattr(mod_obj, "_lu_triton_digest", kb.digest)
+            _clear_all_sglang_triton_caches()
             replaced.append(
                 KernelBuild(
                     name=kb.name,

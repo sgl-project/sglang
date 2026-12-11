@@ -27,7 +27,9 @@ def test_swap_defaults_lru_cache_and_frozen_gc_isolation() -> None:
             "    seen['hit'] = True\n"
             "    return k\n"
         )
-        s2 = s1.replace("scale: int = 2", "scale: int = 10").replace("k: int = 1", "k: int = 2")
+        s2 = s1.replace("scale: int = 2", "scale: int = 10").replace(
+            "k: int = 1", "k: int = 2"
+        )
         m = types.ModuleType("mod_swap")
         m.__file__ = str(fp)
         sys.modules["mod_swap"] = m
@@ -36,6 +38,7 @@ def test_swap_defaults_lru_cache_and_frozen_gc_isolation() -> None:
         assert m.Box.calc(3) == 6
         gc.freeze()
         try:
+
             class _CycleReq:
                 def __init__(self) -> None:
                     self.me = self
@@ -115,7 +118,9 @@ def test_triton_kernel_adapter_inplace_chain_and_preload_registry() -> None:
         ad.verify(builds)
         assert cached_handle is mk.my_kern
         assert "debug_barrier" in cached_handle.fn.src
-        assert cached_handle.fn.device_caches.default_factory.__self__ is cached_handle.fn
+        assert (
+            cached_handle.fn.device_caches.default_factory.__self__ is cached_handle.fn
+        )
         assert len(cached_handle.fn.pre_run_hooks) == 1
         assert _triton_jit_function_registry[f"{mod_name}:my_kern"] is cached_handle.fn
         ad.activate(undo)
@@ -123,7 +128,9 @@ def test_triton_kernel_adapter_inplace_chain_and_preload_registry() -> None:
         sys.modules.pop(mod_name, None)
 
 
-def test_stages_module_tree_signature_allows_scratch_realloc_rejects_shape_drift() -> None:
+def test_stages_module_tree_signature_allows_scratch_realloc_rejects_shape_drift() -> (
+    None
+):
     import torch
 
     m = torch.nn.Linear(4, 4, bias=False)

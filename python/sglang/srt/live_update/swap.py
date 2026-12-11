@@ -96,7 +96,7 @@ def _unwrap_callable(obj: Any, cache_holders: list[Any]) -> list[types.FunctionT
     seen: set[int] = set()
 
     def _step(cur: Any) -> None:
-        if id(cur) in seen:
+        if id(cur) in seen or type(cur).__name__ == "LazyImport":
             return
         seen.add(id(cur))
         if isinstance(cur, types.FunctionType):
@@ -141,13 +141,27 @@ def _module_functions(
                 if holders:
                     caches_by_fn.setdefault(fn, []).extend(holders)
 
+    seen_cls: set[int] = set()
+
+    def _visit_class(cls_obj: type) -> None:
+        if id(cls_obj) in seen_cls:
+            return
+        seen_cls.add(id(cls_obj))
+        for cval in list(cls_obj.__dict__.values()):
+            if (
+                isinstance(cval, type)
+                and getattr(cval, "__module__", None) == module.__name__
+            ):
+                _visit_class(cval)
+            else:
+                _visit_obj(cval)
+
     for val in list(module.__dict__.values()):
         if (
             isinstance(val, type)
             and getattr(val, "__module__", None) == module.__name__
         ):
-            for cval in list(val.__dict__.values()):
-                _visit_obj(cval)
+            _visit_class(val)
         else:
             _visit_obj(val)
     return found, caches_by_fn
@@ -229,6 +243,12 @@ def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport
             f = f.f_back
 
     live_fns, caches_by_fn = _module_functions(module, filename, changed_set)
+    matched_quals = {fn.__code__.co_qualname for fn in live_fns}
+    missing_quals = sorted(changed_set - matched_quals)
+    if missing_quals:
+        raise Refused(
+            [f"{q}: zero live matches in loaded module" for q in missing_quals]
+        )
     planned_swaps: list[
         tuple[
             types.FunctionType,
