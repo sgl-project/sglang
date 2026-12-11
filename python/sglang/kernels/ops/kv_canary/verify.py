@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows, is_paged
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -141,8 +142,9 @@ class VerifyOrWriteContext:
     """Shared launch context for canary verify/write kernels.
 
     Fields:
-        canary_buf: Canary buffer this launch verifies or writes, shape [num_slots, slot_stride_bytes], uint8.
-            slot_stride_bytes is read from canary_buf.shape[1].
+        canary_buf: Label rows this launch verifies or writes, uint8: a [num_slots, label_bytes] buffer
+            or a [pages, page_size, label_bytes] paged view, with any page and row stride (see
+            :func:`sglang.kernels.ops.kv_canary.label_rows.as_label_rows`).
         kernel_kind: CanaryLaunchTag identifying which launch fired. Stamped (as int) into every violation row
             so host can attribute a violation back to its source launch.
         violation_ring: Global append-only sink, shape [ring_capacity, VIOLATION_FIELDS], int64. Shared across
@@ -346,7 +348,7 @@ def launch_canary_verify_kernel(
         )
         return
 
-    _assert_contiguous(canary_buf, "canary_buf")
+    label_rows = as_label_rows(canary_buf)
     _assert_contiguous(plan.verify_slot_indices, "plan.verify_slot_indices")
     _assert_contiguous(plan.verify_expected_tokens, "plan.verify_expected_tokens")
     _assert_contiguous(plan.verify_expected_positions, "plan.verify_expected_positions")
@@ -362,9 +364,11 @@ def launch_canary_verify_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_verify_module(check_verify_expected_token)
+    module = _jit_canary_verify_module(
+        check_verify_expected_token, is_paged(label_rows)
+    )
     module.canary_verify_step_cuda(
-        canary_buf,
+        label_rows,
         plan.verify_slot_indices,
         plan.verify_expected_tokens,
         plan.verify_expected_positions,
@@ -387,8 +391,8 @@ def launch_canary_verify_kernel(
 
 
 @cache_once
-def _jit_canary_verify_module(check_verify_expected_token: bool) -> Module:
-    args = make_cpp_args(check_verify_expected_token)
+def _jit_canary_verify_module(check_verify_expected_token: bool, paged: bool) -> Module:
+    args = make_cpp_args(check_verify_expected_token, paged)
     return load_jit(
         "kv_canary_verify",
         *args,
