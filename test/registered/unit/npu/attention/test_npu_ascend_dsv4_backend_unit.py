@@ -376,8 +376,12 @@ class TestSupportsPrefillGraphCapture(CustomTestCase):
                 backend._supports_dsv4_prefill_graph_capture()
 
     def test_supported(self):
-        backend = _methods_backend(is_draft_worker=False)
-        parallel = SimpleNamespace(attn_cp_size=1, attn_dcp_size=1)
+        backend = _methods_backend(
+            is_draft_worker=False,
+            _dsv4_is_v41_model=True,
+            _dsv41_candidate_source_layer=-1,
+        )
+        parallel = SimpleNamespace(attn_cp_size=1, attn_dcp_size=1, pp_size=1)
         with (
             patch.object(dsv4, "check_cuda_graph_backend", return_value=True),
             patch.object(dsv4, "is_npu_arch35", return_value=True),
