@@ -6,6 +6,8 @@ when the locations or strides they are given are int32, write the target rows
 in place, and skip negative padding locations instead of writing before the pool.
 """
 
+import sys
+
 import pytest
 import torch
 import triton
@@ -192,3 +194,7 @@ def test_set_mla_kv_scale_buffer_past_int32(raw_pool):
             kv_buffer[slot, 0], torch.cat((nope[i, 0], rope[i, 0]))
         )
     _assert_guard_untouched(raw_pool)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"]))
