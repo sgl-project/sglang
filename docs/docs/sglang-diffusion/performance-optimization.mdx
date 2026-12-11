@@ -330,6 +330,17 @@ These techniques can change the denoising path, numerical representation, or gen
 6. Profile if the bottleneck is unclear.
 7. Add `quality=high`, caching, progressive resolution, or quantization only after comparing output quality against your acceptance target.
 
+### Warming up media-conditioned attention
+
+Wan-Animate-2 fits the reference image and driving video independently to the requested pixel area. On Hopper, equal and unequal token grids can select different attention kernels. To move first-request tuning into startup, pass local fixtures matching the **two input aspect ratios**, serving resolution, clip length, and quality. The fixtures can be synthetic; use a short video spanning one representative clip.
+
+```shell
+--warmup-resolutions 576x1024 \
+--warmup-sampling-params '{"image_path":"/data/portrait.png","video_path":"/data/driving.mp4","clip_len":37,"quality":"exact","enable_audio":false}'
+```
+
+Other input geometries can still trigger tuning. Measure startup-to-ready, first request, and steady-state latency separately.
+
 ## Python garbage collection
 
 Workers collect startup garbage after loading and again after the final warmup,
