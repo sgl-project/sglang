@@ -577,7 +577,7 @@ def _scatter_sources():
     seen = []
 
     def single(kind):
-        def scatter(dst, src, dst_indices, steps, src_indices=None):
+        def scatter(dst, src, dst_indices, steps, src_indices=None, raw_indices=False):
             seen.append((kind, src_indices))
 
         return scatter
