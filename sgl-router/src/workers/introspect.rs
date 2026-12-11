@@ -215,8 +215,10 @@ impl WorkerIntrospector {
             grpc_port: parsed.grpc_port,
             prefill_before_bootstrap: parsed.optimistic_prefill_attempts.map(|attempts| {
                 attempts > 0
-                    || parsed.disaggregation_decode_allocation_policy.as_deref()
-                        == Some("prefill_complete")
+                    || matches!(
+                        parsed.disaggregation_decode_allocation_policy.as_deref(),
+                        Some("prefill_complete" | "prefill_start")
+                    )
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
@@ -934,6 +936,13 @@ mod tests {
                 json!({
                     "optimistic_prefill_attempts": 0,
                     "disaggregation_decode_allocation_policy": "prefill_complete",
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "optimistic_prefill_attempts": 0,
+                    "disaggregation_decode_allocation_policy": "prefill_start",
                 }),
                 Some(true),
             ),

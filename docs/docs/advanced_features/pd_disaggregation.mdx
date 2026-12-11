@@ -28,13 +28,19 @@ To delay this reservation, set the following flag on **both prefill and decode**
 
 ```bash
 --disaggregation-decode-allocation-policy prefill_complete
+# or signal decode readiness as soon as prefill starts executing the request:
+--disaggregation-decode-allocation-policy prefill_start
 ```
 
 With `prefill_complete`, prefill computes without waiting for destination slots,
-then signals readiness after accepting its final prefill result. Decode reserves
-slots and starts the existing KV transfer handshake only after that signal.
-This changes per-request KV reservation, not the size or creation of the global
-KV pool. The default `early` policy preserves the existing behavior.
+then signals readiness after accepting its final prefill result. With
+`prefill_start`, decode withholds per-request KV while the request waits in the
+prefill queue and prefill signals readiness when it first schedules the request
+into a prefill batch, overlapping decode handshake, KV reservation, and chunked
+KV transfer with prefill compute. Decode reserves slots and starts the existing
+KV transfer handshake only after that signal. This changes per-request KV
+reservation, not the size or creation of the global KV pool. The default `early`
+policy preserves the existing behavior.
 
 Deferring allocation can help when long prefills compete with active decode
 requests for destination KV capacity. It also retains KV on prefill longer and

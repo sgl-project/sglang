@@ -321,7 +321,7 @@ class TestPrefillCompleteResult(CustomTestCase):
                 )
             )
 
-        req.disagg_kv_sender.mark_prefill_complete.side_effect = ready
+        req.disagg_kv_sender.signal_decode_readiness.side_effect = ready
         move([req], scheduler.prefill_launched_reqs)
         scheduler.process_batch_result_disagg_prefill(batch, result)
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
@@ -341,7 +341,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertFalse(req.kv.holds_kv)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         release.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
-        req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+        req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
 
     @patch("sglang.srt.disaggregation.prefill.should_force_retry", return_value=True)
     def test_discarded_attempt_never_publishes_ready(self, force_retry):
@@ -354,7 +354,57 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(retried, [req])
         self.assertEqual(req.output_ids, [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
-        req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+        req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
+
+    def test_prefill_start_signals_readiness_on_batch_schedule(self):
+        scheduler = _Scheduler()
+        pending_req = _Req()
+        pending_req.to_finish = None
+        bootstrapped_req = _Req()
+        bootstrapped_req.to_finish = None
+        bootstrapped_req.pending_bootstrap = False
+        aborted_req = _Req()
+        batch = SimpleNamespace(reqs=[pending_req, bootstrapped_req, aborted_req])
+
+        scheduler.signal_prefill_start_decode_readiness(batch)
+        pending_req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
+
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        ):
+            scheduler.signal_prefill_start_decode_readiness(batch)
+
+        pending_req.disagg_kv_sender.signal_decode_readiness.assert_called_once_with()
+        bootstrapped_req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
+        aborted_req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_prefill_start_defers_pending_send_past_auxiliary_output(self, cache):
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        ):
+            scheduler = _Scheduler()
+            scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+            scheduler.transfer_backend = TransferBackend.MOONCAKE
+            req = _Req()
+            req.bootstrap_host = "127.0.0.1"
+            req.to_finish = None
+            req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+            order = []
+            scheduler.batch_result_processor.consume_auxiliary_output = Mock(
+                side_effect=lambda *args: order.append("aux")
+            )
+            scheduler.send_kv = Mock(side_effect=lambda r: order.append("send"))
+            req.disagg_kv_sender.signal_decode_readiness.side_effect = (
+                lambda: order.append("ready")
+            )
+            result = GenerationBatchResult(
+                next_token_ids=torch.tensor([11]),
+                auxiliary_output=object(),
+            )
+            move([req], scheduler.prefill_launched_reqs)
+            scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+            self.assertEqual(order, ["aux", "send", "ready"])
 
 
 class TestEarlySentLastChunkResult(CustomTestCase):

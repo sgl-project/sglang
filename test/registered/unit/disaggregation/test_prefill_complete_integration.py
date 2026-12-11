@@ -539,7 +539,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
 
     def test_chunked_prefill_does_not_yield_for_decode_admission(self):
-        for policy in ("early", "prefill_complete"):
+        for policy in ("early", "prefill_complete", "prefill_start"):
             for inflight_steps in (0, 1):
                 with self.subTest(policy=policy, inflight_steps=inflight_steps):
                     override = get_context().override_server_args(
@@ -577,7 +577,7 @@ class TestAllocationIntegration(CustomTestCase):
                             SchedulerDisaggregationPrefillMixin.process_prefill_chunk(
                                 scheduler, None, running
                             )
-                        if policy == "prefill_complete":
+                        if policy in ("prefill_complete", "prefill_start"):
                             self.assertIs(scheduler.chunked_req, req)
                             self.assertFalse(running.batch_is_full)
                             scheduler.optimistic_release_and_requeue.assert_not_called()
@@ -1771,6 +1771,31 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(steps, ["aborted", "cleared"])
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertNotIn(1, mgr.request_status)
+
+    def test_prefill_start_admits_on_first_readiness_and_is_idempotent(self):
+        """Under prefill_start, decode stays Bootstrapping while queued, admits
+        on prefill-start readiness, and ignores a fallback completion signal."""
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        ):
+            sender, receiver = self.sender(), self.receiver(policy="prefill_start")
+            self.flush()
+            self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+
+            sender.signal_decode_readiness()
+            self.flush()
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+            # Fallback call when prefill completes must send no extra message.
+            sender.signal_decode_readiness()
+            self.assertEqual(len(self.wire), 0)
+
+    def test_prefill_start_and_prefill_complete_policy_mismatch_fails(self):
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        ):
+            receiver = self.receiver(policy="prefill_complete")
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
 
 
 if __name__ == "__main__":
