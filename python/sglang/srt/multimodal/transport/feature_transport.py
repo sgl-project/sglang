@@ -68,6 +68,16 @@ class MultimodalFeatureTransport:
                     )
         return self.cudaipc_mmfeature_pool
 
+    def device_feature_budget_bytes(self) -> int:
+        """Bytes of GPU features this worker's transport pool holds at once."""
+        if not self.keep_mm_features_on_device:
+            return 0
+        if self.use_cuda_ipc and self.cudaipc_mmfeature_pool is None:
+            return 0
+        return get_mm_feature_pool_size_per_worker(
+            MM_FEATURE_CACHE_SIZE, get_serving().tokenizer_worker_num
+        )
+
     def precompute_hashes_before_cpu_transfer(
         self, mm_items: List[MultimodalDataItem]
     ) -> None:
