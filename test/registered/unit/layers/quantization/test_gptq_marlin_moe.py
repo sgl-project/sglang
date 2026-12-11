@@ -95,6 +95,108 @@ class TestGPTQMarlinMoE(CustomTestCase):
                 )
                 self.assertTrue(torch.equal(full, loaded_weight))
 
+    def test_marlin_moe_tile_padding_support_check_and_autoround(self):
+        from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+        from sglang.srt.layers.quantization.gptq.gptq import GPTQMarlinMoEMethod
+        from sglang.srt.layers.quantization.marlin_utils import (
+            check_moe_marlin_supports_layer,
+        )
+
+        def _fake_layer(hidden_size: int, intermediate_size: int):
+            return SimpleNamespace(
+                hidden_size=hidden_size,
+                intermediate_size_per_partition=intermediate_size,
+                moe_runner_config=SimpleNamespace(
+                    apply_router_weight_on_input=False,
+                    is_gated=True,
+                    activation="silu",
+                ),
+            )
+
+        self.assertFalse(
+            check_moe_marlin_supports_layer(
+                _fake_layer(2560, 160), group_size=32, allow_tile_padding=False
+            )
+        )
+        self.assertTrue(
+            check_moe_marlin_supports_layer(
+                _fake_layer(2560, 160), group_size=32, allow_tile_padding=True
+            )
+        )
+        self.assertTrue(
+            check_moe_marlin_supports_layer(
+                _fake_layer(2560, 320), group_size=64, allow_tile_padding=True
+            )
+        )
+        self.assertFalse(
+            check_moe_marlin_supports_layer(
+                _fake_layer(2560, 160), group_size=128, allow_tile_padding=True
+            )
+        )
+        self.assertFalse(
+            check_moe_marlin_supports_layer(
+                _fake_layer(1856, 256), group_size=128, allow_tile_padding=True
+            )
+        )
+
+        # AutoRoundConfig should select GPTQMarlinMoEMethod for tile-paddable shapes
+        # when backend=auto (mocking Marlin platform support for CPU CI).
+        cfg = AutoRoundConfig(weight_bits=4, group_size=32, sym=True)
+        from unittest.mock import patch
+
+        class _DummyFusedMoE(FusedMoE):
+            def __init__(self, hidden_size: int, intermediate_size: int):
+                torch.nn.Module.__init__(self)
+                self.hidden_size = hidden_size
+                self.intermediate_size_per_partition = intermediate_size
+                self.moe_runner_config = SimpleNamespace(
+                    apply_router_weight_on_input=False,
+                    is_gated=True,
+                    activation="silu",
+                )
+
+        with (
+            patch(
+                "sglang.srt.layers.quantization.auto_round._is_cpu",
+                False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.auto_round._is_npu",
+                False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.marlin_utils.check_marlin_supported",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.marlin_utils._moe_backend_is_auto",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
+                return_value=(8, 9),
+            ),
+        ):
+            method = cfg.get_quant_method(
+                _DummyFusedMoE(2560, 160), "model.layers.0.mlp.experts"
+            )
+            self.assertIsInstance(method, GPTQMarlinMoEMethod)
+
+            # AutoRound AWQ must stay unpadded (MoeWNA16Method) until
+            # AWQMoEKernel supports intermediate tile padding.
+            from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
+
+            awq_cfg = AutoRoundConfig(
+                weight_bits=4,
+                group_size=32,
+                sym=False,
+                packing_format="auto_round:auto_awq",
+            )
+            awq_method = awq_cfg.get_quant_method(
+                _DummyFusedMoE(2560, 160), "model.layers.0.mlp.experts"
+            )
+            self.assertIsInstance(awq_method, MoeWNA16Method)
+
 
 if __name__ == "__main__":
     unittest.main()
