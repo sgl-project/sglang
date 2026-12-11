@@ -347,6 +347,13 @@ exactly is `Unsupported`, and the host sends it to the engine's own route.
 Chat splits reasoning with `think/`, and serves only the parser names
 `think/models/` ports.
 
+Without a tool-call parser, a `required` or named `tool_choice` is constrained
+by the JSON-schema array `get_json_schema_constraint` builds
+(`openai/chat/tools.rs`), and the model's array comes back as `content`,
+as SGLang returns it without a parser. A forced call or strict tools under a
+tool-call parser or a chat encoding spec, and tool schemas with definitions
+nested below their root, are `Unsupported`.
+
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>
     .for_request(&body, &default_kwargs, separate_reasoning, parse_tool_calls)? // DeepSeekOutputOptions

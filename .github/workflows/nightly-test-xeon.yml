@@ -35,6 +35,10 @@ concurrency:
   group: nightly-test-xeon-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || (toJSON(inputs.continue_on_error) == 'true' || toJSON(inputs.continue_on_error) == 'false') && format('caller-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ toJSON(inputs.continue_on_error) != 'true' && toJSON(inputs.continue_on_error) != 'false' }}
 
+# Read-only token; no job here needs to write to the repository.
+permissions:
+  contents: read
+
 jobs:
   nightly-xeon:
     if: github.repository == 'sgl-project/sglang'
@@ -71,6 +75,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Build image
@@ -97,14 +102,12 @@ jobs:
         run: |
           mkdir -p "$REPORT_DIR"
           touch "$REPORT_DIR/model-summary.md"
-          docker rm -f ci_sglang_${{ matrix.name }} || true
-          docker run -dt \
-            -v ${{ github.workspace }}:/sglang-checkout/ --shm-size=32g \
-            -v $HOME/.cache/huggingface:/root/.cache/huggingface \
-            -v $HOME/.cache/sgl_eval:/root/.cache/sgl_eval \
-            -e HF_TOKEN="$(cat ~/huggingface_token.txt)" \
-            --name ci_sglang_${{ matrix.name }} \
-            sglang_xeon
+          # Trusted run (schedule / dispatch / call): token passed by name and masked.
+          # The script comes from the workflow's own revision, so an older inputs.ref
+          # (without scripts/ci/xeon) still works.
+          START="${RUNNER_TEMP}/xeon_ci_start_container.sh"
+          git show "${{ github.sha }}:scripts/ci/xeon/xeon_ci_start_container.sh" > "$START"
+          bash "$START" --name ci_sglang_${{ matrix.name }} -- --shm-size=32g
 
       - name: Check AMX support
         id: check_amx
