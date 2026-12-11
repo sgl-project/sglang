@@ -846,6 +846,28 @@ def test_split_threshold_defaults_to_the_chunk_size_and_turns_off_at_zero():
         override.restore()
 
 
+def test_deferred_video_outside_the_chunk_is_not_reconstructed(monkeypatch):
+    video = _make_video()
+    video.model_specific_data[mm_schedule.DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = (
+        True
+    )
+
+    def unexpected_reconstruct(*args):
+        pytest.fail("a video outside the chunk should stay deferred")
+
+    monkeypatch.setattr(MultimodalDataItem, "reconstruct", unexpected_reconstruct)
+    start, end = video.offsets[0]
+    next_start = video.offsets[1][0]
+    for lo, hi in [
+        (start - 2, start),
+        (end + 1, next_start),
+        (VIDEO_LEN, VIDEO_LEN + 2),
+    ]:
+        assert (
+            mm_schedule._video_frame_groups(video, lo, hi, torch.device("cuda:0")) == []
+        )
+
+
 def test_uneven_frame_group_spans_keep_the_whole_video():
     video = _make_video()
     start, end = video.offsets[-1]

@@ -448,6 +448,9 @@ def _video_frame_groups(
     span_tokens = {end - start + 1 for start, end in item.offsets}
     if t != len(item.offsets) or len(span_tokens) != 1 or rows % span_tokens.pop():
         return None
+    first = bisect.bisect_left(item.offsets, chunk_start, key=lambda span: span[1])
+    if first == t or item.offsets[first][0] >= chunk_end:
+        return []
     if item.model_specific_data.get(DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False):
         item.reconstruct(
             device.index if device.index is not None else torch.cuda.current_device()
@@ -459,7 +462,6 @@ def _video_frame_groups(
         return None
     group_grid = grid.new_tensor([[1, h, w]])
     groups = []
-    first = bisect.bisect_left(item.offsets, chunk_start, key=lambda span: span[1])
     for index in range(first, t):
         span = item.offsets[index]
         if span[0] >= chunk_end:
