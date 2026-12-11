@@ -16,23 +16,23 @@ from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
 
-def _require_entry_contiguous_dst(
-    dst: torch.Tensor, entry_start_dim: int, fn_name: str
+def _require_entry_contiguous(
+    tensor: torch.Tensor, entry_start_dim: int, fn_name: str, name: str = "dst"
 ) -> None:
-    """dst layout contract: the kernels index through the real layer/slot
-    strides (int64) plus a FLAT element offset within one (layer, slot)
-    entry — layer/slot strides may be arbitrary (envelope-strided unified
-    pool views), but the trailing entry dims must be contiguous.
+    """Layout contract: the kernels index through the real outer strides
+    (int64) plus a FLAT element offset within one entry — outer strides may be
+    arbitrary (envelope-strided unified pool views), but the trailing entry
+    dims must be contiguous.
     """
     expected = 1
-    for i in range(dst.ndim - 1, entry_start_dim - 1, -1):
-        if dst.shape[i] != 1 and dst.stride(i) != expected:
+    for i in range(tensor.ndim - 1, entry_start_dim - 1, -1):
+        if tensor.shape[i] != 1 and tensor.stride(i) != expected:
             raise ValueError(
-                f"{fn_name}: dst entry dims (dims {entry_start_dim}.."
-                f"{dst.ndim - 1}) must be contiguous; got "
-                f"shape={tuple(dst.shape)} strides={tuple(dst.stride())}"
+                f"{fn_name}: {name} entry dims (dims {entry_start_dim}.."
+                f"{tensor.ndim - 1}) must be contiguous; got "
+                f"shape={tuple(tensor.shape)} strides={tuple(tensor.stride())}"
             )
-        expected *= dst.shape[i]
+        expected *= tensor.shape[i]
 
 
 @triton.jit
@@ -383,9 +383,8 @@ def fused_mamba_state_scatter_with_mask(
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
-    _require_entry_contiguous_dst(dst, 2, "fused_mamba_state_scatter_with_mask")
-    if not src.is_contiguous():
-        raise ValueError("src tensor must be contiguous")
+    _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
+    _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
 
     # Block size for copying elements
     BLOCK_SIZE = 1024
@@ -457,6 +456,7 @@ def _fused_conv_window_scatter_with_mask_kernel(
     if not (
         (dst_idx >= 0)
         & (dst_idx < dst_req_size)
+        & (src_idx >= 0)
         & (src_idx < src_req_size)
         & (step_idx < src_step_size)
     ):
@@ -536,7 +536,7 @@ def fused_conv_window_scatter_with_mask(
     # `src` is an intentionally non-contiguous (overlapping) view indexed per
     # dim through its real strides, so we do NOT assert src contiguity here
     # (unlike the dense scatter).
-    _require_entry_contiguous_dst(dst, 2, "fused_conv_window_scatter_with_mask")
+    _require_entry_contiguous(dst, 2, "fused_conv_window_scatter_with_mask")
 
     dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()

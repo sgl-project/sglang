@@ -893,15 +893,13 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     if return_filtered_probs:
         # int32 range is enough to represent the token ids
         probs_idx = probs_idx.to(torch.int32)
-        batch_next_token_ids = torch.gather(
-            probs_idx, dim=1, index=sampled_index
-        ).view(-1)
+        batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(
+            -1
+        )
         return batch_next_token_ids, probs_sort, probs_idx, selected_weight
     # Gather first: converting the whole [B, V] permutation to int32 only to read
     # one column per row would allocate a full vocabulary for nothing.
-    return (
-        torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
-    )
+    return torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
 
 
 def top_k_top_p_min_p_sampling_from_logits_ascend(
