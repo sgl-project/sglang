@@ -12,14 +12,14 @@ register_cuda_ci(
 # SAM ViT-B global attention: 12 heads of dim 64.
 NUM_HEADS = 12
 HEAD_DIM = 64
-# The chunked masked-SDPA path this kernel replaces in the global blocks.
+# The masked-SDPA path this kernel replaces (chunked above 64 MiB of bias).
 _sdpa_path = Attention(NUM_HEADS * HEAD_DIM, NUM_HEADS)._attend_with_rel_pos_bias
 
 
 @marker.parametrize(
     "batch,size",
-    # 1024 global view, 640 and 768 crops, and a 2048 view.
-    [(1, 64), (2, 40), (6, 40), (2, 48), (6, 48), (1, 128)],
+    # 1024 global view, 640 and 768 crops, a 2048 view, 512 and 640 views under the cap.
+    [(1, 64), (2, 40), (6, 40), (2, 48), (6, 48), (1, 128), (1, 32), (2, 32), (1, 40)],
     [(1, 64)],
 )
 @marker.benchmark("impl", ["triton", "torch"], gate=["triton"])
