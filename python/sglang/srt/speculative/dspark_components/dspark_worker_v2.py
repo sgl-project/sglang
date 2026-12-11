@@ -10,15 +10,11 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group, lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from sglang.srt.layers.nvlink_vocab_gather import (
-    vp_group_verify_plan,
-)
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     lm_head_vp_group,
@@ -99,6 +95,9 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
     draft_folds_static_commit,
     target_model_type,
+)
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    resolve_verify_shards,
 )
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
@@ -1274,38 +1273,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             and draft_block.vp_stacked_bsg == bsg
             and not needs_full
         )
-        use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
+        use_vp_sharded, draft_full = resolve_verify_shards(
             vp_group,
-            can_vp_sharded=local_can_vp_sharded,
-            has_target_shard=shard is not None,
-            has_draft_shard=has_draft_vp,
-            need_draft_fallback=has_draft_vp and not sampling_info.facts.all_greedy,
+            logits_output,
+            draft_block.corrected_logits if has_draft_vp else None,
+            bs=bs,
+            slots=self.verify_num_draft_tokens,
+            draft_vocab_size=(
+                self.draft_model.lm_head.org_vocab_size if has_draft_vp else 0
+            ),
+            can_accept=local_can_vp_sharded,
+            need_full_draft=has_draft_vp and not sampling_info.facts.all_greedy,
         )
-        if not use_vp_sharded and shard is not None:
-            logits_output.next_token_logits = row_all_to_all(
-                vp_group,
-                logits_output.next_token_logits,
-                local_rows=bs * self.verify_num_draft_tokens,
-                softcap=None,
-                vocab_size=shard.vocab_size,
-            ).float()
-            logits_output.next_token_logits_vocab_shard = None
-        if gather_draft_fallback and has_draft_vp:
-            draft_bsg = draft_block.vp_stacked_bsg
-            draft_vocab = (
-                shard.vocab_size
-                if shard is not None
-                else int(self.draft_model.lm_head.org_vocab_size)
-            )
-            draft_full = row_all_to_all(
-                vp_group,
-                draft_block.corrected_logits.reshape(
-                    vp_group.world_size * draft_bsg * self.gamma, -1
-                ),
-                local_rows=bs * self.gamma,
-                softcap=None,
-                vocab_size=draft_vocab,
-            ).view(bs, self.gamma, draft_vocab)
+        if draft_full is not None:
             draft_block = DraftBlockResult(
                 draft_tokens=draft_block.draft_tokens,
                 corrected_logits=draft_full,
