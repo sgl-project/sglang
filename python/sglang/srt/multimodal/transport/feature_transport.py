@@ -15,6 +15,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     MmItemMemoryPool,
     get_mm_feature_pool_size_per_worker,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
@@ -141,7 +142,8 @@ def _create_cuda_context(base_gpu_id: int) -> None:
     # zeros, not empty: the first kernel loads its image into the context,
     # about 90 MiB that an allocation alone leaves for after KV sizing (H200).
     torch.zeros(1, dtype=torch.uint8, device=f"cuda:{base_gpu_id}")
-    
+
+
 async def move_cuda_ipc_features_to_host(
     *,
     mm_inputs_batch: Iterable[Optional[MultimodalProcessorOutput]],
@@ -213,7 +215,7 @@ def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
 
 def move_feature_to_cpu(value):
     if isinstance(value, torch.Tensor):
-        return value.cpu()
+        return copy_to_host(value)
     if isinstance(value, list):
         return [move_feature_to_cpu(v) for v in value]
     if isinstance(value, tuple):
