@@ -7,7 +7,12 @@ import torch
 import torch.distributed as dist
 from sglang_simulator.simulation.manager import StateManager
 from sglang_simulator.simulation.types import SimulationMode
-from sglang_simulator.time_predictor.base import ScheduleBatch
+from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
+
+# Metadata key carried inside native PPProxyTensors / PP output tensor dicts.
+# Non-tensor entries ride inside parallel_state.send_tensor_dict's metadata list
+# with zero activation-tensor allocation.
+SIM_PP_TIMING_KEY = "__sglang_sim_pp_timing__"
 
 
 class ForwardTimingCoordinator:
@@ -100,10 +105,14 @@ class ForwardTiming:
     mode: SimulationMode
     load_duration: float
     visible_load: float
+    stage_durations: tuple[float, ...] = ()
+    comm_duration: float = 0.0
+    stage_predictor_metrics: tuple[dict, ...] = ()
     native_event: object = None
     blocked_wall: float = 0.0
     blocked_load_wall: float = 0.0
     ignore_cpu_overhead: bool = False
+    synchronized: bool = False
 
     def record(self, *args, **kwargs):
         # An async D2H worker may still be recording the native copy event.
@@ -113,6 +122,9 @@ class ForwardTiming:
     def synchronize(self):
         if self.native_event is not None:
             self.native_event.synchronize()
+        if self.synchronized:
+            return
+        self.synchronized = True
         if self.mode == SimulationMode.OFFLINE:
             now = offline_time(self.ignore_cpu_overhead)
             StateManager.step_global_clock(max(self.ready_at - now, 0.0))
@@ -134,6 +146,52 @@ class ForwardTiming:
         )
         return now >= self.ready_at and (
             self.native_event is None or self.native_event.query()
+        )
+
+    def to_pp_payload(self) -> dict:
+        # BLOCKING deadlines already use Unix wall-clock time (matching
+        # AttentionDPTimingCoordinator), so ready_at transfers directly across nodes.
+        payload = {
+            "reqs": self.batch.request_info(),
+            "prefill": self.batch.prefill,
+            "prefill_count": self.batch.prefill_count,
+            "duration": self.duration,
+            "ready_at": self.ready_at,
+            "prediction_cost": self.prediction_cost,
+            "load_duration": self.load_duration,
+            "visible_load": self.visible_load,
+            "stage_durations": list(self.stage_durations),
+            "comm_duration": self.comm_duration,
+        }
+        if self.stage_predictor_metrics:
+            payload["stage_predictor_metrics"] = [
+                dict(m) for m in self.stage_predictor_metrics
+            ]
+        return payload
+
+    @classmethod
+    def from_pp_payload(cls, payload: dict, *, mode: SimulationMode) -> "ForwardTiming":
+        reqs = [
+            ScheduleRequest(int(ext), int(past))
+            for ext, past in payload.get("reqs", ())
+        ]
+        return cls(
+            batch=ScheduleBatch(
+                reqs,
+                prefill=payload.get("prefill"),
+                prefill_count=payload.get("prefill_count"),
+            ),
+            duration=float(payload["duration"]),
+            ready_at=float(payload["ready_at"]),
+            prediction_cost=float(payload["prediction_cost"]),
+            mode=mode,
+            load_duration=float(payload["load_duration"]),
+            visible_load=float(payload["visible_load"]),
+            stage_durations=tuple(float(d) for d in payload.get("stage_durations", ())),
+            comm_duration=float(payload.get("comm_duration", 0.0)),
+            stage_predictor_metrics=tuple(
+                dict(m) for m in payload.get("stage_predictor_metrics", ())
+            ),
         )
 
 

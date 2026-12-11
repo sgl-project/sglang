@@ -61,6 +61,7 @@ NO_EXTRAS = dict.fromkeys(
         "input_top_logprobs_weights",
         "output_hidden_states",
         "customized_info",
+        "spec_verify_ct",
     ]
 )
 
@@ -1236,6 +1237,7 @@ class TestRustServerExtension(CustomTestCase):
             input_top_logprobs_flat_null_prefix=None,
             input_top_logprobs_weights=None,
             customized_info=None,
+            spec_verify_ct=None,
         )
         server = RustServer(Mock(), http_port=0)
         server.push_generation(payload, {})
