@@ -128,7 +128,9 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                     store_dtype=torch.bfloat16,
                 ).placement
                 self.assertEqual(placement.hosts(), (host,))
-                self.assertEqual(host in placement.new_bands, new_band)
+                self.assertEqual(
+                    host in placement.own_bands(target_lifetimes(decls)), new_band
+                )
                 self.assertIsInstance(placement.parts[host].lifetime, WindowLifetime)
                 plan = plan_kv_storage(decls, page_size=4, fused_draft=placement)
                 carriers = [

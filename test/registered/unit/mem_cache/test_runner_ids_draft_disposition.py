@@ -97,8 +97,6 @@ def _build(n_full=32, n_swa=16, *, swa_region=None):
         fused_draft=FusedDraftPlacement.from_counts(
             counts=counts,
             regions=regions,
-            # This pool names its window sub-pool `swa`.
-            hosted={"swa": "window"} if "swa" in counts else None,
             lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
         ),
     )

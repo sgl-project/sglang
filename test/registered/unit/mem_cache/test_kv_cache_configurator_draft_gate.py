@@ -205,7 +205,6 @@ class TestDraftBindingDispatch(CustomTestCase):
                 counts={host: [1]},
                 regions={host: region},
                 # These pools name their window sub-pool `swa`.
-                hosted={"swa": "window"} if host == "swa" else None,
                 lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             )
             if region is not None
