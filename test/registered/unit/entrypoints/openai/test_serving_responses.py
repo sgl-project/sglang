@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
 )
-from openai_harmony import Author, Conversation, Message, Role
+from openai_harmony import Author, Conversation, Message, Role, ToolNamespaceConfig
 from pydantic import ValidationError
 from transformers.utils.chat_template_utils import _compile_jinja_template
 from utils import (
@@ -1597,6 +1598,109 @@ def test_completion_preserves_cancelled_response(response_serving, stream):
         assert response.status == "completed"
     assert serving.response_store[request.request_id] is cancelled
     assert serving.msg_store[request.request_id] == ["original"]
+
+
+def _setup_harmony_search(serving, tool_session, *, stream):
+    @asynccontextmanager
+    async def session(name):
+        yield tool_session
+
+    turns = iter(
+        [
+            Message.from_role_and_content(Role.ASSISTANT, '{"query":"answer"}')
+            .with_channel("commentary")
+            .with_recipient("browser.search"),
+            Message.from_role_and_content(
+                Role.ASSISTANT, "The answer is 42."
+            ).with_channel("final"),
+        ]
+    )
+
+    async def generate(*args, **kwargs):
+        chunk = engine_chunk("", finish=True)
+        chunk["output_ids"] = get_encoding().render_conversation(
+            Conversation.from_messages([next(turns)])
+        )
+        if stream or serving.tokenizer_manager.generate_request.call_count == 1:
+            # The parser starts inside the prompt's open assistant header.
+            chunk["output_ids"] = chunk["output_ids"][2:]
+        chunk["meta_info"]["completion_tokens"] = len(chunk["output_ids"])
+        yield chunk
+
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate)
+    serving.tool_server = Mock()
+    serving.tool_server.get_tool_session = session
+    serving.tool_server.get_tool_description.return_value = ToolNamespaceConfig(
+        name="browser", description="Browser", tools=[]
+    )
+    serving.supports_browsing = True
+    return ResponsesRequest(
+        model="x",
+        instructions="Use the search tool.",
+        input="What is the answer?",
+        tools=[{"type": "web_search"}],
+        stream=stream,
+    )
+
+
+def test_harmony_stream_completes_web_search_after_backend_returns(response_serving):
+    """A parsed search call stays open in the stream while its backend is blocked."""
+    serving = response_serving(harmony=True)
+
+    async def run():
+        search_started = asyncio.Event()
+        release_search = asyncio.Event()
+        events = []
+
+        async def search(_name, _arguments):
+            search_started.set()
+            await release_search.wait()
+            return Mock(content=[Mock(text="Search result: 42")])
+
+        request = _setup_harmony_search(serving, Mock(call_tool=search), stream=True)
+
+        async def consume():
+            stream = await serving.create_responses(request)
+            async for event in stream:
+                events.extend(event_payloads([event]))
+
+        consumer = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(search_started.wait(), timeout=5)
+            assert [event["type"] for event in events] == [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.web_search_call.in_progress",
+                "response.web_search_call.searching",
+            ]
+            added = events[2]
+            assert added["item"]["type"] == "web_search_call"
+            assert added["item"]["status"] == "in_progress"
+            blocked_event_count = len(events)
+        finally:
+            release_search.set()
+            await asyncio.wait_for(consumer, timeout=5)
+
+        completed, done, *continuation = events[blocked_event_count:]
+        assert completed["type"] == "response.web_search_call.completed"
+        assert completed["item_id"] == added["item"]["id"]
+        assert done["type"] == "response.output_item.done"
+        assert done["item"]["id"] == added["item"]["id"]
+        assert done["item"]["status"] == "completed"
+        assert continuation[0]["type"] == "response.output_item.added"
+        assert continuation[0]["item"]["type"] == "message"
+        assert (
+            "".join(
+                event["delta"]
+                for event in continuation
+                if event["type"] == "response.output_text.delta"
+            )
+            == "The answer is 42."
+        )
+        assert continuation[-1]["type"] == "response.completed"
+
+    asyncio.run(run())
 
 
 def _harmony_turn_ids(message):
