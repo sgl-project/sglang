@@ -1411,6 +1411,77 @@ class IndexerKPool(MultiPlatformOp):
         attn_metadata = metadata.attn_metadata
         topk_offsets = attn_metadata.topk_indices_offset
 
+        capture_or_breakable = get_is_capture_mode() or is_in_breakable_cuda_graph()
+        # The loop needs request-pool ids as Python ints. Reading them per layer
+        # with `.item()` on the device tensor stops the stream once per kpool
+        # indexer layer; the scheduler already keeps the host mirror.
+        req_pool_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+        if req_pool_cpu is not None:
+            req_pool_indices_list = req_pool_cpu.tolist()
+        elif not capture_or_breakable:
+            req_pool_indices_list = getattr(
+                forward_batch, "_kpool_req_pool_indices_cpu", None
+            )
+            if req_pool_indices_list is None:
+                req_pool_indices_list = forward_batch.req_pool_indices.tolist()
+                forward_batch._kpool_req_pool_indices_cpu = req_pool_indices_list
+        else:
+            # Captured / replayed batches are re-driven with new ids under the
+            # same object; never reuse a cached host list here.
+            req_pool_indices_list = forward_batch.req_pool_indices.tolist()
+
+        # Ragged lengths and pooled page tables are layer-invariant: every kpool
+        # indexer layer of this forward recomputes them today. Memoize them on
+        # the batch (never on the per-layer module) for the eager path only;
+        # graphs re-drive the same buffers eagerly and must not see a snapshot.
+        seq_lens_list = None
+        pool_lens_expanded = None
+        pool_seq_lens_gpu = None
+        pooled_page_tables = None
+        if not capture_or_breakable:
+            seq_lens_list = forward_batch.seq_lens_cpu.tolist()
+            memo_key = (
+                tuple(seq_lens_list),
+                tuple(int(q_len) for q_len in forward_batch.extend_seq_lens_cpu),
+                kpool,
+                page_size,
+                index_page_size,
+                int(block_tables.data_ptr()),
+                int(seq_lens_expanded.data_ptr()),
+            )
+            memo = getattr(forward_batch, "_kpool_ragged_memo", None)
+            if memo is not None and memo[0] == memo_key:
+                _, pool_lens_expanded, pool_seq_lens_gpu, pooled_page_tables = memo
+            else:
+                pool_lens_expanded = torch.div(
+                    seq_lens_expanded, kpool, rounding_mode="floor"
+                ).to(torch.int32)
+                pool_seq_lens_list = [seq_len // kpool for seq_len in seq_lens_list]
+                pool_seq_lens_gpu = torch.tensor(
+                    pool_seq_lens_list, dtype=torch.int32, pin_memory=q_fp8.is_cuda
+                ).to(device=q_fp8.device, non_blocking=q_fp8.is_cuda)
+                pooled_page_tables = []
+                for i in range(forward_batch.batch_size):
+                    q_len = int(forward_batch.extend_seq_lens_cpu[i])
+                    pool_seq_len = pool_seq_lens_list[i]
+                    if q_len > 0 and pool_seq_len > 0:
+                        num_token_pages = (
+                            seq_lens_list[i] + page_size - 1
+                        ) // page_size
+                        pooled_page_tables.append(
+                            build_pooled_page_table_64(
+                                block_tables[i, :num_token_pages].contiguous(), kpool
+                            )
+                        )
+                    else:
+                        pooled_page_tables.append(None)
+                forward_batch._kpool_ragged_memo = (
+                    memo_key,
+                    pool_lens_expanded,
+                    pool_seq_lens_gpu,
+                    pooled_page_tables,
+                )
+
         q_offset = 0
         cache_write_stream = None
         pending_cache_req_pool_indices = set()
@@ -1420,9 +1491,12 @@ class IndexerKPool(MultiPlatformOp):
             if q_len == 0:
                 continue
 
-            seq_len = int(forward_batch.seq_lens_cpu[i].item())
+            if seq_lens_list is not None:
+                seq_len = int(seq_lens_list[i])
+            else:
+                seq_len = int(forward_batch.seq_lens_cpu[i].item())
             pool_seq_len = seq_len // kpool
-            req_pool_idx = int(forward_batch.req_pool_indices[i].item())
+            req_pool_idx = int(req_pool_indices_list[i])
             if (
                 cache_write_stream is not None
                 and req_pool_idx in pending_cache_req_pool_indices
@@ -1434,9 +1508,12 @@ class IndexerKPool(MultiPlatformOp):
 
             q_slice = slice(q_offset, q_offset + q_len)
             local_seqlens = seq_lens_expanded[q_slice]
-            local_pool_lens = torch.div(local_seqlens, kpool, rounding_mode="floor").to(
-                torch.int32
-            )
+            if pool_lens_expanded is not None:
+                local_pool_lens = pool_lens_expanded[q_slice]
+            else:
+                local_pool_lens = torch.div(
+                    local_seqlens, kpool, rounding_mode="floor"
+                ).to(torch.int32)
 
             if pool_seq_len > 0:
                 cached_current = (
@@ -1490,16 +1567,24 @@ class IndexerKPool(MultiPlatformOp):
                     and curr_pool_start + curr_pool_len == pool_seq_len
                 ):
                     if curr_pool_start > 0:
-                        num_token_pages = (seq_len + page_size - 1) // page_size
-                        token_page_table = block_tables[
-                            i, :num_token_pages
-                        ].contiguous()
                         pool_pages = (
                             curr_pool_start + index_page_size - 1
                         ) // index_page_size
-                        pooled_page_table = build_pooled_page_table_64(
-                            token_page_table, kpool
-                        )[:pool_pages].contiguous()
+                        if (
+                            pooled_page_tables is not None
+                            and pooled_page_tables[i] is not None
+                        ):
+                            pooled_page_table = pooled_page_tables[i][
+                                :pool_pages
+                            ].contiguous()
+                        else:
+                            num_token_pages = (seq_len + page_size - 1) // page_size
+                            token_page_table = block_tables[
+                                i, :num_token_pages
+                            ].contiguous()
+                            pooled_page_table = build_pooled_page_table_64(
+                                token_page_table, kpool
+                            )[:pool_pages].contiguous()
                         k_u8 = torch.empty(
                             (pool_seq_len, self.head_dim),
                             dtype=torch.uint8,
@@ -1526,15 +1611,26 @@ class IndexerKPool(MultiPlatformOp):
                         k_fp8 = curr_k_fp8
                         k_scale = curr_k_scale
                 else:
-                    num_token_pages = (seq_len + page_size - 1) // page_size
-                    token_page_table = block_tables[i, :num_token_pages].contiguous()
                     pool_pages = (pool_seq_len + index_page_size - 1) // index_page_size
-                    pooled_page_table = build_pooled_page_table_64(
-                        token_page_table, kpool
-                    )[:pool_pages].contiguous()
-                    seq_len_t = torch.tensor(
-                        [pool_seq_len], dtype=torch.int32, device=q_fp8.device
-                    )
+                    if (
+                        pooled_page_tables is not None
+                        and pooled_page_tables[i] is not None
+                    ):
+                        pooled_page_table = pooled_page_tables[i][
+                            :pool_pages
+                        ].contiguous()
+                        seq_len_t = pool_seq_lens_gpu[i : i + 1]
+                    else:
+                        num_token_pages = (seq_len + page_size - 1) // page_size
+                        token_page_table = block_tables[
+                            i, :num_token_pages
+                        ].contiguous()
+                        pooled_page_table = build_pooled_page_table_64(
+                            token_page_table, kpool
+                        )[:pool_pages].contiguous()
+                        seq_len_t = torch.tensor(
+                            [pool_seq_len], dtype=torch.int32, device=q_fp8.device
+                        )
                     k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
                         layer_id,
                         seq_len_t,
