@@ -898,6 +898,8 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
                     "output_dir": output_dir,
                     "profile_prefix": getattr(args, "profile_prefix", None),
                 }
+                if getattr(args, "profile_detailed_annotations", False):
+                    body["detailed_annotations"] = True
             else:
                 # stop_profile doesn't need any parameters
                 body = {}
@@ -2658,6 +2660,13 @@ def cli_main():
         type=str,
         default=None,
         help="Prefix for profile trace filenames.",
+    )
+    parser.add_argument(
+        "--profile-detailed-annotations",
+        action="store_true",
+        default=False,
+        help="Ask the server for detailed step annotations: per-step request and "
+        "KV-length aggregates folded into the trace's step[...] markers.",
     )
     parser.add_argument(
         "--lora-name",
