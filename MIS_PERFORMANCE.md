@@ -23,6 +23,12 @@ previous ranking-preserving MIS path, including the Triton GEMM fusion.
   only valid tiles and no longer gathers candidate inputs or clones a separate
   convolution cache for each sibling. It preserves the original state-cache
   rounding when reading that query history.
+- **Write recurrence inputs directly.** On the eligible FlashInfer path,
+  the branch convolution also normalizes Q/K, lays out Q/K/V, and computes
+  the GDN gates. It preserves the FP16 convolution boundary and skips the
+  24 KiB intermediate write/read per candidate token. cuBLAS still performs
+  the input projection, and the query and explicit Triton paths still use
+  separate preparation.
 - **Batch the indexed recurrence.** FlashInfer loads the query's recurrent
   state by slot index and suppresses writes from sibling candidates, so
   candidates can share the same starting state without cloning it. One
@@ -51,20 +57,29 @@ replica. The client dropped arrivals when its 100 total in-flight slots filled.
 | Variant | MPS active thread cap | Completed req/s | p99 |
 |---|---:|---:|---:|
 | Original Triton MIS baseline | 50% | 61.14 | 1.74 s |
-| Automatic Hopper MIS path | 50% | 79.85 (+30.6%) | 1.38 s |
+| Automatic Hopper MIS before branch-prep fusion (earlier run) | 50% | 79.85 (+30.6%) | 1.38 s |
 | Original Triton MIS baseline (earlier run) | None | 60.33 | 1.77 s |
 | Previous ranking-preserving default (earlier run) | None | 64.48 | 1.68 s |
-| Automatic Hopper MIS path | None | 80.18 (+32.9%) | 1.36 s |
+| Automatic Hopper MIS before branch-prep fusion (earlier run) | None | 80.18 (+32.9%) | 1.36 s |
+| Automatic Hopper MIS with split branch prep (matched baseline) | None | 79.91 | 1.38 s |
+| Automatic Hopper MIS with fused branch prep | None | 81.88 (+2.46%) | 1.37 s |
 
 The automatic path exceeds the 78.74 req/s prototype with or without the
 50% cap. SGLang does not set `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`; it is a
 deployment setting, not a feature flag or a change to replica count. The
-uncapped run was about 1.33x the original baseline, not 2x.
+latest uncapped run was about 1.36x the original baseline, not 2x.
 
-A serving trace for one 5,032-token, 50-candidate request confirmed 18
-gather-free convolutions, 36 indexed FlashInfer recurrence launches, 36
-mapped gated RMSNorm launches and 23 CuTe fused SwiGLU GEMMs. The remaining
-MLP processed 51 delimiter rows rather than all 5,032 token rows.
+A serving trace for one 5,032-token, 50-candidate request confirmed 18 fused
+branch preparation launches, replacing 18 standalone branch convolutions
+and 18 candidate Q/K/V preparation launches. The query path still uses
+separate preparation. The trace also shows 36 indexed FlashInfer recurrence
+launches, 36 mapped gated RMSNorm launches and 23 CuTe fused SwiGLU GEMMs.
+The remaining MLP processed 51 delimiter rows rather than all 5,032 token rows.
+
+On the same H200, a cold-L2 microbenchmark of the convolution-to-recurrence
+boundary measured 0.081 to 0.060 ms for one request, 0.221 to 0.164 ms for
+three, and 0.360 to 0.269 ms for five. V and both gates were bit-identical;
+Q/K differed by at most one FP16 ULP in the kernel test.
 
 ### Score similarity
 
@@ -76,20 +91,22 @@ errors count both labels on the [0, 1] scale.
 | Metric | Replay acceptance gate | Actual default |
 |---|---:|---:|
 | Top result unchanged | All requests | 128 / 128 |
-| Pairwise ranking agreement (mean / worst request) | At least 95% per request | 99.85% / 99.43% |
-| Mean top-10 overlap | At least 95% | 99.77% |
-| Label scores within 0.002 absolute | At least 95% | 99.75% |
-| Maximum absolute score difference | At most 0.005 | 0.00404 |
+| Pairwise ranking agreement (mean / worst request) | At least 95% per request | 99.87% / 99.43% |
+| Mean top-10 overlap | At least 95% | 99.69% |
+| Label scores within 0.002 absolute | At least 95% | 99.69% |
+| Maximum absolute score difference | At most 0.005 | 0.00376 |
 
-Of 128 lists, 110 had at least one rank change, but no candidate moved more
+Of 128 lists, 103 had at least one rank change, but no candidate moved more
 than two places. The largest baseline score gap between two candidates
-that swapped was 0.00122. The p95 and p99 absolute score differences were
-0.000929 and 0.001676. This measures numerical agreement on a fixed
-synthetic replay, not ranking quality on real traffic.
+that swapped was 0.00245. The p95 and p99 absolute score differences were
+0.000913 and 0.001681. Relative to the automatic MIS path before branch-prep
+fusion, 99.87% of pairs and all top results agreed, with a maximum score
+difference of 0.00291. This measures numerical agreement on a fixed synthetic
+replay, not ranking quality on real traffic.
 
 The explicit Triton path reproduced all baseline scores bit-for-bit on the
-same replay. The 51 targeted backend policy, GDN output, GEMM epilogue and
-delimiter-metadata tests passed.
+same replay. The 41 targeted backend policy, GDN output and branch
+convolution tests passed.
 
 ## QKVZ projection and convolution experiment
 

@@ -2018,6 +2018,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 gated_output=gated_output,
             )
 
+        branch_conv = None
         if (
             metadata.item_conv_blocks is not None
             and mixed_qkv.dtype == torch.float16
@@ -2026,20 +2027,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and layer.conv_weights.dtype == mixed_qkv.dtype
             and layer.activation in (None, "silu", "swish")
         ):
-            from sglang.kernels.ops.mamba.mis_branch_conv import (
-                mis_branch_causal_conv1d,
-            )
-
-            item_qkv = mis_branch_causal_conv1d(
-                mixed_qkv,
-                layer.conv_weights,
-                layer.bias,
-                block_table=metadata.item_conv_blocks,
-                output_rows=metadata.item_token_indices.numel(),
-                cache_dtype=conv_states.dtype,
-                activation=layer.activation,
-            )
+            item_qkv = mixed_qkv
             item_conv_states = None
+            branch_conv = (metadata.item_conv_blocks, conv_states.dtype)
         else:
             item_qkv = mixed_qkv[metadata.item_token_indices]
             item_conv_states = conv_states[batch_tensors.item_ssm_indices]
@@ -2060,6 +2050,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             output_indices=metadata.item_token_indices,
             final_state_indices=batch_tensors.item_final_state_indices,
             gated_output=gated_output,
+            branch_conv=branch_conv,
         )
         return output
 
@@ -2082,6 +2073,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         output_indices: torch.Tensor,
         final_state_indices: Optional[torch.Tensor] = None,
         gated_output: Optional[MISGatedOutput] = None,
+        branch_conv: Optional[tuple[torch.Tensor, torch.dtype]] = None,
     ) -> torch.Tensor:
         if conv_states is not None:
             mixed_qkv = causal_conv1d_fn(
@@ -2096,9 +2088,53 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 seq_lens_cpu=seq_lens_cpu,
             ).transpose(0, 1)
 
+        prepared = None
+        if branch_conv is not None:
+            table, cache_dtype = branch_conv
+            output_rows = output_indices.numel()
+            if (
+                final_state_indices is not None
+                and layer.num_q_heads == layer.num_k_heads == layer.num_v_heads == 16
+                and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+            ):
+                from sglang.kernels.ops.attention.linear.mis_branch_prepare import (
+                    mis_branch_gdn_prepare,
+                )
+
+                prepared = mis_branch_gdn_prepare(
+                    mixed_qkv,
+                    layer.conv_weights,
+                    layer.bias,
+                    block_table=table,
+                    output_rows=output_rows,
+                    cache_dtype=cache_dtype,
+                    activation=layer.activation,
+                    a=a,
+                    b=b,
+                    a_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                )
+            else:
+                from sglang.kernels.ops.mamba.mis_branch_conv import (
+                    mis_branch_causal_conv1d,
+                )
+
+                mixed_qkv = mis_branch_causal_conv1d(
+                    mixed_qkv,
+                    layer.conv_weights,
+                    layer.bias,
+                    block_table=table,
+                    output_rows=output_rows,
+                    cache_dtype=cache_dtype,
+                    activation=layer.activation,
+                )
+
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
         qk_normalized = False
-        if (is_cuda() or is_hip()) and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM:
+        if prepared is not None:
+            query, key, value, g, beta = prepared
+            qk_normalized = True
+        elif (is_cuda() or is_hip()) and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM:
             query, key, value, g, beta = fused_qkv_gating_gdn_prefill(
                 mixed_qkv,
                 layer.num_q_heads,

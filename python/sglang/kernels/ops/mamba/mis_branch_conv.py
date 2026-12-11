@@ -5,15 +5,13 @@ from triton.experimental.gluon import language as gl
 MIS_CONV_TILE_ROWS = 16
 
 
-@gluon.jit(do_not_specialize=["stride_x"])
-def _mis_branch_conv(
+@gluon.jit
+def _mis_branch_conv_tile(
     x,
     weights,
     bias,
     table,
-    out,
     stride_x,
-    D: gl.constexpr,
     SW0: gl.constexpr,
     SW1: gl.constexpr,
     CACHE_TYPE: gl.constexpr,
@@ -58,6 +56,28 @@ def _mis_branch_conv(
         acc += gl.gather(x_values, shifted, 0) * w[None, :]
     if SILU:
         acc = acc / (1 + gl.exp(-acc))
+    return acc, dst, m, col, count
+
+
+@gluon.jit(do_not_specialize=["stride_x"])
+def _mis_branch_conv(
+    x,
+    weights,
+    bias,
+    table,
+    out,
+    stride_x,
+    D: gl.constexpr,
+    SW0: gl.constexpr,
+    SW1: gl.constexpr,
+    CACHE_TYPE: gl.constexpr,
+    HAS_BIAS: gl.constexpr,
+    SILU: gl.constexpr,
+    BM: gl.constexpr,
+):
+    acc, dst, m, col, count = _mis_branch_conv_tile(
+        x, weights, bias, table, stride_x, SW0, SW1, CACHE_TYPE, HAS_BIAS, SILU, BM
+    )
     gl.store(
         out + (dst + m[:, None]).to(gl.int64) * D + col[None, :],
         acc,
@@ -81,6 +101,36 @@ def mis_branch_causal_conv1d(
     history end and a first-item-tile flag. The caller owns in-range addresses and
     non-overlapping output spans. Query history rounds through the cache dtype.
     """
+    _validate_mis_branch_conv(x, weight, bias, block_table, cache_dtype, activation)
+    channels = x.shape[1]
+    out = x.new_empty((output_rows, channels))
+    if output_rows:
+        _mis_branch_conv[(block_table.shape[0], channels // 256)](
+            x,
+            weight,
+            bias,
+            block_table,
+            out,
+            x.stride(0),
+            channels,
+            *weight.stride(),
+            gl.bfloat16 if cache_dtype == torch.bfloat16 else gl.float16,
+            bias is not None,
+            activation is not None,
+            MIS_CONV_TILE_ROWS,
+            num_warps=2,
+        )
+    return out
+
+
+def _validate_mis_branch_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    block_table: torch.Tensor,
+    cache_dtype: torch.dtype,
+    activation: str | None,
+) -> None:
     if (
         x.ndim != 2
         or x.dtype != torch.float16
@@ -114,22 +164,3 @@ def mis_branch_causal_conv1d(
         raise ValueError(
             "MIS branch convolution requires a contiguous per-channel bias"
         )
-    channels = x.shape[1]
-    out = x.new_empty((output_rows, channels))
-    if output_rows:
-        _mis_branch_conv[(block_table.shape[0], channels // 256)](
-            x,
-            weight,
-            bias,
-            block_table,
-            out,
-            x.stride(0),
-            channels,
-            *weight.stride(),
-            gl.bfloat16 if cache_dtype == torch.bfloat16 else gl.float16,
-            bias is not None,
-            activation is not None,
-            MIS_CONV_TILE_ROWS,
-            num_warps=2,
-        )
-    return out

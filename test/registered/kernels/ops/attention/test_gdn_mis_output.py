@@ -10,9 +10,16 @@ from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+from sglang.kernels.ops.attention.linear.mis_branch_prepare import (
+    mis_branch_gdn_prepare,
+)
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkv_gating_gdn_prefill,
     fused_qkv_split_gdn_prefill,
+)
+from sglang.kernels.ops.mamba.mis_branch_conv import (
+    MIS_CONV_TILE_ROWS,
+    mis_branch_causal_conv1d,
 )
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
@@ -29,6 +36,63 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestGDNMISOutput(CustomTestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+        "Fused MIS branch preparation uses Hopper",
+    )
+    @torch.inference_mode()
+    def test_branch_prepare_matches_split_with_ragged_items(self):
+        torch.manual_seed(44)
+        opts = dict(device="cuda", dtype=torch.float16)
+        packed = torch.randn(26, 8192, **opts)[:, :6144]
+        weight = torch.randn(6144, 4, **opts) * 0.1
+        bias = torch.randn(6144, **opts) * 0.1
+        a, b = torch.randn(26, 16, 2, **opts).unbind(dim=-1)
+        a_log = torch.randn(16, device="cuda")
+        dt_bias = torch.randn(16, **opts)
+        metadata = gdn_backend.build_gdn_mis_metadata(
+            SimpleNamespace(
+                is_prefill_only=True,
+                extend_prefix_lens_cpu=[0, 0],
+                extend_seq_lens_cpu=[21, 5],
+                multi_item_delimiter_indices=[
+                    torch.tensor([2, 19, 20]),
+                    torch.tensor([0, 1, 4]),
+                ],
+                input_ids=packed,
+            ),
+            branch_conv_tile_rows=MIS_CONV_TILE_ROWS,
+        )
+        rows = metadata.item_token_indices
+        conv_options = dict(
+            block_table=metadata.item_conv_blocks,
+            output_rows=rows.numel(),
+            cache_dtype=torch.bfloat16,
+            activation="silu",
+        )
+        convolved = mis_branch_causal_conv1d(packed, weight, bias, **conv_options)
+        expected = fused_qkv_gating_gdn_prefill(
+            convolved,
+            16,
+            16,
+            16,
+            128,
+            128,
+            128,
+            a=a,
+            b=b,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            token_indices=rows,
+        )
+        actual = mis_branch_gdn_prepare(
+            packed, weight, bias, a=a, b=b, a_log=a_log, dt_bias=dt_bias, **conv_options
+        )
+        for out, ref in zip(actual[:2], expected[:2], strict=True):
+            self._assert_within_ulp(out, ref, max_ulp=1)
+        for out, ref in zip(actual[2:], expected[2:], strict=True):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
         "FlashInfer GDN MIS uses Hopper indexed prefill",
