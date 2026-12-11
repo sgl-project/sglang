@@ -76,10 +76,10 @@ The `quality` field in a **video response** body is unrelated. It is Sora-compat
 `quality` participates in the dynamic-batch signature, so mixed-quality traffic is batched separately and the transition happens safely at a batch boundary. Mounting is all-or-nothing: if any marked site on a transformer fails its static guards, no site on that transformer is fused.
 
 <Note>
-Under `--enable-breakable-cuda-graph`, warmup captures graphs only at the
-warmup request's quality level (the default `lossless` unless
-`--warmup-sampling-params` sets `quality`). Requests at another `quality` level run eagerly
-with their own fusion set, so they work but get no CUDA-graph speedup. BCG
+Breakable CUDA graphs are specific to a quality level. The primary warmup uses
+`lossless` unless `--warmup-sampling-params` sets `quality`. Server warmup can
+also [capture additional levels](/docs/sglang-diffusion/api/cli#model-and-runtime).
+A request without a matching graph runs eagerly with its own fusion set. BCG
 captures only the DiT, so VAE-only request-gated paths are unaffected.
 </Note>
 
