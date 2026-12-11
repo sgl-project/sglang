@@ -20,6 +20,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     preprocess_video_sync,
     qwen3_vl_video_gpu_chunk_frames,
     qwen3_vl_video_gpu_chunks,
+    qwen3_vl_video_gpu_resize_frames,
     qwen3_vl_video_pixel_limits,
     resize_qwen3_vl_video_frames,
     sample_qwen3_vl_video,
@@ -439,6 +440,10 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 metadata=metadata,
                 processor_kwargs=processor_kwargs,
                 chunk_frames=chunk_frames,
+                # Split only across chunks: for a video of one chunk, one call is faster.
+                resize_frames=qwen3_vl_video_gpu_resize_frames(
+                    source_size=tuple(frames.shape[-2:]), target_size=size
+                ),
                 pixel_values_dtype=pixel_values_dtype,
                 retry_on_cpu=retry,
             )
@@ -732,6 +737,7 @@ def _process_video_to_host_in_chunks(
     metadata,
     processor_kwargs,
     chunk_frames,
+    resize_frames,
     pixel_values_dtype,
     retry_on_cpu,
 ):
@@ -765,6 +771,7 @@ def _process_video_to_host_in_chunks(
                 video_processor,
                 frames=chunk if device is not None else chunk.cpu(),
                 size=size,
+                resize_frames=resize_frames if device is not None else None,
                 metadata=metadata,
                 processor_kwargs=kwargs,
                 pixel_values_dtype=pixel_values_dtype,
@@ -844,11 +851,18 @@ class _ChunkHostCopy:
 
 
 def _process_video_chunk(
-    video_processor, *, frames, size, metadata, processor_kwargs, pixel_values_dtype
+    video_processor,
+    *,
+    frames,
+    size,
+    resize_frames,
+    metadata,
+    processor_kwargs,
+    pixel_values_dtype,
 ):
     output = dict(
         video_processor(
-            [resize_qwen3_vl_video_frames(frames, size)],
+            [resize_qwen3_vl_video_frames(frames, size, frames_per_call=resize_frames)],
             video_metadata=[metadata],
             **processor_kwargs,
         )

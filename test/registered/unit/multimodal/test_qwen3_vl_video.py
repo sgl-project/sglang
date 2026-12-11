@@ -30,9 +30,11 @@ from transformers import (
 )
 
 from sglang.srt.multimodal.qwen_vl_media_processing import (
+    _GPU_VIDEO_CHUNK_BUDGET_BYTES,
     preprocess_qwen3_vl_video_sync,
     qwen3_vl_video_gpu_chunk_frames,
     qwen3_vl_video_gpu_chunks,
+    qwen3_vl_video_gpu_resize_frames,
 )
 from sglang.srt.multimodal.token_space_mm_process.models import qwen_vl
 from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
@@ -310,6 +312,7 @@ def test_chunk_host_copy_waits_for_its_chunk_while_the_next_one_runs():
             metadata={},
             processor_kwargs={"device": "cuda"},
             chunk_frames=2,
+            resize_frames=None,
             pixel_values_dtype=None,
             retry_on_cpu=False,
         )
@@ -338,6 +341,66 @@ def test_gpu_chunks_hold_whole_temporal_patches(source_size, target_size):
         )
         assert 2 <= chunk_frames <= num_frames
         assert chunk_frames == num_frames or chunk_frames % 2 == 0
+
+
+@pytest.mark.parametrize(
+    "source_size, chunk_frames, resize_frames",
+    [((4320, 7680), 2, 1), ((2160, 3840), 4, 4)],
+    ids=["8K", "4K"],
+)
+def test_a_temporal_patch_over_the_budget_resizes_a_frame_at_a_time(
+    source_size, chunk_frames, resize_frames
+):
+    """A call takes at least one temporal patch, and the two frames of an 8K
+    patch exceed the budget in one resize; one 8K frame fits it."""
+    sizes = dict(source_size=source_size, target_size=(720, 1280))
+    assert (
+        qwen3_vl_video_gpu_chunk_frames(num_frames=64, temporal_patch_size=2, **sizes)
+        == chunk_frames
+    )
+    assert qwen3_vl_video_gpu_resize_frames(**sizes) == resize_frames
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the budget is GPU memory")
+def test_a_chunked_8k_video_stays_within_the_budget_and_matches_one_call():
+    """One 8K temporal patch exceeds the budget when its two frames resize
+    together, so a chunked 8K video must resize a frame at a time; frames resize
+    independently, so its rows must still equal one call over every frame."""
+    hf_processor = _hf_processor()
+    strategy = QwenTokenSpaceProcessStrategy(Qwen3VLConfig(), hf_processor)
+    torch.manual_seed(0)
+    frames = torch.randint(0, 256, (4, 3, 4320, 7680), dtype=torch.uint8, device="cuda")
+    metadata = {
+        "fps": 2.0,
+        "frames_indices": list(range(4)),
+        "total_num_frames": 4,
+        "video_backend": "torchcodec",
+    }
+
+    def process(features_to_host):
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        with patch.object(
+            qwen_vl,
+            "sample_qwen3_vl_video",
+            return_value=(frames, metadata, (704, 1280)),
+        ):
+            output = strategy.process_video(
+                VideoDecoderWrapper.__new__(VideoDecoderWrapper),
+                hf_processor,
+                {},
+                device="cuda",
+                features_to_host=features_to_host,
+            )
+        torch.cuda.synchronize()
+        return output["pixel_values_videos"], torch.cuda.max_memory_allocated() - base
+
+    chunked, chunked_peak = process(features_to_host=True)
+    whole, _ = process(features_to_host=False)
+    assert chunked.device.type == "cpu"
+    assert torch.equal(chunked, whole.cpu())
+    assert chunked_peak <= _GPU_VIDEO_CHUNK_BUDGET_BYTES, chunked_peak
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="frames on the GPU")
