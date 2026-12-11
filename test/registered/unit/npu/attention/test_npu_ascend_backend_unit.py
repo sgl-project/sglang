@@ -50,7 +50,7 @@ def _meta(**overrides):
 
 class TestForwardSparseDcpGathered(CustomTestCase):
     def _backend(self, **overrides):
-        attrs = dict(kv_cache_dtype=torch.bfloat16)
+        attrs = dict(kv_cache_dtype=torch.bfloat16, qk_rope_head_dim=4)
         attrs.update(overrides)
         return _bare(**attrs)
 
@@ -90,6 +90,51 @@ class TestForwardSparseDcpGathered(CustomTestCase):
         kernel.assert_called_once()
         _, kwargs = kernel.call_args
         self.assertEqual(kwargs["layout_kv"], "TND")
+
+    def test_int8_extend_reads_dequantized_keys_without_quant_attention(self):
+        out = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+        for rope_dim in (0, 64):
+            backend = self._backend(
+                kv_cache_dtype=torch.int8, qk_rope_head_dim=rope_dim
+            )
+            query_rope = torch.ones(2, 1, rope_dim, dtype=torch.bfloat16)
+            key_rope = torch.ones(4, 1, rope_dim, dtype=torch.bfloat16)
+            with (
+                self.subTest(rope_dim=rope_dim),
+                patch.object(
+                    ab.torch_npu,
+                    "npu_sparse_flash_attention",
+                    return_value=(out, None, None),
+                ) as kernel,
+                patch.object(ab, "kv_quant_sparse_flash_attention_torch_npu") as quant,
+            ):
+                metadata = NPUDecodeContextParallelMetadata(
+                    extend_kv=(
+                        torch.zeros(4, 1, 512, dtype=torch.bfloat16),
+                        key_rope,
+                    ),
+                    dcp_kv_indptr=torch.tensor([0, 4]),
+                )
+                result = backend._forward_sparse_dcp_gathered(
+                    out,
+                    query_rope,
+                    torch.zeros(2, 4, dtype=torch.int32),
+                    SimpleNamespace(scaling=0.1),
+                    torch.tensor([2], dtype=torch.int32),
+                    metadata,
+                )
+                self.assertIs(result, out)
+                kwargs = kernel.call_args.kwargs
+                self.assertEqual(kwargs["key"].dtype, torch.bfloat16)
+                self.assertEqual(kwargs["key_rope"].shape[-1], 64)
+                self.assertEqual(kwargs["query_rope"].shape[-1], 64)
+                if rope_dim == 0:
+                    self.assertFalse(kwargs["key_rope"].any())
+                    self.assertFalse(kwargs["query_rope"].any())
+                else:
+                    self.assertIs(kwargs["key_rope"], key_rope)
+                    self.assertIs(kwargs["query_rope"], query_rope)
+                quant.assert_not_called()
 
     def test_no_topk_passes_three_dim_indices(self):
         backend = self._backend()
@@ -397,26 +442,33 @@ class TestForwardSparse(CustomTestCase):
         fp8.assert_called_once()
 
     def test_dcp_target_uses_dcp_sparse(self):
-        backend = self._backend(dsa_dcp_target=True)
         out = torch.zeros(3, 1, 8)
-        with (
-            patch.object(ab, "get_dsa_token_shard_plan", return_value=None),
-            patch.object(ab, "is_dsa_enable_prefill_cp", return_value=False),
-            patch.object(ab, "forward_dcp_sparse_attention", return_value=out) as dcp,
-        ):
-            result = backend.forward_sparse(
-                self._inputs()["q"],
-                self._inputs()["k"],
-                self._inputs()["v"],
-                self._layer(),
-                self._fb(),
-                save_kv_cache=False,
-                q_rope=self._inputs()["q_rope"],
-                k_rope=self._inputs()["k_rope"],
-                topk_indices=torch.zeros(3, 4, dtype=torch.long),
-            )
-        self.assertIs(result, out)
-        dcp.assert_called_once()
+        for dtype in (torch.bfloat16, torch.int8):
+            backend = self._backend(dsa_dcp_target=True, kv_cache_dtype=dtype)
+            backend.token_to_kv_pool.dsa_kv_cache_store_fp8 = dtype == torch.int8
+            with (
+                self.subTest(dtype=dtype),
+                patch.object(ab, "get_dsa_token_shard_plan", return_value=None),
+                patch.object(ab, "is_dsa_enable_prefill_cp", return_value=False),
+                patch.object(
+                    ab, "forward_dcp_sparse_attention", return_value=out
+                ) as dcp,
+                patch.object(AscendAttnBackend, "_forward_fp8_sparse") as quant,
+            ):
+                result = backend.forward_sparse(
+                    self._inputs()["q"],
+                    self._inputs()["k"],
+                    self._inputs()["v"],
+                    self._layer(),
+                    self._fb(),
+                    save_kv_cache=False,
+                    q_rope=self._inputs()["q_rope"],
+                    k_rope=self._inputs()["k_rope"],
+                    topk_indices=torch.zeros(3, 4, dtype=torch.long),
+                )
+                self.assertIs(result, out)
+                dcp.assert_called_once()
+                quant.assert_not_called()
 
     def test_prefill_cp_uses_balance_attn(self):
         backend = self._backend()
