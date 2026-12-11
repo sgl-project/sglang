@@ -278,6 +278,20 @@ def _union_step(
     return rows * kv_stride + g * HD, mem
 
 
+@triton.jit
+def _store_tile(o_ptr, flag_ptr, out, row_q, q0, j0, q_len, g, G_: tl.constexpr, H: tl.constexpr, HD: tl.constexpr, NKV: tl.constexpr):  # fmt: skip
+    # Stores the tile's [G_ * H, HD] output of KV head g and sets flag[row * NKV + g] of each
+    # row with a non-finite value for _row_kernel (masked keys enter P.V with p = 0, 0 * NaN = NaN).
+    out = out.to(o_ptr.dtype.element_ty)
+    r = j0 + tl.arange(0, G_)
+    tok_ok = j0 + tl.arange(0, G_ * H) // H < q_len
+    offs_d = tl.arange(0, HD)
+    tl.store(o_ptr + row_q[:, None] + offs_d[None, :], out, mask=tok_ok[:, None])
+    bad = tl.max(tl.where(tl.abs(out.to(tl.float32)) < float("inf"), 0, 1), 1)
+    bad = tl.max(tl.reshape(bad, (G_, H)), 1)
+    tl.store(flag_ptr + (q0 + r) * NKV + g, bad, mask=(bad != 0) & (r < q_len))
+
+
 @triton.jit(do_not_specialize=["r2t_stride", "n_tiles", "UCAP", "wide_blocks"])
 def _attn_kernel(
     q_ptr,
@@ -295,6 +309,7 @@ def _attn_kernel(
     r2t_stride,
     req_idx,
     part_ptr,
+    flag_ptr,
     n_tiles,
     UCAP,
     qk_scale,
@@ -390,19 +405,15 @@ def _attn_kernel(
         tl.store(part_ptr + pb + M * HD + offs_m, m_i)
         tl.store(part_ptr + pb + M * HD + M + offs_m, l_i)
     else:
-        l_safe = tl.where(l_i > 0, l_i, 1.0)
-        out = acc / l_safe[:, None]
-        tl.store(
-            o_ptr + row_q[:, None] + offs_d[None, :],
-            out.to(o_ptr.dtype.element_ty),
-            mask=tok_ok[:, None],
-        )
+        out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
+        _store_tile(o_ptr, flag_ptr, out, row_q, q0, j0, q_len, g, G_, H, HD, NKV)
 
 
 @triton.jit(do_not_specialize=["n_tiles", "wide_blocks"])
 def _merge_kernel(
     o_ptr,
     part_ptr,
+    flag_ptr,
     ucnt_ptr,
     tinfo_ptr,
     cu_q,
@@ -449,11 +460,7 @@ def _merge_kernel(
         )
     out = acc / tl.where(l > 0, l, 1.0)[:, None]
     row_o = (q0 + tok).to(tl.int64) * (H * NKV * HD) + (g * H + offs_m % H) * HD
-    tl.store(
-        o_ptr + row_o[:, None] + offs_d[None, :],
-        out.to(o_ptr.dtype.element_ty),
-        mask=tok_ok[:, None],
-    )
+    _store_tile(o_ptr, flag_ptr, out, row_o, q0, j0, q_len, g, G_, H, HD, NKV)
 
 
 @triton.jit(do_not_specialize=["r2t_stride", "n_req", "n_tiles"])
@@ -464,6 +471,7 @@ def _row_kernel(
     o_ptr,
     idx_ptr,
     cnt_ptr,
+    flag_ptr,
     cu_q,
     cu_k,
     kv_lens,
@@ -485,7 +493,7 @@ def _row_kernel(
     # The per-row body of sparse_attn._sparse_gqa_chunk_prefill (BLOCK_M = 16 holds the
     # 8 heads of one KV head, q pre-scaled in bf16), for every row of a tiny call (MODE 0)
     # or of a per-row call (MODE 1, 2). MODE 2 / 3 also redo, after a union call, a row the
-    # union made non-finite: masked keys enter P.V with p = 0, and 0 * NaN is NaN.
+    # union flagged non-finite, and clear its flag.
     row = tl.program_id(0)
     g = tl.program_id(1)
     BM: tl.constexpr = 16
@@ -498,9 +506,13 @@ def _row_kernel(
     if MODE != 0:
         redo = (tl.load(cnt_ptr) * 2 >= n_tiles).to(tl.int32)  # per-row call
         if MODE != 1:
-            o = tl.load(o_ptr + q_off, mask=h_ok[:, None], other=0.0).to(tl.float32)
-            bad = tl.max(tl.max(tl.where(tl.abs(o) < float("inf"), 0, 1), 1), 0)
-            redo = redo | bad if MODE == 2 else (1 - redo) & bad
+            if redo == 0:
+                f_ptr = flag_ptr + row * NKV + g
+                redo = tl.load(f_ptr)
+                if redo != 0:
+                    tl.store(f_ptr, 0)
+            elif MODE == 3:
+                redo = redo * 0  # computed on the side stream
         if redo == 0:
             return
     b, toff = _locate(cu_q, n_req, row, G_, False)

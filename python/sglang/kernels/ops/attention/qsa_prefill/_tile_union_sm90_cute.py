@@ -51,6 +51,7 @@ MMA_REGS = 224
 LOAD_REGS = 56
 LAUNCH_REGS = (2 * 128 * MMA_REGS + 128 * LOAD_REGS) // THREADS
 LAZY_LOG2 = 8.0  # the running max moves only when a row's max grows by > 2^8
+BF16_INF_FROM = 3.39617752923046e38  # fp32 0x7F7F8000: rounds to bf16 inf from here on
 
 
 class TileUnionAttnSm90:
@@ -64,7 +65,7 @@ class TileUnionAttnSm90:
 
     @cute.jit
     def __call__(
-        self, mQ, mK, mV, mO, mUid, mUmask, mUcnt, mTinfo, mOrder, mCuQ, mCuK, mKvLens, mR2t, mReq,
+        self, mQ, mK, mV, mO, mFlag, mUid, mUmask, mUcnt, mTinfo, mOrder, mCuQ, mCuK, mKvLens, mR2t, mReq,
         r2t_stride: Int64, ucap: Int32, n_tiles: Int32, wide_blocks: Int32, scale_log2: Float32, stream,
     ):  # fmt: skip
         tiled_mma_qk = sm90_utils_basic.make_trivial_tiled_mma(
@@ -110,7 +111,7 @@ class TileUnionAttnSm90:
             ]
 
         self.kernel(
-            mQ, mK, mV, mO, mUid, mUmask, mUcnt, mTinfo, mOrder, mCuQ, mCuK, mKvLens, mR2t, mReq,
+            mQ, mK, mV, mO, mFlag, mUid, mUmask, mUcnt, mTinfo, mOrder, mCuQ, mCuK, mKvLens, mR2t, mReq,
             r2t_stride, ucap, n_tiles, wide_blocks, scale_log2, sQ_layout, sK_layout, sV_layout,
             tiled_mma_qk, tiled_mma_qk_rs, tiled_mma_pv, SharedStorage,
         ).launch(
@@ -120,8 +121,8 @@ class TileUnionAttnSm90:
 
     @cute.kernel
     def kernel(
-        self, mQ: cute.Tensor, mK: cute.Tensor, mV: cute.Tensor, mO: cute.Tensor, mUid: cute.Tensor,
-        mUmask: cute.Tensor, mUcnt: cute.Tensor, mTinfo: cute.Tensor, mOrder: cute.Tensor,
+        self, mQ: cute.Tensor, mK: cute.Tensor, mV: cute.Tensor, mO: cute.Tensor, mFlag: cute.Tensor,
+        mUid: cute.Tensor, mUmask: cute.Tensor, mUcnt: cute.Tensor, mTinfo: cute.Tensor, mOrder: cute.Tensor,
         mCuQ: cute.Tensor, mCuK: cute.Tensor, mKvLens: cute.Tensor, mR2t: cute.Tensor,
         mReq: cute.Tensor, r2t_stride: Int64, ucap: Int32, n_tiles: Int32, wide_blocks: Int32,
         scale_log2: Float32, sQ_layout: cute.ComposedLayout, sK_layout: cute.ComposedLayout,
@@ -187,7 +188,7 @@ class TileUnionAttnSm90:
         else:
             cute.arch.setmaxregister_increase(self.mma_regs)
             self._consume(
-                tidx, warp_idx, mO, ucnt, j0, q0, nrows, n_steps, scale_log2, sQ, sQlo, sK, sV, sMask,
+                tidx, warp_idx, mO, mFlag, ucnt, j0, q0, nrows, n_steps, scale_log2, sQ, sQlo, sK, sV, sMask,
                 pipe_q, pipe_k, pipe_v, tiled_mma_qk, tiled_mma_qk_rs, tiled_mma_pv,
             )  # fmt: skip
 
@@ -325,7 +326,7 @@ class TileUnionAttnSm90:
 
     @cute.jit
     def _consume(
-        self, tidx, warp_idx, mO: cute.Tensor, ucnt: Int32, j0: Int32, q0: Int32, nrows: Int32,
+        self, tidx, warp_idx, mO: cute.Tensor, mFlag: cute.Tensor, ucnt: Int32, j0: Int32, q0: Int32, nrows: Int32,
         n_steps: Int32, scale_log2: Float32, sQ: cute.Tensor, sQlo: cute.Tensor, sK: cute.Tensor,
         sV: cute.Tensor, sMask: cute.Tensor, pipe_q, pipe_k, pipe_v, tiled_mma_qk: cute.TiledMma,
         tiled_mma_qk_rs: cute.TiledMma, tiled_mma_pv: cute.TiledMma,
@@ -457,6 +458,16 @@ class TileUnionAttnSm90:
             l = fa_utils.warp_reduce(row_sum[r], operator.add, width=4)
             inv = cute.arch.rcp_approx(cutlass.select_(l > 0.0, l, Float32(1.0)))
             acc_O_mn[r, None].store(acc_O_mn[r, None].load() * inv)
+            # flag[row * HKV + wg] of a tile row with a non-finite bf16 output, for the
+            # Triton per-row redo; a warp's r-th MMA rows are the 8 heads of one tile row
+            bad = Int32(0)
+            for c in cutlass.range_constexpr(cute.size(acc_O_mn, mode=[1])):
+                x = acc_O_mn[r, c]
+                bad = bad | Int32(~((x < BF16_INF_FROM) & (x > -BF16_INF_FROM)))
+            row = tScS_mn[r, 0][0] // GROUP
+            lead = cute.arch.vote_any_sync(bad != 0) & (cute.arch.lane_idx() == 0)
+            if lead & (row < nrows):
+                mFlag[(q0 + j0 + row) * HKV + wg] = Int32(1)
 
         # epilogue: rows of this tile's request only
         rO = cute.make_rmem_tensor_like(acc_O, BFloat16)
@@ -622,7 +633,7 @@ def compile_tile_union_attn(*, slots: bool, device: torch.device):
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     with tempfile.TemporaryDirectory(prefix="qsa_tile_union_") as dump_dir:
         fn = cute.compile(
-            TileUnionAttnSm90(slots), ct(q, 16), ct(kv, 16), ct(kv, 16), ct(q, 16), ct(i32, 4),
+            TileUnionAttnSm90(slots), ct(q, 16), ct(kv, 16), ct(kv, 16), ct(q, 16), ct(i32, 4), ct(i32, 4),
             ct(i32, 4), ct(i32, 4), ct(i32, 4), ct(i32, 4), ct(i64, 8), ct(i64, 8), ct(i32, 4),
             ct(i32, 4), ct(i64, 8), cutlass.Int64(1), cutlass.Int32(1), cutlass.Int32(1),
             cutlass.Int32(1), cutlass.Float32(1.0), stream,
