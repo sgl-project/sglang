@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -161,6 +162,36 @@ class OwnedArgs:
         return ctypes.addressof(self._ptrs)
 
 
+def swap_incompatibilities(
+    old_func: int,
+    new_func: int,
+    *,
+    name: str = "",
+    smem: int = 0,
+    block: Optional[tuple[int, int, int]] = None,
+) -> list[str]:
+    """Why a node captured for ``old_func`` cannot be repointed at ``new_func``; empty when ABI and hardware
+    limits match. Checked before any repointed launch (both ``probe.canary`` and ``CudaGraphUpdater._gate``)."""
+    label = name or func_name(new_func)
+    reasons = []
+    if param_layout(old_func) != param_layout(new_func):
+        reasons.append(
+            f"{label}: argument layout {param_layout(old_func)} -> {param_layout(new_func)}"
+        )
+    dims = ("WIDTH", "HEIGHT", "DEPTH")
+    if [func_attr(old_func, f"REQUIRED_CLUSTER_{d}") for d in dims] != [
+        func_attr(new_func, f"REQUIRED_CLUSTER_{d}") for d in dims
+    ]:
+        reasons.append(f"{label}: compile-time cluster shape differs")
+    if smem > func_attr(new_func, "MAX_DYNAMIC_SHARED_SIZE_BYTES"):
+        reasons.append(f"{label}: nodes need {smem} B of dynamic shared memory")
+    if block is not None and math.prod(block) > func_attr(
+        new_func, "MAX_THREADS_PER_BLOCK"
+    ):
+        reasons.append(f"{label}: block {block} exceeds its thread limit")
+    return reasons
+
+
 def node_params(
     k: KernelNode,
     args: OwnedArgs,
@@ -172,19 +203,10 @@ def node_params(
     src = k.params
     p = cu.CUDA_KERNEL_NODE_PARAMS()
     p.func = cu.CUfunction(func if func is not None else int(src.func))
-    grid = (src.gridDimX, src.gridDimY, src.gridDimZ)
-    block = (src.blockDimX, src.blockDimY, src.blockDimZ)
-    if launch and launch.block:
-        if not launch.grid:
-            grid = tuple(-(-g * b // nb) for g, b, nb in zip(grid, block, launch.block))
-        block = launch.block
-    if launch and launch.grid:
-        grid = launch.grid
-    p.gridDimX, p.gridDimY, p.gridDimZ = grid
-    p.blockDimX, p.blockDimY, p.blockDimZ = block
-    p.sharedMemBytes = (
-        launch.smem if launch and launch.smem is not None else src.sharedMemBytes
-    )
+    resolved = launch.resolve(k.launch) if launch is not None else k.launch
+    p.gridDimX, p.gridDimY, p.gridDimZ = resolved.grid
+    p.blockDimX, p.blockDimY, p.blockDimZ = resolved.block
+    p.sharedMemBytes = resolved.smem
     p.kernelParams = args.address
     p.extra = 0
     return p

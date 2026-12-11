@@ -22,6 +22,7 @@ from sglang.kernels.jit.utils import (  # noqa: E402
 )
 from sglang.kernels.jit.utils.compile.loader import unload_jit  # noqa: E402
 from sglang.kernels.ops.activation.activation import silu_and_mul  # noqa: E402
+from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     canary,
     swap_from_probes,
@@ -30,7 +31,9 @@ from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
+    GraphPlan,
     GraphUpdateRefused,
+    LaunchOverride,
 )
 from sglang.srt.live_update.plan import Level, Plan  # noqa: E402
 from sglang.srt.live_update.recorder import Stage  # noqa: E402
@@ -215,6 +218,78 @@ class TestCudaGraphRelease(unittest.TestCase):
         gp = self.step.decide(plan=PLAN, swaps=[swap])
         self.assertIs(gp.action, GraphAction.RECAPTURE, gp.reasons)
         self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_same_name_verify_catches_stale_handle(self):
+        # Two independent JIT libraries with the exact same C++ symbol name, different CUfunction handles.
+        second = _Build()
+        try:
+            swap = swap_from_probes(_calls(self.build), _calls(second), pdl_safe=True)
+            self.assertEqual(swap.old.name, swap.new.name)
+            self.assertNotEqual(swap.old.func, swap.new.func)
+            # Patch self.g to self.build first, then verify a un-applied swap to second fails verify().
+            self._commit(self._swap(pdl_safe=True), GraphAction.PATCH)
+            unapplied = GraphPlan(action=GraphAction.PATCH, swaps=(swap,))
+            with self.assertRaises(RuntimeError):
+                self.step.updater.verify(unapplied)
+            # Applying the same-name swap succeeds and passes verify().
+            self._commit(swap, GraphAction.PATCH)
+            self.assertTrue(torch.equal(self._run(), self.base))
+            self.step.undo()
+            self.step.undo()
+        finally:
+            self.step.release([swap.new], second.unload)
+
+    def test_per_node_grid_div_scales_multiple_batch_sizes(self):
+        # Capture a second graph at a different batch size; grid_div=(2, 1, 1) halves each graph's grid.
+        h2 = torch.randn(16, 2 * H, device="cuda", dtype=torch.bfloat16)
+        o2 = torch.empty(16, H, device="cuda", dtype=torch.bfloat16)
+        g2 = torch.cuda.CUDAGraph()
+        silu_and_mul(h2, o2)
+        with self.reg.scope("decode"), torch.cuda.graph(g2):
+            silu_and_mul(h2, o2)
+        o2.zero_()
+        g2.replay()
+        torch.cuda.synchronize()
+        base2 = o2.clone()
+        try:
+            override = LaunchOverride(grid_div=(2, 1, 1))
+            swap = swap_from_probes(
+                _calls(silu_and_mul),
+                _calls(self.build),
+                launch=override,
+                pdl_safe=True,
+            )
+            self.assertEqual(
+                canary(*_paired(silu_and_mul, self.build), launch=override), ()
+            )
+            before_grids = {
+                e.graph(): [
+                    k.launch.grid
+                    for k in driver.kernel_nodes(e.template)
+                    if k.func == swap.old.func
+                ][0]
+                for e in self.reg.entries()
+            }
+            self.assertNotEqual(before_grids[self.g], before_grids[g2])
+            self._commit(swap, GraphAction.PATCH)
+            try:
+                for e in self.reg.entries():
+                    (new_grid,) = [
+                        k.launch.grid
+                        for k in driver.kernel_nodes(e.template)
+                        if k.func == swap.new.func
+                    ]
+                    old_g = before_grids[e.graph()]
+                    self.assertEqual(new_grid, (-(-old_g[0] // 2), old_g[1], old_g[2]))
+                self.assertTrue(torch.equal(self._run(), self.base))
+                o2.zero_()
+                g2.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(o2, base2))
+            finally:
+                self.step.undo()
+        finally:
+            g2.reset()
 
     def test_a_new_build_after_release_patches_correctly(self):
         first = self._swap(pdl_safe=True)

@@ -18,6 +18,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     Launch,
     LaunchOverride,
+    infer_launch_override,
 )
 
 
@@ -57,6 +58,19 @@ def canary(
             got = o()
         template = driver.as_graph(g.raw_cuda_graph())
         (k,) = driver.kernel_nodes(template)
+        label = labels[i] if i < len(labels) else str(i)
+        resolved = launch.resolve(k.launch) if launch is not None else k.launch
+        # Check ABI and hardware limits before launching: repointing a single-struct node at a kernel
+        # with a larger parameter struct otherwise reads past the buffer and kills the CUDA context.
+        if driver.swap_incompatibilities(
+            k.func,
+            new_ref.func,
+            name=new_ref.name,
+            smem=resolved.smem,
+            block=resolved.block,
+        ):
+            bad.append(label)
+            continue
         args = driver.OwnedArgs(k)
         driver.set_params(
             k.node, driver.node_params(k, args, func=new_ref.func, launch=launch)
@@ -67,7 +81,7 @@ def canary(
             driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
             if not torch.equal(got, want):
-                bad.append(labels[i] if i < len(labels) else str(i))
+                bad.append(label)
         finally:
             driver.destroy_exec(graph_exec)
     return tuple(bad)
@@ -87,6 +101,7 @@ def swap_from_probes(
     new: Sequence[Callable[[], object]],
     *,
     launch: Optional[LaunchOverride] = None,
+    infer_launch: bool = False,
     pdl_safe: bool = False,
 ) -> KernelSwap:
     """A KernelSwap from calls of the old and the new op at the same shapes, pairwise."""
@@ -95,10 +110,13 @@ def swap_from_probes(
     news = {r for _, (r, _) in pairs}
     if len(olds) != 1 or len(news) != 1:
         raise ValueError("the op launches different kernels at different shapes")
+    unchanged = all(lo == ln for (_, lo), (_, ln) in pairs)
+    if launch is None and infer_launch and not unchanged:
+        launch = infer_launch_override([(lo, ln) for (_, lo), (_, ln) in pairs])
     return KernelSwap(
         old=olds.pop(),
         new=news.pop(),
         launch=launch,
-        launcher_unchanged=all(lo == ln for (_, lo), (_, ln) in pairs),
+        launcher_unchanged=unchanged,
         pdl_safe=pdl_safe,
     )
