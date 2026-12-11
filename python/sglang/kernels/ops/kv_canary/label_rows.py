@@ -44,6 +44,12 @@ def as_label_rows(canary_buf: torch.Tensor) -> torch.Tensor:
     return rows
 
 
+def num_label_rows(canary_buf: torch.Tensor) -> int:
+    """How many label rows ``canary_buf`` holds; row 0 is the padding row."""
+    rows = as_label_rows(canary_buf)
+    return int(rows.shape[0]) * int(rows.shape[1])
+
+
 def is_paged(rows: torch.Tensor) -> bool:
     """Whether a slot's row needs the page arithmetic: pages are not packed rows."""
     page_size = rows.shape[1]

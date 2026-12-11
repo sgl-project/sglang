@@ -12,12 +12,14 @@ from sglang.kernels.ops.kv_canary.plan_ref import (
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kernels.kv_canary._constants import ANY_LABEL_ROWS
 from sglang.test.kernels.kv_canary._differential import run_plan_diff
 from sglang.test.kernels.kv_canary._fixtures import (
     allocate_plan_pair,
     derive_plan_capacity,
     empty_extras,
     make_lut,
+    make_out_cache_loc,
     make_req_to_token,
 )
 from sglang.test.kernels.kv_canary._invariants import PlanInvariants
@@ -93,6 +95,12 @@ def _run_label(
         if label == "real"
         else launch_canary_plan_kernels_torch_reference
     )
+    out_cache_loc = make_out_cache_loc(
+        req_pool_indices=req_pool_indices,
+        prefix_lens=prefix_lens,
+        extend_seq_lens=extend_seq_lens,
+        req_to_token=req_to_token,
+    )
     runner(
         verify_plan_out=verify_plan,
         write_plan_out=write_plan,
@@ -100,8 +108,12 @@ def _run_label(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
+        id_table=full_to_swa_index_mapping,
+        id_table_unit=1,
+        num_label_rows=ANY_LABEL_ROWS,
         verify_capacity=verify_capacity,
         req_to_verify_expected_tokens=None,
         req_to_verify_expected_tokens_valid_lens=None,
@@ -814,6 +826,12 @@ class TestMisc:
                 if label == "real"
                 else launch_canary_plan_kernels_torch_reference
             )
+            out_cache_loc = make_out_cache_loc(
+                req_pool_indices=big_rpi,
+                prefix_lens=big_pfx,
+                extend_seq_lens=big_ext,
+                req_to_token=rtt,
+            )
             runner(
                 verify_plan_out=verify_plan,
                 write_plan_out=write_plan,
@@ -821,14 +839,24 @@ class TestMisc:
                 prefix_lens=big_pfx,
                 extend_seq_lens=big_ext,
                 req_to_token=rtt,
+                out_cache_loc=out_cache_loc,
+                write_rows_out=torch.empty_like(out_cache_loc),
                 swa_window_size=0,
-                full_to_swa_index_mapping=None,
+                id_table=None,
+                id_table_unit=1,
+                num_label_rows=ANY_LABEL_ROWS,
                 verify_capacity=verify_capacity,
                 req_to_verify_expected_tokens=None,
                 req_to_verify_expected_tokens_valid_lens=None,
                 kv_token_id_vs_position_offset=0,
             )
             torch.cuda.synchronize()
+            out_cache_loc = make_out_cache_loc(
+                req_pool_indices=small_rpi,
+                prefix_lens=small_pfx,
+                extend_seq_lens=small_ext,
+                req_to_token=rtt,
+            )
             runner(
                 verify_plan_out=verify_plan,
                 write_plan_out=write_plan,
@@ -836,8 +864,12 @@ class TestMisc:
                 prefix_lens=small_pfx,
                 extend_seq_lens=small_ext,
                 req_to_token=rtt,
+                out_cache_loc=out_cache_loc,
+                write_rows_out=torch.empty_like(out_cache_loc),
                 swa_window_size=0,
-                full_to_swa_index_mapping=None,
+                id_table=None,
+                id_table_unit=1,
+                num_label_rows=ANY_LABEL_ROWS,
                 verify_capacity=verify_capacity,
                 req_to_verify_expected_tokens=None,
                 req_to_verify_expected_tokens_valid_lens=None,

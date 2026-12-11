@@ -66,7 +66,11 @@ class SweepOrchestrator:
             verify_plan = build_verify_plan_radix_sweep(
                 radix_cache=self._radix_cache,
                 swa_window_size=window,
-                full_to_swa_index_mapping=group.swa_index_lut,
+                # A static window table holds one id per entry, as the sweep's
+                # translation reads it.
+                full_to_swa_index_mapping=(
+                    None if group.id_translation is None else group.id_translation.table
+                ),
             )
             launch_endpoints_sweep(
                 endpoints=self._endpoints,

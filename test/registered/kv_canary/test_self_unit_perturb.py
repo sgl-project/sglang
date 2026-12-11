@@ -340,7 +340,7 @@ class TestRealKvUsedPerturb(CustomTestCase):
     def test_flip_first_byte_in_source_maps_swa_logical_slot_through_lut(
         self,
     ) -> None:
-        """Verify SWA groups map logical slots through swa_index_lut before flipping bytes."""
+        """Verify SWA groups map logical slots through their window table before flipping bytes."""
         source = RealKvSource(
             tensor=torch.arange(64, dtype=torch.uint8).view(2, 32),
             page_size=2,
@@ -351,7 +351,7 @@ class TestRealKvUsedPerturb(CustomTestCase):
             kind=PoolKind.SWA,
             has_real_kv=True,
             real_kv_source=source,
-            swa_index_lut=torch.tensor([0, 3], dtype=torch.int32),
+            id_table=torch.tensor([0, 3], dtype=torch.int32),
         )
 
         snapshot = source.tensor.clone()
@@ -476,7 +476,7 @@ class TestRealKvUnusedCachePerturb(CustomTestCase):
         """Verify unused-cache SWA perturbation translates full slots to physical SWA slots."""
         device = DEFAULT_DEVICE
         lut = torch.tensor([-1, 2], dtype=torch.int64, device=device)
-        group = make_band(kind=PoolKind.SWA, has_real_kv=True, swa_index_lut=lut)
+        group = make_band(kind=PoolKind.SWA, has_real_kv=True, id_table=lut)
         cache = make_unified_radix_cache((ComponentType.FULL, ComponentType.SWA))
         add_unified_child(cache, [1], swa_value=[1], device=device)
 

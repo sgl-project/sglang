@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
+from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
+from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
@@ -18,6 +20,7 @@ from sglang.srt.kv_canary.endpoint import (
     CanaryEndpoint,
     build_endpoints_from_group,
     is_sweep_tag,
+    launches_for,
 )
 from sglang.srt.kv_canary.gate import refuse_unsupported_at_serving
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
@@ -167,7 +170,7 @@ class CanaryManager:
             d2h_stream=self._d2h_stream,
         )
 
-        workspace = ForwardWorkspace.allocate(
+        self._workspace = ForwardWorkspace.allocate(
             num_bands=len(self._bands),
             verify_capacity=launch_capacities.per_forward_verify_capacity,
             write_req_capacity=launch_capacities.per_forward_write_req_capacity,
@@ -184,11 +187,14 @@ class CanaryManager:
                 endpoints=self._endpoints,
                 req_to_token_pool=req_to_token_pool,
                 swa_window_size=self._swa_window_size,
-                workspace=workspace,
+                workspace=self._workspace,
                 d2h_stream=self._d2h_stream,
                 token_oracle_manager=token_oracle_manager,
                 swa_divergence_report=self._swa_divergence_report,
                 is_eagle_draft_decode=is_eagle_draft_decode,
+                # Canary info reads them at sampling, after the scheduler may
+                # have rewritten the request table.
+                fills_last_written_rows=self._canary_info_buf is not None,
             )
             for _ in range(num_sfms)
         )
@@ -344,14 +350,11 @@ class CanaryManager:
         if not self._canary_info_enabled:
             return
         bs = int(next_token_ids.shape[0])
-        last_slot_indices = self._req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:bs], forward_batch.seq_lens[:bs] - 1
-        ]
         logits_output.auxiliary_device_output = append_auxiliary_output(
             logits_output.auxiliary_device_output,
             self._compute_canary_info(
                 forward_batch=forward_batch,
-                out_cache_loc=last_slot_indices.view(bs, 1),
+                out_cache_loc=self._workspace.last_written_rows[:bs].view(bs, 1),
                 next_token_ids=next_token_ids.view(bs, 1),
                 accept_lens=None,
             ),
@@ -412,18 +415,27 @@ class CanaryManager:
         )
         tokens = torch.tensor(input_ids, dtype=torch.int64, device=device)
         positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
-        rows = slots.to(torch.int64)
-        for endpoint in self._endpoints:
-            if is_sweep_tag(endpoint.kernel_kind):
-                continue
-            endpoint.launch_write(
-                write_plan=plan,
-                input_ids=tokens,
-                positions=positions,
-                out_cache_loc=rows,
-                violation_log=self._device_state.violation_log,
-                real_kv_hash_mode=self.config.real_kv_hash_mode,
+        for band in self._bands:
+            translation = band.id_translation
+            rows = resolve_rows(
+                slots,
+                id_table=None if translation is None else translation.table,
+                id_table_unit=1 if translation is None else translation.unit_tokens,
+                num_label_rows=num_label_rows(band.labels),
             )
+            for endpoint in self._endpoints:
+                if is_sweep_tag(endpoint.kernel_kind) or not launches_for(
+                    endpoint, band
+                ):
+                    continue
+                endpoint.launch_write(
+                    write_plan=plan,
+                    input_ids=tokens,
+                    positions=positions,
+                    write_rows=rows,
+                    violation_log=self._device_state.violation_log,
+                    real_kv_hash_mode=self.config.real_kv_hash_mode,
+                )
         # The scheduler stream wrote them; the request's forward runs on another.
         torch.get_device_module(device).current_stream(device).synchronize()
 

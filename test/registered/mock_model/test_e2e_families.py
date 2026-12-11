@@ -9,6 +9,7 @@ import unittest
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mock_model.utils import (
     MOCK_HYBRID_LINEAR_MLA_MODEL_PATH,
+    MOCK_HYBRID_LINEAR_MODEL_PATH,
     MOCK_MLA_MODEL_ARGS,
     MOCK_MLA_MODEL_PATH,
     run_mock_model_bench_server_traffic,
@@ -43,6 +44,14 @@ class TestE2EFamilies(CustomTestCase):
                 "16384",
                 *_ALL_REAL_DATA,
             ],
+        )
+
+    def test_a_forward_that_rewrites_its_input_ids_runs_clean(self) -> None:
+        """Qwen3.5's multimodal embedding rewrites placeholder ids in place
+        during the forward; the tail seals against the ids the head stamped."""
+        run_mock_model_bench_server_traffic(
+            model_path=MOCK_HYBRID_LINEAR_MODEL_PATH,
+            extra_server_args=list(_ALL_REAL_DATA),
         )
 
 

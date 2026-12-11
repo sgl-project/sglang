@@ -33,6 +33,19 @@ class TestPDBaselineSwa(CanaryPDFixture):
 _HYBRID_PD_ARGS = (*CanaryPDFixture.extra_server_args, "--mem-fraction-static", "0.8")
 
 
+class TestPDBaselineHybridLinear(CanaryPDFixture):
+    """The full-attention band rides PD beside the hybrid's state components. The
+    prefill's warmup sends an image, whose forward rewrites its input ids in place."""
+
+    model_mode = "hybrid_linear"
+    extra_server_args = _HYBRID_PD_ARGS
+
+    def test_clean_pd_run_produces_no_canary_violation_on_either_side(self) -> None:
+        self.send_parallel_short_requests(n=4)
+        self.assert_no_violation(side="prefill")
+        self.assert_no_violation(side="decode")
+
+
 class TestPDRetractionMha(CanaryPDFixture):
     model_mode = "mha"
     extra_decode_env = {"SGLANG_TEST_RETRACT": "true"}

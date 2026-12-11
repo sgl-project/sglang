@@ -10,7 +10,7 @@ import torch
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, RealKvSource
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
-from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+from sglang.srt.kv_canary.storage.api import CanaryBand, IdTranslation, PoolKind
 from sglang.srt.kv_canary.storage.static import serve_pool_class
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -282,7 +282,7 @@ def make_band(
     kind: PoolKind = PoolKind.FULL,
     has_real_kv: bool = False,
     real_kv_source: Optional[RealKvSource] = None,
-    swa_index_lut: Optional[torch.Tensor] = None,
+    id_table: Optional[torch.Tensor] = None,
     num_slots: int = 4,
     kv_token_id_vs_position_offset: int = 0,
 ) -> CanaryBand:
@@ -303,7 +303,7 @@ def make_band(
             num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device
         ),
         real_kv_sources=real_kv_sources,
-        swa_index_lut=swa_index_lut,
+        id_translation=None if id_table is None else IdTranslation(table=id_table),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
 

@@ -203,8 +203,9 @@ class VerifyPlan:
     unspecified — kernel skips tid >= verify_num_valid[0].
 
     Fields:
-        verify_slot_indices: Canary slot index per entry, shape [verify_capacity], int64. Already SWA-translated
-            for the SWA group.
+        verify_slot_indices: Label row per entry, shape [verify_capacity], int64, as the plan resolved it.
+            ``UNBOUND_ROW`` = a required row that resolves to none, reported as ``VERIFY_ROW_UNBOUND``;
+            0 = a sweep entry whose window row was evicted, skipped.
         verify_expected_tokens: Source-of-truth token id per entry, shape [verify_capacity], int64.
             The plan-side entries kernel gathers from
             ``CanaryDeviceState.req_to_verify_expected_tokens[rp, position + kv_token_id_vs_position_offset]``;
@@ -212,8 +213,9 @@ class VerifyPlan:
             token, or padding beyond the per-req length) get the ``-1`` sentinel. The verify kernel
             compares against the stored canary token and skips when this is ``-1``.
         verify_expected_positions: Expected sequence position per entry, shape [verify_capacity], int64.
-        verify_prev_slot_indices: Chain predecessor slot per entry, shape [verify_capacity], int64. -1 = chain
-            head (anchor on CANARY_CHAIN_ANCHOR). Explicit (not derived from verify_slot_indices[i-1])
+        verify_prev_slot_indices: Chain predecessor row per entry, shape [verify_capacity], int64. -1 = chain
+            head (anchor on CANARY_CHAIN_ANCHOR); 0 = a predecessor that resolves to none, whose chain link
+            is not checked (the evicted row before a window, or a required row its own entry reports). Explicit (not derived from verify_slot_indices[i-1])
             because chain heads, SWA window starts, cross-req boundaries, and radix-orphan extras break the
             "predecessor == previous array entry" assumption.
         verify_num_valid: Active entry count, shape [1], int32. Clamped by the plan kernel to
