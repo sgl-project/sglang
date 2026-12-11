@@ -88,7 +88,11 @@ def _call_server_info_with(
 
     tokenizer_manager = _stub_tokenizer_manager(server_args, _fake_internal_state)
     if scheduler_info is None:
-        scheduler_info = {"max_req_len": 1030, "max_req_input_len": 1024}
+        scheduler_info = {
+            "max_req_len": 1030,
+            "max_req_input_len": 1024,
+            "mm_encoder_data_parallel": False,
+        }
     stub_state = SimpleNamespace(
         tokenizer_manager=tokenizer_manager,
         scheduler_info=scheduler_info,
@@ -140,6 +144,7 @@ class TestServerInfoTransportParity(CustomTestCase):
             max_total_num_tokens=2048,
             max_req_len=1030,
             max_req_input_len=1024,
+            tp_worker=SimpleNamespace(mm_encoder_is_data_parallel=lambda: False),
         )
         info = rust_config._launch_server_info(scheduler)
         for secret in ("sk-api", 'admin"', "old-admin"):
@@ -187,6 +192,9 @@ class TestServerInfoTransportParity(CustomTestCase):
                     max_total_num_tokens=2048,
                     max_req_len=1030,
                     max_req_input_len=1024,
+                    tp_worker=SimpleNamespace(
+                        mm_encoder_is_data_parallel=lambda: False
+                    ),
                 )
                 rust_launch = json.loads(rust_config._launch_server_info(scheduler))
                 self.assertEqual(rust_launch.pop("status"), "ready")

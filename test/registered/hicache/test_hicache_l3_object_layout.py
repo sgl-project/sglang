@@ -99,6 +99,7 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         scheduler.max_total_num_tokens = 8192
         scheduler.max_req_len = 4102
         scheduler.max_req_input_len = 4096
+        scheduler.tp_worker = SimpleNamespace(mm_encoder_is_data_parallel=lambda: False)
         scheduler.startup_time = None
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.cache_controller = SimpleNamespace(

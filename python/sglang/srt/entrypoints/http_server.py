@@ -2536,12 +2536,12 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
 
 
 def _vlm_warmup_generate_request(
-    model_info: dict, max_new_tokens: int
+    model_info: dict, max_new_tokens: int, image_count: int
 ) -> Dict[str, Any]:
     """The VLM startup warmup as a ``/generate`` request: its images, and the
     prompt the chat path renders for a user message with those images and
     "Describe the image.". A P/D prefill server adds its fake bootstrap."""
-    image_urls = _vlm_warmup_image_urls(model_info)
+    image_urls = _vlm_warmup_image_urls(model_info, image_count)
     tokenizer_manager = _global_state.tokenizer_manager
     serving_chat = tokenizer_manager.serving_chat_class(
         tokenizer_manager, _global_state.template_manager
@@ -2574,22 +2574,28 @@ def _vlm_warmup_generate_request(
     }
 
 
-def _vlm_warmup_image_urls(model_info: dict) -> List[str]:
+def _vlm_warmup_image_count() -> int:
     """One warmup image, or one per rank of a data-parallel vision encoder.
 
     That encoder spreads a request's images over its attention-TP ranks, so a
     single image would leave every rank but one to set up its vision tower on
-    a live request.
+    a live request. Ranks past the images one prefill chunk holds still do.
     """
-    image_base64 = _get_vlm_warmup_image_base64(model_info)
-    count = get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
+    if not _global_state.scheduler_info["mm_encoder_data_parallel"]:
+        return 1
+    count = get_parallel().attn_tp_size
     image_limit = (get_mm().limit_mm_data_per_request or {}).get("image")
     if image_limit is not None:
         count = max(1, min(count, image_limit))
+    return count
+
+
+def _vlm_warmup_image_urls(model_info: dict, image_count: int) -> List[str]:
+    image_base64 = _get_vlm_warmup_image_base64(model_info)
     with Image.open(io.BytesIO(base64.b64decode(image_base64))) as image:
         size = image.size
     images = [image_base64]
-    for index in range(1, count):
+    for index in range(1, image_count):
         # Distinct pixels: identical images would be encoded once, on one rank.
         buffer = io.BytesIO()
         Image.new("RGB", size, color=(index * 61 % 256, 128, 255 - index)).save(
@@ -2597,6 +2603,17 @@ def _vlm_warmup_image_urls(model_info: dict) -> List[str]:
         )
         images.append(base64.b64encode(buffer.getvalue()).decode())
     return [f"data:image/png;base64,{image}" for image in images]
+
+
+def _narrows_rejected_vlm_warmup(
+    vlm_warmup: Dict[str, Any], status_codes: List[int]
+) -> bool:
+    """Whether to retry a rejected VLM warmup with the one-image request: one
+    image per encoder rank can exceed the context or a model's multi-image modes
+    where a single image fits."""
+    return len(vlm_warmup["image_data"]) > 1 and HTTPStatus.BAD_REQUEST in (
+        status_codes
+    )
 
 
 def _is_vlm_warmup_model(model_info: dict) -> bool:
@@ -2748,7 +2765,9 @@ def _execute_server_warmup(server_args: ServerArgs):
         and get_disagg().disaggregation_mode != "decode"
     ):
         try:
-            vlm_warmup = _vlm_warmup_generate_request(model_info, max_new_tokens)
+            vlm_warmup = _vlm_warmup_generate_request(
+                model_info, max_new_tokens, _vlm_warmup_image_count()
+            )
         except Exception:
             # A warmup prompt the chat template cannot render fails the
             # startup, P/D included: the server is misconfigured.
@@ -2815,28 +2834,56 @@ def _execute_server_warmup(server_args: ServerArgs):
     warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     try:
         if get_disagg().disaggregation_mode == "null":
-            for res in _post_warmup_to_dp_ranks(
+            post_warmup = partial(
+                _post_warmup_to_dp_ranks,
                 url=url + request_name,
-                json_data=json_data,
                 dp_ranks=warmup_dp_ranks,
                 headers=headers,
                 timeout=warmup_timeout if warmup_timeout > 0 else 600,
                 verify=ssl_verify,
+            )
+            responses = post_warmup(json_data=json_data)
+            if json_data is vlm_warmup and _narrows_rejected_vlm_warmup(
+                vlm_warmup, [res.status_code for res in responses]
             ):
+                logger.warning(
+                    "VLM warmup with one image per encoder rank was rejected, "
+                    "warming up with one image: %s",
+                    next(res.text for res in responses if res.status_code != 200),
+                )
+                responses = post_warmup(
+                    json_data=_vlm_warmup_generate_request(
+                        model_info, max_new_tokens, image_count=1
+                    )
+                )
+            for res in responses:
                 assert res.status_code == 200, f"{res.text}"
             _mark_server_up(server_args)
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")
-            status_codes = asyncio.run(
-                _send_disaggregation_warmup_requests(
-                    url=url,
-                    headers=headers,
-                    ssl_verify=ssl_verify,
-                    timeout=warmup_timeout if warmup_timeout > 0 else 1800,
-                    vlm_warmup=vlm_warmup,
-                )
+            send_warmup = partial(
+                _send_disaggregation_warmup_requests,
+                url=url,
+                headers=headers,
+                ssl_verify=ssl_verify,
+                timeout=warmup_timeout if warmup_timeout > 0 else 1800,
             )
+            status_codes = asyncio.run(send_warmup(vlm_warmup=vlm_warmup))
+            if vlm_warmup is not None and _narrows_rejected_vlm_warmup(
+                vlm_warmup, status_codes
+            ):
+                logger.warning(
+                    "VLM warmup with one image per encoder rank was rejected, "
+                    "warming up with one image."
+                )
+                status_codes = asyncio.run(
+                    send_warmup(
+                        vlm_warmup=_vlm_warmup_generate_request(
+                            model_info, max_new_tokens, image_count=1
+                        )
+                    )
+                )
             failed_status_codes = [code for code in status_codes if code != 200]
             if not failed_status_codes:
                 logger.info(

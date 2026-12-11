@@ -2332,6 +2332,7 @@ class Scheduler(
             "max_total_num_tokens": self.max_total_num_tokens,
             "max_req_len": self.max_req_len,
             "max_req_input_len": self.max_req_input_len,
+            "mm_encoder_data_parallel": self.tp_worker.mm_encoder_is_data_parallel(),
             "startup_time": self.startup_time,
         }
 

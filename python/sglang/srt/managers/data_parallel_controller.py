@@ -892,6 +892,7 @@ class DataParallelController:
             self.max_total_num_tokens = infos[0]["max_total_num_tokens"]
             self.max_req_len = infos[0]["max_req_len"]
             self.max_req_input_len = infos[0]["max_req_input_len"]
+            self.mm_encoder_data_parallel = infos[0]["mm_encoder_data_parallel"]
             self.startup_time = aggregate_scheduler_startup_times(
                 info.get("startup_time") for info in self._scheduler_init_infos
             )
@@ -903,6 +904,7 @@ class DataParallelController:
                 "max_total_num_tokens": self.max_total_num_tokens,
                 "max_req_len": self.max_req_len,
                 "max_req_input_len": self.max_req_input_len,
+                "mm_encoder_data_parallel": self.mm_encoder_data_parallel,
                 "startup_time": self.startup_time,
             }
             layout = merge_l3_layouts(
