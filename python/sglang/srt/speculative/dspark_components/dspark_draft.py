@@ -509,6 +509,10 @@ class DraftBlockProposer:
     def noise(self) -> DraftNoise:
         return self._noise
 
+    @property
+    def base_logits_layout(self):
+        return self._base_logits_layout
+
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
 
@@ -729,6 +733,14 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
+        if getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "model_is_mrope",
+            False,
+        ):
+            draft_forward_batch.compute_spec_mrope_positions(
+                self.draft_model_runner, batch, seq_positions=draft_positions
+            )
         verify_window.iteration_ids.bind(
             draft_forward_batch,
             self.draft_model_runner.runner_ids,
@@ -794,6 +806,9 @@ class DraftBlockProposer:
         forward_batch.is_extend_in_batch = batch.is_extend_in_batch
         forward_batch.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        forward_batch.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()
