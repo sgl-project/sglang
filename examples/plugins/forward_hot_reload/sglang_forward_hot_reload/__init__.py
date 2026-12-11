@@ -15,9 +15,12 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 ENABLE_ENV = "SGLANG_FORWARD_HOT_RELOAD"
+BUSY_REFUSAL = "the engine is serving requests"
+BUSY_WAIT_S = 10.0
 # Namespace our control RPCs to avoid collisions with built-in weight-update RPCs.
 RPC_METHOD_TO_HANDLER = {
     "plugin_forward_hot_reload": "hot_reload_forward",
@@ -88,10 +91,23 @@ def _call(engine, method: str, **kwargs) -> dict:
     The rank-local result file is necessary because Engine.collective_rpc()
     returns only success/failure, not the inner handler's result payload.
     TP ranks must see the same status directory (tested on a single node).
+
+    A refusal while serving, from a preflight that changes nothing, is retried
+    for up to BUSY_WAIT_S: a request that has just returned counts as running.
     """
-    with tempfile.TemporaryDirectory(prefix="sglang-forward-hot-reload-") as status:
-        engine.collective_rpc(method, status_dir=status, **kwargs)
-        return json.loads((Path(status) / "rank-0.json").read_text())
+    deadline = time.monotonic() + BUSY_WAIT_S
+    delay = 0.05
+    while True:
+        with tempfile.TemporaryDirectory(prefix="sglang-forward-hot-reload-") as status:
+            try:
+                engine.collective_rpc(method, status_dir=status, **kwargs)
+            except RuntimeError as exc:
+                if BUSY_REFUSAL not in str(exc) or time.monotonic() + delay > deadline:
+                    raise
+            else:
+                return json.loads((Path(status) / "rank-0.json").read_text())
+        time.sleep(delay)
+        delay = min(2 * delay, 1.0)
 
 
 def hot_reload_forward(

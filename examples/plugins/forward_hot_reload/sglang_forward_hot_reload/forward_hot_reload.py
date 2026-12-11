@@ -58,7 +58,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from . import custom_allreduce
+from . import BUSY_REFUSAL, custom_allreduce
 from .prefill_recapture import (
     recapture_prefill_and_decode,
     validate_prefill_backend,
@@ -414,7 +414,7 @@ def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
     if slot.broken:
         raise RuntimeError("an earlier swap left this engine without a known forward")
     if not scheduler.is_fully_idle():
-        raise RuntimeError("the engine is serving requests")
+        raise RuntimeError(BUSY_REFUSAL)
     return slot.active
 
 
