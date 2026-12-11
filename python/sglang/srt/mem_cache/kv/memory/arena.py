@@ -225,6 +225,11 @@ class KVArena:
         neither the allocator nor any capacity counts it."""
         return self._num_entries[name]
 
+    @property
+    def sink_bytes(self) -> int:
+        """The leading bytes every band keeps as its sink."""
+        return self._sink
+
     def first_entry(self, name: str) -> int:
         """The band's first entry past the sink."""
         return self._first_entry[name]
