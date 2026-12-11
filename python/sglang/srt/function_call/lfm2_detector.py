@@ -739,8 +739,15 @@ class Lfm2Detector(BaseFormatDetector):
         content = content.strip()
 
         # First, try JSON format (faster check)
-        if content.startswith("[{") or content.startswith("{"):
-            calls, error = self._parse_json_content(content, tools)
+        has_compact_json_prefix = content.startswith(("[{", "{"))
+        if has_compact_json_prefix or re.match(r"\[[ \t\n\r]+\{", content):
+            try:
+                calls, error = self._parse_json_content(content, tools)
+            except (AttributeError, RecursionError, TypeError, ValueError):
+                # Keep the old fallback for arrays with whitespace after "[".
+                if has_compact_json_prefix:
+                    raise
+                calls, error = [], ""
             if calls:
                 return calls
             # If JSON parsing failed but it looked like JSON, log the error
