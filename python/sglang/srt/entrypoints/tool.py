@@ -4,12 +4,8 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
 import orjson
-
-from sglang.srt.entrypoints.search.exa_client import (
-    ExaClient,
-    ExaSearchConfig,
-)
-from sglang.srt.environ import envs
+from sglang.srt.entrypoints.search.backend import create_web_search_backend
+from sglang.srt.entrypoints.search.base import SearchClient
 from sglang.srt.utils import print_info_once, print_warning_once
 
 if TYPE_CHECKING:
@@ -26,20 +22,18 @@ class Tool(ABC):
 
 
 class HarmonyBrowserTool(Tool):
-    def __init__(self, client: ExaClient | None = None):
-        self.enabled = True
-        if client is not None:
-            self.exa_client = client
-            print_info_once("Browser tool initialized")
+    def __init__(self, client: SearchClient | None = None):
+        if client is None:
+            client = create_web_search_backend()
+        self.enabled = client is not None
+        if client is None:
+            print_warning_once(
+                "Native web search is disabled (SGLANG_WEB_SEARCH_PROVIDER=none), "
+                "browsing is disabled"
+            )
             return
 
-        api_key = envs.EXA_API_KEY.get()
-        if not api_key:
-            self.enabled = False
-            print_warning_once("EXA_API_KEY is not set, browsing is disabled")
-            return
-
-        self.exa_client = ExaClient(api_key, config=ExaSearchConfig.from_env())
+        self.client = client
         print_info_once("Browser tool initialized")
 
     async def get_result(self, context: "ConversationContext") -> Any:
@@ -68,12 +62,12 @@ class HarmonyBrowserTool(Tool):
             query = args.get("query")
             if not query:
                 raise ValueError("browser.search requires a query")
-            data = await self.exa_client.search(query)
+            data = await self.client.search(query)
             return self._format_search_results(context, query, data)
 
         if recipient == "browser.open":
             url = self._resolve_url(context, args)
-            data = await self.exa_client.contents([url])
+            data = await self.client.contents([url])
             return self._format_page_contents(context, url, data)
 
         if recipient == "browser.find":
@@ -85,10 +79,10 @@ class HarmonyBrowserTool(Tool):
         raise ValueError(f"Unknown browser action: {recipient}")
 
     def _browser_state(self, context: "ConversationContext") -> dict[str, Any]:
-        state = getattr(context, "_sglang_exa_browser_state", None)
+        state = getattr(context, "_sglang_browser_state", None)
         if state is None:
             state = {"pages": {}, "page_text": {}}
-            setattr(context, "_sglang_exa_browser_state", state)
+            setattr(context, "_sglang_browser_state", state)
         return state
 
     def _format_search_results(
@@ -101,7 +95,7 @@ class HarmonyBrowserTool(Tool):
         results = data.get("results") or []
         request_id = data.get("requestId")
         if request_id:
-            logger.debug("Exa search request id: %s", request_id)
+            logger.debug("Web search request id: %s", request_id)
         lines = [f"Search results for: {query}"]
         lines.append("Use browser.open with the cursor number to inspect a result.")
 
@@ -159,14 +153,14 @@ class HarmonyBrowserTool(Tool):
             text = state["page_text"].get(cursor)
             if text is None:
                 url = self._resolve_url(context, args)
-                data = await self.exa_client.contents([url])
+                data = await self.client.contents([url])
                 self._format_page_contents(context, url, data)
                 text = state["page_text"].get(cursor, "")
             return self._format_matches(pattern, text)
 
         if args.get("url"):
             url = self._resolve_url(context, args)
-            data = await self.exa_client.contents([url])
+            data = await self.client.contents([url])
             results = data.get("results") or []
             if not results:
                 return f"No page contents returned for {url}."
