@@ -2,7 +2,7 @@
 
 import unittest
 
-from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
+from sglang.benchmark.server_batch import BenchArgs as OneBatchBenchArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.perf_bench_kit import at_least, check_perf

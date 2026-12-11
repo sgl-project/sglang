@@ -1,6 +1,6 @@
 import unittest
 
-from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
+from sglang.benchmark.server_batch import BenchArgs as OneBatchBenchArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,

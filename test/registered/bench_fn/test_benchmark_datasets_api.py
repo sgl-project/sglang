@@ -50,7 +50,7 @@ from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
 from sglang.benchmark.datasets.openai_dataset import sample_openai_requests
 from sglang.benchmark.datasets.random import sample_random_requests
 from sglang.benchmark.datasets.sharegpt import sample_sharegpt_requests
-from sglang.benchmark.serving import (
+from sglang.benchmark.server_traffic import (
     _BACKEND_API_PATHS,
     _EMBEDDING_BACKENDS,
     ASYNC_REQUEST_FUNCS,
@@ -93,7 +93,7 @@ _BENCH_SERVING_CLI_CASES = {
 def _bench_serving_cli_results():
     def run(args):
         return subprocess.run(
-            [sys.executable, "-m", "sglang.benchmark.serving", *args],
+            [sys.executable, "-m", "sglang.benchmark.server_traffic", *args],
             capture_output=True,
             text=True,
             timeout=180,
@@ -159,8 +159,8 @@ class TestBenchmarkCacheFlush(CustomTestCase):
     def test_cache_flush_uses_the_backend_specific_request(self):
         """SGLang forwards its timeout without changing other backend requests."""
         with (
-            patch("sglang.benchmark.serving.get_auth_headers", return_value={}),
-            patch("sglang.benchmark.serving.requests.post") as post,
+            patch("sglang.benchmark.server_traffic.get_auth_headers", return_value={}),
+            patch("sglang.benchmark.server_traffic.requests.post") as post,
         ):
             post.return_value = MagicMock()
 
@@ -1590,7 +1590,7 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
         return SimpleNamespace(dataset_name=dataset_name)
 
     def test_random_dataset_omits_gsp_and_sharegpt(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         result = _dataset_specific_args(self._args("random"))
         self.assertEqual(
@@ -1603,13 +1603,13 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
         )
 
     def test_mmmu_dataset_reports_only_output_len(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         result = _dataset_specific_args(self._args("mmmu"))
         self.assertEqual(result, {"random_output_len": 1024})
 
     def test_gsp_dataset_omits_random_and_sharegpt(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         result = _dataset_specific_args(self._args("generated-shared-prefix"))
         self.assertNotIn("random_input_len", result)
@@ -1620,7 +1620,7 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
         self.assertIsNone(result["gsp_zipf_alpha"])
 
     def test_sharegpt_like_datasets_report_only_sharegpt_output_len(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         for dataset_name in (
             "agentic-trace",
@@ -1634,7 +1634,7 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
             self.assertEqual(result, {"sharegpt_output_len": None}, dataset_name)
 
     def test_agentic_trace_reports_sharegpt_output_len_override(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         args = self._args("agentic-trace")
         args.sharegpt_output_len = 64
@@ -1648,7 +1648,7 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
         self.assertEqual(unlisted, {"mooncake", "speed-bench"})
 
     def test_other_dataset_returns_empty(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         for dataset_name in ("mooncake", "speed-bench"):
             self.assertEqual(
@@ -1656,7 +1656,7 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
             )
 
     def test_manual_random_namespace_missing_fields_returns_none(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         result = _dataset_specific_args(self._partial_args("random"))
         self.assertEqual(
@@ -1669,13 +1669,13 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
         )
 
     def test_manual_mmmu_namespace_missing_fields_returns_none(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         result = _dataset_specific_args(self._partial_args("mmmu"))
         self.assertEqual(result, {"random_output_len": None})
 
     def test_manual_gsp_namespace_missing_fields_returns_none(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         result = _dataset_specific_args(self._partial_args("generated-shared-prefix"))
         self.assertEqual(
@@ -1693,7 +1693,7 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
         )
 
     def test_manual_sharegpt_like_namespace_missing_fields_returns_none(self):
-        from sglang.benchmark.serving import _dataset_specific_args
+        from sglang.benchmark.server_traffic import _dataset_specific_args
 
         for dataset_name in (
             "agentic-trace",

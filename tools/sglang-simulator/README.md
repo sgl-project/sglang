@@ -321,8 +321,8 @@ process/HTTP path, see
 | `BLOCKING` | Sleeps for predicted forward and visible L2-to-L1 load latency. |
 
 In `BLOCKING`, point your usual serving client at the simulator. For example,
-run `python -m sglang.benchmark.serving` with the same arguments used for a real
-server. The client measures TTFT, inter-token latency, throughput and end-to-end
+run `python -m sglang.benchmark.server_traffic` (`sglang.benchmark.serving` in releases
+before the rename) with the same arguments used for a real server. The client measures TTFT, inter-token latency, throughput and end-to-end
 duration. The simulator keeps no request or iteration history. Profiling, an
 admin key and a shared output directory are unnecessary for these measurements.
 

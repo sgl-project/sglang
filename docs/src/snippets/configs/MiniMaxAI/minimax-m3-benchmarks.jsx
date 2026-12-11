@@ -5,7 +5,7 @@
 // lmsysorg/sglang:v0.5.23-cu130 with each cell's exact launch flags. The sparse step
 // runs on the built-in Triton path (the image does not bundle the MSA kernel).
 //
-// SPEED: sglang.benchmark.serving --dataset-name random --flush-cache (default
+// SPEED: sglang.benchmark.server_traffic --dataset-name random --flush-cache (default
 // --random-range-ratio), 1 warm-up run discarded, mean of 3 measured runs.
 // tokens_per_sec_per_gpu = total (input + output) tok/s / GPU count. TTFT/TPOT are
 // means. GB200 is a bare-match stub (inferred-supported, not benchmarked). AMD:

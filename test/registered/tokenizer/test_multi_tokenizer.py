@@ -2,7 +2,7 @@ import unittest
 
 import requests
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import MMLUMixin

@@ -338,7 +338,7 @@ You can benchmark the performance via the `bench_serving` script.
 Run the command in another terminal. An example command would be:
 
 ```bash Run Benchmark
-python -m sglang.benchmark.serving   \
+python -m sglang.benchmark.server_traffic   \
     --dataset-name random        \
     --random-input-len 1024      \
     --random-output-len 1024     \
@@ -350,7 +350,7 @@ python -m sglang.benchmark.serving   \
 Detailed parameter descriptions are available via the command:
 
 ```bash Benchmark Help
-python -m sglang.benchmark.serving -h
+python -m sglang.benchmark.server_traffic -h
 ```
 
 Additionally, requests can be formatted using

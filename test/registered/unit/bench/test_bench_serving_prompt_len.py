@@ -7,7 +7,7 @@ import unittest
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.benchmark.serving import (
+from sglang.benchmark.server_traffic import (
     RequestFuncInput,
     async_request_openai_chat_completions,
     set_global_args,

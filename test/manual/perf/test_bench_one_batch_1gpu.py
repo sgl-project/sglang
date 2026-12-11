@@ -4,8 +4,8 @@ import unittest
 
 import numpy as np
 
-from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
-from sglang.benchmark.one_batch_server import run_benchmark as run_one_batch_benchmark
+from sglang.benchmark.server_batch import BenchArgs as OneBatchBenchArgs
+from sglang.benchmark.server_batch import run_benchmark as run_one_batch_benchmark
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (

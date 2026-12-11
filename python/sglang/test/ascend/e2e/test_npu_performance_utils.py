@@ -420,7 +420,7 @@ def run_bench_serving(
         cmd_args = [
             PYTHON_FOR_TEST_TOOL,
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--host",
             host,
             "--port",
@@ -475,7 +475,7 @@ def run_bench_serving(
         cmd_args = [
             PYTHON_FOR_TEST_TOOL,
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--host",
             host,
             "--port",

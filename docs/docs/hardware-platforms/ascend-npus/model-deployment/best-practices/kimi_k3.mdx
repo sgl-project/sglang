@@ -135,7 +135,7 @@ done
 The measured run used AISBench with the `GSM8K` fixed-length dataset; the command below is the equivalent `bench_serving` `RANDOM` reproduction.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -280,7 +280,7 @@ The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.99`, `--dp 
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \

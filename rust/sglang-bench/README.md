@@ -1,6 +1,6 @@
 # sglang-bench
 
-The serving benchmark client, ported from `python/sglang/benchmark/serving.py`.
+The serving benchmark client, ported from `python/sglang/benchmark/server_traffic.py`.
 
 ## Why
 
@@ -46,7 +46,7 @@ python -m sglang.benchmark.rust_client \
   --max-concurrency 512
 
 # Or from the existing entry point, for a caller already on that command line.
-python -m sglang.benchmark.serving --rust-client \
+python -m sglang.benchmark.server_traffic --rust-client \
   --backend sglang --dataset-name random --num-prompts 20000
 ```
 

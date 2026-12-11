@@ -1,8 +1,10 @@
 """Early compatibility checks for the SGLang surfaces used by the simulator."""
 
+import importlib
 import inspect
 import os
 from importlib import metadata
+from importlib.util import find_spec
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
     "disable_decode_cuda_graph": True,
@@ -147,8 +149,16 @@ def validate_launch_runtime() -> None:
     )
 
 
+def serving_benchmark_module_name() -> str:
+    """The serving benchmark client: `server_traffic`, named `serving` in
+    releases before it was renamed."""
+    if find_spec("sglang.benchmark.server_traffic") is not None:
+        return "sglang.benchmark.server_traffic"
+    return "sglang.benchmark.serving"
+
+
 def validate_benchmark_runtime() -> None:
-    from sglang.benchmark import serving
+    server_traffic = importlib.import_module(serving_benchmark_module_name())
 
     missing = [
         name
@@ -159,7 +169,7 @@ def validate_benchmark_runtime() -> None:
             "get_request",
             "run_benchmark",
         )
-        if not hasattr(serving, name)
+        if not hasattr(server_traffic, name)
     ]
     if missing:
         raise SGLangCompatibilityError(

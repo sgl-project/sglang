@@ -35,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
 from sglang.lang.global_config import global_config
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -1544,7 +1544,7 @@ def run_bench_one_batch(model, other_args, env=None):
     command = [
         "python3",
         "-m",
-        "sglang.benchmark.one_batch",
+        "sglang.benchmark.model_batch",
         "--batch-size",
         "1",
         "--input",
@@ -1602,7 +1602,7 @@ def run_bench_one_batch_server(
     other_server_args,
     simulate_spec_acc_lens=None,
 ):
-    from sglang.benchmark.one_batch_server import run_benchmark
+    from sglang.benchmark.server_batch import run_benchmark
 
     if simulate_spec_acc_lens is not None:
         env = {**os.environ, "SIMULATE_ACC_LEN": str(simulate_spec_acc_lens)}
