@@ -978,6 +978,16 @@ class TokenizerManagerScoreMixin:
             items_are_token_ids = isinstance(items, list) and isinstance(items[0], list)
             query = [] if items_are_token_ids else ""
 
+        if self.tokenizer is None and (
+            isinstance(query, str)
+            or isinstance(items, str)
+            or any(isinstance(item, str) for item in items)
+        ):
+            raise ValueError(
+                "Scoring text requires a tokenizer. With --skip-tokenizer-init, "
+                "provide query and items as token IDs."
+            )
+
         has_embeds = (
             query_embed_overrides is not None
             or item_embed_overrides is not None

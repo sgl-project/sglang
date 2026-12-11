@@ -118,6 +118,26 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
             torch.testing.assert_close(torch.tensor(scores), expected)
         self.assertIsNone(result.token_logprobs)
 
+    async def test_scoring_with_no_tokenizer_requires_token_ids(self):
+        manager = ScoringManager(enable_mis=True)
+        manager.tokenizer = None
+        handler = OpenAIServingScore(manager)
+        text_request = ScoringRequest(query="q", items=["d"], label_token_ids=[3])
+
+        response = await handler._handle_non_streaming_request(
+            text_request, text_request, None
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("--skip-tokenizer-init", json.loads(response.body)["message"])
+        self.assertEqual(manager.requests, [])
+
+        token_request = ScoringRequest(query=[4], items=[[5]], label_token_ids=[3])
+        response = await handler._handle_non_streaming_request(
+            token_request, token_request, None
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(json.loads(response.body)["scores"]), 1)
+
     async def test_mis_text_items_do_not_add_special_tokens(self):
         manager = ScoringManager(enable_mis=True)
         manager.tokenizer = _make_word_tokenizer()
