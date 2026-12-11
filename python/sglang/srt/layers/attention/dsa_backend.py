@@ -6009,7 +6009,6 @@ class DeepseekSparseAttnMultiStepBackend:
     # The step backends alias one graph metadata object per batch size
     # (_decide_shared_step_metadata); stays False for subclasses that bypass __init__.
     _shares_step_metadata: bool = False
-    _refresh_step0_without_seed: bool = False
 
     def __init__(
         self,
