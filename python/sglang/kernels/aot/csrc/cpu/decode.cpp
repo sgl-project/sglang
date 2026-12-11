@@ -5,6 +5,46 @@
 
 namespace {
 
+struct DecodeSeqLens {
+  const void* data;
+  bool is_int64;
+
+  int64_t operator[](int64_t batch) const {
+    return is_int64 ? static_cast<const int64_t*>(data)[batch] : static_cast<const int32_t*>(data)[batch];
+  }
+};
+
+struct DecodeIndexMapping {
+  const int64_t* data;
+  int64_t size;
+  int64_t page_size;
+
+  int64_t operator()(int64_t token) const {
+    if (data == nullptr) {
+      return token;
+    }
+    if (token < 0) {
+      return page_size == 1 && token == -1 ? data[size - 1] : 0;
+    }
+    int64_t page = token / page_size;
+    TORCH_CHECK(page < size, "decode: KV id exceeds index mapping");
+    int64_t physical = data[page];
+    return physical < 0 && page_size > 1 ? 0 : physical * page_size + token % page_size;
+  }
+};
+
+template <typename index_t, int64_t BLOCK_N>
+const index_t*
+decode_block_indices(const index_t* row, int64_t count, DecodeIndexMapping mapping, index_t (&mapped)[BLOCK_N]) {
+  if (mapping.data == nullptr) {
+    return row;
+  }
+  for (int64_t n = 0; n < count; ++n) {
+    mapped[n] = mapping(row[n]);
+  }
+  return mapped;
+}
+
 // [NOTE] TODO list for this kernel:
 //   1. tune the value for BLOCK_N
 //   2. planning for {batches, num_heads, num_kv_splits}
@@ -1150,6 +1190,7 @@ void decode_set_kv_buffer(
     float k_buf_scale,
     float v_buf_scale,
     const int64_t* __restrict__ loc,
+    DecodeIndexMapping mapping,
     int64_t batches,
     int64_t num_heads_kv,
     int64_t head_size,
@@ -1168,7 +1209,7 @@ void decode_set_kv_buffer(
     data_index_init(begin, bs, batches, head_kv_id, num_heads_kv);
 
     for (int64_t i = begin; i < end; i++) {
-      int64_t loc_val = loc[bs];
+      int64_t loc_val = mapping(loc[bs]);
       packed_t* k_buffer_ptr = k_buffer + loc_val * k_strideN + head_kv_id * k_strideH;
       const scalar_t* new_key_ptr = key + bs * nk_strideN + head_kv_id * nk_strideH;
       if constexpr (std::is_same_v<packed_t, at::Float8_e4m3fn>) {
@@ -1266,7 +1307,7 @@ void decode_attention_kernel_impl(
     const float* __restrict__ v_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
-    const int64_t* __restrict__ seq_lens,
+    DecodeSeqLens seq_lens,
     const int64_t* __restrict__ encoder_lens,
     const scalar_t* __restrict__ sinks,
     int64_t batches,
@@ -1284,6 +1325,8 @@ void decode_attention_kernel_impl(
     float logit_cap,
     int64_t max_num_reqs,
     int64_t max_context_len,
+    int64_t req_row_stride,
+    DecodeIndexMapping mapping,
     int64_t max_total_num_tokens,
     int64_t sliding_window_size,
     bool is_cross_attn,
@@ -1305,6 +1348,7 @@ void decode_attention_kernel_impl(
 
     // s_prime and s_delta
     alignas(64) float s_i[BLOCK_N];
+    alignas(64) index_t mapped_indices[BLOCK_N];
     float* __restrict__ s_delta = s_i;
 
     for (int64_t i = begin; i < end; ++i) {
@@ -1316,11 +1360,11 @@ void decode_attention_kernel_impl(
       int64_t req_pool_id = req_pool_indices[bs];
       int64_t kv_offset = (has_encoder_lens && (!is_cross_attn)) ? encoder_lens[bs] : 0;
       if (sliding_window_size > 0 && seq_len_kv > sliding_window_size) {
-        kv_offset = seq_len_kv - sliding_window_size;
+        kv_offset += seq_len_kv - sliding_window_size;
         seq_len_kv = sliding_window_size;
       }
-      TORCH_CHECK(seq_len_kv <= max_context_len, "seq_len_kv out of scope!");
-      TORCH_CHECK(req_pool_id < max_num_reqs, "req_pool_id out of scope!");
+      TORCH_CHECK(seq_len_kv >= 0 && kv_offset + seq_len_kv <= max_context_len, "seq_len_kv out of scope!");
+      TORCH_CHECK(req_pool_id >= 0 && req_pool_id < max_num_reqs, "req_pool_id out of scope!");
 
       const int64_t SPLIT_SIZE = div_up(seq_len_kv, num_kv_splits);
       const int64_t kv_start = kv_id * SPLIT_SIZE;
@@ -1336,6 +1380,8 @@ void decode_attention_kernel_impl(
       // loop over K and V sequence with BLOCK_N
       for (int64_t n = kv_start; n < kv_end; n += BLOCK_N) {
         int64_t n_size = std::min(BLOCK_N, kv_end - n);
+        const index_t* indices = decode_block_indices(
+            req_to_token + req_pool_id * req_row_stride + n + kv_offset, n_size, mapping, mapped_indices);
 
         // calculate s_i <- scale * Q @ K
         index_gemm_kernel_nt<scalar_t, packed_t, index_t>(
@@ -1343,7 +1389,7 @@ void decode_attention_kernel_impl(
             /* B   */ k_buffer + head_id * k_strideH,
             /* B_scale */ k_scale,
             /* C   */ s_i,
-            /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
+            /* ind */ indices,
             /* scl */ sm_scale,
             /* M   */ 1,
             /* N   */ n_size,
@@ -1384,7 +1430,7 @@ void decode_attention_kernel_impl(
             /* B   */ v_buffer + head_id * v_strideH,
             /* B_scale */ v_scale,
             /* C   */ v_prime,
-            /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
+            /* ind */ indices,
             /* scl */ &m_delta,
             /* M   */ 1,
             /* N   */ head_size_v,
@@ -1425,7 +1471,7 @@ void decode_attention_mla_kernel_impl(
     const float* __restrict__ v_buf_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
-    const int64_t* __restrict__ seq_lens,
+    DecodeSeqLens seq_lens,
     scalar_t* __restrict__ buffer,
     const scalar_t* __restrict__ sinks,
     int64_t batches,
@@ -1626,7 +1672,7 @@ void decode_attention_grouped_kernel_impl(
     const float* __restrict__ v_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
-    const int64_t* __restrict__ seq_lens,
+    DecodeSeqLens seq_lens,
     const int64_t* __restrict__ encoder_lens,
     const scalar_t* __restrict__ sinks,
     int64_t batches,
@@ -1645,6 +1691,8 @@ void decode_attention_grouped_kernel_impl(
     float logit_cap,
     int64_t max_num_reqs,
     int64_t max_context_len,
+    int64_t req_row_stride,
+    DecodeIndexMapping mapping,
     int64_t max_total_num_tokens,
     int64_t sliding_window_size,
     bool is_cross_attn,
@@ -1676,6 +1724,7 @@ void decode_attention_grouped_kernel_impl(
     data_index_init(begin, bs, batches, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, num_kv_splits);
 
     alignas(64) float s_i[BLOCK_H * BLOCK_N];
+    alignas(64) index_t mapped_indices[BLOCK_N];
     float* __restrict__ s_delta = s_i;
 
     alignas(64) float s_prime[BLOCK_H];
@@ -1693,10 +1742,10 @@ void decode_attention_grouped_kernel_impl(
       int64_t seq_len_kv = is_cross_attn ? encoder_lens[bs] : seq_lens[bs];
       int64_t req_pool_id = req_pool_indices[bs];
       int64_t kv_offset = (has_encoder_lens && (!is_cross_attn)) ? encoder_lens[bs] : 0;
-      TORCH_CHECK(seq_len_kv <= max_context_len, "seq_len_kv out of scope!");
-      TORCH_CHECK(req_pool_id < max_num_reqs, "req_pool_id out of scope!");
+      TORCH_CHECK(seq_len_kv >= 0 && kv_offset + seq_len_kv <= max_context_len, "seq_len_kv out of scope!");
+      TORCH_CHECK(req_pool_id >= 0 && req_pool_id < max_num_reqs, "req_pool_id out of scope!");
       if (sliding_window_size > 0 && seq_len_kv > sliding_window_size) {
-        kv_offset = seq_len_kv - sliding_window_size;
+        kv_offset += seq_len_kv - sliding_window_size;
         seq_len_kv = sliding_window_size;
       }
       const int64_t SPLIT_SIZE = div_up(seq_len_kv, num_kv_splits);
@@ -1715,6 +1764,8 @@ void decode_attention_grouped_kernel_impl(
       // loop over K and V sequence with BLOCK_N
       for (int64_t n = kv_start; n < kv_end; n += BLOCK_N) {
         int64_t n_size = std::min(BLOCK_N, kv_end - n);
+        const index_t* indices = decode_block_indices(
+            req_to_token + req_pool_id * req_row_stride + n + kv_offset, n_size, mapping, mapped_indices);
 
         // calculate Q @ K
         index_gemm_kernel_nt<scalar_t, packed_t, index_t>(
@@ -1722,7 +1773,7 @@ void decode_attention_grouped_kernel_impl(
             /* B   */ k_buffer + head_kv_id * k_strideH,
             /* B_scale */ k_scale,
             /* C   */ s_i,
-            /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
+            /* ind */ indices,
             /* scl */ sm_scale,
             /* M   */ h_size,
             /* N   */ n_size,
@@ -1767,7 +1818,7 @@ void decode_attention_grouped_kernel_impl(
             /* B   */ v_buffer + head_kv_id * v_strideH,
             /* B_scale */ v_scale,
             /* C   */ v_prime,
-            /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
+            /* ind */ indices,
             /* scl */ m_delta,
             /* M   */ h_size,
             /* N   */ head_size_v,
@@ -1810,7 +1861,7 @@ void decode_attention_grouped_kernel_impl(
 // attn_logits:      [num_seqs, num_heads, num_kv_splits, head_size_v + 1]
 // req_to_token:     [max_num_reqs, max_context_len] int32 or int64
 // req_pool_indices: [num_seqs] int64
-// seq_lens:         [num_seqs] int64
+// seq_lens:         [num_seqs] int32 or int64
 // encoder_lens:     [num_seqs] int64 or None
 // sinks:            [num_heads] or None
 void decode_attention_cpu(
@@ -1832,7 +1883,9 @@ void decode_attention_cpu(
     bool is_cross_attn,
     int64_t sliding_window_size,
     std::optional<at::Tensor> encoder_lens,
-    std::optional<at::Tensor> sinks) {
+    std::optional<at::Tensor> sinks,
+    std::optional<at::Tensor> kv_index_mapping,
+    int64_t kv_mapping_page_size) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(k_buffer);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(v_buffer);
@@ -1840,6 +1893,21 @@ void decode_attention_cpu(
   CHECK_DIM(3, k_buffer);
   CHECK_DIM(3, v_buffer);
   CHECK_DIM(1, loc);
+  CHECK_DIM(2, req_to_token);
+  CHECK_CONTIGUOUS(req_pool_indices);
+  CHECK_CONTIGUOUS(seq_lens);
+  TORCH_CHECK(req_to_token.stride(1) == 1, "decode: request table columns must be contiguous");
+
+  DecodeIndexMapping mapping{nullptr, 0, kv_mapping_page_size};
+  if (kv_index_mapping.has_value()) {
+    const auto& table = kv_index_mapping.value();
+    CHECK_DIM(1, table);
+    CHECK_CONTIGUOUS(table);
+    TORCH_CHECK(table.device().is_cpu() && table.scalar_type() == at::kLong, "decode: mapping must be CPU int64");
+    TORCH_CHECK(table.numel() > 0 && kv_mapping_page_size > 0, "decode: invalid index mapping size");
+    mapping.data = table.data_ptr<int64_t>();
+    mapping.size = table.numel();
+  }
 
   int64_t num_seqs = seq_lens.size(0);
   int64_t max_num_reqs = req_to_token.size(0);
@@ -1874,7 +1942,11 @@ void decode_attention_cpu(
       index_dtype == at::kInt || index_dtype == at::kLong,
       "decode: expect req_to_token to be int32 or int64, got ",
       index_dtype);
-  TORCH_CHECK(seq_lens.scalar_type() == at::kLong, "decode: expect req_lens to be int64, got ", seq_lens.scalar_type());
+  TORCH_CHECK(
+      seq_lens.scalar_type() == at::kInt || seq_lens.scalar_type() == at::kLong,
+      "decode: expect seq_lens to be int32 or int64, got ",
+      seq_lens.scalar_type());
+  DecodeSeqLens lengths{seq_lens.data_ptr(), seq_lens.scalar_type() == at::kLong};
   TORCH_CHECK(
       req_pool_indices.scalar_type() == at::kLong,
       "decode: expect req_pool_indices to be int64, got ",
@@ -1884,6 +1956,8 @@ void decode_attention_cpu(
   void* k_buffer_data = k_buffer.data_ptr();
   void* v_buffer_data = v_buffer.data_ptr();
   const bool is_mla = (k_buffer_data == v_buffer_data) && (num_heads_kv == 1) && (head_size == head_size_v + 64);
+  TORCH_CHECK(!is_mla || mapping.data == nullptr, "decode: index mapping is not supported for MLA");
+  TORCH_CHECK(!is_mla || req_to_token.is_contiguous(), "decode: MLA requires a contiguous request table");
 
   auto kv_dtype = k_buffer.scalar_type();
   if (kv_dtype == at::ScalarType::Float8_e4m3fn) {
@@ -1940,6 +2014,7 @@ void decode_attention_cpu(
               k_buf_scale_float,
               v_buf_scale_float,
               loc.data_ptr<int64_t>(),
+              mapping,
               num_seqs,
               num_heads_kv,
               head_size,
@@ -1967,8 +2042,8 @@ void decode_attention_cpu(
               v_buf_scale_ptr,
               req_to_token.data_ptr<index_t>(),
               req_pool_indices.data_ptr<int64_t>(),
-              seq_lens.data_ptr<int64_t>(),
-              encoder_lens_t.data_ptr<int64_t>(),
+              lengths,
+              has_encoder_lens ? encoder_lens_t.data_ptr<int64_t>() : nullptr,
               sinks_tensor.data_ptr<scalar_t>(),
               num_seqs,
               num_heads,
@@ -1985,6 +2060,8 @@ void decode_attention_cpu(
               logit_cap,
               max_num_reqs,
               max_context_len,
+              req_to_token.stride(0),
+              mapping,
               max_total_num_tokens,
               sliding_window_size,
               is_cross_attn,
@@ -2004,7 +2081,7 @@ void decode_attention_cpu(
               v_buf_scale_ptr,
               req_to_token.data_ptr<index_t>(),
               req_pool_indices.data_ptr<int64_t>(),
-              seq_lens.data_ptr<int64_t>(),
+              lengths,
               buffer.data_ptr<scalar_t>(),
               sinks_tensor.data_ptr<scalar_t>(),
               num_seqs,
@@ -2037,8 +2114,8 @@ void decode_attention_cpu(
               v_buf_scale_ptr,
               req_to_token.data_ptr<index_t>(),
               req_pool_indices.data_ptr<int64_t>(),
-              seq_lens.data_ptr<int64_t>(),
-              encoder_lens_t.data_ptr<int64_t>(),
+              lengths,
+              has_encoder_lens ? encoder_lens_t.data_ptr<int64_t>() : nullptr,
               sinks_tensor.data_ptr<scalar_t>(),
               num_seqs,
               num_heads,
@@ -2056,6 +2133,8 @@ void decode_attention_cpu(
               logit_cap,
               max_num_reqs,
               max_context_len,
+              req_to_token.stride(0),
+              mapping,
               max_total_num_tokens,
               sliding_window_size,
               is_cross_attn,
