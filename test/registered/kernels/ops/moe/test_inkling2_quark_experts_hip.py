@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
 from sglang.srt.models.inkling_common import inkling2_moe as moe
+from sglang.srt.models.inkling_common import inkling2_quark
 from sglang.srt.models.inkling_common.inkling2_quark import (
     Inkling2QuarkExperts,
 )
@@ -158,6 +159,16 @@ def ep_group(ep_size=1, ep_rank=0, all_reduce=None):
         yield
 
 
+@pytest.fixture(autouse=True)
+def _not_deterministic(monkeypatch):
+    """MXFP4 experts read --enable-deterministic-inference from the (unpublished) exec
+    config; the refusal itself is tested on CPU."""
+    deterministic = SimpleNamespace(enable_deterministic_inference=False)
+    monkeypatch.setattr(
+        inkling2_quark, "get_exec", lambda: SimpleNamespace(deterministic=deterministic)
+    )
+
+
 def build_experts(layout, num_experts, w13, w2):
     """The loaded Inkling2QuarkExperts of the current ep_group()."""
     experts = Inkling2QuarkExperts(CONFIG, num_experts, "", layout).to("cuda")
@@ -227,6 +238,22 @@ def test_uint4_forward_equals_the_torch_pipeline(uint4, tokens):
     assert torch.equal(routed.src2dst, torch.arange(tokens, device="cuda").int())
     assert torch.equal(routed.rows.to(torch.bfloat16), out)
     assert rel_l2(routed.rows, ref_sums) <= UINT4_TOL_SUMS
+
+
+def test_uint4_batch_invariant_mode_gives_one_row_the_same_bits_in_any_batch(
+    uint4, monkeypatch
+):
+    monkeypatch.setattr(experts_hip, "is_batch_invariant_mode_enabled", lambda: True)
+    # one config, no K split, whatever the row count
+    configs = {experts_hip.uint4_config(rows, 128) for rows in (8, 512, 8192, 10**6)}
+    assert len(configs) == 1 and configs.pop().split_k == 1
+    x, weights, ids = make_inputs(1024, E, 5, x_scale=0.25)
+    with ep_group():
+        experts = build_experts(UINT4, E, *uint4)
+        alone = experts(x[:1], weights[:1], ids[:1])
+        for tokens in (64, 1024):
+            batch = experts(x[:tokens], weights[:tokens], ids[:tokens])
+            assert torch.equal(batch[:1], alone), tokens
 
 
 @pytest.mark.parametrize("splits", (1, 3))
