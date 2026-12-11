@@ -43,7 +43,7 @@ def _fresh_digests():
     cache.clear_digest_cache()
 
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:
@@ -447,6 +447,28 @@ def test_build_lock_excludes_a_second_holder(tmp_path):
     assert contender_entered.is_set(), "never entered after the lock was released"
 
 
+def test_parallel_compile_queries_the_device_before_its_threads(monkeypatch):
+    """Builders probe the GPU, and concurrent first probes abort the process on ROCm,
+    so the calling thread must make the first device query before any builder runs."""
+    import threading
+
+    import torch
+
+    from sglang.kernels.jit.utils.compile.parallel import parallel_compile
+
+    queried_from = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: queried_from.append(threading.current_thread()),
+    )
+
+    seen = parallel_compile([lambda: list(queried_from)] * 2)
+    assert seen == [[threading.current_thread()]] * 2
+
+
 # --------------------------------------------------------------------------
 # ninja generation
 # --------------------------------------------------------------------------
@@ -463,7 +485,10 @@ def test_generated_ninja_keeps_depfiles_on_disk():
     assert "depfile = $out.d" in text
 
 
-def test_pure_cpp_module_does_not_link_the_gpu_runtime():
+@pytest.mark.parametrize("cudart_name", ["libcudart.so", "libcudart.so.13"])
+def test_pure_cpp_module_does_not_link_the_gpu_runtime(
+    tmp_path, monkeypatch, cudart_name
+):
     """A module with no `.cu` sources must not ask the linker for libcudart.
 
     `ngram_corpus` is five .cpp files and no device code, and it is built on
@@ -471,13 +496,22 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     `cannot find -lcudart`. tvm-ffi keyed the runtime flags off the presence of
     `.cu` sources for exactly this reason.
     """
+    # CUDA pip wheels may ship only the versioned soname, without libcudart.so.
+    (tmp_path / cudart_name).touch()
+    monkeypatch.setattr(toolchain, "cuda_lib_dir", lambda: str(tmp_path))
     cpu_only = _spec(cpp_files=("/tmp/a.cpp",), cpp_wrappers=(), header_only=False)
     ldflags = next(
         line
         for line in ninja.generate(cpu_only).splitlines()
         if line.startswith("ldflags = ")
     )
-    gpu_runtime_flags = {"-lcudart", "-lamdhip64", "-lhggcrt1", "-lhggc"}
+    gpu_runtime_flags = {
+        "-lcudart",
+        f"-l:{cudart_name}",
+        "-lamdhip64",
+        "-lhggcrt1",
+        "-lhggc",
+    }
     assert not gpu_runtime_flags.intersection(ldflags.split())
 
     with_device = _spec(cuda_files=("/tmp/a.cu",), cpp_wrappers=(), header_only=False)
@@ -491,7 +525,44 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     elif toolchain.is_hip_runtime():
         assert "-lamdhip64" in ldflags.split()
     else:
-        assert "-lcudart" in ldflags.split()
+        expected = "-lcudart" if cudart_name == "libcudart.so" else f"-l:{cudart_name}"
+        assert expected in ldflags.split()
+
+
+def test_hip_pure_cpp_module_needs_no_gpu_probe(monkeypatch):
+    """On HIP, a module hipcc never compiles (`ngram_corpus`) must still key and
+    generate its build when the GPU architecture cannot be detected."""
+
+    def probe_fails():
+        raise RuntimeError("Cannot detect the ROCm architecture")
+
+    for module in (arch, toolchain, cache):
+        monkeypatch.setattr(module, "is_hip_runtime", lambda: True)
+        monkeypatch.setattr(module, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(arch, "rocm_gcn_arch_name", probe_fails)
+    monkeypatch.setattr(toolchain, "gpu_arch_name", probe_fails)
+    monkeypatch.setattr(
+        toolchain, "device_compiler_path", lambda: "/opt/rocm/bin/hipcc"
+    )
+    # Undecorated, so the HIP answers stay out of the process-wide caches.
+    for name in ("_target_tag", "_environment_fingerprint"):
+        monkeypatch.setattr(cache, name, getattr(cache, name).__wrapped__)
+
+    spec = _spec(
+        cpp_files=("/tmp/a.cpp",),
+        cpp_wrappers=(),
+        header_only=False,
+        cuda_cflags=tuple(arch.get_default_target_flags(with_device=False)),
+    )
+    assert not spec.has_device_code
+    build_file = ninja.generate(spec)
+    assert "--offload-arch" not in build_file
+    scope = cache.build_key_dir(
+        module_name=spec.module_name,
+        build_key=cache.compute_build_key(spec, build_file=build_file),
+        with_device=False,
+    )
+    assert scope.parent.parent.name == "hip_host"
 
 
 def test_generated_ninja_is_deterministic():

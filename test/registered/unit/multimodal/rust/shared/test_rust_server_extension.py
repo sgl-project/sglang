@@ -6,12 +6,16 @@ import pickle
 import unittest
 from array import array
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -20,7 +24,7 @@ from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The Rust frontend decodes these headers and renders their `meta_info` keys
 # (rust/sglang-server/src/api_server/core/frame.rs); they must match Python.
@@ -139,8 +143,7 @@ def build_rust_frame_metadata_fixture() -> dict:
     `sglang:cached_tokens_total` increments by `cache_source` its metrics
     collector records for each request of the cache-tier batches.
     Regenerate the fixture with ``json.dump(build_rust_frame_metadata_fixture(),
-    f, indent=2)`` after changing either side."""
-    from sglang.srt.disaggregation.mode import DisaggregationMode
+    f, indent=2)`` under ``published_topology()`` after changing either side."""
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.scheduler_components.output_streamer import (
         SchedulerOutputStreamer,
@@ -274,7 +277,6 @@ def build_rust_frame_metadata_fixture() -> dict:
                 server_args=SimpleNamespace(enable_lmcache=False),
                 is_generation=True,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
-                disaggregation_mode=DisaggregationMode.NULL,
                 skip_tokenizer_init=False,
                 enable_hicache_storage=lambda: storage_attached,
             )
@@ -404,7 +406,6 @@ def build_rust_frame_metadata_fixture() -> dict:
                 ),
                 is_generation=True,
                 spec_algorithm=SpeculativeAlgorithm.EAGLE,
-                disaggregation_mode=DisaggregationMode.NULL,
                 skip_tokenizer_init=False,
                 enable_hicache_storage=lambda: False,
                 rust_server=rust_server,
@@ -713,10 +714,11 @@ def build_rust_customized_info_fixture() -> dict:
 
 
 @contextmanager
-def launch_context(server_cls, cores=(None, None)):
+def launch_context(server_cls, cores=(None, None), disagg=None):
     """Patch what `launch` reads so it runs as DP rank 1 of a two-rank node,
     with `cores` as the `(launch_cores, server_cores)` partition (unpinned by
-    default); yields the `_build_server_args` mock."""
+    default) and `disagg` as `get_disagg()` (no disaggregation by default);
+    yields the `_build_server_args` mock."""
     with (
         patch.object(
             server_module,
@@ -741,7 +743,7 @@ def launch_context(server_cls, cores=(None, None)):
         ),
         patch.object(server_cls, "_partition_cores", return_value=cores),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(server_cls, "_watch_startup_failure"),
+        patch.object(server_cls, "_watch_fatal_failure"),
         patch.object(
             server_module,
             "get_mm",
@@ -757,7 +759,7 @@ def launch_context(server_cls, cores=(None, None)):
         patch.object(
             server_module,
             "get_disagg",
-            return_value=SimpleNamespace(disaggregation_mode="null"),
+            return_value=disagg or SimpleNamespace(disaggregation_mode="null"),
         ),
         patch.object(server_module, "vlm_warmup_image_base64", return_value=None),
         patch.object(
@@ -1140,6 +1142,62 @@ class TestRustServerExtension(CustomTestCase):
         )
         scheduler.output_streamer.release_detokenize_state.assert_called_once_with(req)
 
+    def test_an_ext_goes_to_the_subclass_or_fails_the_request(self):
+        """An ``ext`` buffer is for an embedding package's ``_admit_ext``,
+        which gets its exact bytes, once the other buffers are attached, and
+        returns the request to admit; the base server fails the request rather
+        than serve it without one."""
+        import msgspec
+        import numpy as np
+
+        from sglang.srt.managers.io_struct import (
+            TokenizedGenerateReqInput,
+            msgpack_encode,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        header = msgpack_encode(
+            TokenizedGenerateReqInput(
+                rid="r1",
+                input_text="t",
+                input_ids=None,
+                input_embeds=None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(),
+                return_logprob=False,
+                logprob_start_len=0,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+            )
+        )
+        ext = msgspec.msgpack.encode({"k": False})
+        buffers = {
+            "input_ids": np.array([1, 2], dtype=np.int64),
+            "ext": np.frombuffer(ext, dtype=np.uint8),
+        }
+
+        class ReadsExt(RustServer):
+            def _admit_ext(self, obj, ext):
+                self.seen = (obj, ext)
+                return sentinel.admitted
+
+        reader = ReadsExt(Mock(), http_port=0)
+        self.assertIs(reader._admit(header, buffers), sentinel.admitted)
+        obj, seen = reader.seen
+        self.assertEqual(seen, ext)
+        self.assertEqual(list(obj.input_ids), [1, 2])
+        reader.server.push_error.assert_not_called()
+
+        server = RustServer(Mock(), http_port=0)
+        message = "the request carries an ext buffer this server does not read"
+        with self.assertRaisesRegex(RuntimeError, message):
+            server._admit(header, buffers)
+        server.server.push_error.assert_called_once_with(
+            "r1", f"invalid request: {message}"
+        )
+
     def test_mixed_logprob_batch_frame(self):
         """In a batch where only some rows carry each logprob family, every row
         reads back its own cells from the frame (`for_each_chunk`'s column
@@ -1256,10 +1314,101 @@ class TestRustServerExtension(CustomTestCase):
         self.assertEqual(len(msgspec.msgpack.decode(header)), 6)
 
     def test_frame_metadata_fixture_matches_python(self):
-        with open(RUST_FRAME_METADATA_FIXTURE) as f:
+        with open(RUST_FRAME_METADATA_FIXTURE) as f, published_topology():
             self.assertEqual(json.load(f), build_rust_frame_metadata_fixture())
         with open(RUST_CUSTOMIZED_INFO_FIXTURE) as f:
             self.assertEqual(json.load(f), build_rust_customized_info_fixture())
+
+    def test_external_encoder_starts_a_language_worker_without_an_mm_pool(self):
+        extension = ModuleType("server")
+        extension.Server = Mock()
+        scheduler = SimpleNamespace(
+            server_args=sentinel.server_args,
+            processor=sentinel.processor,
+            model_config=SimpleNamespace(
+                is_multimodal=True,
+                is_generation=True,
+                hf_config=SimpleNamespace(model_type="qwen3_vl"),
+                model_path="test/model",
+            ),
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode="null",
+            encoder_transfer_backend="zmq_to_tokenizer",
+            encoder_urls=["http://e1:30000/"],
+        )
+        with (
+            server_module.envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.override(True),
+            launch_context(RustServer, disagg=disagg),
+            patch.object(RustServer, "_load_extension", return_value=extension),
+            patch.object(RustServer, "_resolve_multimodal") as resolve_mm,
+        ):
+            # The scheduler only starts its receiver for this backend.
+            with self.assertRaisesRegex(RuntimeError, "zmq_to_scheduler"):
+                RustServer.launch(scheduler)
+            extension.Server.assert_not_called()
+
+            disagg.encoder_transfer_backend = "zmq_to_scheduler"
+            instance = RustServer.launch(scheduler)
+            self.assertFalse(instance._multimodal_enabled)
+            self.assertEqual(instance._allowed_encoder_urls, {"http://e1:30000"})
+            instance.server.start_mm_workers.assert_not_called()
+            resolve_mm.assert_not_called()
+
+    def test_encoder_handoff_selects_the_receivers_encoder(self):
+        from sglang.srt.multimodal.modality import Modality
+
+        server = RustServer.__new__(RustServer)
+        server._external_encoder = True
+        server._allowed_encoder_urls = frozenset()
+
+        def attach(handoff, limits=None):
+            obj = SimpleNamespace()
+            with patch.object(
+                server_module,
+                "get_mm",
+                return_value=SimpleNamespace(limit_mm_data_per_request=limits),
+            ):
+                server._attach_encoder_handoff(obj, json.dumps(handoff).encode())
+            return obj
+
+        handoff = {
+            "encoder_url": "http://e1:30000/",
+            "parts": [
+                {"modality": "video", "items": 1},
+                {"modality": "IMAGE", "items": 2},
+            ],
+        }
+        obj = attach(handoff)
+        self.assertIs(obj.need_wait_for_mm_inputs, True)
+        self.assertEqual(obj.encoder_urls, ["http://e1:30000"])
+        # Part indices follow this order, so it must survive as given.
+        self.assertEqual(
+            list(obj.num_items_assigned.items()),
+            [(Modality.VIDEO, [1]), (Modality.IMAGE, [2])],
+        )
+
+        server._allowed_encoder_urls = frozenset({"http://e1:30000"})
+        attach(handoff)
+        for change, limits, error in (
+            ({"encoder_url": "http://other:1"}, None, "outside --encoder-urls"),
+            ({"parts": []}, None, "names no media"),
+            ({"parts": [{"modality": "image", "items": 0}]}, None, "nonempty"),
+            ({"parts": handoff["parts"][1:] * 2}, None, "distinct"),
+            ({"parts": [{"modality": "text", "items": 1}]}, None, "Invalid modality"),
+            ({}, {"image": 1}, "limit-mm-data-per-request"),
+        ):
+            with (
+                self.subTest(change=change, limits=limits),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                attach({**handoff, **change}, limits)
+        with self.assertRaises(server_module.msgspec.ValidationError):
+            attach({**handoff, "extra": 1})
+
+        server._external_encoder = False
+        with self.assertRaisesRegex(ValueError, "EXTERNAL_ENCODER_HANDOFF"):
+            attach(handoff)
 
 
 if __name__ == "__main__":
