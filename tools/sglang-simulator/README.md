@@ -114,10 +114,11 @@ The maintained tests define the supported first-version scope:
   pipeline parallelism (`--pp-size`) with intra-stage TP/EP folding, per-stage
   predictors, and BLOCKING / OFFLINE serving;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
-  request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
+  request pacing and token counts in `OFFLINE` and `BLOCKING` modes, plus
+  timestamped trace replay through the OFFLINE HTTP server;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
-  across repeated ShareGPT runs;
+  per-request and aggregate prefix-cache hits across repeated ShareGPT runs
+  on the in-process OFFLINE runner;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
   batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
   in SOL and SILICON modes, including uneven and idle ranks.
@@ -331,7 +332,7 @@ table and benchmark file then use the logical-time measurements from `metrics.js
 
 ## Configuration
 
-A simulator configuration has three sections:
+A minimal simulator configuration looks like this:
 
 ```json
 {
@@ -356,7 +357,10 @@ A simulator configuration has three sections:
 ```
 
 - `platform` describes the simulated accelerator and storage bandwidth.
-- `predictor` selects forward-latency prediction.
+- `predictor` selects forward-latency prediction. For debugging, use
+  `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
+  Both coefficients are optional. The predictor adds the base to the per-token
+  cost of scheduled tokens on each nonempty rank and takes the maximum across ranks.
 - `scheduler` supplies predictor backend metadata and simulator timing options.
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
@@ -365,6 +369,79 @@ A simulator configuration has three sections:
   context parallelism raises an error at startup.
   The ML regressor uses batch features. Select a bundle trained for the
   deployment topology when changing these widths.
+
+### Output length and speculative decoding
+
+Add either of these optional top-level fields to the simulator JSON:
+
+```json
+{
+  "output_length": {"distribution": "constant", "value": 128},
+  "spec_correct_drafts_histogram": [0.18, 0.20, 0.30]
+}
+```
+
+`output_length` samples a generation budget once per request. The policy clips the
+draw to the effective request length limit minus the prompt length. For example,
+a 4,096-token window with a 3,900-token prompt allows at most 196 output tokens.
+The scheduler ignores EOS and applies its usual KV admission limits. Omitting
+the field preserves the request budget. PD prefill keeps its handoff budget.
+Supported distributions are:
+
+| Distribution | Parameters | Output tokens |
+| --- | --- | --- |
+| `constant` | Positive integer `value` | `value` before clipping |
+| `poisson` | Positive `mean` | Poisson draw, at least one |
+| `lognormal_mixture` | Equal-length arrays `weights`, `mu`, `sigma` | Choose a component by probability, draw in natural log space, round to at least one |
+
+In `spec_correct_drafts_histogram`, entry `k` is the weight for a verify step
+with `k` correct drafts. The simulator normalizes these weights into 1,000
+slots by largest remainder. You can use a native
+`meta_info.spec_correct_drafts_histogram` as the weights.
+Each row draws independently and emits one additional bonus token. For
+example, `[0, 0, 1]` produces three tokens per full decode round. Both
+policies use `--random-seed` when supplied and zero otherwise.
+To model variation between requests, supply equal-frequency profiles, e.g.
+`"spec_correct_drafts_histogram": {"request_profiles": [[8, 1, 1], [1, 1, 8]]}`.
+Each scheduler shuffles the profiles, assigns each once per cycle, and uses
+the same profile for every verify round of a request. Each profile has the
+same width and its own 1,000 slots. To calibrate, sort measured requests by
+their mean number of correct drafts, split them into equal-sized groups, and sum
+the per-request verify histograms in each group. For fake-PD benchmarks,
+validate on separate prompts with the same warm-up sequence and client
+concurrency used for calibration.
+
+The last round is capped by the remaining budget. Only committed tokens advance
+the request's KV positions. The replay or ML predictor receives the full
+verify width and the preceding KV length. The width defaults to the array
+length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
+including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 are
+supported. With pipeline parallelism, the ingress leader samples the output budget
+once and forwards it with the request. For each verify step the first stage
+samples one correct-draft count per request. Each stage reserves the KV slots
+it can provide, and the final counts travel back with the output so every
+stage commits the same tokens. PP uses the native non-overlap schedule.
+To match a five-draft NEXTN deployment explicitly, pass
+`--speculative-algorithm NEXTN --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6`
+along with the six `spec_correct_drafts_histogram` weights in the simulator config.
+Use timings from the modeled draft-and-verify deployment for
+replay or ML prediction. AISimulate uses the draft depth as its `nextn`
+setting to estimate the cost of each verify round.
+
+OFFLINE profiles record each decode row's correct draft count in
+`iteration.jsonl` and timestamp tokens from the same round together.
+Python `/generate` returns native speculative decoding statistics in the final response's
+`meta_info` when the request ran a verify round, including `spec_verify_ct`,
+`spec_num_correct_drafts`, and `spec_correct_drafts_histogram`.
+Grammar-constrained, beam-search and logprob rows keep single-token progress.
+When KV space is tight or a recurrent-state checkpoint is due, a round may
+commit fewer drafts.
+
+This simulator setting models a linear draft chain in the ordinary worker.
+It follows the configured overlap schedule and disables mixed prefill/decode batches.
+The mock worker does not load draft weights. Configure the KV pool to match
+the measured deployment. Without `spec_correct_drafts_histogram`, decode retains the existing
+one-token behavior.
 
 ### Prefix-cache accuracy
 
@@ -596,9 +673,9 @@ Other models keep the size derived from the model config.
 
 The `ml` predictor makes two independent choices. By instance role, a prefill
 instance loads `prefill_database_path` when it is set, and every other instance
-loads `database_path`. By batch phase, a bundle with separate `prefill` and
-`decode` regressors runs `decode` for batches whose requests all extend by one
-token and `prefill` for every other batch; `prefill_scale_factor` and
+loads `database_path`. When a bundle has separate regressors, decode batches
+use `decode`, including multi-token verification. Prefill and mixed batches
+use `prefill`. The `prefill_scale_factor` and
 `decode_scale_factor` scale the two phases, as they do for `aisimulate`.
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;

@@ -116,17 +116,24 @@ def _dataset(count: int, output_length: int) -> SimpleDataset:
 
 
 @pytest.mark.parametrize(
-    ("num_prefill", "num_decode", "output_length", "expected_waves", "recorded"),
+    (
+        "num_prefill",
+        "num_decode",
+        "output_length",
+        "expected_waves",
+        "recorded",
+        "modeled_length",
+    ),
     [
         # The second request hits the first one's prefix.
-        (1, 1, 1, [COLD, WARM], False),
+        (1, 1, 1, [COLD, WARM], False, None),
         # Round robin sends requests 0 and 2 to prefill 0 and 1 and 3 to
         # prefill 1, so only the later request on each instance hits a prefix.
         # Prefill 1 first sees a request at 0.1 s, not at 0.
-        (2, 2, 2, [COLD, COLD, WARM, WARM], False),
-        (2, 1, 2, [COLD, COLD, WARM, WARM], True),
-        (1, 2, 2, [COLD, WARM, WARM, WARM], True),
-        (1, 3, 2, [COLD, WARM, WARM, WARM, WARM, WARM], True),
+        (2, 2, 2, [COLD, COLD, WARM, WARM], False, None),
+        pytest.param(2, 1, 2, [COLD, COLD, WARM, WARM], True, 6, id="speculative-2p1d"),
+        (1, 2, 2, [COLD, WARM, WARM, WARM], True, None),
+        (1, 3, 2, [COLD, WARM, WARM, WARM, WARM, WARM], True, None),
     ],
 )
 def test_pd_disagg_runs_every_instance(
@@ -137,6 +144,8 @@ def test_pd_disagg_runs_every_instance(
     output_length,
     expected_waves,
     recorded,
+    modeled_length,
+    monkeypatch,
 ):
     from benchmark.simulator.pd_bench_runner import (
         PDDisaggBenchmarkRunner,
@@ -145,6 +154,15 @@ def test_pd_disagg_runs_every_instance(
     )
 
     count = len(expected_waves)
+    if modeled_length is not None:
+        config = json.loads(sim_config.read_text())
+        config.update(
+            output_length={"distribution": "constant", "value": modeled_length},
+            spec_correct_drafts_histogram={"request_profiles": [[1, 0, 0], [0, 0, 1]]},
+        )
+        path = tmp_path / "speculative.json"
+        path.write_text(json.dumps(config))
+        monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(path))
     if recorded:
         router = RecordedPDRouter(
             {f"pd-{i}": (i % num_prefill, i % num_decode) for i in range(count)}
@@ -170,6 +188,8 @@ def test_pd_disagg_runs_every_instance(
 
         assert metrics["prefill_rebased"] == metrics["paired_requests"] == count
         assert metrics["completed"] == count
+        expected_length = modeled_length or output_length
+        assert metrics["total_output"] == count * expected_length
         assert (
             metrics["missing_prefill_request_ids"]
             == metrics["missing_decode_request_ids"]
@@ -184,6 +204,12 @@ def test_pd_disagg_runs_every_instance(
         decode = {stat["rid"]: stat for stat in runner.get_decode_request_stats()}
         combined = {stat["rid"]: stat for stat in runner.get_request_stats()}
         assert len(prefill) == len(decode) == len(combined) == count
+        if modeled_length is not None:
+            # The single decode instance assigns both profiles once per pair.
+            # Half advance singly and half in groups of three and two.
+            assert sorted(
+                row["gen_token_latencies"].count(0) for row in decode.values()
+            ) == [0, 0, 3, 3]
 
         assert [
             combined[f"pd-{i}"]["kv_xfer_wave_tokens"] for i in range(count)
@@ -193,7 +219,7 @@ def test_pd_disagg_runs_every_instance(
                 "created_time": arrival
             }
             rid = f"pd-{index}"
-            assert len(combined[rid]["gen_token_latencies"]) == output_length
+            assert len(combined[rid]["gen_token_latencies"]) == expected_length
             assert combined[rid]["prefill_instance"] == index % num_prefill
             if recorded or num_decode == 1:
                 assert combined[rid]["decode_instance"] == index % num_decode
