@@ -7,9 +7,8 @@ use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
 use serde_json::{Value, json};
 
 use super::glm53::valid_documents;
-use super::pydantic_dump::{
-    continues_final_message, engine_message, normalize_tools, pydantic_bool, split_continuation,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::template_tools;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -157,40 +156,6 @@ pub(super) fn template_args(
         .collect();
     args.extend(kwargs);
     Ok(args)
-}
-
-/// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
-/// the named tool for a named `tool_choice`, and none for `"none"`.
-pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
-    let choice = &request["tool_choice"];
-    let Some(tools) = request["tools"]
-        .as_array()
-        .filter(|tools| !tools.is_empty())
-    else {
-        return Ok(None);
-    };
-    if choice == "none" {
-        return Ok(None);
-    }
-    let mut tools = normalize_tools(tools)?
-        .into_iter()
-        .zip(tools)
-        .map(|(mut dump, tool)| {
-            // `Tool._serialize` drops an unset `defer_loading`, null included.
-            if let Some(defer) = tool.get("defer_loading").filter(|v| !v.is_null()) {
-                dump["defer_loading"] = pydantic_bool(defer)?.into();
-            }
-            // `Tool.type` is any string, dumped as sent.
-            if let Some(kind) = tool.get("type").filter(|kind| kind.is_string()) {
-                dump["type"] = kind.clone();
-            }
-            Ok(dump)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if choice.is_object() {
-        tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
-    }
-    Ok((!tools.is_empty()).then_some(tools))
 }
 
 /// The message SGLang's Jinja path hands the template: the pydantic dump without

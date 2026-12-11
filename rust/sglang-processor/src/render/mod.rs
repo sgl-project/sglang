@@ -25,7 +25,7 @@ use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{extract_images, extract_videos};
 pub(crate) use self::models::deepseek_v4_thinking;
-pub use self::models::{DeepSeekTokenizer, continues_final_message};
+pub use self::models::{DeepSeekTokenizer, continues_final_message, template_tools};
 use self::models::{
     QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_glm53, is_minimax_m3,
     is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml, render_deepseek_v4,
