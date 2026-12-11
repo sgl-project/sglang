@@ -31,6 +31,9 @@ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
@@ -41,9 +44,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
-)
-from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
-    with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     IMAGE_FACTOR,
@@ -60,6 +60,7 @@ from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
@@ -167,7 +168,7 @@ def _keep(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _each_to_cpu(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
-    return [tensor.cpu() for tensor in tensors]
+    return [copy_to_host(tensor) for tensor in tensors]
 
 
 def _chunk_by_byte_budget(
@@ -214,6 +215,7 @@ async def preprocess_video(
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+    pixel_values_in_model_dtype = True
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
@@ -693,7 +695,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return_tensors="pt",
             **kwargs,
         )
-        features = self._get_processor_output_value(result, "pixel_values")
+        features = self._cast_pixel_values(
+            self._get_processor_output_value(result, "pixel_values")
+        )
         image_grid_thw = self._get_processor_output_value(result, "image_grid_thw")
         return features, image_grid_thw
 
@@ -867,7 +871,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             and not self.precompute_hash_before_cpu_transfer
         ):
-            return features.cpu()
+            return copy_to_host(features)
         return features
 
     def prepare_artifact_batch(

@@ -42,6 +42,7 @@ def launch_stage_deployment(server_args: ServerArgs):
             server_args.model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=server_args.revision,
         ).pipeline_cls
     )
     deployment = Deployment.load(server_args.stage_deployment)

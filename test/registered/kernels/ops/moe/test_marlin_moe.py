@@ -148,6 +148,10 @@ def marlin_moe_generate_valid_test_cases():
     for case in all_combinations:
         if is_valid(*case):
             cases.append(case)
+    # End-to-end Marlin alignment with the production top-8 router shape.
+    cases.append(
+        (16, 128, 256, 128, 8, torch.bfloat16, 128, False, scalar_types.uint4, True)
+    )
     return cases
 
 
@@ -162,7 +166,7 @@ class TestFusedMarlinMoe(CustomTestCase):
         from types import SimpleNamespace
 
         from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-            prepare_moe_fp8_layer_for_lora_marlin,
+            prepare_moe_fp8_layer_for_marlin,
         )
         from sglang.srt.lora.moe.base_gemm_provider.marlin import (
             MarlinFp8PairProvider,
@@ -179,6 +183,8 @@ class TestFusedMarlinMoe(CustomTestCase):
         layer = SimpleNamespace(
             w13_weight=w13,
             w2_weight=w2,
+            w13_weight_scale=torch.full((experts, 2 * dim, 1), 0.125),
+            w2_weight_scale=torch.full((experts, dim, 1), 0.0625),
             hidden_size=dim,
             intermediate_size_per_partition=dim,
             num_local_experts=experts,
@@ -186,10 +192,8 @@ class TestFusedMarlinMoe(CustomTestCase):
                 is_gated=True, activation="silu", apply_router_weight_on_input=False
             ),
         )
-        prepare_moe_fp8_layer_for_lora_marlin(
-            layer,
-            w13_scales=torch.full((experts, 1, 2 * dim), 0.125, dtype=torch.float32),
-            w2_scales=torch.full((experts, 1, dim), 0.0625, dtype=torch.float32),
+        prepare_moe_fp8_layer_for_marlin(
+            layer, [1, 128], torch.bfloat16, scales="weight_scale"
         )
         provider = MarlinFp8PairProvider(MoeLoraFp8MarlinQuantInfo.from_layer(layer))
         x = torch.randn(3, dim, generator=rng, dtype=torch.bfloat16)
@@ -351,6 +355,9 @@ class TestFusedMarlinMoe(CustomTestCase):
                 from sglang.srt.layers.moe.topk import fused_topk_torch_native
 
                 topk_weights, topk_ids = fused_topk_torch_native(a, score, topk, False)
+                if e == 128:
+                    # Match the production router dtype for medium-batch alignment.
+                    topk_ids = topk_ids.to(torch.int32)
 
                 torch_output = torch_moe(
                     a,

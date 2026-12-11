@@ -16,9 +16,8 @@ from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import 
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-# Diffusion-only PRs use one B300. The full GPU suite also covers this path.
+# These tests import diffusion extras and only need a single B300.
 register_cuda_ci(est_time=10, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
-register_cuda_ci(est_time=16, stage="base-c", runner_config="8-gpu-b300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
@@ -202,6 +201,74 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
             assert torch.equal(_attn_fast_forward(attention, x), reference)
         assert kernel.call_count == 2
     assert not gate.high
+
+
+@torch.inference_mode()
+def test_anima_modulation_reuse_respects_weight_epoch_and_budget():
+    from unittest.mock import patch
+
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+    from sglang.multimodal_gen.runtime.cache.conditioning import (
+        ConditioningCache,
+        invalidate_conditioning_caches,
+    )
+
+    torch.manual_seed(17)
+    owner = torch.nn.Module().eval()
+    owner._unquantized = True
+    owner.norms = (
+        torch.nn.ModuleList(
+            [
+                anima.AnimaAdaLayerNorm(2048, rank=16, gated=gated)
+                for gated in (True, False)
+            ]
+        )
+        .cuda()
+        .bfloat16()
+        .eval()
+    )
+    for weight in owner.norms.parameters():
+        weight.normal_(std=0.025)
+    embedded = torch.randn(1, 2048, dtype=torch.bfloat16, device="cuda")
+    temb = torch.randn_like(embedded).repeat(1, 3)
+    lookup = anima.AnimaTransformer3DModel._shared_step_modulations
+    size = 5 * embedded.nbytes
+    cache = ConditioningCache(max_bytes=size, max_entries=1)
+
+    def check(time, embedding=embedded):
+        result = lookup(owner, owner.norms, embedding, time)
+        expected = [n.project_modulation(embedding, time) for n in owner.norms]
+        assert len(result) == len(expected)
+        for cached, projected in zip(result, expected, strict=True):
+            assert len(cached) == len(projected)
+            assert all(
+                torch.equal(a, b) for a, b in zip(cached, projected, strict=True)
+            )
+        return result[0][0]
+
+    with patch.object(anima, "get_world_size", return_value=1), cache.scope():
+        original = check(temb)
+        assert torch.equal(original, check(temb.clone()))
+        assert (cache.misses, cache.hits) == (1, 1)
+        check(temb + 1)
+        assert torch.equal(original, check(temb))
+        assert cache.stats()["evictions"] == 2
+        changed = embedded.clone()
+        changed[0, -1] += 1
+        check(temb, changed)
+        assert (cache.misses, cache.hits) == (4, 1)
+        assert torch.equal(original, check(temb, embedded.clone()))
+        assert (cache.misses, cache.hits) == (5, 1)
+        assert lookup(owner, owner.norms, embedded, temb.float()) is None
+        strided = torch.stack((temb, temb), dim=-1)[..., 0]
+        assert lookup(owner, owner.norms, embedded, strided) is None
+        invalidate_conditioning_caches([owner])
+        owner.norms[0].linear_2.weight.zero_()
+        assert not torch.equal(original, check(temb))
+        with owner.norms[0].linear_2.register_forward_hook(lambda *args: None):
+            assert lookup(owner, owner.norms, embedded, temb) is None
+        with ConditioningCache(max_bytes=size - 1).scope():
+            assert lookup(owner, owner.norms, embedded, temb) is None
 
 
 if __name__ == "__main__":
