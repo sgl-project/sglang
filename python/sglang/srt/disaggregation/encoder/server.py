@@ -1071,20 +1071,29 @@ class MMEncoder:
             else:
                 sub_feature = mm_feature[list(indices)]
         else:
-            feature_slices = []
             offsets = [0]
             curr = 0
             for grid in grid_thw:
                 curr += self.preprocessor.get_num_patches(grid, modality)
                 offsets.append(curr)
-            for idx in indices:
-                feature_slices.append(mm_feature[offsets[idx] : offsets[idx + 1]])
-            if not split_kimi_k3_images:
-                sub_feature = (
-                    feature_slices[0]
-                    if len(feature_slices) == 1
-                    else torch.cat(feature_slices, dim=0)
-                )
+            # Avoid copying contiguous patch ranges into a new tensor via torch.cat.
+            if (
+                not split_kimi_k3_images
+                and indices
+                and indices[0] >= 0
+                and all(b == a + 1 for a, b in zip(indices, indices[1:]))
+            ):
+                sub_feature = mm_feature[offsets[indices[0]] : offsets[indices[-1] + 1]]
+            else:
+                feature_slices = [
+                    mm_feature[offsets[idx] : offsets[idx + 1]] for idx in indices
+                ]
+                if not split_kimi_k3_images:
+                    sub_feature = (
+                        feature_slices[0]
+                        if len(feature_slices) == 1
+                        else torch.cat(feature_slices, dim=0)
+                    )
 
         if split_kimi_k3_images:
             mm_items = [

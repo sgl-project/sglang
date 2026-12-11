@@ -639,5 +639,60 @@ class TestMooncakeRegistration(CustomTestCase):
         self.assertIs(ctx.exception.__cause__, backend_error)
 
 
+class TestBuildModelMMItems(CustomTestCase):
+    @staticmethod
+    def _make_fixture(model_type="qwen3_vl"):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_type = model_type
+        encoder.cache_namespace = "sha256:" + "12" * 32
+        encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        encoder.preprocessor.model_type = model_type
+        features = torch.arange(40, dtype=torch.float32).reshape(20, 2)
+        grids = torch.tensor([[1, 2, 2], [1, 2, 4], [1, 4, 2]])
+        offsets = [0, 4, 12, 20]
+        result = EncoderPreprocessResult(
+            mm_inputs={"pixel_values": features, "image_grid_thw": grids},
+            grid_thw=grids,
+            token_counts=[1, 2, 2],
+        )
+        return encoder, features, grids, offsets, result
+
+    def test_contiguous_indices_return_zero_copy_slice(self):
+        encoder, features, grids, offsets, result = self._make_fixture()
+        for indices in ([0, 1, 2], [1, 2], [2]):
+            items = encoder._build_model_mm_items(
+                features, result, indices, Modality.IMAGE
+            )
+            self.assertEqual(len(items), 1)
+            expected = features[offsets[indices[0]] : offsets[indices[-1] + 1]]
+            self.assertEqual(items[0].feature.data_ptr(), expected.data_ptr())
+            self.assertTrue(torch.equal(items[0].feature, expected))
+            self.assertTrue(torch.equal(items[0].image_grid_thw, grids[indices]))
+
+    def test_non_contiguous_and_split_kimi_k3_paths_preserve_semantics(self):
+        encoder, features, grids, offsets, result = self._make_fixture()
+        for indices in ([0, 2], [2, 0], [1, 1]):
+            items = encoder._build_model_mm_items(
+                features, result, indices, Modality.IMAGE
+            )
+            self.assertEqual(len(items), 1)
+            expected = torch.cat(
+                [features[offsets[i] : offsets[i + 1]] for i in indices], dim=0
+            )
+            self.assertTrue(torch.equal(items[0].feature, expected))
+            self.assertTrue(torch.equal(items[0].image_grid_thw, grids[indices]))
+
+        kimi_encoder, features, grids, offsets, result = self._make_fixture("kimi_k3")
+        kimi_items = kimi_encoder._build_model_mm_items(
+            features, result, [0, 1, 2], Modality.IMAGE
+        )
+        self.assertEqual(len(kimi_items), 3)
+        for idx, item in enumerate(kimi_items):
+            expected = features[offsets[idx] : offsets[idx + 1]]
+            self.assertEqual(item.feature.data_ptr(), expected.data_ptr())
+            self.assertTrue(torch.equal(item.feature, expected))
+            self.assertTrue(torch.equal(item.image_grid_thw, grids[idx : idx + 1]))
+
+
 if __name__ == "__main__":
     unittest.main()
