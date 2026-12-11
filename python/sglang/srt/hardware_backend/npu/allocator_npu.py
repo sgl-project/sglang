@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.mem_cache.allocator import (
+    BaseTokenToKVPoolAllocator,
     PagedTokenToKVPoolAllocator,
     alloc_extend_naive,
 )
@@ -153,3 +154,23 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
 
         if self.debug_mode:
             assert len(torch.unique(self.free_pages)) == len(self.free_pages)
+
+
+def supports_session_kv_layout(
+    allocator: BaseTokenToKVPoolAllocator, *, page_size: int, is_mamba: bool
+) -> bool:
+    """Only one paged KV pool may own the private tail."""
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMHATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    if (
+        type(allocator) is not NPUPagedTokenToKVPoolAllocator
+        or allocator.page_size != page_size
+    ):
+        return False
+    pool = allocator.get_kvcache()
+    if is_mamba:
+        if type(pool) is not HybridLinearKVPool:
+            return False
+        pool = pool.full_kv_pool
+    return type(pool) is NPUMHATokenToKVPool and pool.page_size == page_size
