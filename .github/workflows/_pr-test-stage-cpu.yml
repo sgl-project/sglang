@@ -12,6 +12,18 @@ on:
         description: 'Caller job key; used for partitions[suite] lookup and the suite name.'
         type: string
         required: true
+      gate:
+        description: 'check_changes output that gates the job in place of main_package / processor / server_args_docs / vlm; empty keeps those.'
+        type: string
+        default: ''
+      suites:
+        description: 'For a lane: comma list of the suites it draws from. compute_partitions.py reads it here, and partitions[self_name].suites names the ones that run.'
+        type: string
+        default: ''
+      test_group:
+        description: 'For a lane: group in scripts/ci/rerun_test_groups.json; only its files in the suites run.'
+        type: string
+        default: ''
       check_changes:
         description: 'toJson(needs.check-changes.outputs). Read via fromJson(...).main_package / processor / server_args_docs / vlm / continue_on_error / partition_model_sha.'
         type: string
@@ -50,8 +62,11 @@ jobs:
     # Gated here rather than on the caller so a main_package-less run still
     # emits a skipped entry for wait-for-jobs to match. The schedule /
     # parallel-dispatch / !failure() half stays on the caller, where the
-    # `needs` context it guards actually lives.
-    if: fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || fromJson(inputs.check_changes).vlm == 'true'
+    # `needs` context it guards actually lives. A lane with no files to run
+    # has no partitions entry.
+    if: |
+      inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || fromJson(inputs.check_changes).vlm == 'true') ||
+      inputs.gate != '' && fromJson(inputs.check_changes)[inputs.gate] == 'true' && fromJson(inputs.partitions)[inputs.self_name] != null
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -157,12 +172,19 @@ jobs:
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:
           CONTINUE_ON_ERROR_FLAG: ${{ fromJson(inputs.check_changes).continue_on_error == 'true' && '--continue-on-error' || '' }}
+          SUITES: ${{ fromJson(inputs.partitions)[inputs.self_name].suites || inputs.self_name }}
+          TEST_GROUP: ${{ inputs.test_group }}
         run: |
+          only_files=()
+          if [ -n "$TEST_GROUP" ]; then
+            python3 scripts/ci/rerun_groups.py "$TEST_GROUP" --output "$RUNNER_TEMP/test-group-files.txt"
+            only_files=(--only-file-list "$RUNNER_TEMP/test-group-files.txt")
+          fi
           cd test/
           # Preload the stack most tests import, so each forked child does not import it
           # again: torch inductor (via modeling_llama) and the quantization registry with
           # its kernel libraries. The fork worker skips these on a host with a CUDA driver.
-          python3 run_suite.py --hw cpu --suite ${{ inputs.self_name }} --auto-partition-id ${{ matrix.partition }} --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} --partition-model-file /tmp/partition-model.json --fork-worker-batch-size 20 --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils $CONTINUE_ON_ERROR_FLAG
+          python3 run_suite.py --hw cpu --suite "$SUITES" "${only_files[@]}" --auto-partition-id ${{ matrix.partition }} --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} --partition-model-file /tmp/partition-model.json --fork-worker-batch-size 20 --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils $CONTINUE_ON_ERROR_FLAG
 
       # skip_cache_save callers dispatch on main but test PR code (run-cpu-ci.yml): a save
       # there would publish PR-written files under main's cache scope. The implicit
