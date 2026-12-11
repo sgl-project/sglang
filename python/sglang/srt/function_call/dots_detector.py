@@ -181,8 +181,7 @@ class DotsToolDetector(BaseFormatDetector):
         return self.bot_token in text
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
-        marker_index = text.find(self.bot_token)
-        if marker_index == -1:
+        if self.bot_token not in text:
             return StreamingParseResult(normal_text=text)
 
         calls: list[ToolCallItem] = []
@@ -194,7 +193,8 @@ class DotsToolDetector(BaseFormatDetector):
                 logger.warning("Failed to parse dots tool call: %s", exc)
 
         return StreamingParseResult(
-            normal_text=text[:marker_index].strip(), calls=calls
+            normal_text=self._text_outside_tool_calls(text, self.func_call_regex),
+            calls=calls,
         )
 
     def _append_stream_call(

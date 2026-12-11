@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -77,6 +78,15 @@ class BaseFormatDetector(ABC):
         return {
             tool.function.name: i for i, tool in enumerate(tools) if tool.function.name
         }
+
+    def _text_outside_tool_calls(self, text: str, pattern: re.Pattern) -> str:
+        """Return ``text`` with every tool-call span matched by ``pattern`` removed.
+
+        Streaming parsing emits the text between and after tool-call blocks, so
+        non-streaming parsing has to keep that text too instead of returning
+        only what came before the first block.
+        """
+        return pattern.sub("", text).strip()
 
     def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
