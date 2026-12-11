@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
+from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -312,6 +313,43 @@ class TestRequestEndCheckpoints(CustomTestCase):
         mamba = cache.components[ComponentType.MAMBA]
         req = SimpleNamespace(mamba_branching_seqlen=None, shares_history=False)
         self.assertTrue(mamba._defers_checkpoint(req, len(PROMPT), len(PROMPT)))
+
+    def test_deferred_frees_hold_a_trimmed_state_not_a_duplicate_checkpoint(self):
+        """A prefill checkpoint whose frees are deferred (its last chunk may still
+        be on the wire) frees a duplicate checkpoint slot at once, and holds the
+        older state its path cap trims until the deferred frees apply."""
+        for extra_buffer in (False, True):
+            for later_turn in (False, True):
+                with self.subTest(extra_buffer=extra_buffer, later_turn=later_turn):
+                    cache, allocator, pool = _build(
+                        2, page_size=1, enable_mamba_extra_buffer=extra_buffer
+                    )
+                    prompt = PROMPT + list(range(17, 33)) if later_turn else PROMPT
+                    held = []
+                    with get_disagg().override(disaggregation_mode="prefill"):
+                        first = _running_req(cache, allocator, pool, len(PROMPT))
+                        cache.checkpoint(first, up_to=len(PROMPT))
+                        cache.unlock(first.lock)
+                        req = _running_req(cache, allocator, pool, len(prompt), prompt)
+                        free_slots = pool.mamba_allocator.available_size()
+                        with cache.defer_device_frees(held):
+                            cache.checkpoint(req, up_to=len(prompt))
+                    self.assertEqual(_cached_len(cache, prompt), len(prompt))
+                    held_states = [
+                        action
+                        for action in held
+                        if isinstance(action, FreeComponentDeviceSlot)
+                    ]
+                    # The later turn's state took a slot; the trimmed one is not back.
+                    self.assertEqual(len(held_states), int(later_turn))
+                    self.assertEqual(
+                        pool.mamba_allocator.available_size(),
+                        free_slots - int(later_turn),
+                    )
+                    cache.apply_deferred_frees(held)
+                    self.assertEqual(pool.mamba_allocator.available_size(), free_slots)
+                    cache.unlock(req.lock)
+                    cache.sanity_check()
 
     def test_level2_checkpoints_a_streaming_turn_that_shares_its_history(self):
         """A streaming turn's finish inserts nothing, so a deferred checkpoint
