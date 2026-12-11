@@ -18,10 +18,14 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
+    MHATokenToKVPoolMXFP8,
     MLATokenToKVPool,
 )
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -30,8 +34,8 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _mha_pool(layout: str = "nhd") -> MHATokenToKVPool:
-    pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
+def _mha_pool(layout: str = "nhd", pool_class: type = MHATokenToKVPool) -> object:
+    pool = pool_class.__new__(pool_class)
     pool.kv_cache_layout = layout
     pool.quant_method = UnquantizedKVCacheMethod()
     pool.k_scale_buffer = pool.native_k_scale_buffer = None
@@ -60,6 +64,10 @@ def _fp4_pool() -> MHATokenToKVPoolFP4:
     return pool
 
 
+def _bare(pool_class: type) -> object:
+    return pool_class.__new__(pool_class)
+
+
 def _window_pool(*, full: object, window: object) -> SWAKVPool:
     pool = SWAKVPool.__new__(SWAKVPool)
     pool.full_kv_pool = full
@@ -74,6 +82,16 @@ def _deepseek_v4_pool(
     pool.swa_kv_pool = swa_kv_pool
     pool.swa_req_ring_size = ring_size
     return pool
+
+
+def _hybrid_linear_pool(full: object, pool_class: type = HybridLinearKVPool) -> object:
+    pool = pool_class.__new__(pool_class)
+    pool.full_kv_pool = full
+    return pool
+
+
+def _mla_window_pool() -> SWAKVPool:
+    return _window_pool(full=_bare(MLATokenToKVPool), window=_bare(MLATokenToKVPool))
 
 
 class TestInstallGate(CustomTestCase):
@@ -97,6 +115,14 @@ class TestInstallGate(CustomTestCase):
                     disaggregation_mode="decode", decode_retraction_backup="cpu_tensor"
                 ),
             ),
+            (_mha_pool(pool_class=MHATokenToKVPoolMXFP8), CanaryGateConfig()),
+            (_bare(MLATokenToKVPool), CanaryGateConfig()),
+            (_mla_window_pool(), CanaryGateConfig()),
+            (
+                _hybrid_linear_pool(_mha_pool()),
+                CanaryGateConfig(disaggregation_mode="decode"),
+            ),
+            (_hybrid_linear_pool(_bare(MLATokenToKVPool)), CanaryGateConfig()),
         ):
             with self.subTest(pool=type(pool).__name__, config=config):
                 refuse_unsupported_at_install(pool=pool, config=config)
@@ -144,6 +170,8 @@ class TestInstallGate(CustomTestCase):
                 self.assertIn(name, self._refusal(pool=_mha_pool(), **config))
 
     def test_unsupported_pools_are_refused_by_name(self):
+        """A sub-pool whose rows the labels do not cover yet (DSA index keys, a
+        hybrid's HND rows) is named even inside a served window or hybrid pool."""
         ring = _window_pool(full=_mha_pool(), window=_mha_pool())
         ring.swa_req_ring_size = 128
         cases = (
@@ -152,13 +180,23 @@ class TestInstallGate(CustomTestCase):
             (_mha_pool("vectorized_5d"), {}, "the vectorized_5d KV cache layout"),
             (
                 _window_pool(
-                    full=MLATokenToKVPool.__new__(MLATokenToKVPool),
-                    window=MLATokenToKVPool.__new__(MLATokenToKVPool),
+                    full=_bare(DSATokenToKVPool), window=_bare(MLATokenToKVPool)
                 ),
                 {},
-                "sliding-window attention over the MLATokenToKVPool pool",
+                "sliding-window attention over the DSATokenToKVPool pool",
             ),
             (ring, {}, "a per-request sliding-window ring"),
+            (
+                _hybrid_linear_pool(_bare(DSATokenToKVPool)),
+                {},
+                "hybrid linear attention over the DSATokenToKVPool pool",
+            ),
+            (_hybrid_linear_pool(_mha_pool("hnd")), {}, "the hnd KV cache layout"),
+            (
+                _hybrid_linear_pool(_mha_pool(), pool_class=QSATokenToKVPool),
+                {},
+                "the QSATokenToKVPool KV pool",
+            ),
             (
                 _deepseek_v4_pool(),
                 dict(disaggregation_mode="prefill"),
@@ -169,11 +207,36 @@ class TestInstallGate(CustomTestCase):
             with self.subTest(name=name):
                 self.assertIn(name, self._refusal(pool=pool, **config))
 
-    def test_an_mla_pool_passes(self):
-        refuse_unsupported_at_install(
-            pool=MLATokenToKVPool.__new__(MLATokenToKVPool),
-            config=CanaryGateConfig(),
+    def test_families_without_an_end_to_end_test_refuse_their_features(self):
+        """Window over MLA has unit coverage only; hybrid linear pools are not
+        run with pipeline stages or a draft (a stage may hold no KV layer)."""
+        hybrid = _hybrid_linear_pool(_mha_pool())
+        cases = (
+            (
+                _mla_window_pool(),
+                dict(disaggregation_mode="prefill"),
+                "sliding-window attention over MLA with PD disaggregation",
+            ),
+            (
+                _mla_window_pool(),
+                dict(pp_size=2),
+                "sliding-window attention over MLA with --pp-size > 1",
+            ),
+            (
+                _mla_window_pool(),
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
+                "sliding-window attention over MLA with speculative decoding",
+            ),
+            (hybrid, dict(pp_size=2), "hybrid linear attention with --pp-size > 1"),
+            (
+                hybrid,
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
+                "hybrid linear attention with speculative decoding",
+            ),
         )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
 
     def test_deepseek_v4_without_pd_passes(self):
         refuse_unsupported_at_install(
@@ -221,6 +284,19 @@ class TestInstallGate(CustomTestCase):
         self.assertIn("its retraction backup does not carry its labels", decode)
         prefill = self._refusal(pool=_mha_pool("hnd"), disaggregation_mode="prefill")
         self.assertNotIn("retraction backup", prefill)
+        # Window over MLA is also untested with PD: on a decode the carriage
+        # reason stands alone, on a prefill the untested one.
+        decode = self._refusal(pool=_mla_window_pool(), disaggregation_mode="decode")
+        self.assertIn(
+            "sliding-window attention over the MLATokenToKVPool pool on a PD "
+            "decode: its retraction backup does not carry its labels",
+            decode,
+        )
+        self.assertNotIn("with PD disaggregation", decode)
+        prefill = self._refusal(pool=_mla_window_pool(), disaggregation_mode="prefill")
+        self.assertIn(
+            "sliding-window attention over MLA with PD disaggregation", prefill
+        )
         # Its labels travel by no transfer: one PD reason, not a second one.
         v4 = self._refusal(pool=_deepseek_v4_pool(), disaggregation_mode="decode")
         self.assertEqual(v4.count("PD"), 1)
@@ -277,6 +353,17 @@ class TestRetractionCarriage(CustomTestCase):
                 False,
             ),
             (MLATokenToKVPool.__new__(MLATokenToKVPool), True),
+            # An MXFP8 chunk carries its scales beside K and V, a list too.
+            (_mha_pool(pool_class=MHATokenToKVPoolMXFP8), True),
+            (_mla_window_pool(), False),
+            (_hybrid_linear_pool(_mha_pool()), True),
+            (_hybrid_linear_pool(_bare(MLATokenToKVPool)), True),
+            (_hybrid_linear_pool(_mha_pool("hnd")), False),
+            (_hybrid_linear_pool(_fp4_pool()), True),
+            (
+                _hybrid_linear_pool(_scaled_mha_pool(linear=False, native=True)),
+                False,
+            ),
         )
         for pool, retraction in cases:
             with self.subTest(pool=type(pool).__name__, retraction=retraction):

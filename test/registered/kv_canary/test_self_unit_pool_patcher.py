@@ -25,7 +25,9 @@ from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
     MHATokenToKVPool,
+    MHATokenToKVPoolMXFP8,
     MLATokenToKVPool,
     ReqToTokenPool,
 )
@@ -97,34 +99,14 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
 class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
     def test_bands_follow_the_layer_router(self):
         """One band per token sub-pool the layer router lists, in its order:
-        label rows per slot of that sub-pool, a fingerprint over its first
-        layer's K rows, the window band translating through the pool's table.
-        PD and the retraction backup carry every band."""
+        label rows per slot of that sub-pool, a fingerprint over the whole of
+        its first layer's K rows (an MLA sub-pool's latent rows, K and V in one),
+        the window band translating through the pool's table. PD carries every
+        band, the retraction backup all but a window's over MLA; a hybrid's state
+        is not labelled."""
         config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
-        mha = MHATokenToKVPool(
-            size=32,
-            page_size=1,
-            head_num=2,
-            head_dim=64,
-            dtype=torch.bfloat16,
-            layer_num=2,
-            device=self.device,
-            enable_memory_saver=False,
-        )
-        swa = SWAKVPool(
-            size=32,
-            size_swa=16,
-            page_size=1,
-            dtype=torch.bfloat16,
-            head_num=2,
-            head_dim=64,
-            swa_attention_layer_ids=[0],
-            full_attention_layer_ids=[1],
-            device=self.device,
-        )
-        swa.register_mapping(torch.zeros(33, dtype=torch.int64, device=self.device))
-        for pool in (mha, swa):
-            with self.subTest(pool=type(pool).__name__):
+        for name, pool in _served_pools(self.device):
+            with self.subTest(pool=name):
                 storage = StaticCanaryStorage.attach(
                     pool=pool,
                     config=config,
@@ -135,20 +117,21 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                 sub_pools = router.sub_pools()
                 self.assertEqual(len(storage.bands()), len(sub_pools))
                 for band, sub_pool in zip(storage.bands(), sub_pools, strict=True):
-                    view = router.view(sub_pool.name)
+                    rows = _first_layer_rows(router.view(sub_pool.name))
                     window = sub_pool.name == IdSpaceKind.SLIDING_WINDOW
                     self.assertIs(band.kind, PoolKind.SWA if window else PoolKind.FULL)
-                    self.assertEqual(band.labels.shape[0], view.k_buffer[0].shape[0])
+                    self.assertEqual(band.labels.shape[0], rows.shape[0])
                     (source,) = band.real_kv_sources
-                    self.assertEqual(
-                        source.tensor.data_ptr(), view.k_buffer[0].data_ptr()
-                    )
+                    self.assertEqual(source.tensor.data_ptr(), rows.data_ptr())
+                    self.assertEqual(source.read_bytes, rows[0].nbytes)
                     self.assertIs(
                         band.swa_index_lut,
                         pool.full_to_swa_index_mapping if window else None,
                     )
+                # A window restore would index an MLA chunk, one tensor, as rows.
                 self.assertEqual(
-                    storage.carriage(), CanaryCarriage(pd=True, retraction=True)
+                    storage.carriage(),
+                    CanaryCarriage(pd=True, retraction=name != "window over mla"),
                 )
 
     def test_deepseek_v4_window_labels_cover_the_reserved_logical_page(self):
@@ -167,26 +150,6 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
             kv_token_id_vs_position_offset=0,
         )
         self.assertGreaterEqual(band.labels.shape[0], 128 + 64)
-
-    def test_an_mla_pool_gets_one_band_over_its_latent_rows(self):
-        """An MLA pool's labels fingerprint its first layer's latent rows, the
-        whole row (K and V are one latent vector)."""
-        config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
-        pool = _mla_pool(self.device)
-        storage = StaticCanaryStorage.attach(
-            pool=pool,
-            config=config,
-            device=self.device,
-            kv_token_id_vs_position_offset=0,
-        )
-        (band,) = storage.bands()
-        self.assertIs(band.kind, PoolKind.FULL)
-        self.assertEqual(band.labels.shape[0], pool.kv_buffer[0].shape[0])
-        (source,) = band.real_kv_sources
-        self.assertEqual(source.tensor.data_ptr(), pool.kv_buffer[0].data_ptr())
-        self.assertEqual(source.read_bytes, pool.kv_buffer[0][0].nbytes)
-        self.assertIsNone(band.swa_index_lut)
-        self.assertEqual(storage.carriage(), CanaryCarriage(pd=True, retraction=True))
 
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
@@ -322,6 +285,81 @@ def _mla_pool(device) -> MLATokenToKVPool:
     )
 
 
+def _mha_pool(device, pool_class: type = MHATokenToKVPool, dtype=torch.bfloat16):
+    return pool_class(
+        size=32,
+        page_size=1,
+        head_num=2,
+        head_dim=64,
+        dtype=dtype,
+        layer_num=2,
+        device=device,
+        enable_memory_saver=False,
+    )
+
+
+def _window_pool(device, *, mla: bool) -> SWAKVPool:
+    if mla:
+        common = {"page_size": 1, "device": device, "enable_memory_saver": False}
+        mla_kwargs = {**common, "kv_lora_rank": 64, "qk_rope_head_dim": 32}
+        kwargs = dict(
+            full_kv_pool_class=MLATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs=mla_kwargs,
+            swa_kv_pool_kwargs=mla_kwargs,
+        )
+    else:
+        kwargs = {}
+    pool = SWAKVPool(
+        size=32,
+        size_swa=16,
+        page_size=1,
+        dtype=torch.bfloat16,
+        head_num=0 if mla else 2,
+        head_dim=0 if mla else 64,
+        swa_attention_layer_ids=[0],
+        full_attention_layer_ids=[1],
+        device=device,
+        **kwargs,
+    )
+    pool.register_mapping(torch.zeros(33, dtype=torch.int64, device=device))
+    return pool
+
+
+def _hybrid_linear_pool(device, *, mla: bool) -> HybridLinearKVPool:
+    mla_kwargs = {"use_mla": True, "kv_lora_rank": 64, "qk_rope_head_dim": 32}
+    return HybridLinearKVPool(
+        size=32,
+        dtype=torch.bfloat16,
+        page_size=1,
+        head_num=2,
+        head_dim=64,
+        full_attention_layer_ids=[1, 3],
+        device=device,
+        mamba_pool=None,
+        **(mla_kwargs if mla else {}),
+    )
+
+
+def _served_pools(device) -> tuple[tuple[str, object], ...]:
+    return (
+        ("mha", _mha_pool(device)),
+        (
+            "mxfp8",
+            _mha_pool(device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn),
+        ),
+        ("mla", _mla_pool(device)),
+        ("window", _window_pool(device, mla=False)),
+        ("window over mla", _window_pool(device, mla=True)),
+        ("hybrid linear", _hybrid_linear_pool(device, mla=False)),
+        ("hybrid linear over mla", _hybrid_linear_pool(device, mla=True)),
+    )
+
+
+def _first_layer_rows(view) -> torch.Tensor:
+    return view.kv_buffer[0] if isinstance(view, MLATokenToKVPool) else view.k_buffer[0]
+
+
 def _request_table():
     return ReqToTokenPool(size=4, row_width=8, device="cpu", enable_memory_saver=False)
 
@@ -351,42 +389,39 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
     """A ``cpu_tensor`` retraction backup restores KV into new slots; the labels
     of those slots must come along, or the next forward reports the prefix."""
 
-    def _mha_pool(self) -> MHATokenToKVPool:
-        return MHATokenToKVPool(
-            size=32,
-            page_size=1,
-            head_num=2,
-            head_dim=64,
-            dtype=torch.bfloat16,
-            layer_num=2,
-            device=self.device,
-            enable_memory_saver=False,
-        )
-
     def test_mha_restore_moves_labels_and_kv_to_the_new_slots(self):
-        pool = self._mha_pool()
-        (group,) = attach_bands(
-            pool=pool,
-            config=self.config,
-            device=self.device,
-            kv_token_id_vs_position_offset=0,
-        )
-        old = torch.tensor([3, 4, 5], device=self.device)
-        new = torch.tensor([20, 21, 22], device=self.device)
-        labels = _fill_labels(group, old, seed=1)
-        for buffer in (*pool.k_buffer, *pool.v_buffer):
-            buffer[old] = torch.randn_like(buffer[old])
-        kv = [buffer[old].clone() for buffer in (*pool.k_buffer, *pool.v_buffer)]
+        """Also through a hybrid linear pool, whose copy wraps its KV sub-pool's
+        copy and the state's."""
+        mha = _mha_pool(self.device)
+        hybrid = _hybrid_linear_pool(self.device, mla=False)
+        for name, pool, kv_pool in (
+            ("mha", mha, mha),
+            ("hybrid linear", hybrid, hybrid.full_kv_pool),
+        ):
+            with self.subTest(pool=name):
+                (group,) = attach_bands(
+                    pool=pool,
+                    config=self.config,
+                    device=self.device,
+                    kv_token_id_vs_position_offset=0,
+                )
+                old = torch.tensor([3, 4, 5], device=self.device)
+                new = torch.tensor([20, 21, 22], device=self.device)
+                labels = _fill_labels(group, old, seed=1)
+                kv_buffers = (*kv_pool.k_buffer, *kv_pool.v_buffer)
+                for buffer in kv_buffers:
+                    buffer[old] = torch.randn_like(buffer[old])
+                kv = [buffer[old].clone() for buffer in kv_buffers]
 
-        backup = pool.get_cpu_copy(old)
-        for buffer in _label_buffers(group):
-            buffer.zero_()
-        pool.load_cpu_copy(backup, new)
+                backup = pool.get_cpu_copy(old)
+                for buffer in _label_buffers(group):
+                    buffer.zero_()
+                pool.load_cpu_copy(backup, new)
 
-        for buffer, expected in zip(_label_buffers(group), labels, strict=True):
-            self.assertTrue(torch.equal(buffer[new], expected))
-        for buffer, expected in zip((*pool.k_buffer, *pool.v_buffer), kv, strict=True):
-            self.assertTrue(torch.equal(buffer[new], expected))
+                for buffer, expected in zip(_label_buffers(group), labels, strict=True):
+                    self.assertTrue(torch.equal(buffer[new], expected))
+                for buffer, expected in zip(kv_buffers, kv, strict=True):
+                    self.assertTrue(torch.equal(buffer[new], expected))
 
     def test_mla_restore_moves_labels_and_latent_rows_to_the_new_slots(self):
         pool = _mla_pool(self.device)
@@ -466,7 +501,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         """A backup of several chunks restores each chunk's labels into its own
         new slots, and holds at most one chunk of them on the device at a time:
         the restore runs while the pool is short of memory."""
-        pool = self._mha_pool()
+        pool = _mha_pool(self.device)
         pool.cpu_offloading_chunk_size = 2
         (group,) = attach_bands(
             pool=pool,
@@ -500,7 +535,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         """A pool whose CPU copy is not a list of per-layer entries (DSA's is a
         dict) has no place for the labels: unpacking it would keep its keys."""
         (group,) = attach_bands(
-            pool=self._mha_pool(),
+            pool=_mha_pool(self.device),
             config=self.config,
             device=self.device,
             kv_token_id_vs_position_offset=0,

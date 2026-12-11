@@ -26,6 +26,10 @@ MOCK_MLA_MODEL_ARGS: tuple[str, ...] = (
 
 MOCK_MODEL_PATH = "Qwen/Qwen3-0.6B"
 
+# A hybrid linear-attention model: one MLA full-attention layer, the rest
+# linear-attention layers with recurrent state.
+MOCK_HYBRID_LINEAR_MLA_MODEL_PATH = "yujiepan/kimi-linear-tiny-random"
+
 _MOCK_MODEL_SERVER_ARGS_NO_CANARY: list[str] = [
     "--load-format",
     "dummy",
