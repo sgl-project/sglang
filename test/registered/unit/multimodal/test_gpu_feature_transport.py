@@ -359,6 +359,8 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler.flush_wrapper = SimpleNamespace(
             check_pending=MagicMock(return_value=False)
         )
+        scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+        scheduler.kv_release_gate = None
         scheduler.external_corpus_manager = None
         scheduler.enable_unified_cache_external_linker = False
 
@@ -610,6 +612,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         req.session = None
         req.grammar = object()
         req.origin_input_ids = [1, 2]
+        req.bidir_prefix_len = -1
         req.return_logprob = True
         req.logprob_start_len = 0
         req.to_finish = None
