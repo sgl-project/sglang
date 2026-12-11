@@ -32,6 +32,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.mm_schedule import (
     DataEmbeddingFunc,
     get_embedding_and_mask,
+    offload_mm_features,
 )
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -745,45 +746,12 @@ def prepare_mm_inputs(
             # add for qwen3_vl deepstack
             if use_deepstack:
                 kwargs["input_deepstack_embeds"] = other_info["input_deepstack_embeds"]
-            # Offload GPU features to CPU instead of discarding them to balance memory
-            # efficiency and data persistence.
-            # In chunked-prefill, a request is processed across multiple batches, and
-            # the original multimodal data must remain accessible until the entire
-            # prefill phase is complete. Since the multimodal embedding cache is
-            # best-effort, offloading to CPU ensures we have a reliable fallback
-            # if a cache miss occurs in subsequent chunks, while still freeing up
-            # critical GPU memory.
-            if mm_inputs_list and input_embeds.is_cuda:
-                language_only = get_disagg().language_only
-                stream = torch.cuda.current_stream(input_embeds.device)
-                offloaded = False
-                for mm_input_obj in mm_inputs_list:
-                    for mm_item in mm_input_obj.mm_items:
-                        feature = mm_item.feature
-                        if isinstance(feature, torch.Tensor) and feature.is_cuda:
-                            # The transport reconstructed this block on the scheduler stream
-                            # and nothing else pins it to ours: without record_stream the
-                            # allocator recycles it into the next scheduler allocation while
-                            # the encoder read and this copy are still queued here.
-                            feature.record_stream(stream)
-                            mm_item.feature = feature.to("cpu", non_blocking=True)
-                            offloaded = True
-                        if language_only:
-                            precomputed = mm_item.precomputed_embeddings
-                            if (
-                                isinstance(precomputed, torch.Tensor)
-                                and precomputed.is_cuda
-                                and not mm_item.keep_device_embedding
-                            ):
-                                precomputed.record_stream(stream)
-                                mm_item.precomputed_embeddings = precomputed.to(
-                                    "cpu", non_blocking=True
-                                )
-                                offloaded = True
-                if offloaded:
-                    if mm_schedule.host_offload_event is None:
-                        mm_schedule.host_offload_event = torch.cuda.Event()
-                    mm_schedule.host_offload_event.record(stream)
+            if mm_inputs_list and input_embeds.device.type != "cpu":
+                offload_mm_features(
+                    mm_inputs_list,
+                    input_embeds.device,
+                    language_only=get_disagg().language_only,
+                )
             forward_batch.mm_inputs = None
             forward_batch.mm_input_embeds = (
                 input_embeds.clone()

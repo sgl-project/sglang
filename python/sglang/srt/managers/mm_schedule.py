@@ -3,17 +3,18 @@
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
+from sglang.srt.utils.device import create_device_event, current_device_stream
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,79 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 embedding_cache: Optional[MultiModalStaticCache] = None
-host_offload_event: Optional[torch.cuda.Event] = None
+host_offload_event: Optional[torch.Event] = None
+
+
+def offload_mm_features(
+    mm_inputs_list: Sequence[Optional[MultimodalInputs]],
+    device: torch.device,
+    *,
+    language_only: bool = False,
+) -> int:
+    """Offload request features on the worker's accelerator; return bytes copied.
+
+    Call after the features' last use on the current stream. Precomputed
+    embeddings are offloaded only for language-only workers, respecting
+    keep_device_embedding. CPU inputs, absent requests and backends without
+    stream/event support are left alone.
+    """
+    global host_offload_event
+    if not mm_inputs_list or device.type == "cpu":
+        return 0
+
+    # Offload GPU features to CPU instead of discarding them to balance memory
+    # efficiency and data persistence.
+    # In chunked-prefill, a request is processed across multiple batches, and
+    # the original multimodal data must remain accessible until the entire
+    # prefill phase is complete. Since the multimodal embedding cache is
+    # best-effort, offloading to CPU ensures we have a reliable fallback
+    # if a cache miss occurs in subsequent chunks, while still freeing up
+    # critical GPU memory.
+    device_module = torch.get_device_module(device)
+    if not callable(getattr(device_module, "current_stream", None)) or not callable(
+        getattr(device_module, "Event", None)
+    ):
+        return 0
+
+    stream = None
+    offloaded = False
+    nbytes = 0
+    for mm_inputs in mm_inputs_list:
+        if mm_inputs is None:
+            continue
+        for item in mm_inputs.mm_items:
+            feature = item.feature
+            if isinstance(feature, torch.Tensor) and feature.device.type == device.type:
+                if stream is None:
+                    stream = current_device_stream(device)
+                # The transport reconstructed this block on the scheduler stream
+                # and nothing else pins it to ours: without record_stream the
+                # allocator recycles it into the next scheduler allocation while
+                # the encoder read and this copy are still queued here.
+                feature.record_stream(stream)
+                item.feature = feature.to("cpu", non_blocking=True)
+                nbytes += feature.numel() * feature.element_size()
+                offloaded = True
+            if language_only:
+                precomputed = item.precomputed_embeddings
+                if (
+                    isinstance(precomputed, torch.Tensor)
+                    and precomputed.device.type == device.type
+                    and not item.keep_device_embedding
+                ):
+                    if stream is None:
+                        stream = current_device_stream(device)
+                    precomputed.record_stream(stream)
+                    item.precomputed_embeddings = precomputed.to(
+                        "cpu", non_blocking=True
+                    )
+                    nbytes += precomputed.numel() * precomputed.element_size()
+                    offloaded = True
+    if offloaded:
+        if host_offload_event is None:
+            host_offload_event = create_device_event(device)
+        host_offload_event.record(stream)
+    return nbytes
 
 
 def init_mm_embedding_cache(max_size: int = 0):
@@ -274,11 +347,11 @@ def _move_items_to_device(
     if host_offload_event is not None and any(
         isinstance(item.feature, torch.Tensor) and item.feature.is_cpu for item in items
     ):
-        if defer_move or device.type != "cuda":
+        if defer_move or device.type == "cpu":
             # Deferred encoders can read CPU subsets of a mixed-device batch.
             host_offload_event.synchronize()
         else:
-            torch.cuda.current_stream(device).wait_event(host_offload_event)
+            current_device_stream(device).wait_event(host_offload_event)
     if defer_move:
         return
     for item in items:
