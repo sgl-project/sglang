@@ -584,9 +584,11 @@ class NemotronHPuzzleConfig(NemotronHConfig):
 
     def to_dict(self) -> dict[str, Any]:
         config = super().to_dict()
-        # config.json carries the declared count under the public name, null
-        # when the checkpoint declares none, and never the storage name.
-        config["n_routed_experts"] = config.pop("_declared_n_routed_experts")
+        # An undeclared count is left out: the transformers parser that the Bolt
+        # wrapper goes through rejects a null.
+        count = config.pop("_declared_n_routed_experts")
+        if count is not None:
+            config["n_routed_experts"] = count
         return config
 
     def get_nemotron_h_config_for_layer(self, layer_idx: int) -> NemotronHConfig:

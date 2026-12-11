@@ -14,7 +14,6 @@ import copy
 import json
 import os
 import pickle
-import time
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -61,8 +60,23 @@ MOE_BLOCKS = list(
     )
 )
 NUM_ROUTED_EXPERTS = 512
-# The published Bolt wrapper sets the count only inside the blocks.
-BOLT_PER_BLOCK = ([240, 304, 368, 432, 496] * 8)[: len(MOE_BLOCKS)]
+# The published Bolt wrapper shares that block sequence and sets the count only
+# inside the blocks: n_routed_experts and moe_intermediate_size, in order.
+BOLT_PER_BLOCK = [
+    int(x)
+    for x in (
+        "240 240 240 304 240 240 240 304 304 432 432 240 432 304 304 432 368 368 368 432 "
+        "368 496 432 240 368 368 304 240 240 240 240 368 368 432 432 496 432 432 496 368"
+    ).split()
+]
+BOLT_INTERMEDIATE_SIZES = [
+    int(x)
+    for x in (
+        "2048 1536 2048 2304 2304 2048 2048 2304 2048 2560 2304 2048 2304 2560 2304 2304 "
+        "2304 2048 2304 2560 2560 2560 2560 2304 2304 2560 2048 2304 2304 2048 2048 2048 "
+        "2304 2304 2560 2560 2560 2560 2560 2560"
+    ).split()
+]
 MTP_BLOCK_CONFIGS = [
     {"block_type": "attention"},
     {"block_type": "moe", "moe_intermediate_size": 2688, "num_experts_per_tok": 22},
@@ -238,8 +252,96 @@ class TestPuzzleExpertLocation(CustomTestCase):
         """The config.json save_pretrained writes for this config."""
         with TemporaryDirectory() as checkpoint:
             config.save_pretrained(checkpoint)
-            with open(os.path.join(checkpoint, "config.json")) as file:
-                return json.load(file)
+            return self.config_json_at(checkpoint)
+
+    @staticmethod
+    def config_json_at(checkpoint):
+        """The config.json a checkpoint directory holds."""
+        with open(os.path.join(checkpoint, "config.json")) as file:
+            return json.load(file)
+
+    def model_config_from_config_json(self, config_dict):
+        """The ModelConfig a converter's own config.json gives."""
+        checkpoint = TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        with open(os.path.join(checkpoint.name, "config.json"), "w") as file:
+            json.dump(config_dict, file)
+        return ModelConfig(model_path=checkpoint.name)
+
+    @staticmethod
+    def counts(model_config):
+        """(public attribute, launch max, layer 1's own count) of a text config."""
+        text_config = model_config.hf_text_config
+        return (
+            text_config.n_routed_experts,
+            text_config.max_n_routed_experts,
+            text_config.get_nemotron_h_config_for_layer(1).n_routed_experts,
+        )
+
+    def assert_count_left_out(self, serialized, *, nested=False):
+        """No public key and no storage name in one serialized form."""
+        config = json.loads(serialized) if isinstance(serialized, str) else serialized
+        if nested:
+            config = config["llm_config"]
+        self.assertNotIn("n_routed_experts", config)
+        self.assertNotIn("_declared_n_routed_experts", config)
+
+    def bolt_wrapper_config(self):
+        """The published Bolt config.json, written without the config class."""
+        moe_blocks = iter(zip(BOLT_PER_BLOCK, BOLT_INTERMEDIATE_SIZES, strict=True))
+        blocks = []
+        for layer_type in LAYER_TYPES:
+            block = {"block_type": layer_type}
+            if layer_type == "moe":
+                n_routed_experts, moe_intermediate_size = next(moe_blocks)
+                block["moe_intermediate_size"] = moe_intermediate_size
+                block["n_routed_experts"] = n_routed_experts
+                block["num_experts_per_tok"] = 9
+            blocks.append(block)
+        return {
+            "architectures": ["NemotronH_Omni_Reasoning_V3"],
+            "model_type": "nemotron_h_omni",
+            "dtype": "bfloat16",
+            "force_image_size": 512,
+            "patch_size": 16,
+            "video_temporal_patch_size": 2,
+            "vision_config": {
+                "model_type": "radio",
+                "image_size": 224,
+                "patch_size": 16,
+                "video_temporal_patch_size": 2,
+            },
+            "llm_config": {
+                "architectures": ["NemotronHPuzzleForCausalLM"],
+                "model_type": "nemotron_h_puzzle",
+                "block_configs": blocks,
+                "layers_block_type": LAYER_TYPES,
+                "mtp_block_configs": [],
+                "num_nextn_predict_layers": 0,
+                "num_experts": 512,
+                "num_local_experts": 512,
+                "hidden_size": 4096,
+                "intermediate_size": 2688,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "vocab_size": 131072,
+                "mamba_num_heads": 128,
+                "mamba_head_dim": 64,
+                "ssm_state_size": 128,
+                "conv_kernel": 4,
+                "expand": 2,
+                "n_group": 1,
+                "topk_group": 1,
+                "moe_shared_expert_intermediate_size": 5376,
+                "moe_latent_size": 1024,
+                "n_shared_experts": 1,
+                "routed_scaling_factor": 5.0,
+                "mlp_hidden_act": "relu2",
+                "max_position_embeddings": 262144,
+                "dtype": "bfloat16",
+            },
+        }
 
     def reloaded(self, config):
         """What from_pretrained gives back for this config's own save."""
@@ -339,6 +441,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
             publish(server_args, role="test")
             with self.subTest(reader="ExpertBackupManager", per_block=per_block_count):
                 with (
+                    mock.patch.dict(os.environ, {"SGLANG_HOST_IP": "127.0.0.1"}),
                     mock.patch.object(expert_backup_manager, "zmq", zmq),
                     mock.patch.object(
                         expert_backup_manager,
@@ -390,10 +493,9 @@ class TestPuzzleExpertLocation(CustomTestCase):
                     client = expert_backup_client.ExpertBackupClient(
                         model_config=model_config, get_model=lambda: None
                     )
-                    for _ in range(600):
-                        if client.use_backup:
-                            break
-                        time.sleep(0.01)
+                    # use_backup is set before the transfer engine is installed.
+                    client._receive_thread.join(timeout=6)
+                    self.assertFalse(client._receive_thread.is_alive())
                     self.assertTrue(client.use_backup)
                     client.update_weights()
                     # update_weights adds to this attribute, so None would raise.
@@ -434,27 +536,57 @@ class TestPuzzleExpertLocation(CustomTestCase):
 
     def test_the_bolt_wrapper_launches_from_its_raw_llm_config(self):
         """The published Bolt checkpoint keeps the Puzzle config under llm_config."""
-        per_block = puzzle_config(
-            block_configs(per_block_experts=BOLT_PER_BLOCK), n_routed_experts=None
-        )
-        # The published wrapper's llm_config declares the count only per block.
-        llm_config = per_block.to_dict()
-        del llm_config["n_routed_experts"]
-        metadata = self.metadata_from_config_json(
-            {
-                "architectures": ["NemotronH_Omni_Reasoning_V3"],
-                "model_type": "nemotron_h_omni",
-                "vision_config": {
-                    "image_size": 512,
-                    "patch_size": 16,
-                    "video_temporal_patch_size": 2,
-                },
-                "video_temporal_patch_size": 2,
-                "llm_config": llm_config,
-            }
-        )
+        model_config = self.model_config_from_config_json(self.bolt_wrapper_config())
+        metadata = compute_initial_expert_location_metadata(model_config, moe_ep_rank=0)
         self.assertEqual(metadata.num_logical_experts, 496)
         self.assertEqual(metadata.num_layers, len(LAYER_TYPES))
+        self.assertEqual(self.counts(model_config), (8, 496, 240))
+        wrapper = model_config.hf_config
+        for name, serialized in (
+            ("to_dict", wrapper.to_dict()),
+            ("to_diff_dict", wrapper.to_diff_dict()),
+            ("to_json_string(use_diff=False)", wrapper.to_json_string(use_diff=False)),
+            ("to_json_string(use_diff=True)", wrapper.to_json_string(use_diff=True)),
+        ):
+            with self.subTest(exit=name):
+                self.assert_count_left_out(serialized, nested=True)
+
+    def test_the_published_bolt_config_survives_a_save_and_reload(self):
+        """ModelConfig load, save, ModelConfig load: the wrapper keeps its counts."""
+        loaded = self.model_config_from_config_json(self.bolt_wrapper_config())
+        self.assertEqual(self.counts(loaded), (8, 496, 240))
+        checkpoint = TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        loaded.hf_config.save_pretrained(checkpoint.name)
+        self.assert_count_left_out(self.config_json_at(checkpoint.name), nested=True)
+        self.assertEqual(
+            self.counts(ModelConfig(model_path=checkpoint.name)), (8, 496, 240)
+        )
+
+    def test_a_declared_count_and_an_override_survive_the_round_trip(self):
+        """The same round trip with a declared count, and with a JSON override."""
+        for name, override, expected in (
+            ("declared", None, NUM_ROUTED_EXPERTS),
+            ("override 64", 64, 64),
+        ):
+            config = puzzle_config(block_configs())
+            with TemporaryDirectory() as first, TemporaryDirectory() as second:
+                config.save_pretrained(first)
+                loaded = ModelConfig(
+                    model_path=first,
+                    model_override_args=json.dumps(
+                        {} if override is None else {"n_routed_experts": override}
+                    ),
+                )
+                loaded.hf_config.save_pretrained(second)
+                with self.subTest(case=name):
+                    self.assertEqual(
+                        self.config_json_at(second)["n_routed_experts"], expected
+                    )
+                    self.assertEqual(
+                        self.counts(ModelConfig(model_path=second)),
+                        (expected, expected, expected),
+                    )
 
     def test_a_checkpoint_that_declares_no_count_fails_loudly(self):
         """A config with no count at either level must not fall back to 8."""
@@ -466,10 +598,19 @@ class TestPuzzleExpertLocation(CustomTestCase):
         with self.subTest(case="per-layer"):
             with self.assertRaisesRegex(ValueError, message):
                 no_count.get_nemotron_h_config_for_layer(1)
+        with self.subTest(case="dict exits"):
+            for name, serialized in (
+                ("to_dict", no_count.to_dict()),
+                ("to_diff_dict", no_count.to_diff_dict()),
+            ):
+                with self.subTest(exit=name):
+                    self.assert_count_left_out(serialized)
+            explicit_null = NemotronHPuzzleConfig.from_dict(
+                {**no_count.to_dict(), "n_routed_experts": None}
+            )
+            self.assert_count_left_out(explicit_null.to_dict())
         with self.subTest(case="after save and reload"):
-            saved = self.saved_config_json(no_count)
-            self.assertIsNone(saved["n_routed_experts"])
-            self.assertNotIn("_declared_n_routed_experts", saved)
+            self.assert_count_left_out(self.saved_config_json(no_count))
             reloaded = self.reloaded(no_count)
             with self.assertRaisesRegex(ValueError, message):
                 reloaded.max_n_routed_experts
@@ -551,7 +692,12 @@ class TestPuzzleExpertLocation(CustomTestCase):
             block_configs(per_block_experts=BOLT_PER_BLOCK), n_routed_experts=None
         )
         self.assertEqual(config.max_n_routed_experts, 496)
-        self.assertIsNone(self.saved_config_json(config)["n_routed_experts"])
+        for name, serialized in (
+            ("to_json_string(use_diff=False)", config.to_json_string(use_diff=False)),
+            ("to_json_string(use_diff=True)", config.to_json_string(use_diff=True)),
+        ):
+            with self.subTest(exit=name):
+                self.assert_count_left_out(serialized)
         reloaded = self.reloaded(config)
         self.assertEqual(reloaded.max_n_routed_experts, 496)
         for layer_idx in range(len(LAYER_TYPES)):
@@ -611,7 +757,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
                     self.assertEqual(clone(config).max_n_routed_experts, expected)
                     self.assertEqual(
                         clone(config)
-                        .get_nemotron_h_config_for_layer(10)
+                        .get_nemotron_h_config_for_layer(48)
                         .n_routed_experts,
                         expected,
                     )
@@ -646,7 +792,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
         nested = reloaded.get_text_config()
         self.assertEqual(nested.max_n_routed_experts, 496)
         self.assertEqual(
-            nested.get_nemotron_h_config_for_layer(10).n_routed_experts, 496
+            nested.get_nemotron_h_config_for_layer(48).n_routed_experts, 496
         )
 
         no_count = puzzle_config(block_configs(), n_routed_experts=None)
