@@ -1706,7 +1706,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_multimodal = mm_inputs is not None or (
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
-        self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
+        self._validate_one_request(
+            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
+        )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -1828,6 +1830,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         input_ids: List[int],
         *,
         is_multimodal: bool = False,
+        token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
         if get_exec().features.enable_encoder_swa_bounded_replay:
@@ -1902,11 +1905,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"allowed length ({self.max_req_input_len} tokens on this "
                 "server). Truncating the input."
             )
-            input_ids[:] = truncate_input_ids(
+            truncated = truncate_input_ids(
                 input_ids,
                 max_len=self.max_req_input_len,
                 preserve_last_token_id=self._embedding_preserve_last_token_id,
             )
+            if token_type_ids is not None:
+                # The model adds one type embedding per token. The last slot
+                # holds the trailing separator, so it takes that token's type id.
+                last_type_id = token_type_ids[-1]
+                del token_type_ids[len(truncated) :]
+                preserved_id = self._embedding_preserve_last_token_id
+                if truncated and input_ids[-1] == preserved_id:
+                    token_type_ids[-1] = last_type_id
+            input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
         input_token_num += self.num_reserved_tokens
@@ -2320,6 +2332,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs = {**self.preferred_sampling_params, **obj.sampling_params}
         else:
             sampling_kwargs = dict(obj.sampling_params)
+        # Schema-only flag: "max_new_tokens": null unless the client set a limit.
+        if sampling_kwargs.pop("use_remaining_context", None) and (
+            "max_new_tokens" not in obj.sampling_params
+        ):
+            sampling_kwargs["max_new_tokens"] = None
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(
@@ -2544,7 +2561,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     else None
                 ),
             )
-            self._validate_one_request(req, input_ids)
+            self._validate_one_request(req, input_ids, token_type_ids=token_type_ids)
             tokenized_objs.append(
                 self._create_tokenized_object(
                     req, req.text, input_ids, None, None, token_type_ids
