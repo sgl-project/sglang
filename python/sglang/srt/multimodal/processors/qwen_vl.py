@@ -15,9 +15,7 @@ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.cosmos3 import Cosmos3ForConditionalGeneration
-from sglang.srt.models.interns2_mobius import (
-    InternS2MobiusForConditionalGeneration,
-)
+from sglang.srt.models.interns2_mobius import InternS2MobiusForConditionalGeneration
 from sglang.srt.models.interns2preview import InternS2PreviewForConditionalGeneration
 from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 from sglang.srt.models.qwen2_vl import Qwen2VLForConditionalGeneration
@@ -42,8 +40,11 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import (
-    MultimodalSpecialTokens,
+from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
+from sglang.srt.multimodal.processors.qwen_image_token_layout import (
+    collapse_image_spans,
+    partition_image_offsets,
+    rebuild_image_token_layout,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     IMAGE_FACTOR,
@@ -236,6 +237,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         self.model_type = hf_config.model_type
+        self.preserve_processor_input_ids = (
+            self.model_type == "qwen3_5" and envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+        )
         self.uses_media_artifacts_without_cache = self.model_type in (
             "qwen3_vl",
             "qwen3_vl_moe",
@@ -1021,9 +1025,27 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 input_text, add_special_tokens=add_special_tokens
             )
         image_grid_thw = torch.tensor(grid_key, dtype=torch.long)
-        input_ids_list, offsets, modalities = self.build_input_ids(
-            input_text, img_grid_thw=image_grid_thw
-        )
+        if self.preserve_processor_input_ids and isinstance(input_text, list):
+            canonical_ids = collapse_image_spans(
+                token_ids=input_text,
+                image_token_id=self.IM_TOKEN_ID,
+                vision_start_token_id=self.IM_START_TOKEN_ID,
+                vision_end_token_id=self.IM_END_TOKEN_ID,
+                image_count=len(grid_key),
+            )
+            input_ids_list, offsets = rebuild_image_token_layout(
+                build_input_ids=self.build_input_ids,
+                original_ids=canonical_ids,
+                image_grid_thw=image_grid_thw,
+                image_token_id=self.IM_TOKEN_ID,
+                vision_start_token_id=self.IM_START_TOKEN_ID,
+                vision_end_token_id=self.IM_END_TOKEN_ID,
+            )
+            modalities = [Modality.IMAGE] * len(offsets)
+        else:
+            input_ids_list, offsets, modalities = self.build_input_ids(
+                input_text, img_grid_thw=image_grid_thw
+            )
         if modalities != [Modality.IMAGE] * len(grid_key):
             raise ValueError("Qwen-VL image artifacts do not match prompt placeholders")
 
@@ -1064,6 +1086,23 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         **kwargs,
     ):
         entry_time = time.perf_counter()
+        preserved_image_ids = None
+        if (
+            self.preserve_processor_input_ids
+            and isinstance(input_text, list)
+            and image_data
+            and not request_obj.video_data
+            and not request_obj.audio_data
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
+            preserved_image_ids = collapse_image_spans(
+                token_ids=input_text,
+                image_token_id=self.IM_TOKEN_ID,
+                vision_start_token_id=self.IM_START_TOKEN_ID,
+                vision_end_token_id=self.IM_END_TOKEN_ID,
+                image_count=len(image_data),
+            )
+            input_text = preserved_image_ids
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
@@ -1137,6 +1176,29 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         process_time = time.perf_counter()
 
+        image_grid_thw = self._get_grid_from_output_or_items(
+            ret, mm_items, "image_grid_thw", Modality.IMAGE, image_data
+        )
+        if preserved_image_ids is not None:
+            if image_grid_thw is None or len(image_grid_thw) != len(image_data):
+                raise ValueError("Native Qwen image replay has missing image grids")
+            input_ids_list, offsets = rebuild_image_token_layout(
+                build_input_ids=self.build_input_ids,
+                original_ids=preserved_image_ids,
+                image_grid_thw=image_grid_thw,
+                image_token_id=self.IM_TOKEN_ID,
+                vision_start_token_id=self.IM_START_TOKEN_ID,
+                vision_end_token_id=self.IM_END_TOKEN_ID,
+            )
+            if any(not item.is_image() for item in mm_items):
+                raise ValueError("Native Qwen image replay received non-image items")
+            item_offsets = partition_image_offsets(
+                offsets=offsets,
+                item_image_counts=[len(item.offsets) for item in mm_items],
+            )
+            for item, restored_offsets in zip(mm_items, item_offsets, strict=True):
+                item.offsets = restored_offsets
+            input_ids = input_ids.new_tensor(input_ids_list)
         input_ids = input_ids.flatten()
         base_input_ids = getattr(base_output, "input_ids", None)
         if (
@@ -1149,7 +1211,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             input_ids_list = input_ids.tolist()
 
         # look for if padded_input_ids already exists before computing
-        padded_input_ids = self._get_processor_output_value(ret, "padded_input_ids")
+        padded_input_ids = (
+            None
+            if preserved_image_ids is not None
+            else self._get_processor_output_value(ret, "padded_input_ids")
+        )
         if padded_input_ids is None:
             padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
                 input_ids_list, mm_items
@@ -1160,9 +1226,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         else:
             padded_input_ids = list(padded_input_ids)
 
-        image_grid_thw = self._get_grid_from_output_or_items(
-            ret, mm_items, "image_grid_thw", Modality.IMAGE, image_data
-        )
         video_grid_thw = self._get_grid_from_output_or_items(
             ret,
             mm_items,
@@ -1171,7 +1234,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             request_obj.video_data,
         )
 
-        mrope_result = self._get_precomputed_mrope_from_output(ret)
+        # Cached positions describe the HF-tokenized prompt, not the restored IDs.
+        mrope_result = (
+            None
+            if preserved_image_ids is not None
+            else self._get_precomputed_mrope_from_output(ret)
+        )
         has_causal_media_positions = (
             self.model_type == "qwen2_5_vl"
             and mrope_result is None
