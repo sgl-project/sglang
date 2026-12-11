@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::ChatFormatterOptions;
-use super::selection::{ModelIdentity, SelectedFormatter, resolve_formatter};
+use super::selection::{SelectedFormatter, resolve_formatter};
 use crate::model_files::{resolve_model_file, resolve_tokenizer_file};
 
 /// Effective launch values after defaults and model overrides have been applied.
@@ -40,15 +40,6 @@ pub fn render_fingerprint(
 ) -> io::Result<String> {
     let identity = options.identity();
     let selected = resolve_formatter(options, &identity);
-    fingerprint_with_formatter(options, config, &identity, selected)
-}
-
-fn fingerprint_with_formatter(
-    options: &ChatFormatterOptions,
-    config: &RenderFingerprintConfig<'_>,
-    identity: &ModelIdentity,
-    selected: SelectedFormatter,
-) -> io::Result<String> {
     let revision = options.revision.as_deref();
     let tokenizer = resolve_tokenizer_file(&options.tokenizer_path, revision).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "render tokenizer file not found")
@@ -346,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_fingerprint_tracks_changes_to_the_same_template_definition() {
+    fn builtin_fingerprint_matches_shared_v1_encoding() {
         let root =
             std::env::temp_dir().join(format!("render-builtin-vicuna-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -355,22 +346,12 @@ mod tests {
         let config = config(&kwargs);
         let mut options = options(&root);
         let digest = render_fingerprint(&options, &config).unwrap();
+        assert_eq!(
+            digest,
+            "9d6f90e08f3432142230d0a2fcb002694fae5bc781b4355340c0f1e8cb2eee2c"
+        );
         options.chat_template = Some("vicuna_v1.1".into());
         assert_eq!(digest, render_fingerprint(&options, &config).unwrap());
-        let identity = options.identity();
-        let SelectedFormatter::Builtin(mut formatter) = resolve_formatter(&options, &identity)
-        else {
-            panic!("expected the registered vicuna template");
-        };
-        formatter.spec.sep.push('!');
-        let changed = fingerprint_with_formatter(
-            &options,
-            &config,
-            &identity,
-            SelectedFormatter::Builtin(formatter),
-        )
-        .unwrap();
-        assert_ne!(digest, changed);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

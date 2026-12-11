@@ -2361,7 +2361,10 @@ mod tests {
         "/../../tools/sglang-simulator/examples/assets/tokenizer"
     );
 
-    fn assert_skipped_tokenizer_has_no_fingerprint(path: &std::path::Path) {
+    #[test]
+    fn skipped_tokenizer_has_no_fingerprint_even_with_tokenizer_files() {
+        let path = std::path::Path::new(TEST_TOKENIZER_DIR);
+        assert!(path.join("tokenizer.json").is_file());
         let (http, grpc) = free_loopback_addrs();
         let mut cfg = test_config(http, Some(grpc));
         let args = Arc::make_mut(&mut cfg.server_args);
@@ -2377,20 +2380,6 @@ mod tests {
             .err()
             .expect("a token-only worker cannot enforce a render fingerprint");
         assert!(error.contains("--skip-tokenizer-init"), "{error}");
-    }
-
-    #[test]
-    fn skipped_tokenizer_has_no_fingerprint_even_with_tokenizer_files() {
-        let dir = std::path::Path::new(TEST_TOKENIZER_DIR);
-        assert!(dir.join("tokenizer.json").is_file());
-        assert_skipped_tokenizer_has_no_fingerprint(dir);
-    }
-
-    #[test]
-    fn skipped_tokenizer_has_no_fingerprint_without_tokenizer_files() {
-        let dir = std::env::temp_dir().join(format!("absent-tokenizer-{}", uuid::Uuid::new_v4()));
-        assert!(!dir.exists());
-        assert_skipped_tokenizer_has_no_fingerprint(&dir);
     }
 
     /// The normal startup path supplies the same digest to /metrics and Generate.

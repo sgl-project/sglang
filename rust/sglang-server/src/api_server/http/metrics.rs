@@ -137,18 +137,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("render-info-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let name = FrontendMetrics::RENDER_INFO;
-        let old = prometheus::Entry {
-            key: prometheus::mmap_key(
-                name,
-                name,
-                &[("render_fingerprint".into(), "old".into())],
-                "Old.",
-            ),
-            value: 1.0,
-            timestamp: 0.0,
-        };
-        let data = prometheus::encode_entries([&old]);
-        prometheus::write_file(&dir, "gauge_max_1.db", &data).unwrap();
 
         let listener = |model: &str, digest: Option<&str>| {
             let mut config = MetricsConfig::for_dir(&dir);
@@ -194,12 +182,7 @@ mod tests {
                 .iter()
                 .map(|(name, data)| (name.as_str(), data.as_slice())),
         );
-        let family = stored.iter().find(|family| family.name == name).unwrap();
-        assert_eq!(family.samples.len(), 1);
-        assert_eq!(
-            family.samples[0].labels,
-            [("render_fingerprint".to_owned(), "old".to_owned())]
-        );
+        assert!(!stored.iter().any(|family| family.name == name));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
