@@ -202,8 +202,7 @@ def test_multistep_dsa_fused_replay_refreshes_step0_only_when_no_seed(
     multi = DeepseekSparseAttnMultiStepBackend.__new__(
         DeepseekSparseAttnMultiStepBackend
     )
-    if refresh_enabled:
-        multi._refresh_step0_without_seed = True
+    multi._refresh_step0_without_seed = refresh_enabled
     multi.speculative_num_steps = 5
     multi.attn_backends = [_make_sub_backend() for _ in range(4)]
 

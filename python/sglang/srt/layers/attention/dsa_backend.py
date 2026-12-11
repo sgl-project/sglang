@@ -5793,7 +5793,6 @@ class DeepseekSparseAttnMultiStepBackend:
     needs_cpu_seq_lens: bool = False
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
-    _refresh_step0_without_seed: bool = False
 
     def __init__(
         self,

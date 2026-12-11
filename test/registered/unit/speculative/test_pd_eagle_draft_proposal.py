@@ -129,20 +129,76 @@ class TestPdEagleDraftProposal(CustomTestCase):
         ]
         spec = _spec(rejection_sampling=False)
         cases = (
-            ("decode_default_on", [None, None], "decode", False, True, None, True),
+            (
+                "decode_default_on",
+                [None, None],
+                "decode",
+                False,
+                True,
+                False,
+                None,
+                True,
+            ),
             (
                 "dropped_neg_seed_default_on",
                 neg_seeds,
                 "decode",
                 False,
                 True,
+                False,
                 None,
                 True,
             ),
-            ("decode_opt_out", [None, None], "decode", False, True, False, False),
-            ("role_switch_prefill", [None, None], "prefill", True, True, None, True),
-            ("aggregated_scoped_off", [None, None], "null", False, True, None, False),
-            ("non_cuda_scoped_off", [None, None], "decode", False, False, None, False),
+            (
+                "decode_opt_out",
+                [None, None],
+                "decode",
+                False,
+                True,
+                False,
+                False,
+                False,
+            ),
+            (
+                "role_switch_prefill",
+                [None, None],
+                "prefill",
+                True,
+                True,
+                False,
+                None,
+                True,
+            ),
+            (
+                "aggregated_scoped_off",
+                [None, None],
+                "null",
+                False,
+                True,
+                False,
+                None,
+                False,
+            ),
+            (
+                "non_cuda_scoped_off",
+                [None, None],
+                "decode",
+                False,
+                False,
+                False,
+                None,
+                False,
+            ),
+            (
+                "sail_scoped_off",
+                [None, None],
+                "decode",
+                False,
+                True,
+                True,
+                None,
+                False,
+            ),
         )
         with patch.object(eagle_disaggregation, "get_spec", return_value=spec):
             for (
@@ -151,6 +207,7 @@ class TestPdEagleDraftProposal(CustomTestCase):
                 disagg_mode,
                 role_switch,
                 cuda,
+                sail,
                 flag,
                 expect_compat,
             ) in cases:
@@ -164,6 +221,10 @@ class TestPdEagleDraftProposal(CustomTestCase):
                     patch(
                         "sglang.srt.layers.attention.dsa.utils.is_cuda",
                         return_value=cuda,
+                    ),
+                    patch(
+                        "sglang.srt.layers.attention.dsa.utils.is_sail",
+                        return_value=sail,
                     ),
                     (
                         envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(flag)

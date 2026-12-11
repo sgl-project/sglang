@@ -104,6 +104,7 @@ class SailDeepseekSparseAttnMultiStepBackend(DeepseekSparseAttnMultiStepBackend)
     ):
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
+        self._refresh_step0_without_seed = False
         self._sink_pad_cache: dict[tuple[int, int], torch.Tensor] = {}
         self.attn_backends = []
         for i in range(self.speculative_num_steps - 1):
