@@ -66,18 +66,21 @@ def test_qsa_topk_small_smem_fallback_is_exact(
     # FlashInfer against the same reference.
     torch.manual_seed(0)
     lengths = [0, 1, 31, 511, 512, 513, 2047, 2048, 2049, 4000]
-    logits = torch.randint(0, 64, (len(lengths), 4096), device="cuda").float()
+    logits = torch.randint(-32, 32, (len(lengths), 4096), device="cuda").float()
+    logits[9] = 0.0  # the 4000-long row: only the order of +0.0 and -0.0 decides it
     logits[:, ::7] = float("-inf")
     logits[:, 1::11] = -0.0
     starts = torch.arange(len(lengths), dtype=torch.int32, device="cuda") * 9
     ends = starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    # A stable sort keeps equal scores (-0.0 and +0.0 included) in column order,
-    # so the smaller column wins, as with TopKTieBreak.SMALL.
+    # FlashInfer ranks fp32 bits, so -0.0 sits just below +0.0; a stable sort keeps
+    # equal scores in column order, so the smaller column wins (TopKTieBreak.SMALL).
+    tiny = torch.finfo(torch.float32).tiny
     host = logits.cpu()
     expected = torch.full((len(lengths), topk), -1, dtype=torch.int32)
     for row, length in enumerate(lengths):
         start = row * 9
         window = host[row, start : start + length]
+        window = torch.where(torch.signbit(window) & (window == 0), -tiny, window)
         order = torch.argsort(window, descending=True, stable=True)
         count = min(length, topk)
         expected[row, :count] = order[:count].sort().values.to(torch.int32)

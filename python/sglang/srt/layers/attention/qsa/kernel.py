@@ -59,8 +59,8 @@ def _deterministic_topk_ragged(
     cols = torch.arange(width, dtype=torch.int64, device=logits.device)
     starts = starts.to(torch.int64).unsqueeze(1)
     lengths = lengths.to(torch.int64).unsqueeze(1)
-    # + 0.0 folds -0.0 into +0.0 so both zeros compare equal, as in fp32 compares.
-    bits = (logits.float() + 0.0).contiguous().view(torch.int32)
+    # Order by fp32 bits, as FlashInfer's FilteredTopK does: -0.0 ranks just below +0.0.
+    bits = logits.float().contiguous().view(torch.int32)
     bits = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
     keys = bits.to(torch.int64).bitwise_left_shift_(32).bitwise_or_(0xFFFFFFFF - cols)
     del bits
