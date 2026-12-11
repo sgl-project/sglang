@@ -182,25 +182,11 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
     return vr.get_frames_as_tensor(indices)
 
 
-def _resize_frames(
-    video, size, retry_on_cpu_after_gpu_oom, frames_per_call=None, **resize_kwargs
-):
+def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
     """Resize frames, retrying on CPU after a GPU OOM when enabled."""
 
     def run():
-        if frames_per_call is None or frames_per_call >= len(video):
-            return torchvision.transforms.functional.resize(
-                video, size, **resize_kwargs
-            )
-        # Each frame resizes on its own: slices give the same pixels in less memory.
-        return torch.cat(
-            [
-                torchvision.transforms.functional.resize(
-                    video[start : start + frames_per_call], size, **resize_kwargs
-                )
-                for start in range(0, len(video), frames_per_call)
-            ]
-        )
+        return torchvision.transforms.functional.resize(video, size, **resize_kwargs)
 
     def run_on_cpu():
         return torchvision.transforms.functional.resize(
@@ -406,14 +392,12 @@ def resize_qwen3_vl_video_frames(
     size: tuple[int, int],
     *,
     retry_on_cpu_after_gpu_oom: bool = False,
-    frames_per_call: int | None = None,
 ) -> torch.Tensor:
     """Resize TCHW uint8 frames to float as qwen-vl-utils does, each frame on its own."""
     video = _resize_frames(
         frames,
         list(size),
         retry_on_cpu_after_gpu_oom,
-        frames_per_call,
         interpolation=InterpolationMode.BICUBIC,
         antialias=True,
     )
@@ -438,35 +422,16 @@ def qwen3_vl_video_gpu_chunk_frames(
     temporal_patch_size: int,
 ) -> int:
     """Most frames to resize and normalize on the GPU in one call, in whole temporal patches."""
-    frames = _GPU_VIDEO_CHUNK_BUDGET_BYTES // _gpu_video_bytes_per_frame(
-        source_size, target_size
-    )
+    source_pixels = source_size[0] * source_size[1]
+    target_pixels = target_size[0] * target_size[1]
+    # Measured with torchvision 0.29 and Qwen3VLVideoProcessor: four float32 RGB
+    # copies of the target frame, or the antialias pass's buffer when downscaling.
+    bytes_per_frame = 16 * max(3 * target_pixels, source_pixels)
+    frames = _GPU_VIDEO_CHUNK_BUDGET_BYTES // bytes_per_frame
     frames = max(
         temporal_patch_size, frames // temporal_patch_size * temporal_patch_size
     )
     return min(frames, num_frames)
-
-
-def qwen3_vl_video_gpu_resize_frames(
-    *, source_size: tuple[int, int], target_size: tuple[int, int]
-) -> int:
-    """Most frames to resize on the GPU in one call: fewer than a temporal patch
-    once one patch exceeds the budget, as from an 8K source, and at least one."""
-    return max(
-        1,
-        _GPU_VIDEO_CHUNK_BUDGET_BYTES
-        // _gpu_video_bytes_per_frame(source_size, target_size),
-    )
-
-
-def _gpu_video_bytes_per_frame(
-    source_size: tuple[int, int], target_size: tuple[int, int]
-) -> int:
-    # Measured with torchvision 0.29 and Qwen3VLVideoProcessor: four float32 RGB
-    # copies of the target frame, or the antialias pass's buffer when downscaling.
-    return 16 * max(
-        3 * target_size[0] * target_size[1], source_size[0] * source_size[1]
-    )
 
 
 def qwen3_vl_video_gpu_chunks(
