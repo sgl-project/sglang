@@ -7,10 +7,23 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.arg_groups.choices import KV_CACHE_DTYPE_CHOICES
+from sglang.srt.arg_groups.choices import (
+    KV_CACHE_DTYPE_CHOICES,
+    QSA_INDEXER_DTYPE_CHOICES,
+)
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import platform_kv_cache_dtype
 from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    UnquantizedKVCacheMethod,
+)
+from sglang.srt.mem_cache.qsa_kv_pool import (
+    QSATokenToKVPool,
+    resolve_qsa_indexer_dtype,
+)
+from sglang.srt.model_executor import pool_configurator as pc
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -131,6 +144,133 @@ def _configurator(*, kv_cache_dtype_str):
     configurator.kv_cache_dtype = torch.uint8
     configurator.kv_cache_dtype_str = kv_cache_dtype_str
     return configurator
+
+
+_QSA_NAME = "example_platform_qsa_int8"
+
+
+class TestPlatformQSAIndexerDtype(CustomTestCase):
+    def setUp(self):
+        choices = list(QSA_INDEXER_DTYPE_CHOICES)
+        self.addCleanup(QSA_INDEXER_DTYPE_CHOICES.__setitem__, slice(None), choices)
+        registry = patch.dict(
+            platform_kv_cache_dtype._REGISTERED_QSA_INDEXER_DTYPES, clear=True
+        )
+        registry.start()
+        self.addCleanup(registry.stop)
+
+    def test_registration_adds_cli_choice_once_and_resolves(self):
+        platform_kv_cache_dtype.register_qsa_indexer_dtype(
+            _QSA_NAME, storage_dtype=torch.int8
+        )
+        platform_kv_cache_dtype.register_qsa_indexer_dtype(
+            _QSA_NAME, storage_dtype=torch.int8
+        )
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        args = parser.parse_args(
+            ["--model-path", "dummy", "--qsa-indexer-dtype", _QSA_NAME]
+        )
+        self.assertEqual(args.qsa_indexer_dtype, _QSA_NAME)
+        self.assertEqual(QSA_INDEXER_DTYPE_CHOICES.count(_QSA_NAME), 1)
+        self.assertEqual(resolve_qsa_indexer_dtype(_QSA_NAME), torch.int8)
+
+    def test_registration_rejects_built_in_and_conflicting_names(self):
+        for built_in in ("auto", "bfloat16", "fp8_e4m3"):
+            with self.subTest(built_in=built_in), self.assertRaisesRegex(
+                ValueError, "already built in"
+            ):
+                platform_kv_cache_dtype.register_qsa_indexer_dtype(
+                    built_in, storage_dtype=torch.int8
+                )
+        platform_kv_cache_dtype.register_qsa_indexer_dtype(
+            _QSA_NAME, storage_dtype=torch.int8
+        )
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            platform_kv_cache_dtype.register_qsa_indexer_dtype(
+                _QSA_NAME, storage_dtype=torch.float8_e4m3fn
+            )
+        with self.assertRaisesRegex(ValueError, "Unsupported --qsa-indexer-dtype"):
+            resolve_qsa_indexer_dtype("unknown_qsa_dtype")
+
+    def test_resolve_qsa_kv_pool_class_and_cell_size(self):
+        class CustomQSAPool(QSATokenToKVPool):
+            @classmethod
+            def qsa_bytes_per_token(
+                cls,
+                *,
+                kv_heads: int,
+                head_dim: int,
+                compress_ratio: int,
+                num_layers: int,
+                compressed_dtype: torch.dtype = torch.bfloat16,
+            ) -> int:
+                base = super().qsa_bytes_per_token(
+                    kv_heads=kv_heads,
+                    head_dim=head_dim,
+                    compress_ratio=compress_ratio,
+                    num_layers=num_layers,
+                    compressed_dtype=compressed_dtype,
+                )
+                return base + 4 * num_layers
+
+        platform_kv_cache_dtype.register_qsa_indexer_dtype(
+            _QSA_NAME, storage_dtype=torch.int8
+        )
+        platform = SimpleNamespace(get_kv_pool_cls=lambda *, kind: None)
+        with patch.object(kcc, "current_platform", platform):
+            self.assertIs(
+                kcc.KVCacheConfigurator._resolve_qsa_kv_pool_class(QSATokenToKVPool),
+                QSATokenToKVPool,
+            )
+
+        platform = SimpleNamespace(
+            get_kv_pool_cls=lambda *, kind: CustomQSAPool if kind == "qsa" else None
+        )
+        with patch.object(kcc, "current_platform", platform):
+            self.assertIs(
+                kcc.KVCacheConfigurator._resolve_qsa_kv_pool_class(QSATokenToKVPool),
+                CustomQSAPool,
+            )
+
+        bad_platform = SimpleNamespace(get_kv_pool_cls=lambda *, kind: object)
+        with (
+            patch.object(kcc, "current_platform", bad_platform),
+            self.assertRaisesRegex(TypeError, "expected a subclass of QSATokenToKVPool"),
+        ):
+            kcc.KVCacheConfigurator._resolve_qsa_kv_pool_class(QSATokenToKVPool)
+
+        qsa_profile = SimpleNamespace(kv_heads=2, head_dim=64, compress_ratio=4)
+        with (
+            patch.object(pc, "current_platform", platform),
+            patch.object(
+                pc, "get_model", return_value=SimpleNamespace(qsa_indexer_dtype=_QSA_NAME)
+            ),
+            patch(
+                "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+                return_value=qsa_profile,
+            ),
+        ):
+            cell_size = pc.DefaultPoolConfigurator._compute_qsa_cell_size(
+                hf_config=object(),
+                num_layers=3,
+                kv_shard_size=2,
+            )
+        # 2 * ((2 * 64 * 1 // 4 * 3) + 4 * 3) = 2 * (96 + 12) = 216
+        self.assertEqual(cell_size, 216)
+
+    def test_qwen_sparse_backend_accepts_qsa_pool_subclass(self):
+        class CustomQSAPool(QSATokenToKVPool):
+            pass
+
+        full_pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        full_pool.quant_method = UnquantizedKVCacheMethod()
+        full_pool.dtype = torch.bfloat16
+
+        pool = CustomQSAPool.__new__(CustomQSAPool)
+        pool.full_kv_pool = full_pool
+
+        self.assertTrue(QwenSparseAttnBackend._supports_fused_kv_pool(pool))
 
 
 if __name__ == "__main__":

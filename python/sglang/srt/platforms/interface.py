@@ -41,7 +41,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-KVPoolKind = Literal["mha", "mla", "dsa"]
+KVPoolKind = Literal["mha", "mla", "dsa", "qsa"]
 
 _LEGACY_KV_POOL_HOOKS: dict[str, str] = {
     "mha": "get_mha_kv_pool_cls",
@@ -202,21 +202,23 @@ class SRTPlatform(DeviceMixin):
         """Return this platform's KV pool class for ``kind``, or None.
 
         The class must subclass the in-tree pool for that kind
-        (``MHATokenToKVPool`` / ``MLATokenToKVPool`` / ``DSATokenToKVPool``)
-        and is constructed by the configurator with exactly the keyword
-        arguments the in-tree class receives, at every site the in-tree
-        class is built (standalone, the SWA composite, the hybrid-linear
-        full-attention leaf). Override ``_create_buffers`` to change how the
-        backing storage is carved; the rest of the pool (addressing, index
-        translation, PD registration) stays core's. ``None`` (the default)
-        means the in-tree class, which allocates on ``device`` and is
-        correct for any torch device.
+        (``MHATokenToKVPool`` / ``MLATokenToKVPool`` / ``DSATokenToKVPool`` /
+        ``QSATokenToKVPool``) and is constructed by the configurator with
+        exactly the keyword arguments the in-tree class receives, at every site
+        the in-tree class is built (standalone, the SWA composite, the
+        hybrid-linear full-attention leaf). Override ``_create_buffers`` to
+        change how the backing storage is carved; the rest of the pool
+        (addressing, index translation, PD registration) stays core's.
+        ``None`` (the default) means the in-tree class, which allocates on
+        ``device`` and is correct for any torch device.
 
         A platform that still overrides the removed
         ``get_{mha,mla,dsa}_kv_pool_cls`` hooks is served from them, with a
         deprecation warning.
         """
-        hook = _LEGACY_KV_POOL_HOOKS[kind]
+        hook = _LEGACY_KV_POOL_HOOKS.get(kind)
+        if hook is None:
+            return None
         legacy = getattr(self, hook, None)
         if legacy is None:
             return None
@@ -325,6 +327,17 @@ class SRTPlatform(DeviceMixin):
         ``--prefill-only-disable-kv-cache``. The platform must reject any pool
         kind it provides but cannot serve with the format, which core cannot
         detect, and any head size or feature it cannot serve.
+        """
+        return False
+
+    def supports_qsa_indexer_dtype(self, qsa_indexer_dtype: str) -> bool:
+        """Whether this out-of-tree platform serves a platform-registered QSA
+        indexer dtype.
+
+        Consulted only for ``--qsa-indexer-dtype`` values added with
+        ``register_qsa_indexer_dtype`` and only on out-of-tree platforms;
+        in-tree platforms always reject those values, and built-in dtypes are
+        validated as before.
         """
         return False
 
