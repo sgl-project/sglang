@@ -38,6 +38,16 @@ def test_train_and_predict(tmp_path):
         latency = predictor.predict_infer_time(batch)
         assert math.isfinite(latency) and latency > 0
 
+        scaled = MLTimePredictor(
+            None, None, None, str(model), prefill_scale_factor=2, decode_scale_factor=3
+        )
+        verify = ScheduleBatch([ScheduleRequest(4, 12)], prefill=False)
+        cached_prefill = ScheduleBatch([ScheduleRequest(1, 12)], prefill=True)
+        for step, factor in ((verify, 3), (cached_prefill, 2)):
+            assert scaled.predict_infer_time(
+                step
+            ) == factor * predictor.predict_infer_time(step)
+
 
 def _write_stage_steps(path: Path, *, pp_rank: int, pp_size: int, base_s: float):
     rows = []
