@@ -101,6 +101,20 @@ class TestOrjsonImportIsSafe(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"orjson": types.ModuleType("orjson")}):
             self.assertFalse(orjson_import_is_safe())
 
+    def test_unsafe_when_the_install_fails_part_way(self):
+        """A redirect whose meteorjson is missing, or a broken orjson build."""
+        for error in (
+            ModuleNotFoundError("No module named 'meteorjson'", name="meteorjson"),
+            ImportError("orjson.so: undefined symbol"),
+        ):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(
+                    json_response.importlib, "import_module", side_effect=error
+                ),
+            ):
+                self.assertFalse(orjson_import_is_safe())
+
 
 def _chat_response_with_top_logprobs(logprob: float) -> ChatCompletionResponse:
     top = [

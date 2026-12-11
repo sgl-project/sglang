@@ -16,8 +16,11 @@ It reads the syntax tree, so comments and strings never match. It rejects:
   * a qualified `ORJSONResponse` that resolves to `fastapi.responses`, such as
     `responses.ORJSONResponse` after `from fastapi import responses`.
 
-Names are resolved per file, not per scope. Dynamic imports such as
-`importlib.import_module("orjson")` are not checked.
+Names resolve through Python's scopes: an import inside one function does not
+reach another, a parameter or assignment shadows an outer import, and a class
+body is not visible from its methods. Within one scope an import wins over any
+other binding of the same name, so rebinding a FastAPI import is still flagged.
+Dynamic imports such as `importlib.import_module("orjson")` are not checked.
 """
 
 import ast
@@ -44,53 +47,139 @@ def _dotted_name(node: ast.expr):
     return ".".join(reversed(parts))
 
 
+class _Scope:
+    def __init__(self, parent, is_class: bool = False):
+        self.parent = parent
+        self.is_class = is_class
+        # name -> what an import binds it to, or None for any other binding.
+        self.names = {}
+
+    def bind_import(self, name: str, target: str) -> None:
+        self.names[name] = target
+
+    def bind_other(self, name: str) -> None:
+        self.names.setdefault(name, None)
+
+    def lookup(self, name: str):
+        """What `name` imports here, or None. An enclosing class body is
+        skipped, as Python skips it for the functions nested in it."""
+        scope, innermost = self, True
+        while scope is not None:
+            if (innermost or not scope.is_class) and name in scope.names:
+                return scope.names[name]
+            scope, innermost = scope.parent, False
+        return None
+
+
+class _Checker(ast.NodeVisitor):
+    def __init__(self):
+        self.scope = _Scope(None)
+        self.errors = []
+        self.uses = []  # (Attribute node, the scope it appears in)
+
+    def _visit_in(self, scope: _Scope, nodes) -> None:
+        outer, self.scope = self.scope, scope
+        for node in nodes:
+            self.visit(node)
+        self.scope = outer
+
+    def _function_scope(self, args: ast.arguments) -> _Scope:
+        scope = _Scope(self.scope)
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            scope.bind_other(arg.arg)
+        for arg in (args.vararg, args.kwarg):
+            if arg is not None:
+                scope.bind_other(arg.arg)
+        return scope
+
+    def visit_FunctionDef(self, node) -> None:
+        # Decorators, defaults and annotations run in the enclosing scope.
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        self.visit(node.args)
+        if node.returns is not None:
+            self.visit(node.returns)
+        self.scope.bind_other(node.name)
+        self._visit_in(self._function_scope(node.args), node.body)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Lambda(self, node) -> None:
+        self.visit(node.args)
+        self._visit_in(self._function_scope(node.args), [node.body])
+
+    def visit_ClassDef(self, node) -> None:
+        for expr in (*node.decorator_list, *node.bases, *node.keywords):
+            self.visit(expr)
+        self.scope.bind_other(node.name)
+        self._visit_in(_Scope(self.scope, is_class=True), node.body)
+
+    def visit_Import(self, node) -> None:
+        for alias in node.names:
+            if _is_orjson(alias.name):
+                self.errors.append(
+                    (node.lineno, f"`import {alias.name}`: import meteorjson")
+                )
+            if alias.asname:
+                self.scope.bind_import(alias.asname, alias.name)
+            else:
+                head = alias.name.split(".")[0]
+                self.scope.bind_import(head, head)
+
+    def visit_ImportFrom(self, node) -> None:
+        if node.level or not node.module:
+            for alias in node.names:
+                self.scope.bind_other(alias.asname or alias.name)
+            return
+        if _is_orjson(node.module):
+            self.errors.append(
+                (node.lineno, f"`from {node.module} import`: import meteorjson")
+            )
+            return
+        for alias in node.names:
+            if node.module == FASTAPI_RESPONSES and alias.name in (FASTAPI_CLASS, "*"):
+                self.errors.append(
+                    (
+                        node.lineno,
+                        f"`from {FASTAPI_RESPONSES} import {alias.name}`: "
+                        f"import {FASTAPI_CLASS} from sglang.srt.utils.json_response",
+                    )
+                )
+            self.scope.bind_import(
+                alias.asname or alias.name, f"{node.module}.{alias.name}"
+            )
+
+    def visit_ExceptHandler(self, node) -> None:
+        if node.name:
+            self.scope.bind_other(node.name)
+        self.generic_visit(node)
+
+    def visit_Name(self, node) -> None:
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.scope.bind_other(node.id)
+
+    def visit_Attribute(self, node) -> None:
+        if node.attr == FASTAPI_CLASS:
+            self.uses.append((node, self.scope))
+        self.generic_visit(node)
+
+
 def check_source(source: str, path: str = "<string>") -> list[tuple[int, str]]:
     """(line, message) for every banned import or use in `source`."""
-    tree = ast.parse(source, filename=path)
-    errors = []
-    bound = {}  # local name -> the module or object it names
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if _is_orjson(alias.name):
-                    errors.append(
-                        (node.lineno, f"`import {alias.name}`: import meteorjson")
-                    )
-                if alias.asname:
-                    bound[alias.asname] = alias.name
-                else:
-                    head = alias.name.split(".")[0]
-                    bound[head] = head
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if _is_orjson(node.module):
-                errors.append(
-                    (node.lineno, f"`from {node.module} import`: import meteorjson")
-                )
-                continue
-            for alias in node.names:
-                if node.module == FASTAPI_RESPONSES and alias.name in (
-                    FASTAPI_CLASS,
-                    "*",
-                ):
-                    errors.append(
-                        (
-                            node.lineno,
-                            f"`from {FASTAPI_RESPONSES} import {alias.name}`: "
-                            f"import {FASTAPI_CLASS} from sglang.srt.utils.json_response",
-                        )
-                    )
-                bound[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Attribute) and node.attr == FASTAPI_CLASS):
-            continue
+    checker = _Checker()
+    checker.visit(ast.parse(source, filename=path))
+    errors = list(checker.errors)
+    # Resolved after the whole file is read, so a binding later in a scope
+    # still counts, as it does at run time.
+    for node, scope in checker.uses:
         base = _dotted_name(node.value)
         if base is None:
             continue
         head, _, rest = base.partition(".")
-        if head not in bound:
+        target = scope.lookup(head)
+        if target is None:
             continue
-        resolved = bound[head] + ("." + rest if rest else "")
-        if resolved == FASTAPI_RESPONSES:
+        if target + ("." + rest if rest else "") == FASTAPI_RESPONSES:
             errors.append(
                 (
                     node.lineno,

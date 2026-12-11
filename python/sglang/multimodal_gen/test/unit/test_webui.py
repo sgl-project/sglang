@@ -5,9 +5,11 @@ import json
 import os
 import subprocess
 import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import meteorjson
 import pytest
 
 from sglang.multimodal_gen.apps.webui.minimax_h3 import (
@@ -228,36 +230,95 @@ def test_h3_generation_cleans_up_after_scheduler_error():
     sampling_params.cleanup_video_request.assert_called_once_with(request)
 
 
-def test_webui_refuses_to_start_when_gradio_would_get_the_real_orjson():
+def _webui_install(case):
+    """`sys.modules` entries that make Gradio and its `import orjson` resolve as
+    in a real install; building the UI fails the test."""
+    if case == "missing gradio":
+        return {"gradio": None}
+    gradio = types.ModuleType("gradio")
+    gradio.Blocks = Mock(side_effect=AssertionError("the UI was built"))
+    if case == "meteorjson redirect":
+        return {"gradio": gradio, "orjson": meteorjson}
+    return {"gradio": gradio, "orjson": types.ModuleType("orjson")}
+
+
+_INSTALL_HINT = "pip install gradio==6.1.0 'meteorjson[orjson]>=3.13.0,<4'"
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("real orjson", r"needs the meteorjson\[orjson\] extra"),
+        ("missing gradio", "could not import Gradio"),
+    ],
+)
+def test_webui_check_refuses_unsafe_installs(case, reason):
+    from sglang.multimodal_gen.apps.webui import require_gradio_json_redirect
+
+    with (
+        patch.dict(sys.modules, _webui_install(case)),
+        pytest.raises(RuntimeError, match=reason) as refused,
+    ):
+        require_gradio_json_redirect()
+
+    assert _INSTALL_HINT in str(refused.value)
+
+
+def test_webui_check_allows_the_meteorjson_redirect():
+    from sglang.multimodal_gen.apps.webui import require_gradio_json_redirect
+
+    with patch.dict(sys.modules, _webui_install("meteorjson redirect")):
+        require_gradio_json_redirect()
+
+
+@pytest.mark.parametrize("minimax_h3", [False, True])
+def test_exported_launcher_refuses_before_starting_either_ui(minimax_h3):
+    from sglang.multimodal_gen.apps import webui
     from sglang.multimodal_gen.apps.webui import main as webui_main
 
     with (
-        patch.object(webui_main, "orjson_import_is_safe", return_value=False),
+        patch.dict(sys.modules, _webui_install("real orjson")),
+        patch.object(webui_main, "is_minimax_h3", return_value=minimax_h3) as choose,
+        patch.object(webui_main, "run_minimax_h3_webui") as minimax_ui,
+        patch.object(webui_main, "sync_scheduler_client") as scheduler,
         pytest.raises(RuntimeError, match=r"meteorjson\[orjson\]"),
     ):
-        webui_main.require_gradio_json_redirect()
+        webui.run_sgl_diffusion_webui(SimpleNamespace(model_path="org/model"))
 
-    with patch.object(webui_main, "orjson_import_is_safe", return_value=True):
-        webui_main.require_gradio_json_redirect()
+    choose.assert_not_called()
+    minimax_ui.assert_not_called()
+    scheduler.initialize.assert_not_called()
 
 
-def test_serve_checks_the_gradio_json_redirect_before_launching():
+def test_exported_launcher_starts_the_ui_with_the_meteorjson_redirect():
+    from sglang.multimodal_gen.apps import webui
+    from sglang.multimodal_gen.apps.webui import main as webui_main
+
+    server_args = SimpleNamespace(model_path="org/model")
+    with (
+        patch.dict(sys.modules, _webui_install("meteorjson redirect")),
+        patch.object(webui_main, "is_minimax_h3", return_value=True),
+        patch.object(webui_main, "run_minimax_h3_webui") as minimax_ui,
+    ):
+        webui.run_sgl_diffusion_webui(server_args)
+
+    minimax_ui.assert_called_once_with(server_args)
+
+
+@pytest.mark.parametrize("case", ["real orjson", "missing gradio"])
+def test_serve_refuses_before_launching_anything(case):
     from sglang.multimodal_gen.runtime.entrypoints.cli import serve
 
     with (
+        patch.dict(sys.modules, _webui_install(case)),
         patch.object(
             serve.ServerArgs,
             "from_cli_args",
             return_value=SimpleNamespace(webui=True),
         ),
-        patch.object(
-            serve,
-            "require_gradio_json_redirect",
-            side_effect=RuntimeError("real orjson"),
-        ),
         patch.object(serve, "dispatch_launch") as launch,
         patch.object(serve, "run_sgl_diffusion_webui") as run_webui,
-        pytest.raises(RuntimeError, match="real orjson"),
+        pytest.raises(RuntimeError, match="pip install gradio"),
     ):
         serve.execute_serve_cmd(SimpleNamespace(), [])
 

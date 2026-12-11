@@ -34,13 +34,16 @@ def orjson_import_is_safe() -> bool:
     """Whether a library's own ``import orjson`` stays off the vulnerable orjson.
 
     True when orjson is not installed, or when the ``meteorjson[orjson]`` extra
-    redirects that import to meteorjson. A library that imports orjson itself
-    (Gradio does) renders with whatever this import returns.
+    redirects that import to meteorjson. False for the real orjson, and for an
+    install or redirect that fails part-way. A library that imports orjson
+    itself (Gradio does) renders with whatever this import returns.
     """
     try:
         module = importlib.import_module("orjson")
+    except ModuleNotFoundError as error:
+        return error.name == "orjson"
     except ImportError:
-        return True
+        return False
     return module is meteorjson
 
 

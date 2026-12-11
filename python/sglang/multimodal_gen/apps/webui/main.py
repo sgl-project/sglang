@@ -1,3 +1,4 @@
+import importlib
 import os
 
 from sglang.multimodal_gen.apps.webui.minimax_h3 import (
@@ -18,22 +19,33 @@ from sglang.srt.utils.json_response import orjson_import_is_safe
 
 logger = init_logger(__name__)
 
+WEBUI_INSTALL_COMMAND = "pip install gradio==6.1.0 'meteorjson[orjson]>=3.13.0,<4'"
+
 
 def require_gradio_json_redirect() -> None:
-    """Refuse to serve the WebUI when Gradio would render with the real orjson.
+    """Refuse to serve the WebUI unless Gradio imports and renders with meteorjson.
 
     Gradio imports orjson itself, so SGLang's own switch to meteorjson does not
-    cover it; the ``meteorjson[orjson]`` extra redirects that import.
+    cover it; the ``meteorjson[orjson]`` extra redirects that import. Gradio is
+    imported here so a missing or broken install fails before anything starts.
     """
+    try:
+        importlib.import_module("gradio")
+    except Exception as error:
+        raise RuntimeError(
+            f"--webui could not import Gradio ({error!r}). Run "
+            f"{WEBUI_INSTALL_COMMAND} and start the server again."
+        ) from error
     if not orjson_import_is_safe():
         raise RuntimeError(
             "--webui needs the meteorjson[orjson] extra: Gradio renders every "
             "response with orjson, which has unpatched code-execution bugs. Run "
-            "pip install 'meteorjson[orjson]>=3.13.0,<4' and start the server again."
+            f"{WEBUI_INSTALL_COMMAND} and start the server again."
         )
 
 
 def run_sgl_diffusion_webui(server_args: ServerArgs):
+    require_gradio_json_redirect()
     if is_minimax_h3(server_args):
         return run_minimax_h3_webui(server_args)
 
