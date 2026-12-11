@@ -11,8 +11,9 @@ use super::glm53::has_negative_zero;
 use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
-use super::qwen38::{template_args, template_tools};
+use super::qwen38::template_args;
 use super::template_context::PreservedRequest;
+use super::template_tools;
 use crate::py::py_truthy;
 use crate::render::RenderError;
 use crate::render::reasoning::{EFFORT_TIERS, requested_effort};
