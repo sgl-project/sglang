@@ -57,10 +57,17 @@ def validate_list_i64_1d(v: Any) -> list[int]:
 
 def validate_optional_list_i64_1d_2d(
     v: Any,
-) -> list[int] | list[list[int]] | None:
-    """Validates type: list[int] | list[list[int]] | None"""
+) -> list[int] | list[list[int]] | array | list[array] | None:
+    """Validates type: list[int] | list[list[int]] | None, or the array('q')
+    forms SGLANG_FAST_INPUT_IDS produces (sglang.srt.entrypoints.fast_input_ids)."""
     if v is None:
         # Accept None
+        return v
+    if isinstance(v, array):
+        # Accept array('q'): ids SGLANG_FAST_INPUT_IDS read from the request
+        # body (sglang.srt.entrypoints.fast_input_ids); already int64.
+        if v.typecode != "q":
+            raise ValueError(f"array must have typecode 'q'; got {v.typecode!r}")
         return v
     if not isinstance(v, list):
         raise ValueError(f"must be list or null; got {type(v).__name__}")
@@ -70,6 +77,12 @@ def validate_optional_list_i64_1d_2d(
     if isinstance(v[0], int):
         # Accept list[int]
         return validate_list_i64_1d(v)
+    if isinstance(v[0], array):
+        # Accept list[array('q')]: a batch read by SGLANG_FAST_INPUT_IDS
+        for i, row in enumerate(v):
+            if not isinstance(row, array) or row.typecode != "q":
+                raise ValueError(f"row {i}: must be array('q')")
+        return v
     if isinstance(v[0], list):
         # Accept list[list[int]]
         for i, row in enumerate(v):
