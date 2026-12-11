@@ -28,6 +28,7 @@ from sglang.srt.eplb.expert_location import (
 )
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import get_bool_env_var, is_npu
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 _is_npu = is_npu()
 if _is_npu:
@@ -59,6 +60,7 @@ class ExpertLocationUpdater:
         Returns a map of layer_id to expert_ids that are missing due to rank
         failures during fault conditions when elastic EP is enabled.
         """
+        assert_weight_cache_inactive("moving experts")
         if self._first_execution:
             self._first_execution = False
             torch.get_device_module().empty_cache()

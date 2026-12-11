@@ -65,6 +65,11 @@ _TRITON_KERNELS = [
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
     ("beam_shared_context", "shared_context_attention"),
     ("beam_shared_context_split_kv", "shared_context_attention_split_kv"),
+    ("beam_shared_context_variable_width", "shared_context_attention_variable_width"),
+    (
+        "beam_shared_context_variable_width_stream_k",
+        "shared_context_attention_variable_width_stream_k",
+    ),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
@@ -290,6 +295,18 @@ for _mod, _fn, _backend, _device in [
         KernelBackend.FLYDSL,
         CapabilityRequirement.HIP,
     ),
+    (
+        "dflash_draft_swa_verify",
+        "draft_swa_verify_fwd",
+        KernelBackend.TRITON,
+        CapabilityRequirement.HIP,
+    ),
+    (
+        "dflash_draft_verify_metadata",
+        "fill_draft_verify_metadata",
+        KernelBackend.TRITON,
+        CapabilityRequirement.HIP,
+    ),
 ]:
     register_kernel(
         KernelSpec(
@@ -394,6 +411,18 @@ register_kernel(
         capabilities=frozenset(
             CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
             for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_replayssm_verify_cuda",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda:gdn_replayssm_verify_cuda",
+        # tcgen05; built and checked on SM100 and SM103.
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((10, 0), (10, 3))
         ),
     )
 )
@@ -703,19 +732,24 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
-# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only.
+# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
+# HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.attention.dsa.litetopk_prefill.indexer_topk:{_fn}",
-            capabilities=frozenset(
-                {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
-            ),
+    for _backend, _target in (
+        (KernelBackend.JIT, f"indexer_topk:{_fn}"),
+        (KernelBackend.HALOPS, f"halops_indexer_topk:halops_{_fn}"),
+    ):
+        register_kernel(
+            KernelSpec(
+                op=f"attention.{_fn}",
+                backend=_backend,
+                target=f"sglang.kernels.ops.attention.dsa.litetopk_prefill.{_target}",
+                capabilities=frozenset(
+                    {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+                ),
+            )
         )
-    )
-del _fn
+del _fn, _backend, _target
 
 # Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
 # QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).
@@ -851,6 +885,14 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.flashindexer_select_heads_fused",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.flashindexer_select_heads:flashindexer_select_heads_fused",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),
@@ -876,3 +918,15 @@ register_kernel(
         ),
     )
 )
+
+
+for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.vidu_s3_rope:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name

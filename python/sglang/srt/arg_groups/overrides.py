@@ -1354,18 +1354,27 @@ def _deterministic_attention_backend(view: Any) -> dict:
     decode_note = ""
     if decode_backend == "aiter":
         # AITER paged decode reduces fixed 256-token KV partitions per request, so it is
-        # batch-invariant (verified on gfx950); MLA decode sizes its KV splits by batch
-        # size, and speculative decoding would run AITER's unverified verify kernels.
+        # batch-invariant (verified on gfx950). MLA decode is too with a fixed KV split
+        # count, which the backend sets in deterministic mode; verified for the bf16
+        # KV cache without decode context parallelism. Speculative decoding would run
+        # AITER's unverified verify kernels.
         if (
             is_gfx95_supported()
-            and not use_mla_backend(view)
+            and (
+                not use_mla_backend(view)
+                or (
+                    view.kv_cache_dtype in ("auto", "bf16", "bfloat16")
+                    and view.dcp_size == 1
+                )
+            )
             and view.speculative_algorithm is None
         ):
             decode_choices.append("aiter")
         else:
             decode_note = (
-                " (aiter decode is accepted only on gfx950, for non-MLA models and "
-                "without speculative decoding)"
+                " (aiter decode is accepted only on gfx950, without speculative "
+                "decoding, and for MLA models only with a bf16 KV cache and no "
+                "--dcp-size)"
             )
 
     prefill_choices = list(DETERMINISTIC_ATTENTION_BACKEND_CHOICES)
@@ -1472,6 +1481,8 @@ def _attention_backend_default(view: Any) -> dict:
 @register_post_process
 def _mla_backend_page_constraints(view: Any) -> dict:
     """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
     page_size = view.page_size
     if (
         view.attention_backend == "flashmla"
@@ -1508,8 +1519,14 @@ def _mla_backend_page_constraints(view: Any) -> dict:
     ):
         # 128 runs on trtllm-gen's dynamic tokens-per-page kernels (flashinfer
         # >= 0.6.12), which require GQA and equal QK/V head dims — validated at
-        # TRTLLMHAAttnBackend init where the model config is known.
-        if page_size not in [16, 32, 64, 128]:
+        # TRTLLMHAAttnBackend init where the model config is known. A DSA
+        # model keeps its 64 * index_kpool page; the backend reads it as
+        # 64-token pages.
+        if page_size not in [16, 32, 64, 128] and not (
+            page_size is not None
+            and page_size % 64 == 0
+            and is_deepseek_dsa(model_config_of(view).hf_config)
+        ):
             logger.warning(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
             )
