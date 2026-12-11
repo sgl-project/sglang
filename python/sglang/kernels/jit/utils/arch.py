@@ -192,6 +192,15 @@ def get_default_target_flags(
             else:
                 flags.append("-DHIP_FP8_TYPE_E4M3=1")
         return flags
+    if is_musa_runtime():
+        if arch is None:
+            arch = get_compile_arch()
+        return [
+            arch.jit_flag,
+            "-std=c++20",
+            "-O3",
+            "-DUSE_MUSA=1",
+        ]
     else:
         if arch is None:
             arch = get_compile_arch()
