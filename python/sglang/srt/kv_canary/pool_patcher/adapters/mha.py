@@ -8,6 +8,7 @@ from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
     make_row_source,
 )
+from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 
 
 def attach_mha(
@@ -45,4 +46,5 @@ def attach_mha(
         has_v_half=True,
         page_size=pool.page_size,
     )
+    patch_cpu_copy_methods(pool, group=group)
     return (group,)
