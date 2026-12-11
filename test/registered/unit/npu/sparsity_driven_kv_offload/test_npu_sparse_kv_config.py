@@ -7,9 +7,9 @@ import pytest
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import config
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
 MODEL_CONFIG = SimpleNamespace(
     num_attention_heads=128,
