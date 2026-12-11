@@ -888,10 +888,24 @@ class _CallScanner:
                 self._name_line = "".join(self._parts)
                 self._parts = []
                 pos = newline + 1
-            call_end = _CALL_END_RE.search(data, pos)
+            search_pos = pos
+            call_end = None
+            while True:
+                m = _CALL_END_RE.search(data, search_pos)
+                if m is None:
+                    break
+                if m.start() > 0:
+                    at_bol = data[m.start() - 1] == "\n"
+                else:
+                    prev = "".join(self._parts)
+                    at_bol = (not prev) or prev.endswith("\n")
+                if at_bol:
+                    call_end = m
+                    break
+                search_pos = m.start() + 1
             if call_end is None:
                 # The end of the body may be the start of the closing lines.
-                settled = max(pos, len(data) - _CALL_END_OVERLAP)
+                settled = max(pos, len(data) - (_CALL_END_OVERLAP + 1))
                 self._parts.append(data[pos:settled])
                 self._held = data[settled:]
                 return events
