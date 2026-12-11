@@ -9,6 +9,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
+import contextlib
 import sys
 import threading
 import unittest
@@ -462,6 +463,120 @@ class TestWeightUpdateSessionFinalization(CustomTestCase):
                                 torch.equal(param.data, ref_param.data), name
                             )
                             self.assertEqual(param.data_ptr(), pointers[name])
+
+
+class TestFlashInferTrtllmBf16Routing(CustomTestCase):
+    """Which BF16 kernel runs, and with which routing, for each top-k output.
+
+    The MoE modules are imported in the tests: importing the runner module
+    before the quantization methods would be a circular import."""
+
+    def _run(self, topk_output, *, apply_on_input=False, top_k=1):
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+
+        calls = {}
+
+        def kernel(name):
+            def run(**kwargs):
+                calls[name] = kwargs
+                return torch.zeros_like(kwargs["hidden_states"])
+
+            return run
+
+        fused_moe = ModuleType("flashinfer.fused_moe")
+        fused_moe.trtllm_bf16_routed_moe = kernel("routed")
+        fused_moe.trtllm_bf16_moe = kernel("from_logits")
+        flashinfer = ModuleType("flashinfer")
+        flashinfer.__path__ = []
+        flashinfer.fused_moe = fused_moe
+        hidden = torch.full((2, 4), 2.0, dtype=torch.bfloat16)
+        dispatch = StandardDispatchOutput(
+            hidden_states=hidden, hidden_states_scale=None, topk_output=topk_output
+        )
+        quant_info = SimpleNamespace(
+            gemm1_weights=None,
+            gemm2_weights=None,
+            gemm1_clamp_limit=None,
+            global_num_experts=4,
+            local_expert_offset=0,
+        )
+        runner_config = SimpleNamespace(
+            activation="silu",
+            is_gated=True,
+            num_fused_shared_experts=0,
+            top_k=top_k,
+            routing_method_type=None,
+            routed_scaling_factor=None,
+            intermediate_size_per_partition=8,
+            num_local_experts=4,
+            apply_router_weight_on_input=apply_on_input,
+        )
+        fi = flashinfer_trtllm
+        with (
+            patch.dict(
+                sys.modules,
+                {"flashinfer": flashinfer, "flashinfer.fused_moe": fused_moe},
+            ),
+            patch.object(
+                fi, "use_symmetric_memory", lambda *a, **k: contextlib.nullcontext()
+            ),
+            patch.object(fi, "get_parallel", lambda: SimpleNamespace(tp_group=None)),
+            patch.object(fi, "is_allocation_symmetric", lambda: False),
+            patch.object(fi, "trtllm_moe_enable_pdl", lambda num_tokens: False),
+            patch.object(
+                fi, "get_activation_type", lambda activation, is_gated=True: 0
+            ),
+        ):
+            fi.fused_experts_none_to_flashinfer_trtllm_bf16(
+                dispatch, quant_info, runner_config
+            )
+        return hidden, calls
+
+    def test_expert_placement_routes_through_the_materialized_top_k(self):
+        from sglang.srt.layers.moe.topk import BypassedTopKOutput, StandardTopKOutput
+        from sglang.srt.layers.moe.utils import RoutingMethodType
+
+        logits = torch.zeros(2, 4)
+        weights = torch.tensor([[0.5], [0.25]])
+        ids = torch.tensor([[1], [2]], dtype=torch.int32)
+        standard = StandardTopKOutput(
+            topk_weights=weights, topk_ids=ids, router_logits=logits
+        )
+        bypassed = BypassedTopKOutput(
+            hidden_states=torch.zeros(2, 4),
+            raw_router_logits=logits,
+            topk_config=SimpleNamespace(renormalize=False, top_k=1),
+            expert_location_dispatch_info=object(),  # EPLB placement
+        )
+        with patch.object(
+            BypassedTopKOutput, "to_standard", lambda self, layer_id=None: standard
+        ):
+            _, calls = self._run(bypassed)
+        self.assertNotIn("from_logits", calls)
+        routed = calls["routed"]
+        self.assertTrue(torch.equal(routed["topk_ids"][0], ids))
+        self.assertTrue(torch.equal(routed["topk_ids"][1], weights))
+        self.assertEqual(routed["routing_method_type"], RoutingMethodType.TopK)
+
+    def test_router_weights_on_the_input_scale_the_input(self):
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        weights = torch.tensor([[0.5], [0.25]])
+        ids = torch.tensor([[1], [2]], dtype=torch.int32)
+        standard = StandardTopKOutput(
+            topk_weights=weights, topk_ids=ids, router_logits=torch.zeros(2, 4)
+        )
+        hidden, calls = self._run(standard, apply_on_input=True)
+        routed = calls["routed"]
+        want = (hidden * weights.to(hidden.dtype)).float()
+        self.assertTrue(torch.equal(routed["hidden_states"].float(), want))
+        self.assertTrue(torch.equal(routed["topk_ids"][0], ids))
+        self.assertTrue(torch.equal(routed["topk_ids"][1], torch.ones_like(weights)))
+        with self.assertRaises(AssertionError):
+            self._run(standard, apply_on_input=True, top_k=2)
 
 
 if __name__ == "__main__":

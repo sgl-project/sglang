@@ -2264,6 +2264,17 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.layers.moe.utils import RoutingMethodType
 
+    topk_output = dispatch_output.topk_output
+    if TopKOutputChecker.format_is_bypassed(topk_output) and (
+        topk_output.num_token_non_padded is not None
+        or topk_output.expert_location_dispatch_info is not None
+    ):
+        # The kernel routes from logits, which knows neither expert placement
+        # (EPLB, redundant experts) nor padding: materialize the top-k first and
+        # take the routed kernel, as the FP8 path does.
+        dispatch_output = dispatch_output._replace(
+            topk_output=topk_output.to_standard()
+        )
     materialized_topk = not use_routed_topk and TopKOutputChecker.format_is_standard(
         dispatch_output.topk_output
     )
@@ -2332,7 +2343,26 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
             elif routing_method_type == RoutingMethodType.DeepSeekV3:
                 routing_method_type = RoutingMethodType.TopK
 
-            routing = _get_routing_for_flashinfer_routed(topk_output)
+            if runner_config.apply_router_weight_on_input:
+                # The kernel weights each expert's output. A model that weights
+                # the expert's input instead (Llama 4, top-1) gets that done
+                # here, with unit weights for the kernel, as the Triton runner
+                # does.
+                assert runner_config.top_k == 1, (
+                    "apply_router_weight_on_input requires top_k == 1"
+                )
+                if defer_finalize:
+                    raise NotImplementedError(
+                        "BF16 deferred finalize with router weights on the input"
+                    )
+                weights = topk_output.topk_weights
+                hidden_states = hidden_states * weights.to(hidden_states.dtype)
+                routing = (
+                    topk_output.topk_ids.contiguous(),
+                    torch.ones_like(weights).contiguous(),
+                )
+            else:
+                routing = _get_routing_for_flashinfer_routed(topk_output)
             final_hidden_states = trtllm_bf16_routed_moe(
                 topk_ids=routing,
                 hidden_states=hidden_states,
