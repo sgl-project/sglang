@@ -188,6 +188,32 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
 
 
 _FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
+# Decode / verify attention o_proj + all-reduce + boundary in one TLX launch; the workspace is made at load time.
+_TLX_FUSED_O_PROJ = envs.SGLANG_USE_TLX_FUSED_O_PROJ.get()
+_fused_o_proj_ws = None
+
+
+def _make_fused_o_proj_workspace(hidden: int) -> None:
+    """The fused o_proj launch's peer-mapped buffers for the TP group, once. Collective: at load time only."""
+    global _fused_o_proj_ws
+    if not (_TLX_FUSED_O_PROJ and _fused_o_proj_ws is None and torch.version.hip):
+        return
+    from sglang.kernels.ops.communication import tlx as tlx_comm
+
+    group = get_parallel().tp_group
+    if group.world_size not in (2, 4, 8) or not tlx_comm.collectives_supported(
+        group.device
+    ):
+        logger.warning(
+            "SGLANG_USE_TLX_FUSED_O_PROJ needs gfx950, a 2/4/8-rank TP group and TLX that keeps volatile spin "
+            "loops; using the separate o_proj, all-reduce and boundary"
+        )
+        return
+    _fused_o_proj_ws = tlx_comm.make_mm_all_reduce_norm_residual_norm_workspace(
+        hidden, group.device_group
+    )
+
+
 # gfx950 only: gfx1250 has its own split-K head configs (_gfx1250_lmhead_applies).
 _TRITON_LMHEAD = (
     envs.SGLANG_ROCM_MUSE_TRITON_LMHEAD.get() and is_hip() and is_gfx95_supported()
@@ -849,9 +875,11 @@ class MuseSpark1xAttention(nn.Module):
         forward_batch: ForwardBatch,
         reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        o_proj_input: bool = False,
     ) -> torch.Tensor:
         """``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` from the boundary kernel: the QKV projection
-        runs on the FP8 weight copy when both exist for this width."""
+        runs on the FP8 weight copy when both exist for this width. ``o_proj_input`` returns the output projection's
+        input (this rank's head columns) instead, for a caller that runs the projection itself."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         prefill_fp8 = _prefill_fp8_rows(forward_batch, hidden_states.shape[0])
@@ -917,6 +945,8 @@ class MuseSpark1xAttention(nn.Module):
             )
         else:
             output = self._fused_o_norm_gate.forward(output, o_gate)
+        if o_proj_input:
+            return output
         o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
@@ -1752,13 +1782,21 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 reduce=False,
             )
             attn_output = sp_reduce_scatter(partial, sp.padded, push=sp.verify)
+        elif self._fused_o_proj_applies(attn_input, forward_batch):
+            attn_output = None
         else:
             attn_output = self.self_attn(
                 positions, attn_input, forward_batch, x_fp8=attn_input_fp8
             )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if (
+        if attn_output is None:
+            # o_proj + all-reduce + attention boundary (with the FFN input's FP8 copy where the joint router wants it)
+            # in one launch.
+            ffn_input, stream, ffn_input_fp8 = self._fused_o_proj_boundary(
+                positions, attn_input, attn_input_fp8, stream, forward_batch
+            )
+        elif (
             _DENSE_FP8
             and self.is_moe_layer
             and (
@@ -1891,6 +1929,67 @@ class MuseSpark1xDecoderLayer(nn.Module):
         )
         _copy_aux(aux_out, stream)
         return stream, next_attn_input, None
+
+    def _fused_o_proj_applies(
+        self, attn_input: torch.Tensor, forward_batch: ForwardBatch
+    ) -> bool:
+        if _fused_o_proj_ws is None:
+            return False
+        from sglang.kernels.ops.communication import tlx as tlx_comm
+
+        mode = forward_batch.forward_mode
+        weight = self.self_attn.o_proj.weight
+        return (
+            (mode.is_decode() or mode.is_target_verify())
+            and weight.dtype == torch.bfloat16
+            and weight.dim() == 2
+            and tlx_comm.mm_all_reduce_norm_residual_norm_supported(
+                attn_input.shape[0],
+                weight.shape[0],
+                weight.shape[1],
+                _fused_o_proj_ws.world,
+            )
+        )
+
+    def _fused_o_proj_boundary(
+        self, positions, attn_input, attn_input_fp8, stream, forward_batch
+    ):
+        from sglang.kernels.ops.communication import tlx as tlx_comm
+
+        o_input = self.self_attn(
+            positions,
+            attn_input,
+            forward_batch,
+            x_fp8=attn_input_fp8,
+            o_proj_input=True,
+        )
+        boundary = self._fused_attn_boundary
+        boundary._ensure_cached_weights(torch.bfloat16)
+        rows = o_input.shape[0]
+        fp8_out = (
+            _DENSE_FP8 and self.is_moe_layer and rows <= router_pooler.FP8_JOINT_MAX_M
+        )
+        gate = boundary._use_residual_gate and boundary._cc_alpha.numel() > 0
+        out, new_stream, out_fp8, out_scale = tlx_comm.mm_all_reduce_norm_residual_norm(
+            o_input.contiguous(),
+            self.self_attn.o_proj.weight,
+            stream.contiguous(),
+            _fused_o_proj_ws,
+            post_weight=boundary._cc_post_weight
+            if boundary._post_norm.has_weight
+            else None,
+            post_norm_input_scale=boundary._post_norm_is_input_scale,
+            pre_weight=boundary._cc_pre_weight
+            if boundary._pre_norm.has_weight
+            else None,
+            alpha=boundary._cc_alpha if gate else None,
+            beta=boundary._cc_beta if gate else None,
+            post_eps=boundary._post_norm.eps,
+            pre_eps=boundary._pre_norm.eps,
+            pre_norm_bf16=False,
+            fp8_out=fp8_out,
+        )
+        return out, new_stream, ((out_fp8, out_scale) if fp8_out else None)
 
     def self_attn_input_norm(self, stream: torch.Tensor) -> torch.Tensor:
         return self.self_attn.pre_attn_norm(stream).to(torch.bfloat16)
@@ -2669,6 +2768,7 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     @torch.no_grad()
     def post_load_weights(self) -> None:
+        _make_fused_o_proj_workspace(int(self.config.hidden_size))
         moe_layers = [
             layer.mlp
             for layer in self.model.layers

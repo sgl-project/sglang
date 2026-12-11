@@ -1189,6 +1189,11 @@ class Envs:
     # gfx950: BF16/FP16 unquantized linears without bias run the vendored tlx.ops.mm
     # (sglang.kernels.ops.gemm.tlx) ahead of every other dense GEMM path. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_GEMM = EnvBool(False)
+    # gfx950 Muse Spark decode / verify (1-64 rows, no sequence parallelism): the attention output projection, its TP
+    # all-reduce and the attention boundary run as one persistent TLX launch (communication.tlx
+    # .mm_all_reduce_norm_residual_norm) instead of three. It needs every CU resident and a Triton that keeps volatile
+    # spin loops (uTLX 3.9.0.post8 or later, or fbtriton).
+    SGLANG_USE_TLX_FUSED_O_PROJ = EnvBool(False)
     # gfx950: the FP8 prefill dense GEMMs (QKV + gate, O, expert pooler / unpooler; kernels/ops/gemm/fp8_prefill_gemm.py)
     # run the vendored tlx.ops.mm_fp8 instead of aiter's CK a8w8 kernel. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_FP8_PREFILL_GEMM = EnvBool(False)

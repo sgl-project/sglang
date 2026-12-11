@@ -234,14 +234,16 @@ def mm_all_reduce_norm_residual_norm(
     post_eps: float,
     pre_eps: float,
     pre_norm_bf16: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(out, new_stream)`` on every rank: ``norm_residual_norm(stream, all_reduce(x @ weight.T), ...)`` in one launch.
+    fp8_out: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """``(out, new_stream, out_fp8, out_scale)`` on every rank: ``norm_residual_norm(stream, all_reduce(x @ weight.T),
+    ...)`` in one launch, with ``fp8_out`` also the output's per-row E4M3 copy and FP32 scales (max |row| / 448).
     ``x`` [T, K] BF16 (this rank's input columns), ``weight`` [H, K] BF16, ``stream`` [T, H] FP32."""
     from sglang.kernels.ops.communication.tlx_mm_all_reduce_norm_residual_norm import (
         mm_all_reduce_norm_residual_norm as _fused,
     )
 
-    out, new_stream, _, _ = _fused(
+    return _fused(
         x,
         weight,
         stream,
@@ -254,5 +256,5 @@ def mm_all_reduce_norm_residual_norm(
         post_eps=post_eps,
         pre_eps=pre_eps,
         pre_norm_bf16=pre_norm_bf16,
+        fp8_out=fp8_out,
     )
-    return out, new_stream
