@@ -1,10 +1,16 @@
+import itertools
 import sys
 
 import pytest
 import torch
 from torch import nn
 
+from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.mm_utils import embed_mm_inputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
@@ -83,6 +89,146 @@ def test_vit_graph_replays_current_attention_and_position_metadata():
     torch.testing.assert_close(
         small_after_growth, torch.full_like(small_after_growth, 7)
     )
+
+
+class _DoublingBlock(_BoundaryBlock):
+    def forward(self, x, *, cu_seqlens, position_embeddings, output_ws=None):
+        return x * 2
+
+
+class _DoublingTower(_VisionTower):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([_DoublingBlock()])
+
+
+_HIDDEN = 8
+_FRAME_TOKENS = 6
+
+
+@pytest.fixture
+def single_rank_embedding_path():
+    override = get_context().override_server_args(tp_size=1)
+    override.install()
+    try:
+        with get_parallel().override(attn_tp_rank=0, attn_tp_size=1, tp_size=1):
+            yield
+    finally:
+        override.restore()
+
+
+def _encoder(runner):
+    """One attention segment per offset span, like Qwen3-VL's per-frame cu_seqlens:
+    a (2, h, w) video has the graph key of two (1, h, w) images."""
+
+    def encode(items):
+        x = torch.cat([item.feature for item in items])
+        if runner is None:
+            return x * 2
+        spans = [end - start + 1 for item in items for start, end in item.offsets]
+        cu_seqlens = torch.tensor(
+            [0, *itertools.accumulate(spans)], dtype=torch.int32, device="cuda"
+        )
+        positions = torch.zeros(x.shape[0], 1, device="cuda")
+        return runner.run(x, cu_seqlens, None, (positions, positions))
+
+    return encode
+
+
+def _media(modality, seed, frames):
+    """An item and its prompt: one text token, then one placeholder run per frame."""
+    item = MultimodalDataItem(
+        modality=modality,
+        hash=seed,
+        feature=torch.randn(
+            frames * _FRAME_TOKENS,
+            _HIDDEN,
+            generator=torch.Generator().manual_seed(seed),
+        ).cuda(),
+    )
+    item.set_pad_value()
+    return item, frames
+
+
+def _request(*media):
+    tokens, items = [], []
+    for item, frames in media:
+        offsets = []
+        for _ in range(frames):
+            tokens.append(1)
+            offsets.append((len(tokens), len(tokens) + _FRAME_TOKENS - 1))
+            tokens.extend(item.padding_sequence(_FRAME_TOKENS))
+        item.offsets = offsets
+        items.append(item)
+    return MultimodalInputs(mm_items=items), tokens
+
+
+def _embed(requests, runner):
+    mm_inputs = [mm_input for mm_input, _ in requests]
+    input_ids = torch.tensor(
+        [token for _, tokens in requests for token in tokens], device="cuda"
+    )
+    placeholders = input_ids != 1
+    encode = _encoder(runner)
+    embeds, _ = embed_mm_inputs(
+        mm_inputs_list=mm_inputs,
+        extend_prefix_lens=[0] * len(requests),
+        extend_seq_lens=[len(tokens) for _, tokens in requests],
+        input_ids=input_ids,
+        input_embedding=nn.Embedding(4, _HIDDEN, device="cuda"),
+        data_embedding_func_mapping={Modality.IMAGE: encode, Modality.VIDEO: encode},
+    )
+    return embeds[placeholders]
+
+
+def _batches():
+    image, video = Modality.IMAGE, Modality.VIDEO
+    return {
+        # Each multi-frame video takes the whole-request path: one encode each.
+        "two_videos_of_one_grid": [
+            _request(_media(video, 11, frames=2)),
+            _request(_media(video, 12, frames=2)),
+        ],
+        # Images are encoded before videos and scattered after both.
+        "image_and_one_frame_video": [
+            _request(_media(image, 21, frames=1)),
+            _request(_media(video, 22, frames=1)),
+        ],
+        # One-frame videos of two requests share one per-item encode.
+        "two_one_frame_videos_and_a_two_frame_video": [
+            _request(_media(video, 31, frames=1)),
+            _request(_media(video, 32, frames=1)),
+            _request(_media(video, 33, frames=2)),
+        ],
+    }
+
+
+@pytest.mark.parametrize("cache_mb", [0, 100])
+@pytest.mark.parametrize("case", list(_batches()))
+def test_encoder_outputs_of_one_forward_survive_later_replays_of_their_graph(
+    case, cache_mb, single_rank_embedding_path
+):
+    """A forward holds each encode result until it scatters them all, while a
+    later request or modality may replay the same ViT graph."""
+    mm_schedule.init_mm_embedding_cache(cache_mb << 20)
+    expected = _embed(_batches()[case], runner=None)
+    mm_schedule.init_mm_embedding_cache(cache_mb << 20)
+    actual = _embed(_batches()[case], runner=ViTCudaGraphRunner(_DoublingTower()))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_a_cached_encoder_output_survives_a_later_replay_of_its_graph(
+    single_rank_embedding_path,
+):
+    """An embedding cache entry must not change when its graph replays for
+    another input."""
+    mm_schedule.init_mm_embedding_cache(100 << 20)
+    runner = ViTCudaGraphRunner(_DoublingTower())
+    image = Modality.IMAGE
+    first = _embed([_request(_media(image, 41, frames=1))], runner)
+    _embed([_request(_media(image, 42, frames=1))], runner)
+    again = _embed([_request(_media(image, 41, frames=1))], runner)
+    torch.testing.assert_close(again, first, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
