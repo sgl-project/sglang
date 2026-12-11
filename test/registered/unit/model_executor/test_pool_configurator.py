@@ -2011,6 +2011,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         stage=None,
         *,
         npu=False,
+        draft_stages=0,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -2029,8 +2030,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             enable_encoder_swa_bounded_replay=False,
             page_size=page_size,
             max_running_requests=2,
-            speculative_algorithm=None,
-            speculative_num_draft_tokens=None,
+            speculative_algorithm="DSPARK" if draft_stages else None,
+            speculative_num_draft_tokens=5 if draft_stages else None,
+            speculative_dspark_block_size=5 if draft_stages else None,
             disaggregation_mode="null",
             disaggregation_decode_extra_slots=0,
             chunked_prefill_size=None,
@@ -2046,6 +2048,10 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         mr.model_config.window_size = 128
         mr.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         mr.model_config.hf_config.kv_source_layer_ids = sources
+        if draft_stages:
+            mr.spec_algorithm.is_dspark.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.spec_aux_config.dspark_num_stages = draft_stages
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
@@ -2144,6 +2150,22 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 smaller = planner.calculate_pool_sizes(budget - 1, page)
                 self.assertEqual(smaller.max_total_num_tokens, tokens - page)
 
+    def test_a3_dspark_prices_draft_swa_without_inflating_compressed_pools(self):
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            self._planner(
+                "v41", None, 128, 128, [0, 1, 2], [1, 2], npu=True, draft_stages=3
+            ) as planner,
+        ):
+            self.assertEqual(planner.bytes_per_swa_token, 6 * 1024)
+            self.assertEqual(planner._spec_infl, 1.0)
+            # Three target + three draft SWA pages; C1/C2 exist only on target.
+            expected = (6 * 128 + 128 + 64) * 1024 + (256 + 128) * 256
+            self.assertEqual(planner._get_low_ratio_kv_padding_bytes(256), expected)
+
     def test_npu_v4_budget_uses_bf16_kv_rows(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
         with (
@@ -2191,17 +2213,23 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens, 384
             )
 
-    def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
+    def test_npu_v41_c2_state_budget_matches_physical_rings(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
         npu_layout = "sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout"
-        with (
-            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
-            patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
-            self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
-        ):
-            planner.ring_sizes[2] = 8
-            # Six banks, one guard ring, and one guard row round to eight rings.
-            self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
+        for arch35, banks in ((False, 6), (True, 3)):
+            with (
+                self.subTest(arch35=arch35),
+                patch(f"{npu_utils}.is_npu_arch35", return_value=arch35),
+                patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
+                self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
+            ):
+                for ring in (2, 8):
+                    planner.ring_sizes[2] = ring
+                    # One guard ring plus one guard row occupy two whole rings.
+                    rows = (banks + 2) * ring
+                    self.assertEqual(
+                        planner._get_c2_state_fixed_bytes(2), rows * 2 * 512 * 4
+                    )
 
 
 if __name__ == "__main__":
