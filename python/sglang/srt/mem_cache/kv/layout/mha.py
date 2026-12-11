@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.ops.kvcache.cache_move import masked_set_kv_buffer_kernel
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
@@ -36,7 +37,6 @@ from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
     _set_kv_buffer_impl,
     _set_mha_kv_buffer_prefix_valid,
-    masked_set_kv_buffer_kernel,
     unwrap_write_loc,
     write_loc_is_physical,
 )
