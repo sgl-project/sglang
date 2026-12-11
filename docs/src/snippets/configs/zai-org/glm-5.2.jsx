@@ -101,7 +101,7 @@ sgl-eval run aime25 \\
   ],
 
   dockerImages: {
-    a3: "quay.io/ascend/sglang:v0.5.22-cann9.1.0-a3",
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051",
     h200:  "lmsysorg/sglang:latest",
     b200:  "lmsysorg/sglang:latest",
     gb300: "lmsysorg/sglang:latest",
@@ -289,8 +289,8 @@ sgl-eval run aime25 \\
     if (!((s.hw === "a3" && s.nodes === "single") || (s.hw === "a5" && s.nodes === "multi-2")) || !["prefill", "decode", "router"].includes(s.pdMode)) return cell;
     const router = { port: 30000, command: config.npuRouterCommand(s.hw === "a5" ? "glm52" : "glm-5") };
     if (s.pdMode === "router") return { ...cell, pd: true, pdMode: "router",
-      nnodes: 1, verified: false, env: [], flags: [], warn: undefined,
-      commands: { python: router.command, docker: `docker run --network host --rm ${s.hw === "a5" ? "<your-compatible-950pr-dt-series-image>" : "quay.io/ascend/sglang:v0.5.22-cann9.1.0-a3"} ${router.command}` }, router };
+      nnodes: 1, verified: true, env: [], flags: [], warn: undefined,
+      commands: { python: router.command, docker: `docker run --network host --rm ${s.hw === "a5" ? "<your-compatible-950pr-dt-series-image>" : "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051"} ${router.command}` }, router };
     const recipe = config.npuPdRecipes.find((r) => r.hw === s.hw && r.pdMode === s.pdMode);
     if (!recipe) return cell;
     const flags = recipe.flags.map((flag) => flag.startsWith("--port ")
@@ -298,11 +298,11 @@ sgl-eval run aime25 \\
     if (recipe.nnodes > 1) flags.push("--nnodes " + recipe.nnodes,
       "--node-rank {{NODE_RANK}}", "--dist-init-addr {{NODE0_IP}}:20000");
     const command = [...recipe.env, "sglang serve", ...flags.map((flag) => "  " + flag)].join(" \\\n");
-    return { ...cell, ...recipe, pd: true, verified: false, warn: undefined, router,
+    return { ...cell, ...recipe, pd: true, verified: true, warn: undefined, router,
       commands: { python: command } };
   },
 
-  npuRouterCommand: (modelId) => `sgl-router \\\n  --model-id ${modelId} \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}} \\\n  --policy round_robin`,
+  npuRouterCommand: (modelId) => `sgl-router \\\n  --model-id ${modelId} \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}}`,
 
   npuPdRecipes: [
     {
@@ -343,7 +343,7 @@ sgl-eval run aime25 \\
         "--moe-a2a-backend deepep",
         "--deepep-mode normal",
         "--disable-shared-experts-fusion",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
         "--dtype bfloat16",
         "--load-balance-method round_robin",
         "--enable-dp-lm-head",
@@ -430,17 +430,14 @@ sgl-eval run aime25 \\
         "ASCEND_MF_STORE_URL=\"tcp://<memfabric-store-host>:31001\"",
         "ASCEND_MF_LOG_LEVEL=2",
         "HCCL_SOCKET_IFNAME=\"<network-interface>\"",
-        "DEEPEP_HCCL_BUFFSIZE=2048",
-        "SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE=1",
-        "SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES=200"
+        "DEEPEP_HCCL_BUFFSIZE=2048"
       ],
       flags: [
         "--model-path \"/models/GLM-5.2\"",
         "--trust-remote-code",
         "--tp-size 16",
-        "--dp 4",
+        "--attn-dp-size 4",
         "--served-model-name glm52",
-        "--enable-dp-attention",
         "--enable-dp-lm-head",
         "--load-balance-method round_robin",
         "--disaggregation-mode prefill",
@@ -457,10 +454,12 @@ sgl-eval run aime25 \\
         "--kv-cache-dtype \"fp8_e4m3\"",
         "--moe-a2a-backend deepep",
         "--deepep-mode auto",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
         "--enable-metrics",
         "--host {{HOST_IP}}",
-        "--port {{PORT}}"
+        "--port {{PORT}}",
+        "--enable-prefill-delayer",
+        "--prefill-delayer-max-delay-passes 200"
       ]
     },
     {
@@ -493,9 +492,8 @@ sgl-eval run aime25 \\
         "--model-path \"/models/GLM-5.2\"",
         "--trust-remote-code",
         "--tp-size 16",
-        "--dp 4",
+        "--attn-dp-size 4",
         "--served-model-name glm52",
-        "--enable-dp-attention",
         "--enable-dp-lm-head",
         "--load-balance-method round_robin",
         "--disaggregation-mode decode",
@@ -1529,7 +1527,7 @@ sgl-eval run aime25 \\
       ],
     },
 
-    // Ascend NPU: final verification of the tutorial recipes is in progress.
+    // Ascend NPU: tutorial recipes verified on A3 and 950PR/DT.
     {
       match: {
         hw: "a3",
@@ -1538,8 +1536,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "single"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "STREAMS_PER_DEVICE=32",
@@ -1586,8 +1584,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "STREAMS_PER_DEVICE=32",
@@ -1634,8 +1632,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "DEEPEP_HCCL_BUFFSIZE=1024",
         "HCCL_CONNECT_TIMEOUT=300",
@@ -1647,8 +1645,6 @@ sgl-eval run aime25 \\
         "ASCEND_USE_FIA=1",
         "SGLANG_NPU_USE_MLAPO=1",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=35",
-        "SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE=1",
-        "SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES=200",
         "SGLANG_ENABLE_SPEC_V2=1",
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
         "TRANSFORMERS_VERBOSITY=error",
@@ -1660,7 +1656,7 @@ sgl-eval run aime25 \\
         "--model-path \"/models/GLM-5.2\"",
         "--trust-remote-code",
         "--tp-size 16",
-        "--dp 1",
+        "--attn-dp-size 1",
         "--served-model-name glm52",
         "--attention-backend ascend",
         "--device npu",
@@ -1672,7 +1668,6 @@ sgl-eval run aime25 \\
         "--chunked-prefill-size 16384",
         "--kv-cache-dtype fp8_e4m3",
         "--speculative-draft-kv-cache-dtype bf16",
-        "--enable-dp-attention",
         "--enable-dp-lm-head",
         "--load-balance-method round_robin",
         "--moe-a2a-backend deepep",
@@ -1683,7 +1678,9 @@ sgl-eval run aime25 \\
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 5",
         "--host {{HOST_IP}}",
-        "--port {{PORT}}"
+        "--port {{PORT}}",
+        "--enable-prefill-delayer",
+        "--prefill-delayer-max-delay-passes 200"
       ]
     },
 
