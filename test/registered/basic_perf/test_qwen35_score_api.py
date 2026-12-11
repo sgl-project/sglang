@@ -93,7 +93,7 @@ class TestQwen35ScorePerformance(CustomTestCase):
                 AutoTokenizer.from_pretrained(model_id, revision=revision)
             )
             for enable_mis in (False, True):
-                with self.subTest(model=model_id, mis=enable_mis):
+                with self.subTest(model=model_id, enable_mis=enable_mis):
                     self._measure(model_id, revision, payloads, enable_mis)
 
     def _measure(self, model_id, revision, payloads, enable_mis):
