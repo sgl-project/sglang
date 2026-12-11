@@ -531,7 +531,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                                     patch.object(gguf_runtime, "_is_musa", True),
                                     patch.object(
                                         gguf_runtime,
-                                        "_musa_apply_gguf_moe_weights",
+                                        "_aot_apply_gguf_moe_weights",
                                         None,
                                     ),
                                     patch.object(
@@ -563,7 +563,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
                                         ),
                                         patch.object(
                                             gguf_runtime,
-                                            "_musa_apply_gguf_moe_weights",
+                                            "_aot_apply_gguf_moe_weights",
                                             finalizer,
                                         ),
                                     ):
