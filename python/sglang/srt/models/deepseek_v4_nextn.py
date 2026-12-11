@@ -38,6 +38,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -49,7 +50,7 @@ from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     wo_a_fp8_gemm_enabled,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -275,15 +276,30 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.model = DeepseekV4ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
+        vp_group = lm_head_vp_group()
+        if (
+            vp_group is not None
+            and config.tie_word_embeddings
+            # Match the target head even inside the singleton draft PP scope.
+            and get_context().config_bag("parallel").pp_size == 1
+        ):
+            vp_group = None
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
             quant_config=quant_config,
             prefix=add_prefix("model.shared_head.head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            use_attn_tp_group=(
+                get_parallel().enable_dp_lm_head if vp_group is None else False
+            ),
+            tp_group=vp_group,
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
+
+    def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+        if lm_head_vp_group() is not None:
+            self.lm_head = target_lm_head
 
     @torch.no_grad()
     def forward(
