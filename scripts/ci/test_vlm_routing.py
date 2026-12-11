@@ -91,7 +91,11 @@ class TestVlmLane(unittest.TestCase):
         tests = compute_partitions.collect_tests(
             compute_partitions.discover_files(str(ROOT)), sanity_check=False
         )
-        lanes = compute_partitions.load_lanes(WORKFLOWS / "pr-test.yml")
+        lanes = [
+            lane
+            for lane in compute_partitions.load_lanes(WORKFLOWS / "pr-test.yml")
+            if lane["test_group"] == "vlm"
+        ]
         self.assertEqual(
             sorted(lane["name"] for lane in lanes),
             ["vlm-test-1-gpu-large", "vlm-test-1-gpu-small"],

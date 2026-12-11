@@ -44,6 +44,7 @@ def source_method(path, cls, method, namespace):
 @pytest.fixture
 def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
+    obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()
@@ -79,6 +80,7 @@ def batch(lengths=(127, 0)):
     return SimpleNamespace(
         batch_size=len(lengths),
         forward_mode=ForwardMode.TARGET_VERIFY,
+        hisparse_coordinator=None,
         # Match the int64 input lengths created by ScheduleBatch and graph buffers.
         seq_lens=torch.tensor(lengths, dtype=torch.int64),
         seq_lens_cpu=None,

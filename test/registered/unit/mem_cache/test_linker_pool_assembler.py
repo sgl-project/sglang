@@ -528,6 +528,205 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "more layers than the target"):
             self._dspark_m31_nvfp4_group(target_layers=4, draft_layers=5)
 
+    def _mamba_hybrid_fixture(
+        self, *, dsa: bool, draft_dsa: bool, draft_page_size: int = 2
+    ):
+        from sglang.srt.mem_cache.memory_pool import (
+            DSATokenToKVPool,
+            HybridLinearKVPool,
+            MLATokenToKVPool,
+        )
+
+        def kv_pool(
+            is_dsa: bool, layers: int, page_size: int = 2, *, active_indexer=()
+        ):
+            cls = DSATokenToKVPool if is_dsa else MLATokenToKVPool
+            pool = cls.__new__(cls)
+            pool.page_size, pool.layer_num, pool.start_layer = page_size, layers, 0
+            pool.kv_buffer = [
+                torch.zeros((8, 3), dtype=torch.uint8) for _ in range(layers)
+            ]
+            pool.layer_router = SimpleNamespace(wrapped_view=lambda: None)
+            if is_dsa:
+                pool.index_key_cache = SimpleNamespace(
+                    buffer=[
+                        (
+                            torch.zeros((4, 5), dtype=torch.uint8)
+                            if i in active_indexer
+                            else torch.empty(0, dtype=torch.uint8)
+                        )
+                        for i in range(layers)
+                    ]
+                )
+            return pool
+
+        def mamba_pool(layers: int):
+            return SimpleNamespace(
+                num_mamba_layers=layers,
+                mamba_cache=SimpleNamespace(
+                    temporal=torch.zeros((layers, 4, 3), dtype=torch.uint8),
+                    conv=(torch.zeros((layers, 4, 2), dtype=torch.uint8),),
+                ),
+            )
+
+        target_full = kv_pool(dsa, layers=2, active_indexer=(0,) if dsa else ())
+        kvcache = HybridLinearKVPool.__new__(HybridLinearKVPool)
+        kvcache.full_kv_pool = target_full
+        kvcache.full_attention_layer_id_mapping = {1: 0, 3: 1}
+        kvcache.start_layer = 0
+
+        draft_kv = kv_pool(
+            draft_dsa,
+            layers=1,
+            page_size=draft_page_size,
+            active_indexer=(0,) if draft_dsa else (),
+        )
+        draft_mamba = mamba_pool(1)
+        state = SimpleNamespace(
+            ckpt_pool=None,
+            short_conv_pool=SimpleNamespace(enabled=False),
+            ngram_pool=SimpleNamespace(enabled=False),
+            layer_map={0: 0, 2: 1},
+            pool=mamba_pool(2),
+        )
+        params = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(state=state),
+            mtp_draft_device_pools=(draft_kv,),
+            mtp_draft_mamba_pools=(draft_mamba,),
+            sidecar_draft_device_pools=(),
+        )
+        return kvcache, params, target_full, draft_kv, state.pool, draft_mamba
+
+    def test_mamba_hybrid_packs_mtp_draft_kv_mamba_and_dsa_indexer_buffers(self):
+        from sglang.test.test_utils import published_topology
+
+        with published_topology():
+            # DSA FULL + MAMBA packs target & draft KV, Mamba states, and DSA indexers.
+            kvcache, params, target_full, draft_kv, target_mamba, draft_mamba = (
+                self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
+            )
+            group = resolve_hybrid_device_pool_group(
+                kvcache=kvcache,
+                page_size=2,
+                params=params,
+                components={ComponentType.FULL, ComponentType.MAMBA},
+            )
+            self.assertEqual(
+                set(group.entry_map), {PoolName.KV, PoolName.MAMBA, PoolName.INDEXER}
+            )
+            kv_entry = group.entry_map[PoolName.KV]
+            self.assertEqual(len(kv_entry.components[0]), 3)
+            self.assertIs(kv_entry.components[0][0], target_full.kv_buffer[0])
+            self.assertIs(kv_entry.components[0][1], target_full.kv_buffer[1])
+            self.assertIs(kv_entry.components[0][2], draft_kv.kv_buffer[0])
+            self.assertEqual(kv_entry.layer_mapping, {1: 0, 3: (1, 2)})
+
+            mamba_entry = group.entry_map[PoolName.MAMBA]
+            self.assertEqual(len(mamba_entry.components), 2)
+            self.assertEqual([len(c) for c in mamba_entry.components], [3, 3])
+            self.assertEqual(
+                mamba_entry.components[0][2].data_ptr(),
+                draft_mamba.mamba_cache.temporal[0].data_ptr(),
+            )
+            self.assertEqual(
+                mamba_entry.components[1][0].data_ptr(),
+                target_mamba.mamba_cache.conv[0][0].data_ptr(),
+            )
+            self.assertEqual(mamba_entry.layer_mapping, {0: 0, 2: (1, 2)})
+
+            indexer_entry = group.entry_map[PoolName.INDEXER]
+            self.assertEqual(len(indexer_entry.components[0]), 2)
+            self.assertIs(
+                indexer_entry.components[0][0], target_full.index_k_with_scale_buffer[0]
+            )
+            self.assertIs(
+                indexer_entry.components[0][1], draft_kv.index_k_with_scale_buffer[0]
+            )
+            self.assertEqual(indexer_entry.layer_mapping, {1: (0, 1)})
+
+            # Plain MLA FULL + MAMBA packs draft KV & Mamba without an INDEXER entry.
+            mla_kv, mla_params, *_ = self._mamba_hybrid_fixture(
+                dsa=False, draft_dsa=False
+            )
+            mla_group = resolve_hybrid_device_pool_group(
+                kvcache=mla_kv,
+                page_size=2,
+                params=mla_params,
+                components={ComponentType.FULL, ComponentType.MAMBA},
+            )
+            self.assertEqual(set(mla_group.entry_map), {PoolName.KV, PoolName.MAMBA})
+            self.assertEqual(
+                mla_group.entry_map[PoolName.KV].layer_mapping, {1: 0, 3: (1, 2)}
+            )
+            self.assertEqual(
+                mla_group.entry_map[PoolName.MAMBA].layer_mapping, {0: 0, 2: (1, 2)}
+            )
+
+    def test_mamba_hybrid_rejects_mismatched_packed_draft_kv(self):
+        from sglang.test.test_utils import published_topology
+
+        with published_topology():
+            kvcache, params, *_ = self._mamba_hybrid_fixture(
+                dsa=False, draft_dsa=True, draft_page_size=2
+            )
+            with self.assertRaisesRegex(ValueError, "MLA/DSA page layout"):
+                resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL, ComponentType.MAMBA},
+                )
+
+            kvcache_bad_page, params_bad_page, *_ = self._mamba_hybrid_fixture(
+                dsa=True, draft_dsa=True, draft_page_size=4
+            )
+            with self.assertRaisesRegex(ValueError, "MLA/DSA page layout"):
+                resolve_hybrid_device_pool_group(
+                    kvcache=kvcache_bad_page,
+                    page_size=2,
+                    params=params_bad_page,
+                    components={ComponentType.FULL, ComponentType.MAMBA},
+                )
+
+    def test_mamba_hybrid_rejects_replicated_dsa_indexer_under_dcp(self):
+        from unittest.mock import patch
+
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.test.test_utils import published_topology
+
+        with (
+            published_topology(),
+            get_parallel().override(attn_dcp_size=2, attn_dcp_rank=0),
+        ):
+            kvcache, params, *_ = self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
+            with (
+                patch(
+                    "sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler.dsa_shards_index_k",
+                    return_value=False,
+                ),
+                self.assertRaisesRegex(ValueError, "sharded DSA index-K"),
+            ):
+                resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL, ComponentType.MAMBA},
+                )
+
+            with patch(
+                "sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler.dsa_shards_index_k",
+                return_value=True,
+            ):
+                group = resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL, ComponentType.MAMBA},
+                )
+            indexer = group.entry_map[PoolName.INDEXER]
+            self.assertTrue(indexer.dcp_sharded)
+            self.assertEqual(indexer.page_size, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

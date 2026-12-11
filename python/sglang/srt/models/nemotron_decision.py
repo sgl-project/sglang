@@ -3,8 +3,8 @@
 """Nemotron Decision: a bidirectional Ministral3 with a vocabulary readout."""
 
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.ministral3 import Ministral3ForCausalLM
-from sglang.srt.models.utils import WeightsMapper
 
 
 class NemotronForDecision(Ministral3ForCausalLM):
