@@ -523,17 +523,6 @@ def _verify_scratch_parts(
     return tuple(parts)
 
 
-def sub_pool_names(
-    decls: Sequence[KVLayerDecl], speculative_num_draft_tokens: Optional[int] = None
-) -> Tuple[str, ...]:
-    """The sub-pools a plan of these declarations holds, owner first: what the
-    fused-draft placement needs before the plan exists."""
-    keys = _group_parts(
-        decls, page_size=1, speculative_num_draft_tokens=speculative_num_draft_tokens
-    )
-    return tuple(sub_pool_name(lt) for lt, _ in sorted(keys, key=_chain_key))[::-1]
-
-
 def _needs_unit_layout(geometry: PartGeometry) -> bool:
     """Whether a geometry is laid out only inside a composite unit, even alone."""
     if isinstance(geometry, UnitPartGeometry):
