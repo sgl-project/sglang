@@ -22,7 +22,13 @@ from sglang.srt.layers.quantization.quark.weights import (
     _load_gptoss_quark_expert_weights,
 )
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
-from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_context,
+    get_parallel,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -153,7 +159,7 @@ def values(shape, dtype, offset=0, device="cuda"):
     return data.to(dtype).reshape(shape)
 
 
-def load_experts(model, kind, *, changed=False, offset=0):
+def load_experts(model, kind, *, changed=False, offset=0, blocks=None):
     module = model.model.layers[0].mlp.experts
     config = model.config
     intermediate = getattr(
@@ -184,6 +190,7 @@ def load_experts(model, kind, *, changed=False, offset=0):
     if kind == "quark":
         source["w13_input_scale"] = values((4,), torch.float32, offset + 17, device)
         source["w2_input_scale"] = values((4,), torch.float32, offset + 19, device)
+    source.update(blocks or {})
     prefix = "model.layers.0.mlp.experts"
     suffixes = (
         ("w13_weight", "gate_up_proj", "blocks"),
@@ -345,26 +352,15 @@ class TestGptOssExpertLoaderLayout(CustomTestCase):
         self.check_loads(True)
 
 
-def dequantize(packed, scale):
-    """MXFP4 -> fp64: low nibble first, one ue8m0 exponent per 32 values."""
-    magnitudes = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-    table = torch.tensor(magnitudes + [-m for m in magnitudes], dtype=torch.float64)
-    nibbles = torch.stack((packed & 0xF, packed >> 4), dim=-1).flatten(-2)
-    exponents = scale.int().repeat_interleave(32, dim=-1) - 127
-    return torch.ldexp(table[nibbles.long()], exponents)
-
-
 @unittest.skipIf(torch.cuda.is_available(), "exercises the CPU weight layout")
 class TestGptOssWholeBlockShard(CustomTestCase):
     """gpt-oss gives each TP rank whole 32-wide mxfp4 blocks, so a slice can be
     wider than intermediate_size / tp and used to overflow the weight buffers.
     """
 
-    INTERMEDIATE, HIDDEN, OFFSET = 2880, 128, 11
+    INTERMEDIATE, HIDDEN = 2880, 128
 
     def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
         # Both are latched at import from the host.
         for module, name, value in (
             (mxfp4_module, "_is_cpu", True),
@@ -374,22 +370,37 @@ class TestGptOssWholeBlockShard(CustomTestCase):
             latch.start()
             self.addCleanup(latch.stop)
 
+    def random_blocks(self):
+        generator = torch.Generator().manual_seed(1211)
+
+        def packed(*shape):
+            return torch.randint(0, 256, shape, generator=generator, dtype=torch.uint8)
+
+        def scales(*shape):
+            return torch.randint(
+                120, 135, shape, generator=generator, dtype=torch.uint8
+            )
+
+        return {
+            "w13_weight": packed(4, 2 * self.INTERMEDIATE, self.HIDDEN // 2),
+            "w13_weight_scale": scales(4, 2 * self.INTERMEDIATE, self.HIDDEN // 32),
+            "w2_weight": packed(4, self.HIDDEN, self.INTERMEDIATE // 2),
+            "w2_weight_scale": scales(4, self.HIDDEN, self.INTERMEDIATE // 32),
+        }
+
     def check_ranks(self, kind, tp_size, shards):
+        dequantize = mxfp4_module._dequant_mxfp4_to_bf16
+        blocks = self.random_blocks()
         gates, ups, downs = [], [], []
         for rank, shard in enumerate(shards):
-            reset_context()
-            publish(
-                ServerArgs(
-                    model_path="dummy",
-                    device="cpu",
-                    tp_size=tp_size,
-                    moe_runner_backend="triton",
+            with (
+                get_context().override_server_args(
+                    device="cpu", tp_size=tp_size, moe_runner_backend="triton"
                 ),
-                role="test",
-                ranks=SpawnRanks(world_rank=rank),
-            )
-            model, module = build_model(kind, self.INTERMEDIATE, device="cpu")
-            load_experts(model, kind, offset=self.OFFSET)
+                get_parallel().override(tp_rank=rank, moe_tp_rank=rank, moe_ep_rank=0),
+            ):
+                model, module = build_model(kind, self.INTERMEDIATE, device="cpu")
+                load_experts(model, kind, blocks=blocks)
             w13 = dequantize(module.w13_weight, module.w13_weight_scale)
             w2 = dequantize(module.w2_weight, module.w2_weight_scale)
             if kind == "mxfp4":
@@ -402,40 +413,14 @@ class TestGptOssWholeBlockShard(CustomTestCase):
             for tail in (gate[:, shard:], up[:, shard:], w2[..., shard:]):
                 self.assertEqual(torch.count_nonzero(tail), 0)
 
-        full_w13 = dequantize(
-            values(
-                (4, 2 * self.INTERMEDIATE, self.HIDDEN // 2),
-                torch.uint8,
-                self.OFFSET,
-                "cpu",
-            ),
-            values(
-                (4, 2 * self.INTERMEDIATE, self.HIDDEN // 32),
-                torch.uint8,
-                self.OFFSET + 5,
-                "cpu",
-            ),
-        )
-        full_w2 = dequantize(
-            values(
-                (4, self.HIDDEN, self.INTERMEDIATE // 2),
-                torch.uint8,
-                self.OFFSET + 3,
-                "cpu",
-            ),
-            values(
-                (4, self.HIDDEN, self.INTERMEDIATE // 32),
-                torch.uint8,
-                self.OFFSET + 7,
-                "cpu",
-            ),
-        )
-        for got, full in (
-            (torch.cat(gates, dim=1), full_w13[:, 0::2]),
-            (torch.cat(ups, dim=1), full_w13[:, 1::2]),
-            (torch.cat(downs, dim=-1), full_w2),
+        w13 = dequantize(blocks["w13_weight"], blocks["w13_weight_scale"])
+        w2 = dequantize(blocks["w2_weight"], blocks["w2_weight_scale"])
+        for ranks, full in (
+            (torch.cat(gates, dim=1), w13[:, 0::2]),
+            (torch.cat(ups, dim=1), w13[:, 1::2]),
+            (torch.cat(downs, dim=-1), w2),
         ):
-            torch.testing.assert_close(got, full, rtol=0, atol=0)
+            torch.testing.assert_close(ranks, full, rtol=0, atol=0)
 
     def test_ranks_rebuild_the_checkpoint(self):
         # 1440 is already 45 whole blocks, so tp=2 never overflowed.

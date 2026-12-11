@@ -14,8 +14,7 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
-from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -74,8 +73,6 @@ def checkpoint():
 
 class TestCompressedTensorsMxfp4CpuTpShard(CustomTestCase):
     def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
         # Latched at import from the host; without AMX the weights are dequantized.
         for module, name, value in (
             (fused_moe_layer, "_is_cpu", True),
@@ -87,52 +84,51 @@ class TestCompressedTensorsMxfp4CpuTpShard(CustomTestCase):
             self.addCleanup(latch.stop)
 
     def run_rank(self, experts, tp_size, rank):
-        reset_context()
-        publish(
-            ServerArgs(
-                model_path="dummy",
-                device="cpu",
-                tp_size=tp_size,
-                moe_runner_backend="triton",
+        with (
+            get_context().override_server_args(
+                device="cpu", tp_size=tp_size, moe_runner_backend="triton"
             ),
-            role="test",
-            ranks=SpawnRanks(world_rank=rank),
-        )
-        layer = FusedMoE(
-            num_experts=EXPERTS,
-            top_k=1,
-            hidden_size=HIDDEN,
-            intermediate_size=INTERMEDIATE,
-            layer_id=0,
-            quant_config=quant_config(),
-            params_dtype=torch.bfloat16,
-            reduce_results=False,
-            prefix="model.layers.0.mlp.experts",
-        )
-        self.assertIsInstance(layer.quant_method, Mxfp4MoEMethod)
-        for expert_id, shards in enumerate(experts):
-            for shard_id, (weight, scale) in shards.items():
-                name = "w2_weight" if shard_id == "w2" else "w13_weight"
-                for param_name, data in ((name, weight), (f"{name}_scale", scale)):
-                    param = getattr(layer, param_name)
-                    param.weight_loader(param, data, param_name, shard_id, expert_id)
-        layer.quant_method.process_weights_after_loading(layer)
+            get_parallel().override(tp_rank=rank, moe_tp_rank=rank, moe_ep_rank=0),
+        ):
+            layer = FusedMoE(
+                num_experts=EXPERTS,
+                top_k=1,
+                hidden_size=HIDDEN,
+                intermediate_size=INTERMEDIATE,
+                layer_id=0,
+                quant_config=quant_config(),
+                params_dtype=torch.bfloat16,
+                reduce_results=False,
+                prefix="model.layers.0.mlp.experts",
+            )
+            self.assertIsInstance(layer.quant_method, Mxfp4MoEMethod)
+            for expert_id, shards in enumerate(experts):
+                for shard_id, (weight, scale) in shards.items():
+                    name = "w2_weight" if shard_id == "w2" else "w13_weight"
+                    for param_name, data in ((name, weight), (f"{name}_scale", scale)):
+                        param = getattr(layer, param_name)
+                        param.weight_loader(
+                            param, data, param_name, shard_id, expert_id
+                        )
+            layer.quant_method.process_weights_after_loading(layer)
 
-        hidden_states = torch.randn(
-            TOKENS, HIDDEN, generator=torch.Generator().manual_seed(9)
-        ).bfloat16()
-        topk = StandardTopKOutput(
-            torch.ones(TOKENS, 1),
-            (torch.arange(TOKENS, dtype=torch.int32) % EXPERTS).view(TOKENS, 1),
-            torch.zeros(TOKENS, EXPERTS),
-        )
-        output = layer.quant_method.apply(
-            layer,
-            StandardDispatchOutput(
-                hidden_states=hidden_states, hidden_states_scale=None, topk_output=topk
-            ),
-        ).hidden_states
-        return layer.w2_weight, output.float()
+            hidden_states = torch.randn(
+                TOKENS, HIDDEN, generator=torch.Generator().manual_seed(9)
+            ).bfloat16()
+            topk = StandardTopKOutput(
+                torch.ones(TOKENS, 1),
+                (torch.arange(TOKENS, dtype=torch.int32) % EXPERTS).view(TOKENS, 1),
+                torch.zeros(TOKENS, EXPERTS),
+            )
+            output = layer.quant_method.apply(
+                layer,
+                StandardDispatchOutput(
+                    hidden_states=hidden_states,
+                    hidden_states_scale=None,
+                    topk_output=topk,
+                ),
+            ).hidden_states
+            return layer.w2_weight, output.float()
 
     def test_uneven_shards_match_one_rank(self):
         # 1408 / 8 = 176 is five and a half blocks; 1408 / 2 = 704 is whole.
