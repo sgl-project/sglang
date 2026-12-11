@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.autoencoders.vae import DecoderOutput
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.kandinsky6_sr import (
     Kandinsky6SRVAEArchConfig,
     Kandinsky6SRVAEConfig,
@@ -37,6 +38,12 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     should_run_spatial_shard_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+_K6_CHANNEL_NORM = BitExactFusionGate(
+    "Kandinsky 6 VSR channel norm", per_signature=True
+)
 
 # pixel frames per segment after the extra causal first frame
 _SEGMENT_FRAMES = 16
@@ -68,6 +75,35 @@ class _K6RMSNorm(WanRMS_norm):
     """Wan RMS norm with the reference's unconditional fp32 reduction."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self.channel_first
+            and isinstance(self.bias, (int, float))
+            and self.bias == 0
+        ):
+            from sglang.kernels.ops.diffusion.norm.channel_rmsnorm_preserve_reduction import (
+                can_use_channel_rmsnorm,
+                channel_rmsnorm_preserve_reduction,
+            )
+
+            if can_use_channel_rmsnorm(x, self.gamma):
+                return _K6_CHANNEL_NORM.run(
+                    lambda: channel_rmsnorm_preserve_reduction(
+                        x, self.gamma, self.scale, propagate_nan=True
+                    ),
+                    lambda: self._reference(x),
+                    sig=(x.device, x.dtype),
+                    equal=lambda fused, eager: torch.equal(
+                        fused.view(torch.int16), eager.view(torch.int16)
+                    ),
+                    logger=logger,
+                )
+
+        return self._reference(x)
+
+    def _reference(self, x: torch.Tensor) -> torch.Tensor:
         normed = F.normalize(x.float(), dim=1).to(x.dtype)
         return normed * self.scale * self.gamma + self.bias
 
@@ -281,6 +317,15 @@ class _SpatialNorm3D(nn.Module):
 
     def forward(self, f: torch.Tensor, zq: torch.Tensor) -> torch.Tensor:
         norm_f = self.norm_layer(f)
+        if _can_tile_spatial_modulation(norm_f):
+            from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
+                spatial_affine_,
+            )
+
+            # Consume each projection before allocating the next full-size field.
+            spatial_affine_(norm_f, self.conv_y(zq), add=False)
+            spatial_affine_(norm_f, self.conv_b(zq), add=True)
+            return norm_f
         norm_f.mul_(self.conv_y(zq))
         norm_f.add_(self.conv_b(zq))
         return norm_f
@@ -366,6 +411,25 @@ class _PXSUpsample(nn.Module):
         x = _chunked_interpolate_nearest(x, (frames, height * 2, width * 2))
         x.add_(self.spatial_conv(x))
         return self.linear(x)
+
+
+def _can_tile_spatial_modulation(residual: torch.Tensor) -> bool:
+    if (
+        not residual.is_cuda
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or residual.dtype != torch.bfloat16
+        or residual.shape[0] != 1
+        or not residual.is_contiguous()
+        or residual.numel() == 0
+    ):
+        return False
+    from sglang.kernels.arch import current_arch
+
+    return current_arch().is_sm(10, 0) and (
+        not torch.distributed.is_initialized()
+        or torch.distributed.get_world_size() == 1
+    )
 
 
 def _level_module(**children: nn.Module) -> nn.Module:
