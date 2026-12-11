@@ -27,6 +27,7 @@
 /// weights stream from global straight into MFMA operand registers and never touch LDS; in gate/up
 /// every steady-state load is inline asm and every vmcnt wait is a literal placed by hand.
 ///
+///   sort:   AITER moe_sorting's layout as a counting sort (rows of one expert in any order)
 ///   gateup: inter[p] = MXFP8(SiTUv2(x[tok(p)] @ Wg[e]^T, x[tok(p)] @ Wu[e]^T))   p = sorted row
 ///   down:   y[p] = bf16(inter[p] @ W2[e]^T), y as [N / 512][sorted rows][512]
 ///   reduce: out[tok] = bf16(sum_slot w[tok][slot] * y[pos[tok * topk + slot]])   (fp32 sum)
@@ -210,6 +211,97 @@ typedef float f32x2 __attribute__((ext_vector_type(2)));
 // v_cvt_pk_bf16_f32: RNE under the default round mode.
 SGL_DEVICE u32 bf16x2_rne(float lo, float hi) {
   return __builtin_bit_cast(u32, __builtin_convertvector((f32x2){lo, hi}, bf16x2));
+}
+
+// =============================================================================================
+// sort: AITER moe_sorting's layout as a counting sort. sorted_ids = (slot << 24) | token, each expert's
+// rows padded to whole BM blocks with (topk << 24) | T; expert_ids per block; num_valid[0] = padded rows.
+// Rows of one expert come in any order: gate/up and down are per row and the reduce gathers by (token, slot).
+// =============================================================================================
+constexpr int kSortThreads = 256;
+constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
+
+__global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
+    const int* __restrict__ topk_ids, int n, int E, int* __restrict__ count) {
+  __shared__ int hist[1024];
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    hist[e] = 0;
+  __syncthreads();
+  const int base = blockIdx.x * kSortThreads * kSortPerThread;
+#pragma unroll 4
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    if (i < n) {
+      const int e = topk_ids[i];
+      if (e >= 0 && e < E) atomicAdd(&hist[e], 1);
+    }
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    if (hist[e]) atomicAdd(&count[e], hist[e]);
+}
+
+// One workgroup, a thread per expert, E <= 1024.
+__global__ __launch_bounds__(1024) void sort_offsets_kernel(
+    int* __restrict__ count,
+    int E,
+    int T,
+    int topk,
+    int bm,
+    int* __restrict__ sorted_ids,
+    int* __restrict__ expert_ids,
+    int* __restrict__ num_valid) {
+  __shared__ int scan[1024];
+  const int t = threadIdx.x;
+  const int rows = t < E ? count[t] : 0;
+  const int blocks = (rows + bm - 1) / bm;
+  scan[t] = blocks;
+  __syncthreads();
+  for (int off = 1; off < 1024; off <<= 1) {
+    const int v = t >= off ? scan[t - off] : 0;
+    __syncthreads();
+    scan[t] += v;
+    __syncthreads();
+  }
+  const int first_block = scan[t] - blocks;
+  for (int b = 0; b < blocks; ++b)
+    expert_ids[first_block + b] = t;
+  for (int r = first_block * bm + rows; r < (first_block + blocks) * bm; ++r)
+    sorted_ids[r] = (topk << 24) | T;
+  if (t < E) count[t] = first_block * bm;  // becomes the expert's write cursor
+  if (t == 1023) {
+    num_valid[0] = scan[t] * bm;
+    num_valid[1] = T;
+  }
+}
+
+__global__ __launch_bounds__(kSortThreads) void sort_scatter_kernel(
+    const int* __restrict__ topk_ids, int n, int topk, int E, int* __restrict__ cursor, int* __restrict__ sorted_ids) {
+  __shared__ int hist[1024];
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    hist[e] = 0;
+  __syncthreads();
+  const int base = blockIdx.x * kSortThreads * kSortPerThread;
+  int expert[kSortPerThread], rank[kSortPerThread];
+#pragma unroll
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    expert[k] = i < n ? topk_ids[i] : -1;
+    rank[k] = (expert[k] >= 0 && expert[k] < E) ? atomicAdd(&hist[expert[k]], 1) : 0;
+  }
+  __syncthreads();
+  // reserve this workgroup's rows of each expert; hist becomes the range start
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    if (hist[e]) hist[e] = atomicAdd(&cursor[e], hist[e]);
+  __syncthreads();
+#pragma unroll
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    if (expert[k] >= 0 && expert[k] < E) {
+      const int tok = i / topk;
+      sorted_ids[hist[expert[k]] + rank[k]] = ((i - tok * topk) << 24) | tok;
+    }
+  }
 }
 
 // =============================================================================================
@@ -782,6 +874,27 @@ __global__ __launch_bounds__(256) void reduce_kernel(
 // ---------------------------------------------------------------------------------------------
 // Host launchers.
 // ---------------------------------------------------------------------------------------------
+inline void launch_sort(
+    const int* topk_ids,
+    int* count,
+    int* sorted_ids,
+    int* expert_ids,
+    int* num_valid,
+    int n,
+    int T,
+    int topk,
+    int E,
+    int bm,
+    hipStream_t stream) {
+  const int grid = (n + kSortThreads * kSortPerThread - 1) / (kSortThreads * kSortPerThread);
+  if (grid > 0) hipLaunchKernelGGL(sort_count_kernel, dim3(grid), dim3(kSortThreads), 0, stream, topk_ids, n, E, count);
+  hipLaunchKernelGGL(
+      sort_offsets_kernel, dim3(1), dim3(1024), 0, stream, count, E, T, topk, bm, sorted_ids, expert_ids, num_valid);
+  if (grid > 0)
+    hipLaunchKernelGGL(
+        sort_scatter_kernel, dim3(grid), dim3(kSortThreads), 0, stream, topk_ids, n, topk, E, count, sorted_ids);
+}
+
 template <int BM, int NW, int NT>
 inline void launch_gateup(const GateUpParams& p, hipStream_t stream) {
   using C = GateUpCfg<BM, NW, NT>;
@@ -833,6 +946,53 @@ namespace sglang {
 
 /// Host entry points of the K3 A8W4 MoE. Byte tensors (e4m3, e8m0, packed e2m1) arrive as uint8.
 struct K3A8W4MoE {
+  /// \brief AITER moe_sorting's (sorted_ids, expert_ids, num_valid) for topk_ids; count [E] arrives zeroed.
+  static void sort(
+      const tvm::ffi::TensorView topk_ids,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_valid,
+      const tvm::ffi::TensorView count,
+      const int64_t block_m) {
+    using namespace host;
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto K_ = SymbolicSize{"topk"};
+    auto S_ = SymbolicSize{"max_sorted"};
+    auto B_ = SymbolicSize{"max_blocks"};
+    auto V_ = SymbolicSize{"num_valid"};
+    auto E_ = SymbolicSize{"num_experts"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({T_, K_}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
+    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
+    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
+    TensorMatcher({E_}).with_dtype<int32_t>().with_device(device_).verify(count);
+    const int64_t E = E_.unwrap();
+    RuntimeCheck(E >= 1 && E <= 1024, "the sort takes 1 to 1024 experts, got ", E);
+    RuntimeCheck(V_.unwrap() >= 2, "num_valid must hold 2 ints");
+    const int64_t n = T_.unwrap() * K_.unwrap();
+    RuntimeCheck(
+        S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
+        "sorted_ids / expert_ids must hold every expert padded to whole blocks");
+    RuntimeCheck(
+        T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "(slot << 24) | token must fit an int");
+    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    k3_a8w4::launch_sort(
+        static_cast<const int*>(topk_ids.data_ptr()),
+        static_cast<int*>(count.data_ptr()),
+        static_cast<int*>(sorted_ids.data_ptr()),
+        static_cast<int*>(expert_ids.data_ptr()),
+        static_cast<int*>(num_valid.data_ptr()),
+        static_cast<int>(n),
+        static_cast<int>(T_.unwrap()),
+        static_cast<int>(K_.unwrap()),
+        static_cast<int>(E),
+        static_cast<int>(block_m),
+        stream);
+    RuntimeDeviceCheck();
+  }
+
   /// \brief inter[p] = MXFP8(SiTUv2(gate, up)) for every sorted row p of a BM block.
   static void gateup(
       const tvm::ffi::TensorView a,
