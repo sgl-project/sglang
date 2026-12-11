@@ -1,4 +1,4 @@
-"""Serve a standardized-linear probe on a local Nemotron-H checkpoint."""
+"""Serve a standardized linear probe on a local Nemotron-H checkpoint."""
 
 import json
 import tempfile
@@ -40,28 +40,27 @@ class TestNemotronHProbe(CustomTestCase):
             # At the first layer's input, the last prompt row is its embedding.
             hidden = model.get_input_embeddings().weight[prompt[-1]].detach().float()
             weights = {
-                "weight": torch.linspace(-1.0, 1.0, config.hidden_size),
-                "bias": torch.tensor(0.25),
-                "mu": torch.full((config.hidden_size,), 0.125),
-                "sd": torch.linspace(0.5, 1.5, config.hidden_size),
+                "layers.0.weight": torch.linspace(-1.0, 1.0, config.hidden_size)[None],
+                "layers.0.mean": torch.full((config.hidden_size,), 0.125),
+                "layers.0.scale": 1 / torch.linspace(0.5, 1.5, config.hidden_size),
+                "bias": torch.tensor([0.25]),
             }
             expected = (
-                torch.dot((hidden - weights["mu"]) / weights["sd"], weights["weight"])
-                + weights["bias"]
-            )
+                (hidden - weights["layers.0.mean"]) * weights["layers.0.scale"]
+            ) @ weights["layers.0.weight"][0] + weights["bias"][0]
             save_file(weights, probe_path / "model.safetensors")
             revision = "synthetic-v1"
             (probe_path / "config.json").write_text(
                 json.dumps(
                     {
                         "format_version": 1,
-                        "architecture": "standardized_linear",
+                        "architecture": "linear",
                         "base_model": {"id": str(model_path), "revision": revision},
                         "weights": "model.safetensors",
                         "tap_ids": ["layer.0.input"],
                         "outputs": [{"name": "score", "score_type": "logit"}],
                         "hidden_size": config.hidden_size,
-                        "activation_dtype": "bfloat16",
+                        "normalization": {"type": "per_tap_standardization"},
                     }
                 )
             )
@@ -86,7 +85,7 @@ class TestNemotronHProbe(CustomTestCase):
                 )
             monitor = {
                 "name": "probe",
-                "factory": "sglang.srt.activation_monitors.standardized_linear:create_standardized_linear_monitor",
+                "factory": "sglang.srt.activation_monitors.linear:create_linear_monitor",
                 "config": {"checkpoint": str(probe_path)},
             }
             with Engine(**options, activation_monitors=[monitor]) as engine:
