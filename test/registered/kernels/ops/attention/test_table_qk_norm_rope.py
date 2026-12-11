@@ -238,30 +238,5 @@ def test_out_buffers_match_inplace(d, batch, hq, hk, match_cuda, use_kv_out):
         assert_same_bits(x[:, kv_cols], expected[:, kv_cols])
 
 
-@pytest.mark.parametrize("batch", [1, 16, 48])
-@pytest.mark.parametrize("match_cuda", [False, True])
-def test_prefetch_rope_matches_default(batch, match_cuda):
-    """Opt-in pre-wait RoPE prefetch must be bit-exact with the default path."""
-    _, x, pos, qw, kw, cache = inputs(128, batch, 8, 2, 41, padded=True)
-    expected = x.clone()
-    table_qk_norm_rope_(
-        expected, pos, qw, kw, cache, 8, 2, 128, 1e-6, match_cuda=match_cuda
-    )
-    table_qk_norm_rope_(
-        x,
-        pos,
-        qw,
-        kw,
-        cache,
-        8,
-        2,
-        128,
-        1e-6,
-        match_cuda=match_cuda,
-        prefetch_rope=True,
-    )
-    assert_same_bits(x, expected)
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
