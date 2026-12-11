@@ -528,6 +528,8 @@ POSITIONAL_FIELD_ORDER = (
     "watermark_context_window",
     "watermark_mixing_probability",
     "watermark_max_probability",
+    "watermark_deduplicate_contexts",
+    "watermark_deduplicate_contexts_max_history",
     "watermark_default_enabled",
     "watermark_enforce_all",
     "grpc_response_timeout_secs",

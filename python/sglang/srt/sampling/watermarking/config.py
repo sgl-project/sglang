@@ -14,6 +14,21 @@ logger = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 4096
 MAX_WATERMARK_CONTEXT_WINDOW = 64
 MAX_WATERMARKED_CONTEXTS_PER_REQUEST = 4096
+DEDUPLICATE_CONTEXTS_VALUES = ("single_turn", "all")
+DEFAULT_DEDUPLICATE_CONTEXTS_MAX_HISTORY = 8192
+MIN_DEDUPLICATE_CONTEXTS_MAX_HISTORY = 1
+MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY = 65536
+# Like vLLM, warn about a shorter search window: it can miss loops whose contexts
+# recur farther apart.
+RECOMMENDED_DEDUPLICATE_CONTEXTS_MAX_HISTORY = 1024
+
+
+def prompt_history_positions(
+    deduplicate_contexts: str, deduplicate_contexts_max_history: int
+) -> int:
+    """How many of the most recent prompt positions are searched for a repeated
+    context: the maximum history for "all", none for "single_turn"."""
+    return deduplicate_contexts_max_history if deduplicate_contexts == "all" else 0
 
 
 class WatermarkConfigError(ValueError):
@@ -31,6 +46,8 @@ class WatermarkServerConfig(msgspec.Struct, frozen=True, kw_only=True):
     context_window: int | None = None
     mixing_probability: float | None = None
     max_probability: float | None = None
+    deduplicate_contexts: str | None = None
+    deduplicate_contexts_max_history: int | None = None
     default_enabled: bool | None = None
     enforce_all: bool | None = None
     keys: list[int] | None = None
@@ -46,6 +63,8 @@ class WatermarkServerConfig(msgspec.Struct, frozen=True, kw_only=True):
             f"context_window={self.context_window!r}, "
             f"mixing_probability={self.mixing_probability!r}, "
             f"max_probability={self.max_probability!r}, "
+            f"deduplicate_contexts={self.deduplicate_contexts!r}, "
+            f"deduplicate_contexts_max_history={self.deduplicate_contexts_max_history!r}, "
             f"default_enabled={self.default_enabled!r}, "
             f"enforce_all={self.enforce_all!r}, "
             f"keys={_redact(self.keys)}, "
@@ -62,6 +81,8 @@ _GUMBEL_CONFIG_FIELDS = (
     "context_window",
     "mixing_probability",
     "max_probability",
+    "deduplicate_contexts",
+    "deduplicate_contexts_max_history",
 )
 SYNTHID_CONFIG_FIELDS = (
     "keys",
@@ -148,6 +169,26 @@ def load_watermark_config(source: str, *, algorithm: str) -> WatermarkServerConf
     ):
         raise WatermarkConfigError(
             "watermark config context_window must be an integer from 1 to 64"
+        )
+    deduplicate_contexts = raw.get("deduplicate_contexts")
+    if deduplicate_contexts is not None and (
+        deduplicate_contexts not in DEDUPLICATE_CONTEXTS_VALUES
+    ):
+        raise WatermarkConfigError(
+            "watermark config deduplicate_contexts must be one of "
+            f"{', '.join(DEDUPLICATE_CONTEXTS_VALUES)}"
+        )
+    max_history = raw.get("deduplicate_contexts_max_history")
+    if max_history is not None and (
+        not _is_int(max_history)
+        or not MIN_DEDUPLICATE_CONTEXTS_MAX_HISTORY
+        <= max_history
+        <= MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY
+    ):
+        raise WatermarkConfigError(
+            "watermark config deduplicate_contexts_max_history must be an integer "
+            f"from {MIN_DEDUPLICATE_CONTEXTS_MAX_HISTORY} to "
+            f"{MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY}"
         )
     for name in ("mixing_probability", "max_probability"):
         value = raw.get(name)

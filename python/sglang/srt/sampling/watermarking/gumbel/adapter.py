@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional, Sequence
 
 import msgspec
@@ -11,14 +12,21 @@ from sglang.srt.utils.device import async_h2d
 
 from ..batch_layout import seed_and_commit_masks
 from ..config import (
+    DEDUPLICATE_CONTEXTS_VALUES,
+    MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
     MAX_WATERMARK_CONTEXT_WINDOW,
     MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
+    MIN_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
+    RECOMMENDED_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
     WatermarkRequestConfig,
     parse_watermark_key,
+    prompt_history_positions,
 )
 from ..interface import SampleWatermark, VerifyWatermark
 from .detector import hash_context
 from .state import WatermarkState
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
@@ -148,6 +156,10 @@ class GumbelPrefill(msgspec.Struct, frozen=True):
     # Batch rows that commit, every row but the unfinished prefill chunks; None
     # when every row commits.
     commit_rows: Optional[torch.Tensor]
+    # Per batch row, the prompt tokens whose preceding contexts count as already
+    # seen, and that row's context window; None when prompt contexts are off.
+    prompt_context_ids: Optional[list[Optional[list[int]]]] = None
+    prompt_context_windows: Optional[list[Optional[int]]] = None
 
     def __repr__(self) -> str:
         return f"GumbelPrefill(rows={len(self.prompt_tails)!r})"
@@ -170,6 +182,18 @@ def build_prefill(
         )
         for seed, req in zip(seeds, reqs)
     ]
+    prompt_context_ids = prompt_context_windows = None
+    history = _prompt_history(features)
+    if history > 0:
+        windows = [
+            _prompt_context_window(req, features) if seed else None
+            for seed, req in zip(seeds, reqs)
+        ]
+        prompt_context_windows = windows
+        prompt_context_ids = [
+            (list(req.origin_input_ids[-(history + w) :]) if w is not None else None)
+            for w, req in zip(windows, reqs)
+        ]
     return GumbelPrefill(
         prompt_tails=[
             list(req.get_fill_ids()[-context_window:]) if seed else None
@@ -185,7 +209,30 @@ def build_prefill(
                 device=rows.keys.device,
             )
         ),
+        prompt_context_ids=prompt_context_ids,
+        prompt_context_windows=prompt_context_windows,
     )
+
+
+def _prompt_history(features: ExecFeatures) -> int:
+    """How many trailing prompt positions are searched for repeated contexts."""
+    return prompt_history_positions(
+        features.watermark_deduplicate_contexts,
+        features.watermark_deduplicate_contexts_max_history,
+    )
+
+
+def _prompt_context_window(req: Req, features: ExecFeatures) -> Optional[int]:
+    """The request's context window, or None when it is not watermarked."""
+    _, context_window, enabled = resolve_watermark_request(
+        req.sampling_params.watermark,
+        server_enabled=True,
+        default_key=features.watermark_key,
+        default_context_window=features.watermark_context_window,
+        default_enabled=features.watermark_default_enabled,
+        enforce_all=features.watermark_enforce_all,
+    )
+    return context_window if enabled and req.sampling_params.top_k > 1 else None
 
 
 def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
@@ -249,6 +296,7 @@ def make_engine(
         key_b=features.watermark_key_b,
         mixing_probability=features.watermark_mixing_probability,
         max_probability=features.watermark_max_probability,
+        prompt_history=_prompt_history(features),
         device=device,
     )
     return GumbelEngine(state)
@@ -287,7 +335,11 @@ class GumbelSample(SampleWatermark):
         prefill = forward_batch.sampling_info.watermark_prefill
         if prefill is not None:
             self.state.init_from_prompt(
-                req_pool_indices, prefill.prompt_tails, prefill.histories
+                req_pool_indices,
+                prefill.prompt_tails,
+                prefill.histories,
+                prefill.prompt_context_ids,
+                prefill.prompt_context_windows,
             )
         self.state.force(
             logits,
@@ -412,6 +464,33 @@ def check_server_args(cfg: ResolvingConfig) -> None:
     if not 0 < cfg.watermark_max_probability <= 1:
         raise ValueError(
             "watermark max_probability must be greater than 0 and at most 1"
+        )
+    if cfg.watermark_deduplicate_contexts not in DEDUPLICATE_CONTEXTS_VALUES:
+        raise ValueError(
+            "watermark deduplicate_contexts must be one of "
+            f"{', '.join(DEDUPLICATE_CONTEXTS_VALUES)}"
+        )
+    max_history = cfg.watermark_deduplicate_contexts_max_history
+    if (
+        isinstance(max_history, bool)
+        or not isinstance(max_history, int)
+        or not MIN_DEDUPLICATE_CONTEXTS_MAX_HISTORY
+        <= max_history
+        <= MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY
+    ):
+        raise ValueError(
+            "watermark deduplicate_contexts_max_history must be an integer from "
+            f"{MIN_DEDUPLICATE_CONTEXTS_MAX_HISTORY} to "
+            f"{MAX_DEDUPLICATE_CONTEXTS_MAX_HISTORY}"
+        )
+    if (
+        cfg.watermark_deduplicate_contexts == "all"
+        and max_history < RECOMMENDED_DEDUPLICATE_CONTEXTS_MAX_HISTORY
+    ):
+        logger.warning(
+            "watermark deduplicate_contexts_max_history below %d can miss "
+            "repetition loops whose contexts recur farther apart",
+            RECOMMENDED_DEDUPLICATE_CONTEXTS_MAX_HISTORY,
         )
     if (
         cfg.watermark_default_enabled or cfg.watermark_enforce_all

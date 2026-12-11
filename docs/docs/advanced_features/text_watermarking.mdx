@@ -120,12 +120,20 @@ python -m sglang.launch_server \
 | `context_window` | `4` | Default context window and the maximum that a request may select, from 1 to 64 tokens. |
 | `mixing_probability` | `0.5` | In dual-key mode, the probability of selecting key A for each context. Must be strictly between 0 and 1; a non-default value requires `key_b`. |
 | `max_probability` | `1.0` | Skips watermarking when the largest truncated probability exceeds this value. Must be greater than 0 and at most 1; `1.0` disables the gate. |
+| `deduplicate_contexts` | `"single_turn"` | `"single_turn"` skips only contexts the request has already watermarked. `"all"` also skips contexts that appear in the prompt; see [Repeated prompt contexts](#repeated-prompt-contexts). |
+| `deduplicate_contexts_max_history` | `8192` | With `"all"`, how many of the last prompt tokens are searched for repeated contexts, from 1 to 65,536. Ignored with `"single_turn"`. |
 | `default_enabled` | `false` | Watermarks requests that omit the `watermark` field with the server key. Requests may opt out. Requires `key`. |
 | `enforce_all` | `false` | Watermarks requests that omit the `watermark` field and rejects `{"enabled": false}`. Requires `key`. |
 
 Every field is optional and any other field is rejected. The config must be a JSON object of at most 4,096 bytes. A value that starts with `{` is parsed as inline JSON; any other value is read as a path to a regular file, and SGLang logs a warning when that file is readable by group or other users. Inline JSON is visible in the process command line, including `/proc/*/cmdline` on Linux, so pass keys through a file. `--watermark-config` requires `--enable-watermark`. A server key alone does not watermark every request; without `default_enabled` or `enforce_all`, requests must opt in.
 
 SGLang redacts the keys and the `--watermark-config` value from the recorded launch command, startup logs, request logs, server information responses, and request crash-dump payloads. Process and GPU core dumps may contain in-memory keys. Protect those artifacts, the configuration file, and the transport used by clients that send per-request keys.
+
+### Repeated prompt contexts
+
+The keyed noise at a position depends only on the key, the context, and the candidate token. A client that re-sends earlier replies as part of the next prompt (an agent loop, a chat history) therefore presents contexts the model was already forced on, and the same noise pushes it toward the same continuation. With `"deduplicate_contexts": "all"`, contexts that precede one of the last `deduplicate_contexts_max_history` prompt tokens use ordinary sampling, like a repeat inside the completion, and they do not consume the context budget. The default `"single_turn"` leaves generation unchanged.
+
+Detection must use the same two settings and the prompt token IDs, or it scores positions that generation left unforced. `prompt_repeated_contexts` in the detection result counts them. The option keeps one sorted 32-bit hash per searched prompt position for each request slot, which is `4 * deduplicate_contexts_max_history` bytes of GPU memory per slot, and it moves finite top-k sampling off the fused selector path onto the unfused one, which is slower.
 
 ## Per-request control
 
@@ -192,12 +200,14 @@ WatermarkDetector(
     mixing_probability=0.5,   # must match the server's mixing_probability
     context_window=4,         # the request's effective window, 1 to 64
     max_contexts=4096,        # prefix-test length, 1 to 4096
+    deduplicate_contexts="single_turn",  # must match the server's setting
+    deduplicate_contexts_max_history=8192,  # must match the server's setting
 )
 ```
 
 - `detect_tokens(token_ids, *, prompt_token_ids=())` scores completion token IDs.
 - `detect_text(text, tokenizer, *, prompt_token_ids=())` first encodes the text with `tokenizer.encode(text, add_special_tokens=False)`. Any object with that method works, including Hugging Face tokenizers.
-- `detect(token_ids, *, key, key_b=None, prompt_token_ids=(), mixing_probability=0.5, context_window=4)` is a one-call shortcut.
+- `detect(token_ids, *, key, key_b=None, prompt_token_ids=(), mixing_probability=0.5, context_window=4, deduplicate_contexts="single_turn", deduplicate_contexts_max_history=8192)` is a one-call shortcut.
 
 Token IDs must be unsigned 32-bit integers; any iterable of Python or NumPy integers is accepted.
 
@@ -212,6 +222,7 @@ Every call returns a `WatermarkDetection`:
 | `tokens_examined` | Completion tokens covered by the test, including repeated and skipped ones. |
 | `repeated_contexts` | Positions skipped because their exact context was already scored. |
 | `skipped_initial_tokens` | Leading completion tokens skipped because no prompt IDs were given. |
+| `prompt_repeated_contexts` | Positions skipped because their context also precedes a prompt token (`deduplicate_contexts="all"` only; `0` otherwise). |
 
 Each statistic is a `WatermarkStatistics` with `num_contexts`, `score`, `z_score`, `p_value`, and `log_p_value`.
 

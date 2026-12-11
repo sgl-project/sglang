@@ -104,7 +104,8 @@ class ExecFeatures(msgspec.Struct):
         Optional[str],
         "Watermark settings as a JSON file path or an inline JSON object with "
         "optional default_enabled and enforce_all fields; gumbel reads key, key_b, "
-        "context_window, mixing_probability, and max_probability; synthid reads "
+        "context_window, mixing_probability, max_probability, deduplicate_contexts, "
+        "and deduplicate_contexts_max_history; synthid reads "
         "keys, ngram_len, num_candidates, context_history_size, and "
         "skip_first_ngram_calls.",
     ] = None
@@ -128,6 +129,14 @@ class ExecFeatures(msgspec.Struct):
         float,
         Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
     ] = 1.0
+    watermark_deduplicate_contexts: A[
+        str,
+        Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
+    ] = "single_turn"
+    watermark_deduplicate_contexts_max_history: A[
+        int,
+        Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
+    ] = 8192
     watermark_default_enabled: A[
         bool,
         Arg(help="Resolved from --watermark-config.", no_cli=True, resolvable=True),
