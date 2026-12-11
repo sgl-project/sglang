@@ -355,10 +355,30 @@ class TestTopPOneCall(TestTopPReferenceSoftmax):
             self.assertTrue(torch.equal(in_place, masked), kind)
 
     def test_plain_radix_keeps_the_same_tokens(self):
-        """The plain search (taken where ``renorm_deterministic()`` is false): float
-        histograms add in no fixed order, so only a row whose kept mass is within
-        rounding of top_p may move, and then by one group of tied tokens."""
+        """The plain search (taken where ``renorm_deterministic()`` is false) against the
+        deterministic one. The deterministic search sums integer mantissas, exactly; the
+        plain one adds float histograms in no fixed order, so its kept mass is off by
+        rounding and the two cuts can land on different tie-group boundaries wherever the
+        mass crossing top_p is within that rounding. What holds on a row that differs:
+
+        - both sets are whole tie groups and one contains the other;
+        - the smaller set's mass is within the band (``band`` x top_p) of top_p;
+        - the tokens in the larger set and not the smaller, its lowest tie group aside,
+          hold at most twice the band. The larger set's search found the mass above its
+          lowest group below top_p, and the smaller set's search found the smaller set's
+          mass at top_p or above, each to within the band.
+
+        That can be several tie groups, and on FP32 random logits each group is one tail
+        token: in ``lm`` rows the 64 boosted tokens hold 77-98% of the mass, so at top_p
+        0.999 the cut sits among tail tokens of 3-4e-8 each. An FP32 sum near 1 rounds in
+        steps of 6e-8 to 1.2e-7, so an error of an ulp or two moves the cut by two or
+        three tokens; the band (1e-5 of top_p) would allow a few hundred. On rows with
+        few large groups (``ties``) the difference is a single group of any mass, the
+        lowest-group exemption above."""
+        band = 1e-5  # relative to top_p, for each search's rounding of its kept mass
         differing = rows_seen = 0
+        worst_beyond_lowest = 0.0
+        most_groups = 0
         for kind in KINDS:
             for top_p in (0.5, 0.9, 0.95, 0.999):
                 logits = _logits(kind, 23)
@@ -373,28 +393,35 @@ class TestTopPOneCall(TestTopPReferenceSoftmax):
                 soft = self._softmax(logits, 1.0).double()
                 for row in range(ROWS):
                     rows_seen += 1
+                    where = (kind, top_p, row)
                     kept, ref = got[row] > 0, want[row] > 0
-                    self.assertTrue(_whole_tie_groups(logits[row], kept), kind)
+                    self.assertTrue(_whole_tie_groups(logits[row], kept), where)
+                    self.assertTrue(_whole_tie_groups(logits[row], ref), where)
                     if torch.equal(kept, ref):
                         torch.testing.assert_close(
                             got[row], want[row], rtol=2e-6, atol=0
                         )
                         continue
                     differing += 1
-                    # One more or one fewer tie group: the kept masses straddle top_p.
+                    # Nested: one set contains the other.
+                    union = kept | ref
+                    self.assertTrue(
+                        bool(union.eq(kept).all() or union.eq(ref).all()), where
+                    )
                     smaller = min(
                         float(soft[row][kept].sum()), float(soft[row][ref].sum())
                     )
                     self.assertAlmostEqual(
-                        smaller, top_p, delta=top_p * 1e-5, msg=(kind, top_p)
+                        smaller, top_p, delta=top_p * band, msg=where
                     )
-                    union = kept | ref
-                    self.assertTrue(bool(union.eq(kept).all() or union.eq(ref).all()))
-                    # Exactly one tie group apart: the tokens in one set and not the
-                    # other share a single probability.
-                    self.assertEqual(
-                        soft[row][kept ^ ref].unique().numel(), 1, (kind, top_p)
+                    diff = kept ^ ref
+                    lowest = logits[row][diff].min()
+                    beyond_lowest = float(
+                        soft[row][diff & (logits[row] > lowest)].sum()
                     )
+                    self.assertLessEqual(beyond_lowest, 2 * top_p * band, where)
+                    worst_beyond_lowest = max(worst_beyond_lowest, beyond_lowest)
+                    most_groups = max(most_groups, logits[row][diff].unique().numel())
                     # Each row is still the renorm of the softmax over its own set.
                     for probs, mask in ((got[row], kept), (want[row], ref)):
                         torch.testing.assert_close(
@@ -404,7 +431,9 @@ class TestTopPOneCall(TestTopPReferenceSoftmax):
                             atol=0,
                         )
         print(
-            f"plain radix: {differing} of {rows_seen} rows keep a different tie group"
+            f"plain radix: {differing} of {rows_seen} rows keep a different set; at most"
+            f" {most_groups} tie groups apart, mass beyond the lowest group at most"
+            f" {worst_beyond_lowest:.2e}"
         )
         self.assertLessEqual(differing, rows_seen * MAX_DIFFERING_ROW_FRACTION)
 

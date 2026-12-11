@@ -39,9 +39,10 @@ namespace sglang {
  *
  * `plain_radix`: AIR's search with float histograms instead of its deterministic one with
  * integer mantissa sums; the first pass is the part that gets cheaper. Atomic float adds
- * have no fixed order, so a row whose kept mass is within rounding of top_p can get either
- * neighbouring threshold from one call to the next; the softmax, and the renorm of a given
- * threshold, keep their fixed bits. For ranks that sample only their own requests.
+ * have no fixed order, so where the mass crossing top_p is within float rounding the
+ * threshold can move from one call to the next, by a few tail tokens or one tie group (the
+ * kept set stays whole tie groups); the softmax, and the renorm of a given threshold, keep
+ * their fixed bits. For ranks that sample only their own requests.
  */
 namespace dspark_top_p {
 

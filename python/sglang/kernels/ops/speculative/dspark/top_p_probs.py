@@ -84,8 +84,9 @@ def can_top_p_probs(logits: torch.Tensor) -> bool:
 def _plain_radix_default() -> bool:
     """The plain search exactly where the stock renorm is not the deterministic one:
     each rank samples only its own requests, so no two ranks must agree on the bits.
-    There a row whose kept mass is within float rounding of top-p may keep one group of
-    tied tokens more or fewer from call to call. Resolved once per process."""
+    There the kept set is still whole tie groups, but where the mass crossing top-p is
+    within float rounding the cut may land a few tail tokens (or one tie group) higher or
+    lower from call to call. Resolved once per process."""
     from sglang.srt.layers.sampling_renorm import renorm_deterministic
 
     return not renorm_deterministic()
