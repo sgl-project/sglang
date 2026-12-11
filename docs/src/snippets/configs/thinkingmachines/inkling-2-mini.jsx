@@ -3,6 +3,8 @@
 
 export const config = {
   modelName: "Inkling-2-Mini",
+  // Pilot page for community notes (see the `community` option in _deployment.jsx).
+  community: true,
 
   supportedHardware: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "mi350x", "mi355x", "tpu7x"],
 
