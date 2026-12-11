@@ -27,15 +27,11 @@ import msgspec
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     ENTRIES,
-    ENTRY_POINT,
-    FLAG,
-    FLAG_SETS_ENV,
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
-    Feature,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
@@ -50,6 +46,7 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
+from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
@@ -849,11 +846,11 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa() -> Optional[str]:
-    """This process's GPU as "sm_<major><minor>", or None without a visible GPU."""
+def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
+    """Return the supplied CUDA device target, defaulting to the current device."""
     if not torch.cuda.is_available():
         return None
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(gpu_id)
     return f"sm_{props.major}{props.minor}"
 
 
@@ -864,53 +861,56 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _ragged_verify(cfg: Any) -> bool:
-    mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-    return cfg.speculative_algorithm is not None and mode != "static"
-
-
-# One probe a feature, on the resolved settings; a spec accepts features by listing
-# them. PARTITIONED_GPU needs the loaded device, so the runtime checks it.
-FEATURE_PROBES = {
-    Feature.PIPELINE_PARALLEL: lambda c: c.pp_size > 1,
-    Feature.MULTI_NODE_TP: lambda c: c.nnodes > 1,
-    Feature.DP_ATTENTION: lambda c: (c.attn_dp_size or 1) > 1,
-    Feature.EXPERT_PARALLEL: lambda c: (c.ep_size or 1) > 1,
-    Feature.EPLB: lambda c: bool(c.enable_eplb),
-    Feature.CONTEXT_PARALLEL: lambda c: (
-        (c.attn_cp_size or 1) > 1 or (c.dcp_size or 1) > 1 or bool(c.enable_prefill_cp)
-    ),
-    Feature.SPECULATIVE_DECODING: lambda c: c.speculative_algorithm is not None,
-    Feature.RAGGED_VERIFY: _ragged_verify,
-    Feature.TWO_BATCH_OVERLAP: lambda c: bool(
-        c.enable_two_batch_overlap or c.enable_single_batch_overlap
-    ),
-    Feature.LORA: lambda c: bool(c.enable_lora or c.lora_paths),
-    Feature.PD_DISAGGREGATION: lambda c: (c.disaggregation_mode or "null") != "null",
-    Feature.RETURN_ROUTED_EXPERTS: lambda c: bool(c.enable_return_routed_experts),
-    Feature.RETURN_INDEXER_TOPK: lambda c: bool(c.enable_return_indexer_topk),
-    Feature.KV_OFFLOAD: lambda c: bool(
-        c.enable_hierarchical_cache
-        or c.disaggregation_decode_enable_offload_kvcache
-        or c.enable_lmcache
-        or c.enable_flexkv
-    ),
-    Feature.HISPARSE: lambda c: bool(c.enable_hisparse),
-    Feature.MEMORY_RELEASE: lambda c: bool(
-        c.enable_memory_saver or c.enable_weights_cpu_backup
-    ),
-    Feature.CPU_OFFLOAD: lambda c: (
-        (c.cpu_offload_gb or 0) > 0 or (c.offload_group_size or 0) > 0
-    ),
-    Feature.TORCH_COMPILE: lambda c: bool(c.enable_torch_compile),
-    Feature.DETERMINISTIC_INFERENCE: lambda c: bool(
-        c.enable_deterministic_inference or c.rl_on_policy_target
-    ),
+# Reject active launch options unless the provider overrides that argument.
+# Predicates preserve the launcher's unset and disabled values.
+_DEFAULT_LAUNCH_REJECTIONS = {
+    "pp_size": lambda value: value > 1,
+    "nnodes": lambda value: value > 1,
+    "attn_dp_size": lambda value: (value or 1) > 1,
+    "ep_size": lambda value: (value or 1) > 1,
+    "enable_eplb": bool,
+    "attn_cp_size": lambda value: (value or 1) > 1,
+    "dcp_size": lambda value: (value or 1) > 1,
+    "enable_prefill_cp": bool,
+    "speculative_algorithm": lambda value: value is not None,
+    "enable_two_batch_overlap": bool,
+    "enable_single_batch_overlap": bool,
+    "enable_lora": bool,
+    "lora_paths": bool,
+    "disaggregation_mode": lambda value: (value or "null") != "null",
+    "enable_return_routed_experts": bool,
+    "enable_return_indexer_topk": bool,
+    "enable_hierarchical_cache": bool,
+    "disaggregation_decode_enable_offload_kvcache": bool,
+    "enable_lmcache": bool,
+    "enable_flexkv": bool,
+    "enable_hisparse": bool,
+    "enable_memory_saver": bool,
+    "enable_weights_cpu_backup": bool,
+    "cpu_offload_gb": lambda value: (value or 0) > 0,
+    "offload_group_size": lambda value: (value or 0) > 0,
+    "enable_torch_compile": bool,
+    "enable_deterministic_inference": bool,
+    "rl_on_policy_target": bool,
 }
 
 
-def features_in_use(cfg: Any) -> set[Feature]:
-    return {feature for feature, probe in FEATURE_PROBES.items() if probe(cfg)}
+def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
+    """Check shared megakernel admission against the resolving config."""
+    requires = spec.requires
+    reasons = [
+        f"{arg}={value!r} is in use and {spec.name} does not accept it"
+        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
+        if arg not in requires.server_args and rejects(value := getattr(cfg, arg))
+    ]
+    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
+        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
+        if mode not in requires.ragged_verify_modes:
+            reasons.append(
+                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
+                f"{sorted(requires.ragged_verify_modes)}"
+            )
+    return reasons
 
 
 def plugin_reasons() -> list[str]:
@@ -942,10 +942,7 @@ def megakernel_disable_reasons(
     if spec is None:
         return None, [why]
     req = spec.requires
-    reasons = [
-        f"{f.value} is in use and {spec.name} does not accept it"
-        for f in sorted(features_in_use(cfg) - spec.features, key=lambda f: f.name)
-    ]
+    reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
         ("tp_size", cfg.tp_size, req.tp_sizes),
         (
@@ -1017,12 +1014,12 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     reasons = plugin_reasons()
     if not reasons:
         model_config = model_config_of(server_args)
-        hf_config, isa = model_config.hf_config, device_isa()
+        hf_config, target = model_config.hf_config, get_device_target()
         env_set = set_flag_env(
-            find_spec(architectures=hf_config.architectures, isa=isa)[0]
+            find_spec(architectures=hf_config.architectures, isa=target)[0]
         )
         spec, reasons = megakernel_disable_reasons(
-            cfg=cfg, hf_config=hf_config, isa=isa
+            cfg=cfg, hf_config=hf_config, isa=target
         )
         reasons += _dtype_reasons(spec, model_config)
     if cfg.enable_amd_monokernel:
@@ -1036,7 +1033,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
             f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
     logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-    logger.info("%s: %s on %s", FLAG, spec.name, device_isa())
+    logger.info("%s: %s on %s", FLAG, spec.name, get_device_target())
     for name in env_set:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
@@ -1114,8 +1111,8 @@ def install_megakernel(
     spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
     if spec is None:
         return
-    # Resolution checked the target's spec on the server arguments; a draft's spec
-    # is checked only here, on what the runner reads (no server-argument checks).
+    # Argument resolution checks the target against launch settings. Installation
+    # checks the selected provider against this worker and its loaded model.
     tokens = _tokens_per_request()
     tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
@@ -1410,11 +1407,12 @@ def _find_spec_on_every_rank(
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    spec, why = find_spec(architectures=archs, isa=device_isa())
+    target = get_device_target(get_device().gpu_id)
+    spec, why = find_spec(architectures=archs, isa=target)
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
         (
-            spec_registered(archs),
+            spec_registered(archs, target=target) or spec_registered(archs),
             why,
             None if spec is None else (spec.name, spec.api_version),
         )
@@ -1508,12 +1506,10 @@ def _model_disable_reasons(
 
 def _residency_reasons(spec: MegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
-    sms = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
     if sms < spec.requires.resident_blocks:
         return [
-            f"{Feature.PARTITIONED_GPU.value}: {sms} SMs, the persistent grids need "
+            f"partitioned GPUs: {sms} SMs, the persistent grids need "
             f"{spec.requires.resident_blocks}"
         ]
     return []

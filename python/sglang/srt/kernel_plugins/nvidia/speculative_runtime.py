@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     ShardedLogitsView,
     SpeculativeRuntimeHooks,
 )

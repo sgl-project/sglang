@@ -20,7 +20,7 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import ShardedLogitsView
+from sglang.kernels.plugin_kernels.megakernel.spec import ShardedLogitsView
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,

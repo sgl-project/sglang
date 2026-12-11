@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Megakernel spec contract and the lazy per-architecture registry."""
+"""Megakernel spec contract and the lazy architecture and device-target registry."""
 
 from __future__ import annotations
 
@@ -23,62 +23,31 @@ if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 4
+MEGAKERNEL_API_VERSION = 5
 
-# the sglang.srt.plugins entry point that registers the specs
-ENTRY_POINT = "nvidia_megakernel"
-FLAG = "--enable-nvidia-megakernel"
-# The EAGLE draft graph runners run a draft model's capture check (Step); a draft
-# spec that serves steps can require it
+# The EAGLE draft graph runners run a draft model's capture check (Step).
 EAGLE_DRAFT_CAPTURE_CHECK = True
-# The variables of Requirements.env that the flag sets to the spec's value when they
-# are unset, at argument resolution: SGLang reads each only when a model is built, in
-# the model processes started after it. A value the user set is kept and checked.
-FLAG_SETS_ENV = frozenset({"SGLANG_ENABLE_EMBED_REPLICATION"})
-
-
-class Feature(enum.Enum):
-    """SGLang features refused unless a spec lists them."""
-
-    PIPELINE_PARALLEL = "pipeline parallelism"
-    MULTI_NODE_TP = "multi-node tensor parallelism"
-    DP_ATTENTION = "DP attention"
-    EXPERT_PARALLEL = "expert parallelism"
-    EPLB = "EPLB"
-    CONTEXT_PARALLEL = "context parallelism"
-    SPECULATIVE_DECODING = "speculative decoding"
-    RAGGED_VERIFY = "uneven tokens per request in verify (SGLANG_RAGGED_VERIFY_MODE)"
-    TWO_BATCH_OVERLAP = "two-batch / single-batch overlap"
-    LORA = "LoRA"
-    PD_DISAGGREGATION = "PD disaggregation"
-    RETURN_ROUTED_EXPERTS = "--enable-return-routed-experts"
-    RETURN_INDEXER_TOPK = "--enable-return-indexer-topk"
-    KV_OFFLOAD = "KV offload"
-    HISPARSE = "hierarchical sparse attention"
-    MEMORY_RELEASE = "memory release"
-    CPU_OFFLOAD = "CPU offload"
-    TORCH_COMPILE = "torch-compiled decode"
-    DETERMINISTIC_INFERENCE = "deterministic inference"
-    PARTITIONED_GPU = "partitioned GPUs"
 
 
 class Requirements(msgspec.Struct, frozen=True):
     """Configuration a spec needs, checked on the resolved settings at startup; an
     empty field accepts any value."""
 
-    isas: frozenset[str]  # e.g. "sm_103"
+    device_targets: frozenset[str]  # e.g. "sm_103" or "trn3"
     tp_sizes: frozenset[int]
     resident_blocks: int = 0  # SMs the persistent grids need
     dtypes: frozenset[str] = frozenset()
     # the decode CUDA graph backends the served steps run under
     decode_graph_backends: frozenset[str] = frozenset({"full", "disabled"})
-    # a server argument -> its accepted values, as resolved for this server
+    # Override the startup default for a resolved argument. An empty set accepts
+    # any value for that argument; an omitted key retains the startup default.
     server_args: Mapping[str, frozenset] = {}
     # an HF config field -> the value the kernels are built for
     hf_config: Mapping[str, Any] = {}
-    # an SGLang environment variable in envs -> its required value (the flag sets one
-    # in FLAG_SETS_ENV that is unset)
+    # an SGLang environment variable in envs -> its required value
     env: Mapping[str, Any] = {}
+    # Verify modes allowed when speculative decoding is enabled.
+    ragged_verify_modes: frozenset[str] = frozenset({"static"})
 
 
 class NumericsKind(enum.Enum):
@@ -87,7 +56,7 @@ class NumericsKind(enum.Enum):
 
 
 class Numerics(msgspec.Struct, frozen=True):
-    """Declared agreement with the standard path on the same GPU, logged at build."""
+    """Declared agreement with the standard path on the same device, logged at build."""
 
     kind: NumericsKind
     tolerances: Mapping[str, float] = {}
@@ -100,7 +69,7 @@ class Numerics(msgspec.Struct, frozen=True):
 class BuildContext(msgspec.Struct, frozen=True):
     widths: tuple[int, ...]  # decode step rows to build, ascending
     tokens_per_request: int
-    deadline_s: float  # every cross-GPU wait's deadline, below --watchdog-timeout
+    deadline_s: float  # every cross-device wait's deadline, below --watchdog-timeout
     # SGLang's runtime state for this model (sglang.srt.kernel_plugins.nvidia.binding)
     binding: Any = None
 
@@ -388,7 +357,6 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
 
     name: str
     requires: Requirements
-    features: frozenset[Feature]  # the refused-by-default features it accepts
     numerics: Numerics
     max_rows: int  # the widest step it covers
     build: Callable[[torch.nn.Module, Any, BuildContext], BuiltMegakernel]
@@ -408,58 +376,79 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     prefill_graph: bool = False
 
 
-# HF architecture -> the "module:attribute" path of its spec
-_REGISTRY: dict[str, str] = {}
+# (HF architecture, device target or None for the architecture default) -> spec path
+_REGISTRY: dict[tuple[str, Optional[str]], str] = {}
 
 
-def register(*, architecture: str, path: str) -> None:
-    """Register a module:attribute spec path from the plugin entry point."""
-    if _REGISTRY.get(architecture, path) != path:
+def register(*, architecture: str, path: str, target: Optional[str] = None) -> None:
+    """Register a module:attribute path for an architecture and optional target."""
+    key = (architecture, target)
+    if _REGISTRY.get(key, path) != path:
+        scope = architecture if target is None else f"{architecture} on {target}"
         raise ValueError(
-            f"a megakernel spec for {architecture} is already registered: "
-            f"{_REGISTRY[architecture]}"
+            f"a megakernel spec for {scope} is already registered: {_REGISTRY[key]}"
         )
-    _REGISTRY[architecture] = path
+    _REGISTRY[key] = path
 
 
 def registered_architectures() -> list[str]:
     """The architectures with a registered spec; empty when no plugin registered any."""
-    return sorted(_REGISTRY)
+    return sorted({arch for arch, _ in _REGISTRY})
 
 
-def spec_registered(architectures: Optional[Sequence[str]]) -> bool:
-    """Whether any of the architectures has a registered spec, usable or not."""
-    return any(arch in _REGISTRY for arch in architectures or ())
+def spec_registered(
+    architectures: Optional[Sequence[str]], *, target: Optional[str] = None
+) -> bool:
+    """Check registration metadata without importing a provider.
+
+    A target checks only exact registrations. Omitting it checks architecture defaults.
+    """
+    return any((arch, target) in _REGISTRY for arch in architectures or ())
 
 
 def find_spec(
-    *, architectures: Optional[Sequence[str]], isa: Optional[str]
+    *,
+    architectures: Optional[Sequence[str]],
+    isa: Optional[str],
+    allow_default: bool = True,
 ) -> tuple[Optional[MegakernelSpec], str]:
-    """The compatible spec and an empty reason, or None and a rejection reason."""
+    """Find a compatible spec in architecture order, preferring exact targets.
+
+    An invalid exact registration is a rejection. Set allow_default=False to
+    consider only registrations for the active device target.
+    """
     why = []
     for arch in architectures or ():
-        path = _REGISTRY.get(arch)
+        path = _REGISTRY.get((arch, isa)) if isa is not None else None
+        exact = path is not None
+        if not exact and allow_default:
+            path = _REGISTRY.get((arch, None))
         if path is None:
             continue
         module, _, attr = path.partition(":")
-        # a broken plugin is a refusal every rank reports, not a crash on one
+        label = f"{path} ({arch} on {isa})" if exact else path
+        # Return a reason so workers can report plugin failures together.
         try:
             spec = getattr(importlib.import_module(module), attr)
         except Exception as e:
-            why.append(f"{path} does not import: {type(e).__name__}: {e}")
-            continue
-        if not isinstance(spec, MegakernelSpec):
-            why.append(f"{path} is not a MegakernelSpec")
-        elif spec.api_version != MEGAKERNEL_API_VERSION:
-            why.append(
-                f"{path} uses megakernel API version {spec.api_version}; this "
-                f"SGLang requires version {MEGAKERNEL_API_VERSION}"
-            )
-        elif isa not in spec.requires.isas:
-            why.append(f"{path} supports {sorted(spec.requires.isas)}, not {isa}")
+            why.append(f"{label} does not import: {type(e).__name__}: {e}")
         else:
-            return spec, ""
+            if not isinstance(spec, MegakernelSpec):
+                why.append(f"{label} is not a MegakernelSpec")
+            elif spec.api_version != MEGAKERNEL_API_VERSION:
+                why.append(
+                    f"{label} uses megakernel API version {spec.api_version}; this "
+                    f"SGLang requires version {MEGAKERNEL_API_VERSION}"
+                )
+            elif isa not in spec.requires.device_targets:
+                why.append(
+                    f"{label} supports {sorted(spec.requires.device_targets)}, not {isa}"
+                )
+            else:
+                return spec, ""
+        if exact:
+            break
     return None, "; ".join(why) or (
-        f"no megakernel spec is registered for {list(architectures or ())} "
+        f"no megakernel spec is registered for {list(architectures or ())} on {isa} "
         f"(registered: {registered_architectures()})"
     )
