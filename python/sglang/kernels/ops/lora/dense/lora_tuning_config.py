@@ -118,6 +118,24 @@ DEFAULT_EXPAND_CONFIG = {"BLOCK_N": 64, "BLOCK_K": 16}
 _logged_configs: set = set()
 
 
+@functools.lru_cache(maxsize=None)
+def _backend_launch_options() -> frozenset:
+    """Launch options the current Triton backend accepts. Triton asks the same
+    backend for the same set before every launch (runtime/jit.py) and rejects
+    any other option, e.g. maxnreg, which only the NVIDIA backend has."""
+    from triton.compiler.compiler import make_backend
+
+    target = triton.runtime.driver.active.get_current_target()
+    return frozenset(make_backend(target).parse_options({}).__dict__)
+
+
+def get_lora_launch_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The entries of a tuned config that are launch options of the current
+    Triton backend (e.g. num_warps, num_stages; maxnreg only on NVIDIA)."""
+    supported = _backend_launch_options()
+    return {key: value for key, value in config.items() if key in supported}
+
+
 def get_lora_shrink_config(
     K: int,
     R: int,
