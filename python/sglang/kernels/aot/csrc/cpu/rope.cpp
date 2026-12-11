@@ -289,7 +289,7 @@ void rotary_embedding_kernel_impl(
     scalar_t* __restrict__ key,
     const RopeParams& p,
     const CachePos& cache_pos) {
-  at::parallel_for(0, p.rows(), 0, [&](int64_t begin, int64_t end) {
+  at::parallel_for(0, p.rows(), parallel_grain((p.num_heads + p.num_heads_kv) * p.rotary_dim), [&](int64_t begin, int64_t end) {
     int64_t bs = 0, seq = 0;
     data_index_init(begin, bs, p.batches, seq, p.seqlen);
     for (int64_t i = begin; i < end; ++i) {

@@ -394,7 +394,7 @@ struct NormReduceGeneric {
 // TODO: add generic avx512-bf16 path here
 
 #define LAUNCH_PARALLEL_LOOP(...)                                    \
-  at::parallel_for(0, p.rows(), 0, [&](int64_t begin, int64_t end) { \
+  at::parallel_for(0, p.rows(), parallel_grain(p.D), [&](int64_t begin, int64_t end) { \
     int64_t b{0}, h{0}, t{0};                                        \
     data_index_init(begin, b, p.B, h, p.H, t, p.T);                  \
     for (int64_t i = begin; i < end; ++i) {                          \
@@ -462,7 +462,7 @@ void fused_qk_norm4d_kernel_impl(
     const scalar_t* __restrict__ k,
     const NormParams& params_q,
     const NormParams& params_k) {
-  at::parallel_for(0, params_q.B, 0, [&](int64_t begin, int64_t end) {
+  at::parallel_for(0, params_q.B, parallel_grain(params_q.H * params_q.D), [&](int64_t begin, int64_t end) {
     for (int64_t b = begin; b < end; ++b) {
       for (int64_t h = 0; h < params_q.H /*num_head*/; ++h) {
         const int64_t q_offset = params_q.input_offset(b, h, /*t*/ 0);

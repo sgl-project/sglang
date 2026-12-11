@@ -364,6 +364,9 @@ def test_fused_gdn_gating(dim, A_log_dtype):
     [
         (1, 32, 128, 128, 16, 1, 1),
         (4, 32, 128, 128, 16, 1, 1),
+        (16, 32, 128, 128, 16, 1, 1),
+        (4, 32, 128, 64, 16, 1, 1),
+        (4, 32, 128, 192, 16, 1, 1),
     ],
 )
 def test_fused_sigmoid_gating_delta_rule_update(

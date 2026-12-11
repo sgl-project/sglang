@@ -70,6 +70,24 @@ class TestGemm(CustomTestCase):
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         torch.testing.assert_close(ref, out2, atol=atol, rtol=rtol)
 
+    @parametrize(M=[1, 2, 4], N=[1, 36, 64], K=[32 * 3, 32 * 16])
+    def test_small_oc_linear(self, M, N, K):
+        """N that the packed GEMM cannot take (36 is not a multiple of 16), and a K tail of 32."""
+        mat1 = torch.randn(M, K, dtype=torch.bfloat16)
+        mat2 = torch.randn(N, K, dtype=torch.bfloat16)
+
+        ref = torch.nn.functional.linear(mat1, mat2)
+        out = torch.ops.sgl_kernel.small_oc_linear_cpu(mat1, mat2)
+
+        atol = rtol = precision[ref.dtype]
+        torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+
+    def test_small_oc_linear_rejects_more_than_four_rows(self):
+        mat1 = torch.randn(5, 64, dtype=torch.bfloat16)
+        mat2 = torch.randn(36, 64, dtype=torch.bfloat16)
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.small_oc_linear_cpu(mat1, mat2)
+
     @parametrize(
         M=[1, 8, 32, 1024],
         N=[12, 1],
