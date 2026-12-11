@@ -75,7 +75,11 @@ mod deepseek {
             _: &GenerateMetaInfo,
             _: Option<&str>,
             _: bool,
-        ) -> ((String, String, Vec<ToolCallItem>), bool, bool) {
+        ) -> ((String, String, Vec<ToolCallItem>), bool) {
+            match *self {}
+        }
+
+        pub(super) fn has_incomplete_tool_calls(&self, _: u64) -> bool {
             match *self {}
         }
     }
@@ -668,7 +672,6 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
-        has_incomplete_tool_calls: HashSet::new(),
     };
     Ok((lowered, responder))
 }
@@ -1100,7 +1103,6 @@ pub struct ChatResponder {
     detectors: HashMap<u64, ThinkDetector>,
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
-    has_incomplete_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
 }
 
@@ -1296,15 +1298,10 @@ impl ChatResponder {
 
         if let OutputParsing::DeepSeek(deepseek) = &mut self.parsing {
             let incremental = self.settings.incremental_streaming_output;
-            let (delta, called, incomplete) =
+            let (delta, called) =
                 deepseek.stream(index, content, &meta, finish_type.as_deref(), incremental);
             if called {
                 self.has_tool_calls.insert(index);
-            }
-            if incomplete {
-                self.has_incomplete_tool_calls.insert(index);
-            } else {
-                self.has_incomplete_tool_calls.remove(&index);
             }
             events.extend(self.token_output_chunks(index, delta, logprobs));
             return events;
@@ -1353,11 +1350,6 @@ impl ChatResponder {
                 tool_detector(&tools.0, &tools.1).expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
-            if !detector.incomplete_tool_call_indices().is_empty() {
-                self.has_incomplete_tool_calls.insert(index);
-            } else {
-                self.has_incomplete_tool_calls.remove(&index);
-            }
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
             if !normal.is_empty() {
                 let mut chunk =
@@ -1449,6 +1441,15 @@ impl ChatResponder {
         events
     }
 
+    fn choice_has_incomplete_tool_calls(&self, index: u64) -> bool {
+        if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
+            return deepseek.has_incomplete_tool_calls(index);
+        }
+        self.tool_detectors
+            .get(&index)
+            .is_some_and(|detector| !detector.incomplete_tool_call_indices().is_empty())
+    }
+
     pub fn stream_end(&mut self) -> Vec<String> {
         if self.stream.done {
             return Vec::new();
@@ -1457,7 +1458,7 @@ impl ChatResponder {
         let mut events = Vec::new();
         if !self.stream.failed && self.stream.started {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
-                let incomplete = self.has_incomplete_tool_calls.contains(&index);
+                let incomplete = self.choice_has_incomplete_tool_calls(index);
                 if finish_type == "stop" && incomplete {
                     events.push(tool_call_parse_stream_error_event(
                         "Model stopped naturally with incomplete or invalid tool call arguments.",
@@ -2011,8 +2012,13 @@ mod tests {
         }]);
         let truncated_arg = "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>alpha ";
         let truncated_second_header = "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>ok<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"write_note\" index=\"2\"";
+        let trailing_partial_opener = "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|close|>call<|sep|><|open|>";
 
-        for output_text in [truncated_arg, truncated_second_header] {
+        for output_text in [
+            truncated_arg,
+            truncated_second_header,
+            trailing_partial_opener,
+        ] {
             // Unary natural stop -> HTTP 500 tool_call_parse_error.
             let body = json!({
                 "model": "m",

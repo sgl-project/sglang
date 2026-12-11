@@ -13,6 +13,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.kimik3_format import (
+    CALL_OPEN,
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     RESPONSE_OPEN,
@@ -174,7 +175,11 @@ class KimiK3Detector(BaseFormatDetector):
                     )
                 )
         trailing = section[last_end:]
-        has_incomplete = "<|open|>call" in trailing or (close_idx == -1 and not calls)
+        has_incomplete = (
+            "<|open|>" in trailing
+            or partial_suffix_len(trailing.rstrip(), [CALL_OPEN]) > 2
+            or (close_idx == -1 and not calls)
+        )
         return calls, has_incomplete
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:

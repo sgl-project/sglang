@@ -1830,20 +1830,30 @@ class TestAnthropicServing(unittest.TestCase):
                 "function": {"name": name, "arguments": args},
             }
 
-        for bad_args in ('{"text": "alpha ', "[1, 2]", '"scalar"'):
+        for bad_args in (
+            '{"text": "SECRET_PAYLOAD_DO_NOT_LOG ',
+            '["SECRET_PAYLOAD_DO_NOT_LOG"]',
+            '"scalar"',
+            '{"x": Infinity}',
+            '{"x": 1e309}',
+        ):
             with self.subTest(bad_args=bad_args):
-                result = self._static_non_stream_result(
-                    {
-                        "content": "",
-                        "tool_calls": [_tc("call_1", "write_note", bad_args)],
-                    },
-                    "tool_calls",
-                )
+                with self.assertLogs(
+                    "sglang.srt.entrypoints.anthropic.serving", level="WARNING"
+                ) as logs:
+                    result = self._static_non_stream_result(
+                        {
+                            "content": "",
+                            "tool_calls": [_tc("call_1", "write_note", bad_args)],
+                        },
+                        "tool_calls",
+                    )
                 self.assertEqual(result.status_code, 500)
                 payload = json.loads(result.body)
                 self.assertEqual(payload["type"], "error")
                 self.assertEqual(payload["error"]["type"], "api_error")
                 self.assertIn("tool_call_parse_error", payload["error"]["message"])
+                self.assertNotIn("SECRET_PAYLOAD_DO_NOT_LOG", "\n".join(logs.output))
 
         # Empty arguments remain valid for zero-argument tools.
         result = self._static_non_stream_result(

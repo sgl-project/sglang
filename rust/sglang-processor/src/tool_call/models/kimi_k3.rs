@@ -158,7 +158,10 @@ fn incomplete_indices_in_tools(text: &str, open_idx: usize) -> Vec<usize> {
         .filter(|(attrs, body)| decode_call(attrs, body).is_some())
         .count();
     let trailing = &section[last_end..];
-    if trailing.contains(CALL_OPEN) || (!has_close && complete_calls == 0) {
+    if trailing.contains("<|open|>")
+        || partial_suffix_len(trailing.trim_end(), &[CALL_OPEN]) > 2
+        || (!has_close && complete_calls == 0)
+    {
         vec![complete_calls]
     } else {
         Vec::new()

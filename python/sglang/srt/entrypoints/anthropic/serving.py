@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import uuid
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
 
@@ -95,34 +96,49 @@ ERROR_TYPE_MAP = {
 }
 
 
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
 def _parse_anthropic_tool_input(
     tool_name: str, raw_args: Optional[str]
 ) -> dict[str, Any]:
     """Parse tool-call arguments into the JSON object Anthropic tool_use requires.
 
     Empty/whitespace-only arguments represent a zero-argument call (``{}``).
-    Non-empty malformed JSON or non-object JSON raises ``ToolCallParseError``
-    rather than silently substituting ``{}``.
+    Non-empty malformed, non-finite, or non-object JSON raises ``ToolCallParseError``.
     """
     if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
         return {}
+    arg_len = len(raw_args) if isinstance(raw_args, str) else 0
     try:
-        parsed = json.loads(raw_args)
-    except (json.JSONDecodeError, TypeError) as exc:
+        parsed = json.loads(
+            raw_args,
+            parse_float=_parse_finite_float,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+        )
+    except (ValueError, TypeError) as exc:
+        reason = (
+            exc.msg if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
+        )
         logger.warning(
-            "Tool %r emitted invalid JSON arguments: %r",
+            "Tool %r emitted invalid JSON arguments (length=%d): %s",
             tool_name,
-            (raw_args or "")[:200],
+            arg_len,
+            reason,
         )
         raise ToolCallParseError(
             f"{TOOL_CALL_PARSE_ERROR_CODE}: tool {tool_name!r} emitted invalid JSON arguments"
         ) from exc
     if not isinstance(parsed, dict):
         logger.warning(
-            "Tool %r emitted non-object JSON arguments (%s): %r",
+            "Tool %r emitted non-object JSON arguments (%s, length=%d)",
             tool_name,
             type(parsed).__name__,
-            (raw_args or "")[:200],
+            arg_len,
         )
         raise ToolCallParseError(
             f"{TOOL_CALL_PARSE_ERROR_CODE}: tool {tool_name!r} arguments must be a JSON object"

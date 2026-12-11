@@ -80,8 +80,7 @@ impl DeepSeekParsing {
 
     /// `stream_chat_chunks`: what one frame's new ids add to choice `index`, as
     /// `(reasoning, content, tool-call pieces)`, a piece's name empty after its
-    /// call's first; whether the choice has called a tool; and whether any
-    /// named tool call ended incomplete.
+    /// call's first, and whether the choice has called a tool.
     pub(super) fn stream(
         &mut self,
         index: u64,
@@ -89,7 +88,7 @@ impl DeepSeekParsing {
         meta: &GenerateMetaInfo,
         finish_type: Option<&str>,
         incremental: bool,
-    ) -> ((String, String, Vec<ToolCallItem>), bool, bool) {
+    ) -> ((String, String, Vec<ToolCallItem>), bool) {
         let parser = self
             .parsers
             .entry(index)
@@ -109,11 +108,13 @@ impl DeepSeekParsing {
             parameters: piece.arguments,
         });
         let parsed = (delta.reasoning, delta.content, pieces.collect());
-        (
-            parsed,
-            parser.has_tool_calls(),
-            parser.has_incomplete_tool_calls(),
-        )
+        (parsed, parser.has_tool_calls())
+    }
+
+    pub(super) fn has_incomplete_tool_calls(&self, index: u64) -> bool {
+        self.parsers
+            .get(&index)
+            .is_some_and(DeepSeekOutputParser::has_incomplete_tool_calls)
     }
 }
 

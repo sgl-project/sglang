@@ -1739,7 +1739,7 @@ def test_natural_stop_incomplete_tool_call_fails_responses_while_length_stays_in
         def step(self, chunk, finish_reason):
             return "", "", [partial_item]
 
-    fake_adapter = Mock()
+    fake_adapter = Mock(spec=["parse_responses_output", "new_responses_stream"])
     fake_adapter.parse_responses_output.return_value = ResponsesOutputParseResult(
         reasoning="",
         content="",

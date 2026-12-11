@@ -250,15 +250,17 @@ def test_detect_and_parse_tracks_incomplete_tool_calls() -> None:
 
 
 @pytest.mark.parametrize("size", [1, 7, 4096])
-def test_complete_first_call_with_truncated_second_header_parity(size: int) -> None:
-    """A complete first call followed by a second call header cut before
-    `<|sep|>` must flag index 1 as incomplete in both streaming and unary."""
-    tools = [_make_tool("write_note")]
-    text = (
-        TOOLS_OPEN
-        + _call_block("write_note", 1, {"text": ("string", "ok")})
-        + '<|open|>call tool="write_note" index="2"'
-    )
+@pytest.mark.parametrize(
+    "trailing",
+    ['<|open|>call tool="write_note" index="2"', "<|open|>", "<|open|>ca"],
+)
+def test_complete_first_call_with_truncated_second_header_parity(
+    size: int, trailing: str
+) -> None:
+    """A complete first call followed by a second call header or partial opener
+    must flag index 1 as incomplete in both streaming and unary."""
+    tools = [_make_tool("ping"), _make_tool("write_note")]
+    text = TOOLS_OPEN + _call_block("ping", 1, {}) + trailing
 
     unary_detector = KimiK3Detector()
     unary_result = unary_detector.detect_and_parse(text, tools)
@@ -268,7 +270,7 @@ def test_complete_first_call_with_truncated_second_header_parity(size: int) -> N
     stream_detector = KimiK3Detector()
     _, streamed_calls = _stream(stream_detector, _chunks(text, size), tools)
     stream_detector.finish(tools)
-    assert [c.name for c in streamed_calls if c.name] == ["write_note"]
+    assert [c.name for c in streamed_calls if c.name] == ["ping"]
     assert stream_detector.incomplete_tool_call_indices == {1}
 
 
