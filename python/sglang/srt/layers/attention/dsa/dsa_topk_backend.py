@@ -529,23 +529,3 @@ def _flashinfer_tie_break_value() -> int:
             f"{tuple(_FLASHINFER_TIE_BREAK_VALUES)} or unset, got {mode!r}."
         )
     return _FLASHINFER_TIE_BREAK_VALUES[mode]
-
-
-def dsa_topk_jit_prewarm_builders(inputs) -> list:
-    """`jit_prewarm` provider: the top-k v2 module that DSA models load.
-
-    Every DSA path that uses top-k v2 loads its default variant (plan and kpool
-    transforms), so its key is known from the backend choice alone.
-    """
-    from sglang.srt.configs.model_config import is_deepseek_dsa
-
-    backends = {get_exec().kernel.dsa_topk_backend}
-    if get_spec().speculative_algorithm is not None:
-        backends.add(get_spec().speculative_dsa_topk_backend)
-    if not is_deepseek_dsa(inputs.model_config.hf_config) or not any(
-        DSATopKBackend(backend).should_use_topk_v2() for backend in backends
-    ):
-        return []
-    from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
-
-    return [_jit_topk_v2_module]

@@ -397,7 +397,6 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
-from sglang.srt.model_executor.jit_prewarm import JitPrewarm, JitPrewarmInputs
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -470,7 +469,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu, local_worker_gpu_id
+from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -675,9 +674,6 @@ class Scheduler(
         # Must precede init_model_worker: revert targets like _init_pools run during it,
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
-
-        # Build JIT kernels with known keys while the weights load
-        self.init_jit_prewarm()
 
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
@@ -1326,41 +1322,12 @@ class Scheduler(
         self._served_model_scope = ExitStack()
         self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
-    def init_jit_prewarm(self):
-        from sglang.srt.entrypoints.engine import _calculate_rank_ranges
-
-        parallel = get_parallel()
-        _, _, pp_size, tp_size = _calculate_rank_ranges(parallel.node_rank)
-        ranks_per_replica = pp_size * tp_size
-        # Only independent replicas on this node add local workers. Attention
-        # DP is already represented by the node's TP rank range.
-        local_dp_size = max(1, parallel.dp_size // parallel.nnodes)
-        replica_rank = (parallel.dp_rank or 0) % local_dp_size
-        local_rank = local_worker_gpu_id(
-            0,
-            1,
-            tp_size,
-            parallel.tp_rank,
-            parallel.pp_rank,
-            pp_size,
-            dp_gpu_offset=replica_rank * ranks_per_replica,
-        )
-        self.jit_prewarm = JitPrewarm.start(
-            JitPrewarmInputs(model_config=self.model_config),
-            gpu_id=get_device().gpu_id,
-            local_rank=local_rank,
-            local_world_size=ranks_per_replica * local_dp_size,
-        )
-
     def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
-
-        # Prewarm probes can use GPU memory and must not run during graph capture.
-        self.jit_prewarm.wait()
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()

@@ -48,24 +48,12 @@ def cache_once(fn: F) -> F:
     So we manually implement a simple cache_once decorator to replace it.
     """
     result_map = {}
-    key_locks = {}
-    key_locks_guard = threading.Lock()
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         key = (args, tuple(sorted(kwargs.items())))
         if key not in result_map:
-            if torch.compiler.is_compiling():
-                # Dynamo cannot trace a lock. Startup joins prewarm before capture.
-                result_map[key] = fn(*args, **kwargs)
-            else:
-                with key_locks_guard:
-                    lock = key_locks.get(key)
-                    if lock is None:
-                        lock = key_locks[key] = threading.RLock()
-                with lock:
-                    if key not in result_map:
-                        result_map[key] = fn(*args, **kwargs)
+            result_map[key] = fn(*args, **kwargs)
         return result_map[key]
 
     return wrapper  # type: ignore
