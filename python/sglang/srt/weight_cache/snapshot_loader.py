@@ -423,27 +423,25 @@ class SnapshotLoader(BaseModelLoader):
             raise
         return manifest
 
-    def load_model(
-        self, *, model_config: ModelConfig, device_config: DeviceConfig
-    ) -> nn.Module:
-        """Collective over resolve_load_group(self.load_config.load_group);
-        returns on every rank or raises on every rank.
-
-        1. spec = build_load_spec(...); the leader reads the marker -> version | None
-        2. vote(agree=spec.digest(include_rank=False), payload=version)
-        3. hit:  find -> skeleton -> preflight -> fetch -> install -> validate
-           miss: fallback loader (owner: construct, record, load, export)
-        4. vote(result)
-        Sets origin, preloaded_weights_bytes, and has_shared_weights.
-        """
+    def _reset_load_state(self) -> None:
         self.close()
         self.origin = None
         self.has_shared_weights = False
         self.preloaded_weights_bytes = 0
 
-        group = resolve_load_group(self.load_config.load_group)
-        leader = group is None or group.rank_in_group == 0
+    def _negotiate_version(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        group: Optional[GroupCoordinator],
+    ) -> tuple[LoadSpec, Optional[str], Optional[str]]:
+        """Build LoadSpec, check snapshot eligibility, let the leader read the
+        commit marker, and run Vote 1.
 
+        Returns ``(spec, raw_only, leader_version)``.
+        """
+        leader = group is None or group.rank_in_group == 0
         spec: Optional[LoadSpec] = None
         raw_only: Optional[str] = None
         error: Optional[str] = None
@@ -488,34 +486,50 @@ class SnapshotLoader(BaseModelLoader):
         except Exception:
             self.close()
             raise
-
         assert spec is not None
-        manifest: Optional[SnapshotManifest] = None
-        if leader_version is not None:
-            manifest = self._lookup_version(
-                spec=spec,
-                version=leader_version,
-                device_config=device_config,
-                group=group,
-            )
+        return spec, raw_only, leader_version
 
+    def _preflight_version(
+        self,
+        *,
+        model_config: ModelConfig,
+        manifest: SnapshotManifest,
+        spec: LoadSpec,
+        group: Optional[GroupCoordinator],
+    ) -> tuple[nn.Module, Any]:
+        """Build the meta skeleton, preflight ``manifest``, and run Vote 3
+        before any rank fetches bytes."""
         # Every rank agrees on the lookup before any rank builds the reader's
         # skeleton: a model's constructor may run collectives, which a rank that
         # missed would never join.
         skeleton: Optional[nn.Module] = None
         constructed: Any = None
-        if manifest is not None:
-            error = None
-            try:
-                skeleton, constructed = self._preflight(
-                    model_config=model_config, manifest=manifest, spec=spec
-                )
-            except Exception as e:
-                logger.exception("Snapshot preflight failed")
-                error = repr(e)
-            self._vote_or_close(group=group, ballot=Ballot(error=error))
+        error: Optional[str] = None
+        try:
+            skeleton, constructed = self._preflight(
+                model_config=model_config, manifest=manifest, spec=spec
+            )
+        except Exception as e:
+            logger.exception("Snapshot preflight failed")
+            error = repr(e)
+        self._vote_or_close(group=group, ballot=Ballot(error=error))
+        assert skeleton is not None
+        return skeleton, constructed
 
-        error = None
+    def _execute_load(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        spec: LoadSpec,
+        raw_only: Optional[str],
+        manifest: Optional[SnapshotManifest],
+        prepared: Optional[tuple[nn.Module, Any]],
+        group: Optional[GroupCoordinator],
+    ) -> nn.Module:
+        """Install the snapshot hit or run the fallback raw load, run Vote 4,
+        and record the loader's post-load state."""
+        error: Optional[str] = None
         model: Optional[nn.Module] = None
         origin: Optional[WeightsOrigin] = None
         maps = False
@@ -531,7 +545,8 @@ class SnapshotLoader(BaseModelLoader):
                 )
                 origin = WeightsOrigin.RAW
             else:
-                assert skeleton is not None
+                assert prepared is not None
+                skeleton, constructed = prepared
                 model, maps, preloaded_bytes = self._load_snapshot(
                     manifest=manifest,
                     spec=spec,
@@ -572,6 +587,52 @@ class SnapshotLoader(BaseModelLoader):
             else:
                 self._loaded_manifest = manifest
         return model
+
+    def load_model(
+        self, *, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> nn.Module:
+        """Collective over resolve_load_group(self.load_config.load_group);
+        returns on every rank or raises on every rank.
+
+        1. spec = build_load_spec(...); the leader reads the marker -> version | None
+        2. vote(agree=spec.digest(include_rank=False), payload=version)
+        3. hit:  find -> skeleton -> preflight -> fetch -> install -> validate
+           miss: fallback loader (owner: construct, record, load, export)
+        4. vote(result)
+        Sets origin, preloaded_weights_bytes, and has_shared_weights.
+        """
+        self._reset_load_state()
+        group = resolve_load_group(self.load_config.load_group)
+
+        spec, raw_only, leader_version = self._negotiate_version(
+            model_config=model_config, device_config=device_config, group=group
+        )
+        manifest = (
+            self._lookup_version(
+                spec=spec,
+                version=leader_version,
+                device_config=device_config,
+                group=group,
+            )
+            if leader_version is not None
+            else None
+        )
+        prepared = (
+            self._preflight_version(
+                model_config=model_config, manifest=manifest, spec=spec, group=group
+            )
+            if manifest is not None
+            else None
+        )
+        return self._execute_load(
+            model_config=model_config,
+            device_config=device_config,
+            spec=spec,
+            raw_only=raw_only,
+            manifest=manifest,
+            prepared=prepared,
+            group=group,
+        )
 
     def publish_snapshot(self) -> SnapshotManifest:
         """Owner only, collective. Call after dropping the model if the
