@@ -75,39 +75,22 @@ uv venv --python 3.12
 source .venv/bin/activate
 ```
 
-2. Create a config file to direct the installation channel
-    (a.k.a. index-url) of `torch` related packages:
+2. Configure `uv` to use CPU wheels for PyTorch packages, matching the Xeon Dockerfile:
 
 ```bash Command
-vim .venv/uv.toml
+export UV_TORCH_BACKEND=cpu
 ```
 
-Press 'a' to enter insert mode of `vim`, paste the following content into the created file
+Other dependencies resolve from PyPI. Do not add the PyTorch CPU wheel repository
+as a general package index: it also hosts older versions of packages such as
+`requests`, which conflict with SGLang's dependency requirements.
 
-```file
-[[index]]
-name = "torch"
-url = "https://download.pytorch.org/whl/cpu"
-
-[[index]]
-name = "torchvision"
-url = "https://download.pytorch.org/whl/cpu"
-
-[[index]]
-name = "torchaudio"
-url = "https://download.pytorch.org/whl/cpu"
-
-[[index]]
-name = "triton"
-url = "https://download.pytorch.org/whl/cpu"
-
-```
-
-Save the file (in `vim`, press 'esc' to exit insert mode, then ':x+Enter'),
-and set it as the default `uv` config.
+If you followed an earlier version of this guide, remove the CPU `[[index]]`
+entries from `.venv/uv.toml` and unset the corresponding config override before
+continuing:
 
 ```bash Command
-export UV_CONFIG_FILE=/opt/.venv/uv.toml
+unset UV_CONFIG_FILE
 ```
 
 3. Clone the `sglang` source code and build the packages
