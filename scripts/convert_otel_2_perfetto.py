@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import gzip
 import json
 import time
 from collections import defaultdict
@@ -27,14 +28,18 @@ parser.add_argument(
     help="Path to the output Perfetto JSON file.",
 )
 parser.add_argument(
-    "-f", "--torch-file", dest="torch_file", help="specify torch profile file"
+    "-f",
+    "--torch-file",
+    dest="torch_file",
+    help="PyTorch Chrome trace file (.json or .json.gz)",
 )
 
 args = parser.parse_args()
 
 perfetto_data = None
 if args.torch_file:
-    with open(args.torch_file, "r", encoding="utf-8") as file:
+    opener = gzip.open if args.torch_file.endswith(".gz") else open
+    with opener(args.torch_file, "rt", encoding="utf-8") as file:
         perfetto_data = json.load(file)
         baseline = perfetto_data["baseTimeNanoseconds"]
 else:
