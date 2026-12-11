@@ -479,6 +479,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_weights_cpu_backup",
     "enable_draft_weights_cpu_backup",
     "enable_custom_logit_processor",
+    "enable_teacher_forced_decode",
     "enable_return_hidden_states",
     "return_hidden_states_mode",
     "enable_return_routed_experts",

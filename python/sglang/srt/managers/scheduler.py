@@ -436,6 +436,10 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.teacher_forcing import (
+    prepare_teacher_forcing_batch,
+    validate_teacher_forcing_params,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -4249,6 +4253,16 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        tf_error_msg = validate_teacher_forcing_params(
+            req,
+            vocab_size=self.model_config.token_id_vocab_size,
+            spec_enabled=not self.spec_algorithm.is_none(),
+        )
+        if tf_error_msg is not None:
+            req.set_finish_with_abort(tf_error_msg)
+            self._add_request_to_queue(req)
+            return
+
         if recv_req.return_routed_experts:
             error_msg = None
             if recv_req.routed_experts_start_len == -1:
@@ -6143,6 +6157,7 @@ class Scheduler(
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
         launch = self._on_step_launch(batch)
+        batch.teacher_force_token_ids = prepare_teacher_forcing_batch(batch)
 
         if self.forward_sleep_time is not None:
             logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")

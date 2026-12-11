@@ -626,6 +626,10 @@ class Req(ReqDllmMixin):
             top_logprobs_num=top_logprobs_num,
             token_ids_logprob=token_ids_logprob,
         )
+        # Decode-time teacher forcing (opt-in via --enable-teacher-forced-decode)
+        self.teacher_force_token_ids: Optional[List[int]] = None
+        self.per_step_token_ids_logprob: Optional[List[List[int]]] = None
+        self.teacher_forcing_step: int = 0
         self.return_sampling_mask = return_sampling_mask
         self.sampling_logprobs_mode = sampling_logprobs_mode
         self.return_flat_raw_top_logprobs = return_flat_raw_top_logprobs

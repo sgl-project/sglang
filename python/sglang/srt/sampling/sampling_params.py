@@ -38,7 +38,7 @@ except ImportError:
 _JsonScalar = Union[None, bool, int, float, str]
 CustomParamValue = Union[
     _JsonScalar,
-    List[_JsonScalar],
+    List[Union[_JsonScalar, List[int]]],
     Dict[str, _JsonScalar],
 ]
 
@@ -203,7 +203,7 @@ def validate_custom_params(custom_params: Any) -> None:
     except msgspec.ValidationError as e:
         raise ValueError(
             "custom_params must be an object whose values are scalars, "
-            f"lists of scalars, or objects of scalars: {e}"
+            f"lists of scalars, lists of int lists, or objects of scalars: {e}"
         ) from None
 
 

@@ -702,6 +702,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # For processing logprobs
     top_logprobs_nums: Optional[List[int]] = None
     token_ids_logprobs: Optional[List[Optional[Union[List[int], TokenIdRows]]]] = None
+    teacher_force_token_ids: Optional[List[Optional[int]]] = None
 
     # For encoder-decoder architectures
     encoder_cached: Optional[List[bool]] = None

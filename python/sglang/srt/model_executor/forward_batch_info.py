@@ -621,6 +621,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     top_logprobs_nums: Optional[List[int]] = None
     input_candidate_selectors: Optional[List[Optional[Any]]] = None
     token_ids_logprobs: Optional[List[Optional[Union[List[int], TokenIdRows]]]] = None
+    teacher_force_token_ids: Optional[List[Optional[int]]] = None
 
     # For multimodal
     mm_inputs: Optional[List[MultimodalInputs]] = None
@@ -1177,6 +1178,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
+            teacher_force_token_ids=batch.teacher_force_token_ids,
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,

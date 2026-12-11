@@ -26,6 +26,7 @@ from sglang.srt.layers.logprob_processor import (
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.teacher_forcing import apply_teacher_forcing
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
@@ -151,6 +152,7 @@ class Sampler(nn.Module):
         positions: torch.Tensor,
         *,
         logprob_logits: Optional[torch.Tensor] = None,
+        teacher_force_token_ids: Optional[List[Optional[int]]] = None,
     ):
         """Run a sampler & compute logprobs and update logits_output accordingly.
 
@@ -300,6 +302,11 @@ class Sampler(nn.Module):
                         else torch.log(probs)
                     )
                 del probs
+
+        if teacher_force_token_ids is not None:
+            batch_next_token_ids = apply_teacher_forcing(
+                batch_next_token_ids, teacher_force_token_ids
+            )
 
         if return_logprob:
             if target_logprobs is not None:
