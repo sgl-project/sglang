@@ -400,7 +400,7 @@ class TestPrefillCompleteResult(CustomTestCase):
             )
             result = GenerationBatchResult(
                 next_token_ids=torch.tensor([11]),
-                auxiliary_output=object(),
+                auxiliary_host_output=object(),
             )
             move([req], scheduler.prefill_launched_reqs)
             scheduler.process_batch_result_disagg_prefill(_batch(req), result)
