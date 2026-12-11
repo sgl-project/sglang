@@ -393,7 +393,9 @@ def build_unified_kv_indices(
     return unified_kv_indptr, unified_kv_indices, prefix_lens
 
 
-@triton.jit
+# The batch size is a loop bound only: not specialized on, so one build serves
+# every batch.
+@triton.jit(do_not_specialize=["compact_batch_size"])
 def _fwd_kernel(
     Q_Extend,
     K_Extend,
@@ -410,6 +412,7 @@ def _fwd_kernel(
     sink_ptr,
     window_kv_offset_ptr,
     block_boundary_ptr,
+    extend_kv_indptr,
     sm_scale,
     k_scale,
     v_scale,
@@ -468,6 +471,7 @@ def _fwd_kernel(
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    HAS_KV_HEAD: tl.constexpr = False,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -504,6 +508,20 @@ def _fwd_kernel(
     cur_seq_len_extend = tl.load(qo_indptr + cur_seq + 1) - cur_seq_extend_start_idx
     cur_seq_kv_start_idx = tl.load(kv_indptr + cur_seq)
     cur_seq_len_prefix = tl.load(kv_indptr + cur_seq + 1) - cur_seq_kv_start_idx
+    # HAS_KV_HEAD: a request's extend K/V (rows extend_kv_indptr[seq] ..) may hold
+    # `kv_head` rows ahead of its first query row; they are the last rows of the
+    # prefix, which the prefix sweep then leaves out. Without it the extend K/V
+    # rows are the query rows.
+    cur_seq_kv_extend_start_idx = cur_seq_extend_start_idx
+    kv_head = 0
+    if HAS_KV_HEAD:
+        cur_seq_kv_extend_start_idx = tl.load(extend_kv_indptr + cur_seq)
+        kv_head = (
+            tl.load(extend_kv_indptr + cur_seq + 1)
+            - cur_seq_kv_extend_start_idx
+            - cur_seq_len_extend
+        )
+        cur_seq_len_prefix -= tl.minimum(kv_head, cur_seq_len_prefix)
     cur_seq_len = cur_seq_len_prefix + cur_seq_len_extend
 
     # Grid axis 2 spans the batch-max extend length; all stores are masked by mask_m.
@@ -594,7 +612,7 @@ def _fwd_kernel(
             # Add mask where q_id <= kv_id + sliding_window_size
             # q_id = prefix_len + cur_m, kv_id = cur_n
             window_mask = (
-                cur_seq_len_prefix + cur_block_m * BLOCK_M + offs_m[:, None]
+                cur_seq_len_prefix + kv_head + cur_block_m * BLOCK_M + offs_m[:, None]
             ) <= (start_n + offs_n_prefix[None, :] + SLIDING_WINDOW_SIZE)
             final_mask &= window_mask
 
@@ -752,7 +770,7 @@ def _fwd_kernel(
 
     # stage 2: compute the triangle part
 
-    cur_block_m_end = (
+    cur_block_m_end = kv_head + (
         cur_seq_len_extend
         if not IS_CAUSAL
         else tl.minimum(cur_seq_len_extend, (cur_block_m + 1) * BLOCK_M)
@@ -769,7 +787,8 @@ def _fwd_kernel(
     extend_start = 0
     if SLIDING_WINDOW_SIZE > 0:
         extend_start = (
-            tl.maximum(cur_block_m * BLOCK_M - SLIDING_WINDOW_SIZE, 0) // BLOCK_N
+            tl.maximum(kv_head + cur_block_m * BLOCK_M - SLIDING_WINDOW_SIZE, 0)
+            // BLOCK_N
         ) * BLOCK_N
     for start_n in range(extend_start, extend_end, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
@@ -793,7 +812,7 @@ def _fwd_kernel(
             custom_mask = (custom_mask != 0) & mask_m[:, None] & mask_n[None, :]
             final_mask &= custom_mask
         elif IS_CAUSAL:
-            mask_causual = (cur_block_m * BLOCK_M + offs_m[:, None]) >= (
+            mask_causual = (kv_head + cur_block_m * BLOCK_M + offs_m[:, None]) >= (
                 start_n + offs_n[None, :]
             )
             if USE_BLOCK_MASK:
@@ -821,7 +840,7 @@ def _fwd_kernel(
                     <= (cur_block_m * BLOCK_M + offs_m[:, None] + SLIDING_WINDOW_SIZE)
                 )
             else:
-                window_mask = (cur_block_m * BLOCK_M + offs_m[:, None]) <= (
+                window_mask = (kv_head + cur_block_m * BLOCK_M + offs_m[:, None]) <= (
                     start_n + offs_n[None, :] + SLIDING_WINDOW_SIZE
                 )
             final_mask &= window_mask
@@ -833,7 +852,7 @@ def _fwd_kernel(
         if not SKIP_TILE:
             # load k in transposed way
             offs_k = (
-                (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
+                (cur_seq_kv_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
                 + cur_kv_head * stride_kh
                 + offs_d[:, None]
             )
@@ -844,7 +863,8 @@ def _fwd_kernel(
             qk = tl.dot(q, k, out_dtype=tl.float32)
             if BLOCK_DPE > 0:
                 offs_kpe = (
-                    (cur_seq_extend_start_idx + start_n + offs_n[None, :]) * stride_kbs
+                    (cur_seq_kv_extend_start_idx + start_n + offs_n[None, :])
+                    * stride_kbs
                     + cur_kv_head * stride_kh
                     + offs_dpe[:, None]
                 )
@@ -897,7 +917,7 @@ def _fwd_kernel(
             deno = deno * re_scale + tl.sum(p, 1)
 
             offs_v = (
-                (cur_seq_extend_start_idx + start_n + offs_n[:, None]) * stride_vbs
+                (cur_seq_kv_extend_start_idx + start_n + offs_n[:, None]) * stride_vbs
                 + cur_kv_head * stride_vh
                 + offs_dv[None, :]
             )
@@ -995,6 +1015,7 @@ def extend_attention_fwd(
     identity_kv_indices: bool = False,
     bf16_dot: bool = False,
     block_boundaries=None,
+    extend_kv_indptr=None,
 ):
     """
     q_extend, k_extend, v_extend, o_extend: contiguous tensors
@@ -1014,6 +1035,10 @@ def extend_attention_fwd(
     prefix or zero-prefix kernel). No effect on a BF16 cache.
     ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
     (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
+    ``extend_kv_indptr``: per-request start rows of ``k_extend`` / ``v_extend``
+    when a request's extend K/V holds rows ahead of its first query row (causal,
+    no custom mask); those rows are the last rows of its prefix in ``kv_indices``,
+    which the prefix sweep skips.
     """
     Lq, Lk, Lv = (
         q_extend.shape[-1],
@@ -1215,6 +1240,16 @@ def extend_attention_fwd(
         score_mod, aux_tensors
     )
 
+    has_kv_head = extend_kv_indptr is not None
+    if has_kv_head and not (
+        is_causal
+        and custom_mask is None
+        and block_boundaries is None
+        and score_mod is None
+        and xai_temperature_len <= 0
+        and not use_fp8_zero_prefix
+    ):
+        raise ValueError("extend_kv_indptr needs a causal extend without masks")
     _fwd_kernel[grid](
         q_extend,
         k_extend,
@@ -1231,6 +1266,7 @@ def extend_attention_fwd(
         sinks,
         window_kv_offsets,
         block_boundaries,
+        extend_kv_indptr,
         sm_scale,
         k_scale,
         v_scale,
@@ -1288,10 +1324,61 @@ def extend_attention_fwd(
         aux0_stride_t=aux0_stride_t,
         aux0_stride_h=aux0_stride_h,
         aux0_len=aux0_len,
+        HAS_KV_HEAD=has_kv_head,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,
     )
+
+
+def build_extend_variants(
+    *,
+    num_heads,
+    num_kv_heads,
+    head_dim,
+    kv_dtype,
+    sliding_window_size,
+    scale,
+    bf16_dot,
+) -> None:
+    """Compiles every variant of the causal extend kernel that a serving pass of
+    these shapes runs, on a few rows of zeros: one request (the batch grid) and a
+    ragged two-request batch (the compact tile grid), each without and with K/V
+    rows ahead of the queries (``extend_kv_indptr``, a split pass's second
+    micro-batch). Index dtypes are the Triton backend's: int64 query and extend
+    K/V offsets and token ids, int32 prefix offsets and window offsets."""
+    dev = "cuda"
+    for lens in ([64], [160, 16]):
+        bs, rows = len(lens), sum(lens)
+        q = torch.zeros(rows, num_heads, head_dim, dtype=torch.bfloat16, device=dev)
+        kv = torch.zeros(
+            rows + 16, num_kv_heads, head_dim, dtype=torch.bfloat16, device=dev
+        )
+        buf = torch.zeros(64, num_kv_heads, head_dim, device=dev).to(kv_dtype)
+        qo = torch.tensor(
+            [0] + [sum(lens[: i + 1]) for i in range(bs)], dtype=torch.int64, device=dev
+        )
+        kv_ext = qo + 16
+        kv_ext[0] = 0
+        prefix = (
+            torch.tensor([16 * i for i in range(bs + 1)], dtype=torch.int32, device=dev)
+            + 16
+        )
+        prefix[0] = 0
+        offsets = (
+            torch.zeros(bs, dtype=torch.int32, device=dev)
+            if sliding_window_size > -1
+            else None
+        )
+        for ext in (None, kv_ext):
+            k = kv[:rows] if ext is None else kv
+            extend_attention_fwd(
+                q, k, k, torch.empty_like(q), buf, buf, qo, prefix,
+                torch.arange(64, dtype=torch.int64, device=dev), None, True, None,
+                max(lens), 1.0, 1.0, sm_scale=scale, sliding_window_size=sliding_window_size,
+                window_kv_offsets=offsets, extend_seq_lens_cpu=lens, bf16_dot=bf16_dot,
+                extend_kv_indptr=ext,
+            )  # fmt: skip
 
 
 @triton.jit

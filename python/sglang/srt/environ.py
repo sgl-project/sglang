@@ -1319,6 +1319,9 @@ class Envs:
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
+    # Ergo's large-M MXFP4 experts on gfx950: quantize the activations to MXFP8 (W4A8,
+    # lossy) instead of keeping them in BF16 (W4A16).
+    SGLANG_ERGO_MOE_W4A8 = EnvBool(False)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
