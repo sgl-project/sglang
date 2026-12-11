@@ -1467,6 +1467,29 @@ def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> Non
     )
 
 
+_LFM2_ARCHS = ("Lfm2ForCausalLM", "Lfm2MoeForCausalLM")
+
+
+def _reject_lfm2_eagle_without_draft(server_args: ServerArgs, model_arch, algo) -> None:
+    """LFM2 checkpoints bundle no EAGLE draft head.
+
+    Without --speculative-draft-model-path the draft falls back to the target
+    checkpoint, loading the full LFM2 model as its own EAGLE draft, which fails
+    deep in EAGLE worker init instead of here.
+    """
+    cfg = resolving_view(server_args)
+    if (
+        model_arch in _LFM2_ARCHS
+        and (algo.is_eagle() or algo.is_eagle3())
+        and cfg.speculative_draft_model_path is None
+    ):
+        raise ValueError(
+            f"{cfg.speculative_algorithm} speculative decoding on {model_arch} "
+            "requires --speculative-draft-model-path: LFM2 checkpoints do not "
+            "include an EAGLE draft head."
+        )
+
+
 def _handle_eagle_family(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _check_oot_speculative_algorithm(
@@ -1559,6 +1582,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                     "DeepSeek MTP does not require setting speculative_draft_model_path."
                 )
 
+    _reject_lfm2_eagle_without_draft(server_args, model_arch, algo)
     _handle_iquest_q1_mtp_draft(server_args)
     _fall_back_xpu_draft_attention_for_head_size(server_args)
     if not cfg.speculative_adaptive and cfg.speculative_num_steps is None:

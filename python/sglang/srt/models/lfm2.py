@@ -716,6 +716,10 @@ class Lfm2ForCausalLM(nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
+    def get_embed_and_head(self):
+        """Embedding and LM head weights, shared with an EAGLE draft model."""
+        return self.model.embed_tokens.weight, self.lm_head.weight
+
     @property
     def capture_aux_hidden_states(self) -> bool:
         return bool(self.model.layers_to_capture)
