@@ -4,7 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
+from sglang.kernels.ops.kvcache.paged_rows import (
+    flat_row_view,
+    paged_row_offset,
+    paged_rows,
+)
 
 
 def _infer_dsa_dims(dim_quant: int, tile_size: int = 128) -> tuple[int, int]:
@@ -23,17 +27,16 @@ def _split_packed_rows(quant_k_cache: torch.Tensor, dim_nope: int, num_tiles: in
     """NoPE bytes, FP32 scales and BF16 RoPE of each packed row, with
     ``(PAGE_SIZE, [(page_stride, row_stride)] * 3)``; PAGE_SIZE is 1 for a flat
     run of rows."""
-    dim_quant = quant_k_cache.shape[-1]
-    paged = paged_layout(quant_k_cache)
-    rows = quant_k_cache if paged is not None else quant_k_cache.view((-1, dim_quant))
+    layout = paged_rows(quant_k_cache)
+    rows = flat_row_view(quant_k_cache) if layout.packed else quant_k_cache
     parts = (
         rows[..., :dim_nope],
         rows[..., dim_nope : dim_nope + num_tiles * 4].view(torch.float32),
         rows[..., dim_nope + num_tiles * 4 :].view(torch.bfloat16),
     )
-    if paged is None:
+    if layout.packed:
         return parts, 1, [(0, part.stride(0)) for part in parts]
-    return parts, paged[0], [(part.stride(0), part.stride(1)) for part in parts]
+    return parts, layout.page_size, [(part.stride(0), part.stride(1)) for part in parts]
 
 
 def dequantize_k_cache(quant_k_cache, dv: int | None = None):
@@ -168,7 +171,7 @@ def dequantize_k_cache_paged_dsa(
     """
     De-quantize the k-cache with paged layout
     Args:
-        quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout; the blocks may lie further apart than block_size rows (`paged_layout`)
+        quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout; the blocks may lie further apart than block_size rows (`paged_rows`)
         page_table_1_flattened: [num_tokens], the flattened page_table_1 with the page indices in each requests concatenated together
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
@@ -624,9 +627,10 @@ def gather_cast_kv_fp8_pad_paged(
     # so only stride(0) is passed; a non-unit last-dim stride would silently read
     # the wrong elements. concat_cast_kv_fp8_pad asserts the same invariant.
     assert kv_cache.stride(-1) == 1
-    assert paged_layout(kv_cache) is None, (
+    assert paged_rows(kv_cache).packed, (
         "gather_cast_kv_fp8_pad_paged reads a flat run of bf16 rows"
     )
+    kv_cache = flat_row_view(kv_cache).unsqueeze(1)
     if head_dim == nope_dim and head_dim & (head_dim - 1) == 0:
         # NoPE: source and destination rows are both one contiguous HEAD_DIM run,
         # so gather, cast and pad-zeroing fit in one kernel.  The shared get

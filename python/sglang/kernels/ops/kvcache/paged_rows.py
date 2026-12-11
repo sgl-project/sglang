@@ -1,31 +1,64 @@
-"""Addressing a per-layer KV buffer's rows by token id when its pages are not
-packed: a paged ``(pages, page_size, 1, row)`` buffer keeps token ``t``'s row at
+"""Addressing a KV buffer's rows by token id: one row per token, in pages.
+
+A ``[slots, row]`` or ``[slots, heads, dim]`` buffer is a flat run of rows. A
+``[pages, page_size, heads, dim]`` buffer keeps token ``t``'s row at
 
     (t // page_size) * page_stride + (t % page_size) * row_stride
 
-Kernels take ``PAGE_SIZE`` (1 for a flat run of rows) and both strides.
+with both strides in elements of the buffer's dtype. When its pages are packed
+(``page_stride == page_size * row_stride``) that is ``t * row_stride``, so a
+kernel takes the flat path and compiles to the same code as for a flat buffer.
 """
 
-from typing import Optional, Tuple
+from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
 
-def paged_layout(buffer: torch.Tensor) -> Optional[Tuple[int, int, int]]:
-    """``(page_size, page_stride, row_stride)`` in elements when ``buffer`` is
-    a paged buffer whose pages are not packed, else None."""
+class PagedRows(NamedTuple):
+    page_size: int
+    page_stride: int
+    row_stride: int
+
+    @property
+    def packed(self) -> bool:
+        return (
+            self.page_size == 1 or self.page_stride == self.page_size * self.row_stride
+        )
+
+    def kernel_args(self) -> tuple[int, int, int]:
+        """``(PAGE_SIZE, page_stride, row_stride)`` for `paged_row_offset`."""
+        if self.packed:
+            return 1, 0, self.row_stride
+        return self.page_size, self.page_stride, self.row_stride
+
+
+def paged_rows(buffer: torch.Tensor) -> PagedRows:
+    """How ``buffer`` lays out its rows; see the module docstring."""
+    if buffer.dim() in (2, 3):
+        return PagedRows(1, buffer.stride(0), buffer.stride(0))
     if buffer.dim() != 4:
-        return None
-    pages, page_size, heads, _ = buffer.shape
-    if page_size == 1 or buffer.stride(0) == page_size * buffer.stride(1):
-        return None
-    assert heads == 1 and buffer.stride(-1) == 1, (
-        f"a paged KV buffer holds one contiguous row per token; got shape "
+        raise ValueError(
+            "a KV buffer is [slots, row], [slots, heads, dim] or "
+            f"[pages, page_size, heads, dim]; got shape {tuple(buffer.shape)}"
+        )
+    page_size = buffer.shape[1]
+    # A one-row page steps its rows by pages.
+    row_stride = buffer.stride(0) if page_size == 1 else buffer.stride(1)
+    return PagedRows(page_size, buffer.stride(0), row_stride)
+
+
+def flat_row_view(buffer: torch.Tensor) -> torch.Tensor:
+    """A buffer with packed pages as ``[tokens, row]``, aliasing it."""
+    assert paged_rows(buffer).packed, (
+        f"pages a page stride apart are not one run of rows; got shape "
         f"{tuple(buffer.shape)} strides {buffer.stride()}"
     )
-    return page_size, buffer.stride(0), buffer.stride(1)
+    if buffer.dim() == 4:
+        buffer = buffer.view(-1, *buffer.shape[2:])
+    return buffer if buffer.dim() == 2 else buffer.view(buffer.shape[0], -1)
 
 
 def rows_fit_int32(*buffers: torch.Tensor) -> bool:

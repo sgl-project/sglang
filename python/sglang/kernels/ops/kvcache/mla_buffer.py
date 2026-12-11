@@ -7,7 +7,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
+from sglang.kernels.ops.kvcache.paged_rows import (
+    flat_row_view,
+    paged_row_offset,
+    paged_rows,
+)
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -27,7 +31,7 @@ def set_mla_kv_buffer_kernel(
     DCP_RANK: tl.constexpr,
     DCP_WORLD_SIZE: tl.constexpr,
     USE_GDC: tl.constexpr = False,
-    # A paged buffer (`paged_layout`): buffer_stride is then its row stride.
+    # `paged_rows`: buffer_stride is the row stride; PAGE_SIZE 1 for packed pages.
     PAGE_SIZE: tl.constexpr = 1,
     PAGE_STRIDE: tl.constexpr = 0,
 ):
@@ -154,10 +158,10 @@ def set_mla_kv_buffer_naive(
     # view, not reshape: the destination must alias kv_buffer, and a layout
     # reshape would have to copy is one this write cannot serve. The sources
     # are read-only, so a copy there is harmless.
-    paged = paged_layout(kv_buffer)
-    page_size = 1 if paged is None else paged[0]
-    if paged is None:
-        rows = kv_buffer.view(kv_buffer.shape[0], -1)
+    layout = paged_rows(kv_buffer)
+    page_size = 1 if layout.packed else layout.page_size
+    if layout.packed:
+        rows = flat_row_view(kv_buffer)
     else:
         assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
         rows = kv_buffer[:, :, 0, :]
@@ -244,12 +248,9 @@ def _set_mla_kv_buffer_impl(
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     n_loc = loc.numel()
     nope_dim = cache_k_nope.shape[-1]
-    paged = paged_layout(kv_buffer)
-    if paged is None:
-        page_size, page_stride, row_stride = 1, 0, kv_buffer.stride(0)
-    else:
+    page_size, page_stride, row_stride = paged_rows(kv_buffer).kernel_args()
+    if page_size > 1:
         assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
-        page_size, page_stride, row_stride = paged
     page_kwargs = {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
 
     if not has_rope:

@@ -1,13 +1,18 @@
-"""A kernel forms a KV row's element offset in int64 whatever its slot's integer
-type, and keeps it in 32 bits only where `rows_fit_int32` shows that every
-offset into the buffer fits."""
+"""Token t's row of a KV buffer sits at (t // P) * page_stride + (t % P) * row_stride,
+in elements; a buffer whose pages are packed is addressed as t * row_stride."""
 
 import pytest
 import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.paged_rows import paged_row_offset, rows_fit_int32
+from sglang.kernels.ops.kvcache.paged_rows import (
+    PagedRows,
+    flat_row_view,
+    paged_row_offset,
+    paged_rows,
+    rows_fit_int32,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -24,6 +29,75 @@ def _row_offsets_kernel(
     # In its tensor's dtype, as a kernel loads a slot from an index stream.
     loc = tl.load(loc_ptr + i)
     tl.store(out_ptr + i, paged_row_offset(loc, page_stride, row_stride, PAGE_SIZE))
+
+
+def _row_offsets(view: torch.Tensor, tokens: list[int]) -> list[int]:
+    """Offsets of the tokens' rows from the start of the view's storage."""
+    page_size, page_stride, row_stride = paged_rows(view).kernel_args()
+    loc = torch.tensor(tokens, dtype=torch.int64, device=_DEVICE)
+    out = torch.empty_like(loc)
+    _row_offsets_kernel[(len(tokens),)](
+        loc, out, page_stride, row_stride, PAGE_SIZE=page_size
+    )
+    return [view.storage_offset() + offset for offset in out.tolist()]
+
+
+# One layer at page size 4 with a 16-byte K row and a 32-byte V row, in uint8, so
+# that elements are bytes. A (page, token)-major entry is 96 bytes (K at 0, V at
+# 16); a (page, layer)-major page is 320 bytes (K rows from 0, V rows from 64).
+_PAGES, _P = 6, 4
+
+
+def _token_major():
+    arena = torch.zeros(_PAGES * _P, 96, dtype=torch.uint8, device=_DEVICE)
+    return arena[:, 0:16].view(-1, 1, 16), arena[:, 16:48].view(-1, 1, 32)
+
+
+def _layer_major():
+    arena = torch.zeros(_PAGES, 320, dtype=torch.uint8, device=_DEVICE)
+    return (
+        arena[:, 0:64].view(_PAGES, _P, 1, 16),
+        arena[:, 64:192].view(_PAGES, _P, 1, 32),
+    )
+
+
+@pytest.mark.parametrize(
+    "layout, k_offsets, v_offsets",
+    [
+        (_token_major, [288, 384, 576, 2112], [304, 400, 592, 2128]),
+        (_layer_major, [48, 320, 352, 1632], [160, 384, 448, 1728]),
+    ],
+)
+def test_rows_sit_at_their_type_address(layout, k_offsets, v_offsets):
+    # Tokens 3 and 4 straddle a page; token 22 is slot 2 of physical page 5.
+    k, v = layout()
+    assert _row_offsets(k, [3, 4, 6, 22]) == k_offsets
+    assert _row_offsets(v, [3, 4, 6, 22]) == v_offsets
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_paged_views_gather_the_torch_rows(seed):
+    gen = torch.Generator().manual_seed(seed)
+
+    def pick(options):
+        return options[int(torch.randint(len(options), (1,), generator=gen))]
+
+    page_size = pick([1, 2, 4, 16, 64])
+    row = pick([8, 24, 64])
+    row_stride = row + pick([0, 8, 40])
+    # A zero gap packs the pages: the kernel then takes the flat path.
+    page_stride = page_size * row_stride + pick([0, 8, 1000])
+    pages, base = 5, pick([0, 16, 136])
+    arena = torch.randn(
+        base + pages * page_stride, generator=gen, dtype=torch.float32
+    ).to(device=_DEVICE, dtype=torch.bfloat16)
+    view = torch.as_strided(
+        arena, (pages, page_size, 1, row), (page_stride, row_stride, row, 1), base
+    )
+    tokens = torch.randperm(pages * page_size, generator=gen)[:32].tolist()
+    for token, offset in zip(tokens, _row_offsets(view, tokens)):
+        expected = view[token // page_size, token % page_size, 0]
+        assert torch.equal(arena[offset : offset + row], expected)
 
 
 # (PAGE_SIZE, page_stride, row_stride, slots) in elements, the strides small
@@ -56,6 +130,19 @@ def test_row_offsets_stay_exact_past_2_31_elements(pages, dtype):
             for slot in slots
         ]
     assert out.tolist() == expected
+
+
+def test_layout_of_flat_packed_and_paged_buffers():
+    flat = torch.zeros(24, 1, 96, dtype=torch.uint8)
+    assert paged_rows(flat) == PagedRows(1, 96, 96)
+    packed = flat.view(6, 4, 1, 96)
+    assert paged_rows(packed).kernel_args() == (1, 0, 96)
+    assert flat_row_view(packed).data_ptr() == flat.data_ptr()
+    assert flat_row_view(packed).shape == (24, 96)
+    paged = torch.zeros(6, 320, dtype=torch.uint8)[:, 64:192].view(6, 4, 1, 32)
+    assert paged_rows(paged).kernel_args() == (4, 320, 32)
+    with pytest.raises(AssertionError):
+        flat_row_view(paged)
 
 
 def test_rows_fit_int32_bounds_the_last_element_not_the_count():
