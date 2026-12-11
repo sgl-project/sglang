@@ -7,22 +7,26 @@ import logging
 
 import torch
 
+from sglang.kernels.ops.kv_canary.verify import RealKvSource
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
     make_kv_row_sources,
+    make_row_source,
     resolve_real_kv_read_bytes,
 )
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 from sglang.srt.kv_canary.storage.api import CanaryBand, CanaryCarriage, PoolKind
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.memory.views import MHAKVView
+from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
     KVCache,
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
     MHATokenToKVPoolMXFP8,
+    MLATokenToKVPool,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
@@ -33,6 +37,7 @@ logger = logging.getLogger(__name__)
 _SERVED_POOLS: set[type] = {
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
+    MLATokenToKVPool,
     SWAKVPool,
     DeepSeekV4TokenToKVPool,
 }
@@ -109,7 +114,7 @@ class StaticCanaryStorage:
             router = pool.layer_router
             storage = cls(
                 bands=tuple(
-                    _mha_band(
+                    _band(
                         pool,
                         sub_pool=sub_pool.name,
                         view=router.view(sub_pool.name),
@@ -134,7 +139,7 @@ class StaticCanaryStorage:
         return storage
 
 
-def _mha_band(
+def _band(
     pool: KVCache,
     *,
     sub_pool: str,
@@ -144,29 +149,43 @@ def _mha_band(
     fold_v: bool,
     kv_token_id_vs_position_offset: int,
 ) -> CanaryBand:
-    if not isinstance(view, MHAKVView):
-        raise NotImplementedError(
-            f"kv-canary: sub-pool {sub_pool!r} of {type(pool).__name__} keeps its "
-            f"rows in a {type(view).__name__}; labels cover MHA K/V rows only"
-        )
     window = sub_pool == IdSpaceKind.SLIDING_WINDOW
+    num_slots, sources = _slots_and_sources(
+        pool, sub_pool=sub_pool, view=view, read_bytes=read_bytes, fold_v=fold_v
+    )
     band = CanaryBand(
         kind=PoolKind.SWA if window else PoolKind.FULL,
-        labels=alloc_canary_buf(
-            num_slots=int(view.k_buffer[0].shape[0]), device=device
-        ),
-        real_kv_sources=make_kv_row_sources(
-            k_buffer=view.k_buffer[0],
-            v_buffer=view.v_buffer[0],
-            read_bytes=read_bytes,
-            fold_v=fold_v,
-        ),
+        labels=alloc_canary_buf(num_slots=num_slots, device=device),
+        real_kv_sources=sources,
         swa_index_lut=pool.full_to_swa_index_mapping if window else None,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
     # Per sub-pool: a window's copy is indexed and masked in window slots.
     patch_cpu_copy_methods(view, band=band)
     return band
+
+
+def _slots_and_sources(
+    pool: KVCache, *, sub_pool: str, view: object, read_bytes: int, fold_v: bool
+) -> tuple[int, tuple[RealKvSource, ...]]:
+    """A view's slot count and the rows its labels fingerprint: the first
+    layer's K rows (and V rows when folded) of an MHA view, the first layer's
+    latent rows of an MLA view."""
+    if isinstance(view, MHAKVView):
+        sources = make_kv_row_sources(
+            k_buffer=view.k_buffer[0],
+            v_buffer=view.v_buffer[0],
+            read_bytes=read_bytes,
+            fold_v=fold_v,
+        )
+        return int(view.k_buffer[0].shape[0]), sources
+    if isinstance(view, MLAKVView):
+        sources = make_row_source(layer_buffer=view.kv_buffer[0], read_bytes=read_bytes)
+        return int(view.kv_buffer[0].shape[0]), sources
+    raise NotImplementedError(
+        f"kv-canary: sub-pool {sub_pool!r} of {type(pool).__name__} keeps its rows "
+        f"in a {type(view).__name__}; labels cover MHA and MLA rows only"
+    )
 
 
 def _retraction_carried(pool: KVCache) -> bool:
@@ -186,6 +205,12 @@ def _copy_carries_labels(sub_pool: object, *, window: bool) -> bool:
     # refuses its copy; a vectorized_5d one indexes its pages by slot.
     if isinstance(sub_pool, MHATokenToKVPool):
         return sub_pool.kv_cache_layout == "nhd" and _copy_carries_scales(sub_pool)
+    # A DSA pool's copy is a dict. An MLA pool copies a list of latent chunks
+    # per layer, each one tensor, which a window restore would index as rows.
+    if isinstance(sub_pool, DSATokenToKVPool):
+        return False
+    if isinstance(sub_pool, MLATokenToKVPool):
+        return not window
     return False
 
 

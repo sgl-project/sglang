@@ -169,6 +169,12 @@ class TestInstallGate(CustomTestCase):
             with self.subTest(name=name):
                 self.assertIn(name, self._refusal(pool=pool, **config))
 
+    def test_an_mla_pool_passes(self):
+        refuse_unsupported_at_install(
+            pool=MLATokenToKVPool.__new__(MLATokenToKVPool),
+            config=CanaryGateConfig(),
+        )
+
     def test_deepseek_v4_without_pd_passes(self):
         refuse_unsupported_at_install(
             pool=_deepseek_v4_pool(), config=CanaryGateConfig()
@@ -270,6 +276,7 @@ class TestRetractionCarriage(CustomTestCase):
                 ),
                 False,
             ),
+            (MLATokenToKVPool.__new__(MLATokenToKVPool), True),
         )
         for pool, retraction in cases:
             with self.subTest(pool=type(pool).__name__, retraction=retraction):
