@@ -5803,6 +5803,21 @@ class UnifiedRadixCache(BasePrefixCache):
     def path_device_indices(self, node: NodeId) -> torch.Tensor:
         return self.tree_core.collect_full_device_indices(node, self.root_node_handle())
 
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
+        paths: list[tuple[tuple[Any, int], ...]] = [() for _ in nodes]
+        # A session's virtual node shows no path: its slot holds the prefix.
+        shown = [
+            i
+            for i, node in enumerate(nodes)
+            if node is not None and not is_virtual_node(node)
+        ]
+        infos = self.tree_core.collect_path_info([nodes[i] for i in shown])
+        for i, path in zip(shown, infos):
+            paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
+        return paths
+
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""
         return self.tree_core.root_node_handle(extra_key)
