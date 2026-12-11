@@ -1469,6 +1469,7 @@ mod tests {
             prompt_tokens: 3,
             cached_tokens: 2,
             reasoning_tokens: 0,
+            spec_verify_ct: 0,
             text: text.into(),
             completion_tokens: 1,
             stop_token_trimmed: false,
