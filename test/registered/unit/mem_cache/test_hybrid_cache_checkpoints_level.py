@@ -630,9 +630,9 @@ class _DecodeSessionDriver:
                 cfg, mamba_cache_chunk_size=mamba_cache_chunk_size
             )
         if mamba_max_states_per_path is not None:
-            self.cache.components[ComponentType.MAMBA].mamba_max_states_per_path = (
-                mamba_max_states_per_path
-            )
+            self.cache.components[
+                ComponentType.MAMBA
+            ].mamba_max_states_per_path = mamba_max_states_per_path
         self.storage = kv_storage_of(self.pool, self.allocator)
         self.initial_mamba_free = self.pool.mamba_allocator.available_size()
         self.initial_kv_free = self.allocator.available_size()
