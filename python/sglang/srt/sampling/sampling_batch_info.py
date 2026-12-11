@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import dataclasses
-import logging
 import operator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -9,39 +8,38 @@ import msgspec
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.logit_bias import LogitBiasRows
-from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.interface import WatermarkPrefill, WatermarkRows
 from sglang.srt.sampling.watermarking.runtime import build_watermark_prefill
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 
-logger = logging.getLogger(__name__)
-
-
 @dataclasses.dataclass
-class ProcessorEntry:
-    """A custom logit processor and the batch rows it applies to."""
+class ProcessorRows:
+    """A custom logit processor and the batch rows it applies to, on the device
+    (`rows`) and on the host (`rows_host`)."""
 
     processor: CustomLogitProcessor
-    rows: List[int]
-    indices: torch.Tensor
+    rows_host: List[int]
+    rows: torch.Tensor
 
 
 class SamplingFacts(msgspec.Struct, frozen=True):
     """Facts over one launch's sampling, derived once. The param facts come from
     `from_top_ks` (over the host side of `SamplingParamsPool` in `gather`), the
-    stage facts from the step state (`set_step_state`). The defaults describe a
+    stage facts from the launch state (`set_launch_state`). The defaults describe a
     sampled batch with no truncation and no stage."""
 
     # Every row is greedy (top_k 1); `SamplingRows.empty` sets it for no rows.
@@ -62,6 +60,8 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     penalties: bool = False
     logit_bias: bool = False
     custom_logit_processor: bool = False
+    # The sanitize stage heals NaN and inf on every row (SGLANG_SANITIZE_NAN_LOGITS).
+    sanitize: bool = False
     # Some row samples with its own seed (deterministic mode seeds every row).
     seeded: bool = False
 
@@ -93,13 +93,14 @@ class SamplingFacts(msgspec.Struct, frozen=True):
             or self.penalties
             or self.logit_bias
             or self.custom_logit_processor
+            or self.sanitize
         )
 
 
 @dataclasses.dataclass
 class SamplingBatchInfo:
     """One launch's sampling inputs, grouped by writer: apart from the constants
-    and the forward-time ids, `set_step_state` writes every field at each launch."""
+    and the forward-time ids, `set_launch_state` writes every field at each launch."""
 
     # Constants, set at construction.
     vocab_size: int
@@ -111,8 +112,8 @@ class SamplingBatchInfo:
     top_ks: Optional[torch.Tensor] = None
     min_ps: Optional[torch.Tensor] = None
     # Per-row seeds, or None to sample unseeded; deterministic mode seeds every row.
-    sampling_seed: Optional[torch.Tensor] = None
-    step_penalties: Optional[StepPenalties] = None
+    sampling_seeds: Optional[torch.Tensor] = None
+    penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
     # The rows' logit_bias entries, None unless some row has a logit_bias.
@@ -122,7 +123,7 @@ class SamplingBatchInfo:
     # The step's grammar objects, None when no request has one (see grammar_mask.py).
     grammars: Optional[List[Optional[BaseGrammarObject]]] = None
     custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
-    custom_logit_processor: Optional[Dict[int, ProcessorEntry]] = None
+    custom_logit_processors: Optional[List[ProcessorRows]] = None
     # The watermark rows' seeds and unfinished prefill chunks (see
     # `WatermarkPrefill`), None when no row seeds and every row commits.
     watermark_prefill: Optional[WatermarkPrefill] = None
@@ -156,7 +157,7 @@ class SamplingBatchInfo:
             facts=SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
         )
 
-    def set_step_state(
+    def set_launch_state(
         self, reqs: List[Req], rows: SamplingRows, *, num_prefill_rows: int
     ) -> None:
         """Set one launch's state: the gathered `rows`, the stages' inputs built from
@@ -186,17 +187,17 @@ class SamplingBatchInfo:
                 if r.custom_logit_processor is not None:
                     rows_by_processor.setdefault(r.custom_logit_processor, []).append(i)
             self.custom_params = [r.sampling_params.custom_params for r in reqs]
-            self.custom_logit_processor = {
-                hash(processor_str): ProcessorEntry(
+            self.custom_logit_processors = [
+                ProcessorRows(
                     processor=CustomLogitProcessor.from_str(processor_str),
-                    rows=rows,
-                    indices=async_h2d(rows, dtype=torch.long, device=self.device),
+                    rows_host=rows,
+                    rows=async_h2d(rows, dtype=torch.long, device=self.device),
                 )
                 for processor_str, rows in rows_by_processor.items()
-            }
+            ]
         else:
             self.custom_params = None
-            self.custom_logit_processor = None
+            self.custom_logit_processors = None
 
         self.watermark_prefill = (
             build_watermark_prefill(self.watermark, reqs, num_prefill_rows)
@@ -232,10 +233,11 @@ class SamplingBatchInfo:
             self.facts,
             grammar=self.grammars is not None,
             watermark=self.watermark is not None,
-            penalties=self.step_penalties is not None,
+            penalties=self.penalties is not None,
             logit_bias=self.logit_bias is not None,
             custom_logit_processor=has_custom_logit_processor,
-            seeded=self.sampling_seed is not None,
+            sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
+            seeded=self.sampling_seeds is not None,
         )
 
     def copy_for_forward(self):

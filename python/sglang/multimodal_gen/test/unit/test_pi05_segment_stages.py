@@ -28,6 +28,9 @@ class Model:
     def _can_use_action_sequence_parallel(self, *args):
         return False
 
+    def ragged_actions_supported(self, prefix):
+        return False
+
     def action_parallel_info(self, prefix):
         return {"action_sequence_parallel": False}
 

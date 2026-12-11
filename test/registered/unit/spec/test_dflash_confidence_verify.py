@@ -15,7 +15,7 @@ from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 from sglang.srt.speculative.dspark_components import dspark_planner
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=19, suite="base-a-test-cpu")
 
 
 def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
@@ -46,19 +46,19 @@ def test_greedy_accept_stops_at_planned_verify_len():
     target_predict = torch.tensor([[1, 2, 3, 4, 11], [7, 8, 12, 13, 14]])
 
     full = _greedy_accept(candidates, target_predict, None)
-    assert full[0].tolist() == [4, 2]
-    assert full[5] is None
+    assert full.num_correct_drafts.tolist() == [4, 2]
+    assert full.cap_trim_lens is None
 
-    accept_len, commit_lens, bonus, out_tokens, _, cap_trim_lens = _greedy_accept(
+    accept = _greedy_accept(
         candidates, target_predict, torch.tensor([3, 5], dtype=torch.int32)
     )
     # Row 0 verified 2 drafts: it keeps them and takes the target token after
     # the last verified row as its bonus. Row 1 rejected inside its window.
-    assert accept_len.tolist() == [2, 2]
-    assert cap_trim_lens.tolist() == [2, 0]
-    assert bonus.tolist() == [3, 12]
-    assert commit_lens.tolist() == [3, 3]
-    assert out_tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
+    assert accept.num_correct_drafts.tolist() == [2, 2]
+    assert accept.cap_trim_lens.tolist() == [2, 0]
+    assert accept.bonus_tokens.tolist() == [3, 12]
+    assert accept.accept_lens.tolist() == [3, 3]
+    assert accept.tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
 
 
 class _RecordingEstimator:
@@ -117,7 +117,7 @@ def _patch_planner_context(monkeypatch):
         dspark_planner,
         "get_schedule",
         lambda: types.SimpleNamespace(
-            disable_overlap_schedule=False, max_running_requests=4
+            launches_before_result=True, max_running_requests=4
         ),
     )
     monkeypatch.setattr(dspark_planner, "is_dp_attention_enabled", lambda: False)
@@ -223,16 +223,24 @@ def test_observe_grades_verified_drafts_and_counts_uncapped_correct_drafts():
     worker = types.SimpleNamespace(
         _acceptance_estimator=estimator, _draft_feature=feature, block_size=5
     )
-    correct_len = torch.tensor([2, 4, 0], dtype=torch.int32)
+    num_correct_drafts = torch.tensor([2, 4, 0], dtype=torch.int32)
     cap_trim_lens = torch.tensor([1, 0, 0], dtype=torch.int32)
     worker_mod.DFlashWorkerV2._observe_acceptance(
-        worker, correct_len=correct_len, cap_trim_lens=cap_trim_lens, layout=None
+        worker,
+        accept=types.SimpleNamespace(
+            num_correct_drafts=num_correct_drafts, cap_trim_lens=cap_trim_lens
+        ),
+        layout=None,
     )
     layout = types.SimpleNamespace(
         verify_lens=torch.tensor([3, 5, 1], dtype=torch.int32)
     )
     worker_mod.DFlashWorkerV2._observe_acceptance(
-        worker, correct_len=correct_len, cap_trim_lens=None, layout=layout
+        worker,
+        accept=types.SimpleNamespace(
+            num_correct_drafts=num_correct_drafts, cap_trim_lens=None
+        ),
+        layout=layout,
     )
     # cap-accept verifies the whole block, so the drafts the cutoff trimmed are
     # still correct; compact grades only the verify_lens - 1 drafts it ran.

@@ -21,7 +21,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 HOOK_MODULE = "sglang.srt.arg_groups.speculative_hook"
 SWITCH = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
@@ -82,10 +82,19 @@ class TestResolveDraftKVRing(CustomTestCase):
                 args = _args(speculative_draft_attention_backend=backend)
                 self.assertTrue(self._resolve(args))
 
+    def test_on_under_pd(self):
+        for backend in ("mooncake", "nixl"):
+            with self.subTest(backend=backend), _switch():
+                args = _args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                self.assertTrue(self._resolve(args))
+
     def test_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
-            "prefill over nixl": _args(
-                disaggregation_mode="prefill", disaggregation_transfer_backend="nixl"
+            "prefill over mori": _args(
+                disaggregation_mode="prefill", disaggregation_transfer_backend="mori"
             ),
             "decode host receive": _args(
                 disaggregation_mode="decode",
@@ -135,10 +144,21 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1"):
             self._resolve(args, draft_cfg=draft_cfg, cuda=cuda)
 
-    def test_on_for_a_sliding_mha_draft_on_trtllm_mha_and_fa4(self):
+    def test_on_for_a_sliding_mha_draft(self):
         cases = {
             "trtllm_mha": _mha_args(),
+            "fa3": _mha_args(speculative_draft_attention_backend="fa3"),
             "fa4": _mha_args(speculative_draft_attention_backend="fa4"),
+            "fa3 prefill over nixl": _mha_args(
+                speculative_draft_attention_backend="fa3",
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="nixl",
+            ),
+            "fa3 decode over nixl": _mha_args(
+                speculative_draft_attention_backend="fa3",
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="nixl",
+            ),
             "pd prefill over mooncake": _mha_args(
                 disaggregation_mode="prefill",
                 disaggregation_transfer_backend="mooncake",
@@ -158,7 +178,6 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
             "draft window": _mha_args(speculative_draft_window_size=512),
-            "fa3": _mha_args(speculative_draft_attention_backend="fa3"),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
