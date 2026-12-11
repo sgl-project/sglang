@@ -16,9 +16,10 @@ Memory-efficient attention for prefill.
 It supports page size = 1 and prefill with KV cache (i.e. extend).
 """
 
+import functools
 import logging
 import math
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import triton
@@ -66,6 +67,64 @@ except (AttributeError, ValueError):
 _is_triton_ge_37 = _triton_version_parts >= (3, 7)
 
 
+class _ExtendAttentionConfig(NamedTuple):
+    block_dmodel: int
+    block_dpe: int
+    block_dv: int
+    block_m: int
+    block_n: int
+    num_warps: int
+    num_stages: int
+
+
+# Extend lengths at or above this share one cache entry (the long-extend rows).
+_EXTEND_LEN_BUCKET_CAP = 256
+
+
+def _extend_len_bucket(max_len_extend: Optional[int]) -> int:
+    if max_len_extend is None:
+        return _EXTEND_LEN_BUCKET_CAP
+    return min(
+        triton.next_power_of_2(max(int(max_len_extend), 1)), _EXTEND_LEN_BUCKET_CAP
+    )
+
+
+def _get_extend_attention_config(
+    Lq: int, Lv: int, max_len_extend: Optional[int] = None
+) -> _ExtendAttentionConfig:
+    """Tile, warp count and pipeline depth for the extend-attention kernels.
+
+    ``max_len_extend`` is the longest query run of a request in the launch; rows
+    for short runs (speculative verify) may differ from the long-extend rows that
+    ``None`` selects. Callers whose output must not depend on how a batch is
+    formed (the unified kernel) pass ``None``.
+    """
+    if _is_hip:
+        dm, dpe, dv, block_m, block_n, num_warps = (
+            _get_block_sizes_for_extend_attention(Lq, Lv)
+        )
+        return _ExtendAttentionConfig(
+            dm,
+            dpe,
+            dv,
+            block_m,
+            block_n,
+            num_warps,
+            _get_num_stages_for_extend_attention(Lq, Lv, block_n),
+        )
+    return _cuda_extend_attention_config(Lq, Lv, _extend_len_bucket(max_len_extend))
+
+
+def _head_dim_blocks(Lq: int, Lv: int) -> tuple[int, int, int]:
+    if Lq == 576:
+        return 512, 64, triton.next_power_of_2(Lv)
+    if Lq == 288:
+        return 256, 32, triton.next_power_of_2(Lv)
+    if Lq == 192:
+        return 128, 64, triton.next_power_of_2(Lv)
+    return triton.next_power_of_2(Lq), 0, triton.next_power_of_2(Lv)
+
+
 def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
     """
     Get block sizes and configuration for extend attention kernels.
@@ -77,93 +136,87 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
     Returns:
         tuple: (BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps)
     """
-    # Determine BLOCK_DMODEL and BLOCK_DPE based on head dimension
-    if Lq == 576:
-        BLOCK_DMODEL = 512
-        BLOCK_DPE = 64
-    elif Lq == 288:
-        BLOCK_DMODEL = 256
-        BLOCK_DPE = 32
-    elif Lq == 192:
-        BLOCK_DMODEL = 128
-        BLOCK_DPE = 64
+    if not _is_hip:
+        return tuple(_get_extend_attention_config(Lq, Lv)[:6])
+
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV = _head_dim_blocks(Lq, Lv)
+    if _is_gfx95 and _is_triton_ge_37 and Lq == 576 and Lv == 512:
+        # Triton 3.7's N64 codegen reaches 512 VGPRs and spills 472 bytes
+        # of scratch on gfx950. N32 keeps BLOCK_M/launch work unchanged,
+        # uses <=433 VGPRs without scratch, and restores the isolated
+        # late-prefill kernel from ~12.57 ms to ~5.24 ms.
+        BLOCK_M, BLOCK_N = (64, 32)
+        num_warps = 4
+    elif _is_gfx95 and Lq <= 256:
+        # gfx950 (CDNA4), head_dim <= 256: every workgroup streams the whole
+        # prefix, so a larger query tile halves the KV bytes read per call;
+        # BLOCK_M / num_warps = 16 rows per warp is exactly one MFMA tile at
+        # matrix_instr_nonkdim=16. Measured on MI350X at head_dim 64, 128, 256.
+        BLOCK_M, BLOCK_N = (128, 64)
+        num_warps = 8
     else:
-        BLOCK_DMODEL = triton.next_power_of_2(Lq)
-        BLOCK_DPE = 0
-
-    BLOCK_DV = triton.next_power_of_2(Lv)
-
-    # Determine BLOCK_M, BLOCK_N, and num_warps based on hardware
-    if _is_hip:
-        if _is_gfx95 and _is_triton_ge_37 and Lq == 576 and Lv == 512:
-            # Triton 3.7's N64 codegen reaches 512 VGPRs and spills 472 bytes
-            # of scratch on gfx950. N32 keeps BLOCK_M/launch work unchanged,
-            # uses <=433 VGPRs without scratch, and restores the isolated
-            # late-prefill kernel from ~12.57 ms to ~5.24 ms.
-            BLOCK_M, BLOCK_N = (64, 32)
-            num_warps = 4
-        elif _is_gfx95 and Lq <= 256:
-            # gfx950 (CDNA4), head_dim <= 256: every workgroup streams the whole
-            # prefix, so a larger query tile halves the KV bytes read per call;
-            # BLOCK_M / num_warps = 16 rows per warp is exactly one MFMA tile at
-            # matrix_instr_nonkdim=16. Measured on MI350X at head_dim 64, 128, 256.
-            BLOCK_M, BLOCK_N = (128, 64)
-            num_warps = 8
-        else:
-            BLOCK_M, BLOCK_N = (64, 64)
-            num_warps = 4
-    else:
-        arch = current_arch()
-        if arch.is_sm(12):
-            # sm120 workstation Blackwell architecture (RTX Pro 6000) has a much smaller shared memory size (100K)
-            if Lq <= 128:
-                # Measured on RTX 5060 at head_dim 64 and 128, together with num_stages=3.
-                BLOCK_M, BLOCK_N = (128, 64)
-            elif Lq <= 256:
-                BLOCK_M, BLOCK_N = (64, 64)
-            else:
-                BLOCK_M, BLOCK_N = (32, 32)
-        elif arch.is_sm(10):
-            # Blackwell data-center architecture (GB200, B200, sm_100a)
-            # sm_100a has different register constraints from Hopper; Hopper block sizes
-            # cause PTX register exhaustion (>255 regs) for large head dims (Lq=512).
-            if Lq <= 256:
-                BLOCK_M, BLOCK_N = (64, 64)
-            else:
-                BLOCK_M, BLOCK_N = (16, 64)
-        elif arch.is_sm_at_least(9):
-            # Hopper architecture (H100, etc.)
-            if Lq <= 128:
-                BLOCK_M, BLOCK_N = (128, 64)
-            elif Lq <= 256:
-                BLOCK_M, BLOCK_N = (64, 64)
-            else:
-                BLOCK_M, BLOCK_N = (32, 64)
-        elif arch.is_sm_at_least(8):
-            # Ampere architecture (A100, etc.)
-            # sm86/sm89 has a much smaller shared memory size (100K) than sm80 (160K)
-            if arch.is_sm(8, 9) or arch.is_sm(8, 6):
-                if Lq <= 128:
-                    # Measured on L40S and RTX A5000 at head_dim 64 and 128, together with num_stages=3.
-                    BLOCK_M, BLOCK_N = (128, 64)
-                elif Lq <= 256:
-                    BLOCK_M, BLOCK_N = (64, 64)
-                else:
-                    BLOCK_M, BLOCK_N = (32, 32)
-            else:
-                if Lq <= 128:
-                    BLOCK_M, BLOCK_N = (128, 128)
-                elif Lq <= 256:
-                    BLOCK_M, BLOCK_N = (64, 64)
-                else:
-                    BLOCK_M, BLOCK_N = (32, 64)
-        else:
-            # Older architectures
-            BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
-
-        num_warps = 4 if Lq <= 64 else 8
+        BLOCK_M, BLOCK_N = (64, 64)
+        num_warps = 4
 
     return BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps
+
+
+# Cached because it runs once per layer and reads the device architecture.
+@functools.lru_cache(maxsize=None)
+def _cuda_extend_attention_config(
+    Lq: int, Lv: int, len_bucket: int
+) -> _ExtendAttentionConfig:
+    arch = current_arch()
+    num_stages = 1
+    num_warps = 4 if Lq <= 64 else 8
+    if arch.is_sm(12) or arch.is_sm(8, 9) or arch.is_sm(8, 6):
+        # 99 KB of shared memory per block (sm86, sm89, sm120), against 160 KB on sm80.
+        if Lq <= 128 and len_bucket <= (32 if Lq <= 64 else 64):
+            # Short extends (spec verify): one query tile per head walks the
+            # whole prefix, so a small tile with more programs is fastest.
+            # Measured on L40S, RTX A5000 and RTX 5060 at extend 4-64.
+            BLOCK_M, BLOCK_N, num_stages, num_warps = 32, 64, 3, 4
+        elif Lq <= 64 and len_bucket <= 128:
+            BLOCK_M, BLOCK_N, num_stages = 64, 128, 2
+        elif Lq <= 128:
+            # A third stage fits next to the (128, 64) tile and overlaps the
+            # K/V loads with the dots. Measured on L40S, RTX A5000 and RTX 5060.
+            BLOCK_M, BLOCK_N, num_stages = 128, 64, 3
+        elif Lq <= 256:
+            BLOCK_M, BLOCK_N = (64, 64)
+        else:
+            BLOCK_M, BLOCK_N = (32, 32)
+    elif arch.is_sm(10):
+        # Blackwell data-center architecture (GB200, B200, sm_100a)
+        # sm_100a has different register constraints from Hopper; Hopper block sizes
+        # cause PTX register exhaustion (>255 regs) for large head dims (Lq=512).
+        if Lq <= 256:
+            BLOCK_M, BLOCK_N = (64, 64)
+        else:
+            BLOCK_M, BLOCK_N = (16, 64)
+    elif arch.is_sm_at_least(9):
+        # Hopper architecture (H100, etc.)
+        if Lq <= 128:
+            BLOCK_M, BLOCK_N = (128, 64)
+        elif Lq <= 256:
+            BLOCK_M, BLOCK_N = (64, 64)
+        else:
+            BLOCK_M, BLOCK_N = (32, 64)
+    elif arch.is_sm_at_least(8):
+        # Ampere data-center (A100, sm80)
+        if Lq <= 128:
+            BLOCK_M, BLOCK_N = (128, 128)
+        elif Lq <= 256:
+            BLOCK_M, BLOCK_N = (64, 64)
+        else:
+            BLOCK_M, BLOCK_N = (32, 64)
+    else:
+        # Older architectures
+        BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
+
+    return _ExtendAttentionConfig(
+        *_head_dim_blocks(Lq, Lv), BLOCK_M, BLOCK_N, num_warps, num_stages
+    )
 
 
 def _get_num_stages_for_extend_attention(
@@ -178,12 +231,6 @@ def _get_num_stages_for_extend_attention(
         and (block_n == 32 or (block_n is None and _is_triton_ge_37))
     ):
         return 2
-    if not _is_hip and Lq <= 128 and Lv <= 128:
-        arch = current_arch()
-        if arch.is_sm(12) or arch.is_sm(8, 9) or arch.is_sm(8, 6):
-            # Pairs with the (128, 64) tile: the K/V loads of the next tiles overlap the dots.
-            # Head dims above 128 do not fit a second stage in the 99 KB shared memory.
-            return 3
     return 1
 
 
@@ -1140,9 +1187,8 @@ def extend_attention_fwd(
         v_extend = v_extend.to(torch.float8_e4m3fn)
 
     # Get block sizes and configuration for the generic fallback.
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
-    )
+    config = _get_extend_attention_config(Lq, Lv, max_len_extend)
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
@@ -1204,11 +1250,7 @@ def extend_attention_fwd(
         grid = (compact_q_tiles, head_num)
     else:
         grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-    num_stages = (
-        _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
-        if kimi_k3_shape or not _is_hip
-        else 1
-    )
+    num_stages = config.num_stages if kimi_k3_shape or not _is_hip else 1
 
     extra_kargs = {}
     if _is_hip:
@@ -1707,10 +1749,10 @@ def extend_attention_fwd_unified(
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
-    # Get block sizes and configuration
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
-    )
+    # The long-extend rows for every batch: a request's output must not depend on
+    # the other requests' lengths, so the tile cannot follow max_len_extend here.
+    config = _get_extend_attention_config(Lq, Lv)
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
         # cuts the KV bytes read per query row 4x. BLOCK_N, and so the reduction order, is unchanged:
@@ -1734,7 +1776,7 @@ def extend_attention_fwd_unified(
         window_start_pos = torch.zeros(batch_size, dtype=torch.int32, device=q.device)
 
     grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-    num_stages = 1 if _is_hip else _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
+    num_stages = 1 if _is_hip else config.num_stages
 
     extra_kargs = {}
     if _is_hip:
@@ -2233,9 +2275,8 @@ def dense_prefill_attention_fwd(
 
     # Shares the extend-attention tables: same head dims, same archs, and the
     # 192/128 K3 entry is the shape this path exists to serve.
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
-    )
+    config = _get_extend_attention_config(Lq, Lv, max_len_q)
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = config[:6]
     assert BLOCK_DMODEL + BLOCK_DPE >= Lq, (
         f"tile {BLOCK_DMODEL}+{BLOCK_DPE} cannot cover head dim {Lq}"
     )
@@ -2267,7 +2308,7 @@ def dense_prefill_attention_fwd(
         # matrix_instr_nonkdim=32 was measured and is ~1.4x slower here.
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16}
 
-    num_stages = _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N)
+    num_stages = config.num_stages
     if _is_gfx95 and Lq == 192 and Lv == 128 and use_fp8:
         # The shared table is tuned for the two-stage absorbed kernel; this
         # sweep is mask-free over its interior and wants a wider KV tile.
