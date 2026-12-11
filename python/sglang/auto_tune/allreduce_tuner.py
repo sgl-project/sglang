@@ -27,7 +27,9 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import math
 import os
+import statistics
 import time
 from typing import (
     TYPE_CHECKING,
@@ -48,6 +50,7 @@ from sglang.auto_tune.aiter_comms import (
     DEFAULT_AITER_DIR,
     DEFAULT_SCAN_DIRS,
     DEFAULT_SGLANG_DIR,
+    DEFAULT_SKIP,
     OpenerSpec,
     ScannedParams,
     backend_plan,
@@ -69,6 +72,7 @@ _QR_QUANT_ENVS = (
     "ROCM_QUICK_REDUCE_QUANTIZATION",
     "AITER_QUICK_REDUCE_QUANTIZATION",
 )
+_QR_CAST_ENV = "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"
 
 MODES = ("eager", "graph")
 
@@ -85,6 +89,22 @@ DEFAULT_NUM_WARMUP = 20
 # are brought back in step every this many calls or replays.
 _SYNC_EVERY = 10
 
+# The queue-filled device pass. A spin kernel keeps the GPU busy while the host
+# queues a whole burst of calls, so each event pair spans the kernels of one
+# call and holds no launch gap before them. The spin lasts ``_SPIN_SAFETY``
+# times the host time to queue one burst, and at least ``_SPIN_MIN_US``;
+# queueing that takes more than ``_SPIN_LATE_FRACTION`` of the spin means the
+# spin was too short to hide the launches.
+_SPIN_SAFETY = 4
+_SPIN_MIN_US = 500.0
+_SPIN_LATE_FRACTION = 0.8
+
+# Calls timed for the dispatch cost the spin has to hide.
+_DISPATCH_SAMPLES = 20
+
+# Measured once per process by ``spin_cycles_per_us``.
+_CYCLES_PER_US: Optional[float] = None
+
 
 # One timed call. The return is the reduced tensor.
 StepFn = Callable[[], "torch.Tensor"]
@@ -97,8 +117,8 @@ CallFn = Callable[["torch.Tensor"], Optional["torch.Tensor"]]
 class ReadyParams(ScannedParams):
     """Scan parameters plus the process group this rank will construct with."""
 
-    cpu_group: "ProcessGroup"
-    device: "torch.device"
+    cpu_group: ProcessGroup
+    device: torch.device
     algorithm: str
 
 
@@ -127,51 +147,45 @@ class _CustomProbe(Protocol):
     max_size: int
     world_size: int
 
-    def should_custom_ar(self, tensor: "torch.Tensor") -> bool: ...
-    def custom_all_reduce(self, tensor: "torch.Tensor") -> Optional["torch.Tensor"]: ...
+    def should_custom_ar(self, tensor: torch.Tensor) -> bool: ...
+    def custom_all_reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]: ...
     def _all_reduce_impl(
-        self, tensor: "torch.Tensor", registered: bool = False
-    ) -> "torch.Tensor": ...
+        self, tensor: torch.Tensor, registered: bool = False
+    ) -> torch.Tensor: ...
     def all_reduce(
-        self, tensor: "torch.Tensor", registered_input: bool = False
-    ) -> "torch.Tensor": ...
+        self, tensor: torch.Tensor, registered_input: bool = False
+    ) -> torch.Tensor: ...
 
 
 class _QuickComm(Protocol):
-    _SUPPORTED_DTYPES: Tuple["torch.dtype", ...]
+    _SUPPORTED_DTYPES: Tuple[torch.dtype, ...]
 
-    def should_quick_allreduce(self, tensor: "torch.Tensor") -> bool: ...
-    def quick_all_reduce(self, tensor: "torch.Tensor") -> "torch.Tensor": ...
+    def should_quick_allreduce(self, tensor: torch.Tensor) -> bool: ...
+    def quick_all_reduce(self, tensor: torch.Tensor) -> torch.Tensor: ...
 
 
 class _FlyComm(Protocol):
-    device: "torch.device"
+    device: torch.device
 
-    def preload(
-        self, *, payload_range: Optional[Tuple[int, int]] = None
-    ) -> None: ...
-    def compile(self, inp: "torch.Tensor", out: "torch.Tensor") -> None: ...
-    def allreduce(self, inp: "torch.Tensor", out: "torch.Tensor") -> None: ...
+    def preload(self, *, payload_range: Optional[Tuple[int, int]] = None) -> None: ...
+    def compile(self, inp: torch.Tensor, out: torch.Tensor) -> None: ...
+    def allreduce(self, inp: torch.Tensor, out: torch.Tensor) -> None: ...
 
 
 class _OutplaceComm(Protocol):
-    def change_state(
-        self, enable: Optional[bool] = None
-    ) -> ContextManager[None]: ...
-    def outplace_all_reduce(
-        self, tensor: "torch.Tensor"
-    ) -> Optional["torch.Tensor"]: ...
+    def change_state(self, enable: Optional[bool] = None) -> ContextManager[None]: ...
+    def outplace_all_reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]: ...
 
 
 class _SymmComm(Protocol):
-    dtype: "torch.dtype"
+    dtype: torch.dtype
 
-    def should_torch_symm_mem_allreduce(self, tensor: "torch.Tensor") -> bool: ...
+    def should_torch_symm_mem_allreduce(self, tensor: torch.Tensor) -> bool: ...
 
 
 class _AllReduceCall(Protocol):
-    def all_reduce(self, tensor: "torch.Tensor") -> Optional["torch.Tensor"]: ...
-    def should_custom_ar(self, tensor: "torch.Tensor") -> bool: ...
+    def all_reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]: ...
+    def should_custom_ar(self, tensor: torch.Tensor) -> bool: ...
 
 
 def _no_capture() -> ContextManager[None]:
@@ -185,7 +199,8 @@ class _Backend:
     ``check`` returns why the tensor cannot run, or None. ``call`` runs one
     out-of-place all-reduce and returns its output. ``capture`` is entered
     around a graph capture, the way ``GroupCoordinator.graph_capture`` enters
-    each communicator's ``capture()``.
+    each communicator's ``capture()``. ``note`` is one line about how this
+    backend was opened, printed by the scan log.
     """
 
     check: CheckFn
@@ -193,9 +208,7 @@ class _Backend:
     close: Callable[[], None]
     capture: CaptureFn = _no_capture
     prepare: Optional[Callable[[List[int]], None]] = None
-    impl: str = ""
     note: str = ""
-    method: str = ""
 
 
 def _normalize_sizes(sizes: List[int]) -> List[int]:
@@ -238,9 +251,7 @@ def _reclaim_size_cache(tries: int = 8) -> None:
         torch.cuda.synchronize()
 
 
-def _replay(
-    graph: "CUDAGraph", count: int, barrier: BarrierFn, sync_every: int
-) -> None:
+def _replay(graph: CUDAGraph, count: int, barrier: BarrierFn, sync_every: int) -> None:
     """Replay ``count`` times, letting the ranks drift at most ``sync_every`` replays apart."""
     for i in range(count):
         graph.replay()
@@ -254,8 +265,12 @@ def _capture_graph(
     ingraph_calls: int,
     barrier: BarrierFn,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> "CUDAGraph":
-    """Warm ``step`` up eagerly, then capture ``ingraph_calls`` back-to-back calls of it into a graph."""
+) -> Tuple[CUDAGraph, torch.Tensor]:
+    """Warm ``step`` up eagerly, then capture ``ingraph_calls`` back-to-back calls of it into a graph.
+
+    Returns the graph and the output buffer of its last captured call, which a
+    replay writes and ``graph_vs_eager_error`` reads.
+    """
     import torch
 
     # Eager warm-up first: it builds kernels and workspaces outside the graph.
@@ -273,12 +288,162 @@ def _capture_graph(
     with capture():
         with torch.cuda.graph(graph, stream=stream):
             for _ in range(ingraph_calls):
-                step()
+                out = step()
     # Registration only agreed on the peers' addresses, it did not wait for
     # them. A rank that replays now hands its kernel an address a peer has yet
     # to publish.
     barrier()
-    return graph
+    return graph, out
+
+
+def graph_vs_eager_error(
+    step: StepFn,
+    graph: CUDAGraph,
+    captured_out: torch.Tensor,
+    inp: torch.Tensor,
+    ingraph_calls: int,
+    barrier: BarrierFn,
+) -> Tuple[float, float]:
+    """(rel_l2, max_abs) of one graph replay against the same calls launched eagerly.
+
+    The timed path in graph mode is the replay, and the eager accuracy check
+    never touches it: a graph registered with a peer address that was not
+    published yet reads stale memory and still returns finite numbers. Both
+    sides here run the same ``ingraph_calls`` calls on the same input, so the
+    loss of the codec itself cancels out and what is left is the registration.
+    It is a collective: every rank runs it, and ``inp`` is left holding the
+    input both sides used.
+    """
+    import torch
+
+    source = torch.randn_like(inp)
+    inp.copy_(source)
+    out = step()
+    for _ in range(ingraph_calls - 1):
+        out = step()
+    # A copy, because an in-place backend's output is ``inp`` itself.
+    expected = out.float().clone()
+    barrier()
+    inp.copy_(source)
+    graph.replay()
+    torch.cuda.synchronize()
+    barrier()
+    error = captured_out.float() - expected
+    rel_l2 = (error.norm() / expected.norm().clamp_min(1e-30)).item()
+    max_abs = error.abs().max().item()
+    if not (math.isfinite(rel_l2) and math.isfinite(max_abs)):
+        return float("inf"), float("inf")
+    return rel_l2, max_abs
+
+
+def spin_cycles_per_us() -> float:
+    """Cycles ``torch.cuda._sleep`` spins per microsecond on this GPU.
+
+    Measured, and remembered for the process: the cycle length differs between
+    GPUs and builds, so the spin that hides a burst cannot be a constant.
+    """
+    global _CYCLES_PER_US
+    import torch
+
+    if _CYCLES_PER_US is not None:
+        return _CYCLES_PER_US
+    torch.cuda._sleep(1_000_000)  # the first call loads the kernel
+    torch.cuda.synchronize()
+    cycles = 50_000_000
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    torch.cuda._sleep(cycles)
+    end.record()
+    end.synchronize()
+    _CYCLES_PER_US = cycles / (start.elapsed_time(end) * 1000)
+    return _CYCLES_PER_US
+
+
+def dispatch_us(run: Callable[[], object], count: int = _DISPATCH_SAMPLES) -> float:
+    """Median host microseconds one ``run()`` takes to return, with nothing synchronized.
+
+    This is the Python and launch cost of a call or a replay, which is what the
+    device pass has to hide. A full launch queue makes a call wait inside
+    ``run()`` and raises this, which only lengthens the spin.
+    """
+    import torch
+
+    torch.cuda.synchronize()
+    samples = []
+    for _ in range(max(1, count)):
+        started = time.perf_counter()
+        run()
+        samples.append((time.perf_counter() - started) * 1e6)
+    torch.cuda.synchronize()
+    return statistics.median(samples)
+
+
+def spin_us_for(dispatch: float, burst: int) -> float:
+    """How long the spin must last for the host to queue a whole burst behind it."""
+    return max(_SPIN_MIN_US, _SPIN_SAFETY * burst * dispatch)
+
+
+def time_device(
+    run: Callable[[], object],
+    num_iters: int,
+    barrier: BarrierFn,
+    spin_us: float,
+    cycles_per_us: float,
+    burst: int = _SYNC_EVERY,
+) -> List[Optional[float]]:
+    """Device microseconds of each call, with the launch queue kept ahead of the GPU.
+
+    The calls run in bursts of ``burst``. Each burst starts with a spin kernel
+    of ``spin_us``, so the GPU is still busy while the host launches the whole
+    burst. The calls then follow each other on the device, and each event pair
+    spans only that call's kernels, with no launch gap before it.
+
+    The entry of the first call of every burst is None. The ranks leave the
+    barrier some microseconds apart, so their spins end apart and the first
+    all-reduce of a burst waits for the last rank; the calls queued behind it
+    do not. The other entries are one per call, in call order.
+
+    This is not "host time minus dispatch". The event span starts when the
+    device reaches the start event, which is not when the host finished
+    ``step()``, and a host wait on a full launch queue is in the dispatch but
+    not in the device work, so that subtraction is wrong in either direction.
+    """
+    import torch
+
+    # At least 2: the first call of a burst is dropped, so a burst of 1 keeps nothing.
+    burst = max(2, burst)
+    spin_cycles = int(spin_us * cycles_per_us)
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
+    late = 0
+    bursts = 0
+    barrier()
+    for begin in range(0, num_iters, burst):
+        bursts += 1
+        queued = time.perf_counter()
+        torch.cuda._sleep(spin_cycles)
+        for i in range(begin, min(begin + burst, num_iters)):
+            starts[i].record()
+            run()
+            ends[i].record()
+        if (time.perf_counter() - queued) * 1e6 > _SPIN_LATE_FRACTION * spin_us:
+            late += 1
+        # ``barrier`` synchronizes this rank's device, so every event of the
+        # burst has completed when it returns.
+        barrier()
+    if late:
+        logger.warning(
+            "the %.0f us spin was too short to hide the launches of %d of %d bursts, "
+            "so the device time of those bursts may hold launch gaps",
+            spin_us,
+            late,
+            bursts,
+        )
+    return [
+        None if i % burst == 0 else starts[i].elapsed_time(ends[i]) * 1000
+        for i in range(num_iters)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +458,7 @@ def _reason_from(exc: Exception, what: str) -> str:
     return f"{what} raised {type(exc).__name__}{detail}"
 
 
-def _check_backend(backend: _Backend, tensor: "torch.Tensor") -> Optional[str]:
+def _check_backend(backend: _Backend, tensor: torch.Tensor) -> Optional[str]:
     """Why the tensor cannot run, or None. A raising check counts as a reason.
 
     A rank that raised here while the others went on into the collectives would
@@ -306,7 +471,7 @@ def _check_backend(backend: _Backend, tensor: "torch.Tensor") -> Optional[str]:
         return _reason_from(e, "check")
 
 
-def _agree(ok: bool, cpu_group: "ProcessGroup") -> bool:
+def _agree(ok: bool, cpu_group: ProcessGroup) -> bool:
     """True only when every rank passes ``ok``.
 
     A rank that skips a backend while the others enter its collectives leaves
@@ -320,8 +485,22 @@ def _agree(ok: bool, cpu_group: "ProcessGroup") -> bool:
     return bool(flag.item())
 
 
+def _agree_max(value: float, cpu_group: ProcessGroup) -> float:
+    """The largest ``value`` over the ranks, the same on every rank.
+
+    The spin of the device pass is built from this, so that every rank spins
+    for the same time and the bursts start together.
+    """
+    import torch
+    import torch.distributed as dist
+
+    largest = torch.tensor([value], dtype=torch.float64)
+    dist.all_reduce(largest, op=dist.ReduceOp.MAX, group=cpu_group)
+    return float(largest.item())
+
+
 def _shape_reason(
-    tensor: "torch.Tensor", supported_dtypes: Sequence["torch.dtype"]
+    tensor: torch.Tensor, supported_dtypes: Sequence[torch.dtype]
 ) -> Optional[str]:
     """Why this tensor's dtype or layout is not one the kernel can run."""
     if tensor.dtype not in supported_dtypes:
@@ -338,15 +517,15 @@ def _shape_reason(
     return None
 
 
-def _float_dtypes() -> Tuple["torch.dtype", "torch.dtype", "torch.dtype"]:
+def _float_dtypes() -> Tuple[torch.dtype, torch.dtype, torch.dtype]:
     import torch
 
     return (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _custom_ar_call(
-    car: object, tensor: "torch.Tensor", past_cap: bool
-) -> Optional["torch.Tensor"]:
+    car: object, tensor: torch.Tensor, past_cap: bool
+) -> Optional[torch.Tensor]:
     """One call, the way the server runs a custom all-reduce.
 
     Inside the class's cap that is ``custom_all_reduce``: in a capture context
@@ -364,7 +543,8 @@ def _custom_ar_call(
     )
     if hasattr(car, "_all_reduce_impl"):
         return custom._all_reduce_impl(
-            tensor, registered=capturing and not bool(getattr(car, "tms_cudagraph", False))
+            tensor,
+            registered=capturing and not bool(getattr(car, "tms_cudagraph", False)),
         )
     return custom.all_reduce(
         tensor,
@@ -433,14 +613,14 @@ def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
 
 def _construct(
     cls: type,
-    cpu_group: "ProcessGroup",
-    device: "torch.device",
+    cpu_group: ProcessGroup,
+    device: torch.device,
     algorithm: Optional[str] = None,
 ) -> object:
     """Build ``cls`` from the process group, device, and FlyDSL schedule it asks for."""
     import torch.distributed as dist
 
-    kwargs: Dict[str, Union["ProcessGroup", "torch.device", str, int, bool]] = {}
+    kwargs: Dict[str, Union[ProcessGroup, torch.device, str, int, bool]] = {}
     for name, param in _constructor_parameters(cls).items():
         if name == "self" or param.kind in (
             inspect.Parameter.VAR_POSITIONAL,
@@ -464,9 +644,9 @@ def _construct(
         elif name == "enable_register_for_capturing":
             from sglang.srt.environ import envs
 
-            kwargs["enable_register_for_capturing"] = (
-                not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
-            )
+            kwargs[
+                "enable_register_for_capturing"
+            ] = not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"{cls.__name__} requires {name}")
     return cls(**kwargs)
@@ -493,8 +673,8 @@ def _open_scanned(
     lift_cap: bool,
     cast_bf16_to_fp16: bool,
     algorithm: str,
-    cpu_group: "ProcessGroup",
-    device: "torch.device",
+    cpu_group: ProcessGroup,
+    device: torch.device,
 ) -> Optional[_Backend]:
     """Open the class ``qualname`` and call the collective the scan saw on it."""
     method_names = set(methods)
@@ -503,10 +683,12 @@ def _open_scanned(
     previous: Optional[Dict[str, Optional[str]]] = None
     try:
         if "quick_all_reduce" in method_names and not quant_suffix:
-            os.environ["ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = (
-                "1" if cast_bf16_to_fp16 else "0"
-            )
-            previous = {name: os.environ.get(name) for name in _QR_QUANT_ENVS}
+            # Every variable this sets is restored in the finally below, so
+            # opening one backend does not decide how the next one runs.
+            previous = {
+                name: os.environ.get(name) for name in (*_QR_QUANT_ENVS, _QR_CAST_ENV)
+            }
+            os.environ[_QR_CAST_ENV] = "1" if cast_bf16_to_fp16 else "0"
             for name in _QR_QUANT_ENVS:
                 os.environ[name] = quant
         # After the variables above: the AITER module reads
@@ -522,7 +704,10 @@ def _open_scanned(
             )
             cast(_FlyComm, comm).compile(warmup, torch.empty_like(warmup))
             torch.cuda.synchronize(device)
-        if "outplace_all_reduce" in method_names and "custom_all_reduce" not in method_names:
+        if (
+            "outplace_all_reduce" in method_names
+            and "custom_all_reduce" not in method_names
+        ):
             ok = bool(getattr(comm, "available", False))
             if not ok:
                 OPEN_ERRORS[qualname] = "it reports available=False here"
@@ -561,9 +746,7 @@ def _backend_for(
     close: Callable[[], None] = (
         cast(_Closeable, comm).close if hasattr(comm, "close") else (lambda: None)
     )
-    if quant_suffix or (
-        "allreduce" in methods and "quick_all_reduce" not in methods
-    ):
+    if quant_suffix or ("allreduce" in methods and "quick_all_reduce" not in methods):
         return _quant_backend(comm, qualname, capture, close)
     if "quick_all_reduce" in methods:
         return _quick_backend(comm, qualname, capture, close)
@@ -572,7 +755,7 @@ def _backend_for(
     if "outplace_all_reduce" in methods:
         outplace = cast(_OutplaceComm, comm)
 
-        def call_out(tensor: "torch.Tensor") -> Optional["torch.Tensor"]:
+        def call_out(tensor: torch.Tensor) -> Optional[torch.Tensor]:
             with outplace.change_state(enable=True):
                 return outplace.outplace_all_reduce(tensor)
 
@@ -581,8 +764,6 @@ def _backend_for(
             call=call_out,
             close=close,
             capture=capture,
-            impl=qualname,
-            method="outplace_all_reduce",
         )
     if "all_reduce" in methods:
         return _all_reduce_backend(comm, qualname, capture, close)
@@ -611,7 +792,7 @@ def _custom_backend(
         past_cap_limit = int(probe.max_size) // 2 if aiter_past else int(probe.max_size)
     past_cap: Dict[int, bool] = {}
 
-    def check(tensor: "torch.Tensor") -> Optional[str]:
+    def check(tensor: torch.Tensor) -> Optional[str]:
         if has_past:
             reason = _shape_reason(tensor, supported)
             if reason:
@@ -633,7 +814,7 @@ def _custom_backend(
         past_cap[nbytes] = True
         return None
 
-    def call(tensor: "torch.Tensor") -> Optional["torch.Tensor"]:
+    def call(tensor: torch.Tensor) -> Optional[torch.Tensor]:
         nbytes = tensor.numel() * tensor.element_size()
         return _custom_ar_call(comm, tensor, past_cap.get(nbytes, False))
 
@@ -645,9 +826,7 @@ def _custom_backend(
         call=call,
         close=close,
         capture=capture,
-        impl=qualname,
         note=note,
-        method="custom_all_reduce",
     )
 
 
@@ -656,7 +835,7 @@ def _quick_backend(
 ) -> _Backend:
     quick = cast(_QuickComm, comm)
 
-    def check(tensor: "torch.Tensor") -> Optional[str]:
+    def check(tensor: torch.Tensor) -> Optional[str]:
         if not quick.should_quick_allreduce(tensor):
             reason = _shape_reason(tensor, quick._SUPPORTED_DTYPES)
             nbytes = tensor.numel() * tensor.element_size()
@@ -668,8 +847,6 @@ def _quick_backend(
         call=quick.quick_all_reduce,
         close=close,
         capture=capture,
-        impl=qualname,
-        method="quick_all_reduce",
     )
 
 
@@ -690,7 +867,7 @@ def _quant_backend(
         fly.preload(payload_range=(min(usable), max(usable)))
         torch.cuda.synchronize(fly.device if hasattr(comm, "device") else None)
 
-    def check(tensor: "torch.Tensor") -> Optional[str]:
+    def check(tensor: torch.Tensor) -> Optional[str]:
         if tensor.dtype != torch.bfloat16:
             return "quant allreduce supports bf16"
         if not tensor.is_contiguous():
@@ -706,7 +883,7 @@ def _quant_backend(
             return f"{nbytes}B exceeds the 4GiB window"
         return None
 
-    def call(tensor: "torch.Tensor") -> "torch.Tensor":
+    def call(tensor: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(tensor)
         fly.allreduce(tensor, out)
         return out
@@ -717,15 +894,13 @@ def _quant_backend(
         close=close,
         capture=capture,
         prepare=prepare,
-        impl=qualname,
-        method="allreduce",
     )
 
 
 def _all_reduce_backend(
     comm: object, qualname: str, capture: CaptureFn, close: Callable[[], None]
 ) -> _Backend:
-    def check(tensor: "torch.Tensor") -> Optional[str]:
+    def check(tensor: torch.Tensor) -> Optional[str]:
         if hasattr(comm, "should_torch_symm_mem_allreduce"):
             symm = cast(_SymmComm, comm)
             if not symm.should_torch_symm_mem_allreduce(tensor):
@@ -742,12 +917,10 @@ def _all_reduce_backend(
         call=cast(_AllReduceCall, comm).all_reduce,
         close=close,
         capture=capture,
-        impl=qualname,
-        method="all_reduce",
     )
 
 
-def _cpu_group(process_group: "ProcessGroup") -> "ProcessGroup":
+def _cpu_group(process_group: ProcessGroup) -> ProcessGroup:
     """Custom all-reduce, QuickReduce and PyNccl attach to a gloo process group, as in the server."""
     import torch.distributed as dist
 
@@ -819,6 +992,7 @@ def plan_scanned_backends(
     ignore_scr_max_size: bool,
     qr_cast_bf16_to_fp16: bool,
     skip: Sequence[str],
+    default_skips: bool = True,
     fly_algorithm: str = "mesh",
     verbose: bool = False,
 ) -> Dict[str, OpenerSpec]:
@@ -837,6 +1011,7 @@ def plan_scanned_backends(
         ignore_scr_max_size=ignore_scr_max_size,
         qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
         skip=skip,
+        default_skips=default_skips,
     )
     if verbose:
         print("Scan directories:", flush=True)
@@ -968,7 +1143,18 @@ def add_scan_arguments(parser: argparse.ArgumentParser) -> None:
             "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
             "the class name alone. Use it when a class is obsolete on this "
             "AITER pin, or when its accuracy is not acceptable. Repeat the "
-            "flag, or pass several names after one --skip."
+            "flag, or pass several names after one --skip. It adds to the "
+            "classes left out by default, see --no-default-skips."
+        ),
+    )
+    parser.add_argument(
+        "--no-default-skips",
+        dest="default_skips",
+        action="store_false",
+        help=(
+            "Time the classes that are left out by default too: "
+            + "; ".join(f"{name} ({why})" for name, why in DEFAULT_SKIP.items())
+            + "."
         ),
     )
     parser.add_argument(
@@ -1003,6 +1189,7 @@ def scan_kwargs(args: argparse.Namespace) -> Dict[str, object]:
         "qr_cast_bf16_to_fp16": bool(args.qr_cast_bf16_to_fp16),
         "fly_algorithm": args.fly_algorithm,
         "skip": tuple(name for names in args.skip for name in names),
+        "default_skips": bool(args.default_skips),
     }
 
 
@@ -1021,6 +1208,8 @@ def scan_cli_args(args: argparse.Namespace) -> List[str]:
         words += ["--scandir", *paths]
     for names in args.skip:
         words += ["--skip", *names]
+    if not args.default_skips:
+        words.append("--no-default-skips")
     return words
 
 
@@ -1035,8 +1224,9 @@ def _open_scanned_backends(
     qr_cast_bf16_to_fp16: bool,
     fly_algorithm: str,
     skip: Sequence[str],
-    cpu_group: "ProcessGroup",
-    device: "torch.device",
+    default_skips: bool,
+    cpu_group: ProcessGroup,
+    device: torch.device,
     verbose: bool,
     only: Optional[str] = None,
 ) -> Dict[str, _Backend]:
@@ -1054,6 +1244,7 @@ def _open_scanned_backends(
         ignore_scr_max_size=ignore_scr_max_size,
         qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
         skip=skip,
+        default_skips=default_skips,
         fly_algorithm=fly_algorithm,
         verbose=verbose,
     )
