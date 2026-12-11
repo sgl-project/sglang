@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -3110,7 +3111,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_hidden, extra_hidden = self._split_target_hidden(
                 logits_output.hidden_states
             )
-            self._append_target_hidden_to_draft_kv_by_loc(
+            with self._prefill_kv_append(
+                batch,
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
                 swa_cache_loc=(
@@ -3122,17 +3124,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 positions=positions,
                 extend_lens=ctx_lens,
-            )
-
-            # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
-            logits_output.hidden_states = None
-            self._after_target_prefill(
-                batch,
-                extra_hidden,
-                next_token_ids,
-                logits_output.mm_input_embeds,
-                iteration_ids,
-            )
+            ):
+                # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+                logits_output.hidden_states = None
+                self._after_target_prefill(
+                    batch,
+                    extra_hidden,
+                    next_token_ids,
+                    logits_output.mm_input_embeds,
+                    iteration_ids,
+                )
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -3926,6 +3927,11 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _condition_draft_embeds(self, input_embeds: torch.Tensor) -> torch.Tensor:
         return input_embeds
+
+    @contextmanager
+    def _prefill_kv_append(self, batch, **kwargs):
+        self._append_target_hidden_to_draft_kv_by_loc(**kwargs)
+        yield
 
     def _after_target_prefill(
         self, batch, extra_hidden, next_token_ids, mm_input_embeds, iteration_ids

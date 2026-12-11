@@ -10,7 +10,11 @@ from sglang.srt.layers.moe.utils import (
     speculative_moe_backend_context,
 )
 from sglang.srt.lora.layers import unwrap_lora_layer
-from sglang.srt.models.dflash import candidate_topk
+from sglang.srt.models.dflash import (
+    DFlash2DraftModel,
+    DFlashHCAttention,
+    candidate_topk,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -18,7 +22,9 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_spec,
+    get_stream,
 )
+from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dflash_worker_v2 import (
     DFlashWorkerV2,
     _is_all_greedy,
@@ -232,11 +238,60 @@ class DMTPWorkerV2(DFlashWorkerV2):
         self._t1_state = None
         self._t1_proposer = None
         self._post_verify_graphs = None
+        self._init_prefill_kv()
         if get_parallel().tp_rank == 0:
             logger.info(
                 "DMTP: native MTP proposes slot 1, the DFlash2 draft slots 2..%d.",
                 self.block_size - 1,
             )
+
+    def _init_prefill_kv(self):
+        self._prefill_kv_stream = None
+        self._prefill_kv_done = None
+        model = self.draft_model
+        # Keep collectives, quantized/unknown implementations and shared fused
+        # workspaces off the side stream. Only local BF16 KV append was audited.
+        eligible = (
+            envs.SGLANG_OPT_DMTP_PREFILL_OVERLAP.get()
+            and torch.device(self.device).type == "cuda"
+            and torch.version.hip is None
+            and type(model) is DFlash2DraftModel
+            and not model.quantizable
+            and type(model.fc) is torch.nn.Linear
+            and model.fc.weight.dtype == torch.bfloat16
+            and model.fc_tp_columns is None
+            and not self._use_fused_kv_materialize
+            and all(
+                type(layer.self_attn) is DFlashHCAttention
+                and can_dflash_slice_qkv_weight(layer.self_attn.qkv_proj)[0]
+                for layer in model.layers
+            )
+        )
+        if eligible:
+            self._prefill_kv_stream = get_stream("dmtp_prefill_kv")
+            self._prefill_kv_done = torch.cuda.Event()
+
+    @contextmanager
+    def _prefill_kv_append(self, batch, **kwargs):
+        side = self._prefill_kv_stream
+        if side is None:
+            with super()._prefill_kv_append(batch, **kwargs):
+                yield
+            return
+        main = torch.cuda.current_stream(self.device)
+        side.wait_stream(main)
+        try:
+            with torch.cuda.stream(side):
+                for value in kwargs.values():
+                    if isinstance(value, torch.Tensor) and value.is_cuda:
+                        value.record_stream(side)
+                self._append_target_hidden_to_draft_kv_by_loc(**kwargs)
+            # Native MTP + T1 retain the main stream and their original scopes.
+            yield
+        finally:
+            self._prefill_kv_done.record(side)
+            # Every chunk must join before publishing/reusing its cache slots.
+            main.wait_event(self._prefill_kv_done)
 
     def _resolve_draft_block_size(self) -> int:
         dflash_config = self.draft_model.config.dflash_config
