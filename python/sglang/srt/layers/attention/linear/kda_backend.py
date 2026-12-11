@@ -1289,6 +1289,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 b=b,
             )
 
+        from sglang.srt.layers.cp.kda_kcp import use_zigzag_kcp
+
+        if use_zigzag_kcp(forward_batch):
+            return self._forward_extend_zigzag_kcp(
+                layer, forward_batch, mixed_qkv, a, b, **kwargs
+            )
+
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
@@ -1440,6 +1447,209 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         return core_attn_out
+
+    def _forward_extend_zigzag_kcp(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,
+    ):
+        """Zigzag KCP prefill: per-segment conv → summary → AG → merge → scan.
+
+        Driven by ``HybridPCPLayout`` / ``KcpPlan`` (bs>=1). Short-conv halo
+        follows vLLM #59304 / Sheriff align: AG tails → windows (from prefix
+        conv cache when ``extend_prefix_lens>0``) → causal conv; merge seeds
+        from replicated recurrent cache (``s_base``) then writes final state
+        back to every CP rank's live slot.
+
+        Mamba radix track: aligned ends copy live final conv/SSM into track;
+        unaligned ends snapshot mid-chunk ``h`` (and raw conv window) at the
+        last mamba chunk boundary — same contract as non-KCP ``h_track_buf``.
+        """
+        from sglang.srt.layers.cp.kda_kcp import (
+            _kcp_step_prep,
+            conv_halo_size,
+            flash_state_to_merge,
+            plan_for_forward_batch,
+            run_local_kcp_conv,
+            run_zigzag_kcp_from_plan,
+        )
+
+        cache_indices = self.forward_metadata.mamba_cache_indices
+        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        # Layout expected by causal_conv1d_fn: [slots, C, halo].
+        conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
+        ssm_states = mamba_cache_params.temporal
+
+        halo = conv_halo_size(layer.conv_weights)
+        plan = plan_for_forward_batch(forward_batch, halo, device=mixed_qkv.device)
+        layout = plan.layout
+        local_tokens = layout.num_prefill_tokens
+        if mixed_qkv.shape[0] < local_tokens:
+            raise RuntimeError(
+                f"KCP local rows {mixed_qkv.shape[0]} < plan tokens {local_tokens}"
+            )
+        physical_num_tokens = mixed_qkv.shape[0]
+        mixed_qkv = mixed_qkv[:local_tokens]
+        a = a[:, :local_tokens] if a.ndim >= 2 else a[:local_tokens]
+        b = b[:, :local_tokens] if b.ndim >= 2 else b[:local_tokens]
+
+        fm = self.forward_metadata
+        track_aligned_lens = None
+        needs_mid_h = bool(
+            fm.has_mamba_track_mask
+            and fm.track_ssm_h_src is not None
+            and fm.track_ssm_h_src.numel() > 0
+        )
+        needs_recompute = bool(
+            fm.has_mamba_track_mask
+            and fm.track_ssm_recompute_dst is not None
+            and fm.track_ssm_recompute_dst.numel() > 0
+        )
+        if needs_recompute:
+            raise NotImplementedError(
+                "zigzag KCP mamba track does not support Mamba2-style "
+                "recompute mid-h (track_ssm_recompute_dst); KDA extra_buffer "
+                "should use the h_track_buf path only."
+            )
+        if needs_mid_h:
+            # Hoisted per step: 20 layers share one compute + one .tolist()
+            # GPU sync instead of each layer repeating both.
+            aligned = getattr(forward_batch, "_kcp_track_aligned_lens", None)
+            if aligned is None:
+                aligned = forward_batch.mamba_track_aligned_lens()
+                if aligned is None:
+                    raise RuntimeError(
+                        "KCP mid-track requires mamba_track_aligned_lens on the batch"
+                    )
+                forward_batch._kcp_track_aligned_lens = aligned
+            track_aligned_lens = [int(x) for x in aligned.tolist()]
+
+        # Track conv windows ride the same tails all-gather as the main conv
+        # (no extra collective): per-rank appended rows + owner reassembly,
+        # built once per step.
+        track_meta = None
+        if (
+            needs_mid_h
+            and fm.track_ssm_h_dst is not None
+            and fm.track_ssm_h_dst.numel() > 0
+        ):
+            from sglang.srt.layers.cp.kda_kcp import build_track_conv_meta
+
+            track_meta = getattr(forward_batch, "_kcp_track_conv_meta", None)
+            if track_meta is None:
+                batch_src = [int(x) for x in fm.track_ssm_h_batch_src.tolist()]
+                track_meta = build_track_conv_meta(
+                    plan,
+                    track_aligned_lens,
+                    batch_src,
+                    mamba_cache_params.conv[0],
+                    fm.track_ssm_h_dst,
+                    cache_indices,
+                    mixed_qkv.device,
+                )
+                forward_batch._kcp_track_conv_meta = track_meta
+
+        # Triton pack/AG tails + windows + one batched causal_conv1d.
+        # ``conv_windows`` reads prefix halo from ``conv_states[slots]`` when
+        # ``layout.prefill_has_initial_state`` is set, then writes finals back.
+        qkv = run_local_kcp_conv(
+            plan,
+            mixed_qkv,
+            layer.conv_weights,
+            layer.bias,
+            conv_states,
+            cache_indices,
+            track_meta=track_meta,
+        )
+        slots = cache_indices.reshape(-1)[: layout.num_prefill_reqs]
+
+        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
+        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
+        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+
+        if a.ndim == 3:
+            a = a.unflatten(-1, (-1, layer.head_k_dim))
+        if a.ndim == 2:
+            a = a.unsqueeze(0)
+        if b.ndim == 2:
+            b = b.unsqueeze(0)
+
+        scale = layer.head_k_dim**-0.5
+        g = a
+        lb = getattr(layer, "lower_bound", None)
+        if lb is not None and not isinstance(lb, float):
+            lb = float(lb)
+
+        # Seed merge from live recurrent cache for radix/prefix hits.
+        # Pool temporal is Flash layout [H, V, K]; merge API wants [H, K, V].
+        s_base = None
+        has_init = layout.prefill_has_initial_state
+        if _kcp_step_prep(plan, None, mixed_qkv.device).has_init_any:
+            s_flash = ssm_states[slots].to(dtype=torch.float32)
+            mask = has_init.reshape(-1, *([1] * (s_flash.ndim - 1)))
+            s_flash = torch.where(mask, s_flash, torch.zeros_like(s_flash))
+            s_base = flash_state_to_merge(s_flash)
+
+        core, final_states, mid_states = run_zigzag_kcp_from_plan(
+            q,
+            k,
+            v,
+            g,
+            b,
+            plan,
+            scale=scale,
+            s_base=s_base,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            lower_bound=lb if lb is not None else -5.0,
+            track_aligned_lens=track_aligned_lens,
+        )
+        # Commit per-request final states into the recurrent cache (replicated
+        # across CP ranks: each rank writes the same logical final).
+        if final_states is not None:
+            ssm_states[slots] = final_states.to(ssm_states.dtype)
+
+        if fm.has_mamba_track_mask:
+            conv0 = mamba_cache_params.conv[0]
+            # Aligned: live final conv window is the track boundary.
+            if (
+                fm.track_ssm_final_src is not None
+                and fm.track_ssm_final_src.numel() > 0
+            ):
+                conv0[fm.track_ssm_final_dst] = conv0[fm.track_ssm_final_src]
+
+            h_track_buf = None
+            if needs_mid_h:
+                if mid_states is None:
+                    raise RuntimeError("KCP mid-track requested but mid_states is None")
+                # Non-KCP contract: h_track_buf rows follow the batch; dst uses
+                # track_ssm_h_batch_src integer index. The raw conv windows at
+                # the same boundaries were already written into conv0[dst] by
+                # run_local_kcp_conv's track pass (riding the main tails AG).
+                h_track_buf = mid_states.to(dtype=torch.float32)
+
+            self._track_mamba_state_extend(
+                forward_batch,
+                None,
+                ssm_states,
+                fm,
+                h_track_buf=h_track_buf,
+            )
+
+        if local_tokens < physical_num_tokens:
+            # Mirror the non-KCP extend path: the model feeds CP-padded rows
+            # and expects the same row count back (see forward_extend's pad).
+            pad = core.new_zeros(
+                (1, physical_num_tokens - local_tokens) + tuple(core.shape[2:])
+            )
+            core = torch.cat((core, pad), dim=1)
+
+        return core
 
     def _forward_target_verify(
         self,
