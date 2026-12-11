@@ -100,6 +100,7 @@ _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_use_aiter = use_aiter()
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -816,27 +817,14 @@ class FusedMoE(torch.nn.Module):
         # Use narrow_padded_param_and_loaded_weight for:
         # 1. CPU (always)
         # 2. GPU with flashinfer_trtllm padding (intermediate_size padded to 128, or 64 for gated NVFP4)
-        # 3. GPU with a padded buffer that wants the buffer windows: only the
-        #    whole-block MXFP4 shard marks `weight_padded_without_aiter`; other
-        #    producers keep `weight_padded`, read behind use_aiter().
-        param_padded = hasattr(self, "w2_weight") and getattr(
-            self.w2_weight, "weight_padded", False
-        )
-        # A pre-sharded checkpoint is already rank-local: its chunk is the whole
-        # destination window, so a buffer-derived window would offset it by
-        # shard_size * rank and start past the source.
-        padded_without_aiter = (
-            hasattr(self, "w2_weight")
-            and getattr(self.w2_weight, "weight_padded_without_aiter", False)
-            and not self.use_presharded_weights
+        # 3. GPU with Aiter padding
+        aiter_padded = (
+            _use_aiter
+            and hasattr(self, "w2_weight")
+            and getattr(self.w2_weight, "weight_padded", False)
         )
 
-        return (
-            _is_cpu
-            or self.use_flashinfer_trtllm_moe
-            or (param_padded and use_aiter())
-            or padded_without_aiter
-        )
+        return _is_cpu or self.use_flashinfer_trtllm_moe or aiter_padded
 
     def _load_per_tensor_weight_scale(
         self,

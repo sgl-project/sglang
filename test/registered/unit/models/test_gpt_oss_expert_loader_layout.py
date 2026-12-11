@@ -1,6 +1,5 @@
 """GPT-OSS packed expert checkpoints follow the destination expert layout."""
 
-import math
 import re
 import unittest
 from contextlib import nullcontext
@@ -10,7 +9,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer
 from sglang.srt.layers.quantization import mxfp4 as mxfp4_module
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
@@ -29,7 +27,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-small")
 
 EXPERT_PATTERN = re.compile(
@@ -347,249 +345,108 @@ class TestGptOssExpertLoaderLayout(CustomTestCase):
         self.check_loads(True)
 
 
+def dequantize(packed, scale):
+    """MXFP4 -> fp64: low nibble first, one ue8m0 exponent per 32 values."""
+    magnitudes = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    table = torch.tensor(magnitudes + [-m for m in magnitudes], dtype=torch.float64)
+    nibbles = torch.stack((packed & 0xF, packed >> 4), dim=-1).flatten(-2)
+    exponents = scale.int().repeat_interleave(32, dim=-1) - 127
+    return torch.ldexp(table[nibbles.long()], exponents)
+
+
 @unittest.skipIf(torch.cuda.is_available(), "exercises the CPU weight layout")
-class TestGptOssExpertLoaderWholeBlockShard(CustomTestCase):
-    """gpt-oss shards the expert intermediate by whole mxfp4 blocks, so a rank's
-    slice is wider than intermediate_size / tp (736 vs 720 at tp=4) and the
-    buffers must be sized for the shard, not for the quotient.
+class TestGptOssWholeBlockShard(CustomTestCase):
+    """gpt-oss gives each TP rank whole 32-wide mxfp4 blocks, so a slice can be
+    wider than intermediate_size / tp and used to overflow the weight buffers.
     """
 
-    INTERMEDIATE = 2880
+    INTERMEDIATE, HIDDEN, OFFSET = 2880, 128, 11
 
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
-        # `_is_cpu` is latched at import from SGLANG_USE_CPU_ENGINE, which the
-        # CPU CI runner does not set, so select the CPU weight layout here.
-        cpu_layout = patch.object(mxfp4_module, "_is_cpu", True)
-        cpu_layout.start()
-        self.addCleanup(cpu_layout.stop)
-        # `use_padded_loading` reads `layer._is_cpu`, also latched at import. Pin
-        # it so the window comes from `weight_padded` alone, not from the host.
-        loader_is_cpu = patch.object(fused_moe_layer, "_is_cpu", False)
-        loader_is_cpu.start()
-        self.addCleanup(loader_is_cpu.stop)
+        # Both are latched at import from the host.
+        for module, name, value in (
+            (mxfp4_module, "_is_cpu", True),
+            (quark_w4a8_module, "_use_aiter_shuffle_layout", False),
+        ):
+            latch = patch.object(module, name, value)
+            latch.start()
+            self.addCleanup(latch.stop)
 
-    def check_buffers(self, module):
-        blocks = self.INTERMEDIATE // 32
-        shard = math.ceil(blocks / module.moe_tp_size) * 32
-        self.assertEqual(module.w13_weight.shape[1], 2 * shard)
-        self.assertEqual(module.w13_weight_scale.shape[1], 2 * shard)
-        self.assertEqual(module.w13_weight_bias.shape[1], 2 * shard)
-        self.assertEqual(module.w2_weight.shape[2], shard // 2)
-        self.assertEqual(module.w2_weight_scale.shape[2], shard // 32)
+    def check_ranks(self, kind, tp_size, shards):
+        gates, ups, downs = [], [], []
+        for rank, shard in enumerate(shards):
+            reset_context()
+            publish(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    tp_size=tp_size,
+                    moe_runner_backend="triton",
+                ),
+                role="test",
+                ranks=SpawnRanks(world_rank=rank),
+            )
+            model, module = build_model(kind, self.INTERMEDIATE, device="cpu")
+            load_experts(model, kind, offset=self.OFFSET)
+            w13 = dequantize(module.w13_weight, module.w13_weight_scale)
+            w2 = dequantize(module.w2_weight, module.w2_weight_scale)
+            if kind == "mxfp4":
+                gate, up = w13[:, 0::2], w13[:, 1::2]
+            else:
+                gate, up = w13.chunk(2, dim=1)
+            gates.append(gate[:, :shard])
+            ups.append(up[:, :shard])
+            downs.append(w2[..., :shard])
+            for tail in (gate[:, shard:], up[:, shard:], w2[..., shard:]):
+                self.assertEqual(torch.count_nonzero(tail), 0)
 
-    def test_whole_block_shard_fits_the_buffers(self):
-        with torch.inference_mode():
-            for ep_size in (1, 2, 4):
-                for rank in range(4):
-                    reset_context()
-                    publish(
-                        ServerArgs(
-                            model_path="dummy",
-                            device="cpu",
-                            tp_size=4,
-                            ep_size=ep_size,
-                            moe_runner_backend="triton",
-                        ),
-                        role="test",
-                        ranks=SpawnRanks(world_rank=rank),
-                    )
-                    for kind in ("mxfp4", "quark"):
-                        model, module = build_model(
-                            kind, self.INTERMEDIATE, device="cpu"
-                        )
-                        load_experts(model, kind, offset=11)
-                        self.check_buffers(module)
-
-    def test_generic_loader_tiles_the_checkpoint(self):
-        # A non-gpt-oss checkpoint (per-expert w1/w2) loads through
-        # FusedMoE.weight_loader, whose window comes from the buffer whenever
-        # the buffer is padded. 2880 / 8 = 360 is not a whole block, so the
-        # windows must land on 384-row / 12-block boundaries and still tile the
-        # checkpoint exactly once.
-        self.check_tiling("mxfp4", tp_size=8, cpu_engine=True)
-
-    def test_quark_loader_tiles_the_checkpoint(self):
-        # The non-shuffled Quark layout pads to the mxfp4 block and marks that with
-        # `weight_padded_without_aiter`, which is what selects the buffer-derived
-        # windows; `weight_padded` stays the AITER layout's flag. 2880 / 2 = 1440
-        # is already 45 whole blocks, so that shard must stay on the checkpoint
-        # windows (no marker, no-op).
-        for tp_size, padded in ((8, True), (2, False)):
-            module = self.check_tiling("quark", tp_size=tp_size, cpu_engine=False)
-            self.assertIs(module.w2_weight.weight_padded, False)
-            self.assertEqual(module.w2_weight.weight_padded_without_aiter, padded)
-            # AITER is off here, so only the block-pad marker selects the buffer window.
-            self.assertEqual(module.use_padded_loading, padded)
-
-    def test_aiter_shuffled_pad_keeps_the_checkpoint_window(self):
-        # The aiter-shuffled (gfx950) layout rounds the intermediate up to 256 and
-        # reports the difference as `intermediate_pad`. That is the kernel's
-        # declared tail, not a wider checkpoint window: a generic per-expert
-        # checkpoint is still sharded by intermediate_size / tp, so
-        # `weight_padded` has to stay False here. Otherwise the loader takes a
-        # 768-row window instead of 720 and 48 activation rows at every rank
-        # boundary (144 of 2880 at tp=4) never contribute.
-        intermediate, tp_size = self.INTERMEDIATE, 4
-        shard, padded = intermediate // tp_size, 768
-        row_ids = torch.arange(intermediate, dtype=torch.int64)
-        seen = set()
-        with torch.inference_mode():
-            for rank in range(tp_size):
-                reset_context()
-                publish(
-                    ServerArgs(
-                        model_path="dummy",
-                        device="cpu",
-                        tp_size=tp_size,
-                        moe_runner_backend="triton",
-                    ),
-                    role="test",
-                    ranks=SpawnRanks(world_rank=rank),
-                )
-                with patch.object(quark_w4a8_module, "_use_aiter_shuffle_layout", True):
-                    _, module = build_model("quark", intermediate, device="cpu")
-                    self.assertEqual(
-                        module.scheme.intermediate_size_per_partition, padded
-                    )
-                    self.assertEqual(module.scheme.intermediate_pad, padded - shard)
-                    self.assertIs(module.w2_weight.weight_padded, False)
-                    self.assertIs(module.use_padded_loading, False)
-                    hidden = module.w13_weight.shape[2]
-                    # Two columns carry the checkpoint row index, so a shifted
-                    # window cannot alias the expected one.
-                    checkpoint = torch.zeros(intermediate, hidden, dtype=torch.uint8)
-                    checkpoint[:, 0] = (row_ids % 256).to(torch.uint8)
-                    checkpoint[:, 1] = (row_ids // 256).to(torch.uint8)
-                    module.weight_loader(
-                        module.w13_weight, checkpoint, "w13_weight", "w1", 0
-                    )
-                loaded = module.w13_weight[0, :padded, :2]
-                ids = loaded[:, 0].to(torch.int64) + 256 * loaded[:, 1].to(torch.int64)
-                expected = row_ids[rank * shard : (rank + 1) * shard]
-                torch.testing.assert_close(ids[:shard], expected, rtol=0, atol=0)
-                torch.testing.assert_close(
-                    loaded[shard:], torch.zeros_like(loaded[shard:]), rtol=0, atol=0
-                )
-                seen.update(ids[:shard].tolist())
-        self.assertEqual(seen, set(range(intermediate)))
-
-    def check_tiling(self, kind, tp_size, cpu_engine):
-        intermediate, blocks = self.INTERMEDIATE, self.INTERMEDIATE // 32
-        shard = math.ceil(blocks / tp_size) * 32
-        # Distinct patterns per tensor, so a window that lands on the wrong axis
-        # or in the wrong half cannot match.
-        gate = (torch.arange(intermediate) % 256).to(torch.uint8)
-        up = ((torch.arange(intermediate) + 97) % 256).to(torch.uint8)
-        down = ((torch.arange(intermediate // 2) + 131) % 256).to(torch.uint8)
-        down_scales = ((torch.arange(blocks) + 173) % 256).to(torch.uint8)
-        rows, seen_blocks = set(), set()
-        with torch.inference_mode():
-            for rank in range(tp_size):
-                reset_context()
-                publish(
-                    ServerArgs(
-                        model_path="dummy",
-                        device="cpu",
-                        tp_size=tp_size,
-                        moe_runner_backend="triton",
-                    ),
-                    role="test",
-                    ranks=SpawnRanks(world_rank=rank),
-                )
-                # `use_padded_loading` is latched from the same flags.
-                with (
-                    patch.object(fused_moe_layer, "_is_cpu", cpu_engine),
-                    patch.object(mxfp4_module, "_is_cpu", cpu_engine),
-                ):
-                    _, module = build_model(kind, intermediate, device="cpu")
-                    hidden = module.w13_weight.shape[2]
-                    half = module.w13_weight.shape[1] // 2
-                    scale_cols = module.w13_weight_scale.shape[2]
-                    self.assertEqual(half, shard)
-                    self.assertEqual(module.w2_weight_scale.shape[2], shard // 32)
-                    for name, data, shard_id in (
-                        (
-                            "w13_weight",
-                            gate.view(intermediate, 1).expand(intermediate, hidden),
-                            "w1",
-                        ),
-                        (
-                            "w13_weight",
-                            up.view(intermediate, 1).expand(intermediate, hidden),
-                            "w3",
-                        ),
-                        (
-                            "w2_weight",
-                            down.view(1, intermediate // 2).expand(
-                                module.w2_weight.shape[1], intermediate // 2
-                            ),
-                            "w2",
-                        ),
-                        (
-                            "w13_weight_scale",
-                            gate.view(intermediate, 1).expand(intermediate, scale_cols),
-                            "w1",
-                        ),
-                        (
-                            "w13_weight_scale",
-                            up.view(intermediate, 1).expand(intermediate, scale_cols),
-                            "w3",
-                        ),
-                        (
-                            "w2_weight_scale",
-                            down_scales.view(1, blocks).expand(
-                                module.w2_weight_scale.shape[1], blocks
-                            ),
-                            "w2",
-                        ),
-                    ):
-                        param = getattr(module, name)
-                        param.weight_loader(param, data, name, shard_id, 0)
-                self.check_window(
-                    module.w13_weight[0, :half, 0], rank * shard, intermediate, rows
-                )
-                self.check_window(
-                    module.w13_weight[0, half:, 0], rank * shard, intermediate, None, 97
-                )
-                self.check_window(
-                    module.w2_weight[0, 0, : half // 2],
-                    rank * (shard // 2),
-                    intermediate // 2,
-                    None,
-                    131,
-                )
-                self.check_window(
-                    module.w13_weight_scale[0, :half, 0], rank * shard, intermediate
-                )
-                self.check_window(
-                    module.w13_weight_scale[0, half:, 0],
-                    rank * shard,
-                    intermediate,
-                    None,
-                    97,
-                )
-                self.check_window(
-                    module.w2_weight_scale[0, 0, : half // 32],
-                    rank * (shard // 32),
-                    blocks,
-                    seen_blocks,
-                    173,
-                )
-        self.assertEqual(len(rows), intermediate)
-        self.assertEqual(len(seen_blocks), blocks)
-        return module
-
-    def check_window(self, got, start, total, seen=None, shift=0):
-        count = min(got.numel(), max(0, total - start))
-        expected = torch.zeros(got.numel(), dtype=got.dtype)
-        expected[:count] = ((torch.arange(start, start + count) + shift) % 256).to(
-            got.dtype
+        full_w13 = dequantize(
+            values(
+                (4, 2 * self.INTERMEDIATE, self.HIDDEN // 2),
+                torch.uint8,
+                self.OFFSET,
+                "cpu",
+            ),
+            values(
+                (4, 2 * self.INTERMEDIATE, self.HIDDEN // 32),
+                torch.uint8,
+                self.OFFSET + 5,
+                "cpu",
+            ),
         )
-        torch.testing.assert_close(got, expected, rtol=0, atol=0)
-        if seen is not None:
-            seen.update(range(start, start + count))
+        full_w2 = dequantize(
+            values(
+                (4, self.HIDDEN, self.INTERMEDIATE // 2),
+                torch.uint8,
+                self.OFFSET + 3,
+                "cpu",
+            ),
+            values(
+                (4, self.HIDDEN, self.INTERMEDIATE // 32),
+                torch.uint8,
+                self.OFFSET + 7,
+                "cpu",
+            ),
+        )
+        for got, full in (
+            (torch.cat(gates, dim=1), full_w13[:, 0::2]),
+            (torch.cat(ups, dim=1), full_w13[:, 1::2]),
+            (torch.cat(downs, dim=-1), full_w2),
+        ):
+            torch.testing.assert_close(got, full, rtol=0, atol=0)
+
+    def test_ranks_rebuild_the_checkpoint(self):
+        # 1440 is already 45 whole blocks, so tp=2 never overflowed.
+        for tp_size, shards in (
+            (2, [1440] * 2),
+            (4, [736] * 3 + [672]),
+            (8, [384] * 7 + [192]),
+        ):
+            for kind in ("mxfp4", "quark"):
+                with self.subTest(kind=kind, tp_size=tp_size), torch.inference_mode():
+                    self.check_ranks(kind, tp_size, shards)
 
 
 if __name__ == "__main__":

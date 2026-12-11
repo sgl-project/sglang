@@ -632,11 +632,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition, dequant_padding_alignment
             )
         else:
-            # CPU keeps the checkpoint dims, but must cover the whole-block shard
-            # gpt_oss.py writes: FusedMoE asserts intermediate_size % moe_tp_size
-            # == 0, so round_up(I_p, 32) is exactly its ceil(blocks / tp) * 32
-            # shard (736 vs 720 at tp=4). The CPU kernels read N off the weight
-            # tensors, so nothing else moves.
+            # A CPU rank's slice is whole mxfp4 blocks too: gpt_oss.py cuts it that
+            # way, and FusedMoE's loader takes its CPU windows from this buffer.
             intermediate_size_per_partition_after_pad = round_up(
                 intermediate_size_per_partition, mxfp4_block
             )

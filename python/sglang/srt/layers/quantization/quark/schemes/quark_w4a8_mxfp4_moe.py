@@ -126,11 +126,8 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             )
         else:
             # Non-shuffled layout (gfx1250 triton moe_gemm_a8w4 path and the
-            # generic non-aiter path) takes the checkpoint dims, but the buffer
-            # must still hold the whole-block shard the gpt_oss loader writes.
-            # FusedMoE asserts intermediate_size % moe_tp_size == 0, so
-            # round_up(I_p, 32) is exactly that ceil(blocks / tp) * 32 shard;
-            # the w2 scale count floors without it (720 // 32 = 22 of 23).
+            # generic non-aiter path). gpt_oss shards by whole mxfp4 blocks, so a
+            # rank's slice can exceed intermediate_size / tp (736 vs 720 at tp=4).
             intermediate_size_per_partition_after_pad = round_up(
                 intermediate_size_per_partition, OCP_MX_BLOCK_SIZE
             )
@@ -143,22 +140,6 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             is_concat=True,
             is_packed=True,
         )
-        # The non-shuffled layout pads to the mxfp4 block, so the loader has to
-        # take its checkpoint windows from the buffer; otherwise it slices the
-        # scale blocks off the checkpoint width and misaligns them against the
-        # weights it wrote (720 // 32 = 22 of 23 blocks at tp=4). False whenever
-        # I_p is already a whole number of blocks, i.e. a no-op there. The
-        # aiter-shuffled layout is excluded: its 256-alignment is the kernel's
-        # declared tail (intermediate_pad), not a wider checkpoint window, so
-        # flagging it would drop 48 activation rows at every rank boundary.
-        padded_without_aiter = (
-            not _use_aiter_shuffle_layout
-            and intermediate_size_per_partition_after_pad
-            > intermediate_size_per_partition
-        )
-        # Not folded into `weight_padded`: that flag is the AITER layout's own
-        # padding, and FusedMoE reads it behind use_aiter(), where a whole-block
-        # window would bypass the rank-local guard on the marker.
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
         self.hidden_size = hidden_size
 
@@ -168,7 +149,6 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             {
                 "quant_method": FusedMoeWeightScaleSupported.BLOCK.value,
                 "weight_padded": weight_padded,
-                "weight_padded_without_aiter": padded_without_aiter,
             },
         )
 
