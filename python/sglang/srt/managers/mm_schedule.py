@@ -946,13 +946,13 @@ def _video_chunk_by_frame_group(
 def _reconstruct_deferred_videos(
     request: _FrameGroupRequest, device: torch.device
 ) -> None:
-    """Copy a deferred feature, acking its transport lease, once a chunk reaches
-    its video, as the whole-video path does for all of a request's videos at the
-    first chunk that touches any. A video after the chunk waits for its own."""
+    """Copy every deferred feature of the request, acking its transport lease,
+    at the first chunk that touches any of its videos, as the whole-video path
+    does."""
     if get_parallel().tp_size != 1:
         return
     for item in request.items:
-        if _is_deferred(item) and item.offsets[0][0] < request.chunk_end:
+        if _is_deferred(item):
             item.reconstruct(
                 device.index
                 if device.index is not None

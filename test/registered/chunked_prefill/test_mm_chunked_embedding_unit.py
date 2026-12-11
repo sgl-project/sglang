@@ -1037,11 +1037,12 @@ def test_a_deferred_video_is_split_and_copied_once_only_on_one_gpu(copies, tp_si
 
 
 @pytest.mark.parametrize("leading_video_cached", [False, True])
-def test_a_deferred_video_is_copied_when_a_chunk_reaches_it(
+def test_deferred_videos_are_copied_at_the_first_chunk_of_their_request(
     copies, leading_video_cached
 ):
-    """A video before the chunk is copied at once, which releases its transport
-    lease as the whole-video path does; one after the chunk waits for its own."""
+    """Every deferred video of a split request is copied at its first processed
+    chunk, releasing its transport lease as the whole-video path does, including
+    a leading video that a radix hit covers."""
     mm_schedule.init_mm_embedding_cache(0)
     model = _DeferringFrameGroupModel()
     videos = [_make_video(seed=7), _make_video(seed=8, start=VIDEO_LEN)]
@@ -1055,10 +1056,5 @@ def test_a_deferred_video_is_copied_when_a_chunk_reaches_it(
         outs = _run_logged_chunks(copies, model, videos, chunks)
 
     _assert_chunks_equal(outs, expected)
-    first_video, second_video = (v.hash for v in videos)
-    if leading_video_cached:
-        assert copies["copies"] == [(first_video, 0), (second_video, 0)]
-    else:
-        # The second video starts at token 40, in the sixth chunk, [35, 42).
-        assert copies["copies"] == [(first_video, 0), (second_video, 5)]
+    assert copies["copies"] == [(v.hash, 0) for v in videos]
     assert sum(model.call_rows) <= 2 * GROUPS * GROUP_ROWS
