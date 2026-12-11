@@ -131,15 +131,15 @@ def _gathered_softcap_logits_kernel(
 
 def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     """Softcap rank-major all-gathered logits ``[world, tokens, shard]`` into
-    vocab-major FP32 ``output[tokens, :vocab]`` in one pass; with
-    ``final_logit_softcapping`` None it only casts."""
+    vocab-major FP32 ``output[rows, :vocab]`` for the first ``rows`` tokens in one
+    pass; with ``final_logit_softcapping`` None it only casts."""
     world, num_tokens, shard_width = gathered.shape
-    vocab_size = output.shape[1]
+    num_rows, vocab_size = output.shape
     assert gathered.is_contiguous() and output.stride(1) == 1
-    assert output.shape[0] == num_tokens and vocab_size <= world * shard_width
+    assert num_rows <= num_tokens and vocab_size <= world * shard_width
     BLOCK_SIZE = 1024
     n_col_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
-    grid = (n_col_blocks * num_tokens,)
+    grid = (n_col_blocks * num_rows,)
     _gathered_softcap_logits_kernel[grid](
         gathered,
         output,

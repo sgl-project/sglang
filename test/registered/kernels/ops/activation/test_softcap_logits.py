@@ -41,6 +41,30 @@ def test_gathered_softcap(rows, shard_width):
     torch.testing.assert_close(output, 30 * torch.tanh(logits / 30))
 
 
+@pytest.mark.parametrize("softcap_value", [None, 30.0], ids=["cast", "softcap"])
+def test_gathered_softcap_fewer_output_rows(softcap_value):
+    """Output rows control the launch, but input tokens still stride shards."""
+    world, tokens, shard_width, rows = 2, 32, 513, 17
+    vocab = world * shard_width - 1
+    values = torch.arange(world * tokens * shard_width, device="cuda")
+    gathered = (values / (tokens * shard_width)).reshape(world, tokens, shard_width)
+    gathered = gathered.to(torch.bfloat16)
+    storage = torch.full((tokens, vocab + 1), -123.0, device="cuda")
+    output = storage[:rows, :vocab]
+    expected = torch.cat(gathered.unbind(), dim=-1)[:rows, :vocab].float()
+    if softcap_value is not None:
+        expected = softcap_value * torch.tanh(expected / softcap_value)
+
+    assert gathered_softcap_logits(gathered, softcap_value, output) is output
+
+    if softcap_value is None:
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(output, expected)
+    assert (storage[rows:] == -123.0).all()
+    assert (storage[:rows, vocab:] == -123.0).all()
+
+
 @pytest.mark.parametrize("rows, cols", [(65536, 5), (3, 1025)])
 @pytest.mark.parametrize("softcap", [False, True], ids=["cast", "softcap"])
 def test_strided_fp32_output(rows, cols, softcap):
