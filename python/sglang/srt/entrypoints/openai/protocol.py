@@ -2166,6 +2166,8 @@ class ResponsesRequest(PDRoutingFields):
                 "message.input_image.image_url",
                 "message.output_text.logprobs",
                 "reasoning.encrypted_content",
+                "web_search_call.action.sources",
+                "web_search_call.results",
             ]
         ]
     ] = None

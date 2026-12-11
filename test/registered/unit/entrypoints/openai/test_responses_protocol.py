@@ -1,6 +1,8 @@
 import json
+import typing
 import unittest
 
+from openai.types.responses import ResponseIncludable
 from utils import make_serving  # noqa: F401 — bootstrap import
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -131,6 +133,14 @@ class IncludeOutputLogprobsTestCase(CustomTestCase):
         self.assertTrue(has(["message.output_text.logprobs"]))
         self.assertFalse(has(None))
         self.assertFalse(has(["reasoning.encrypted_content"]))
+
+    def test_accepts_every_include_value_the_sdk_allows(self):
+        for value in typing.get_args(ResponseIncludable):
+            with self.subTest(value=value):
+                request = ResponsesRequest(
+                    model="x", input="hi", store=False, include=[value]
+                )
+                self.assertEqual(request.include, [value])
 
 
 class ThinkingControlTestCase(CustomTestCase):
