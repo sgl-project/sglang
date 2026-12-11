@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import jinja2
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
 
 from sglang.srt.entrypoints.openai.protocol import (
     EmbeddingObject,
@@ -21,6 +20,7 @@ from sglang.srt.entrypoints.openai.utils import convert_embeds_to_tensors
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.parser.conversation import generate_embedding_convs
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager

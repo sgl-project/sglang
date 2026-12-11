@@ -15,9 +15,9 @@ import uuid
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, Optional
 
+import meteorjson
 import msgspec
-import orjson
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from sglang.srt.configs.model_config import UNLIMITED_OCR_V2_ARCH
 from sglang.srt.configs.unlimited_ocr import merge_mm_processor_kwargs
@@ -42,6 +42,7 @@ from sglang.srt.models.unlimited_ocr_v2_support import (
 from sglang.srt.models.unlimited_ocr_v2_support import document_reuse as uocr_doc_reuse
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.runtime_context import get_mm, get_serving
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -65,8 +66,8 @@ def _is_doc_split_context_error(response) -> bool:
     if not isinstance(response, ORJSONResponse) or response.status_code != 400:
         return False
     try:
-        message = orjson.loads(response.body).get("message", "")
-    except orjson.JSONDecodeError:
+        message = meteorjson.loads(response.body).get("message", "")
+    except meteorjson.JSONDecodeError:
         return False
     return _is_context_error_message(message)
 

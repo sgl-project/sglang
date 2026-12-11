@@ -2,19 +2,30 @@
 
 from typing import Any
 
-import orjson
-from fastapi.responses import Response
+import meteorjson
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
+# JSON goes through meteorjson, Trail of Bits' fork of orjson with the same API:
+# orjson up to at least 3.13.0 lets crafted input execute code and forge parsed
+# values, with no fixed release (CVE-2026-111182 and others).
+#
 # Keep response serialization behavior consistent across endpoints:
 # - Support non-string dictionary keys used in some metadata payloads.
 # - Support numpy scalars/arrays without pre-conversion.
-ORJSON_RESPONSE_OPTIONS = orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY
+ORJSON_RESPONSE_OPTIONS = meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY
 
 
 def dumps_json(content: Any) -> bytes:
     """Serialize content to JSON bytes using SGLang's ORJSON options."""
-    return orjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+    return meteorjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+
+
+class ORJSONResponse(JSONResponse):
+    """Stands in for ``fastapi.responses.ORJSONResponse``, which renders with orjson."""
+
+    def render(self, content: Any) -> bytes:
+        return dumps_json(content)
 
 
 class SGLangORJSONResponse(Response):

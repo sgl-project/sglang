@@ -1,7 +1,8 @@
 import unittest
+from unittest import mock
 
+import meteorjson
 import numpy as np
-import orjson
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
@@ -15,7 +16,9 @@ from sglang.srt.entrypoints.openai.protocol import (
     TopLogprob,
     UsageInfo,
 )
+from sglang.srt.utils import json_response
 from sglang.srt.utils.json_response import (
+    ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
@@ -34,7 +37,7 @@ class TestJSONResponseUtils(unittest.TestCase):
             "pos_inf": float("inf"),
             "nan": float("nan"),
         }
-        parsed = orjson.loads(dumps_json(payload))
+        parsed = meteorjson.loads(dumps_json(payload))
 
         self.assertIsNone(parsed["neg_inf"])
         self.assertIsNone(parsed["pos_inf"])
@@ -45,14 +48,14 @@ class TestJSONResponseUtils(unittest.TestCase):
             1: np.array([1, 2, 3], dtype=np.int64),
             "scalar": np.float32(1.5),
         }
-        parsed = orjson.loads(dumps_json(payload))
+        parsed = meteorjson.loads(dumps_json(payload))
 
         self.assertEqual(parsed["1"], [1, 2, 3])
         self.assertAlmostEqual(parsed["scalar"], 1.5)
 
     def test_orjson_response_uses_expected_media_type(self):
         response = orjson_response({"value": float("-inf")}, status_code=201)
-        parsed = orjson.loads(response.body)
+        parsed = meteorjson.loads(response.body)
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.media_type, "application/json")
@@ -60,9 +63,24 @@ class TestJSONResponseUtils(unittest.TestCase):
 
     def test_sglang_orjson_response_serializes_with_shared_options(self):
         response = SGLangORJSONResponse(content={"value": float("-inf")})
-        parsed = orjson.loads(response.body)
+        parsed = meteorjson.loads(response.body)
 
         self.assertIsNone(parsed["value"])
+
+    def test_orjson_response_renders_through_meteorjson(self):
+        """The stand-in for FastAPI's ORJSONResponse, which calls orjson."""
+        with mock.patch.object(
+            json_response, "dumps_json", wraps=json_response.dumps_json
+        ) as dumps:
+            response = ORJSONResponse(
+                content={1: np.float32(1.5), "value": float("-inf")}, status_code=400
+            )
+
+        dumps.assert_called_once()
+        self.assertIsInstance(response, JSONResponse)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.media_type, "application/json")
+        self.assertEqual(meteorjson.loads(response.body), {"1": 1.5, "value": None})
 
 
 def _chat_response_with_top_logprobs(logprob: float) -> ChatCompletionResponse:
@@ -108,18 +126,18 @@ class TestModelJSONResponse(unittest.TestCase):
 
         self.assertEqual(rendered.status_code, 200)
         self.assertEqual(rendered.media_type, "application/json")
-        self.assertEqual(orjson.loads(rendered.body), orjson.loads(expected))
+        self.assertEqual(meteorjson.loads(rendered.body), meteorjson.loads(expected))
 
     def test_keeps_the_response_model_serializer(self):
         """The response's wrap serializer must still drop an unset `sglext`."""
         rendered = model_json_response(_chat_response_with_top_logprobs(-3.5))
 
-        self.assertNotIn("sglext", orjson.loads(rendered.body))
+        self.assertNotIn("sglext", meteorjson.loads(rendered.body))
 
     def test_applies_field_aliases_like_fastapi(self):
         schema = JsonSchemaResponseFormat(name="s", schema={"type": "object"})
 
-        parsed = orjson.loads(model_json_response(schema).body)
+        parsed = meteorjson.loads(model_json_response(schema).body)
 
         self.assertEqual(parsed, jsonable_encoder(schema))
         self.assertEqual(parsed["schema"], {"type": "object"})
@@ -127,7 +145,7 @@ class TestModelJSONResponse(unittest.TestCase):
     def test_maps_non_finite_logprobs_to_null(self):
         response = _chat_response_with_top_logprobs(float("-inf"))
 
-        parsed = orjson.loads(model_json_response(response).body)
+        parsed = meteorjson.loads(model_json_response(response).body)
 
         choice = parsed["choices"][0]
         self.assertIsNone(

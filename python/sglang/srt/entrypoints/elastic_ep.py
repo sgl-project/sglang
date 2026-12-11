@@ -4,9 +4,9 @@ import json
 from http import HTTPStatus
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
 
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.json_response import ORJSONResponse
 
 router = APIRouter()
 

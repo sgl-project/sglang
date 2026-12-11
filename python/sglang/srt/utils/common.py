@@ -53,8 +53,8 @@ from typing import (
 from unittest import SkipTest
 from unittest.case import _ShouldStop
 
+import meteorjson
 import numpy as np
-import orjson
 import torch
 from packaging import version as pkg_version
 from torch.utils._contextlib import _DecoratorContextManager
@@ -480,9 +480,9 @@ class BumpAllocator:
 
 def load_json_config(data: str):
     try:
-        return orjson.loads(data)
+        return meteorjson.loads(data)
     except JSONDecodeError:
-        return orjson.loads(Path(data).read_text())
+        return meteorjson.loads(Path(data).read_text())
 
 
 def dispose_tensor(x: torch.Tensor):

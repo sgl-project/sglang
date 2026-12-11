@@ -24,7 +24,7 @@ REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
-# Load ci_register.py directly: `import sglang.test...` pulls torch/orjson via
+# Load ci_register.py directly: `import sglang.test...` pulls torch/meteorjson via
 # sglang.__init__ but check-changes runs on bare ubuntu-latest. ci_register
 # itself is stdlib-only (AST).
 _CI_REGISTER_PATH = os.path.join(
