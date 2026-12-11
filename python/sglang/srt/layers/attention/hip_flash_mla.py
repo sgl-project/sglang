@@ -6,7 +6,7 @@ from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_rdna_supported
 
 FP8_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
@@ -173,11 +173,14 @@ def _apply_inverse_rope(
 
 def resolve_hip_flashmla_backend(backend: Optional[str] = None) -> str:
     """The HIP decode attention kernel name; "auto" (the default) is aiter's
-    gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere."""
+    gluon sparse kernel on gfx950, unified_kv_triton on consumer RDNA, 
+    and the tilelang partial + combine elsewhere."""
     if backend is None:
         backend = envs.SGLANG_HACK_FLASHMLA_BACKEND.get()
     if backend == "auto":
-        return "aiter_sparse" if is_gfx95_supported() else "tilelang"
+        if is_gfx95_supported():
+            return "aiter_sparse"
+        return "unified_kv_triton" if is_rdna_supported() else "tilelang"
     if backend == "aiter_sparse" and not is_gfx95_supported():
         raise ValueError(
             "SGLANG_HACK_FLASHMLA_BACKEND=aiter_sparse needs gfx950 (aiter's gluon sparse "
