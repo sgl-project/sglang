@@ -14,16 +14,18 @@ constant uint Q_PER_SG     [[function_constant(3)]];
 constant uint NUM_SG       [[function_constant(4)]];
 constant bool HAS_SINKS    [[function_constant(5)]];
 
-constant uint SIMD_SIZE      = 32u;
-constant uint ELEMS_PER_LANE = HEAD_DIM / SIMD_SIZE;
-constant uint GQA_FACTOR     = NUM_QO_HEADS / NUM_KV_HEADS;
+constant uint SIMD_SIZE        = 32u;
+constant uint ELEMS_PER_LANE   = HEAD_DIM / SIMD_SIZE;
+constant uint GQA_FACTOR       = NUM_QO_HEADS / NUM_KV_HEADS;
+constant uint QUANT_GROUP_SIZE = 64u;
 
 constant constexpr uint MAX_Q_PER_SG = 4u;
 constant constexpr uint MAX_ELEMS    = 8u;
 constant constexpr uint MAX_NUM_SG   = 8u;
 
 // Seam for R3.5 quantized KV pools: loading one lane's slice of (slot, kv_head)
-// lives in this helper so 8-bit/4-bit dequantization can plug in cleanly.
+// lives in these helpers so float and 8-bit/4-bit dequantized reads share the
+// exact same 1-pass and 2-pass attention loops.
 template <typename T>
 inline void load_pool_slot_lane(
     const device T* pool,
@@ -39,6 +41,170 @@ inline void load_pool_slot_lane(
     for (uint i = 0; i < ELEMS_PER_LANE; ++i) {
         dst[i] = float(ptr[i]);
     }
+}
+
+template <typename T, uint BITS>
+inline void load_pool_slot_lane_quant(
+    const device uint32_t* pool_q,
+    const device T*        scales,
+    const device T*        biases,
+    int32_t                slot,
+    uint                   kv_head,
+    uint                   lane,
+    thread float*          dst
+) {
+    constexpr uint EL_PER_INT = 32u / BITS;
+    constexpr uint MASK       = (1u << BITS) - 1u;
+    const uint packed_dim     = HEAD_DIM / EL_PER_INT;
+    const uint num_groups     = HEAD_DIM / QUANT_GROUP_SIZE;
+    const uint dim_start      = lane * ELEMS_PER_LANE;
+    const uint group_idx      = dim_start / QUANT_GROUP_SIZE;
+
+    const size_t slot_head = size_t(slot) * size_t(NUM_KV_HEADS) + size_t(kv_head);
+    const size_t meta_idx  = slot_head * size_t(num_groups) + size_t(group_idx);
+    const float  sc        = float(scales[meta_idx]);
+    const float  bi        = float(biases[meta_idx]);
+
+    const device uint32_t* q_ptr = pool_q + slot_head * size_t(packed_dim);
+    const uint elem_offset       = dim_start % EL_PER_INT;
+    const uint word_base         = dim_start / EL_PER_INT;
+    if (ELEMS_PER_LANE <= EL_PER_INT) {
+        const uint32_t word   = q_ptr[word_base];
+        const uint     shift0 = BITS * elem_offset;
+        for (uint i = 0; i < ELEMS_PER_LANE; ++i) {
+            const uint q_val = (word >> (shift0 + BITS * i)) & MASK;
+            dst[i] = float(q_val) * sc + bi;
+        }
+    } else {
+        // Reached only for BITS == 8, HEAD_DIM == 256 (ELEMS_PER_LANE == 8, EL_PER_INT == 4).
+        const uint32_t w0 = q_ptr[word_base];
+        const uint32_t w1 = q_ptr[word_base + 1u];
+        for (uint i = 0; i < EL_PER_INT; ++i) {
+            dst[i]              = float((w0 >> (BITS * i)) & MASK) * sc + bi;
+            dst[EL_PER_INT + i] = float((w1 >> (BITS * i)) & MASK) * sc + bi;
+        }
+    }
+}
+
+template <typename T>
+struct FloatPoolReader {
+    const device T* ptr;
+    inline void load_slot_lane(
+        int32_t slot, uint kv_head, uint lane, thread float* dst
+    ) const thread {
+        load_pool_slot_lane<T>(ptr, slot, kv_head, lane, dst);
+    }
+};
+
+template <typename T, uint BITS>
+struct QuantPoolReader {
+    const device uint32_t* q;
+    const device T*        scales;
+    const device T*        biases;
+    inline void load_slot_lane(
+        int32_t slot, uint kv_head, uint lane, thread float* dst
+    ) const thread {
+        load_pool_slot_lane_quant<T, BITS>(q, scales, biases, slot, kv_head, lane, dst);
+    }
+};
+
+template <typename T, uint BITS>
+inline void quantize_pack_group(
+    const device T*  src,
+    device uint32_t* dst_q,
+    device T*        dst_scales,
+    device T*        dst_biases,
+    size_t           src_group_base,
+    size_t           dst_q_group_base,
+    size_t           dst_meta_idx,
+    uint             lane
+) {
+    constexpr float N_BINS = float((1u << BITS) - 1u);
+
+    const float v0 = float(src[src_group_base + size_t(lane) * 2u]);
+    const float v1 = float(src[src_group_base + size_t(lane) * 2u + 1u]);
+
+    const float g_min = simd_min(min(v0, v1));
+    const float g_max = simd_max(max(v0, v1));
+
+    const T     bias_t    = static_cast<T>(g_min);
+    const float bias_f    = float(bias_t);
+    const float raw_scale = (g_max == g_min || g_max <= bias_f) ? 0.0f : ((g_max - bias_f) / N_BINS);
+    const T     scale_t   = static_cast<T>(raw_scale);
+    const float scale_f   = float(scale_t);
+    const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+
+    if (lane == 0u) {
+        dst_scales[dst_meta_idx] = scale_t;
+        dst_biases[dst_meta_idx] = bias_t;
+    }
+
+    const uint32_t q0 = uint32_t(clamp(rint((v0 - bias_f) * inv_scale), 0.0f, N_BINS));
+    const uint32_t q1 = uint32_t(clamp(rint((v1 - bias_f) * inv_scale), 0.0f, N_BINS));
+
+    if (BITS == 8u) {
+        const uint32_t pair = q0 | (q1 << 8u);
+        const uint32_t hi   = simd_shuffle_down(pair, 1u);
+        if ((lane & 1u) == 0u) {
+            dst_q[dst_q_group_base + size_t(lane >> 1u)] = pair | (hi << 16u);
+        }
+    } else {
+        // BITS == 4u: 8 nibbles packed little-endian across 4 consecutive lanes.
+        const uint32_t pair = q0 | (q1 << 4u);
+        const uint32_t n1   = simd_shuffle_down(pair, 1u);
+        const uint32_t n2   = simd_shuffle_down(pair, 2u);
+        const uint32_t n3   = simd_shuffle_down(pair, 3u);
+        if ((lane & 3u) == 0u) {
+            dst_q[dst_q_group_base + size_t(lane >> 2u)] =
+                pair | (n1 << 8u) | (n2 << 16u) | (n3 << 24u);
+        }
+    }
+}
+
+template <typename T, uint BITS>
+inline void kv_pool_scatter_quant_impl(
+    const device T*       k_new,
+    const device T*       v_new,
+    device uint32_t*      k_pool_q,
+    device T*             k_scales,
+    device T*             k_biases,
+    device uint32_t*      v_pool_q,
+    device T*             v_scales,
+    device T*             v_biases,
+    const device int32_t* write_slots,
+    uint3                 tg_pos,
+    uint                  lane
+) {
+    const uint group_idx  = tg_pos.x;
+    const uint batch_idx  = tg_pos.y;
+    const uint kv_head    = tg_pos.z;
+    const uint num_groups = HEAD_DIM / QUANT_GROUP_SIZE;
+    if (group_idx >= num_groups || kv_head >= NUM_KV_HEADS) {
+        return;
+    }
+
+    const int32_t slot = write_slots[batch_idx];
+    if (slot < 0) {
+        return;
+    }
+
+    constexpr uint EL_PER_INT    = 32u / BITS;
+    constexpr uint WORDS_PER_GRP = QUANT_GROUP_SIZE / EL_PER_INT;
+    const uint     packed_dim    = HEAD_DIM / EL_PER_INT;
+
+    const size_t src_group_base =
+        (size_t(batch_idx) * size_t(NUM_KV_HEADS) + size_t(kv_head)) * size_t(HEAD_DIM) +
+        size_t(group_idx) * size_t(QUANT_GROUP_SIZE);
+    const size_t dst_head_idx = size_t(slot) * size_t(NUM_KV_HEADS) + size_t(kv_head);
+    const size_t dst_q_group_base =
+        dst_head_idx * size_t(packed_dim) + size_t(group_idx) * size_t(WORDS_PER_GRP);
+    const size_t dst_meta_idx =
+        dst_head_idx * size_t(num_groups) + size_t(group_idx);
+
+    quantize_pack_group<T, BITS>(
+        k_new, k_pool_q, k_scales, k_biases, src_group_base, dst_q_group_base, dst_meta_idx, lane);
+    quantize_pack_group<T, BITS>(
+        v_new, v_pool_q, v_scales, v_biases, src_group_base, dst_q_group_base, dst_meta_idx, lane);
 }
 
 // ----------------------------------------------------------------------
@@ -82,11 +248,11 @@ inline void kv_pool_scatter_impl(
 //   Threadgroup: (32, NUM_SG, 1)
 //   Grid (threadgroups): (NUM_QO_HEADS / Q_PER_SG, B, 1)
 // ----------------------------------------------------------------------
-template <typename T>
+template <typename T, typename PoolReader>
 inline void paged_decode_attn_1pass_impl(
     const device T*       q_in,
-    const device T*       k_pool,
-    const device T*       v_pool,
+    PoolReader            k_pool,
+    PoolReader            v_pool,
     device T*             out,
     const device int32_t* page_table,
     const device int32_t* seq_lens,
@@ -142,8 +308,8 @@ inline void paged_decode_attn_1pass_impl(
 
         float k_reg[MAX_ELEMS];
         float v_reg[MAX_ELEMS];
-        load_pool_slot_lane(k_pool, slot, kv_head, lane, k_reg);
-        load_pool_slot_lane(v_pool, slot, kv_head, lane, v_reg);
+        k_pool.load_slot_lane(slot, kv_head, lane, k_reg);
+        v_pool.load_slot_lane(slot, kv_head, lane, v_reg);
 
         for (uint q = 0; q < Q_PER_SG; ++q) {
             float score = 0.0f;
@@ -224,11 +390,11 @@ inline void paged_decode_attn_1pass_impl(
 //   Threadgroup: (32, NUM_SG, 1)
 //   Grid (threadgroups): (NUM_QO_HEADS / Q_PER_SG, B, num_partitions)
 // ----------------------------------------------------------------------
-template <typename T>
+template <typename T, typename PoolReader>
 inline void paged_decode_attn_2pass_part1_impl(
     const device T*       q_in,
-    const device T*       k_pool,
-    const device T*       v_pool,
+    PoolReader            k_pool,
+    PoolReader            v_pool,
     device float*         partials,
     device float*         maxs,
     device float*         sums,
@@ -313,8 +479,8 @@ inline void paged_decode_attn_2pass_part1_impl(
 
         float k_reg[MAX_ELEMS];
         float v_reg[MAX_ELEMS];
-        load_pool_slot_lane(k_pool, slot, kv_head, lane, k_reg);
-        load_pool_slot_lane(v_pool, slot, kv_head, lane, v_reg);
+        k_pool.load_slot_lane(slot, kv_head, lane, k_reg);
+        v_pool.load_slot_lane(slot, kv_head, lane, v_reg);
 
         for (uint q = 0; q < Q_PER_SG; ++q) {
             float score = 0.0f;
@@ -484,7 +650,8 @@ inline void paged_decode_attn_2pass_reduce_impl(
         threadgroup float tg_max[MAX_NUM_SG * MAX_Q_PER_SG];                         \
         threadgroup float tg_sum[MAX_NUM_SG * MAX_Q_PER_SG];                         \
         paged_decode_attn_1pass_impl<T>(                                             \
-            q_in, k_pool, v_pool, out, page_table, seq_lens, max_table_len, scale,   \
+            q_in, FloatPoolReader<T>{k_pool}, FloatPoolReader<T>{v_pool}, out,         \
+            page_table, seq_lens, max_table_len, scale,                              \
             sinks, tg_o, tg_max, tg_sum, tg_pos, sg_id, lane);                       \
     }                                                                                \
     [[host_name("paged_decode_attn_2pass_part1_" #NAME)]] [[kernel]] void            \
@@ -510,7 +677,8 @@ inline void paged_decode_attn_2pass_reduce_impl(
         threadgroup float tg_max[MAX_NUM_SG * MAX_Q_PER_SG];                         \
         threadgroup float tg_sum[MAX_NUM_SG * MAX_Q_PER_SG];                         \
         paged_decode_attn_2pass_part1_impl<T>(                                       \
-            q_in, k_pool, v_pool, partials, maxs, sums, page_table, seq_lens,        \
+            q_in, FloatPoolReader<T>{k_pool}, FloatPoolReader<T>{v_pool}, partials,    \
+            maxs, sums, page_table, seq_lens,                                        \
             max_table_len, scale, part_size, num_partitions, sinks, tg_o, tg_max,    \
             tg_sum, tg_pos, sg_id, lane);                                            \
     }                                                                                \
@@ -531,3 +699,93 @@ inline void paged_decode_attn_2pass_reduce_impl(
 INSTANTIATE_PAGED_ATTN(f16,  half)
 INSTANTIATE_PAGED_ATTN(bf16, bfloat)
 INSTANTIATE_PAGED_ATTN(f32,  float)
+
+#define INSTANTIATE_PAGED_ATTN_QUANT(QNAME, BITS, NAME, T)                           \
+    [[host_name("kv_pool_scatter_quant_" #QNAME "_" #NAME)]] [[kernel]] void         \
+    kv_pool_scatter_quant_##QNAME##_##NAME(                                          \
+        const device T*       k_new       [[buffer(0)]],                             \
+        const device T*       v_new       [[buffer(1)]],                             \
+        device uint32_t*      k_pool_q    [[buffer(2)]],                             \
+        device T*             k_scales    [[buffer(3)]],                             \
+        device T*             k_biases    [[buffer(4)]],                             \
+        device uint32_t*      v_pool_q    [[buffer(5)]],                             \
+        device T*             v_scales    [[buffer(6)]],                             \
+        device T*             v_biases    [[buffer(7)]],                             \
+        const device int32_t* write_slots [[buffer(8)]],                             \
+        uint3                 tg_pos      [[threadgroup_position_in_grid]],          \
+        uint                  lane        [[thread_index_in_simdgroup]]              \
+    ) {                                                                              \
+        kv_pool_scatter_quant_impl<T, BITS>(                                         \
+            k_new, v_new, k_pool_q, k_scales, k_biases,                              \
+            v_pool_q, v_scales, v_biases, write_slots, tg_pos, lane);                \
+    }                                                                                \
+    [[host_name("paged_decode_attn_1pass_quant_" #QNAME "_" #NAME)]] [[kernel]] void \
+    paged_decode_attn_1pass_quant_##QNAME##_##NAME(                                  \
+        const device T*        q_in          [[buffer(0)]],                          \
+        const device uint32_t* k_pool_q      [[buffer(1)]],                          \
+        const device T*        k_scales      [[buffer(2)]],                          \
+        const device T*        k_biases      [[buffer(3)]],                          \
+        const device uint32_t* v_pool_q      [[buffer(4)]],                          \
+        const device T*        v_scales      [[buffer(5)]],                          \
+        const device T*        v_biases      [[buffer(6)]],                          \
+        device T*              out           [[buffer(7)]],                          \
+        const device int32_t*  page_table    [[buffer(8)]],                          \
+        const device int32_t*  seq_lens      [[buffer(9)]],                          \
+        constant int32_t&      max_table_len [[buffer(10)]],                         \
+        constant float&        scale         [[buffer(11)]],                         \
+        const device float*    sinks         [[buffer(12), function_constant(HAS_SINKS)]], \
+        threadgroup float*     tg_o          [[threadgroup(0)]],                     \
+        uint3                  tg_pos        [[threadgroup_position_in_grid]],       \
+        uint                   sg_id         [[simdgroup_index_in_threadgroup]],     \
+        uint                   lane          [[thread_index_in_simdgroup]]           \
+    ) {                                                                              \
+        threadgroup float tg_max[MAX_NUM_SG * MAX_Q_PER_SG];                         \
+        threadgroup float tg_sum[MAX_NUM_SG * MAX_Q_PER_SG];                         \
+        paged_decode_attn_1pass_impl<T>(                                             \
+            q_in,                                                                    \
+            QuantPoolReader<T, BITS>{k_pool_q, k_scales, k_biases},                  \
+            QuantPoolReader<T, BITS>{v_pool_q, v_scales, v_biases},                  \
+            out, page_table, seq_lens, max_table_len, scale,                         \
+            sinks, tg_o, tg_max, tg_sum, tg_pos, sg_id, lane);                       \
+    }                                                                                \
+    [[host_name("paged_decode_attn_2pass_part1_quant_" #QNAME "_" #NAME)]] [[kernel]] void \
+    paged_decode_attn_2pass_part1_quant_##QNAME##_##NAME(                            \
+        const device T*        q_in           [[buffer(0)]],                         \
+        const device uint32_t* k_pool_q       [[buffer(1)]],                         \
+        const device T*        k_scales       [[buffer(2)]],                         \
+        const device T*        k_biases       [[buffer(3)]],                         \
+        const device uint32_t* v_pool_q       [[buffer(4)]],                         \
+        const device T*        v_scales       [[buffer(5)]],                         \
+        const device T*        v_biases       [[buffer(6)]],                         \
+        device float*          partials       [[buffer(7)]],                         \
+        device float*          maxs           [[buffer(8)]],                         \
+        device float*          sums           [[buffer(9)]],                         \
+        const device int32_t*  page_table     [[buffer(10)]],                        \
+        const device int32_t*  seq_lens       [[buffer(11)]],                        \
+        constant int32_t&      max_table_len  [[buffer(12)]],                        \
+        constant float&        scale          [[buffer(13)]],                        \
+        constant uint32_t&     part_size      [[buffer(14)]],                        \
+        constant uint32_t&     num_partitions [[buffer(15)]],                        \
+        const device float*    sinks          [[buffer(16), function_constant(HAS_SINKS)]], \
+        threadgroup float*     tg_o           [[threadgroup(0)]],                    \
+        uint3                  tg_pos         [[threadgroup_position_in_grid]],      \
+        uint                   sg_id          [[simdgroup_index_in_threadgroup]],    \
+        uint                   lane           [[thread_index_in_simdgroup]]          \
+    ) {                                                                              \
+        threadgroup float tg_max[MAX_NUM_SG * MAX_Q_PER_SG];                         \
+        threadgroup float tg_sum[MAX_NUM_SG * MAX_Q_PER_SG];                         \
+        paged_decode_attn_2pass_part1_impl<T>(                                       \
+            q_in,                                                                    \
+            QuantPoolReader<T, BITS>{k_pool_q, k_scales, k_biases},                  \
+            QuantPoolReader<T, BITS>{v_pool_q, v_scales, v_biases},                  \
+            partials, maxs, sums, page_table, seq_lens,                              \
+            max_table_len, scale, part_size, num_partitions, sinks, tg_o, tg_max,    \
+            tg_sum, tg_pos, sg_id, lane);                                            \
+    }
+
+INSTANTIATE_PAGED_ATTN_QUANT(q8, 8u, f16,  half)
+INSTANTIATE_PAGED_ATTN_QUANT(q8, 8u, bf16, bfloat)
+INSTANTIATE_PAGED_ATTN_QUANT(q8, 8u, f32,  float)
+INSTANTIATE_PAGED_ATTN_QUANT(q4, 4u, f16,  half)
+INSTANTIATE_PAGED_ATTN_QUANT(q4, 4u, bf16, bfloat)
+INSTANTIATE_PAGED_ATTN_QUANT(q4, 4u, f32,  float)

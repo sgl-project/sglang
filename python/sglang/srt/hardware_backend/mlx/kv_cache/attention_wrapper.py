@@ -334,55 +334,125 @@ class MLXAttentionWrapper(nn.Module):
             keys = inner.rope(keys, offset=offsets)
 
         paged_ctx = ctx.aot.paged_decode
-        if (
+        pool_is_quantized = (
+            bool(getattr(paged_ctx.kv_pool, "is_quantized", False))
+            if paged_ctx is not None
+            else False
+        )
+        pool_quant_bits = (
+            getattr(paged_ctx.kv_pool, "quant_bits", None)
+            if pool_is_quantized
+            else None
+        )
+        pool_quant_group_size = (
+            getattr(paged_ctx.kv_pool, "quant_group_size", 64)
+            if pool_is_quantized
+            else 64
+        )
+        can_paged_decode = (
             paged_ctx is not None
             and window is None
-            and not is_quantized
-            and not getattr(paged_ctx.kv_pool, "is_quantized", False)
             and head_dim == paged_ctx.kernel.head_dim
             and n_heads == paged_ctx.kernel.num_qo_heads
             and n_kv_heads == paged_ctx.kernel.num_kv_heads
             and keys.dtype in (mx.float16, mx.bfloat16, mx.float32)
+            and queries.dtype == keys.dtype
             and (self._sinks is None or self._sinks_f32 is not None)
             and all(isinstance(c, ContiguousAttentionKVCache) for c in layer_caches)
-        ):
+            and (
+                (
+                    pool_is_quantized
+                    and is_quantized
+                    and not rope_scattered_pool
+                    and paged_ctx.kernel.supports_quantized
+                    and pool_quant_bits in (4, 8)
+                    and pool_quant_group_size == 64
+                    and paged_ctx.kv_pool.dtype == keys.dtype
+                    and all(
+                        getattr(c, "bits", None) == pool_quant_bits
+                        and getattr(c, "group_size", None) == pool_quant_group_size
+                        for c in layer_caches
+                    )
+                )
+                if pool_is_quantized
+                else not is_quantized
+            )
+        )
+        if can_paged_decode:
             full_pool_idx = ctx.full_kv_pool_index_by_layer[layer_idx]
             q_flat = queries[:, :, 0, :]
-            k_pool = paged_ctx.kv_pool.k_buffer[full_pool_idx]
-            v_pool = paged_ctx.kv_pool.v_buffer[full_pool_idx]
-            if rope_scattered_pool:
-                attn_flat = paged_ctx.kernel.paged_decode_attn(
+            if pool_is_quantized:
+                (
+                    attn_flat,
+                    k_q_new,
+                    k_s_new,
+                    k_b_new,
+                    v_q_new,
+                    v_s_new,
+                    v_b_new,
+                ) = paged_ctx.kernel.paged_decode_attn_quant_write_kv(
                     q_flat,
-                    k_pool,
-                    v_pool,
+                    keys[:, :, 0, :],
+                    values[:, :, 0, :],
+                    paged_ctx.kv_pool.k_buffer[full_pool_idx],
+                    paged_ctx.kv_pool.k_scales[full_pool_idx],
+                    paged_ctx.kv_pool.k_biases[full_pool_idx],
+                    paged_ctx.kv_pool.v_buffer[full_pool_idx],
+                    paged_ctx.kv_pool.v_scales[full_pool_idx],
+                    paged_ctx.kv_pool.v_biases[full_pool_idx],
                     paged_ctx.page_table,
                     ctx.valid_lens,
+                    paged_ctx.new_token_slots,
                     head_dim=head_dim,
                     num_qo_heads=n_heads,
                     num_kv_heads=n_kv_heads,
                     scale=self._scale,
+                    bits=pool_quant_bits,
+                    group_size=pool_quant_group_size,
                     sinks=self._sinks_f32,
                 )
+                paged_ctx.kv_pool.k_buffer[full_pool_idx] = k_q_new
+                paged_ctx.kv_pool.k_scales[full_pool_idx] = k_s_new
+                paged_ctx.kv_pool.k_biases[full_pool_idx] = k_b_new
+                paged_ctx.kv_pool.v_buffer[full_pool_idx] = v_q_new
+                paged_ctx.kv_pool.v_scales[full_pool_idx] = v_s_new
+                paged_ctx.kv_pool.v_biases[full_pool_idx] = v_b_new
             else:
-                attn_flat, k_pool_new, v_pool_new = (
-                    paged_ctx.kernel.paged_decode_attn_write_kv(
+                k_pool = paged_ctx.kv_pool.k_buffer[full_pool_idx]
+                v_pool = paged_ctx.kv_pool.v_buffer[full_pool_idx]
+                if rope_scattered_pool:
+                    attn_flat = paged_ctx.kernel.paged_decode_attn(
                         q_flat,
-                        keys[:, :, 0, :],
-                        values[:, :, 0, :],
                         k_pool,
                         v_pool,
                         paged_ctx.page_table,
                         ctx.valid_lens,
-                        paged_ctx.new_token_slots,
                         head_dim=head_dim,
                         num_qo_heads=n_heads,
                         num_kv_heads=n_kv_heads,
                         scale=self._scale,
                         sinks=self._sinks_f32,
                     )
-                )
-                paged_ctx.kv_pool.k_buffer[full_pool_idx] = k_pool_new
-                paged_ctx.kv_pool.v_buffer[full_pool_idx] = v_pool_new
+                else:
+                    attn_flat, k_pool_new, v_pool_new = (
+                        paged_ctx.kernel.paged_decode_attn_write_kv(
+                            q_flat,
+                            keys[:, :, 0, :],
+                            values[:, :, 0, :],
+                            k_pool,
+                            v_pool,
+                            paged_ctx.page_table,
+                            ctx.valid_lens,
+                            paged_ctx.new_token_slots,
+                            head_dim=head_dim,
+                            num_qo_heads=n_heads,
+                            num_kv_heads=n_kv_heads,
+                            scale=self._scale,
+                            sinks=self._sinks_f32,
+                        )
+                    )
+                    paged_ctx.kv_pool.k_buffer[full_pool_idx] = k_pool_new
+                    paged_ctx.kv_pool.v_buffer[full_pool_idx] = v_pool_new
 
             slot_list = paged_ctx.new_token_slots_list
             for i in range(B):

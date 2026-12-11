@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 _METALLIB_NAME = "_metal.metallib"
 
 try:
+    import mlx.core as _mx  # noqa: F401 - ensure libmlx is loaded for inplace builds
+
     from . import _metal
 
     _metallib_path = Path(_metal.__file__).resolve().parent / _METALLIB_NAME
@@ -113,12 +115,12 @@ def rope_pool_fused(
 
 
 _SUPPORTED_PAGED_DECODE_HEAD_DIMS = (64, 128, 256)
+_SUPPORTED_QUANT_BITS = (4, 8)
+_SUPPORTED_QUANT_GROUP_SIZE = 64
 
 
-def _validate_paged_decode_common(
+def _validate_paged_decode_base(
     q: mx.array,
-    k_pool: mx.array,
-    v_pool: mx.array,
     page_table: mx.array,
     seq_lens: mx.array,
     sinks: mx.array | None,
@@ -126,39 +128,32 @@ def _validate_paged_decode_common(
     head_dim: int,
     num_qo_heads: int,
     num_kv_heads: int,
+    op_name: str,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array | None]:
     import mlx.core as mx
 
     if head_dim not in _SUPPORTED_PAGED_DECODE_HEAD_DIMS:
         raise ValueError(
-            f"paged_decode_attn supports head_dim in {_SUPPORTED_PAGED_DECODE_HEAD_DIMS}, got {head_dim}"
+            f"{op_name} supports head_dim in {_SUPPORTED_PAGED_DECODE_HEAD_DIMS}, got {head_dim}"
         )
     if num_qo_heads <= 0 or num_kv_heads <= 0 or num_qo_heads % num_kv_heads != 0:
         raise ValueError(
-            "paged_decode_attn requires num_qo_heads > 0, num_kv_heads > 0, "
+            f"{op_name} requires num_qo_heads > 0, num_kv_heads > 0, "
             f"and num_qo_heads % num_kv_heads == 0, got {num_qo_heads} vs {num_kv_heads}"
         )
-    if q.ndim != 3 or k_pool.ndim != 3 or v_pool.ndim != 3:
-        raise ValueError("paged_decode_attn expects q, k_pool, v_pool to be 3-D")
+    if q.ndim != 3:
+        raise ValueError(f"{op_name} expects q to be 3-D")
     if page_table.ndim != 2 or seq_lens.ndim != 1:
         raise ValueError(
-            "paged_decode_attn expects page_table to be 2-D and seq_lens to be 1-D"
+            f"{op_name} expects page_table to be 2-D and seq_lens to be 1-D"
         )
     batch_size = q.shape[0]
     if tuple(q.shape) != (batch_size, num_qo_heads, head_dim):
         raise ValueError(
             f"q shape must be [batch, {num_qo_heads}, {head_dim}], got {q.shape}"
         )
-    if tuple(k_pool.shape[1:]) != (num_kv_heads, head_dim):
-        raise ValueError(f"k_pool has incompatible shape {k_pool.shape}")
-    if tuple(v_pool.shape) != tuple(k_pool.shape):
-        raise ValueError(
-            f"v_pool shape must match k_pool shape, got {v_pool.shape} vs {k_pool.shape}"
-        )
     if page_table.shape[0] != batch_size or seq_lens.shape[0] != batch_size:
         raise ValueError("page_table and seq_lens batch dims must match q")
-    if k_pool.dtype != q.dtype or v_pool.dtype != q.dtype:
-        raise ValueError("k_pool and v_pool dtypes must match q")
     if page_table.dtype != mx.int32:
         page_table = page_table.astype(mx.int32)
     if seq_lens.dtype != mx.int32:
@@ -178,6 +173,123 @@ def _validate_paged_decode_common(
         mx.contiguous(seq_lens),
         sinks_f32,
     )
+
+
+def _validate_paged_decode_common(
+    q: mx.array,
+    k_pool: mx.array,
+    v_pool: mx.array,
+    page_table: mx.array,
+    seq_lens: mx.array,
+    sinks: mx.array | None,
+    *,
+    head_dim: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+) -> tuple[mx.array, mx.array, mx.array, mx.array | None]:
+    if k_pool.ndim != 3 or v_pool.ndim != 3:
+        raise ValueError("paged_decode_attn expects k_pool and v_pool to be 3-D")
+    q_c, page_table_c, seq_lens_c, sinks_f32 = _validate_paged_decode_base(
+        q,
+        page_table,
+        seq_lens,
+        sinks,
+        head_dim=head_dim,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        op_name="paged_decode_attn",
+    )
+    if tuple(k_pool.shape[1:]) != (num_kv_heads, head_dim):
+        raise ValueError(f"k_pool has incompatible shape {k_pool.shape}")
+    if tuple(v_pool.shape) != tuple(k_pool.shape):
+        raise ValueError(
+            f"v_pool shape must match k_pool shape, got {v_pool.shape} vs {k_pool.shape}"
+        )
+    if k_pool.dtype != q_c.dtype or v_pool.dtype != q_c.dtype:
+        raise ValueError("k_pool and v_pool dtypes must match q")
+    return q_c, page_table_c, seq_lens_c, sinks_f32
+
+
+def _validate_paged_decode_quant_common(
+    q: mx.array,
+    k_pool_q: mx.array,
+    k_scales: mx.array,
+    k_biases: mx.array,
+    v_pool_q: mx.array,
+    v_scales: mx.array,
+    v_biases: mx.array,
+    page_table: mx.array,
+    seq_lens: mx.array,
+    sinks: mx.array | None,
+    *,
+    head_dim: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    bits: int,
+    group_size: int,
+    op_name: str,
+) -> tuple[mx.array, mx.array, mx.array, mx.array | None]:
+    import mlx.core as mx
+
+    if bits not in _SUPPORTED_QUANT_BITS:
+        raise ValueError(
+            f"{op_name} supports bits in {_SUPPORTED_QUANT_BITS}, got {bits}"
+        )
+    if group_size != _SUPPORTED_QUANT_GROUP_SIZE:
+        raise ValueError(
+            f"{op_name} supports group_size={_SUPPORTED_QUANT_GROUP_SIZE}, got {group_size}"
+        )
+    q_c, page_table_c, seq_lens_c, sinks_f32 = _validate_paged_decode_base(
+        q,
+        page_table,
+        seq_lens,
+        sinks,
+        head_dim=head_dim,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        op_name=op_name,
+    )
+    for name, arr in (
+        ("k_pool_q", k_pool_q),
+        ("k_scales", k_scales),
+        ("k_biases", k_biases),
+        ("v_pool_q", v_pool_q),
+        ("v_scales", v_scales),
+        ("v_biases", v_biases),
+    ):
+        if arr.ndim != 3:
+            raise ValueError(f"{op_name} expects {name} to be 3-D")
+
+    el_per_int = 32 // bits
+    packed_dim = head_dim // el_per_int
+    num_groups = head_dim // group_size
+    pool_size = k_pool_q.shape[0]
+    expected_q_shape = (pool_size, num_kv_heads, packed_dim)
+    expected_meta_shape = (pool_size, num_kv_heads, num_groups)
+
+    if k_pool_q.dtype != mx.uint32 or v_pool_q.dtype != mx.uint32:
+        raise ValueError(f"{op_name} expects k_pool_q and v_pool_q to be uint32")
+    if (
+        tuple(k_pool_q.shape) != expected_q_shape
+        or tuple(v_pool_q.shape) != expected_q_shape
+    ):
+        raise ValueError(
+            f"{op_name} expects k_pool_q/v_pool_q shape {expected_q_shape}, "
+            f"got {k_pool_q.shape} and {v_pool_q.shape}"
+        )
+    for name, arr in (
+        ("k_scales", k_scales),
+        ("k_biases", k_biases),
+        ("v_scales", v_scales),
+        ("v_biases", v_biases),
+    ):
+        if arr.dtype != q_c.dtype:
+            raise ValueError(f"{op_name} expects {name} dtype to match q ({q_c.dtype})")
+        if tuple(arr.shape) != expected_meta_shape:
+            raise ValueError(
+                f"{op_name} expects {name} shape {expected_meta_shape}, got {arr.shape}"
+            )
+    return q_c, page_table_c, seq_lens_c, sinks_f32
 
 
 def paged_decode_attn(
@@ -232,6 +344,38 @@ def paged_decode_attn(
     )
 
 
+def _validate_write_kv_inputs(
+    q_c: mx.array,
+    k_new: mx.array,
+    v_new: mx.array,
+    write_slots: mx.array,
+    *,
+    head_dim: int,
+    num_kv_heads: int,
+    op_name: str,
+) -> tuple[mx.array, mx.array, mx.array]:
+    import mlx.core as mx
+
+    batch_size = q_c.shape[0]
+    if k_new.ndim != 3 or v_new.ndim != 3 or write_slots.ndim != 1:
+        raise ValueError(f"{op_name} expects k_new/v_new 3-D and write_slots 1-D")
+    if tuple(k_new.shape) != (batch_size, num_kv_heads, head_dim):
+        raise ValueError(
+            f"k_new shape must be [batch, {num_kv_heads}, {head_dim}], got {k_new.shape}"
+        )
+    if tuple(v_new.shape) != tuple(k_new.shape):
+        raise ValueError(
+            f"v_new shape must match k_new shape, got {v_new.shape} vs {k_new.shape}"
+        )
+    if write_slots.shape[0] != batch_size:
+        raise ValueError("write_slots must have one entry per batch request")
+    if k_new.dtype != q_c.dtype or v_new.dtype != q_c.dtype:
+        raise ValueError("k_new and v_new dtypes must match q")
+    if write_slots.dtype != mx.int32:
+        write_slots = write_slots.astype(mx.int32)
+    return mx.contiguous(k_new), mx.contiguous(v_new), mx.contiguous(write_slots)
+
+
 def paged_decode_attn_write_kv(
     q: mx.array,
     k_new: mx.array,
@@ -253,8 +397,6 @@ def paged_decode_attn_write_kv(
     Returns:
         ``(attn_out, k_pool_new, v_pool_new)``.
     """
-    import mlx.core as mx
-
     q_c, page_table_c, seq_lens_c, sinks_f32 = _validate_paged_decode_common(
         q,
         k_pool,
@@ -266,38 +408,165 @@ def paged_decode_attn_write_kv(
         num_qo_heads=num_qo_heads,
         num_kv_heads=num_kv_heads,
     )
-    batch_size = q_c.shape[0]
-    if k_new.ndim != 3 or v_new.ndim != 3 or write_slots.ndim != 1:
-        raise ValueError(
-            "paged_decode_attn_write_kv expects k_new/v_new 3-D and write_slots 1-D"
-        )
-    if tuple(k_new.shape) != (batch_size, num_kv_heads, head_dim):
-        raise ValueError(
-            f"k_new shape must be [batch, {num_kv_heads}, {head_dim}], got {k_new.shape}"
-        )
-    if tuple(v_new.shape) != tuple(k_new.shape):
-        raise ValueError(
-            f"v_new shape must match k_new shape, got {v_new.shape} vs {k_new.shape}"
-        )
-    if write_slots.shape[0] != batch_size:
-        raise ValueError("write_slots must have one entry per batch request")
-    if k_new.dtype != q_c.dtype or v_new.dtype != q_c.dtype:
-        raise ValueError("k_new and v_new dtypes must match q")
-    if write_slots.dtype != mx.int32:
-        write_slots = write_slots.astype(mx.int32)
+    k_new_c, v_new_c, write_slots_c = _validate_write_kv_inputs(
+        q_c,
+        k_new,
+        v_new,
+        write_slots,
+        head_dim=head_dim,
+        num_kv_heads=num_kv_heads,
+        op_name="paged_decode_attn_write_kv",
+    )
 
     return _metal.paged_decode_attn_write_kv(
         q_c,
-        mx.contiguous(k_new),
-        mx.contiguous(v_new),
+        k_new_c,
+        v_new_c,
         k_pool,
         v_pool,
         page_table_c,
         seq_lens_c,
-        mx.contiguous(write_slots),
+        write_slots_c,
         sinks_f32,
         head_dim,
         num_qo_heads,
         num_kv_heads,
         float(scale),
+    )
+
+
+def paged_decode_attn_quant(
+    q: mx.array,
+    k_pool_q: mx.array,
+    k_scales: mx.array,
+    k_biases: mx.array,
+    v_pool_q: mx.array,
+    v_scales: mx.array,
+    v_biases: mx.array,
+    page_table: mx.array,
+    seq_lens: mx.array,
+    *,
+    head_dim: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    scale: float,
+    bits: int,
+    group_size: int = 64,
+    sinks: mx.array | None = None,
+) -> mx.array:
+    """Compute paged decode attention directly from a quantized ``MlxAttentionKVPool``."""
+    q_c, page_table_c, seq_lens_c, sinks_f32 = _validate_paged_decode_quant_common(
+        q,
+        k_pool_q,
+        k_scales,
+        k_biases,
+        v_pool_q,
+        v_scales,
+        v_biases,
+        page_table,
+        seq_lens,
+        sinks,
+        head_dim=head_dim,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        bits=bits,
+        group_size=group_size,
+        op_name="paged_decode_attn_quant",
+    )
+    return _metal.paged_decode_attn_quant(
+        q_c,
+        k_pool_q,
+        k_scales,
+        k_biases,
+        v_pool_q,
+        v_scales,
+        v_biases,
+        page_table_c,
+        seq_lens_c,
+        sinks_f32,
+        head_dim,
+        num_qo_heads,
+        num_kv_heads,
+        float(scale),
+        bits,
+        group_size,
+    )
+
+
+def paged_decode_attn_quant_write_kv(
+    q: mx.array,
+    k_new: mx.array,
+    v_new: mx.array,
+    k_pool_q: mx.array,
+    k_scales: mx.array,
+    k_biases: mx.array,
+    v_pool_q: mx.array,
+    v_scales: mx.array,
+    v_biases: mx.array,
+    page_table: mx.array,
+    seq_lens: mx.array,
+    write_slots: mx.array,
+    *,
+    head_dim: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    scale: float,
+    bits: int,
+    group_size: int = 64,
+    sinks: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Quantize/scatter current-step K/V into the pool and compute paged decode attention.
+
+    Returns:
+        ``(attn_out, k_pool_q_new, k_scales_new, k_biases_new,
+           v_pool_q_new, v_scales_new, v_biases_new)``.
+    """
+    q_c, page_table_c, seq_lens_c, sinks_f32 = _validate_paged_decode_quant_common(
+        q,
+        k_pool_q,
+        k_scales,
+        k_biases,
+        v_pool_q,
+        v_scales,
+        v_biases,
+        page_table,
+        seq_lens,
+        sinks,
+        head_dim=head_dim,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        bits=bits,
+        group_size=group_size,
+        op_name="paged_decode_attn_quant_write_kv",
+    )
+    k_new_c, v_new_c, write_slots_c = _validate_write_kv_inputs(
+        q_c,
+        k_new,
+        v_new,
+        write_slots,
+        head_dim=head_dim,
+        num_kv_heads=num_kv_heads,
+        op_name="paged_decode_attn_quant_write_kv",
+    )
+
+    return _metal.paged_decode_attn_quant_write_kv(
+        q_c,
+        k_new_c,
+        v_new_c,
+        k_pool_q,
+        k_scales,
+        k_biases,
+        v_pool_q,
+        v_scales,
+        v_biases,
+        page_table_c,
+        seq_lens_c,
+        write_slots_c,
+        sinks_f32,
+        head_dim,
+        num_qo_heads,
+        num_kv_heads,
+        float(scale),
+        bits,
+        group_size,
     )

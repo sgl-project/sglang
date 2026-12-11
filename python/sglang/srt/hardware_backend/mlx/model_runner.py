@@ -795,12 +795,11 @@ class MlxModelRunner:
         """Build model-level set of optional registered AOT kernels."""
         if self._cache_layout.num_attention_layers == 0:
             return MlxAOTKernelSet()
-        if self._kv_quant_bits is not None:
-            logger.info(
-                "Quantized KV cache active (%s); gating off float-only AOT kernels.",
-                self._kv_cache_dtype,
-            )
-            return MlxAOTKernelSet()
+        from sglang.srt.hardware_backend.mlx.aot import (
+            MlxAOTPagedDecodeKernel,
+            MlxAOTRoPEKernel,
+        )
+
         layer_idx = self._cache_layout.first_attention_layer_index
         sample_attn = getattr(
             self._cache_layout.layers[layer_idx],
@@ -812,8 +811,31 @@ class MlxModelRunner:
             n_kv_heads=int(n_kv_heads),
             head_dim=int(head_dim),
         )
+
+        def _drop_selected(kernel_name: str) -> None:
+            kernel_set.selected_kernel_names = tuple(
+                name for name in kernel_set.selected_kernel_names if name != kernel_name
+            )
+
+        if self._kv_quant_bits is not None:
+            # rope_pool_fused supports float pools only; always gate it off for quantized KV.
+            if kernel_set.rope.enabled:
+                kernel_set.rope = MlxAOTRoPEKernel()
+                _drop_selected("metal_rope_pool_fused")
+            if kernel_set.paged_decode_attn.enabled and not (
+                kernel_set.paged_decode_attn.supports_quantized
+                and self._kv_quant_bits in (4, 8)
+                and self._kv_quant_group_size == 64
+            ):
+                logger.info(
+                    "Quantized KV cache active (%s), but quantized Metal paged "
+                    "decode kernels are unavailable; gating off paged decode AOT.",
+                    self._kv_cache_dtype,
+                )
+                kernel_set.paged_decode_attn = MlxAOTPagedDecodeKernel()
+                _drop_selected("metal_paged_decode_attn")
+
         if kernel_set.paged_decode_attn.enabled:
-            from sglang.srt.hardware_backend.mlx.aot import MlxAOTPagedDecodeKernel
             from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
                 get_num_heads,
             )
@@ -827,11 +849,7 @@ class MlxModelRunner:
                         "disabling AOT Metal paged decode attention."
                     )
                     kernel_set.paged_decode_attn = MlxAOTPagedDecodeKernel()
-                    kernel_set.selected_kernel_names = tuple(
-                        name
-                        for name in kernel_set.selected_kernel_names
-                        if name != "metal_paged_decode_attn"
-                    )
+                    _drop_selected("metal_paged_decode_attn")
                     break
         return kernel_set
 
@@ -928,7 +946,7 @@ class MlxModelRunner:
         if getattr(self, "disable_radix_cache", True):
             return False
         pool = getattr(self, "_attention_kv_pool", None)
-        if pool is None or getattr(pool, "is_quantized", False):
+        if pool is None:
             return False
         layout = getattr(self, "_cache_layout", None)
         if (
@@ -938,7 +956,15 @@ class MlxModelRunner:
         ):
             return False
         aot_kernels = getattr(self, "_aot_kernels", None)
-        return aot_kernels is not None and bool(aot_kernels.paged_decode_attn.enabled)
+        if aot_kernels is None or not bool(aot_kernels.paged_decode_attn.enabled):
+            return False
+        if getattr(pool, "is_quantized", False):
+            return (
+                bool(aot_kernels.paged_decode_attn.supports_quantized)
+                and getattr(pool, "quant_bits", None) in (4, 8)
+                and getattr(pool, "quant_group_size", 64) == 64
+            )
+        return True
 
     def _pending_pool_buffers(self) -> tuple[mx.array, ...]:
         """Return shared pool buffer arrays for lazy-graph evaluation."""

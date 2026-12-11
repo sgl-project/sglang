@@ -265,7 +265,13 @@ class TestPoolDirectPrefillAndLazyEval(CustomTestCase):
 
         saved_pool.quant_bits = 8
         self.assertTrue(saved_pool.is_quantized)
+        if runner._aot_kernels.paged_decode_attn.supports_quantized:
+            self.assertTrue(runner._can_use_paged_decode_pool_direct())
+        else:
+            self.assertFalse(runner._can_use_paged_decode_pool_direct())
+        saved_pool.quant_group_size = 32
         self.assertFalse(runner._can_use_paged_decode_pool_direct())
+        saved_pool.quant_group_size = 64
         saved_pool.quant_bits = None
 
         saved_layout = runner._cache_layout

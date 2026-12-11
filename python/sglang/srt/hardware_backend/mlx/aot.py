@@ -46,6 +46,20 @@ def _load_metal_paged_decode_attn():
     return metal.paged_decode_attn, metal.paged_decode_attn_write_kv
 
 
+def _load_metal_paged_decode_attn_quant():
+    metal = _load_metal_module("SGLANG_MLX_USE_PAGED_DECODE_ATTN")
+    native = getattr(metal, "_metal", None)
+    if (
+        getattr(native, "paged_decode_attn_quant", None) is None
+        or getattr(native, "paged_decode_attn_quant_write_kv", None) is None
+    ):
+        return None, None
+    return (
+        getattr(metal, "paged_decode_attn_quant", None),
+        getattr(metal, "paged_decode_attn_quant_write_kv", None),
+    )
+
+
 @dataclass
 class MlxAOTRoPEKernel:
     base: float = 0.0
@@ -66,6 +80,8 @@ class MlxAOTPagedDecodeKernel:
     num_kv_heads: int = 0
     paged_decode_attn: Optional[Any] = None
     paged_decode_attn_write_kv: Optional[Any] = None
+    paged_decode_attn_quant: Optional[Any] = None
+    paged_decode_attn_quant_write_kv: Optional[Any] = None
 
     @property
     def enabled(self) -> bool:
@@ -76,6 +92,14 @@ class MlxAOTPagedDecodeKernel:
             and self.num_qo_heads % self.num_kv_heads == 0
             and self.paged_decode_attn is not None
             and self.paged_decode_attn_write_kv is not None
+        )
+
+    @property
+    def supports_quantized(self) -> bool:
+        return (
+            self.enabled
+            and self.paged_decode_attn_quant is not None
+            and self.paged_decode_attn_quant_write_kv is not None
         )
 
 
@@ -246,11 +270,21 @@ def _build_paged_decode_attn_kernel(
         )
         return MlxAOTPagedDecodeKernel()
 
+    try:
+        paged_decode_attn_quant_fn, paged_decode_attn_quant_write_kv_fn = (
+            _load_metal_paged_decode_attn_quant()
+        )
+    except Exception:  # noqa: BLE001
+        paged_decode_attn_quant_fn = None
+        paged_decode_attn_quant_write_kv_fn = None
+
     logger.info(
-        "AOT Metal paged decode attention ENABLED: head_dim=%d, n_heads=%d, n_kv=%d",
+        "AOT Metal paged decode attention ENABLED: head_dim=%d, n_heads=%d, n_kv=%d, quant=%s",
         head_dim,
         num_qo_heads,
         num_kv_heads,
+        paged_decode_attn_quant_fn is not None
+        and paged_decode_attn_quant_write_kv_fn is not None,
     )
     return MlxAOTPagedDecodeKernel(
         head_dim=head_dim,
@@ -258,6 +292,8 @@ def _build_paged_decode_attn_kernel(
         num_kv_heads=num_kv_heads,
         paged_decode_attn=paged_decode_attn_fn,
         paged_decode_attn_write_kv=paged_decode_attn_write_kv_fn,
+        paged_decode_attn_quant=paged_decode_attn_quant_fn,
+        paged_decode_attn_quant_write_kv=paged_decode_attn_quant_write_kv_fn,
     )
 
 
@@ -316,13 +352,20 @@ class MlxAOTKernelContext:
         req_owned_lens: dict[str, int] | None = None,
     ) -> MlxAOTKernelContext:
         """Build optional AOT context for one batched decode step."""
-        rope_enabled = aot_kernels.rope.enabled
-        paged_enabled = aot_kernels.paged_decode_attn.enabled
-        if (
-            (not rope_enabled and not paged_enabled)
-            or kv_pool is None
-            or getattr(kv_pool, "is_quantized", False)
-        ):
+        if kv_pool is None:
+            return cls()
+        is_quant_pool = bool(getattr(kv_pool, "is_quantized", False))
+        # rope_pool_fused supports float pools only; gate it off for quantized KV.
+        rope_enabled = aot_kernels.rope.enabled and not is_quant_pool
+        if is_quant_pool:
+            paged_enabled = (
+                aot_kernels.paged_decode_attn.supports_quantized
+                and getattr(kv_pool, "quant_bits", None) in (4, 8)
+                and getattr(kv_pool, "quant_group_size", 64) == 64
+            )
+        else:
+            paged_enabled = aot_kernels.paged_decode_attn.enabled
+        if not rope_enabled and not paged_enabled:
             return cls()
 
         new_token_slots: Optional[mx.array] = None

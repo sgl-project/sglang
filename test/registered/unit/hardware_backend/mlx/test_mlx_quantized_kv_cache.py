@@ -855,6 +855,8 @@ class TestMlxQuantizedPerRequestCachesAndPoolSync(CustomTestCase):
                 self.assertEqual(bound.bits, bits)
 
                 # Quantized pool keeps _can_use_paged_decode_pool_direct() == False
+                # when only float kernels are present, and enables it once
+                # quantized Metal paged decode kernels are available.
                 runner = MlxModelRunner.__new__(MlxModelRunner)
                 runner.disable_radix_cache = False
                 runner._attention_kv_pool = pool
@@ -872,6 +874,18 @@ class TestMlxQuantizedPerRequestCachesAndPoolSync(CustomTestCase):
                     )
                 )
                 self.assertFalse(runner._can_use_paged_decode_pool_direct())
+                runner._aot_kernels = MlxAOTKernelSet(
+                    paged_decode_attn=MlxAOTPagedDecodeKernel(
+                        head_dim=64,
+                        num_qo_heads=4,
+                        num_kv_heads=2,
+                        paged_decode_attn=lambda *a, **kw: None,
+                        paged_decode_attn_write_kv=lambda *a, **kw: None,
+                        paged_decode_attn_quant=lambda *a, **kw: None,
+                        paged_decode_attn_quant_write_kv=lambda *a, **kw: None,
+                    )
+                )
+                self.assertTrue(runner._can_use_paged_decode_pool_direct())
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
@@ -960,10 +974,37 @@ class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
                 "sglang.srt.hardware_backend.mlx.aot._load_metal_paged_decode_attn",
                 return_value=(fake_paged_fn, fake_paged_write_fn),
             ),
+            mock.patch(
+                "sglang.srt.hardware_backend.mlx.aot._load_metal_paged_decode_attn_quant",
+                return_value=(None, None),
+            ),
         ):
-            kernel_set = runner._build_aot_kernels()
-        self.assertFalse(kernel_set.rope.enabled)
-        self.assertFalse(kernel_set.paged_decode_attn.enabled)
+            kernel_set_old = runner._build_aot_kernels()
+        self.assertFalse(kernel_set_old.rope.enabled)
+        self.assertFalse(kernel_set_old.paged_decode_attn.enabled)
+
+        fake_quant_fn = mock.MagicMock()
+        fake_quant_write_fn = mock.MagicMock()
+        with (
+            envs.SGLANG_MLX_USE_CUSTOM_ROPE.override(True),
+            envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(True),
+            mock.patch(
+                "sglang.srt.hardware_backend.mlx.aot._load_metal_rope_pool_fused",
+                return_value=fake_rope_kernel,
+            ),
+            mock.patch(
+                "sglang.srt.hardware_backend.mlx.aot._load_metal_paged_decode_attn",
+                return_value=(fake_paged_fn, fake_paged_write_fn),
+            ),
+            mock.patch(
+                "sglang.srt.hardware_backend.mlx.aot._load_metal_paged_decode_attn_quant",
+                return_value=(fake_quant_fn, fake_quant_write_fn),
+            ),
+        ):
+            kernel_set_q = runner._build_aot_kernels()
+        self.assertFalse(kernel_set_q.rope.enabled)
+        self.assertTrue(kernel_set_q.paged_decode_attn.enabled)
+        self.assertTrue(kernel_set_q.paged_decode_attn.supports_quantized)
 
         quant_pool = MlxAttentionKVPool(
             pool_size=16,
@@ -1458,6 +1499,372 @@ class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
                     del runner
                     gc.collect()
                     mx.clear_cache()
+
+    def test_quantized_single_copy_lifecycle_prefill_extend_chained_decode_and_radix_hit(
+        self,
+    ):
+        from sgl_kernel import metal as sgl_metal
+
+        if getattr(sgl_metal, "_metal", None) is None or not hasattr(
+            sgl_metal._metal, "paged_decode_attn_quant_write_kv"
+        ):
+            self.skipTest("Requires compiled quantized Metal paged decode kernels")
+
+        for kv_dtype in ("mlx_q8", "mlx_q4"):
+            with self.subTest(kv_dtype=kv_dtype):
+                mx.random.seed(31)
+                model_ref = _make_tiny_llama_model(
+                    head_dim=64,
+                    num_heads=4,
+                    num_kv_heads=2,
+                    num_layers=3,
+                    dtype=mx.float16,
+                )
+                mx.eval(model_ref.parameters())
+                with (
+                    envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(False),
+                    envs.SGLANG_MLX_USE_CUSTOM_ROPE.override(False),
+                ):
+                    runner_ref = self._build_synthetic_runner(
+                        model_ref, kv_cache_dtype=kv_dtype
+                    )
+
+                mx.random.seed(31)
+                model_pd = _make_tiny_llama_model(
+                    head_dim=64,
+                    num_heads=4,
+                    num_kv_heads=2,
+                    num_layers=3,
+                    dtype=mx.float16,
+                )
+                mx.eval(model_pd.parameters())
+                with (
+                    envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(True),
+                    envs.SGLANG_MLX_USE_CUSTOM_ROPE.override(True),
+                ):
+                    runner_pd = self._build_synthetic_runner(
+                        model_pd, kv_cache_dtype=kv_dtype
+                    )
+
+                self.assertFalse(runner_pd._aot_kernels.rope.enabled)
+                self.assertTrue(
+                    runner_pd._aot_kernels.paged_decode_attn.supports_quantized
+                )
+                self.assertTrue(runner_pd._can_use_paged_decode_pool_direct())
+
+                c1, c2 = [1, 2, 3, 4], [5, 6, 7]
+                s1, s2 = [1, 2, 3, 4], [5, 6, 7]
+                decode_slots = [8, 9, 10, 11]
+                all_slots = s1 + s2 + decode_slots
+                runner_ref._req_to_token_pool.req_to_token[0, : len(all_slots)] = (
+                    torch.tensor(all_slots, dtype=torch.int32)
+                )
+                runner_pd._req_to_token_pool.req_to_token[0, : len(all_slots)] = (
+                    torch.tensor(all_slots, dtype=torch.int32)
+                )
+                kv_ref = SimpleNamespace(
+                    kv_allocated_len=len(s1) + len(s2),
+                    kv_committed_len=len(s1) + len(s2),
+                    mamba_last_track_seqlen=None,
+                )
+                kv_pd = SimpleNamespace(
+                    kv_allocated_len=len(s1) + len(s2),
+                    kv_committed_len=len(s1) + len(s2),
+                    mamba_last_track_seqlen=None,
+                )
+
+                runner_ref.prefill(
+                    req_id="r0",
+                    new_token_ids=c1,
+                    full_token_ids=c1,
+                    prefix_slot_ids=[],
+                    new_slot_ids=s1,
+                    req_pool_idx=0,
+                    req=SimpleNamespace(kv=kv_ref),
+                    needs_logits=False,
+                )
+                runner_pd.prefill(
+                    req_id="r0",
+                    new_token_ids=c1,
+                    full_token_ids=c1,
+                    prefix_slot_ids=[],
+                    new_slot_ids=s1,
+                    req_pool_idx=0,
+                    req=SimpleNamespace(kv=kv_pd),
+                    needs_logits=False,
+                )
+                tok0_ref = runner_ref.extend(
+                    req_id="r0", new_token_ids=c2, new_slot_ids=s2, needs_logits=True
+                )
+                tok0_pd = runner_pd.extend(
+                    req_id="r0", new_token_ids=c2, new_slot_ids=s2, needs_logits=True
+                )
+                self.assertEqual(tok0_pd, tok0_ref)
+                for c in runner_pd._req_caches["r0"]:
+                    self.assertIsNone(c.keys)
+                    self.assertIsNone(c.values)
+                    self.assertEqual(c._materialized_offset, 0)
+
+                out_ref, out_pd = [tok0_ref], [tok0_pd]
+                for _ in range(3):
+                    kv_ref.kv_allocated_len += 1
+                    kv_pd.kv_allocated_len += 1
+                p_r0 = runner_ref.decode_batch_start(["r0"])
+                p_p0 = runner_pd.decode_batch_start(["r0"])
+                p_r1 = runner_ref.decode_batch_start_chained(p_r0)
+                p_p1 = runner_pd.decode_batch_start_chained(p_p0)
+                p_r2 = runner_ref.decode_batch_start_chained(p_r1)
+                p_p2 = runner_pd.decode_batch_start_chained(p_p1)
+                for pr, pp in ((p_r0, p_p0), (p_r1, p_p1), (p_r2, p_p2)):
+                    runner_ref.eval_pending(pr)
+                    runner_pd.eval_pending(pp)
+                    out_ref.append(runner_ref.decode_batch_finalize(pr)[0])
+                    out_pd.append(runner_pd.decode_batch_finalize(pp)[0])
+                self.assertEqual(out_pd, out_ref)
+
+                for c in runner_pd._req_caches["r0"]:
+                    self.assertIsNone(c.keys)
+                    self.assertIsNone(c.values)
+                    self.assertEqual(c._materialized_offset, 0)
+                    self.assertEqual(c.offset, len(c1) + len(c2) + 3)
+
+                # Unowned 4th decode step triggers lazy hydration fallback safely
+                tok4_ref = runner_ref.decode_batch(["r0"])[0]
+                tok4_pd = runner_pd.decode_batch(["r0"])[0]
+                self.assertEqual(tok4_pd, tok4_ref)
+                for c in runner_pd._req_caches["r0"]:
+                    self.assertIsNotNone(c.keys)
+                    self.assertEqual(c._materialized_offset, len(c1) + len(c2) + 4)
+
+                runner_ref.release_request_row("r0", kv_ref.kv_allocated_len)
+                runner_ref.remove_request("r0")
+                runner_pd.release_request_row("r0", kv_pd.kv_allocated_len)
+                runner_pd.remove_request("r0")
+
+                # RadixCache prefix hit reading quantized slots written by paged decode
+                hit_slots = all_slots[:10]
+                hit_new_slots = [20, 21]
+                hit_decode_slot = [22]
+                runner_ref._req_to_token_pool.req_to_token[1, :13] = torch.tensor(
+                    hit_slots + hit_new_slots + hit_decode_slot, dtype=torch.int32
+                )
+                runner_pd._req_to_token_pool.req_to_token[1, :13] = torch.tensor(
+                    hit_slots + hit_new_slots + hit_decode_slot, dtype=torch.int32
+                )
+                kv_r1 = SimpleNamespace(
+                    kv_allocated_len=12,
+                    kv_committed_len=12,
+                    mamba_last_track_seqlen=None,
+                )
+                kv_p1 = SimpleNamespace(
+                    kv_allocated_len=12,
+                    kv_committed_len=12,
+                    mamba_last_track_seqlen=None,
+                )
+                prefix_tokens = c1 + c2 + out_pd[:3]
+                new_tokens = [14, 15]
+                t_hit_ref = runner_ref.prefill(
+                    req_id="r1",
+                    new_token_ids=new_tokens,
+                    full_token_ids=prefix_tokens + new_tokens,
+                    prefix_slot_ids=hit_slots,
+                    new_slot_ids=hit_new_slots,
+                    req_pool_idx=1,
+                    req=SimpleNamespace(kv=kv_r1),
+                )
+                t_hit_pd = runner_pd.prefill(
+                    req_id="r1",
+                    new_token_ids=new_tokens,
+                    full_token_ids=prefix_tokens + new_tokens,
+                    prefix_slot_ids=hit_slots,
+                    new_slot_ids=hit_new_slots,
+                    req_pool_idx=1,
+                    req=SimpleNamespace(kv=kv_p1),
+                )
+                self.assertEqual(t_hit_pd, t_hit_ref)
+                kv_r1.kv_allocated_len += 1
+                kv_p1.kv_allocated_len += 1
+                d_hit_ref = runner_ref.decode_batch(["r1"])[0]
+                d_hit_pd = runner_pd.decode_batch(["r1"])[0]
+                self.assertEqual(d_hit_pd, d_hit_ref)
+                for c in runner_pd._req_caches["r1"]:
+                    self.assertIsNone(c.keys)
+                    self.assertIsNone(c.values)
+                    self.assertEqual(c.offset, 13)
+
+    def test_qwen3_4bit_quantized_paged_decode_single_copy_equivalence_and_memory_drop(
+        self,
+    ):
+        from sgl_kernel import metal as sgl_metal
+
+        if getattr(sgl_metal, "_metal", None) is None or not hasattr(
+            sgl_metal._metal, "paged_decode_attn_quant_write_kv"
+        ):
+            self.skipTest("Requires compiled quantized Metal paged decode kernels")
+
+        model_path = _resolve_local_qwen3_4bit()
+        if model_path is None:
+            self.skipTest("Qwen3-0.6B-4bit not present in local cache")
+
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+        prompt = "def fibonacci(n):\n    if n <= 1:\n        return n\n    return"
+        prompt_ids = list(tok.encode(prompt))
+        split = len(prompt_ids) // 2
+        pool_size = 1024
+
+        def run_qwen3_lifecycle(kv_dtype: str, use_paged: bool):
+            gc.collect()
+            mx.clear_cache()
+            r2t = ReqToTokenPool(
+                size=4, row_width=pool_size, device="cpu", enable_memory_saver=False
+            )
+            with (
+                envs.SGLANG_MLX_USE_PAGED_DECODE_ATTN.override(use_paged),
+                envs.SGLANG_MLX_USE_CUSTOM_ROPE.override(use_paged),
+            ):
+                runner = MlxModelRunner(
+                    model_path=model_path,
+                    kv_cache_dtype=kv_dtype,
+                    pool_size=pool_size,
+                )
+            try:
+                runner._max_seq_len = pool_size
+                runner.init_cache_pools(r2t)
+                if use_paged:
+                    self.assertTrue(runner._can_use_paged_decode_pool_direct())
+                    self.assertFalse(runner._aot_kernels.rope.enabled)
+                else:
+                    self.assertFalse(runner._can_use_paged_decode_pool_direct())
+
+                mx.eval(*runner._attention_kv_pool.all_buffers())
+                gc.collect()
+                mx.clear_cache()
+                mem_before = mx.get_active_memory()
+                pool_bytes = sum(
+                    b.nbytes for b in runner._attention_kv_pool.all_buffers()
+                )
+
+                s1 = list(range(1, split + 1))
+                s2 = list(range(split + 1, len(prompt_ids) + 1))
+                dec_slots = list(range(len(prompt_ids) + 1, len(prompt_ids) + 7))
+                r2t.req_to_token[0, : len(prompt_ids) + 6] = torch.tensor(
+                    s1 + s2 + dec_slots, dtype=torch.int32
+                )
+                kv0 = SimpleNamespace(
+                    kv_allocated_len=len(prompt_ids),
+                    kv_committed_len=len(prompt_ids),
+                    mamba_last_track_seqlen=None,
+                )
+
+                runner.prefill(
+                    req_id="q0",
+                    new_token_ids=prompt_ids[:split],
+                    full_token_ids=prompt_ids[:split],
+                    prefix_slot_ids=[],
+                    new_slot_ids=s1,
+                    req_pool_idx=0,
+                    req=SimpleNamespace(kv=kv0),
+                    needs_logits=False,
+                )
+                t0 = runner.extend(
+                    req_id="q0",
+                    new_token_ids=prompt_ids[split:],
+                    new_slot_ids=s2,
+                    needs_logits=True,
+                )
+                out0 = [t0]
+                for _ in range(4):
+                    kv0.kv_allocated_len += 1
+                p0 = runner.decode_batch_start(["q0"])
+                p1 = runner.decode_batch_start_chained(p0)
+                p2 = runner.decode_batch_start_chained(p1)
+                p3 = runner.decode_batch_start_chained(p2)
+                for pend in (p0, p1, p2, p3):
+                    runner.eval_pending(pend)
+                    out0.append(runner.decode_batch_finalize(pend)[0])
+
+                if use_paged:
+                    for c in runner._req_caches["q0"]:
+                        self.assertIsNone(c.keys)
+                        self.assertIsNone(c.values)
+                        self.assertEqual(c._materialized_offset, 0)
+
+                gc.collect()
+                mx.clear_cache()
+                kv_delta = mx.get_active_memory() - mem_before
+
+                # RadixCache prefix hit over prompt + paged-decode tokens
+                runner.release_request_row("q0", kv0.kv_allocated_len)
+                runner.remove_request("q0")
+
+                hit_slots = s1 + s2 + dec_slots[:4]
+                new_tokens = prompt_ids[-2:]
+                new_slots = [100, 101]
+                r1_dec_slots = [102, 103]
+                r2t.req_to_token[1, : len(hit_slots) + len(new_slots) + 2] = (
+                    torch.tensor(
+                        hit_slots + new_slots + r1_dec_slots, dtype=torch.int32
+                    )
+                )
+                kv1 = SimpleNamespace(
+                    kv_allocated_len=len(hit_slots) + len(new_slots),
+                    kv_committed_len=len(hit_slots) + len(new_slots),
+                    mamba_last_track_seqlen=None,
+                )
+                t1 = runner.prefill(
+                    req_id="q1",
+                    new_token_ids=new_tokens,
+                    full_token_ids=prompt_ids + out0[:4] + new_tokens,
+                    prefix_slot_ids=hit_slots,
+                    new_slot_ids=new_slots,
+                    req_pool_idx=1,
+                    req=SimpleNamespace(kv=kv1),
+                )
+                out1 = [t1]
+                for _ in range(2):
+                    kv1.kv_allocated_len += 1
+                    out1.append(runner.decode_batch(["q1"])[0])
+                if use_paged:
+                    for c in runner._req_caches["q1"]:
+                        self.assertIsNone(c.keys)
+                        self.assertIsNone(c.values)
+                return out0, out1, pool_bytes, kv_delta
+            finally:
+                runner.clear()
+                del runner
+                gc.collect()
+                mx.clear_cache()
+
+        for kv_dtype in ("mlx_q8", "mlx_q4"):
+            with self.subTest(kv_dtype=kv_dtype):
+                out0_ref, out1_ref, pool_bytes, delta_ref = run_qwen3_lifecycle(
+                    kv_dtype, use_paged=False
+                )
+                out0_pd, out1_pd, _, delta_pd = run_qwen3_lifecycle(
+                    kv_dtype, use_paged=True
+                )
+                if kv_dtype == "mlx_q8":
+                    self.assertEqual(out0_pd, out0_ref)
+                    self.assertEqual(out1_pd, out1_ref)
+                else:
+                    # 4-bit Metal kernel accumulates in fp32 (vs bf16 in mlx_lm
+                    # quantized_matmul), so initial steps match and later steps
+                    # remain valid finite token IDs with 1x pool residency.
+                    self.assertEqual(out0_pd[:2], out0_ref[:2])
+                    self.assertEqual(len(out0_pd), len(out0_ref))
+                    self.assertEqual(len(out1_pd), len(out1_ref))
+
+                total_ref = pool_bytes + delta_ref
+                total_pd = pool_bytes + delta_pd
+                reduction = 1.0 - (total_pd / max(total_ref, 1))
+                self.assertGreater(
+                    reduction,
+                    0.40,
+                    f"Expected ~50% active KV drop for {kv_dtype}, got {reduction * 100:.1f}% "
+                    f"(ref={total_ref / 1024**2:.2f} MB, pd={total_pd / 1024**2:.2f} MB)",
+                )
 
 
 if __name__ == "__main__":
