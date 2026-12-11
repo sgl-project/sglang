@@ -66,6 +66,8 @@ class FlashAttentionForwardBase:
         has_aux_tensors: bool = False,
         q_subtile_factor: int | None = None,
         is_split_kv: bool = False,
+        split_kv_n_blocks: int = 0,
+        split_kv_target_ctas: int = 0,
     ):
         """Initializes the configuration for a flash attention kernel.
 
@@ -112,6 +114,8 @@ class FlashAttentionForwardBase:
         self.num_stages = num_stages
         self.q_subtile_factor = q_subtile_factor
         self.is_split_kv = is_split_kv
+        self.split_kv_n_blocks = split_kv_n_blocks
+        self.split_kv_target_ctas = split_kv_target_ctas
         self.Q_in_regs = Q_in_regs
         self.score_mod = score_mod
         self.mask_mod = mask_mod
