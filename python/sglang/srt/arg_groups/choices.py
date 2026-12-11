@@ -81,6 +81,8 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "int8",
     "nvfp4",
     "fp4_mx_block16",
+    "mlx_q8",
+    "mlx_q4",
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 

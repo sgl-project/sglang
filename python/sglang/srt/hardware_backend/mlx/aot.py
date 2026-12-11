@@ -318,7 +318,11 @@ class MlxAOTKernelContext:
         """Build optional AOT context for one batched decode step."""
         rope_enabled = aot_kernels.rope.enabled
         paged_enabled = aot_kernels.paged_decode_attn.enabled
-        if (not rope_enabled and not paged_enabled) or kv_pool is None:
+        if (
+            (not rope_enabled and not paged_enabled)
+            or kv_pool is None
+            or getattr(kv_pool, "is_quantized", False)
+        ):
             return cls()
 
         new_token_slots: Optional[mx.array] = None

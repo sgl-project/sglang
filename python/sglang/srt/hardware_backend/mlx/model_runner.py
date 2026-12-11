@@ -151,6 +151,10 @@ _MLX_QUANTIZATION_PRESETS: dict[str, tuple[int, int]] = {
     "mlx_q4": (4, 64),
     "mlx_q8": (8, 64),
 }
+_MLX_KV_QUANTIZATION_PRESETS: dict[str, tuple[int, int]] = {
+    "mlx_q8": (8, 64),
+    "mlx_q4": (4, 64),
+}
 _MLX_KV_FLOAT_DTYPES = {mx.float16, mx.bfloat16, mx.float32}
 
 
@@ -164,6 +168,9 @@ class MlxModelRunner:
     _enable_sampling = False
     _sanitize_nan = False
     _deterministic_seeding = False
+    _kv_cache_dtype = "auto"
+    _kv_quant_bits: int | None = None
+    _kv_quant_group_size: int = 64
 
     def __init__(
         self,
@@ -173,6 +180,7 @@ class MlxModelRunner:
         pool_size: int | None = None,
         mem_fraction_static: float = 0.8,
         quantization: str | None = None,
+        kv_cache_dtype: str = "auto",
         revision: str | None = None,
         enable_sampling: bool = False,
         sampling_rng_seed: int = 0,
@@ -204,6 +212,19 @@ class MlxModelRunner:
         # mlx_lm.load() detects the config and instantiates QuantizedLinear
         # modules directly.
         self._quantization: str | None = quantization
+        self._kv_cache_dtype: str = kv_cache_dtype or "auto"
+        if self._kv_cache_dtype == "auto":
+            self._kv_quant_bits = None
+            self._kv_quant_group_size = 64
+        elif self._kv_cache_dtype in _MLX_KV_QUANTIZATION_PRESETS:
+            self._kv_quant_bits, self._kv_quant_group_size = (
+                _MLX_KV_QUANTIZATION_PRESETS[self._kv_cache_dtype]
+            )
+        else:
+            raise ValueError(
+                f"Unsupported MLX kv_cache_dtype: {self._kv_cache_dtype!r}. "
+                f"Expected 'auto' or one of {sorted(_MLX_KV_QUANTIZATION_PRESETS)}."
+            )
 
         # Optionally cap the buffer cache (recycled GPU buffers). MLX never
         # returns freed buffers to the OS, so without a cap the process
@@ -238,6 +259,8 @@ class MlxModelRunner:
         )
         if self._cache_layout.num_attention_layers == 0:
             raise RuntimeError("MLX model has no supported attention layers")
+        if self._kv_quant_bits is not None:
+            self._validate_quantized_kv_model_caps()
         if self._cache_layout.has_auxiliary_state and not hasattr(
             self.model, "make_cache"
         ):
@@ -302,9 +325,17 @@ class MlxModelRunner:
         for layer_idx in self._cache_layout.attention_layer_indices:
             window = self._cache_layout.window_size(layer_idx)
             cache[layer_idx] = (
-                WindowedAttentionKVCache(window)
+                WindowedAttentionKVCache(
+                    window,
+                    quant_bits=self._kv_quant_bits,
+                    quant_group_size=self._kv_quant_group_size,
+                )
                 if window is not None
-                else ContiguousAttentionKVCache(max_seq_len=self._max_seq_len)
+                else ContiguousAttentionKVCache(
+                    max_seq_len=self._max_seq_len,
+                    quant_bits=self._kv_quant_bits,
+                    quant_group_size=self._kv_quant_group_size,
+                )
             )
         return cache
 
@@ -318,8 +349,10 @@ class MlxModelRunner:
         return self._new_native_cache()
 
     def _release_cache(self, cache: list[Any]) -> None:
-        """Return a cache list to the pool for reuse."""
+        """Reset and return a cache list to the pool for reuse."""
         if not self._cache_layout.has_auxiliary_state:
+            for c in cache:
+                c.reset()
             self._cache_pool.append(cache)
 
     def _first_attention_cache(self, cache: list[Any]) -> Any:
@@ -607,6 +640,25 @@ class MlxModelRunner:
             return attn._inner
         return attn
 
+    def _validate_quantized_kv_model_caps(self) -> None:
+        _, head_dim, _ = self._get_attn_config()
+        if head_dim % self._kv_quant_group_size != 0:
+            raise ValueError(
+                f"--kv-cache-dtype {self._kv_cache_dtype} requires head_dim "
+                f"divisible by {self._kv_quant_group_size}; got head_dim={head_dim}."
+            )
+        for layer_idx in self._cache_layout.attention_layer_indices:
+            attn = self._attention_module_for_layer(layer_idx)
+            if (
+                getattr(attn, "sinks", None) is not None
+                or getattr(attn, "attention_sink_bias", None) is not None
+                or bool(getattr(attn, "has_sinks", False))
+            ):
+                raise ValueError(
+                    f"--kv-cache-dtype {self._kv_cache_dtype} does not support "
+                    f"models with attention sinks (layer {layer_idx})."
+                )
+
     def _attention_kv_config_for_layer(
         self, layer_idx: int
     ) -> tuple[int, int, mx.Dtype]:
@@ -694,7 +746,16 @@ class MlxModelRunner:
             max(mlx_usable - mlx_used, 0),
             int(sys_available * self._mem_fraction_static),
         )
-        bytes_per_slot = 2 * num_layers * n_kv_heads * head_dim * dtype.size
+        bytes_per_slot = (
+            MlxAttentionKVPool.bytes_per_layer_slot(
+                n_kv_heads,
+                head_dim,
+                dtype,
+                quant_bits=self._kv_quant_bits,
+                quant_group_size=self._kv_quant_group_size,
+            )
+            * num_layers
+        )
         pool_size = max(kv_budget // bytes_per_slot, 256)
         logger.info(
             f"Auto-sized attention KV pool: "
@@ -713,6 +774,12 @@ class MlxModelRunner:
     def _build_aot_kernels(self) -> MlxAOTKernelSet:
         """Build model-level set of optional registered AOT kernels."""
         if self._cache_layout.num_attention_layers == 0:
+            return MlxAOTKernelSet()
+        if self._kv_quant_bits is not None:
+            logger.info(
+                "Quantized KV cache active (%s); gating off float-only AOT kernels.",
+                self._kv_cache_dtype,
+            )
             return MlxAOTKernelSet()
         layer_idx = self._cache_layout.first_attention_layer_index
         sample_attn = getattr(
@@ -777,6 +844,8 @@ class MlxModelRunner:
             n_kv_heads=n_kv_heads,
             head_dim=head_dim,
             dtype=dtype,
+            quant_bits=self._kv_quant_bits,
+            quant_group_size=self._kv_quant_group_size,
         )
         logger.info(
             f"Attention KV pool initialized: pool_size={self._pool_size} "
@@ -855,19 +924,43 @@ class MlxModelRunner:
         end = cache_start + len(slot_ids)
         slot_ids_mx = mx.array(slot_ids, dtype=mx.int32)
         # TODO: Standardize ContiguousAttentionKVCache size to avoid transpose
-        # Transpose cache (1, n_kv_heads, S, head_dim) to pool (S, n_kv_heads, head_dim)
-        k_all = mx.stack(
-            [
-                cache[layer_idx].keys[0, :, cache_start:end, :].transpose(1, 0, 2)
-                for layer_idx in full_layer_indices
-            ]
-        )
-        v_all = mx.stack(
-            [
-                cache[layer_idx].values[0, :, cache_start:end, :].transpose(1, 0, 2)
-                for layer_idx in full_layer_indices
-            ]
-        )
+        # Transpose cache (1, n_kv_heads, S, width) to pool (S, n_kv_heads, width)
+        if self._attention_kv_pool.is_quantized:
+            k_all = tuple(
+                mx.stack(
+                    [
+                        cache[layer_idx]
+                        .keys[idx][0, :, cache_start:end, :]
+                        .transpose(1, 0, 2)
+                        for layer_idx in full_layer_indices
+                    ]
+                )
+                for idx in range(3)
+            )
+            v_all = tuple(
+                mx.stack(
+                    [
+                        cache[layer_idx]
+                        .values[idx][0, :, cache_start:end, :]
+                        .transpose(1, 0, 2)
+                        for layer_idx in full_layer_indices
+                    ]
+                )
+                for idx in range(3)
+            )
+        else:
+            k_all = mx.stack(
+                [
+                    cache[layer_idx].keys[0, :, cache_start:end, :].transpose(1, 0, 2)
+                    for layer_idx in full_layer_indices
+                ]
+            )
+            v_all = mx.stack(
+                [
+                    cache[layer_idx].values[0, :, cache_start:end, :].transpose(1, 0, 2)
+                    for layer_idx in full_layer_indices
+                ]
+            )
         self._attention_kv_pool.set_kv_all_layers(slot_ids_mx, k_all, v_all)
 
     def _sync_decode_kv_to_pool(self, req_id: str, end: int | None = None) -> None:

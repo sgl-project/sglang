@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models.base import quantized_scaled_dot_product_attention
 
 from sglang.srt.hardware_backend.mlx.aot import (
     MlxAOTKernelContext,
@@ -183,6 +184,18 @@ def clear_context() -> None:
     _thread_local.batched_ctx = None
 
 
+def _pad_quant_kv_tuple(
+    kv_tuple: tuple[mx.array, mx.array, mx.array], n_kv_heads: int, pad: int
+) -> tuple[mx.array, mx.array, mx.array]:
+    return tuple(
+        mx.concatenate(
+            [arr, mx.zeros((1, n_kv_heads, pad, arr.shape[3]), dtype=arr.dtype)],
+            axis=2,
+        )
+        for arr in kv_tuple
+    )
+
+
 class MLXAttentionWrapper(nn.Module):
     """Wraps an mlx-lm Attention for batched decode (BS>1).
 
@@ -291,9 +304,16 @@ class MLXAttentionWrapper(nn.Module):
         offsets = ctx.offsets
         cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
         window = self._window_size
+        layer_caches = ctx.attention_layer_caches[cache_idx]
+        is_quantized = bool(layer_caches) and hasattr(layer_caches[0], "bits")
 
         rope_scattered_pool = False
-        if ctx.aot.rope is not None and window is None:
+        if (
+            ctx.aot.rope is not None
+            and window is None
+            and not is_quantized
+            and not getattr(ctx.aot.rope.kv_pool, "is_quantized", False)
+        ):
             # AOT path: real .metallib RoPE + fused scatter into this layer's
             # pool buffer.
             queries, keys = self._rope_custom_aot(
@@ -307,16 +327,18 @@ class MLXAttentionWrapper(nn.Module):
             rope_scattered_pool = ctx.aot.rope.new_token_slots is not None
         else:
             # Fallback: MLX's built-in mx.fast.rope. Used when the AOT kernel
-            # isn't built, the model uses an unsupported RoPE variant, or the
-            # layer is sliding-window (windowed KV never enters the pool).
+            # isn't built, the model uses an unsupported RoPE variant, KV is
+            # quantized (float-only pool scatter), or the layer is sliding-window
+            # (windowed KV never enters the pool).
             queries = inner.rope(queries, offset=offsets)
             keys = inner.rope(keys, offset=offsets)
 
-        layer_caches = ctx.attention_layer_caches[cache_idx]
         paged_ctx = ctx.aot.paged_decode
         if (
             paged_ctx is not None
             and window is None
+            and not is_quantized
+            and not getattr(paged_ctx.kv_pool, "is_quantized", False)
             and head_dim == paged_ctx.kernel.head_dim
             and n_heads == paged_ctx.kernel.num_qo_heads
             and n_kv_heads == paged_ctx.kernel.num_kv_heads
@@ -382,6 +404,49 @@ class MLXAttentionWrapper(nn.Module):
         # padded width differs from the unwindowed one.  Both are memoised on
         # the context and shared by every layer of their kind.
         pad_sizes, attn_mask = ctx.decode_padding(window)
+
+        if is_quantized:
+            if self._sinks is not None:
+                raise ValueError("Quantized SDPA does not support attention sinks.")
+            bits = layer_caches[0].bits
+            group_size = layer_caches[0].group_size
+            all_k = []
+            all_v = []
+            for i in range(B):
+                if getattr(layer_caches[i], "bits", None) != bits or (
+                    getattr(layer_caches[i], "group_size", None) != group_size
+                ):
+                    raise ValueError(
+                        "Batched decode requires uniform KV quantization parameters across requests."
+                    )
+                layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
+                k_all, v_all = layer_caches[i].get_kv(window)
+                pad = pad_sizes[i]
+                if pad > 0:
+                    k_all = _pad_quant_kv_tuple(k_all, n_kv_heads, pad)
+                    v_all = _pad_quant_kv_tuple(v_all, n_kv_heads, pad)
+                all_k.append(k_all)
+                all_v.append(v_all)
+
+            keys_b = tuple(
+                mx.concatenate([k[idx] for k in all_k], axis=0) for idx in range(3)
+            )
+            values_b = tuple(
+                mx.concatenate([v[idx] for v in all_v], axis=0) for idx in range(3)
+            )
+            output = quantized_scaled_dot_product_attention(
+                queries,
+                keys_b,
+                values_b,
+                scale=self._scale,
+                mask=attn_mask,
+                group_size=group_size,
+                bits=bits,
+            )
+            output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
+            if gate is not None:
+                output = output * mx.sigmoid(gate)
+            return inner.o_proj(output)
 
         # TODO: replace per-request loop with native batched/ragged
         # attention once mx.fast.scaled_dot_product_attention supports

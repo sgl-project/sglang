@@ -292,7 +292,10 @@ class Model(msgspec.Struct):
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
                 "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
                 '"int8" stores the DSA MLA KV as a packed INT8 record and is '
-                "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
+                "supported for DSA models on Ascend A2 NPUs only. "
+                '"mlx_q8" and "mlx_q4" select group-size-64 8-bit / 4-bit '
+                "affine-quantized KV caches on the Apple Silicon MLX backend. "
+                "Out-of-tree "
                 "platform plugins can register further values for KV cache formats "
                 "that only their KV pool implements; in-tree platforms reject them."
             ),
