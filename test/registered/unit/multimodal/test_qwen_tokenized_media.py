@@ -870,8 +870,11 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 media_features["pixel_values_videos"].untyped_storage().data_ptr(),
             )
 
-    @patch("sglang.srt.multimodal.qwen_vl_media_processing.is_cpu", return_value=True)
-    def test_video_url_options_of_other_models_do_not_reach_hf(self, _is_cpu):
+    @patch(
+        "sglang.srt.multimodal.qwen_vl_media_processing.is_pin_memory_available",
+        return_value=False,
+    )
+    def test_video_url_options_of_other_models_do_not_reach_hf(self, _pin_available):
         video_data = []
         process_content_for_template_format(
             {
@@ -988,8 +991,11 @@ class TestQwenTokenizedMedia(CustomTestCase):
             rebuilt["feature_attention_mask"], media["feature_attention_mask"]
         )
 
-    @patch("sglang.srt.multimodal.qwen_vl_media_processing.is_cpu", return_value=True)
-    def test_omni_seconds_per_grid_follow_the_item_fps(self, _is_cpu):
+    @patch(
+        "sglang.srt.multimodal.qwen_vl_media_processing.is_pin_memory_available",
+        return_value=False,
+    )
+    def test_omni_seconds_per_grid_follow_the_item_fps(self, _pin_available):
         """A video_url fps sets both the frames sampled and the M-RoPE seconds per grid.
 
         Two 4 s videos at 8 fps (32 frames), temporal_patch_size 2:
@@ -1012,8 +1018,13 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
         self.assertEqual(output["video_second_per_grid"].tolist(), [0.5, 2.0])
 
-    @patch("sglang.srt.multimodal.qwen_vl_media_processing.is_cpu", return_value=True)
-    def test_omni_videos_with_equal_frames_but_different_fps_hash_apart(self, _is_cpu):
+    @patch(
+        "sglang.srt.multimodal.qwen_vl_media_processing.is_pin_memory_available",
+        return_value=False,
+    )
+    def test_omni_videos_with_equal_frames_but_different_fps_hash_apart(
+        self, _pin_available
+    ):
         """Equal frames at different seconds per grid must not share a KV cache key.
 
         Their M-RoPE positions differ, temporal_patch_size 2:

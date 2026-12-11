@@ -8,6 +8,7 @@ models raised ``AttributeError``.
 
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -17,6 +18,11 @@ from transformers import Gemma4Processor, Gemma4VideoProcessor
 from sglang.srt.multimodal.processors import ernie45_vl
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.gemma4 import Gemma4SGLangProcessor
+from sglang.srt.multimodal.qwen_vl_media_processing import (
+    _get_processor_video_config,
+    preprocess_video_sync,
+)
+from sglang.srt.utils import device, video_decoder
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -53,7 +59,46 @@ def _frames(num_frames: int, height: int, width: int) -> np.ndarray:
     return rng.integers(0, 256, (num_frames, height, width, 3), dtype=np.uint8)
 
 
+class _InMemoryCodec:
+    def __init__(self, frames):
+        self.frames = frames
+        self.metadata = SimpleNamespace(
+            average_fps=4.0, height=frames.shape[1], width=frames.shape[2]
+        )
+
+    def __len__(self):
+        return len(self.frames)
+
+    def get_frames_at(self, indices):
+        return SimpleNamespace(data=self.frames[indices])
+
+
 class TestVideoDecoderWrapperCallers(CustomTestCase):
+    def test_short_qwen_video_reaches_hf_with_original_frames(self):
+        """Requesting four frames must not reject or pre-resize a three-frame clip."""
+        source = torch.from_numpy(_frames(3, 34, 46))
+        reader = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
+        reader._decoder = _InMemoryCodec(source)
+        reader._num_decode_threads = 1
+        config = {"nframes": 4, "resize": False, "do_normalize": False}
+
+        with (
+            patch.object(video_decoder, "_BACKEND", "torchcodec"),
+            patch.object(device, "is_confidential_compute", return_value=True),
+            patch.object(
+                torch.Tensor,
+                "pin_memory",
+                side_effect=AssertionError("host pinning is unavailable"),
+            ),
+        ):
+            frames, metadata = preprocess_video_sync(reader, video_config=config)
+
+        torch.testing.assert_close(frames, source.permute(0, 3, 1, 2))
+        self.assertEqual(metadata["frames_indices"].tolist(), [0, 1, 2])
+        self.assertEqual(
+            _get_processor_video_config(config, [metadata]), {"do_normalize": False}
+        )
+
     def test_ernie45_vl_preprocess_video(self):
         video = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
 
