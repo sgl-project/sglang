@@ -77,10 +77,7 @@ class TestFusedMoeBf16SwapAb(CustomTestCase):
                 dtype=dtype, m=m, n=n, k=k, mul_wt=mul_wt, use_bias=use_bias
             ):
                 a = torch.randn((m, k), device="cuda", dtype=dtype) * 0.25
-                b = (
-                    torch.randn((num_experts, n, k), device="cuda", dtype=dtype)
-                    * 0.25
-                )
+                b = torch.randn((num_experts, n, k), device="cuda", dtype=dtype) * 0.25
                 bias = (
                     torch.randn((num_experts, n), device="cuda", dtype=dtype) * 0.1
                     if use_bias
@@ -193,10 +190,7 @@ class TestFusedMoeBf16SwapAb(CustomTestCase):
                 dtype=dtype, block_m=block_m, block_n=block_n, block_k=block_k
             ):
                 a = torch.randn((m, k), device="cuda", dtype=dtype) * 0.25
-                b = (
-                    torch.randn((num_experts, n, k), device="cuda", dtype=dtype)
-                    * 0.25
-                )
+                b = torch.randn((num_experts, n, k), device="cuda", dtype=dtype) * 0.25
                 topk_ids = torch.randint(
                     0, num_experts, (m, top_k), device="cuda", dtype=torch.int32
                 )
