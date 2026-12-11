@@ -285,14 +285,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             self.hf_config.vision_config, "tokens_per_second", None
         )
 
-        # Also match the legacy sglang <image> sentinel used by /generate,
-        # so the artifact fast path can normalize it before build_input_ids.
+        # "<image>" is the /generate image marker;
+        # it counts only when the template's placeholders do not match the images.
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<|vision_start|><|image_pad|><|vision_end|>",
             image_token_id=hf_config.image_token_id,
             image_token_regex=re.compile(
-                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>|<image>"
+                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
             ),
+            image_token_alias_regex=re.compile(r"<image>"),
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
@@ -989,6 +990,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return input_text
         native = self.mm_tokens.image_token
         normalized, count = self.mm_tokens.image_token_regex.subn(native, input_text)
+        alias = self.mm_tokens.image_token_alias_regex
+        if count != expected_image_count and alias is not None:
+            # As in load_mm_data, the alias counts only if real placeholders mismatch.
+            normalized, alias_count = alias.subn(native, normalized)
+            count += alias_count
         if count != expected_image_count:
             logger.debug(
                 "Qwen-VL fast path skipped: %d image placeholder(s) in prompt "
