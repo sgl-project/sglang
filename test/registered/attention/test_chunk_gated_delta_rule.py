@@ -3,11 +3,11 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.fla import chunk as chunk_mod
 from sglang.kernels.ops.attention.fla import chunk_o, kda
 from sglang.kernels.ops.attention.fla.chunk import (
     CHUNK_SIZE,
     chunk_gated_delta_rule,
-    chunk_gated_delta_rule_fwd,
     chunk_gated_delta_rule_fwd_h,
 )
 from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -713,41 +713,26 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             torch.cuda.synchronize()
             return torch.cuda.max_memory_allocated() - before, out
 
-        chunk_gated_delta_rule_fwd(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            scale,
-            s0.clone(),
-            idx,
-            cu_seqlens=cu,
-            release_intermediates=False,
-        )
+        orig_gdn_fwd_h = chunk_mod.chunk_gated_delta_rule_fwd_h
         chunk_gated_delta_rule(q, k, v, g, beta, scale, s0.clone(), idx, cu_seqlens=cu)
 
         s_ref, s_opt = s0.clone(), s0.clone()
-        peak_ref, (_, o_ref, _, _, _, _) = measure_peak(
-            lambda: chunk_gated_delta_rule_fwd(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                scale,
-                s_ref,
-                idx,
-                cu_seqlens=cu,
-                release_intermediates=False,
+        with patch.object(
+            chunk_mod,
+            "chunk_gated_delta_rule_fwd_h",
+            lambda *a, **kw: orig_gdn_fwd_h(*a, **{**kw, "inplace_v_new": False}),
+        ):
+            peak_ref, (o_ref, _, _) = measure_peak(
+                lambda: chunk_gated_delta_rule(
+                    q, k, v, g, beta, scale, s_ref, idx, cu_seqlens=cu
+                )
             )
-        )
         peak_opt, (o_opt, _, _) = measure_peak(
             lambda: chunk_gated_delta_rule(
                 q, k, v, g, beta, scale, s_opt, idx, cu_seqlens=cu
             )
         )
-        self.assertTrue(torch.equal(o_opt, o_ref.to(dtype)))
+        self.assertTrue(torch.equal(o_opt, o_ref))
         self.assertTrue(torch.equal(s_opt, s_ref))
         self.assertLess(peak_opt, peak_ref)
 
