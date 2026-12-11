@@ -237,8 +237,13 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
+            gathered = logits_output.gather_vocab_shard()
+            if gathered.dtype != torch.float32:
+                # Promote native 16-bit verify logits to FP32 before in-place
+                # penalty, bias, grammar, or NaN-sanitize stages.
+                gathered = gathered.float()
             logits, sampling_info = self._run_stages(
-                logits_output.gather_vocab_shard(),
+                gathered,
                 grammar_mask=grammar_mask,
                 uncommitted_output_ids=uncommitted_output_ids,
             )

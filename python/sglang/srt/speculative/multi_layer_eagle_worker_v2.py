@@ -719,7 +719,11 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 )
                 draft_probs_list.append(probs)
             else:
-                probs = torch.softmax(output.logits_output.next_token_logits, dim=-1)
+                probs = torch.softmax(
+                    output.logits_output.next_token_logits,
+                    dim=-1,
+                    dtype=torch.float32,
+                )
                 topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
             topk_p_list.append(topk_p)
             topk_index_list.append(topk_index)
@@ -1019,7 +1023,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     )
                     ret_draft_probs_list.append(probs)
                 else:
-                    probs = torch.softmax(logits_sel, dim=-1)
+                    probs = torch.softmax(logits_sel, dim=-1, dtype=torch.float32)
                     ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
                 # Chain-style: use this step's output hidden_states as next step's input
                 if (

@@ -1582,7 +1582,6 @@ class ModelRunner:
                 expert_cache.loading_done()
         self.loader = loaded.loader
         self.model = loaded.model
-        current_platform.post_load_model(self.model)
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:

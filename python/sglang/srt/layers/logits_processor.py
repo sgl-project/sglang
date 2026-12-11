@@ -32,9 +32,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
-from sglang.kernels.ops.activation.softcap import (
-    softcap_to_float32_logits,
-)
+from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
@@ -79,6 +77,7 @@ from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
 from sglang.srt.managers.req_types import TokenIdRows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     get_exec,
@@ -425,6 +424,7 @@ class LogitsMetadata:
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
     next_token_logits_buffer: Optional[torch.Tensor] = None
 
+    return_logprob: bool = False
     extend_return_logprob: bool = False
     extend_return_top_logprob: bool = False
     extend_token_ids_logprob: bool = False
@@ -514,6 +514,7 @@ class LogitsMetadata:
             forward_mode=forward_mode,
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
+            return_logprob=forward_batch.return_logprob,
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
@@ -1469,6 +1470,7 @@ class LogitsProcessor(nn.Module):
             if self.do_tensor_parallel_all_gather_dp_attn
             else LoRABatchLayout.DP_LOCAL
         )
+        keep_native = self._keep_native_logits(logits_metadata)
         logits_buffer = (
             logits_metadata.next_token_logits_buffer
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
@@ -1488,13 +1490,26 @@ class LogitsProcessor(nn.Module):
         ):
             logits = self.verify_lm_head(hidden_states)
         if logits is None:
+            lm_head_out = logits_buffer
             if keeps_lm_head_dtype:
-                logits_buffer = self._borrow_logits_buffer_storage(
+                lm_head_out = self._borrow_logits_buffer_storage(
                     hidden_states=hidden_states, lm_head=lm_head, backing=logits_buffer
+                )
+            elif (
+                keep_native
+                and logits_buffer is not None
+                and embedding_bias is None
+                and hasattr(lm_head, "weight")
+                and lm_head.weight.shape[0] == self.vocab_size
+            ):
+                lm_head_out = self._borrow_native_logits_buffer(
+                    (hidden_states.shape[0], lm_head.weight.shape[0]),
+                    lm_head.weight.dtype,
+                    logits_buffer,
                 )
             with get_forward().scoped(lora_batch_layout=lora_batch_layout):
                 logits = self._compute_lm_head(
-                    hidden_states, lm_head, embedding_bias, out=logits_buffer
+                    hidden_states, lm_head, embedding_bias, out=lm_head_out
                 )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
         if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
@@ -1574,6 +1589,7 @@ class LogitsProcessor(nn.Module):
             logits_metadata,
             use_buffer=use_logits_buffer,
             softcap=self.final_logit_softcapping if fuse_cast_softcap else None,
+            keep_native=keep_native,
         )
 
         if self.final_logit_softcapping and not fuse_cast_softcap:
@@ -1809,6 +1825,22 @@ class LogitsProcessor(nn.Module):
                 )
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
+            elif (
+                mxfp8_logits := current_platform.maybe_project_mxfp8_lm_head(
+                    hidden_states,
+                    lm_head,
+                    is_draft=getattr(self, "_is_draft_lm_head", False),
+                )
+            ) is not None:
+                if (
+                    out is not None
+                    and out.dtype == mxfp8_logits.dtype
+                    and out.shape == mxfp8_logits.shape
+                ):
+                    out.copy_(mxfp8_logits)
+                    logits = out
+                else:
+                    logits = mxfp8_logits
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
                 if out is not None and out.dtype == lm_head.weight.dtype:
@@ -1949,18 +1981,69 @@ class LogitsProcessor(nn.Module):
             dp_scatter(logits, global_logits, logits_metadata)
         return logits
 
+    def _keep_native_logits(self, logits_metadata: LogitsMetadata) -> bool:
+        return (
+            current_platform.prefer_native_dtype_verify_logits()
+            and (
+                logits_metadata.forward_mode.is_target_verify()
+                or getattr(self, "_is_draft_lm_head", False)
+            )
+            and not self.final_logit_softcapping
+            and not self.use_fp32_lm_head
+            and not self.use_fp32_lm_head_output
+            and not logits_metadata.extend_return_logprob
+            and not logits_metadata.return_logprob
+        )
+
+    def _borrow_native_logits_buffer(
+        self,
+        shape: Tuple[int, int],
+        dtype: torch.dtype,
+        backing: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if (
+            backing is None
+            or not backing.is_contiguous()
+            or tuple(backing.shape) != tuple(shape)
+            or dtype not in (torch.bfloat16, torch.float16)
+            or backing.dtype not in (torch.float32, dtype)
+        ):
+            return None
+        flat = backing.view(dtype).reshape(-1)
+        numel = shape[0] * shape[1]
+        if flat.numel() < numel:
+            return None
+        return flat[:numel].view(shape)
+
     def _copy_logits_to_buffer(
         self,
         logits: torch.Tensor,
         logits_metadata: LogitsMetadata,
         use_buffer: bool = True,
         softcap: Optional[float] = None,
+        keep_native: bool = False,
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
             return logits
         if logits.shape[-1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]
+        if (
+            keep_native
+            and softcap is None
+            and logits.dtype in (torch.bfloat16, torch.float16)
+        ):
+            native_buf = self._borrow_native_logits_buffer(
+                tuple(logits.shape), logits.dtype, logits_buffer
+            )
+            if native_buf is not None:
+                if not (
+                    logits.data_ptr() == native_buf.data_ptr()
+                    and logits.is_contiguous()
+                ):
+                    native_buf.copy_(logits)
+                return native_buf
+            return logits
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(
                 logits.shape
