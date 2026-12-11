@@ -673,6 +673,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
+        # the projected rows (ROCm only, where the Muse Spark target is the ROCm model).
+        if (
+            is_muse_spark_architecture(
+                target_worker.model_runner.model_config.hf_config.architectures[0]
+            )
+            and self.draft_model.token_shards_context_fc
+        ):
+            target_worker.model_runner.model.set_dflash_context_projector(
+                self.draft_model.project_context_shard
+            )
+            self.draft_model.context_projected_by_target = True
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DFLASH prefill context projection runs before the target's "
+                    "sequence-parallel gather."
+                )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu

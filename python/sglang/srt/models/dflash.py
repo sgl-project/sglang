@@ -979,6 +979,9 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
+    # A sequence-parallel target may project its context token shards with this draft's fc
+    # (project_context_shard).
+    token_shards_context_fc = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1788,6 +1791,48 @@ class DFlash2DraftModel(DFlashDraftModel):
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )
+        # gfx950 (SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD): a sequence-parallel Muse Spark target projects each rank's
+        # token rows of its packed captures with this fc and gathers [N, hidden] rows instead of
+        # [N, captures x hidden] (project_context_shard). Only the whole, plain fc that project_target_hidden may
+        # split over the TP ranks by output features; a rank's GEMM may round a few elements differently from that
+        # split, accepted for the draft's context.
+        parallel = get_parallel()
+        self.token_shards_context_fc = (
+            _is_gfx95
+            and envs.SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD.get()
+            and self.shards_context_fc
+            and parallel.tp_size > 1
+            and not parallel.attn_dp_enabled
+            and not self.quantizable
+            and self.fc_tp_columns is None
+            and self.fc.in_features != self.fc.out_features
+        )
+        # Set by the DFlash worker once the target projects its sequence-parallel captures with
+        # project_context_shard.
+        self.context_projected_by_target = False
+
+    def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
+        """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
+        draft does not project them (the caller then gathers the captures)."""
+        weight = self.fc.weight
+        if not (
+            self.token_shards_context_fc
+            and shard.dim() == 2
+            and shard.dtype == weight.dtype
+            and shard.shape[1] == weight.shape[1]
+        ):
+            return None
+        return F.linear(shard, weight)
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        if (
+            self.context_projected_by_target
+            and target_hidden.dim() == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # Already projected by the target (project_context_shard).
+            return self.hidden_norm(target_hidden)
+        return super().project_target_hidden(target_hidden)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
