@@ -18,7 +18,6 @@ import torch
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
-    _storage_sharing,
 )
 from sglang.srt.mem_cache.storage.supernode.linker import (
     SupernodeLinker,
@@ -373,54 +372,6 @@ class TestMooncakeCoverageAndPackedNamespace(CustomTestCase):
         coverage = linker.lookup_coverage([], ["h1", "h2", "h3", "h4"])
         self.assertEqual(coverage.available_pages, [2, 3, 4])
         self.assertEqual(coverage.valid_end_pages, [3, 4])
-
-    def test_packed_mtp_key_suffix_isolates_from_non_draft(self):
-        non_draft_pools = {
-            PoolName.KV: SimpleNamespace(
-                tp_replicated=True, dcp_sharded=False, packed_draft_layers=0
-            ),
-            PoolName.MAMBA: SimpleNamespace(
-                tp_replicated=False, dcp_sharded=False, packed_draft_layers=0
-            ),
-        }
-        packed_pools = {
-            PoolName.KV: SimpleNamespace(
-                tp_replicated=True, dcp_sharded=False, packed_draft_layers=2
-            ),
-            PoolName.MAMBA: SimpleNamespace(
-                tp_replicated=False, dcp_sharded=False, packed_draft_layers=1
-            ),
-        }
-        non_draft_suffixes, _, _ = _storage_sharing(
-            non_draft_pools,
-            rank_replicated=False,
-            tp_rank=0,
-            tp_size=2,
-            attn_cp_rank=None,
-            pp_rank=0,
-            offload_owner=True,
-            dcp_size=1,
-            dcp_rank=0,
-        )
-        packed_suffixes, _, _ = _storage_sharing(
-            packed_pools,
-            rank_replicated=False,
-            tp_rank=0,
-            tp_size=2,
-            attn_cp_rank=None,
-            pp_rank=0,
-            offload_owner=True,
-            dcp_size=1,
-            dcp_rank=0,
-        )
-        self.assertEqual(non_draft_suffixes, {PoolName.KV: "tpshared_v1_pp0"})
-        self.assertEqual(
-            packed_suffixes,
-            {
-                PoolName.KV: "tpshared_v1_pp0_mtp2",
-                PoolName.MAMBA: "tp0_pp0_mtp1",
-            },
-        )
 
 
 if __name__ == "__main__":

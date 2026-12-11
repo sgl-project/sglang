@@ -96,12 +96,6 @@ def _storage_sharing(
 ):
     """Per-pool key suffixes and the pools this rank offloads. A pool replicated
     across attention TP is written by TP rank 0 (or the first DCP block) only."""
-    base_suffix = _storage_suffix(
-        rank_replicated=rank_replicated,
-        tp_rank=tp_rank,
-        attn_cp_rank=attn_cp_rank,
-        pp_rank=pp_rank,
-    )
     dcp_sharded = {name for name, pool in pools.items() if pool.dcp_sharded}
     tp_shared = {
         name
@@ -120,11 +114,6 @@ def _storage_sharing(
         )
         for name in tp_shared | dcp_sharded
     }
-    # Isolate packed MTP draft objects from non-draft keys sharing the same store.
-    for name, pool in pools.items():
-        if pool.packed_draft_layers > 0:
-            prefix = suffixes.get(name, base_suffix)
-            suffixes[name] = f"{prefix}_mtp{pool.packed_draft_layers}"
     offload_pools = {
         name
         for name in pools
