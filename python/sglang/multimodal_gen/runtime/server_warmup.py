@@ -170,8 +170,7 @@ async def maybe_apply_auto_residency(
         "Server warmup complete; adjusting component residency for the "
         "default workload (--performance-mode auto)."
     )
-    # Same fail-open contract as the warmup itself: implicit warmups must
-    # never abort startup, explicit --warmup-resolutions ones must succeed.
+    # An optional placement adjustment may fail before changing any weights.
     fail_open = server_args.warmup_resolutions is None
 
     async def rollback_and_rewarm(error: Exception) -> None:
@@ -190,9 +189,7 @@ async def maybe_apply_auto_residency(
         # Restore warm caches for the previous calibrated placement before
         # turning ready. Once placement was mutated, failure to revalidate the
         # restored state is unsafe to ignore.
-        await run_async_client_warmup(
-            server_args, forward, fail_open=False, rewarm=True
-        )
+        await run_async_client_warmup(server_args, forward, rewarm=True)
 
     try:
         response = await forward(AutoResidencyReq(action="apply"))
@@ -213,9 +210,7 @@ async def maybe_apply_auto_residency(
         raise RuntimeError(f"auto residency rollback failed: {response.error}")
     if response.error is not None:
         if status == PLACEMENT_STATUS_ROLLED_BACK:
-            await run_async_client_warmup(
-                server_args, forward, fail_open=False, rewarm=True
-            )
+            await run_async_client_warmup(server_args, forward, rewarm=True)
         logger.warning(
             "Auto residency adjustment not applied; continuing on the original "
             "strategy: %s",
@@ -241,7 +236,6 @@ async def maybe_apply_auto_residency(
         await run_async_client_warmup(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
             **validation_options,
         )
@@ -258,9 +252,7 @@ async def maybe_apply_auto_residency(
     if validation_status == PLACEMENT_STATUS_ROLLBACK_FAILED:
         raise RuntimeError(f"auto residency rollback failed: {validation.error}")
     if validation_status == PLACEMENT_STATUS_ROLLED_BACK:
-        await run_async_client_warmup(
-            server_args, forward, fail_open=False, rewarm=True
-        )
+        await run_async_client_warmup(server_args, forward, rewarm=True)
         return
     if validation.error is not None or validation_status != PLACEMENT_STATUS_VALIDATED:
         await rollback_and_rewarm(
@@ -381,6 +373,10 @@ def build_client_warmup_reqs(
     return warmup_reqs
 
 
+class AutoResidencyProbeOOM(RuntimeError):
+    """An eligible GPU worker ran out of memory during its warmup probe."""
+
+
 async def _warm_replica(
     server_args: ServerArgs,
     forward: Callable[..., Awaitable[OutputBatch]],
@@ -394,7 +390,7 @@ async def _warm_replica(
                 break
             # preserve the planner's failed target-shape measurement per replica
             if auto_residency_skip_reason(server_args) is None:
-                break
+                raise AutoResidencyProbeOOM(response.error)
             lighter = _degrade_after_oom(server_args, req)
             if lighter is None:
                 break
@@ -442,8 +438,15 @@ async def run_async_client_warmup(
             ),
             return_exceptions=True,
         )
+        # Only a worker's probe OOM is recoverable. Never hide a different
+        # replica's fatal error behind the first replica's OOM.
         for result in results:
-            if isinstance(result, BaseException):
+            if isinstance(result, BaseException) and not isinstance(
+                result, AutoResidencyProbeOOM
+            ):
+                raise result
+        for result in results:
+            if isinstance(result, AutoResidencyProbeOOM):
                 raise result
     except Exception:
         if check_backend is not None:

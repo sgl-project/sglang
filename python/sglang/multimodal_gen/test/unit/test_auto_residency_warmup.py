@@ -236,7 +236,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         rewarm.assert_awaited_once_with(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
         )
 
@@ -275,7 +274,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         rewarm.assert_awaited_once_with(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
             step_limit=1,
         )
@@ -395,6 +393,9 @@ class TestAutoResidencyWarmup(unittest.TestCase):
                 server_warmup, "build_client_warmup_reqs", return_value=[req]
             ),
             mock.patch.object(server_warmup, "_degrade_after_oom") as degrade,
+            self.assertRaisesRegex(
+                server_warmup.AutoResidencyProbeOOM, "CUDA out of memory"
+            ),
         ):
             asyncio.run(
                 server_warmup.run_async_client_warmup(
@@ -403,7 +404,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
                         pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2I),
                     ),
                     forward,
-                    fail_open=True,
                 )
             )
 
@@ -474,7 +474,6 @@ class TestAutoResidencyWarmup(unittest.TestCase):
         rewarm.assert_awaited_once_with(
             server_args,
             forward,
-            fail_open=False,
             rewarm=True,
         )
 

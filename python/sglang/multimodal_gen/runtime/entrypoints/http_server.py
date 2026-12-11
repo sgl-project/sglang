@@ -67,6 +67,7 @@ from sglang.multimodal_gen.runtime.scheduler_client import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.server_warmup import (
+    AutoResidencyProbeOOM,
     maybe_apply_auto_residency,
     run_async_client_warmup,
     should_run_synthetic_server_warmup,
@@ -147,14 +148,23 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
 
         await _wait_until_http_live(server_args)
 
-        await run_async_client_warmup(
-            server_args,
-            async_scheduler_client.forward,
-            check_backend=check_backend,
-        )
-        # Freeze the auto residency decision before the server reports ready.
-        # Raises only when a rollback failed, which aborts startup below.
-        await maybe_apply_auto_residency(server_args, async_scheduler_client.forward)
+        forward = async_scheduler_client.forward
+        try:
+            await run_async_client_warmup(
+                server_args, forward, check_backend=check_backend
+            )
+        except AutoResidencyProbeOOM:
+            if server_args.warmup_resolutions is not None:
+                raise
+            logger.warning("Warmup hit an OOM; trying the calibrated residency plan")
+            await maybe_apply_auto_residency(server_args, forward)
+            # The planner can skip an adjustment, roll it back, or validate only
+            # one step. Readiness requires the complete original warmup to pass.
+            await run_async_client_warmup(
+                server_args, forward, rewarm=True, check_backend=check_backend
+            )
+        else:
+            await maybe_apply_auto_residency(server_args, forward)
         # A worker can exit after replying, before the periodic monitor runs.
         check_backend()
         logger.info("The server is fired up and ready to roll!")
