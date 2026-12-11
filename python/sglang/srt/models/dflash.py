@@ -1635,8 +1635,14 @@ class DFlashDraftModel(nn.Module):
         parallel = get_parallel()
         rows = weight.shape[0] // parallel.tp_size
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
+        staged = decode_gathers.staging_view(
+            target_hidden.shape[0], rows, target_hidden.dtype
+        )
         if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
+        elif staged is not None and target_hidden.dim() == 2:
+            # The slice lands where the column gather reads it (no staging copy).
+            y = torch.mm(target_hidden, shard.t(), out=staged)
         else:
             y = F.linear(target_hidden, shard)
         if (gathered := decode_gathers.gather_columns(y)) is not None:

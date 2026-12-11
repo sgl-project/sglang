@@ -40,19 +40,23 @@ def make_workspace(max_bytes: int) -> None:
     _ws = tlx_comm.make_workspace(-(-max_bytes // 2), group.device_group)
 
 
-def _stage(x: torch.Tensor) -> torch.Tensor | None:
-    """``x`` copied to the start of the workspace input (every rank picks the same view), or None when it does not fit
-    or its rows are not whole 16-byte vectors."""
-    nbytes = x.numel() * x.element_size()
-    if (
-        _ws is None
-        or x.dim() != 2
-        or x.shape[1] * x.element_size() % 16
-        or nbytes > 2 * _ws.max_numel
-    ):
+def staging_view(rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor | None:
+    """The workspace input view a ``[rows, cols]`` gather reads from (the same on every rank), for a producer to write
+    into directly; None when it does not fit or its rows are not whole 16-byte vectors."""
+    size = dtype.itemsize
+    if _ws is None or cols * size % 16 or rows * cols * size > 2 * _ws.max_numel:
         return None
-    staged = _ws.input(*x.shape, dtype=x.dtype)
-    staged.copy_(x)
+    return _ws.input(rows, cols, dtype=dtype)
+
+
+def _stage(x: torch.Tensor) -> torch.Tensor | None:
+    """``x`` at the start of the workspace input (copied there unless a producer already wrote it in place), or None
+    when the workspace does not take it."""
+    if x.dim() != 2:
+        return None
+    staged = staging_view(x.shape[0], x.shape[1], x.dtype)
+    if staged is not None and staged.data_ptr() != x.data_ptr():
+        staged.copy_(x)
     return staged
 
 
