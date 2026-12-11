@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -12,13 +13,23 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse.base import MiniMaxSparseBaseBackend
 from sglang.srt.layers.attention.minimax_sparse.metadata import _quant_q_fp8
 from sglang.srt.layers.attention.minimax_sparse_ops.msa import msa_available
+from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
+    Sm90Fp8PrefillWorkspace,
+    Sm90SparseAttnGate,
+    resolve_sm90_sparse_attn,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    get_schedule,
+    get_spec,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -129,6 +140,32 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         self.indexer_cp = make_indexer_cp(self, runner, self._sparse_cfg)
 
+        self._sm90_gate = self._resolve_sm90_sparse_attn(runner)
+        self._sm90_prefill_workspace = (
+            self._make_sm90_fp8_prefill_workspace() if self._sm90_gate.prefill else None
+        )
+        precompile_s = time.perf_counter()
+        precompiled = (
+            self._sm90_prefill_workspace.precompile(self.req_to_token)
+            if self._sm90_prefill_workspace is not None
+            else 0
+        )
+        precompile_s = time.perf_counter() - precompile_s
+        logger.info(
+            "[MiniMaxSparse] SM90 union-tile prefill: %s; fp8 prefill workspace %s",
+            "on"
+            if self._sm90_gate.prefill
+            else f"off ({self._sm90_gate.prefill_reason})",
+            (
+                f"{self._sm90_prefill_workspace.nbytes() / 2**20:.0f} MiB for "
+                f"{self._sm90_prefill_workspace.max_tokens} tokens x "
+                f"{self._sm90_prefill_workspace.max_context_tokens} context, "
+                f"{precompiled} kernel launches precompiled in {precompile_s:.1f} s"
+            )
+            if self._sm90_prefill_workspace is not None
+            else "none",
+        )
+
         logger.info(
             f"[MiniMaxSparse] Backend initialized "
             f"(score_type={self.score_type!r}, "
@@ -151,6 +188,53 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
     def _init_platform_extensions(self, spec) -> None:
         del spec
+
+    def _make_sm90_fp8_prefill_workspace(self) -> Sm90Fp8PrefillWorkspace:
+        # Extends above the chunk size (no chunking, mixed chunks) fall back per call.
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size
+        max_tokens = (
+            chunk if chunk is not None and chunk > 0 else schedule.max_prefill_tokens
+        )
+        return Sm90Fp8PrefillWorkspace(
+            max_tokens=max_tokens,
+            max_context_tokens=self.max_kv_len,
+            device=self.req_to_token.device,
+        )
+
+    def _resolve_sm90_sparse_attn(self, runner: ModelRunner) -> Sm90SparseAttnGate:
+        device_capability = get_platform().device_capability
+        if self.is_hip or tuple(device_capability) != (9, 0):
+            # Off-target platforms never read the config the SM90 contract checks.
+            return Sm90SparseAttnGate(prefill=False, prefill_reason="cuda_sm90")
+        attn_tp_size = get_parallel().attn_tp_size
+        total_idx_heads = self._sparse_cfg["sparse_num_index_heads"]
+        index_k_pool = self.kv_pool.index_k_pool
+        return resolve_sm90_sparse_attn(
+            enable_prefill=envs.SGLANG_OPT_USE_MINIMAX_SM90_SPARSE_PREFILL.get(),
+            is_hip=self.is_hip,
+            device_capability=device_capability,
+            model_dtype=runner.model_config.dtype,
+            kv_dtype=self.kv_pool.main_pool.dtype,
+            index_k_dtype=None if index_k_pool is None else index_k_pool.dtype,
+            fp8_attn_gemm=self.fp8_attn_gemm,
+            num_q_heads=runner.model_config.num_attention_heads // attn_tp_size,
+            num_kv_heads=self.kv_pool.main_pool.head_num,
+            num_idx_heads=total_idx_heads // min(attn_tp_size, total_idx_heads),
+            head_dim=runner.model_config.head_dim,
+            idx_head_dim=self.idx_head_dim,
+            block_size_q=self.block_size_q,
+            block_size_k=self.block_size_k,
+            page_size=self.page_size,
+            topk_blocks=self.topk_blocks,
+            init_blocks=self.init_blocks,
+            local_blocks=self.local_blocks,
+            score_type=self.score_type,
+            all_sparse_layers_disable_value=set(self.sparse_layer_ids)
+            <= self.disable_value_layer_ids,
+            hisparse=self.hisparse_coordinator is not None,
+            use_msa=self.use_msa,
+        )
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -414,6 +498,8 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             loc_mapping=self._loc_mapping,
             # A quantized O cannot take the DP padding rows appended below.
             out_quant=(out_quant if actual_num_tokens == original_num_tokens else ""),
+            sm90_union_prefill=self._sm90_gate.prefill,
+            sm90_prefill_workspace=self._sm90_prefill_workspace,
         )
         if want_topk:
             idx_o, o, reduced_topk_idx = result
