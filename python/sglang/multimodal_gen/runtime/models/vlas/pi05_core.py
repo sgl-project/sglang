@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.rotary_embedding import (
@@ -428,6 +429,12 @@ class PiGemmaAttention(nn.Module):
             hidden_states, position_embeddings
         )
 
+        if isinstance(past_key_values, VLARaggedPrefixCache):
+            attn_output = past_key_values.attend(
+                self.layer_idx, query_states, key_states, value_states, self.scaling
+            )
+            return linear_forward(self.o_proj, attn_output), None
+
         if past_key_values is not None:
             if (
                 self.sp_attn is not None
@@ -712,17 +719,18 @@ class PiGemmaModel(nn.Module):
         if use_cache and past_key_values is None:
             past_key_values = VLADensePrefixCache()
 
-        if cache_position is None:
-            past_seen_tokens = (
-                past_key_values.get_seq_length() if past_key_values is not None else 0
-            )
-            cache_position = torch.arange(
-                past_seen_tokens,
-                past_seen_tokens + inputs_embeds.shape[1],
-                device=inputs_embeds.device,
-            )
-
         if position_ids is None:
+            if cache_position is None:
+                past_seen_tokens = (
+                    past_key_values.get_seq_length()
+                    if past_key_values is not None
+                    else 0
+                )
+                cache_position = torch.arange(
+                    past_seen_tokens,
+                    past_seen_tokens + inputs_embeds.shape[1],
+                    device=inputs_embeds.device,
+                )
             position_ids = cache_position.unsqueeze(0)
 
         causal_mask = attention_mask
@@ -1463,9 +1471,10 @@ class Pi05CoreModel(nn.Module):
             outputs_embeds, _ = self.paligemma_with_expert.forward(
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=VLADensePrefixCache(
-                    past_key_values,
-                    read_only=True,
+                past_key_values=(
+                    past_key_values
+                    if isinstance(past_key_values, VLARaggedPrefixCache)
+                    else VLADensePrefixCache(past_key_values, read_only=True)
                 ),
                 inputs_embeds=[None, suffix_embs],
                 use_cache=False,
