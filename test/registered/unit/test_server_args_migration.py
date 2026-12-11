@@ -215,6 +215,24 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         args = parser_with(action=DeprecatedAction, dest="gone").parse_args(["--old"])
         self.assertIsNone(args.gone)
 
+    def test_kda_dwdp_size_aliases_dense_dwdp_size(self):
+        """--kda-dwdp-size stays accepted as a deprecated alias for --dense-dwdp-size."""
+        parsed_default = self.parser.parse_args(["--model", "dummy"])
+        self.assertIsNone(ServerArgs.from_cli_args(parsed_default).dense_dwdp_size)
+
+        parsed_new = self.parser.parse_args(
+            ["--model", "dummy", "--dense-dwdp-size", "8"]
+        )
+        self.assertEqual(ServerArgs.from_cli_args(parsed_new).dense_dwdp_size, 8)
+
+        with self.assertLogs() as logs:
+            parsed_old = self.parser.parse_args(
+                ["--model", "dummy", "--kda-dwdp-size", "8"]
+            )
+        self.assertIn("'--kda-dwdp-size' is deprecated", "\n".join(logs.output))
+        self.assertIn("--dense-dwdp-size", "\n".join(logs.output))
+        self.assertEqual(ServerArgs.from_cli_args(parsed_old).dense_dwdp_size, 8)
+
 
 if __name__ == "__main__":
     unittest.main()
