@@ -90,6 +90,36 @@ class TestProfileMerger(CustomTestCase):
         discovered = empty_merger._discover_trace_files()
         self.assertEqual(len(discovered), 0)
 
+    def test_merge_ignores_other_profile_ids_with_shared_prefix(self):
+        # Only merge the requested profile, including its ranks and stage suffixes.
+        expected_files = [
+            f"{self.profile_id}-TP-0.trace.json.gz",
+            f"{self.profile_id}-TP-1-DP-1-PP-1-EP-1-decode.trace.json.gz",
+        ]
+        other_files = [
+            f"{self.profile_id}0-TP-0.trace.json.gz",
+            f"{self.profile_id}-extra-TP-0.trace.json.gz",
+        ]
+        for filename in expected_files + other_files:
+            trace = {
+                "traceEvents": [
+                    {"ph": "X", "name": filename, "pid": 83, "ts": 1.0, "dur": 1.0}
+                ]
+            }
+            with gzip.open(os.path.join(self.temp_dir, filename), "wt") as f:
+                json.dump(trace, f)
+
+        merged_path = self.merger.merge_chrome_traces()
+        with gzip.open(merged_path, "rt") as f:
+            merged = json.load(f)
+
+        self.assertCountEqual(
+            [event["name"] for event in merged["traceEvents"]], expected_files
+        )
+        self.assertCountEqual(
+            self.merger.get_merge_summary()["source_files"], expected_files
+        )
+
     def test_merge_chrome_traces(self):
         # Create multiple trace files in random order
         trace_files = [
