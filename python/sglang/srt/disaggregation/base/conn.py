@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -224,6 +224,7 @@ class BaseKVSender(ABC):
         bootstrap_addr: str,
         bootstrap_room: int,
         req_has_disagg_prefill_dp_rank: bool = False,
+        external_trace_header: Optional[Dict[str, str]] = None,
     ): ...
 
     @abstractmethod

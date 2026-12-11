@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 import numpy.typing as npt
@@ -44,7 +44,10 @@ class FakeKVSender(BaseKVSender):
         bootstrap_addr: str,
         bootstrap_room: int,
         req_has_disagg_prefill_dp_rank: bool = False,
+        external_trace_header: Optional[Dict[str, str]] = None,
     ):
+        # fake transfers nothing
+        del external_trace_header
         self.kv_mgr = mgr
         self.bootstrap_room = bootstrap_room
         # Set by any chunk, not only the last one: nothing is transferred, so a

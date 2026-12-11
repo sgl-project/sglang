@@ -644,11 +644,19 @@ class PrefillBootstrapQueue:
         )
         kv_sender_class = get_kv_class(backend, KVClassType.SENDER)
 
+        # Propagate the request's root span so backend spans (mooncake) join
+        # the same trace instead of starting an unrelated one
+        external_trace_header = None
+        trace_ctx = getattr(req.time_stats, "trace_ctx", None)
+        if trace_ctx is not None and trace_ctx.tracing_enable:
+            external_trace_header = trace_ctx.get_trace_carrier()
+
         req.disagg_kv_sender = kv_sender_class(
             mgr=self.kv_manager,
             bootstrap_addr=f"{req.bootstrap_host}:{self.bootstrap_port}",
             bootstrap_room=req.bootstrap_room,
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
+            external_trace_header=external_trace_header,
         )
         req.pending_bootstrap = True
 

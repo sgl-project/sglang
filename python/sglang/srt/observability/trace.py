@@ -555,6 +555,19 @@ class TraceReqContext:
 
         return copied
 
+    def get_trace_carrier(self) -> Optional[Dict[str, str]]:
+        """Return a W3C traceparent carrier pointing at this request's root span
+        Other tracing modules create their own TraceReqContext for the same request,
+        but need make their root span a child of this request's root span,
+        so both appear under one trace instead of two unrelated traces.
+        """
+        if not self.tracing_enable or not self.root_span_context:
+            return None
+
+        carrier: Dict[str, str] = {}
+        propagate.inject(carrier, self.root_span_context)
+        return carrier or None
+
     def rebuild_thread_context(
         self, ts: Optional[int] = None, pid: Optional[int] = None
     ):

@@ -2784,6 +2784,7 @@ class CommonKVSender(BaseKVSender):
         bootstrap_addr: str,
         bootstrap_room: int,
         req_has_disagg_prefill_dp_rank: bool = False,
+        external_trace_header: Optional[Dict[str, str]] = None,
     ):
         self.kv_mgr = mgr
         self.bootstrap_room = bootstrap_room
@@ -2802,6 +2803,7 @@ class CommonKVSender(BaseKVSender):
                 bootstrap_room=self.bootstrap_room,
                 role="Sender",
                 module_name=self.kv_mgr.sender_trace_module,
+                external_trace_header=external_trace_header,
             )
             if not self.trace_ctx.tracing_enable:
                 self.trace_ctx = TraceNullContext()
