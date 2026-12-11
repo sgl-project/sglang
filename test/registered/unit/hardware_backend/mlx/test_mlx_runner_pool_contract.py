@@ -1,25 +1,4 @@
-"""Guard the MLX stub's ``ModelRunner`` overrides against drift.
-
-The base ``ModelRunner.alloc_memory_pool`` runs ``_init_pools`` which
-asserts ``is_draft_worker`` (model_runner_kv_cache_mixin.py:409); the
-MLX stub manages its own KV cache via ``MlxAttentionKVPool`` and must
-short-circuit that GPU-allocation path.  If the override is lost, every
-MLX startup crashes inside ``Scheduler.init_target_memory_pool``.
-
-Similarly, the base ``init_attention_backends`` constructs the torch
-attention backend named by ``server_args.attention_backend``; MLX never
-uses one, and some backends read real KV buffers in ``__init__``, which
-crashes on ``_DummyKVCache``.
-
-The graph runners enter the runner's model scope during warmup; the stub,
-which builds no Torch model, must support it.
-
-The base ``preloaded_weights_bytes`` property reads the Torch model loader.
-The MLX stub never creates one because its native runner owns model loading
-and KV sizing, so it must report zero for the Torch accounting hook.
-
-The checks are MLX-gated because importing the stub pulls in ``mlx.core``.
-"""
+"""MLX ``ModelRunner`` stubs preserve native KV, attention, model scope, and weight accounting."""
 
 from __future__ import annotations
 
@@ -77,7 +56,10 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         worker = object.__new__(TpModelWorker)
         worker._model_runner = runner
         worker.model_runner_list = [runner]
-        worker.model_config = SimpleNamespace(context_len=128)
+        worker.model_config = SimpleNamespace(
+            context_len=128,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        )
         worker.dllm_algorithm = None
         worker.random_seed = 0
         worker.device = "cpu"
