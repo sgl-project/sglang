@@ -10,3 +10,5 @@ Before modifying the following components, read the listed skill first.
 - **Multimodal preprocessing in `rust/sglang-processor`** (anything under `rust/sglang-processor/src/mm/`, its `mm_parity` fixtures, or a `dynamo-multimodal` bump) → [`processor-mm-parity`](../skills/processor-mm-parity/SKILL.md)
 - **Kernels** (adding, moving, renaming, or reviewing anything under `python/sglang/kernels/`, its `KernelSpec` registrations, or kernel tests and benchmarks) → [`kernel-organization`](../skills/kernel-organization/SKILL.md)
 - **Scripted runtime** (anything related to the scripted runtime) → [`scripted-runtime-notes`](../skills/scripted-runtime-notes/SKILL.md)
+
+- **Ascend NPU development** (NPU model adaptation, backend integration, operators, or inference features, including shared code changed for NPU support) → [`ascend-contribution`](../skills/ascend-contribution/SKILL.md); then follow its task-specific routing.
