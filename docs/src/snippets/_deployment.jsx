@@ -113,11 +113,10 @@
 //                      A recipe is keyed by page path + hw, match-dim and applied
 //                      overlay-dim ids (ratingKey), so renaming any of them
 //                      resets that recipe's ratings
-//   community          optional — true shows the "Community notes" area under
-//                      the command (reader tips, GitHub sign-in to post, every
-//                      note reviewed before it shows). Off by default and on
-//                      commandBuilder pages. Notes are keyed by page path and
-//                      tagged with the same ids as the ratings
+// Recipe broadcast: the panel dispatches a "sglang-deploy-recipe" window event
+// ({tags, command}: the selection as ratingKey tags and the shown command with
+// placeholders unfilled) and leaves the latest on window.__sglangDeployRecipe.
+// The Community notes section (_community.jsx) reads it.
 // Component props besides `config` / `benchmarks`:
 //   agenticLink        optional — heading id of the page's agentic long-context
 //                      section; adds a footer link to it under the Playground link
@@ -1687,296 +1686,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       .finally(() => setRatingBusy(false));
   };
 
-  // ==== Community notes (page-wide tips from readers) ====
-  // Notes live in the same external service as the ratings; posting needs a
-  // GitHub sign-in (a popup that postMessage()s a token back) and every note
-  // and every edit is reviewed before it shows. Off unless a page opts in with
-  // `config.community: true`; always off on builder pages. Notes are plain text:
-  // rendered as text nodes and <pre>, never as HTML.
-  const COMMUNITY_ENDPOINT = RATINGS_ENDPOINT;
-  const communityEnabled =
-    !!COMMUNITY_ENDPOINT && !commandBuilder && config.community === true;
-  const notesPage = communityEnabled && ratingPath ? ratingPath : null;
-  // The current selection as note tags: the same dims the recipe key uses.
-  const selectionTags = (() => {
-    if (!cell) return {};
-    const out = {};
-    for (const kv of ratingKey(sel).split("&")) {
-      const [k, v] = kv.split("=");
-      if (/^[A-Za-z0-9_]{1,40}$/.test(k) && /^[A-Za-z0-9_.+-]{1,60}$/.test(v || "")) out[k] = v;
-    }
-    return out;
-  })();
-  // A note is relevant to the current setup when every tag it carries matches
-  // the selection (an untagged note is relevant everywhere), so a note tagged
-  // only hw=gb300 shows under every GB300 combination.
-  // A tag on a dim the selection does not carry (an overlay row that is
-  // hidden now, or a dim the page dropped) does not match: the note was
-  // written for a setup the reader is not looking at. It still shows under
-  // "Whole page".
-  const noteMatches = (noteTags, selTags) =>
-    Object.entries(noteTags).every(([k, v]) => selTags[k] === v);
-  const TOKEN_KEY = "sglang-community-token";
-  const readToken = () => {
-    try { return window.localStorage.getItem(TOKEN_KEY); } catch { return null; }
-  };
-  const [notesToken, setNotesToken] = useState(null);
-  const [notesMe, setNotesMe] = useState(null);
-  const [notesState, setNotesState] = useState(null); // {page, notes}
-  const [notesOpen, setNotesOpen] = useState(false);
-  const [notesScope, setNotesScope] = useState("setup"); // setup | page
-  const [notesSort, setNotesSort] = useState("top"); // top | new
-  const [notesExpanded, setNotesExpanded] = useState({});
-  const [noteForm, setNoteForm] = useState(null); // {editing, title, body, tags, version, license, error, busy}
-  const [notesError, setNotesError] = useState("");
-  const authHeaders = (token) => (token ? { Authorization: `Bearer ${token}` } : {});
-  const signOut = () => {
-    try { window.localStorage.removeItem(TOKEN_KEY); } catch {}
-    setNotesToken(null);
-    setNotesMe(null);
-  };
-  useEffect(() => { if (communityEnabled) setNotesToken(readToken()); }, [communityEnabled]);
-  useEffect(() => {
-    if (!communityEnabled || !notesToken) return;
-    fetch(`${COMMUNITY_ENDPOINT}me`, { headers: authHeaders(notesToken) })
-      .then((r) => (r.status === 401 ? (signOut(), null) : r.ok ? r.json() : null))
-      .then((me) => { if (me) setNotesMe(me); })
-      .catch(() => {});
-  }, [communityEnabled, notesToken]);
-  const loadNotes = (page, token) => {
-    fetch(`${COMMUNITY_ENDPOINT}notes?page=${encodeURIComponent(page)}`, { headers: authHeaders(token) })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => { if (data) setNotesState({ page, notes: data.notes }); })
-      .catch(() => {}); // A down notes service must never break the page.
-  };
-  useEffect(() => { if (notesPage) loadNotes(notesPage, notesToken); }, [notesPage, notesToken]);
-  const notes = notesState && notesState.page === notesPage ? notesState.notes : null;
-  const signIn = () => {
-    const api = new URL(COMMUNITY_ENDPOINT);
-    const popup = window.open(
-      `${COMMUNITY_ENDPOINT}auth/github/start?origin=${encodeURIComponent(window.location.origin)}`,
-      "sglang-community-signin", "width=600,height=720");
-    const onMessage = (e) => {
-      if (e.origin !== api.origin || !e.data || e.data.type !== "sglang-community-auth") return;
-      window.removeEventListener("message", onMessage);
-      try { window.localStorage.setItem(TOKEN_KEY, e.data.token); } catch {}
-      setNotesToken(e.data.token);
-      setNotesMe({ ...e.data.user, canPost: true });
-    };
-    window.addEventListener("message", onMessage);
-    if (!popup) setNotesError("Allow pop-ups for this site to sign in with GitHub.");
-  };
-  const openNoteForm = (note) => {
-    setNotesError("");
-    setNoteForm(note
-      ? { editing: note.id, title: note.title, body: note.body, tags: { ...note.tags }, version: note.sglangVersion || "", license: false, error: "", busy: false }
-      : { editing: null, title: "", body: "", tags: { ...selectionTags }, version: "", license: false, error: "", busy: false });
-  };
-  const submitNote = () => {
-    if (!noteForm || noteForm.busy) return;
-    const f = noteForm;
-    if (!f.title.trim() || !f.body.trim()) return setNoteForm({ ...f, error: "Add a title and a note." });
-    if (f.body.includes("```") && !f.version.trim()) return setNoteForm({ ...f, error: "A note with a command needs the SGLang version you ran." });
-    if (!f.license) return setNoteForm({ ...f, error: "Accept the content license to submit." });
-    setNoteForm({ ...f, busy: true, error: "" });
-    const body = { title: f.title, body: f.body, tags: f.tags, sglangVersion: f.version.trim(), license: true };
-    fetch(f.editing ? `${COMMUNITY_ENDPOINT}notes/${f.editing}` : `${COMMUNITY_ENDPOINT}notes`, {
-      method: f.editing ? "PATCH" : "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders(notesToken) },
-      body: JSON.stringify(f.editing ? body : { ...body, page: notesPage }),
-    })
-      .then((r) => r.json().then((data) => ({ ok: r.ok, status: r.status, data })))
-      .then(({ ok, status, data }) => {
-        if (status === 401) signOut();
-        if (!ok) return setNoteForm({ ...f, busy: false, error: (data && data.error) || "Could not submit; try again." });
-        setNoteForm(null);
-        setNotesScope("page");
-        loadNotes(notesPage, notesToken);
-      })
-      .catch(() => setNoteForm({ ...f, busy: false, error: "Could not reach the notes service; try again." }));
-  };
-  const deleteNote = (id) => {
-    if (!window.confirm("Delete this note? This cannot be undone.")) return;
-    fetch(`${COMMUNITY_ENDPOINT}notes/${id}`, { method: "DELETE", headers: authHeaders(notesToken) })
-      .then(() => loadNotes(notesPage, notesToken))
-      .catch(() => {});
-  };
-  const voteNote = (note, vote) => {
-    const next = note.mine === vote ? "none" : vote;
-    fetch(RATINGS_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: `note:${note.id}`, vote: next, fp: "" }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!data) return;
-        setNotesState((prev) => prev && {
-          ...prev, notes: prev.notes.map((n) => (n.id === note.id ? { ...n, ...data } : n)),
-        });
-      })
-      .catch(() => {});
-  };
-  const notesForSetup = (notes || []).filter((n) => noteMatches(n.tags || {}, selectionTags));
-  const notesShown = (notesScope === "setup" ? notesForSetup : notes || [])
-    .slice()
-    .sort((a, b) => notesSort === "new"
-      ? String(b.createdAt).localeCompare(String(a.createdAt))
-      : (b.up - b.down) - (a.up - a.down) || String(b.createdAt).localeCompare(String(a.createdAt)));
-
-  // The community-notes area under the rating row. Plain helper, not a
-  // sub-component: Mintlify rebinds capitalized tags (see the header).
-  const renderCommunityNotes = () => {
-    if (!notesPage || !notes) return null;
-    const muted = isDark ? "#9ca3af" : "#6b7280";
-    const line = isDark ? "#374151" : "#e5e7eb";
-    const accent = isDark ? "#FDBA74" : "#C2410C";
-    const field = {
-      width: "100%", boxSizing: "border-box", padding: "6px 8px", fontSize: "13px",
-      border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
-      background: isDark ? "#111827" : "#fff", color: isDark ? "#e5e7eb" : "#111827",
-    };
-    const chip = {
-      display: "inline-block", fontSize: "11px", padding: "0 6px", marginRight: "4px",
-      border: `1px solid ${line}`, borderRadius: "8px", color: muted,
-    };
-    // Text with ``` fences -> text runs and <pre> blocks, all as text nodes.
-    const renderBody = (text, clamp) => {
-      const parts = text.split(/```[^\n]*\n?/);
-      const shown = clamp ? parts.slice(0, 1).map((p) => (p.length > 280 ? `${p.slice(0, 280)}…` : p)) : parts;
-      return shown.map((p, i) => (i % 2 === 1
-        ? <pre key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "12px", padding: "8px", margin: "6px 0", borderRadius: "4px", background: isDark ? "#0b1220" : "#f9fafb", border: `1px solid ${line}` }}>{p.replace(/\n$/, "")}</pre>
-        : p.trim() && <div key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", margin: "4px 0" }}>{p.trim()}</div>));
-    };
-    const statusLine = (n) => {
-      if (!n.own || n.status === "approved") return null;
-      const text = n.status === "rejected"
-        ? `Not published${n.rejectReason ? `: ${n.rejectReason}` : ""}. Edit it to resubmit.`
-        : n.live ? "Your edit is in review; readers still see the approved version." : "Pending review · only you can see this.";
-      return <div style={{ fontSize: "12px", color: n.status === "rejected" ? (isDark ? "#fca5a5" : "#b91c1c") : accent, margin: "4px 0" }}>{text}</div>;
-    };
-    const renderNote = (n) => {
-      const open = !!notesExpanded[n.id];
-      return (
-        <div key={n.id} style={{ borderTop: `1px solid ${line}`, padding: "10px 0" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: muted }}>
-            {n.author.avatarUrl && <img src={n.author.avatarUrl} alt="" width="16" height="16" style={{ borderRadius: "50%" }} />}
-            <a href={`https://github.com/${n.author.login}`} target="_blank" rel="noopener noreferrer nofollow" style={{ color: muted }}>@{n.author.login}</a>
-            <span>· {String(n.createdAt).slice(0, 10)}</span>
-            {n.sglangVersion && <span>· SGLang {n.sglangVersion}</span>}
-          </div>
-          <div style={{ fontWeight: 600, fontSize: "14px", margin: "4px 0" }}>{n.title}</div>
-          {statusLine(n)}
-          <div style={{ marginBottom: "4px" }}>
-            {Object.entries(n.tags || {}).map(([k, v]) => <span key={k} style={chip}>{v}</span>)}
-          </div>
-          <div style={{ fontSize: "13px" }}>{renderBody(n.body, !open)}</div>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "6px", flexWrap: "wrap" }}>
-            <button type="button" style={s.iconButton} onClick={() => setNotesExpanded({ ...notesExpanded, [n.id]: !open })}>
-              {open ? "Show less" : "Read more"}
-            </button>
-            {n.status === "approved" && [["up", "👍"], ["down", "👎"]].map(([vote, icon]) => (
-              <button key={vote} type="button" aria-pressed={n.mine === vote} onClick={() => voteNote(n, vote)}
-                style={{ ...s.iconButton, ...(n.mine === vote ? { borderColor: accent, fontWeight: 600 } : {}) }}>
-                {icon} {n[vote]}
-              </button>
-            ))}
-            {n.own && <button type="button" style={s.iconButton} onClick={() => openNoteForm(n)}>Edit</button>}
-            {n.own && <button type="button" style={s.iconButton} onClick={() => deleteNote(n.id)}>Delete</button>}
-          </div>
-        </div>
-      );
-    };
-    const renderForm = () => {
-      const f = noteForm;
-      const set = (patch) => setNoteForm({ ...f, ...patch });
-      return (
-        <div style={{ borderTop: `1px solid ${line}`, padding: "10px 0", display: "grid", gap: "8px", fontSize: "13px" }}>
-          <div style={{ fontWeight: 600 }}>{f.editing ? "Edit your note" : "Share a note about this page"}</div>
-          <input style={field} maxLength={120} placeholder="Title, e.g. “--mem-fraction-static 0.8 avoids OOM on GB300”"
-            value={f.title} onChange={(e) => set({ title: e.target.value })} />
-          <textarea style={{ ...field, minHeight: "120px", fontFamily: "inherit" }} maxLength={5000}
-            placeholder={"What did you run, what happened, what fixed it? Put commands between ``` lines."}
-            value={f.body} onChange={(e) => set({ body: e.target.value })} />
-          <div>
-            <button type="button" style={s.iconButton}
-              onClick={() => set({ body: `${f.body}${f.body && !f.body.endsWith("\n") ? "\n" : ""}\`\`\`\n${renderCommand(cellWithRatio, sel, {}, activeRunMode)}\n\`\`\`\n` })}>
-              Insert the current command
-            </button>
-          </div>
-          <div style={{ color: muted, fontSize: "12px" }}>
-            Applies to: {Object.keys(f.tags).length ? Object.entries(f.tags).map(([k, v]) => (
-              <button key={k} type="button" title="Remove this tag" style={{ ...chip, cursor: "pointer", background: "none" }}
-                onClick={() => { const t = { ...f.tags }; delete t[k]; set({ tags: t }); }}>{v} ×</button>
-            )) : "the whole page"}
-          </div>
-          <input style={{ ...field, maxWidth: "220px" }} maxLength={40}
-            placeholder={f.body.includes("```") ? "SGLang version (required)" : "SGLang version (optional)"}
-            value={f.version} onChange={(e) => set({ version: e.target.value })} />
-          <label style={{ display: "flex", gap: "6px", alignItems: "flex-start", fontSize: "12px", color: muted }}>
-            <input type="checkbox" checked={f.license} onChange={(e) => set({ license: e.target.checked })} />
-            <span>I license this note under Apache-2.0, and SGLang may edit it or fold it into an official recipe. It is published after review.</span>
-          </label>
-          {f.error && <div style={{ color: isDark ? "#fca5a5" : "#b91c1c", fontSize: "12px" }}>{f.error}</div>}
-          <div style={{ display: "flex", gap: "6px" }}>
-            <button type="button" disabled={f.busy} onClick={submitNote}
-              style={{ ...s.iconButton, background: accent, borderColor: accent, color: "#fff", opacity: f.busy ? 0.6 : 1 }}>
-              {f.editing ? "Submit edit for review" : "Submit for review"}
-            </button>
-            <button type="button" style={s.iconButton} onClick={() => setNoteForm(null)}>Cancel</button>
-          </div>
-        </div>
-      );
-    };
-    const toggle = (value, current, setter, label) => (
-      <button type="button" onClick={() => setter(value)} aria-pressed={current === value}
-        style={{ ...s.iconButton, ...(current === value ? { borderColor: accent, fontWeight: 600 } : {}) }}>{label}</button>
-    );
-    return (
-      <div style={{ marginTop: "10px", borderTop: `1px solid ${line}`, paddingTop: "8px" }}>
-        <button type="button" onClick={() => setNotesOpen(!notesOpen)} aria-expanded={notesOpen}
-          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: "13px", color: isDark ? "#e5e7eb" : "#374151" }}>
-          {notesOpen ? "▾" : "▸"} <strong>Community notes</strong>
-          <span style={{ color: muted }}> · {notesForSetup.length} for this setup · {notes.length} on this page</span>
-        </button>
-        {notesOpen && (
-          <div style={{ marginTop: "6px" }}>
-            <div style={{ fontSize: "12px", color: muted, marginBottom: "6px" }}>
-              Tips from readers, reviewed before they appear. Community · not verified by SGLang.
-            </div>
-            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
-              {toggle("setup", notesScope, setNotesScope, "This setup")}
-              {toggle("page", notesScope, setNotesScope, "Whole page")}
-              <span style={{ width: "8px" }} />
-              {toggle("top", notesSort, setNotesSort, "Top")}
-              {toggle("new", notesSort, setNotesSort, "New")}
-              <span style={{ flex: 1 }} />
-              {notesMe ? (
-                <>
-                  <span style={{ fontSize: "12px", color: muted }}>@{notesMe.login}</span>
-                  {notesMe.canPost !== false && !noteForm && (
-                    <button type="button" style={s.iconButton} onClick={() => openNoteForm(null)}>Share a note</button>
-                  )}
-                  <button type="button" style={s.iconButton} onClick={signOut}>Sign out</button>
-                </>
-              ) : (
-                <button type="button" style={s.iconButton} onClick={signIn}>Sign in with GitHub to share a note</button>
-              )}
-            </div>
-            {notesError && <div style={{ color: isDark ? "#fca5a5" : "#b91c1c", fontSize: "12px", marginTop: "6px" }}>{notesError}</div>}
-            {noteForm && renderForm()}
-            {notesShown.map(renderNote)}
-            {!notesShown.length && (
-              <div style={{ fontSize: "12px", color: muted, padding: "8px 0" }}>
-                {notesScope === "setup" && notes.length ? "No notes for this setup yet; see the whole page." : "No notes yet."}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
   // Pin the calculator-computed ratio into the rendered command (before the
   // host/port tail); cells themselves stay ratio-free. Cells sizing the pool
   // with --max-mamba-cache-size opt out.
@@ -1999,6 +1708,25 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
     : env;
   const command = renderCommand(cellWithRatio, sel, commandEnv, activeRunMode);
+  // Broadcast the recipe for the Community notes section (_community.jsx): the
+  // selection as note tags (the dims the recipe key uses) and the command with
+  // placeholders unfilled, so a note never carries the reader's own values.
+  const recipeTags = (() => {
+    if (!cell || commandBuilder) return {};
+    const out = {};
+    for (const kv of ratingKey(sel).split("&")) {
+      const [k, v] = kv.split("=");
+      if (/^[A-Za-z0-9_]{1,40}$/.test(k) && /^[A-Za-z0-9_.+-]{1,60}$/.test(v || "")) out[k] = v;
+    }
+    return out;
+  })();
+  const recipeCommand = cell && !cell.redirect ? renderCommand(cellWithRatio, sel, {}, activeRunMode) : "";
+  const recipeTagsKey = JSON.stringify(recipeTags);
+  useEffect(() => {
+    const detail = { tags: recipeTags, command: recipeCommand };
+    window.__sglangDeployRecipe = detail;
+    window.dispatchEvent(new CustomEvent("sglang-deploy-recipe", { detail }));
+  }, [recipeTagsKey, recipeCommand]);
   // Speculative-decoding hint on the EFFECTIVE flags — speculation can arrive via
   // the Spec Decode overlay as well as the cell. SGLang resets
   // --max-running-requests to 48 when spec is on and it's unset; verified for both
@@ -3073,7 +2801,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             ))}
           </div>
         )}
-        {renderCommunityNotes()}
         </div>
       </div>
       {activeRunMode === "python" && config.pythonCommandNote && (() => {

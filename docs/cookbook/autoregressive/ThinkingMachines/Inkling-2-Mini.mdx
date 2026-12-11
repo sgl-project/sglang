@@ -77,6 +77,14 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
 
+## Community notes
+
+Tips and workarounds from readers who ran this model. Every note is reviewed before it appears; notes are not verified by SGLang.
+
+import { CommunityNotes } from "/src/snippets/_community.jsx";
+
+<CommunityNotes />
+
 ## 1. Model Introduction
 
 **Inkling-2-Mini** is a looped Mixture-of-Experts model from Thinking Machines with **26B total and 5.4B active parameters** per token. It takes text and image input. Its 24 layers each have 128 routed experts (top-8, no shared experts), and layers 6–17 run three passes per token. A 3-layer DSpark draft head is bundled for speculative decoding. The weights take about 18 GB, so SGLang serves it on a single GPU, including desktop and workstation GPUs, or across several GPUs or TPU cores with tensor and expert parallelism.
