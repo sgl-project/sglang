@@ -24,6 +24,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 @pytest.fixture
 def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
+    obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
     obj.use_flash_mla = obj.use_mla = True
     obj.use_paged_mtp = False
@@ -400,7 +401,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         ),
         patch.object(mod.torch, "tensor", side_effect=tensor_on_cpu),
         patch.object(mod, "is_deepseek_dsa", return_value=False),
-        patch.object(mod, "is_sparsity_driven_kv_offload_enabled", return_value=False),
+        patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
         patch.object(mod, "AscendAttnMaskBuilder", return_value=masks),
         patch.object(mod.DllmConfig, "from_server_args", return_value=None),
         patch.object(

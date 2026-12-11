@@ -165,10 +165,7 @@ const GATEWAY_ONLY_FLAGS: &[(&str, Migration)] = &[
         Unsupported(Some("the backoff doubles per retry")),
     ),
     ("--retry-jitter-factor", Unsupported(None)),
-    (
-        "--disable-retries",
-        Omit("sgl-router retries only when --retry-max-attempts is above 1"),
-    ),
+    ("--disable-retries", Use("--retry-max-attempts 1")),
     ("--cb-failure-threshold", Use("--cb-threshold")),
     (
         "--cb-success-threshold",

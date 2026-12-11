@@ -24,6 +24,7 @@ eager chain they must reproduce is available.
 """
 
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -955,6 +956,99 @@ def test_vae_mean_square_rejects_other_reduction_layouts():
             rmsnorm_mean_square_bitexact(x)
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("tokens,heads", [(2, 8), (27, 32), (1014, 8)])
+@pytest.mark.parametrize("packed", [1, 3])
+def test_head_rmsnorm_fp32_bitexact(tokens, heads, packed):
+    from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
+        head_rmsnorm_fp32_bitexact,
+    )
+
+    qkv = torch.randn(tokens, heads, packed, 128, device=DEVICE, dtype=torch.bfloat16)
+    x = qkv[:, :, -1].transpose(0, 1).unsqueeze(0)
+    powers = torch.randint(-36, 37, x.shape, device=DEVICE)
+    x.copy_(torch.ldexp(x.float(), powers))
+    weight = torch.randn(128, device=DEVICE, dtype=x.dtype)
+    expected = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    expected = expected * weight.float()
+    actual = head_rmsnorm_fp32_bitexact(x, weight)
+    assert actual.dtype == torch.float32 and actual.stride() == expected.stride()
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+def test_head_rmsnorm_fp32_requires_token_major_heads():
+    from sglang.kernels.ops.diffusion.norm.head_rmsnorm_fp32_bitexact import (
+        can_use_head_rmsnorm_fp32,
+        head_rmsnorm_fp32_bitexact,
+    )
+
+    x = torch.empty(17, 8, 128, device=DEVICE, dtype=torch.bfloat16).transpose(0, 1)[
+        None
+    ]
+    weight = torch.ones(128, device=DEVICE, dtype=x.dtype)
+    for value, scale in (
+        (x.contiguous(), weight),
+        (x[:, :1, :1], weight),
+        (x[..., ::2], weight[::2]),
+        (x, weight.float()),
+    ):
+        assert not can_use_head_rmsnorm_fp32(value, scale)
+        with pytest.raises(ValueError, match="Unsupported head RMSNorm"):
+            head_rmsnorm_fp32_bitexact(value, scale)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("rows", [16, 27, 1014])
+def test_rmsnorm_indexed_scale_bitexact(rows):
+    from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+        rmsnorm_indexed_scale_bitexact,
+    )
+
+    # A storage offset and a sliced modulation table exercise both pointer strides.
+    x = torch.randn(rows * 4096 + 1, device=DEVICE, dtype=torch.bfloat16)[1:].view(
+        1, rows, 4096
+    )
+    powers = torch.randint(-24, 25, x.shape, device=DEVICE)
+    x.copy_(torch.ldexp(x.float(), powers))
+    residual = torch.randn_like(x)
+    table = torch.randn(2, 4, 4096, device=DEVICE)[:, 2]
+    index = torch.arange(rows, device=DEVICE) % 3 == 1
+    norm = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+    for selector, scale in ((None, table[1]), (index, table)):
+        weight = scale if selector is None else scale[selector.long()]
+        delta = (norm * weight).bfloat16()
+        for skip in (None, residual):
+            expected = delta if skip is None else skip + delta
+            actual = rmsnorm_indexed_scale_bitexact(x, scale, selector, skip)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+def test_rmsnorm_indexed_scale_rejects_unsupported_layouts():
+    from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+        can_use_rmsnorm_indexed_scale,
+        rmsnorm_indexed_scale_bitexact,
+    )
+
+    x = torch.zeros(1, 17, 4096, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.ones(4096, device=DEVICE)
+    table = torch.stack((weight, weight))
+    mask = torch.ones(17, dtype=torch.bool, device=DEVICE)
+    for inputs in (
+        (x[:, :15], weight, None, None),
+        (x[:, :, ::2], weight[::2], None, None),
+        (x, weight.bfloat16(), None, None),
+        (x, table, mask.long(), None),
+        (x, table, mask[:-1], None),
+        (x, table, mask, x[:, :1]),
+        (x, table, mask, x.float()),
+    ):
+        assert not can_use_rmsnorm_indexed_scale(*inputs)
+        with pytest.raises(ValueError, match="Unsupported indexed RMSNorm"):
+            rmsnorm_indexed_scale_bitexact(*inputs)
+
+
 def _moss_image_norm_eager(x, weight):
     normalized = x.float() * torch.rsqrt(
         x.float().square().mean(-1, keepdim=True) + 1e-6
@@ -1030,6 +1124,84 @@ def test_moss_image_norm_epilogue_guards(epilogue):
     assert not predicate(
         device=x.device, dtype=x.dtype, dim=x.shape[-1], rows=x.numel() // x.shape[-1]
     )
+
+
+def _aten_rms_norm():
+    # The diffusion worker keeps F.rms_norm on ATen, whose sum order the kernels copy;
+    # torch 2.15 otherwise routes it to QuACK on SM90/SM100/SM12x.
+    try:
+        from torch.backends import python_native
+    except ImportError:
+        return nullcontext()
+    return python_native.operations_disabled("_fused_rms_norm")
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("rows", [1, 27, 4113])
+def test_rms_norm_scale_bitexact(rows):
+    from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+        rms_norm_scale_bitexact,
+    )
+
+    # Wide exponents, a zero row and overflowing squares stress the sum order.
+    x = torch.randn(rows, 4096, device=DEVICE, dtype=torch.bfloat16)
+    powers = torch.randint(-24, 25, x.shape, device=DEVICE)
+    x.copy_(torch.ldexp(x.float(), powers))
+    x[0, :3] = torch.tensor([1e30, -1e-30, 0.0])
+    if rows > 1:
+        x[-1] = 0
+    scale = (1 + torch.randn(4096, device=DEVICE)).bfloat16()
+    residual = torch.randn_like(x)
+    with _aten_rms_norm():
+        delta = F.rms_norm(x.float(), (4096,), None, eps=1e-6).to(x.dtype) * scale
+    for skip in (None, residual):
+        expected = delta if skip is None else skip + delta
+        actual = rms_norm_scale_bitexact(x, scale, skip)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+def test_rms_norm_scale_rejects_unsupported_layouts():
+    from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+        can_use_rms_norm_scale,
+    )
+
+    x = torch.zeros(17, 4096, dtype=torch.bfloat16, device=DEVICE)
+    scale = torch.ones(4096, dtype=torch.bfloat16, device=DEVICE)
+    assert can_use_rms_norm_scale(x, scale, x)
+    for inputs in (
+        (x[:, ::2], scale[::2]),
+        (x, scale.float()),
+        (x, scale.expand(2, 4096)),
+        (x.t().contiguous().t(), scale),
+        (x, scale, x.float()),
+    ):
+        assert not can_use_rms_norm_scale(*inputs)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+@pytest.mark.parametrize("tokens", [1, 7, 4113])
+def test_qkv_head_rmsnorm_bitexact(tokens):
+    from sglang.kernels.ops.diffusion.norm.qkv_head_rmsnorm_bitexact import (
+        qkv_head_rmsnorm_bitexact,
+    )
+
+    qkv = torch.randn(tokens, 32, 3, 128, device=DEVICE, dtype=torch.bfloat16)
+    powers = torch.randint(-20, 21, qkv.shape, device=DEVICE)
+    qkv.copy_(torch.ldexp(qkv.float(), powers))
+    qkv[0, 0, :2] = 0
+    q_weight, k_weight = (1 + 0.3 * torch.randn(2, 128, device=DEVICE)).bfloat16()
+    q, k, v = qkv.unbind(-2)
+    with _aten_rms_norm():
+        expected = (
+            F.rms_norm(q.float(), (128,), q_weight.float(), eps=1e-6).bfloat16(),
+            F.rms_norm(k.float(), (128,), k_weight.float(), eps=1e-6).bfloat16(),
+            v,
+        )
+    actual = qkv_head_rmsnorm_bitexact(qkv, q_weight, k_weight)
+    for a, b in zip(actual, expected):
+        assert a.is_contiguous()
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
 if __name__ == "__main__":

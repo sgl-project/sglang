@@ -107,15 +107,24 @@ def _check_runner_linear_attn_facts(runner) -> None:
     )
 
 
-def _create_linear_attention_backend(runner, fallback):
+def oot_linear_attention_backend_factory(backend_class_name):
+    """The current platform's replacement for a backend class, or None."""
     from sglang.srt.platforms import current_platform
 
-    factory = fallback
-    if current_platform.is_out_of_tree():
-        backend_class_name = f"{fallback.__module__}.{fallback.__qualname__}"
-        factory = OOT_LINEAR_ATTENTION_BACKENDS.get(
-            current_platform.get_dispatch_key_name(), {}
-        ).get(backend_class_name, fallback)
+    if not current_platform.is_out_of_tree():
+        return None
+    return OOT_LINEAR_ATTENTION_BACKENDS.get(
+        current_platform.get_dispatch_key_name(), {}
+    ).get(backend_class_name)
+
+
+def _create_linear_attention_backend(runner, fallback):
+    factory = (
+        oot_linear_attention_backend_factory(
+            f"{fallback.__module__}.{fallback.__qualname__}"
+        )
+        or fallback
+    )
     backend = factory(runner)
     if factory is not fallback:
         logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
@@ -206,7 +215,11 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
-    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_llada_image_text_encoder,
+    )
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
@@ -218,6 +231,13 @@ def create_ascend_backend(runner):
         )
 
         return AscendDSAAttnBackend(runner)
+
+    if is_llada_image_text_encoder(config):
+        from sglang.srt.hardware_backend.npu.attention.ascend_llada2_cfg_backend import (
+            AscendLLaDA2CFGAttnBackend,
+        )
+
+        return AscendLLaDA2CFGAttnBackend(runner)
 
     return AscendAttnBackend(runner)
 
@@ -482,8 +502,9 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
 
     from sglang.srt.configs.dots3 import Dots3Config
     from sglang.srt.configs.model_config import is_minimax_sparse
+    from sglang.srt.configs.step5 import Step5Config
 
-    if isinstance(runner.model_config.hf_text_config, Dots3Config):
+    if isinstance(runner.model_config.hf_text_config, (Dots3Config, Step5Config)):
         return runner.model_config.hf_text_config.wrap_attention_backend(
             runner, full_attn_backend
         )

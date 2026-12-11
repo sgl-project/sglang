@@ -203,12 +203,17 @@ class ComposedPipelineBase(ABC):
         self.__post_init__()
 
     def build_executor(self, server_args: ServerArgs):
-        # TODO
+        if server_args.num_gpus == 1:
+            from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
+                SyncExecutor,
+            )
+
+            return SyncExecutor(server_args=server_args)
+
         from sglang.multimodal_gen.runtime.pipelines_core.executors.parallel_executor import (
             ParallelExecutor,
         )
 
-        # return SyncExecutor(server_args=server_args)
         return ParallelExecutor(server_args=server_args)
 
     def __post_init__(self) -> None:
@@ -223,12 +228,26 @@ class ComposedPipelineBase(ABC):
 
         logger.info("Creating pipeline stages...")
         self.create_pipeline_stages(self.server_args)
+        self._check_light_decoder_support()
         if self.deployment_plan is not None:
             expected = self.deployment_plan.roles[self.server_args.stage_role].stages
             if tuple(self._stage_name_mapping) != expected:
                 raise ValueError(
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
                 )
+
+    def _check_light_decoder_support(self) -> None:
+        """Refuse a light decoder at startup rather than ignore it per request."""
+        if not self.server_args.pipeline_config.light_decoder_path:
+            return
+        if not any(s.role_affinity == RoleType.DECODER for s in self._stages):
+            return  # a disaggregated role without the decode
+        decoding = [s for s in self._stages if isinstance(s, DecodingStage)]
+        if not decoding or not all(s.supports_light_decoder for s in decoding):
+            raise ValueError(
+                f"--light-decoder-path is set, but {type(self).__name__} "
+                "cannot decode with a light decoder"
+            )
 
     def get_module(self, module_name: str, default_value: Any = None) -> Any:
         return self.modules.get(module_name, default_value)

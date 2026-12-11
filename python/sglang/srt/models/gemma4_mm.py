@@ -351,8 +351,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             != "vision"
         ):
             return
-        attn_backend = get_attn_backend()
-        prefill_backend = getattr(attn_backend, "prefill_backend", attn_backend)
+        prefill_backend = get_attn_backend().resolve(ForwardMode.EXTEND)
         if getattr(prefill_backend, "fa_impl_ver", None) == 4 or getattr(
             prefill_backend, "fa3_upgrades_to_fa4", False
         ):
