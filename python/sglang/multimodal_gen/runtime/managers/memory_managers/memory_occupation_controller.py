@@ -7,6 +7,9 @@ import torch
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     is_layerwise_offloaded_module,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    leave_use_dtype,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     restore_weight_snapshot,
 )
@@ -80,6 +83,8 @@ def _move_unregistered_tensors(module: torch.nn.Module, device: str) -> None:
 
 
 def _release_device_state(module: torch.nn.Module) -> None:
+    # A use's dtype copies hold the originals, which would stay on the GPU.
+    leave_use_dtype(module)
     # Graph pools, captured outputs and reusable workspaces stay on the GPU
     # after the weights move.
     for submodule in module.modules():

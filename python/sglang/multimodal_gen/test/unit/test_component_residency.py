@@ -35,6 +35,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
+    _release_device_state,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    use_dtype_copies_dtype,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     weight_snapshot,
@@ -1101,6 +1105,114 @@ def test_declared_use_dtypes_skips_components_whose_uses_disagree():
     manager, _ = _manager_for_stage(stage, modules)
 
     assert manager.declared_use_dtypes() == {"vae": torch.bfloat16}
+
+
+def _dtype_manager(stage, modules, residency="resident"):
+    pipeline = SimpleNamespace(
+        modules=modules,
+        _stage_name_mapping={"stage": stage},
+        component_residency_strategies={},
+    )
+    server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False,
+        residency_mode=lambda _: residency,
+        pin_cpu_memory=False,
+    )
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.refresh_pipeline(pipeline)
+    return manager
+
+
+_ENCODE_FP32 = ComponentUse("encode", "vae", target_dtype=torch.float32)
+_DECODE_BF16 = ComponentUse("decode", "vae", target_dtype=torch.bfloat16)
+
+
+def test_only_components_whose_uses_disagree_keep_load_dtype():
+    stage = _Stage(
+        ComponentUse("decode", "t2v_vae", target_dtype=torch.bfloat16),
+        _ENCODE_FP32,
+        _DECODE_BF16,
+        ComponentUse("encode", "text_encoder"),
+        ComponentUse("denoise", "text_encoder", target_dtype=torch.bfloat16),
+    )
+    modules = {
+        name: torch.nn.Linear(2, 2) for name in ("t2v_vae", "vae", "text_encoder")
+    }
+    manager = _dtype_manager(stage, modules)
+
+    assert {
+        name: manager.strategy_for(name, module).keep_load_dtype
+        for name, module in modules.items()
+    } == {"t2v_vae": False, "vae": True, "text_encoder": False}
+    t2v_vae = modules["t2v_vae"]
+    manager.strategy_for("t2v_vae", t2v_vae).prepare_for_use(
+        t2v_vae, stage.uses[0], ResidencyState()
+    )
+    assert t2v_vae.weight.dtype == torch.bfloat16
+    assert use_dtype_copies_dtype(t2v_vae) is None
+
+
+@pytest.mark.parametrize(
+    "residency",
+    [
+        "resident",
+        pytest.param(
+            "component-offload",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+        pytest.param(
+            "snapshot-offload",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_mixed_dtype_uses_never_round_the_load_dtype_weights(residency):
+    """An I2V VAE encodes in fp32 and decodes in bf16: no decode may round the
+    fp32 weights a later encode reads, or request 1 differs from request 2."""
+    module = torch.nn.Linear(8, 8)
+    original = {k: v.detach().clone() for k, v in module.state_dict().items()}
+    manager = _dtype_manager(
+        _Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module}, residency
+    )
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+
+    for _ in range(2):
+        for use in (_ENCODE_FP32, _DECODE_BF16):
+            strategy.prepare_for_use(module, use, state)
+            strategy.wait_for_use(module, use, state)
+            for name, tensor in module.state_dict().items():
+                expected = original[name].to(use.target_dtype)
+                assert tensor.dtype == use.target_dtype
+                torch.testing.assert_close(tensor.cpu(), expected, rtol=0, atol=0)
+            strategy.finish_use(module, use, state)
+    if residency != "resident":
+        assert module.weight.device.type == "cpu"
+        assert module.weight.dtype == torch.float32
+
+
+def test_weight_update_and_sleep_reach_the_load_dtype_weights():
+    module = torch.nn.Linear(4, 4, bias=False)
+    manager = _dtype_manager(_Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module})
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+
+    _release_device_state(module)
+    assert use_dtype_copies_dtype(module) is None
+    assert module.weight.dtype == torch.float32
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+    # not representable in bf16, so an update written into the copy would round
+    value = 1.0 + 2**-12
+    _load_weights_into_module(module, [("weight", torch.full((4, 4), value))])
+    strategy.prepare_for_use(module, _ENCODE_FP32, state)
+
+    assert module.weight.dtype == torch.float32
+    assert torch.all(module.weight.cpu() == value)
 
 
 def _server_args_with_component_offload(component_name):

@@ -1725,6 +1725,37 @@ def test_finish_use_keeps_residents_when_the_use_declares_it(monkeypatch):
     assert parked == []
 
 
+def test_layerwise_mixed_dtype_uses_run_each_use_in_its_dtype(monkeypatch):
+    """An I2V VAE encodes in fp32 and decodes in bf16. Layerwise must decode in
+    bf16 as resident does, and no decode may round the fp32 weights a later
+    encode streams."""
+    _patch_fake_device(monkeypatch)
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "is_mps", lambda: False)
+    comp = _ParkableResidentComponent(2)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in comp.parameters():
+            param.copy_(torch.randn_like(param))
+    originals = {name: p.detach().clone() for name, p in comp.named_parameters()}
+    comp.configure_layerwise_offload(_server_args())
+    strategy = LayerwiseOffloadStrategy()
+    strategy.keep_load_dtype = True
+    uses = [
+        ComponentUse("encode", "vae", target_dtype=torch.float32),
+        ComponentUse("decode", "vae", target_dtype=torch.bfloat16),
+    ]
+
+    for use in uses * 2:
+        strategy.prepare_for_use(comp, use, SimpleNamespace())
+        for manager in comp.layerwise_offload_managers:
+            for layer_idx in range(manager.num_layers):
+                manager.prefetch_layer(layer_idx, non_blocking=False)
+        for name, param in comp.named_parameters():
+            assert torch.equal(param, originals[name].to(use.target_dtype)), name
+            assert param.dtype == use.target_dtype, name
+        strategy.finish_use(comp, use, SimpleNamespace())
+
+
 def test_enable_offload_rearms_after_disable(monkeypatch):
     model = _configure_mixin_model(monkeypatch)
     # blocks[2] holds a placeholder right after configure; the real values are

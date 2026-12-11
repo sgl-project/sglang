@@ -1008,6 +1008,9 @@ class LayerwiseOffloadManager:
       :meth:`release_layer` for the finished layer.
     """
 
+    # dtype streamed layers are cast to on load; None runs the host-store dtype
+    _use_dtype: torch.dtype | None = None
+
     def __init__(
         self,
         model: torch.nn.Module,
@@ -2028,6 +2031,23 @@ class LayerwiseOffloadManager:
             offset : offset + numel
         ].reshape(shape)
 
+    def set_use_dtype(self, dtype: torch.dtype | None) -> None:
+        """Cast streamed layers to ``dtype`` as they load; the host stores keep theirs."""
+        if dtype == self._use_dtype:
+            return
+        # layers on the device were loaded for the previous dtype
+        self._release_layers(drop_resident=True)
+        self._use_dtype = dtype
+
+    def _in_use_dtype(self, tensor: torch.Tensor) -> torch.Tensor:
+        if (
+            self._use_dtype is None
+            or not tensor.is_floating_point()
+            or tensor.dtype == self._use_dtype
+        ):
+            return tensor
+        return tensor.to(self._use_dtype)
+
     @torch.compiler.disable
     def prefetch_layer(self, layer_idx: int, non_blocking: bool = True) -> None:
         """
@@ -2118,7 +2138,8 @@ class LayerwiseOffloadManager:
                     cpu_buffer.shape, dtype=dtype, device=self.device
                 )
                 gpu_buffer.copy_(cpu_buffer, non_blocking=non_blocking)
-                gpu_buffers[dtype] = gpu_buffer
+                # offsets count elements, so they still index the cast buffer
+                gpu_buffers[dtype] = self._in_use_dtype(gpu_buffer)
 
             # restore model's weights by their metadata using the same copy stream
             # so the recorded event covers both flat-buffer and stride-preserving copies.
@@ -2142,7 +2163,9 @@ class LayerwiseOffloadManager:
                     gpu_tensor.copy_(cpu_tensor, non_blocking=False)
                     if self._mapped_source_is_cold(layer_idx):
                         _advise_mapped_source_cold(cpu_tensor, reclaim=True)
-                    target.data = self._wrap_for_target(target, gpu_tensor)
+                    target.data = self._wrap_for_target(
+                        target, self._in_use_dtype(gpu_tensor)
+                    )
                     continue
 
                 if meta.get("preserve_strides", False):
@@ -2158,7 +2181,9 @@ class LayerwiseOffloadManager:
                         device=self.device,
                     )
                     gpu_tensor.copy_(cpu_tensor, non_blocking=non_blocking)
-                    target.data = self._wrap_for_target(target, gpu_tensor)
+                    target.data = self._wrap_for_target(
+                        target, self._in_use_dtype(gpu_tensor)
+                    )
                     continue
 
                 dtype = meta["dtype"]
@@ -2303,7 +2328,9 @@ class LayerwiseOffloadManager:
                 if gpu_tensor.device.type != "cpu":
                     gpu_tensor.record_stream(compute_stream)
                 target = self.get_target_with_name(name)
-                target.data = self._wrap_for_target(target, gpu_tensor)
+                target.data = self._wrap_for_target(
+                    target, self._in_use_dtype(gpu_tensor)
+                )
         self._courier_inflight.discard(layer_idx)
         self._gpu_layers.add(layer_idx)
 
@@ -3234,6 +3261,8 @@ class LayerwiseOffloadableModuleMixin:
         for manager in self.layerwise_offload_managers:
             if manager.enabled:
                 manager.remove_forward_hooks()
+                # whoever disables offload edits the weights the host stores hold
+                manager.set_use_dtype(None)
                 manager.load_all_layers()
                 manager.enabled = False
 
