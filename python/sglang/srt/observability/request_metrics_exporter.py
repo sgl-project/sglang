@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import fcntl
 import json
 import logging
 import os
@@ -153,15 +154,22 @@ class FileRequestMetricsExporter(RequestMetricsExporter):
                 # Ensure correct file handler is open for current hour
                 self._ensure_file_handler(hour_suffix)
 
-                if self._current_file_handler is None:
+                file_handler = self._current_file_handler
+                if file_handler is None:
                     return
 
                 metrics_data = self._format_output_data(obj, out_dict)
 
                 def write_file():
-                    json.dump(metrics_data, self._current_file_handler)
-                    self._current_file_handler.write("\n")
-                    self._current_file_handler.flush()
+                    serialized_record = json.dumps(metrics_data) + "\n"
+                    # Tokenizer workers append to the same hourly file.
+                    fd = file_handler.fileno()
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        file_handler.write(serialized_record)
+                        file_handler.flush()
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
 
                 await asyncio.to_thread(write_file)
         except Exception as e:
