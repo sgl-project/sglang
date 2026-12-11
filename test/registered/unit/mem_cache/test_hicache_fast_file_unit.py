@@ -633,6 +633,143 @@ class TestCapEviction(FastFileTestBase):
         self.assertEqual(snapshot["entries"], 1)
         self.assertEqual(snapshot["total_bytes"], 100)
 
+    def test_failed_replacement_still_charges_published_page(self):
+        store = self.make_backend(max_size=80)
+        self.assertTrue(store.set("old", _t(20, fill=1)))
+        with mock.patch.object(
+            store, "_writev_exact", side_effect=OSError("disk full")
+        ):
+            self.assertFalse(store.set("old", _t(60, fill=2)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 20)
+        self.assertTrue(store.set("next", _t(80, fill=3)))
+        self.assertFalse(store.exists("old"))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 80)
+
+    def test_failure_after_rename_charges_new_page(self):
+        store = self.make_backend(max_size=80, enable_metadata_cache=True)
+        self.assertTrue(store.set("page", _t(20, fill=1)))
+        with mock.patch.object(
+            store.metadata_cache, "add", side_effect=RuntimeError("injected")
+        ):
+            self.assertFalse(store.set("page", _t(60, fill=2)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+        self.assertTrue(torch.all(store.get("page", _t(60)) == 2))
+
+    def test_abort_keeps_size_if_published_page_cannot_be_sized(self):
+        for previous in (0, 60):
+            with self.subTest(previous=previous):
+                store = self.make_backend(max_size=80)
+                if previous:
+                    self.assertTrue(store.set("page", _t(previous)))
+                evictor = store._evictor
+                key = store._get_suffixed_key("page")
+                self.assertTrue(evictor.reserve(key, 20, key="page"))
+                with mock.patch("os.path.getsize", side_effect=PermissionError):
+                    evictor.abort(key)
+                self.assertEqual(evictor.snapshot()["pending_writes"], 0)
+                self.assertEqual(evictor.snapshot()["total_bytes"], max(previous, 20))
+                self.assertTrue(store.set("next", _t(80)))
+                self.assertFalse(store.exists("page"))
+                self.assertEqual(evictor.snapshot()["total_bytes"], 80)
+
+    def test_smaller_replacement_holds_space_until_publication(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                store = self.make_backend(max_size=100)
+                self.assertTrue(store.set("page", _t(60)))
+                evictor = store._evictor
+                competing_key = store._get_suffixed_key("other")
+                write = store._writev_exact
+                admitted = []
+
+                def interleaved_write(fd, buffers):
+                    # Another writer tries to reserve space before the rename.
+                    admitted.append(evictor.reserve(competing_key, 80, key="other"))
+                    if fail:
+                        raise OSError("injected write failure")
+                    return write(fd, buffers)
+
+                with mock.patch.object(store, "_writev_exact", new=interleaved_write):
+                    self.assertEqual(store.set("page", _t(20)), not fail)
+                self.assertEqual(admitted, [False])
+                remaining = 60 if fail else 20
+                self.assertEqual(evictor.snapshot()["total_bytes"], remaining)
+                path = store._page_path(store._get_suffixed_key("page"))
+                self.assertEqual(os.path.getsize(path), remaining)
+                self.assertTrue(store.set("other", _t(80)))
+                self.assertEqual(store.exists("page"), not fail)
+                self.assertEqual(evictor.snapshot()["total_bytes"], 80 if fail else 100)
+
+    def test_replacement_at_cap_preserves_page_on_failure(self):
+        store = self.make_backend(max_size=60)
+        self.assertTrue(store.set("page", _t(60, fill=7)))
+        with mock.patch.object(store, "_writev_exact", side_effect=OSError) as write:
+            self.assertFalse(store.set("page", _t(20)))
+        write.assert_called_once()
+        torch.testing.assert_close(store.get("page", _t(60)), _t(60, fill=7))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+        self.assertEqual(store._evictor.snapshot()["pending_writes"], 0)
+        self.assertTrue(store.set("page", _t(20)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 20)
+
+    def test_refused_replacement_preserves_lru_order(self):
+        for cache_metadata in (False, True):
+            with self.subTest(cache_metadata=cache_metadata):
+                store = self.make_backend(
+                    max_size=80, min_free=1, enable_metadata_cache=cache_metadata
+                )
+                self.assertTrue(store.set("cold", _t(40, fill=7)))
+                self.assertTrue(store.set("hot", _t(40, fill=8)))
+                with mock.patch.object(store._evictor, "_fs_stats", return_value=None):
+                    self.assertFalse(store.set("cold", _t(20, fill=9)))
+                self.assertTrue(store.exists("cold"))
+                self.assertTrue(store.exists("hot"))
+                self.assertTrue(store.set("new", _t(40, fill=10)))
+                self.assertFalse(store.exists("cold"))
+                self.assertTrue(torch.equal(store.get("hot", _t(40)), _t(40, fill=8)))
+                snapshot = store._evictor.snapshot()
+                self.assertEqual(snapshot["total_bytes"], 80)
+                self.assertEqual(snapshot["pending_writes"], 0)
+
+    def test_admitted_replacement_becomes_most_recent(self):
+        for cache_metadata in (False, True):
+            with self.subTest(cache_metadata=cache_metadata):
+                store = self.make_backend(
+                    max_size=80, enable_metadata_cache=cache_metadata
+                )
+                self.assertTrue(store.set("older", _t(40)))
+                self.assertTrue(store.set("newer", _t(40)))
+                self.assertTrue(store.set("older", _t(20, fill=7)))
+                self.assertTrue(store.set("third", _t(40)))
+
+                self.assertFalse(store.exists("newer"))
+                torch.testing.assert_close(store.get("older", _t(20)), _t(20, fill=7))
+                self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+
+    def test_replacement_needs_free_space_for_the_whole_temporary_file(self):
+        store = self.make_backend(max_size=60, min_free=20)
+        self.assertTrue(store.set("page", _t(60, fill=7)))
+        with (
+            mock.patch.object(store._evictor, "_fs_stats", return_value=(100, 30)),
+            mock.patch.object(store, "_writev_exact") as write,
+        ):
+            self.assertFalse(store.set("page", _t(20)))
+        write.assert_not_called()
+        torch.testing.assert_close(store.get("page", _t(60)), _t(60, fill=7))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
+        self.assertEqual(store._evictor.snapshot()["pending_writes"], 0)
+
+    def test_abort_restores_charge_after_a_delayed_read(self):
+        store = self.make_backend(max_size=80)
+        self.assertTrue(store.set("page", _t(20)))
+        key = store._get_suffixed_key("page")
+        evictor = store._evictor
+        self.assertTrue(evictor.reserve(key, 60, key="page"))
+        evictor.touch(key, store._page_path(key), size=20)
+        with mock.patch("os.path.getsize", side_effect=PermissionError):
+            evictor.abort(key)
+        self.assertEqual(evictor.snapshot()["total_bytes"], 60)
+
     def test_transient_read_error_keeps_the_page(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100, fill=4)))
@@ -647,10 +784,7 @@ class TestCapEviction(FastFileTestBase):
     def test_pending_reservation_blocks_eviction_and_competing_admission(self):
         b = self.make_backend(max_size="100")
         pending = b._get_suffixed_key("A")
-        with b._evictor._lock:
-            b._evictor._lru[pending] = 60
-            b._evictor._pending_writes.add(pending)
-            b._evictor._total_bytes = 60
+        self.assertTrue(b._evictor.reserve(pending, 60, key="A"))
 
         self.assertFalse(b.set("B", _t(60)))
         self.assertIn(pending, b._evictor._lru)
