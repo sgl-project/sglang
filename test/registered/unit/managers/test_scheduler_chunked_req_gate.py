@@ -18,9 +18,6 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    ChunkedReqOutcome,
-)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -39,6 +36,7 @@ def _make_req(
     fill_ids: list,
     prefix_len: int,
     fill_len: int,
+    unstashed_chunk: bool,
 ) -> Req:
     req = Req.__new__(Req)
     req.rid = "test-req"
@@ -47,6 +45,7 @@ def _make_req(
     req.full_untruncated_fill_ids = array("q", fill_ids)
     req.prefix_len = prefix_len
     req.extend_end = fill_len
+    req.unstashed_chunk = unstashed_chunk
     req.host_hit_length = 0
     req.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
     req.skip_radix_cache_insert = False
@@ -71,7 +70,7 @@ def _make_tree_cache() -> BasePrefixCache:
     return MagicMock(spec=BasePrefixCache)
 
 
-def _scheduler_for_get_next_batch(*, tree_cache, chunked_req, outcome) -> Scheduler:
+def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s = Scheduler.__new__(Scheduler)
     s.scheduler_stage_metrics = None
     s.dllm_config = None
@@ -111,7 +110,6 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req, outcome) -> Schedu
     s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     if chunked_req is not None:
         move([chunked_req], s.chunked_reqs)
-    s.chunked_req_outcome = outcome
     s._pending_chunked_abort_req = None
     s.running_reqs = KeyedReqList(ListKind.DECODING)
     s.invariant_checker = MagicMock()
@@ -119,14 +117,14 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req, outcome) -> Schedu
 
 
 class TestStashGatePreservesPrefix(CustomTestCase):
-    """The stash gate advances prefix_len iff the last pass ran the chunk, so it
-    computed new KV, and only once; a waiting chunk must be left untouched."""
+    """The stash gate advances prefix_len iff a chunk ran and is not stashed
+    yet, and only once; a waiting chunk must be left untouched."""
 
     POOL_IDX = 4
     INITIAL_PREFIX_LEN = 8  # what was really cached last iter
     POST_RESET_FILL_LEN = 32  # length after init_next_round_input rebuilds
 
-    def _build(self, *, fill_len: int, outcome: ChunkedReqOutcome):
+    def _build(self, *, fill_len: int, unstashed_chunk: bool):
         enter_scope(self, published_topology())
         cache = _make_tree_cache()
         req = _make_req(
@@ -134,18 +132,15 @@ class TestStashGatePreservesPrefix(CustomTestCase):
             fill_ids=list(range(self.POST_RESET_FILL_LEN)),
             prefix_len=self.INITIAL_PREFIX_LEN,
             fill_len=fill_len,
+            unstashed_chunk=unstashed_chunk,
         )
-        s = _scheduler_for_get_next_batch(
-            tree_cache=cache, chunked_req=req, outcome=outcome
-        )
+        s = _scheduler_for_get_next_batch(tree_cache=cache, chunked_req=req)
         return s, req
 
     def test_waiting_chunked_req_keeps_its_prefix(self):
         # A waiting chunk computed no new KV, so the gate must skip stash
         # and leave the prefix intact.
-        s, req = self._build(
-            fill_len=self.INITIAL_PREFIX_LEN, outcome=ChunkedReqOutcome.WAITED
-        )
+        s, req = self._build(fill_len=self.INITIAL_PREFIX_LEN, unstashed_chunk=False)
 
         Scheduler.get_next_batch_to_run(
             s, running_batch=s.running_batch, last_batch=s.last_batch
@@ -157,9 +152,7 @@ class TestStashGatePreservesPrefix(CustomTestCase):
     def test_scheduled_chunked_req_advances_prefix_via_real_stash(self):
         # Symmetric guard against over-gating: a chunk that ran is stashed and
         # advances prefix_len, once even if no pass decides it in between.
-        s, req = self._build(
-            fill_len=self.POST_RESET_FILL_LEN, outcome=ChunkedReqOutcome.RAN
-        )
+        s, req = self._build(fill_len=self.POST_RESET_FILL_LEN, unstashed_chunk=True)
 
         for _ in range(2):
             Scheduler.get_next_batch_to_run(

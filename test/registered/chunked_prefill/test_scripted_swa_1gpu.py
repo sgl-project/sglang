@@ -84,7 +84,7 @@ class TestScriptedSwaChunkedReqEarlyReturn(ScriptedTestCase):
 
         parked = parked or any(t.chunked_parks(c.rid) > 0 for c in candidates)
         assert parked, (
-            "no chunked candidate was ever parked by add_chunked_req's hybrid-SWA "
+            "no chunked candidate was ever parked by admit_chunked_req's hybrid-SWA "
             "early-return; the test never exercised the stash gate"
         )
 

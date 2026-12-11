@@ -557,10 +557,10 @@ class TestAllocationIntegration(CustomTestCase):
                             prefix_len=0,
                             extend_end=64,
                             inflight_steps=inflight_steps,
+                            unstashed_chunk=True,
                         )
                         scheduler = _ChunkedSlot(
                             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
-                            chunked_req_outcome=ChunkedReqOutcome.RAN,
                             tree_cache=Mock(),
                             check_bootstrap=Mock(return_value=False),
                             has_bootstrapped_waiting_req=Mock(return_value=True),
@@ -607,10 +607,10 @@ class TestAllocationIntegration(CustomTestCase):
             prefix_len=0,
             extend_end=64,
             origin_input_ids=[0] * 128,
+            unstashed_chunk=True,
         )
         scheduler = _ChunkedSlot(
             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
-            chunked_req_outcome=ChunkedReqOutcome.RAN,
             check_bootstrap=Mock(return_value=True),
             checkpoint_disagg_prefill=Mock(),
             send_kv=Mock(),
@@ -797,13 +797,12 @@ class TestAllocationIntegration(CustomTestCase):
     ):
         """After a refused pass, a prefill bootstrap_parked for its bootstrap yields its
         KV to the bootstrapped chunked request only if that chunk found no
-        memory: not if it is a bootstrap_parked chunked prefill, nor if it ran and was
-        stashed since."""
+        memory: not if it is a parked chunked prefill, nor if it ran."""
         for room, (outcome, yields) in enumerate(
             (
                 (ChunkedReqOutcome.WAITED, True),
                 (ChunkedReqOutcome.PARKED, False),
-                (None, False),
+                (ChunkedReqOutcome.RAN, False),
             ),
             start=1,
         ):
@@ -823,8 +822,8 @@ class TestAllocationIntegration(CustomTestCase):
                     to_finish=None,
                     prefix_len=64,
                     extend_end=64,
+                    chunked_outcome=outcome,
                 )
-                scheduler.chunked_req_outcome = outcome
                 scheduler.optimistic_release_and_requeue = Mock()
                 with get_context().override_server_args(
                     disaggregation_decode_allocation_policy="early"

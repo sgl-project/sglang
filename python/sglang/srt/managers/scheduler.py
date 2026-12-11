@@ -1555,10 +1555,6 @@ class Scheduler(
         # The last prefill admission pass refused a request with NO_TOKEN; the
         # PD prefill parked-yield rule reads and clears it.
         self.prefill_admission_no_token = False
-        # What the last prefill admission pass did with the unfinished chunked
-        # request; read while one is held. A chunk that RAN is reset to None
-        # once stashed, so it is stashed once.
-        self.chunked_req_outcome: Optional[ChunkedReqOutcome] = None
         self.result_queue: deque[
             tuple[ScheduleBatch, GenerationBatchResult | EmbeddingBatchResult]
         ] = deque()
@@ -4988,13 +4984,12 @@ class Scheduler(
             # only finished requests to running_batch.
             reqs_to_exclude.add(self.chunked_req)
 
-            # Only a chunk that ran computed new KV to stash.
             if (
                 not self.chunked_req.pp_linker_verdict_pending
-                and self.chunked_req_outcome == ChunkedReqOutcome.RAN
+                and self.chunked_req.unstashed_chunk
             ):
                 self.stash_chunked_request(self.chunked_req)
-                self.chunked_req_outcome = None
+                self.chunked_req.unstashed_chunk = False
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
@@ -5419,13 +5414,9 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if plan.park:
-                adder.park_chunked_prefill(resumed_req)
-            else:
-                adder.chunked_req_limit = plan.limit
-                if adder.add_chunked_req(resumed_req) is None:
-                    # Its last chunk is in this batch.
-                    move([resumed_req], self.prefill_launched_reqs)
+            outcome = adder.admit_chunked_req(resumed_req, plan)
+            if outcome is ChunkedReqOutcome.LAST_CHUNK:
+                move([resumed_req], self.prefill_launched_reqs)
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5466,8 +5457,6 @@ class Scheduler(
         # A chunk that found no budget in this pass waits: admit no one ahead of
         # it. One the planner parked has its rest reserved and lets others in.
         chunk_waits = adder.chunked_req_waits
-        if adder.chunked_req_outcome is not None:
-            self.chunked_req_outcome = adder.chunked_req_outcome
         if (
             self.disaggregation_mode == DisaggregationMode.PREFILL
             and self.has_bootstrapped_waiting_chunk()
@@ -5664,7 +5653,6 @@ class Scheduler(
             # Update chunked prefill
             assert self.chunked_req is None
             move([new_chunked_req], self.chunked_reqs)
-            self.chunked_req_outcome = adder.chunked_req_outcome
         move(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,

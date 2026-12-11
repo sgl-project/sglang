@@ -13,9 +13,11 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_policies.planner import ChunkedReqPlan
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
+    ChunkedReqOutcome,
     PrefillAdder,
 )
 from sglang.srt.mem_cache import prefill_budget
@@ -413,7 +415,10 @@ class TestSharedPrefillAdmission(unittest.TestCase):
                         allocator.free(filler)
                         break
 
-                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertIs(
+                    adder.admit_chunked_req(req, ChunkedReqPlan(limit=None)),
+                    ChunkedReqOutcome.LAST_CHUNK,
+                )
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
 

@@ -15,9 +15,6 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    ChunkedReqOutcome,
-)
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -199,7 +196,7 @@ def _drive(
         )
         req.kv.set_row_len(end)
         req.extend_end = end
-        scheduler.chunked_req_outcome = ChunkedReqOutcome.RAN
+        req.unstashed_chunk = True
         if unpublished:
             scheduler.checkpoint_disagg_prefill(req)
         elif end < len(tokens):

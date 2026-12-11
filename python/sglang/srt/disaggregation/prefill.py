@@ -951,7 +951,7 @@ class SchedulerDisaggregationPrefillMixin:
         req = self.chunked_req
         return (
             req is not None
-            and self.chunked_req_outcome == ChunkedReqOutcome.WAITED
+            and req.chunked_outcome is ChunkedReqOutcome.WAITED
             and not req.pending_bootstrap
             and not is_aborted(req)
         )
@@ -2033,11 +2033,10 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             if not hold_chunk:
-                # Only a chunk that ran computed new KV to checkpoint or send.
-                computed = self.chunked_req_outcome == ChunkedReqOutcome.RAN
+                computed = req.unstashed_chunk
                 if computed:
                     self.checkpoint_disagg_prefill(req)
-                    self.chunked_req_outcome = None
+                    req.unstashed_chunk = False
 
                 if not self.check_bootstrap(req):
                     # A failed bootstrap released the request, emptying the slot.

@@ -38,6 +38,7 @@ class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
     retracted_stain = False
+    unstashed_chunk = False
 
     def __init__(
         self,
@@ -80,8 +81,7 @@ class _Adder(PrefillAdder):
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
-        self.chunked_req_outcome = None
-        self.parked_chunked_prefill = None
+        self.resumed_chunked_req = None
 
     def _add_chunked_req(self, req):
         self.can_run_list.append(req)
@@ -233,7 +233,7 @@ class TestHeldRowAdmission(CustomTestCase):
             )
         self.assertIsNone(new_batch)
         self.assertIs(s.chunked_req, chunk)
-        self.assertEqual(s.chunked_req_outcome, ChunkedReqOutcome.WAITED)
+        self.assertIs(chunk.chunked_outcome, ChunkedReqOutcome.WAITED)
         self.assertEqual(list(s.waiting_queue), [waiting])
 
     def test_parked_chunked_prefill_runs_no_chunk_and_admits_a_waiting_request(self):
@@ -272,7 +272,8 @@ class TestHeldRowAdmission(CustomTestCase):
                         self.assertIsNone(new_batch)
                         self.assertEqual(list(s.waiting_queue), [waiting])
                 self.assertIs(s.chunked_req, parked)
-                self.assertEqual(s.chunked_req_outcome, ChunkedReqOutcome.PARKED)
+                self.assertIs(parked.chunked_outcome, ChunkedReqOutcome.PARKED)
+                self.assertFalse(parked.unstashed_chunk)
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):

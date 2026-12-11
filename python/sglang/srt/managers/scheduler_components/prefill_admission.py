@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_policies.planner import ChunkedReqPlan
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -150,9 +151,10 @@ class AddReqResult(Enum):
 
 
 class ChunkedReqOutcome(Enum):
-    """What an admission pass did with the unfinished chunked request."""
+    """An admission pass's ruling on the unfinished chunked request."""
 
-    RAN = auto()  # Its next chunk is in the pass's batch
+    RAN = auto()  # Its next chunk runs and more remain
+    LAST_CHUNK = auto()  # Its last chunk runs; it leaves the chunked queue
     WAITED = auto()  # No budget for its next chunk (`chunked_req_waits`)
     PARKED = auto()  # The planner parked it, its rest reserved
 
@@ -302,12 +304,8 @@ class PrefillAdder:
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
-        # What this pass did with the unfinished chunked request; None when there
-        # is none.
-        self.chunked_req_outcome: Optional[ChunkedReqOutcome] = None
-        # The unfinished chunked request the planner parked this pass: it runs
-        # no chunk but keeps its rest reserved, and admission stays open.
-        self.parked_chunked_prefill: Optional[Req] = None
+        # The unfinished chunked request this pass ruled on (`admit_chunked_req`).
+        self.resumed_chunked_req: Optional[Req] = None
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -423,7 +421,17 @@ class PrefillAdder:
     def chunked_req_waits(self) -> bool:
         """The unfinished chunked request could not run this pass; only one is
         tracked, and others would take its room, so none is admitted."""
-        return self.chunked_req_outcome is ChunkedReqOutcome.WAITED
+        req = self.resumed_chunked_req
+        return req is not None and req.chunked_outcome is ChunkedReqOutcome.WAITED
+
+    @property
+    def parked_chunked_prefill(self) -> Optional[Req]:
+        """The unfinished chunked request the planner parked this pass: it runs
+        no chunk but keeps its rest reserved, and admission stays open."""
+        req = self.resumed_chunked_req
+        if req is not None and req.chunked_outcome is ChunkedReqOutcome.PARKED:
+            return req
+        return None
 
     @property
     def counted_reqs(self) -> List[Req]:
@@ -928,22 +936,29 @@ class PrefillAdder:
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
     @capacity_decision
-    def add_chunked_req(self, req: Req):
-        """Add the unfinished chunked request's next chunk; returns it while it is
-        unfinished. Returned but not added, it waits and closes this pass."""
-        result = self._add_chunked_req(req)
-        if result is req and not any(r is req for r in self.can_run_list):
-            self.chunked_req_outcome = ChunkedReqOutcome.WAITED
+    def admit_chunked_req(self, req: Req, plan: ChunkedReqPlan) -> ChunkedReqOutcome:
+        """Rule on the unfinished chunked request under the planner's plan:
+        park it, or add its next chunk. One that WAITED closes this pass."""
+        if plan.park:
+            self._park_chunked_prefill(req)
+            outcome = ChunkedReqOutcome.PARKED
         else:
-            self.chunked_req_outcome = ChunkedReqOutcome.RAN
-        return result
+            self.chunked_req_limit = plan.limit
+            if self._add_chunked_req(req) is None:
+                outcome = ChunkedReqOutcome.LAST_CHUNK
+            elif any(r is req for r in self.can_run_list):
+                outcome = ChunkedReqOutcome.RAN
+                req.unstashed_chunk = True
+            else:
+                outcome = ChunkedReqOutcome.WAITED
+        req.chunked_outcome = outcome
+        self.resumed_chunked_req = req
+        return outcome
 
-    def park_chunked_prefill(self, req: Req) -> None:
+    def _park_chunked_prefill(self, req: Req) -> None:
         """Hold the unfinished chunked request out of this pass. It runs no
         chunk, but its rest and decode are reserved as a capped chunk's are, so
         the requests admitted after it cannot take the KV its later chunks need."""
-        self.chunked_req_outcome = ChunkedReqOutcome.PARKED
-        self.parked_chunked_prefill = req
         self._update_prefill_budget(
             0,
             0,
@@ -1578,7 +1593,7 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
-            self.chunked_req_outcome = ChunkedReqOutcome.RAN
+            req.unstashed_chunk = True
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
