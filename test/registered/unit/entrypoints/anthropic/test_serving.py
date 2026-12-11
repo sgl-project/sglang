@@ -1193,6 +1193,7 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertNotIn("error", types)
         message_delta = next(e for e in events if e["type"] == "message_delta")
         self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
+        self.assertIsNone(message_delta["delta"]["stop_sequence"])
 
     def test_stream_upstream_error_envelope_is_forwarded(self):
         """OpenAI handler streaming-error JSON must surface real type/message."""
