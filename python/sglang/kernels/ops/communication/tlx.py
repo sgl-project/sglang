@@ -7,6 +7,8 @@
   every peer's copy of ``x`` from a symmetric ``Workspace`` (``make_workspace``); ``x`` must be a view of that
   workspace's input (``Workspace.offset(x)`` is not None). ``srt/rocm_muse_spark/sequence_parallel.py`` owns the
   workspace.
+* ``all_gather_columns``: an all-gather along the last dimension on the same workspace and barriers
+  (``tlx_all_gather_columns``), each peer's ``[rows, C]`` pulled into its column block of ``[rows, world * C]``.
 
 * ``mm_all_reduce_norm_residual_norm``: a row-parallel projection (this rank's ``x [T, K]`` against its ``[H, K]`` weight
   columns), its all-reduce and the residual-stream boundary of ``layernorm.tlx.norm_residual_norm`` in one persistent
@@ -187,6 +189,26 @@ def reduce_scatter(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
     )
 
     _reduce_scatter(x, workspace, out)
+
+
+def all_gather_columns_supported(x: torch.Tensor, workspace, out: torch.Tensor) -> bool:
+    """Whether ``all_gather_columns`` takes ``x [rows, C]`` (a 16-byte-aligned view of ``workspace``'s input, rows of
+    whole 16-byte vectors) into ``out [rows, world * C]``."""
+    from sglang.kernels.ops.communication.tlx_all_gather_columns import (
+        all_gather_columns_supported as _supported,
+    )
+
+    return _supported(x, workspace, out)
+
+
+def all_gather_columns(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
+    """``out[:, p * C:(p + 1) * C]`` = rank ``p``'s ``x [rows, C]``: the all-gather along the last dimension, pulled
+    straight into the column blocks (no rank-major buffer and permute copy)."""
+    from sglang.kernels.ops.communication.tlx_all_gather_columns import (
+        all_gather_columns as _all_gather_columns,
+    )
+
+    _all_gather_columns(x, workspace, out)
 
 
 def all_to_all(x: torch.Tensor, workspace, out: torch.Tensor) -> None:

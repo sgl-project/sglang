@@ -27,6 +27,7 @@ from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -1638,6 +1639,8 @@ class DFlashDraftModel(nn.Module):
             y = rowmajor_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
+        if (gathered := decode_gathers.gather_columns(y)) is not None:
+            return gathered
         return parallel.tp_group.all_gather(y, dim=-1)
 
     @torch.no_grad()

@@ -1777,12 +1777,8 @@ class LogitsProcessor(nn.Module):
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
 
-    def _gather_softcap_fused(
-        self,
-        logits: torch.Tensor,
-        logits_metadata: Optional[LogitsMetadata],
-        use_buffer: bool,
-    ) -> torch.Tensor:
+    def _gather_vocab_shards(self, logits: torch.Tensor) -> torch.Tensor:
+        """Every TP rank's ``[tokens, shard]`` logits, rank-major: ``[world, tokens, shard]``."""
         group = get_parallel().tp_group
         num_tokens, shard_width = logits.shape
         gathered = torch.empty(
@@ -1791,7 +1787,17 @@ class LogitsProcessor(nn.Module):
             device=logits.device,
         )
         group.all_gather_into_tensor(gathered.view(-1, shard_width), logits)
-        width = min(self.vocab_size, group.world_size * shard_width)
+        return gathered
+
+    def _gather_softcap_fused(
+        self,
+        logits: torch.Tensor,
+        logits_metadata: Optional[LogitsMetadata],
+        use_buffer: bool,
+    ) -> torch.Tensor:
+        num_tokens, shard_width = logits.shape
+        gathered = self._gather_vocab_shards(logits)
+        width = min(self.vocab_size, gathered.shape[0] * shard_width)
         output = logits_metadata.next_token_logits_buffer if use_buffer else None
         if output is None or tuple(output.shape) != (num_tokens, width):
             output = torch.empty(

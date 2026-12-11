@@ -72,6 +72,7 @@ from sglang.srt.configs.muse_spark import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -186,6 +187,12 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
             logits = logits + embedding_bias
         return logits
 
+    def _gather_vocab_shards(self, logits: torch.Tensor) -> torch.Tensor:
+        gathered = decode_gathers.gather_rank_major(logits)
+        if gathered is None:
+            gathered = super()._gather_vocab_shards(logits)
+        return gathered
+
 
 _FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
 # Decode / verify attention o_proj + all-reduce + boundary in one TLX launch; the workspace is made at load time.
@@ -212,6 +219,11 @@ def _make_fused_o_proj_workspace(hidden: int) -> None:
     _fused_o_proj_ws = tlx_comm.make_mm_all_reduce_norm_residual_norm_workspace(
         hidden, group.device_group
     )
+
+
+# The decode gathers' workspace holds 16 requests of an 8-token verify block of FP32 vocab-shard logits; wider batches
+# take the default gathers. Arbitrary; it costs about twice that per rank (input + scratch).
+_DECODE_GATHER_MAX_ROWS = 128
 
 
 # gfx950 only: gfx1250 has its own split-K head configs (_gfx1250_lmhead_applies).
@@ -2779,6 +2791,9 @@ class MuseSparkTextForCausalLM(nn.Module):
     @torch.no_grad()
     def post_load_weights(self) -> None:
         _make_fused_o_proj_workspace(int(self.config.hidden_size))
+        decode_gathers.make_workspace(
+            _DECODE_GATHER_MAX_ROWS * int(self.lm_head.weight.shape[0]) * 4
+        )
         moe_layers = [
             layer.mlp
             for layer in self.model.layers

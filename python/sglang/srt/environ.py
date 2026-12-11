@@ -1221,6 +1221,11 @@ class Envs:
     # of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled reads are link-bound from about 8 MB per
     # rank, where RCCL's all-gather is faster.
     SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
+    # gfx950 Muse Spark decode steps: the FP32 vocab-shard logits gather before the final softcap (target verify of
+    # sampled batches) and the DFlash context fc's column-slice gather run pulled TLX all-gathers on their own workspace
+    # (srt/layers/communication/muse_spark_decode_gathers.py) instead of aiter's custom all-gather (+ the permute copy).
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton).
+    SGLANG_USE_TLX_DECODE_GATHERS = EnvBool(False)
     SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
     SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
     # Set by someone bisecting a numerical or performance regression to an
