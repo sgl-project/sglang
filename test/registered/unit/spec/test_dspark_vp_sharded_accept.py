@@ -152,7 +152,7 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
 
         peers = threading.local()
 
-        def _run_sharded(sim_lens, *, local_batches=False, cutoff=None):
+        def _run_sharded(sim_lens, *, local_batches=False, cutoff=None, idle_rank=None):
             barrier = threading.Barrier(world)
             staged, gathered, outputs, errors = (
                 [None] * world,
@@ -183,6 +183,17 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
                             width=shard_w,
                             gather=SimpleNamespace(gather_stacked=_gather),
                         )
+                        if rank == idle_rank:
+                            outputs[rank] = dspark_verify.accept_vp_shards(
+                                peers.group,
+                                shard,
+                                DraftNoise(123, offset),
+                                target_logits=target[:, start:end].contiguous(),
+                                draft_logits=draft[:, :, start:end].contiguous(),
+                                slots=slots,
+                                simulated_num_correct_drafts=sim_lens,
+                            )
+                            return
                         block = DraftBlockResult(
                             draft_tokens=cands[rows, 1:],
                             corrected_logits=draft[:, :, start:end].contiguous(),
@@ -262,6 +273,11 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
             for rank_out in _run_sharded(sim_lens):
                 for a, b in zip(ref, rank_out):
                     self.assertTrue(torch.equal(a, b))
+
+            idle, active = _run_sharded(sim_lens, local_batches=True, idle_rank=0)
+            for empty_rows, local, expected in zip(idle, active, ref):
+                self.assertEqual(empty_rows.numel(), 0)
+                torch.testing.assert_close(local, expected[2:])
 
             for cutoff in (None, torch.tensor([1, 6, 2, 1], device=dev)):
                 expected = accept_sampling_sharded(

@@ -40,9 +40,6 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.nvlink_vocab_gather import (
-    pack_and_gather_verify_meta,
-)
 from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
@@ -65,6 +62,7 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    accept_vp_shards,
     resolve_verify_shards,
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
@@ -365,26 +363,14 @@ class TargetVerifyExecutor:
             need_full_draft=False,
         )
         if use_vp_sharded:
-            shard = markov_head.vocab_shard
-            vp_cands, vp_temps, vp_sim_lens = pack_and_gather_verify_meta(
-                shard.gather.gather_stacked,
-                bsg=bsg,
-                slots=slots,
-                device=device,
-                has_sim_len=self._simulated_num_correct_drafts is not None,
-            )
-            accept_sampling_sharded(
-                candidates=vp_cands,
+            accept_vp_shards(
+                vp_group,
+                markov_head.vocab_shard,
+                noise,
                 target_logits=logits_output.next_token_logits,
-                draft_logits=draft_sampler.step_logits[: vp_size * bsg],
-                temperatures=vp_temps,
-                vocab_start=shard.start,
-                width=shard.width,
-                gather_stacked=shard.gather.gather_stacked,
-                key=noise.key,
-                offset=noise.offset,
-                target_sharded=True,
-                simulated_num_correct_drafts=vp_sim_lens,
+                draft_logits=draft_sampler.step_logits,
+                slots=slots,
+                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             )
 
     def run_non_compact(
@@ -1448,48 +1434,18 @@ def accept_draft_tokens(
             lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
         )
         if vp_group is not None:
-            vp_size = vp_group.world_size
-            vp_rank = vp_group.rank_in_group
-            bs, slots = candidates.shape
-            bsg = target_logits.shape[0] // (vp_size * slots)
-            vp_cands, vp_temps, vp_sim_lens = pack_and_gather_verify_meta(
-                shard.gather.gather_stacked,
-                bsg=bsg,
-                slots=slots,
-                device=candidates.device,
+            sampled = accept_vp_shards(
+                vp_group,
+                shard,
+                draft_block.noise,
+                target_logits=target_logits,
+                draft_logits=draft_block.corrected_logits,
+                slots=candidates.shape[1],
                 candidates=candidates,
                 temperatures=draft_block.temperatures,
+                cutoff_verify_lens=cutoff_verify_lens,
                 simulated_num_correct_drafts=simulated_num_correct_drafts,
             )
-            vp_len, vp_bonus, vp_trim = accept_sampling_sharded(
-                candidates=vp_cands,
-                target_logits=target_logits,
-                draft_logits=draft_block.corrected_logits[: vp_size * bsg],
-                temperatures=vp_temps,
-                vocab_start=shard.start,
-                width=shard.width,
-                gather_stacked=shard.gather.gather_stacked,
-                key=draft_block.noise.key,
-                offset=draft_block.noise.offset,
-                target_sharded=True,
-                simulated_num_correct_drafts=vp_sim_lens,
-            )
-            start = vp_rank * bsg
-            local_len = vp_len[start : start + bs]
-            local_bonus = vp_bonus[start : start + bs]
-            local_trim = vp_trim[start : start + bs]
-            if cutoff_verify_lens is not None:
-                cap = cutoff_verify_lens[:bs].to(local_len.dtype) - 1
-                capped = torch.minimum(local_len, cap)
-                local_trim = local_len - capped
-                trimmed = capped < local_len
-                row_idx = torch.arange(bs, device=candidates.device)
-                col_idx = torch.clamp(capped + 1, max=slots - 1).long()
-                local_bonus = torch.where(
-                    trimmed, candidates[row_idx, col_idx], local_bonus
-                )
-                local_len = capped
-            sampled = (local_len, local_bonus, local_trim)
         else:
             sampled = accept_sampling_sharded(
                 candidates=candidates,
