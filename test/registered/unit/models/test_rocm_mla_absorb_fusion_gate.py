@@ -19,6 +19,7 @@ import torch
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
+    forward_mla,
     forward_mla_rocm,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -240,6 +241,194 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
         for table, expected in ((cos, torch.cos), (sin, torch.sin)):
             self.assertEqual(table.stride(), (rope.rotary_dim, 1))
             torch.testing.assert_close(table[position], expected(position * inv_freq))
+
+
+class _MonoPreAttn(forward_mla_rocm.DeepseekMLARocmForwardMixin):
+    _split_q_nope_pe = forward_mla.DeepseekMLAForwardMixin._split_q_nope_pe
+
+    def __init__(
+        self,
+        *,
+        pre: dict,
+        use_dsa: bool = True,
+        indexer=None,
+        dcp_size: int = 1,
+        q_rep_phase: bool = False,
+        has_w_kc_qrep: bool = False,
+        has_q_b_proj_qrep: bool = False,
+        run_indexer: bool = True,
+    ):
+        self.q_lora_rank = 16
+        self.kv_lora_rank = 8
+        self.qk_nope_head_dim = 4
+        self.qk_rope_head_dim = 4
+        self.qk_head_dim = 8
+        self.num_local_heads = 2
+        self.dcp_size = dcp_size
+        self.use_dsa = use_dsa
+        self.use_deep_gemm_bmm = False
+        self.save_kv_cache = False
+        self.rotary_emb = None
+        self.w_kc_qrep = torch.empty(1) if has_w_kc_qrep else None
+        self.q_b_proj_qrep_weight = torch.empty(1) if has_q_b_proj_qrep else None
+        self.indexer = indexer
+        self.layer_id = 3
+        self._q_rep_phase = q_rep_phase
+        self._run_indexer = run_indexer
+        self._mono_pre = pre
+
+    def is_dcp_q_replicate_phase(self, forward_batch):
+        return self._q_rep_phase
+
+    def is_dcp_mla_decode_phase(self, forward_batch):
+        return True
+
+    def _dcp_q_gather_dtype(self):
+        return None
+
+    def should_run_indexer(self, prev_topk_indices=None):
+        return self._run_indexer
+
+    def _applies_rope_in_prepare(self, forward_batch):
+        return False
+
+
+def _mono_pre(*, rows: int, q_heads: int, include_q_lora: bool = True) -> dict:
+    pre = {
+        "q": torch.zeros(rows, q_heads * 8, dtype=torch.bfloat16),
+        "latent": torch.zeros(rows, 12, dtype=torch.bfloat16),
+        "k_nope": torch.zeros(rows, 8, dtype=torch.bfloat16),
+        "q_nope_out": torch.zeros(rows, q_heads, 8, dtype=torch.bfloat16),
+    }
+    if include_q_lora:
+        pre["q_lora"] = torch.zeros(rows, 16, dtype=torch.bfloat16)
+    return pre
+
+
+def _prepare(
+    attn: _MonoPreAttn,
+    *,
+    rows: int,
+    prev_topk_indices=None,
+    gather_calls=None,
+):
+    def _gather(q_nope_out, q_pe, dtype):
+        if gather_calls is not None:
+            gather_calls.append((q_nope_out, q_pe, dtype))
+        return q_nope_out, q_pe
+
+    with mock.patch.object(
+        forward_mla_rocm,
+        "all_gather_q_for_mla_decode",
+        side_effect=_gather,
+    ):
+        return attn.forward_absorb_rocm_prepare(
+            positions=torch.zeros(rows, dtype=torch.int64),
+            hidden_states=torch.zeros(rows, 16, dtype=torch.bfloat16),
+            forward_batch=_batch(ForwardMode.TARGET_VERIFY),
+            zero_allocator=None,
+            prev_topk_indices=prev_topk_indices,
+        )
+
+
+class TestMonoPreQReplicateShape(CustomTestCase):
+    def test_q_heads_follow_q_replicate_active(self):
+        """Replicated full-head Q keeps the token count and skips the DCP Q gather.
+
+        Q stays at local heads and runs the DCP Q gather unless the q-replicate phase is on and both replicated weights exist.
+        """
+        cases = [
+            (True, True, True, 16, False),
+            (False, True, True, 2, True),
+            (True, False, False, 2, True),
+            (True, True, False, 2, True),
+            (True, False, True, 2, True),
+        ]
+        for q_rep_phase, has_w_kc, has_q_b, q_heads, expect_gather in cases:
+            with self.subTest(
+                q_rep_phase=q_rep_phase, has_w_kc=has_w_kc, has_q_b=has_q_b
+            ):
+                attn = _MonoPreAttn(
+                    pre=_mono_pre(rows=4, q_heads=q_heads),
+                    dcp_size=8,
+                    q_rep_phase=q_rep_phase,
+                    has_w_kc_qrep=has_w_kc,
+                    has_q_b_proj_qrep=has_q_b,
+                    run_indexer=False,
+                )
+                gather_calls = []
+                result = _prepare(attn, rows=4, gather_calls=gather_calls)
+                q_pe, q_nope_out = result[0], result[2]
+                self.assertEqual(tuple(q_pe.shape), (4, q_heads, 4))
+                self.assertEqual(tuple(q_nope_out.shape), (4, q_heads, 8))
+                if expect_gather:
+                    self.assertEqual(len(gather_calls), 1)
+                    gathered_q_nope_out, gathered_q_pe, _ = gather_calls[0]
+                    self.assertEqual(tuple(gathered_q_pe.shape), (4, 2, 4))
+                    self.assertEqual(tuple(gathered_q_nope_out.shape), (4, 2, 8))
+                else:
+                    self.assertEqual(gather_calls, [])
+
+    def test_mismatched_q_width_raises_instead_of_silently_reshaping(self):
+        """A Q whose shape disagrees with the latent row count or active head width raises ValueError."""
+        cases = [
+            # 8 rows of local-width Q fill one full-head row, so view(-1, ...) would pass.
+            ("local_width_under_q_replicate", _mono_pre(rows=8, q_heads=2)),
+            # Same total elements (1024) as (8, 16, 8) with wrong row count, so bare view(8, 16, 8) would pass.
+            (
+                "same_numel_wrong_rows",
+                {
+                    **_mono_pre(rows=8, q_heads=16),
+                    "q": torch.zeros(16, 64, dtype=torch.bfloat16),
+                },
+            ),
+        ]
+        for label, pre in cases:
+            with self.subTest(case=label):
+                attn = _MonoPreAttn(
+                    pre=pre,
+                    dcp_size=8,
+                    q_rep_phase=True,
+                    has_w_kc_qrep=True,
+                    has_q_b_proj_qrep=True,
+                    run_indexer=False,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, r"_mono_pre\['q'\].*q_replicate_active=True"
+                ):
+                    _prepare(attn, rows=8)
+
+
+class TestMonoPreIndexerGuard(CustomTestCase):
+    def test_mono_pre_runs_indexer_only_for_dsa(self):
+        """A non-DSA handoff without q_lora returns no top-k indices.
+
+        A DSA handoff runs the indexer, or reuses the previous layer's top-k without it.
+        """
+        pre = _mono_pre(rows=2, q_heads=2, include_q_lora=False)
+        result = _prepare(_MonoPreAttn(pre=pre, use_dsa=False), rows=2)
+        self.assertIs(result[2], pre["q_nope_out"])
+        self.assertIsNone(result[7])
+
+        sentinel = torch.tensor([[0, 1], [1, 0]])
+        calls = []
+
+        def fake_indexer(**kwargs):
+            calls.append(kwargs)
+            return sentinel
+
+        attn = _MonoPreAttn(pre=_mono_pre(rows=2, q_heads=2), indexer=fake_indexer)
+        self.assertIs(_prepare(attn, rows=2)[7], sentinel)
+        self.assertEqual(len(calls), 1)
+
+        prev = torch.tensor([[1, 0], [0, 1]])
+        attn = _MonoPreAttn(
+            pre=_mono_pre(rows=2, q_heads=2),
+            indexer=fake_indexer,
+            run_indexer=False,
+        )
+        self.assertIs(_prepare(attn, rows=2, prev_topk_indices=prev)[7], prev)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":
