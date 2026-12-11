@@ -13,6 +13,10 @@ from typing import Any, Literal, Optional
 
 import msgspec
 
+# Bump whenever snapshot policy or interpretation changes so older snapshots
+# produce a different LoadSpec digest and cleanly miss instead of failing load.
+SNAPSHOT_REVISION = 1
+
 
 class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Everything that decides the weights one rank loads; see build_load_spec.
@@ -84,17 +88,14 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     bf16_gemm_backend: str
     flashinfer_cutedsl_swap_ab: Optional[bool]
     enable_fp32_lm_head: bool
-    # LoRA flags affect post-load weight fusions/packing (some models check
-    # enable_lora directly, others inspect lora_paths or lora_backend).
-    enable_lora: bool = False
-    has_lora_paths: bool = False
-    lora_backend: str = ""
 
     # Environment: the process that post-processes the weights.
+    platform: str = ""
     device_capability: str
     torch_version: str
     # sglang and the kernel libraries that repack weights, "name=version;...".
     code_versions: str = ""
+    snapshot_revision: int = SNAPSHOT_REVISION
 
     # ROCm-specific preparation. Unquantized MoE weights can be preshuffled
     # without changing their shape or dtype. Compare the layout before moving
@@ -142,9 +143,6 @@ class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     # Tensors, changed values and the expert map; only load-diff decodes it. It
     # names its own format, which load_diff.preflight checks before any fetch.
     load_diff: bytes
-    # config.SNAPSHOT_POLICY_DIGEST of the owner: a reader under another
-    # policy refuses the snapshot.
-    policy_digest: bytes
     # The owner's raw load as the validator described it; only the validator reads it.
     # It names its own format, which validator.preflight checks before any fetch.
     attestation: bytes

@@ -104,7 +104,6 @@ from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_paddin
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
-    notify_model_constructed,
     set_default_torch_dtype,
 )
 from sglang.srt.utils.device import is_cuda_alike
@@ -366,15 +365,7 @@ def _initialize_model(
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
     model = model_class(**kwargs)
-    # Optional: modules and attributes that loading would otherwise add, as
-    # placeholders the checkpoint load fills. It runs on meta too, before
-    # anything records construction, so a weight cache reader's skeleton
-    # has them; it must be deterministic and leave global state alone.
-    prepare = getattr(model, "prepare_snapshot_structure", None)
-    if prepare is not None:
-        prepare()
     check_stage_producers(model)
-    notify_model_constructed(model)
     return model
 
 
@@ -422,9 +413,6 @@ class BaseModelLoader(ABC):
     ) -> Optional[QuantizationConfig]:
         """The quant config this loader constructs ``model_config``'s model with."""
         return _get_quantization_config(model_config, self.load_config)
-
-    def close(self) -> None:
-        """Release resources held for a rejected load."""
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:
@@ -1112,6 +1100,37 @@ class DefaultModelLoader(BaseModelLoader):
 
         return model
 
+    def construct_model(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Construct the model on ``device_config.device`` before loading weights."""
+        target_device = torch.device(device_config.device)
+        quant_config = self.model_quant_config(model_config)
+        with set_default_torch_dtype(model_config.dtype), target_device:
+            return _initialize_model(
+                model_config,
+                self.load_config,
+                quant_config,
+            )
+
+    def load_weights(
+        self,
+        *,
+        model: nn.Module,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Load checkpoint weights into a constructed ``model`` and post-process."""
+        target_device = torch.device(device_config.device)
+        with set_default_torch_dtype(model_config.dtype):
+            self.load_weights_and_postprocess(
+                model, self._get_all_weights(model_config, model), target_device
+            )
+        return model.eval()
+
     def load_model(
         self,
         *,
@@ -1126,21 +1145,12 @@ class DefaultModelLoader(BaseModelLoader):
             # For full ModelOpt quantization, use ModelOptModelLoader
             return model.eval()
 
-        target_device = torch.device(device_config.device)
-        quant_config = self.model_quant_config(model_config)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
-
-        return model.eval()
+        model = self.construct_model(
+            model_config=model_config, device_config=device_config
+        )
+        return self.load_weights(
+            model=model, model_config=model_config, device_config=device_config
+        )
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):

@@ -43,7 +43,8 @@ def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
 def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
     """The ranks that vote on one load, from ``LoadConfig.load_group``.
 
-    Pass the result to pre_load_check, and the same object to publish_snapshot.
+    SnapshotLoader resolves this inside load_model() and reuses the same group
+    for publish_snapshot().
     The default is every rank of a distributed run: each TP and PP rank, across
     nodes (EP and DP groups are subsets of those ranks and add none). A single
     process has no group (None), and an explicit None, as for collective

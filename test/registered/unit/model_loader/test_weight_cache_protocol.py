@@ -55,7 +55,7 @@ from sglang.srt.weight_cache.protocol import (
     recv_msg,
     send_msg,
 )
-from sglang.srt.weight_cache.schema import LoadSpec
+from sglang.srt.weight_cache.schema import SNAPSHOT_REVISION, LoadSpec
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
@@ -227,16 +227,38 @@ class TestLoadSpec(CustomTestCase):
                 *(
                     "flashinfer_cutedsl_swap_ab",
                     "enable_fp32_lm_head",
-                    "enable_lora",
-                    "has_lora_paths",
-                    "lora_backend",
                 ),
                 # Environment.
-                *("device_capability", "torch_version", "code_versions"),
+                *(
+                    "platform",
+                    "device_capability",
+                    "torch_version",
+                    "code_versions",
+                    "snapshot_revision",
+                ),
                 # ROCm-specific preparation.
                 "rocm_moe_weight_layout",
             ),
         )
+
+    def test_the_spec_records_the_platform_and_snapshot_revision(self):
+        from sglang.srt.platforms import current_platform
+
+        with mock.patch.object(current_platform, "device_name", "cuda"):
+            cuda_spec = _make_load_spec()
+        with mock.patch.object(current_platform, "device_name", "rocm"):
+            rocm_spec = _make_load_spec()
+        self.assertEqual((cuda_spec.platform, rocm_spec.platform), ("cuda", "rocm"))
+        self.assertEqual(cuda_spec.snapshot_revision, SNAPSHOT_REVISION)
+        rev_spec = msgspec.structs.replace(
+            cuda_spec, snapshot_revision=SNAPSHOT_REVISION + 1
+        )
+        for other in (rocm_spec, rev_spec):
+            for include_rank in (True, False):
+                self.assertNotEqual(
+                    cuda_spec.digest(include_rank=include_rank),
+                    other.digest(include_rank=include_rank),
+                )
 
     def test_the_spec_records_the_code_that_post_processes_weights(self):
         import importlib.metadata
@@ -866,9 +888,12 @@ class TestLoadSpecMismatches(CustomTestCase):
             ("moe_a2a_backend", "mooncake"),
             ("moe_runner_backend", "flashinfer_trtllm_routed"),
             ("fp8_gemm_runner_backend", "cutlass"),
+            ("platform", "other_platform"),
             ("device_capability", "0.0"),
             ("torch_version", "0.0.0"),
             ("code_versions", "sglang=0.0.0"),
+            ("snapshot_revision", SNAPSHOT_REVISION + 1),
+            ("rocm_moe_weight_layout", "aiter_16x16"),
         ):
             with self.subTest(field=field):
                 other = {**base, field: value}

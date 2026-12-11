@@ -195,6 +195,17 @@ class WeightTransport(ABC):
         (e.g. object stores) override this to False."""
         return True
 
+    @property
+    def preloaded_weights_bytes(self) -> Optional[int]:
+        """Reader, after fetch: rank-local device weight memory already
+        resident before load_model (e.g. mapped from a co-resident daemon).
+
+        Return an exact byte count (such as VMM allocation bytes), or None to
+        let SnapshotLoader estimate it from the manifest's mapped storages.
+        Ignored when ``zero_copy`` is False.
+        """
+        return None
+
 
 class WeightCacheTransportBackend(ABC):
     name: str

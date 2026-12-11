@@ -298,40 +298,16 @@ def handle_load_format(server_args: Any):
             "that selects IPC loading automatically."
         )
 
-    # Speculative decoding loads an extra draft model whose weights the
-    # daemon does not export, so refuse the combination up front instead of
-    # failing deep inside draft-worker load (draft-model daemon TBD).
-    if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--weight-cache-mode is not supported together with speculative "
-            "decoding (--speculative-algorithm): the weight cache daemon does "
-            "not export the draft model's weights. Disable one of them "
-            "(--weight-cache-mode off) for this configuration."
-        )
+    if cfg.weight_cache_mode != "off":
+        from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
 
-    # Elastic EP moves a rank's expert shard when it recovers or joins (an
-    # expert-rank offset the daemon of its GPU does not hold) and rearms EPLB
-    # rebalancing, which would rewrite the weights the daemon shares.
-    if cfg.weight_cache_mode != "off" and cfg.elastic_ep_backend is not None:
-        raise ValueError(
-            "--weight-cache-mode is not supported together with elastic EP "
-            "(--elastic-ep-backend): a recovering or joining rank serves another "
-            "expert shard than the weight cache daemon of its GPU holds, and "
-            "elastic EP rebalancing would rewrite the weights the daemon shares. "
-            "Disable one of them (--weight-cache-mode off) for this configuration."
+        reason = weight_cache_incompatibility(
+            speculative_algorithm=cfg.speculative_algorithm,
+            elastic_ep_backend=cfg.elastic_ep_backend,
+            enable_eplb=bool(cfg.enable_eplb),
         )
-
-    # EPLB rebalancing moves experts between ranks in place, in the weights the
-    # daemon shares with every engine attached to it.
-    if cfg.weight_cache_mode != "off" and cfg.enable_eplb:
-        raise ValueError(
-            "--weight-cache-mode is not supported together with --enable-eplb: "
-            "EPLB rebalancing moves experts in place, which would rewrite the "
-            "expert weights the weight cache daemon shares. A static expert "
-            "layout (--init-expert-location, --ep-num-redundant-experts) needs no "
-            "--enable-eplb. Disable one of them (--weight-cache-mode off) for "
-            "this configuration."
-        )
+        if reason is not None:
+            raise ValueError(reason)
 
 
 def validate_transfer_engine(server_args: Any):

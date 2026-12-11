@@ -9,8 +9,6 @@ import json
 import os
 from typing import TYPE_CHECKING, Optional
 
-import msgspec
-
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.environ import envs
@@ -32,10 +30,21 @@ from sglang.srt.model_loader.loader import (
 )
 from sglang.srt.model_loader.utils import get_model_architecture
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_lora, get_model, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_model,
+    get_parallel,
+    get_spec,
+)
 
-from .protocol import compute_env_stamp, hash_quant_config, resolve_cache_quantization
-from .schema import LoadSpec
+from .protocol import (
+    compute_env_stamp,
+    hash_quant_config,
+    resolve_cache_quantization,
+    weight_cache_incompatibility,
+)
+from .schema import SNAPSHOT_REVISION, LoadSpec
 
 if TYPE_CHECKING:
     import torch
@@ -268,11 +277,9 @@ def build_load_spec(
         bf16_gemm_backend=get_bf16_gemm_backend().value,
         flashinfer_cutedsl_swap_ab=swap_ab,
         enable_fp32_lm_head=execution.features.enable_fp32_lm_head,
-        enable_lora=bool(get_lora().enable_lora),
-        has_lora_paths=bool(get_lora().lora_paths),
-        lora_backend=str(get_lora().lora_backend) if get_lora().enable_lora else "",
         # Environment.
         **compute_env_stamp(),
+        snapshot_revision=SNAPSHOT_REVISION,
         # ROCm-specific preparation.
         rocm_moe_weight_layout=rocm_moe_weight_layout,
     )
@@ -281,50 +288,6 @@ def build_load_spec(
 # Quantization methods a snapshot may carry. Add one only with its raw-load
 # parity record (roadmap E2).
 _SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
-
-
-class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
-    """Launch settings, beyond LoadSpec, that decide whether a load may use a
-    snapshot. The engine and the owner read them with snapshot_settings()."""
-
-    ple_offload_embedding: bool = False
-    elastic_ep: bool = False
-    enable_layernorm_sp: bool = False
-    enable_paged_experts: bool = False
-    kt_cpu_experts: bool = False
-    nvfp4_phase_layout: bool = False
-    fuse_swiglu_interleaved: bool = False
-
-
-def snapshot_settings() -> SnapshotSettings:
-    """The SnapshotSettings of the current launch, from the runtime context."""
-    moe = get_exec().moe
-    return SnapshotSettings(
-        ple_offload_embedding=bool(get_exec().offload.ple_offload_embedding),
-        elastic_ep=moe.elastic_ep_backend is not None,
-        enable_layernorm_sp=bool(get_parallel().enable_layernorm_sp),
-        enable_paged_experts=bool(moe.enable_paged_experts),
-        kt_cpu_experts=moe.kt_weight_path is not None,
-        nvfp4_phase_layout=envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
-        fuse_swiglu_interleaved=envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
-    )
-
-
-# Settings under which no snapshot is used yet, with the reason.
-_RAW_ONLY_SETTINGS = (
-    ("ple_offload_embedding", "PLE offload keeps the PLE table in host memory"),
-    ("elastic_ep", "elastic EP moves experts between ranks"),
-    ("enable_layernorm_sp", "layernorm sequence parallelism is not covered"),
-    ("enable_paged_experts", "paged experts keep expert weights outside the model"),
-    ("kt_cpu_experts", "KTransformers keeps experts in host memory"),
-    ("nvfp4_phase_layout", "the SM120 NVFP4 phase layout is not covered"),
-    (
-        "fuse_swiglu_interleaved",
-        # Whether W13 rows get interleaved also depends on LoRA and the
-        # environment, which LoadSpec does not record.
-        "the MoE W13 interleave changes the layout under one LoadSpec",
-    ),
-)
 
 # Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
 # support record: a model may write its weights during inference, or hold state
@@ -349,44 +312,83 @@ _SNAPSHOT_CHECKPOINT_FORMATS = frozenset(
     }
 )
 
-# The policy of snapshot_support and require_checkpoint_loader, published in
-# every manifest: an owner and a reader under different policies refuse each
-# other. Bump the revision whenever a rule changes its meaning, and list every rule.
-_SNAPSHOT_POLICY = (
-    "sglang-snapshot-policy",
-    1,
-    (
-        "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
-        "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
-        "checkpoint-formats:"
-        + ",".join(sorted(f.value for f in _SNAPSHOT_CHECKPOINT_FORMATS)),
-        "no-draft",
-        "no-eplb",
-        *(f"no-{name}" for name, _ in _RAW_ONLY_SETTINGS),
-    ),
-)
-SNAPSHOT_POLICY_DIGEST = hashlib.sha256(
-    msgspec.msgpack.encode(_SNAPSHOT_POLICY)
-).digest()
+
+def _raw_only_settings() -> tuple[tuple[str, bool, str], ...]:
+    """Snapshot-only raw-only launch settings read from runtime context and env."""
+    execution = get_exec()
+    moe = execution.moe
+    lora = get_lora()
+    return (
+        (
+            "enable_lora",
+            bool(lora.enable_lora or lora.lora_paths),
+            "LoRA is not covered by snapshot loading",
+        ),
+        (
+            "ple_offload_embedding",
+            bool(execution.offload.ple_offload_embedding),
+            "PLE offload keeps the PLE table in host memory",
+        ),
+        (
+            "enable_layernorm_sp",
+            bool(get_parallel().enable_layernorm_sp),
+            "layernorm sequence parallelism is not covered",
+        ),
+        (
+            "enable_paged_experts",
+            bool(moe.enable_paged_experts),
+            "paged experts keep expert weights outside the model",
+        ),
+        (
+            "kt_cpu_experts",
+            moe.kt_weight_path is not None,
+            "KTransformers keeps experts in host memory",
+        ),
+        (
+            "nvfp4_phase_layout",
+            envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
+            "the SM120 NVFP4 phase layout is not covered",
+        ),
+        (
+            "fuse_swiglu_interleaved",
+            envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
+            # Whether W13 rows get interleaved also depends on LoRA and the
+            # environment, which LoadSpec does not record.
+            "the MoE W13 interleave changes the layout under one LoadSpec",
+        ),
+    )
 
 
-def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[str]:
-    """None if this load may use a snapshot, else why every rank loads raw."""
-    if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
-        return f"no snapshot support record for model class {spec.model_class!r}"
+def snapshot_support(spec: LoadSpec) -> Optional[str]:
+    """None if this load may use a snapshot, else why every rank loads raw.
+
+    Reads launch settings from the runtime context and shares the speculative /
+    elastic-EP / EPLB checks with ``arg_groups/model_path_hook.py`` through
+    ``weight_cache_incompatibility``.
+    """
+    moe = get_exec().moe
+    reason = weight_cache_incompatibility(
+        speculative_algorithm=get_spec().speculative_algorithm,
+        elastic_ep_backend=moe.elastic_ep_backend,
+        enable_eplb=spec.enable_eplb or bool(moe.enable_eplb),
+    )
+    if reason is not None:
+        return reason
     if spec.role == "draft":
         return "a draft loads raw: LoadSpec records the target's MoE backends"
+    if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
+        return f"no snapshot support record for model class {spec.model_class!r}"
     if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
-    if spec.enable_eplb:
-        return "EPLB rewrites expert weights in place"
-    for name, reason in _RAW_ONLY_SETTINGS:
-        if getattr(settings, name):
-            return reason
+    for _, active, raw_reason in _raw_only_settings():
+        if active:
+            return raw_reason
     return None
 
 
-def require_checkpoint_loader(loader: BaseModelLoader) -> None:
+def require_checkpoint_loader(
+    loader: BaseModelLoader, model_config: Optional[ModelConfig] = None
+) -> None:
     """Allow only audited checkpoint loaders to supply a snapshot reference."""
     load_format = loader.load_config.load_format
     if (
@@ -396,4 +398,10 @@ def require_checkpoint_loader(loader: BaseModelLoader) -> None:
         raise ValueError(
             f"Cannot publish a snapshot from {type(loader).__name__} "
             f"(load format {load_format!s}). A direct checkpoint load is required."
+        )
+    if model_config is not None and getattr(model_config, "modelopt_quant", None):
+        raise ValueError(
+            "Cannot publish a snapshot from a ModelOpt quantization load "
+            f"(modelopt_quant={model_config.modelopt_quant!r}). "
+            "A direct checkpoint load is required."
         )
