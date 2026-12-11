@@ -129,6 +129,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
         cuda_graph_config=None,
         enable_unified_memory=False,
         enable_page_major_kv_layout=False,
+        chunked_prefill_size=8192,
+        disaggregation_mode="null",
         model_config=None,
         **facts,
     ):
@@ -144,6 +146,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             mamba_radix_cache_strategy=mamba_radix_cache_strategy,
             enable_unified_memory=enable_unified_memory,
             enable_page_major_kv_layout=enable_page_major_kv_layout,
+            chunked_prefill_size=chunked_prefill_size,
+            disaggregation_mode=disaggregation_mode,
             # XPU keeps both phases off unless asked; handle_xpu_backends has
             # resolved them by the time this pass runs.
             cuda_graph_config=(
@@ -754,6 +758,8 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                     mamba_radix_cache_strategy="auto",
                     enable_unified_memory=False,
                     enable_page_major_kv_layout=False,
+                    chunked_prefill_size=8192,
+                    disaggregation_mode="null",
                     cuda_graph_config=self._graph_config(),
                 )
             )
@@ -773,6 +779,35 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                     _deterministic_attention_backend(view),
                     {"attention_backend": expected},
                 )
+
+    def test_page_sizes_the_kernels_lack_keep_triton(self):
+        for page_size, expected in (
+            (16, "triton"),
+            (32, "triton"),
+            (256, "triton"),
+            (None, "intel_xpu"),
+            (1, "intel_xpu"),
+            (64, "intel_xpu"),
+            (128, "intel_xpu"),
+        ):
+            with self.subTest(page_size=page_size):
+                self.assertEqual(self._default(page_size=page_size), expected)
+
+    def test_chunked_prefill_not_divisible_by_the_page_keeps_triton(self):
+        cases = (
+            (dict(chunked_prefill_size=64), "triton"),
+            (dict(chunked_prefill_size=192, page_size=128), "triton"),
+            (dict(chunked_prefill_size=64, page_size=64), "intel_xpu"),
+            (dict(chunked_prefill_size=192, page_size=64), "intel_xpu"),
+            (dict(chunked_prefill_size=100, page_size=1), "intel_xpu"),
+            (dict(chunked_prefill_size=-1), "intel_xpu"),
+            (dict(chunked_prefill_size=64, disaggregation_mode="decode"), "intel_xpu"),
+            (dict(tp_size=8, attn_dp_size=8, chunked_prefill_size=512), "triton"),
+            (dict(tp_size=8, attn_dp_size=8, chunked_prefill_size=8192), "intel_xpu"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(**overrides):
+                self.assertEqual(self._default(**overrides), expected)
 
     def test_explicit_backend_is_not_overridden(self):
         # The eligibility guard only picks a default; an explicit intel_xpu
