@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool = False
     SGLANG_DIFFUSION_STAGE_LOGGING: bool = False
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
+    SGLANG_H3_LASER_SP8_PAD_HEADS: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool = True
@@ -393,6 +394,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (9.25 MiB per slot-timestep; 64 x width 4 = 2.31 GiB). A request needs
     # up to num_inference_steps slots; the default covers the 50-step
     # serving schedule, so this is an escape hatch, not a deployment knob.
+    "SGLANG_H3_LASER_SP8_PAD_HEADS": _lazy_bool("SGLANG_H3_LASER_SP8_PAD_HEADS"),
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": _lazy_int(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS", 64
     ),
