@@ -33,6 +33,7 @@ from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
 from sglang.srt.function_call.kimik3_format import (
+    RESPONSE_CLOSE,
     RESPONSE_OPEN,
     THINK_CLOSE,
     TOOLS_OPEN,
@@ -274,34 +275,6 @@ class TestReasonerGrammarBackend(CustomTestCase):
             for token_id in ids:
                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
         self.assertEqual(set(think_end_ids) & set(excluded), set())
-
-    def test_kimi_k3_response_opener_is_registered_as_implicit_end(self):
-        """Kimi K3 exits thinking on <|open|>response<|sep|> as well as
-        <|open|>tools<|sep|>, so ReasonerGrammarObject must watch for both."""
-        backend = _DummyGrammarBackend()
-        backend._dispatch_result = _RecordingGrammar()
-        tokenizer = _DummyTokenizer(
-            {
-                THINK_CLOSE: [7, 8],
-                TOOLS_OPEN: [3, 4],
-                RESPONSE_OPEN: [5, 6],
-            }
-        )
-        reasoner = ReasonerGrammarBackend(
-            backend,
-            SimpleNamespace(detector=KimiK3ReasoningDetector()),
-            tokenizer,
-        )
-        obj = reasoner._init_value_dispatch(
-            ("structural_tag", json.dumps({"type": "test"})), reasoning=True
-        )
-        for token in (10, 5, 6, 20):
-            obj.accept_token(token)
-        self.assertTrue(obj._is_generation())
-        self.assertEqual(obj.grammar.tokens, [5, 6, 20])
-        obj.rollback(2)
-        self.assertTrue(obj._is_thinking())
-        self.assertEqual(obj.grammar.tokens, [])
 
     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
         backend = _DummyGrammarBackend(support_token_filter=True)
@@ -1192,6 +1165,8 @@ class TestRespelledImplicitEnd(CustomTestCase):
         20: "x",
     }
 
+    _UNCHECKED_ANSWER = [_OTHER, _CLOSE, _RESPONSE, _SEP]
+
     class _Tokenizer(_DummyTokenizer):
         def __init__(self, token_map, pieces):
             super().__init__(token_map)
@@ -1208,6 +1183,8 @@ class TestRespelledImplicitEnd(CustomTestCase):
                 THINK_CLOSE: [self._CLOSE, self._THINK, self._SEP],
                 TOOLS_OPEN: [self._OPEN, self._TOOLS, self._SEP],
                 RESPONSE_OPEN: [self._OPEN, self._RESPONSE, self._SEP],
+                RESPONSE_CLOSE: [self._CLOSE, self._RESPONSE, self._SEP],
+                "x" + RESPONSE_CLOSE: self._UNCHECKED_ANSWER,
                 "<|sep|>": [self._SEP],
                 "sep|>": [self._SEP_TEXT],
             },
@@ -1220,8 +1197,9 @@ class TestRespelledImplicitEnd(CustomTestCase):
             ("structural_tag", json.dumps({"type": "test"})), reasoning
         )
 
-    def test_split_channel_name_ends_thinking(self):
+    def test_response_opener_ends_thinking_however_it_is_split(self):
         for respelled in (
+            [self._OPEN, self._RESPONSE, self._SEP],
             [self._OPEN, self._RES, self._PONSE, self._SEP],
             [self._OPEN, self._RESPONSE, self._BAR, self._SEP_TEXT],
             [self._BAR, self._OPEN_TEXT, self._RES, self._PONSE, self._SEP],
@@ -1273,6 +1251,13 @@ class TestRespelledImplicitEnd(CustomTestCase):
             (self._RES, [self._OPEN, self._RES], []),
             (self._RES, [self._OPEN, self._PONSE], []),
             (None, [self._OPEN, self._RES, self._PONSE], []),
+            # Closing a response while thinking makes the reasoning the answer,
+            # so a grammar that rejects free text must not let the turn end there.
+            (self._OTHER, [self._CLOSE], [self._RESPONSE]),
+            (self._OTHER, [self._CLOSE, self._RES, self._PONSE], [self._SEP]),
+            (self._OTHER, [self._CLOSE, self._THINK], []),
+            (None, [self._CLOSE, self._RESPONSE], []),
+            (None, self._UNCHECKED_ANSWER, []),
         ):
             with self.subTest(rejected=rejected, prefix=prefix):
                 obj = self._make_object()

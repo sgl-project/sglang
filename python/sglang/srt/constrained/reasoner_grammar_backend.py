@@ -14,6 +14,7 @@
 """The baseclass of a backend for reasoner grammar-guided constrained decoding."""
 
 import logging
+import os
 from collections import OrderedDict
 from concurrent.futures import Future
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -143,6 +144,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         implicit_end_pieces: Optional[Dict[int, str]] = None,
         implicit_end_finishers: Optional[Dict[str, Sequence[int]]] = None,
         implicit_end_start_ids: Optional[frozenset[int]] = None,
+        unchecked_end_probe: Sequence[int] = (),
     ):
         super().__init__()
         self.grammar = grammar
@@ -159,6 +161,13 @@ class ReasonerGrammarObject(BaseGrammarObject):
         )
         self._implicit_end_ids: Tuple[Tuple[int, ...], ...] = tuple(
             seq for seq in (self.tool_start_ids, *self.extra_tool_start_ids) if seq
+        )
+        # The last implicit end may instead be the closer of an answer given without
+        # ending the thinking, which the grammar never saw. It stays thinking, and
+        # is masked unless the grammar admits the probe: free text with that closer.
+        self._unchecked_end_probe = tuple(unchecked_end_probe)
+        self._unchecked_end = (
+            len(self._implicit_end_ids) - 1 if self._unchecked_end_probe else None
         )
         self._implicit_end_matchers = [
             TokenSequenceMatcher(seq) for seq in self._implicit_end_ids
@@ -235,7 +244,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         )
         # Whether the inner grammar rejects each respelling probed for the mask.
         self._respelling_rejected: Dict[Tuple[int, ...], bool] = {}
-        self._idle_rejected_respellings: Optional[List[int]] = None
+        self._idle_rejected: Optional[List[int]] = None
 
     def maybe_init_reasoning(self, reasoning: bool):
         self._matched_think_end_tokens = 0
@@ -404,7 +413,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
                     ids = spelling[0]
                 else:
                     continue
-                if self._accept_implicit_end(ids):
+                if i != self._unchecked_end and self._accept_implicit_end(ids):
                     end_ids = ids
                     break
                 # A constraint that cannot start with the marker (e.g. a JSON
@@ -482,28 +491,39 @@ class ReasonerGrammarObject(BaseGrammarObject):
     def _rejected_implicit_end_next_tokens(self) -> List[int]:
         if self.reasoning_in_grammar or self.grammar is None:
             return []
+        idle = self._implicit_end_state is self._implicit_end_idle
+        if idle and self._idle_rejected is not None:
+            return self._idle_rejected
         blocked: List[int] = []
         matches, spelling = self._implicit_end_state
         for i, ids in enumerate(self._implicit_end_ids):
-            if matches[i] == len(ids) - 1:
-                if self._implicit_end_rejected[i] is None:
-                    # While thinking the inner grammar has consumed nothing, so a
-                    # copy probes its start state without touching it.
-                    self._implicit_end_rejected[
-                        i
-                    ] = not self.grammar.copy().try_accept_tokens(list(ids))
-                if self._implicit_end_rejected[i]:
-                    blocked.append(ids[-1])
+            matched = matches[i]
+            if (
+                matched == len(ids) - 1
+                or i == self._unchecked_end
+                # Steer to the think closer as soon as the two part ways.
+                and matched >= len(os.path.commonprefix([ids, self.think_end_ids])) > 0
+            ) and self._rejects_implicit_end(i):
+                blocked.append(ids[matched])
         if self._respelling_cap:
-            if spelling is not None:
-                blocked += self._rejected_respelling_finishers(*spelling)
-            else:
-                if self._idle_rejected_respellings is None:
-                    self._idle_rejected_respellings = (
-                        self._rejected_respelling_finishers((), "")
-                    )
-                blocked += self._idle_rejected_respellings
+            blocked += self._rejected_respelling_finishers(*(spelling or ((), "")))
+        if idle:
+            self._idle_rejected = blocked
         return blocked
+
+    def _rejects_implicit_end(self, index: int) -> bool:
+        rejected = self._implicit_end_rejected[index]
+        if rejected is None:
+            # While thinking the inner grammar has consumed nothing, so a copy
+            # probes its start state without touching it.
+            ids = (
+                self._unchecked_end_probe
+                if index == self._unchecked_end
+                else self._implicit_end_ids[index]
+            )
+            rejected = not self.grammar.copy().try_accept_tokens(list(ids))
+            self._implicit_end_rejected[index] = rejected
+        return rejected
 
     def _rejected_respelling_finishers(
         self, tokens: Tuple[int, ...], text: str
@@ -512,7 +532,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         grammar rejects; the reasoning parser would end the thinking there too."""
         blocked: List[int] = []
         prefix_ok = None
-        for end in self.implicit_end_texts:
+        for i, end in enumerate(self.implicit_end_texts):
             if not end.startswith(text):
                 continue
             finishers = self._implicit_end_finishers.get(end[len(text) :])
@@ -526,6 +546,8 @@ class ReasonerGrammarObject(BaseGrammarObject):
                 if rejected is None:
                     if not self.decode(list(spelling)).startswith(end):
                         rejected = False
+                    elif i == self._unchecked_end:
+                        rejected = self._rejects_implicit_end(i)
                     else:
                         if prefix_ok is None:
                             prefix_ok = (
@@ -696,7 +718,11 @@ class ReasonerGrammarObject(BaseGrammarObject):
                         idx,
                         is_allowed=True,
                     )
-            rejected_tokens = self._rejected_implicit_end_next_tokens()
+            rejected_tokens = (
+                self._rejected_implicit_end_next_tokens()
+                if self._implicit_end_matchers
+                else None
+            )
             if rejected_tokens:
                 # The reasoning parser ends reasoning at the marker, but a constraint
                 # that cannot start with it would keep it as reasoning here.
@@ -751,6 +777,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
             implicit_end_pieces=self._implicit_end_pieces,
             implicit_end_finishers=self._implicit_end_finishers,
             implicit_end_start_ids=self._implicit_end_start_ids,
+            unchecked_end_probe=self._unchecked_end_probe,
         )
         new_obj._awaits_opener = self._awaits_opener
         new_obj._opener_optional = self._opener_optional
@@ -769,11 +796,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         new_obj._tool_start_prefix_len = self._tool_start_prefix_len
         new_obj._implicit_end_rejected = list(self._implicit_end_rejected)
         new_obj._respelling_rejected = dict(self._respelling_rejected)
-        new_obj._idle_rejected_respellings = (
-            None
-            if self._idle_rejected_respellings is None
-            else list(self._idle_rejected_respellings)
-        )
+        new_obj._idle_rejected = self._idle_rejected
         new_obj._finished = self._finished
         new_obj.current_token = self.current_token
         new_obj.reasoning_in_grammar = self.reasoning_in_grammar
@@ -862,6 +885,15 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             if ids:
                 self.extra_tool_start_ids.append(ids)
                 self.implicit_end_texts.append(token)
+        self._unchecked_end_probe: List[int] = []
+        closer = getattr(detector, "unclosed_think_answer_end", None)
+        if closer:
+            ids = tokenizer.encode(closer, add_special_tokens=False)
+            probe = tokenizer.encode("x" + closer, add_special_tokens=False)
+            if ids and probe:
+                self.extra_tool_start_ids.append(ids)
+                self.implicit_end_texts.append(closer)
+                self._unchecked_end_probe = probe
         (
             self._implicit_end_start_ids,
             self._implicit_end_pieces,
@@ -942,6 +974,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             implicit_end_pieces=self._implicit_end_pieces,
             implicit_end_finishers=self._implicit_end_finishers,
             implicit_end_start_ids=self._implicit_end_start_ids,
+            unchecked_end_probe=self._unchecked_end_probe,
             **mask_fns,
         )
         obj.maybe_init_reasoning(reasoning)

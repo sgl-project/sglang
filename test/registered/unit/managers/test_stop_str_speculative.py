@@ -140,20 +140,15 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
         self.assertEqual(req.finished_len, 2)
 
-    def test_unanchored_stop_regex_skips_prefix_fallback(self):
-        calls = 0
-        req = _make_req([10, 11, 12, 13, 14, 15, 16, 17], stop_regex=[r"XY"])
-        orig_decode = req.tokenizer.decode
-
-        def counting_decode(ids):
-            nonlocal calls
-            calls += 1
-            return orig_decode(ids)
-
-        req.tokenizer.decode = counting_decode
-        req.update_finish_state(new_accepted_len=4)
-        self.assertFalse(req.finished())
-        self.assertEqual(calls, 1)
+    def test_section_stop_midchunk_keeps_its_text(self):
+        """The server's own stop ends at its last token, however many were accepted
+        with it, and the detokenizer must not trim it as a client's stop."""
+        for tail in range(3):
+            req = _make_req([60, 61, 62, 63, 20, 21][: 4 + tail])
+            req.section_stop = "b."
+            req.update_finish_state(new_accepted_len=1 + tail)
+            self.assertEqual(req.finished_len, 4)
+            self.assertNotIn(req.finished_reason.matched, "a.b.")
 
 
 if __name__ == "__main__":

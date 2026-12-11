@@ -1,8 +1,5 @@
 """Admission checks for stop patterns matched by CPython on the decode path."""
 
-import re
-from functools import lru_cache
-
 try:
     import re._parser as sre_parse
 except ImportError:
@@ -124,40 +121,3 @@ def _check_cost(
                 f"(limit {_MAX_AMBIGUITY_DEGREE})"
             )
     return degree
-
-
-_START_ANCHORS = frozenset((sre_parse.AT_BEGINNING, sre_parse.AT_BEGINNING_STRING))
-_PREFIX_MONOTONE_OPS = frozenset(
-    (sre_parse.LITERAL, sre_parse.NOT_LITERAL, sre_parse.IN, sre_parse.ANY)
-)
-
-
-def _subpattern_needs_prefix_fallback(subpattern: sre_parse.SubPattern) -> bool:
-    for op, value in subpattern:
-        if op in _PREFIX_MONOTONE_OPS:
-            continue
-        if op == sre_parse.AT and value in _START_ANCHORS:
-            continue
-        if op == sre_parse.SUBPATTERN or op == _ATOMIC_GROUP:
-            if _subpattern_needs_prefix_fallback(
-                value[-1] if op == sre_parse.SUBPATTERN else value
-            ):
-                return True
-        elif op == sre_parse.BRANCH and not any(
-            _subpattern_needs_prefix_fallback(branch) for branch in value[1]
-        ):
-            continue
-        elif op in _REPEAT_OPS and not _subpattern_needs_prefix_fallback(value[2]):
-            continue
-        else:
-            return True
-    return False
-
-
-@lru_cache(maxsize=256)
-def stop_regex_needs_prefix_fallback(pattern: str) -> bool:
-    """Whether `pattern` can match a prefix without matching the full window."""
-    try:
-        return _subpattern_needs_prefix_fallback(sre_parse.parse(pattern))
-    except (re.error, OverflowError):
-        return True

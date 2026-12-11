@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     publish,
     reset_context,
 )
+from sglang.srt.sampling.sampling_params import get_request_section_stop
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
@@ -392,11 +393,8 @@ class InputMessageConstructionTestCase(CustomTestCase):
         calls parses as those calls with stream=false."""
         serving = self._kimi_responses_serving()
         tokenizer = serving.tokenizer_manager.tokenizer
-        schema = {
-            "type": "object",
-            "properties": {"word": {"type": "string"}},
-            "required": ["word"],
-        }
+        schema = {"type": "object", "properties": {"word": {"type": "string"}}}
+        answer_format = {"type": "json_schema", "name": "answer", "schema": schema}
         call = (
             TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
             '<|open|>argument key="path" type="string"<|sep|>note.txt'
@@ -406,10 +404,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
         tool = {
             "type": "function",
             "name": "read_file",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-            },
+            "parameters": {"properties": {"path": {"type": "string"}}},
             "strict": True,
         }
         for compact in (False, True):
@@ -424,13 +419,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     input="Read note.txt, report the word.",
                     store=False,
                     tools=[tool],
-                    text={
-                        "format": {
-                            "type": "json_schema",
-                            "name": "answer",
-                            "schema": schema,
-                        }
-                    },
+                    text={"format": answer_format},
                 )
                 *_, processed = asyncio.run(
                     serving._make_request(request, None, tokenizer)
@@ -464,21 +453,10 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     )
 
     def test_kimi_section_stop_reaches_responses_sampling_params(self):
-        import re
-
         serving = self._kimi_responses_serving()
-        call_output = (
-            TOOLS_OPEN
-            + '<|open|>call tool="ping" index="1"<|sep|>'
-            + CALL_CLOSE
-            + TOOLS_CLOSE
-        )
 
         async def fake_generate(req, *_):
-            yield {
-                "text": call_output,
-                "meta_info": {"finish_reason": {"type": "stop"}},
-            }
+            yield {"text": "", "meta_info": {"finish_reason": {"type": "stop"}}}
 
         serving.tokenizer_manager.generate_request = Mock(side_effect=fake_generate)
         request = ResponsesRequest(
@@ -486,19 +464,13 @@ class InputMessageConstructionTestCase(CustomTestCase):
             input="ping",
             store=False,
             max_output_tokens=16,
-            tools=[
-                {
-                    "type": "function",
-                    "name": "ping",
-                    "parameters": {"type": "object", "properties": {}},
-                }
-            ],
+            tools=[{"type": "function", "name": "ping", "parameters": {}}],
         )
-        response = asyncio.run(serving.create_responses(request))
-        self.assertEqual(response.status, "completed")
+        asyncio.run(serving.create_responses(request))
         sent_req = serving.tokenizer_manager.generate_request.call_args.args[0]
-        self.assertIn(
-            re.escape(CALL_CLOSE + TOOLS_CLOSE), sent_req.sampling_params["stop_regex"]
+        self.assertEqual(
+            get_request_section_stop(sent_req.sampling_params["custom_params"]),
+            CALL_CLOSE + TOOLS_CLOSE,
         )
 
 

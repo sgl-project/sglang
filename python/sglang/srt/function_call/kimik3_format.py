@@ -1,3 +1,4 @@
+import json
 from typing import List
 
 THINK_OPEN = "<|open|>think<|sep|>"
@@ -89,6 +90,16 @@ def response_opener_idx(text: str, after_thinking: bool) -> int:
     return idx if text.startswith(RESPONSE_OPEN, idx) else -1
 
 
+def _ends_inside_json_string(text: str) -> bool:
+    try:
+        json.JSONDecoder(strict=False).raw_decode(text.lstrip())
+    except json.JSONDecodeError as e:
+        return e.msg.startswith("Unterminated string")
+    except RecursionError:
+        pass
+    return False
+
+
 def strip_response_markers(
     text: str, json_answer_channel: bool = False, after_thinking: bool = False
 ) -> str:
@@ -105,5 +116,8 @@ def strip_response_markers(
         head, answer = "", text
     else:
         head, answer = text[:idx], text[idx + len(RESPONSE_OPEN) :]
+    if json_answer_channel and _ends_inside_json_string(answer):
+        # The output was cut off there, so marker text at the end is the string's.
+        return head + answer
     answer = strip_partial_marker_suffix(answer).removesuffix(MESSAGE_CLOSE)
     return head + strip_partial_marker_suffix(answer).removesuffix(RESPONSE_CLOSE)

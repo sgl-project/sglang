@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import re
 import time
 import uuid
 from collections import OrderedDict
@@ -116,6 +115,7 @@ from sglang.srt.function_call.kimik3_format import (
     CALL_CLOSE,
     THINK_CLOSE,
     TOOLS_CLOSE,
+    strip_partial_marker_suffix,
     strip_response_markers,
 )
 from sglang.srt.function_call.utils import (
@@ -165,6 +165,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
     set_request_reasoning_open,
+    set_request_section_stop,
 )
 from sglang.srt.utils.json_response import model_json_response
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
@@ -409,14 +410,13 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
 def _continues_closed_thinking(
     request: ChatCompletionRequest, end_of_thinking: str
 ) -> bool:
-    # Same test the reasoning parser applies to a continued assistant message.
-    last = request.messages[-1] if request.messages else None
+    # Same test the reasoning parser applies to a continued assistant message;
+    # valid once the request is rendered.
     return (
         request.continue_final_message
-        and last is not None
-        and last.role == "assistant"
-        and isinstance(last.content, str)
-        and end_of_thinking in last.content
+        and bool(request.messages)
+        and request.messages[-1].role == "assistant"
+        and end_of_thinking in request.continuation_prefix()
     )
 
 
@@ -1366,6 +1366,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 processed_messages.tool_call_constraint_covers_answer
             ),
         )
+        set_request_section_stop(sampling_params, processed_messages.section_stop)
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
@@ -1947,6 +1948,38 @@ class OpenAIServingChat(OpenAIServingBase):
             answer_json_schema = self._answer_json_schema(request)
 
         effective_tools = self._effective_tools(request)
+        # Apply chat template and its stop strings. Rendering records the prefix
+        # a continued message resumes, which the grammar below must read as the
+        # output parsers do.
+        tools = None
+        if effective_tools and request.tool_choice != "none":
+            if not isinstance(request.tool_choice, str):
+                tools = [
+                    item.model_dump()
+                    for item in request.tools or []
+                    if item.function.name == request.tool_choice.function.name
+                ] or None
+            elif request.tools:
+                tools = [item.model_dump() for item in request.tools]
+                if self.tool_call_parser == "muse" and request._template_tools:
+                    tools = request._template_tools
+        # When input_ids are provided, skip template tokenization entirely;
+        # only stop tokens and tool_call_constraint are needed.
+        if request.input_ids is not None:
+            result = MessageProcessingResult(
+                prompt="",
+                prompt_ids=request.input_ids,
+                image_data=request._input_image_data,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=request.stop or [],
+            )
+        elif self.template_manager.chat_template_name is None:
+            result = self._apply_jinja_template(request, tools, is_multimodal)
+        else:
+            result = self._apply_conversation_template(request, is_multimodal)
+
         # A grammar reaching its terminal state ends generation regardless of
         # `ignore_eos`, so only install it when the request allows tool calls.
         glm_constraint = (
@@ -1995,25 +2028,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     thinking_mode=glm_thinking,
                 )
 
-        # Apply chat template and its stop strings
-        tools = None
         tool_call_stop = None
+        section_stop = None
         required_parsed_natively = glm_constraint
         kimi_k3_tool_grammar = (
             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
         )
         if effective_tools and request.tool_choice != "none":
             request.skip_special_tokens = False
-            if not isinstance(request.tool_choice, str):
-                tools = [
-                    item.model_dump()
-                    for item in request.tools or []
-                    if item.function.name == request.tool_choice.function.name
-                ] or None
-            elif request.tools:
-                tools = [item.model_dump() for item in request.tools]
-                if self.tool_call_parser == "muse" and request._template_tools:
-                    tools = request._template_tools
             if self.tool_call_parser and not glm_constraint:
                 parser = FunctionCallParser(
                     effective_tools,
@@ -2038,14 +2060,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 request._response_parser_answer_excludes_calls = (
                     tool_call_constraint_covers_answer or is_kimi_json_answer
                 )
-                # The kimi_k3 reasoning parser unwraps a separated answer itself.
-                request._response_parser_json_answer_channel = (
-                    is_kimi_json_answer
-                    and not (
-                        self.reasoning_parser == "kimi_k3"
-                        and request.separate_reasoning
-                    )
-                )
+                # The kimi_k3 reasoning parser then hands over a framed answer.
+                request._response_parser_json_answer_channel = is_kimi_json_answer
                 # Unseparated reasoning reaches the tool parser as it does without a
                 # reasoning parser, so its closer drops it on answer turns; only the
                 # kimi_k3 reasoning parser also ends it at a Kimi channel marker.
@@ -2074,7 +2090,15 @@ class OpenAIServingChat(OpenAIServingBase):
                     and not (self.reasoning_parser and request.separate_reasoning)
                     and not request._response_parser_thinking_end
                 )
-                if tool_call_constraint is None:
+                # The server's strict level must not cost a GLM request the JSON
+                # answer it gets without it; only the client's own strict does.
+                glm_json_answer = (
+                    isinstance(parser.detector, Glm47MoeDetector)
+                    and answer_json_schema is not None
+                    and request.tool_choice == "auto"
+                    and not any(tool.function.strict for tool in effective_tools)
+                )
+                if tool_call_constraint is None and not glm_json_answer:
                     tool_call_constraint = parser.get_structure_constraint(
                         request.tool_choice,
                         parallel_tool_calls=request.parallel_tool_calls,
@@ -2123,15 +2147,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         and tool_call_constraint[0] == "structural_tag"
                     ):
                         # The grammar closes the section right after a call, so
-                        # reasoning that quotes the closer does not end the turn;
-                        # unlike a stop string, the regex keeps the closer.
+                        # reasoning that quotes the closer does not end the turn.
                         tool_call_stop = None
-                        stop_regex = request.stop_regex or []
-                        if isinstance(stop_regex, str):
-                            stop_regex = [stop_regex]
-                        tools_end = re.escape(CALL_CLOSE + TOOLS_CLOSE)
-                        if tools_end not in stop_regex:
-                            request.stop_regex = [*stop_regex, tools_end]
+                        section_stop = CALL_CLOSE + TOOLS_CLOSE
             if (
                 tool_call_constraint is None
                 and not required_parsed_natively
@@ -2192,23 +2210,6 @@ class OpenAIServingChat(OpenAIServingBase):
             if tag is not None:
                 tool_call_constraint = ("structural_tag", tag)
 
-        # When input_ids are provided, skip template tokenization entirely;
-        # only stop tokens and tool_call_constraint are needed.
-        if request.input_ids is not None:
-            result = MessageProcessingResult(
-                prompt="",
-                prompt_ids=request.input_ids,
-                image_data=request._input_image_data,
-                audio_data=None,
-                video_data=None,
-                modalities=[],
-                stop=request.stop or [],
-            )
-        elif self.template_manager.chat_template_name is None:
-            result = self._apply_jinja_template(request, tools, is_multimodal)
-        else:
-            result = self._apply_conversation_template(request, is_multimodal)
-
         if tool_call_stop is not None:
             if isinstance(result.stop, str):
                 result.stop = [result.stop]
@@ -2232,7 +2233,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request, result, template_tool_parser
             )
         result.skip_special_tokens = request.skip_special_tokens
-        result.stop_regex = request.stop_regex
+        result.section_stop = section_stop
         if self.reasoning_parser == "k2_horizon" and thinking_mode:
             parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -3431,7 +3432,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     answer_started = self._answer_started(parser)
                     # The kimi_k3 parser already took the answer out of its
                     # response channel, so markers left in it are answer text.
-                    response_unwrapped = self.reasoning_parser == "kimi_k3"
+                    response_unwrapped = (
+                        self.reasoning_parser == "kimi_k3"
+                        and not request._response_parser_json_answer_channel
+                    )
                 except Exception as e:
                     logger.error(f"Reasoning parsing error: {e}")
                     return self.create_error_response(
@@ -3764,8 +3768,6 @@ class OpenAIServingChat(OpenAIServingBase):
                     return ToolCallProcessingResult(
                         None, thinking + text, finish_reason
                     )
-            text = thinking + text
-
             if is_required and detector_owns_format:
                 logger.warning(
                     "Required tool call missing from %s output (%d chars)",
@@ -3779,6 +3781,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 text = strip_response_markers(
                     text, json_answer_channel, json_answer_after_thinking
                 )
+                thinking = strip_partial_marker_suffix(thinking)
+            text = thinking + text
 
         # json_schema constraint → JSON array output for required/named
         if is_required:

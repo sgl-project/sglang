@@ -28,6 +28,7 @@ _OWNER_SCOPES = {
     "Req.update_finish_state",
     "Req._check_token_based_finish",
     "Req._check_str_based_finish",
+    "Req._check_section_stop_finish",
     "Req._check_vocab_boundary_finish",
     "Req._cap_finished_len_at_max_new_tokens",
 }

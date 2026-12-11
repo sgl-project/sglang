@@ -23,6 +23,7 @@ from sglang.srt.function_call.kimik3_format import (
     closing_markers_len,
     partial_suffix_len,
     strip_partial_marker_suffix,
+    strip_response_markers,
     strip_response_wrappers,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
@@ -386,6 +387,7 @@ class KimiK3JsonAnswerDetector(KimiK3Detector):
         self._start_checked = False
         self._answer_opener_seen = False
         self._in_json_answer = False
+        self._emitted_len = 0
 
     def _scan_for_tools_open(self, text: str) -> tuple[int, bool]:
         """Return `(tools_open_idx, json_answer_started)`. Once the JSON
@@ -458,7 +460,18 @@ class KimiK3JsonAnswerDetector(KimiK3Detector):
         idx, _ = self._scan_for_tools_open(text)
         return idx
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if self._find_tools_open(self._buffer) != -1:
+            return super().finish(tools)
+        answer = strip_response_markers(self._buffer, True, self._after_thinking)
+        return StreamingParseResult(normal_text=answer[self._emitted_len :])
+
     def _emit_normal_text(self, limit: int | None = None) -> str:
+        text = self._take_normal_text(limit)
+        self._emitted_len += len(text)
+        return text
+
+    def _take_normal_text(self, limit: int | None) -> str:
         # A given limit ends the text, so closers there end the answer; until
         # then they are held, with any marker they run into, since quoted text
         # may still follow them.

@@ -768,9 +768,10 @@ class FunctionCallParser:
                 any_whitespace=any_whitespace,
                 max_whitespace_cnt=max_whitespace_cnt,
             )
-        except RuntimeError:
-            # An invalid schema keeps the plain json path, where the grammar
-            # backend rejects the request with a 400.
+        except (RuntimeError, ValueError):
+            # Keep the plain json path: the grammar backend rejects an invalid
+            # answer schema there with a 400, and still enforces a valid one when
+            # it is the tool schema that cannot be expressed.
             return None
         if structural_tag is None:
             return None

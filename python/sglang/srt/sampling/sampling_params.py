@@ -168,6 +168,31 @@ def set_request_reasoning_open(sampling_params: Dict, enabled: bool) -> None:
     sampling_params["custom_params"] = custom_params
 
 
+# Private transport: text that ends the output once generated, such as the closer of
+# a tool section. Unlike a client's stops it has no quota, and it is kept in the output.
+REQUEST_SECTION_STOP_KEY = "__sglang_section_stop"
+MAX_REQUEST_SECTION_STOP_LEN = 256
+
+
+def get_request_section_stop(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> Optional[str]:
+    if not isinstance(custom_params, dict):
+        return None
+    text = custom_params.get(REQUEST_SECTION_STOP_KEY)
+    if not isinstance(text, str) or not 0 < len(text) <= MAX_REQUEST_SECTION_STOP_LEN:
+        return None
+    return text
+
+
+def set_request_section_stop(sampling_params: Dict, text: Optional[str]) -> None:
+    if text is None:
+        return
+    custom_params = dict(sampling_params.get("custom_params") or {})
+    custom_params[REQUEST_SECTION_STOP_KEY] = text
+    sampling_params["custom_params"] = custom_params
+
+
 def validate_custom_params(custom_params: Any) -> None:
     if custom_params is None:
         return

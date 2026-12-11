@@ -122,6 +122,7 @@ from sglang.srt.parser.response_template import (
 from sglang.srt.runtime_context import get_disagg, get_serving
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
+    set_request_section_stop,
 )
 from sglang.srt.utils import random_uuid
 
@@ -648,6 +649,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                         ),
                     )
                     if processed_messages is not None:
+                        set_request_section_stop(
+                            sampling_params, processed_messages.section_stop
+                        )
                         set_request_reasoning_end_token_ids(
                             sampling_params,
                             processed_messages.reasoning_end_token_ids,
@@ -663,18 +667,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         and processed_messages.uses_response_template
                     ):
                         sampling_params["spaces_between_special_tokens"] = False
-                    if processed_messages is not None and processed_messages.stop_regex:
-                        existing = sampling_params.get("stop_regex")
-                        extra = processed_messages.stop_regex
-                        extra_list = [extra] if isinstance(extra, str) else list(extra)
-                        merged = (
-                            [existing]
-                            if isinstance(existing, str)
-                            else list(existing or ())
-                        )
-                        sampling_params["stop_regex"] = merged + [
-                            p for p in extra_list if p not in merged
-                        ]
 
                     context: ConversationContext
                     if self.use_harmony:
@@ -1357,7 +1349,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
-            response_unwrapped = self.reasoning_parser == "kimi_k3"
+            response_unwrapped = (
+                self.reasoning_parser == "kimi_k3"
+                and not request._response_parser_json_answer_channel
+            )
         else:
             reasoning_content = None
             content = final_output
