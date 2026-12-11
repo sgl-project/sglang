@@ -7,6 +7,7 @@ import os
 import struct
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from typing import Callable
 
 import msgspec
@@ -26,6 +27,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tp_rank,
     get_world_group,
     world_group_is_initialized,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    on_device_or_cpu,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
     HOST_RESERVE_FRACTION,
@@ -614,25 +618,25 @@ class MiniMaxH3AdalnCache(nn.Module):
 
         device = self.block_params.device
         pending_slots = self._allocate_slots(wanted=wanted, missing=missing)
-        slots = []
-        for key, timesteps in missing.items():
-            slot = pending_slots[key]
-            adaln_input = embed(timesteps.to(device))
-            if self.precision == "fp32":
-                # Compute the projections in fp32 once; the slab stays bf16.
-                adaln_input = adaln_input.float()
-            slots.append((slot, timesteps.numel(), adaln_input))
-            self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
-
-        # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
-        # output features and all-gathers afterwards. The rebuild has to do the
-        # same rather than read the full width in one go -- a sharded GEMM has a
-        # different N, so cuBLAS picks a different kernel and the outputs stop
-        # matching. It also cuts per-rank checkpoint reads to 1/tp.
-        tp_size = get_tp_world_size()
-        tp_rank = get_tp_rank() if tp_size > 1 else 0
-
         try:
+            slots = []
+            for key, timesteps in missing.items():
+                slot = pending_slots[key]
+                adaln_input = embed(timesteps.to(device))
+                if self.precision == "fp32":
+                    # Compute the projections in fp32 once; the slab stays bf16.
+                    adaln_input = adaln_input.float()
+                slots.append((slot, timesteps.numel(), adaln_input))
+                self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
+
+            # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
+            # output features and all-gathers afterwards. The rebuild has to do the
+            # same rather than read the full width in one go -- a sharded GEMM has a
+            # different N, so cuBLAS picks a different kernel and the outputs stop
+            # matching. It also cuts per-rank checkpoint reads to 1/tp.
+            tp_size = get_tp_world_size()
+            tp_rank = get_tp_rank() if tp_size > 1 else 0
+
             with _fp32_gemm_guard(enabled=self.precision == "fp32", device=device):
                 self._project_plans_from_checkpoint(
                     slots, tp_size=tp_size, tp_rank=tp_rank, device=device
@@ -752,11 +756,14 @@ class MiniMaxH3AdalnCache(nn.Module):
         device: torch.device,
     ) -> None:
         with ExitStack() as stack:
-            handles = [
-                stack.enter_context(safe_open(f, framework="pt", device=str(device)))
-                for f in self.weight_files
-            ]
-            index = {name: h for h in handles for name in h.keys()}
+            index = {}
+            move_to = None
+            for f in self.weight_files:
+                handle, move_to = on_device_or_cpu(
+                    partial(safe_open, f, framework="pt"), device=str(device)
+                )
+                stack.enter_context(handle)
+                index.update(dict.fromkeys(handle.keys(), handle))
 
             def read_shard(name: str, out_features: int) -> torch.Tensor:
                 if tp_size == 1:
@@ -765,6 +772,8 @@ class MiniMaxH3AdalnCache(nn.Module):
                     shard = out_features // tp_size
                     start = tp_rank * shard
                     tensor = index[name].get_slice(name)[start : start + shard]
+                if move_to is not None:
+                    tensor = tensor.to(move_to)
                 if self.precision == "fp32":
                     tensor = tensor.float()
                 return tensor
