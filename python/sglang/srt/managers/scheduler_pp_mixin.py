@@ -24,6 +24,9 @@ from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    consensus_wall_time,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -201,6 +204,13 @@ class PPPrefetchVerdicts:
     verdicts: List[int]
 
 
+@dataclass
+class PPScheduleClock:
+    """PP0's agreed scheduling wall clock for one loop iteration, relayed to PP1..PP(N-1)."""
+
+    now: float
+
+
 class SchedulerPPMixin:
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
@@ -212,6 +222,7 @@ class SchedulerPPMixin:
     # Opt-in PD prefill options, set by _pp_init_pd_async_options.
     _pp_pd_local_result_enabled: bool = False
     _pp_hicache_piggyback: bool = False
+    _pp_iter_now: Optional[float] = None
     _pp_prefetch_verdict_relay: bool = False
     _pp_prefill_relay_before_d2h: bool = False
     # SGLANG_HICACHE_PP_LAGGED_DRAIN: the ring min rides the release consensus to PP0.
@@ -256,6 +267,10 @@ class SchedulerPPMixin:
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
                 with torch.profiler.record_function("recv_requests"):
                     recv_reqs = self._pp_ingest_requests()
+                if self.policy.needs_consensus_clock and self.pp_group.is_first_rank:
+                    self._pp_iter_now = consensus_wall_time(
+                        (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+                    )
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
                     with torch.profiler.record_function("send_reqs_to_next_stage"):
@@ -408,6 +423,10 @@ class SchedulerPPMixin:
                 next_batch_result = None
 
                 recv_reqs = self._pp_ingest_requests()
+                if self.policy.needs_consensus_clock and self.pp_group.is_first_rank:
+                    self._pp_iter_now = consensus_wall_time(
+                        (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+                    )
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
@@ -731,7 +750,11 @@ class SchedulerPPMixin:
             stop_at_pause=has_unprocessed_mb,
             take_relay_extras=(
                 self._pp_take_relay_extras
-                if self._pp_hicache_piggyback or self._pp_prefetch_verdict_relay
+                if (
+                    self._pp_hicache_piggyback
+                    or self._pp_prefetch_verdict_relay
+                    or self.policy.needs_consensus_clock
+                )
                 else None
             ),
         )
@@ -1010,6 +1033,8 @@ class SchedulerPPMixin:
                 # a leftover would bind a stale verdict to another request.
                 assert not self.tree_cache.pp_verdicts_in, "unconsumed prefetch verdicts"
                 self.tree_cache.pp_verdicts_in.extend(req.verdicts)
+            elif isinstance(req, PPScheduleClock):
+                self._pp_iter_now = req.now
             else:
                 kept.append(req)
         return kept
@@ -1180,6 +1205,8 @@ class SchedulerPPMixin:
         if self._pp_prefetch_verdict_relay:
             payload.append(PPPrefetchVerdicts(self.tree_cache.pp_verdicts_out))
             self.tree_cache.pp_verdicts_out = []
+        if self.policy.needs_consensus_clock and self._pp_iter_now is not None:
+            payload.append(PPScheduleClock(self._pp_iter_now))
         return self._pp_send_pyobj_to_next_stage(payload, async_send=True)
 
     def _pp_send_pyobj_to_next_stage(self: Scheduler, data, async_send: bool = False):

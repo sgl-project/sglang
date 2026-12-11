@@ -8,6 +8,16 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+    PrefillChunkSharer,
+)
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    HARD_AGED,
+    REST,
+    SMALL,
+    SOFT_AGED,
+    ShortestPrefillTiers,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -44,7 +54,18 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -192,8 +213,32 @@ class SchedulePolicy:
         enable_hierarchical_cache: bool,
         enable_priority_scheduling: bool,
         schedule_low_priority_values_first: bool,
+        prefill_chunk_share_min_tokens: int = 0,
+        shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
     ):
         self.policy = self._validate_and_adjust_policy(policy, tree_cache)
+        if prefill_chunk_share_min_tokens < 0:
+            raise ValueError(
+                f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
+            )
+        is_spf = self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        if shortest_prefill_tiers is not None and not is_spf:
+            raise ValueError(
+                "the shortest-prefill-first small class and age caps require "
+                "schedule_policy=shortest-prefill-first"
+            )
+        if prefill_chunk_share_min_tokens and is_spf and shortest_prefill_tiers is None:
+            raise ValueError(
+                "prefill_chunk_share_min_tokens does not apply to schedule_policy="
+                f"{self.policy.value}, which reserves room for shorter prefills itself; "
+                "with the shortest-prefill-first small class or age caps it sets "
+                "the chunked prompt's floor"
+            )
+        self._tiers = shortest_prefill_tiers
+        # Under the tiers it is only the chunked prompt's floor per pass.
+        self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
+        # The attention group's agreed wall clock of the current ranking pass.
+        self._clock_now: Optional[float] = None
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
@@ -201,9 +246,23 @@ class SchedulePolicy:
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
+        self._chunk_sharer = (
+            PrefillChunkSharer(
+                min_tokens=prefill_chunk_share_min_tokens,
+                match_prefix=self._match_for_ranking,
+                prefill_work=self._shortest_prefill_work,
+                chunk_charge=self._continuing_chunk_charge,
+                scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+            )
+            if prefill_chunk_share_min_tokens and not is_spf
+            else None
+        )
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
+
+    def _match_for_ranking(self, req: Req) -> None:
+        match_kv_cache(req, self.tree_cache)
 
     def calc_priority(
         self,
@@ -211,8 +270,11 @@ class SchedulePolicy:
         running_batch: Optional[ScheduleBatch] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        consensus_now: Optional[float] = None,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them. Under the
+        shortest-prefill-first age caps, `consensus_now` is the attention group's
+        agreed wall clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
         policy = self._determine_active_policy(waiting_queue)
 
@@ -232,6 +294,9 @@ class SchedulePolicy:
                     waiting_queue, self.priority_sign
                 )
         elif isinstance(policy, CacheAwarePolicy):
+            if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+                # Before the prefix matching, which picks a shared prefix's leader by tier.
+                self._stamp_queue_clock(waiting_queue, consensus_now)
             temporary_deprioritized = self._compute_prefix_matches(
                 waiting_queue, policy
             )
@@ -246,16 +311,12 @@ class SchedulePolicy:
                     waiting_queue, temporary_deprioritized, processed_tokens
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
-                SchedulePolicy._sort_by_shortest_prefill(
+                self._sort_by_shortest_prefill(
                     waiting_queue, temporary_deprioritized
                 )
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
-                    logger.info(
-                        "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d",
-                        len(waiting_queue),
-                        self._shortest_prefill_work(waiting_queue[0]),
-                    )
+                    self._log_shortest_prefill(waiting_queue)
             else:
                 raise ValueError(f"Unknown CacheAware Policy: {policy=}")
         else:
@@ -356,12 +417,11 @@ class SchedulePolicy:
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
+        candidates = []
 
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
-            extra_key = r.extra_key
-            cache_salt = r.cache_salt
-            match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+            match_kv_cache(r, self.tree_cache, prefix_ids)
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -371,36 +431,55 @@ class SchedulePolicy:
             # threshold means we cannot use in-batch prefix caching for short prefixes.
             # It is kind of common when the engine is long running (e.g., imagine the prefix "the").
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                match_result = self.waiting_queue_radix_tree.match_prefix(
-                    MatchPrefixParams(
+                candidates.append((r, prefix_ids))
+
+        if (
+            policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and self._tiers is not None
+        ):
+            # The leader is the member the tiers admit first, or an aged request
+            # waits behind a newer one it shares a prefix with.
+            candidates.sort(
+                key=lambda c: self._tier_rank(c[0], self._shortest_prefill_work(c[0]))
+            )
+        elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            # The first of a shared-prefix group runs: make it the shortest, or a
+            # short request waits behind a long one that SPF defers.
+            candidates.sort(key=lambda c: self._shortest_prefill_work(c[0]))
+
+        for r, prefix_ids in candidates:
+            extra_key = r.extra_key
+            cache_salt = r.cache_salt
+            match_result = self.waiting_queue_radix_tree.match_prefix(
+                MatchPrefixParams(
+                    key=RadixKey(
+                        token_ids=prefix_ids,
+                        extra_key=extra_key,
+                        cache_salt=cache_salt,
+                    )
+                )
+            )
+            if envs.SGLANG_RADIX_FORCE_MISS.get():
+                match_result = zero_match_result(
+                    self.waiting_queue_radix_tree, match_result, extra_key=extra_key
+                )
+            if (
+                match_result.device_prefix_len
+                >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            ):
+                temporary_deprioritized.add(r.rid)
+            else:
+                # Insert with a dummy key
+                self.waiting_queue_radix_tree.insert(
+                    InsertParams(
                         key=RadixKey(
                             token_ids=prefix_ids,
                             extra_key=extra_key,
                             cache_salt=cache_salt,
-                        )
+                        ),
+                        value=torch.empty(len(prefix_ids), dtype=torch.bool),
                     )
                 )
-                if envs.SGLANG_RADIX_FORCE_MISS.get():
-                    match_result = zero_match_result(
-                        self.waiting_queue_radix_tree, match_result, extra_key=extra_key
-                    )
-                if (
-                    match_result.device_prefix_len
-                    >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                ):
-                    temporary_deprioritized.add(r.rid)
-                else:
-                    # Insert with a dummy key
-                    self.waiting_queue_radix_tree.insert(
-                        InsertParams(
-                            key=RadixKey(
-                                token_ids=prefix_ids,
-                                extra_key=extra_key,
-                                cache_salt=cache_salt,
-                            ),
-                            value=torch.empty(len(prefix_ids), dtype=torch.bool),
-                        )
-                    )
         return temporary_deprioritized
 
     @staticmethod
@@ -410,21 +489,50 @@ class SchedulePolicy:
             len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens,
         )
 
-    @staticmethod
     def _sort_by_shortest_prefill(
-        waiting_queue: List[Req], temporary_deprioritized: Set[int]
+        self, waiting_queue: List[Req], temporary_deprioritized: Set[int]
     ) -> None:
         # Prioritize short uncached prefills while deferring duplicate prefixes.
-        waiting_queue.sort(
-            key=lambda r: (
+        def key(r: Req):
+            if self._tiers is not None:
+                return (
+                    r.rid in temporary_deprioritized,
+                    *self._tier_rank(r, self._shortest_prefill_work(r)),
+                    r.time_stats.wait_queue_entry_time,
+                )
+            return (
                 r.rid in temporary_deprioritized,
-                SchedulePolicy._shortest_prefill_work(r),
+                self._shortest_prefill_work(r),
                 r.time_stats.wait_queue_entry_time,
             )
+
+        waiting_queue.sort(key=key)
+
+    def _log_shortest_prefill(self, waiting_queue: List[Req]) -> None:
+        tiers = ""
+        if self._tiers is not None:
+            counts = [0, 0, 0, 0]
+            for r in waiting_queue:
+                counts[self._tier_rank(r, self._shortest_prefill_work(r))[0]] += 1
+            tiers = (
+                f" hard_aged={counts[HARD_AGED]} small={counts[SMALL]}"
+                f" soft_aged={counts[SOFT_AGED]} rest={counts[REST]}"
+            )
+        logger.info(
+            "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d%s",
+            len(waiting_queue),
+            self._shortest_prefill_work(waiting_queue[0]),
+            tiers,
         )
 
     def shortest_prefill_chunk_limit(
-        self, chunked_req: Req, waiting_queue: List[Req], budget: int, page_size: int
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int = 0,
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for shorter waiting requests."""
         if (
@@ -436,7 +544,7 @@ class SchedulePolicy:
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
-            charge = _ceil_div(work, page_size) * page_size
+            charge = self._continuing_chunk_charge(req, page_size)
             if work >= remaining or reserved + charge > budget - page_size:
                 break
             reserved += charge
@@ -444,6 +552,147 @@ class SchedulePolicy:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def _continuing_chunk_charge(self, req: Req, page_size: int) -> int:
+        """Pass tokens admission charges req beside a continuing chunk."""
+        work = self._shortest_prefill_work(req)
+        # Admission also charges the chunk a hit's encoder replay rows. It
+        # re-matches the prefix, but a longer page-aligned match adds at most
+        # as many replay rows as it drops extend tokens, so this still fits.
+        cached = len(req.origin_input_ids) + len(req.output_ids) - work
+        return _ceil_div(work, page_size) * page_size + PrefillAdder._replay_len(
+            req, cached
+        )
+
+    @property
+    def needs_consensus_clock(self) -> bool:
+        """Whether calc_priority needs `consensus_now`: the age caps compare
+        waits, which ranks sharing a queue must agree on."""
+        return self._tiers is not None and self._tiers.uses_clock
+
+    def _stamp_queue_clock(
+        self, waiting_queue: List[Req], consensus_now: Optional[float]
+    ) -> None:
+        self._clock_now = consensus_now
+        if consensus_now is None or not self.needs_consensus_clock:
+            return
+        for r in waiting_queue:
+            if r.prefill_queue_clock is None:
+                r.prefill_queue_clock = consensus_now
+
+    def _tier_rank(self, r: Req, work: int) -> Tuple[int, float]:
+        return self._tiers.rank(
+            work=work, entered=r.prefill_queue_clock, now=self._clock_now
+        )
+
+    def _tiered_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
+    ) -> Optional[int]:
+        """Reserve room beside the continuing chunk for the waiting requests that
+        rank ahead of it, and for the small class even when the chunk was aged
+        ahead of it, so a long aged prompt never holds a whole pass; the chunk
+        keeps at least the --prefill-chunk-share-min-tokens floor."""
+        if join_slots <= 0:
+            return None
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_rank = self._tier_rank(chunked_req, remaining)
+        floor = self._chunk_share_min_tokens
+        if not floor and chunked_rank[0] == HARD_AGED:
+            # Arbitrary: half the pass, so the small class cannot hold a hard-aged
+            # prompt to one page a pass and its wait stays bounded.
+            floor = budget // 2
+        keep = max(page_size, _ceil_div(floor, page_size) * page_size)
+        reserved = 0
+        joiners: List[Req] = []
+        for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
+            work = self._shortest_prefill_work(req)
+            if not (
+                self._tier_rank(req, work) < chunked_rank
+                or (chunked_rank[0] == HARD_AGED and self._tiers.is_small(work))
+            ):
+                continue
+            charge = self._continuing_chunk_charge(req, page_size)
+            # Admission passes over a request that does not fit, as here.
+            if reserved + charge > budget - keep:
+                continue
+            if not kv_admits([*joiners, req]):
+                # Admission ends at the first request the KV refuses, too.
+                break
+            reserved += charge
+            joiners.append(req)
+            if len(joiners) == join_slots:
+                break
+        if not reserved:
+            return None
+        return (budget - reserved) // page_size * page_size
+
+    def continuing_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+        join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
+    ) -> Optional[int]:
+        """Cap the continuing chunk to leave room for waiting requests, or None.
+        `join_slots` is how many requests admission could still add beside it,
+        and `kv_admits(reqs)` whether those requests fit the KV once a capped
+        chunk commits its unfinished rest."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.chunk_limit(
+                chunked_req=chunked_req,
+                waiting_queue=waiting_queue,
+                budget=budget,
+                page_size=page_size,
+                prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
+        if self._tiers is not None:
+            if budget < 2 * page_size:
+                return None
+            return self._tiered_chunk_limit(
+                chunked_req,
+                waiting_queue,
+                budget,
+                page_size,
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
+        return self.shortest_prefill_chunk_limit(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+        )
+
+    def fits_shared_chunk(
+        self, req: Req, rem_chunk_tokens: Optional[int], page_size: int
+    ) -> bool:
+        """Whether req may try to join a pass beside a continuing chunk. With chunk
+        sharing or the shortest-prefill-first tiers, a request longer than what the
+        pass has left is passed over instead of ending admission; otherwise true."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.can_join(
+                req=req, rem_chunk_tokens=rem_chunk_tokens, page_size=page_size
+            )
+        if self._tiers is not None:
+            return (
+                rem_chunk_tokens is None
+                or self._continuing_chunk_charge(req, page_size) <= rem_chunk_tokens
+            )
+        return True
 
     @staticmethod
     def _sort_by_longest_prefix(
@@ -947,7 +1196,8 @@ class PrefillAdder:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += raw_extend_input_len
 
-    def _replay_len(self, req: Req, prefix_len: int) -> int:
+    @staticmethod
+    def _replay_len(req: Req, prefix_len: int) -> int:
         if (
             get_exec().features.enable_encoder_swa_bounded_replay
             and encoder_swa_replay.resets_swa_window(req)
@@ -1614,6 +1864,59 @@ class PrefillAdder:
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
+
+    def _prefill_charge(self, req: Req) -> Tuple[int, int]:
+        max_new = min(
+            max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
+            CLIP_MAX_NEW_TOKENS,
+        )
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        total_tokens = cand_extend_input_len + max_new + self.per_req_token_overhead
+        state_slots = self._state_slots_for_req(req, include_host_hit=True)
+        total_tokens += self._request_slot_reserve_for_req(req)
+        return total_tokens, state_slots
+
+    def admits_beside_committed_chunk(
+        self, chunked_req: Req, joiners: Sequence[Req]
+    ) -> bool:
+        """Whether `joiners` would still pass the memory check once
+        `chunked_req`'s whole rest and decode are committed, as a capped
+        continuing chunk commits them. Each is priced as `_prefill_charge`
+        prices it, but in one check, so it estimates admission's one-by-one checks."""
+        rest = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunk_total, state_slots = self._prefill_charge(chunked_req)
+        # The commit pages the rest.
+        extend = self.ceil_paged_tokens(rest)
+        total = chunk_total - rest + extend
+        new_tokens = self._swa_new_tokens(chunked_req)
+        input_tokens = len(chunked_req.full_untruncated_fill_ids)
+        for req in joiners:
+            # A waiting request's fill ids are built only when admission reaches it.
+            prompt = len(req.origin_input_ids) + len(req.output_ids)
+            uncached = prompt - req.prefix_len
+            req_new_tokens = self._swa_new_tokens(req)
+            total += (
+                uncached
+                + req_new_tokens
+                + self.per_req_token_overhead
+                + self._request_slot_reserve_for_req(req, extend_input_len=uncached)
+            )
+            extend += uncached
+            new_tokens += req_new_tokens
+            input_tokens += prompt
+        # At the pass's chunk limit, as the commit prices the rest's window rows;
+        # admitting at a smaller limit would cut a joiner, so it is a refusal.
+        admitted, _ = self.memory_budget.check_prefill(
+            extend_input_len=extend,
+            total_tokens=total,
+            max_new_tokens=new_tokens,
+            input_tokens=input_tokens,
+            swa_host_hit_length=0,
+            chunk_limit=self.rem_chunk_tokens,
+            state_slots=state_slots,
+            allow_smaller_chunk=False,
+        )
+        return admitted
 
     def _select_prefill_admission(
         self,

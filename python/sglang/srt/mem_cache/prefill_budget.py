@@ -159,8 +159,11 @@ class PrefillBudget:
         chunk_limit: int | None,
         auxiliary_swa_host_hit_length: int = 0,
         state_slots: int = 0,
+        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
-        """Return admission feasibility and a memory bound on the requested chunk."""
+        """Return admission feasibility and a memory bound on the requested chunk.
+        Without ``allow_smaller_chunk``, a request that does not fit now at
+        ``chunk_limit`` is refused, not admitted at a smaller one."""
         return (
             (True, chunk_limit)
             if total_tokens + state_slots * self.state_slot_cost < self.remaining_total
@@ -310,6 +313,7 @@ class SWAPrefillBudget(PrefillBudget):
         chunk_limit: int | None,
         auxiliary_swa_host_hit_length: int = 0,
         state_slots: int = 0,
+        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         if total_tokens + state_slots * self.state_slot_cost >= self.remaining_total:
             return False, None
@@ -332,6 +336,8 @@ class SWAPrefillBudget(PrefillBudget):
         )
         if fits:
             return True, chunk_limit
+        if not allow_smaller_chunk:
+            return False, None
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
         # so a new prefill does not consume running decodes' window headroom.
         cap = 0
@@ -800,6 +806,7 @@ class ChainPrefillBudget(SWAPrefillBudget):
         chunk_limit: int | None,
         auxiliary_swa_host_hit_length: int = 0,
         state_slots: int = 0,
+        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         needed = self.swa_tokens(
             extend_input_len,
@@ -820,6 +827,8 @@ class ChainPrefillBudget(SWAPrefillBudget):
             state_slots=state_slots,
         ):
             return True, chunk_limit
+        if not allow_smaller_chunk:
+            return False, None
         if chunk_limit is None or self._fits(
             input_tokens + max_new_tokens + self.page_size,
             self.swa_tokens(input_tokens, max_new_tokens, chunk_limit=chunk_limit),
