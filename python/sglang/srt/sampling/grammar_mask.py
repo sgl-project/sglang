@@ -48,7 +48,9 @@ def build_grammar_mask(
     if not grammars:
         return None
 
-    first_grammar = next(grammar for grammar in grammars if grammar)
+    first_grammar = next((grammar for grammar in grammars if grammar), None)
+    if first_grammar is None:
+        return None
 
     vocab_mask = first_grammar.allocate_vocab_mask(
         vocab_size=vocab_size,
