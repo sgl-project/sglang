@@ -31,10 +31,11 @@ and ``champions_<mode>.csv`` has one row per size:
 
     size  champion  timing_champion  runner_up  timing_runner_up  third  timing_third  gain_pct  <the setup: tp_size, ...>
 
-A lossy backend does not compete unless ``--allow-lossy``. The champion is the backend with the smallest ``timing``
-(ties go to the smaller name), the runner-up and the third are the next two by ``timing``, and ``gain_pct`` is how
-much faster the champion is than the runner-up, in percent of the runner-up's timing. A size that fewer backends ran
-has the missing places empty.
+A lossy backend does not compete unless ``--allow-lossy``, and the ones the filter left out are printed under the
+table, with how often they beat the champion anyway. The champion is the backend with the smallest ``timing`` (ties
+go to the smaller name), the runner-up and the third are the next two by ``timing``, and ``gain_pct`` is how much
+faster the champion is than the runner-up, in percent of the runner-up's timing. A size that fewer backends ran has
+the missing places empty.
 """
 
 from __future__ import annotations
@@ -171,6 +172,28 @@ def _champions(summary: pd.DataFrame, allow_lossy: bool) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns)
 
 
+def _excluded(summary: pd.DataFrame, champions: pd.DataFrame) -> pd.DataFrame:
+    """Per backend the lossy filter kept out of the champion table: how wrong it is and where it was faster anyway.
+
+    ``sizes`` is how many sizes it ran, ``faster_at`` how many of them it beat the champion at and ``best_gain_pct``
+    by how much at its best size. Its per-size timings stay in ``summary_<mode>.csv``.
+    """
+    lossy = summary[summary["lossy"]].copy()
+    best = champions.set_index("size")["timing_champion"].reindex(lossy["size"])
+    lossy["gain_pct"] = (
+        (best.to_numpy() - lossy["timing"].to_numpy()) / best.to_numpy() * 100
+    )
+    table = lossy.groupby("backend").agg(
+        sizes=("size", "count"),
+        precision_error=("precision_error", "max"),
+        faster_at=("gain_pct", lambda gains: int((gains > 0).sum())),
+        best_gain_pct=("gain_pct", "max"),
+    )  # fmt: skip
+    return table.reset_index().sort_values(
+        ["faster_at", "backend"], ascending=[False, True]
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
@@ -222,6 +245,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     for mode, summary in summaries.items():
         table = _champions(summary, args.allow_lossy)
+        excluded = pd.DataFrame() if args.allow_lossy else _excluded(summary, table)
         for size in sorted(set(summary["size"]) - set(table["size"])):
             print(
                 f"{mode}: no champion at {size} bytes, every backend there is lossy (--allow-lossy)",
@@ -233,6 +257,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         table.to_csv(out / f"champions_{mode}.csv", index=False)
         print(f"\n{mode}: champion, runner-up and third (microseconds per call)")
         print(table.drop(columns=list(META_KEYS)).to_string(index=False))
+        if not excluded.empty:
+            print(
+                f"\n{mode}: left out of that table as lossy, precision_error above {args.max_precision_error}. "
+                f"faster_at counts the sizes where the backend beat the champion above, best_gain_pct is its "
+                f"largest lead there, and --allow-lossy lets them compete."
+            )
+            print(excluded.to_string(index=False))
         print(
             f"wrote {out / f'summary_{mode}.csv'} and {out / f'champions_{mode}.csv'}"
         )
