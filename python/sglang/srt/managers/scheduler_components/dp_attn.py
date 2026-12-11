@@ -389,6 +389,7 @@ def _update_gather_batch(
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         # Fresh counts have not yet been adjusted by the coordination plan.
         batch.dp_spec_prefill_coordination_applied = False
+        batch.dp_spec_prefill_coordination_prefills = None
         info = mlp_sync_info.tp0_info_cpu
         batch.dp_spec_prefill_coordination_metadata = (
             mlp_sync_info.global_num_tokens,
@@ -435,6 +436,18 @@ def _local_decode_cuda_graph_vote(
         local_batch is None
         or local_batch.forward_mode.is_decode_or_idle()
         or local_batch.forward_mode.is_prebuilt()
+    )
+
+
+def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
+    if not batch.has_bidir_reqs:
+        return False
+    decoding = batch.decoding_reqs
+    if not decoding:
+        return True
+    decoding_ids = {id(req) for req in decoding}
+    return any(
+        req.bidir_prefix_len >= 0 and id(req) not in decoding_ids for req in batch.reqs
     )
 
 
@@ -535,6 +548,8 @@ def _local_prefill_cuda_graph_vote(
             and local_batch.seq_lens_cpu.numel() > 0
             else None
         ),
+        has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and _has_bidir_prefill_reqs(local_batch),
     )
 
 

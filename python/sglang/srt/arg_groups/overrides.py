@@ -53,6 +53,7 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
@@ -511,7 +512,11 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
 @register_post_process
 def _dsa_kv_cache_dtype_default(view: Any) -> dict:
     """Default DSA KV-cache dtype before resolving split attention backends."""
-    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+    from sglang.srt.configs.model_config import (
+        get_dsa_config,
+        is_deepseek_dsa,
+        is_kimi_k31,
+    )
 
     hf_config = model_config_of(view).hf_config
     kimi_k31 = is_kimi_k31(hf_config)
@@ -555,19 +560,23 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
             f"got kv_cache_dtype={kv_cache_dtype}."
         )
     if kv_cache_dtype == "auto":
+        checkpoint_allows_fp8 = getattr(
+            get_dsa_config(hf_config), "dsa_fp8_kv_cache", True
+        )
         # gfx950 reports capability 9.x, but its triton/tilelang DSA kernels
         # take fp8 KV and the gfx950-tuned sparse-MLA path requires it. The raw
         # fp8 MLA layout is only read back on the aiter path (forward_mha.py).
         hip_gfx95_fp8 = (
-            get_platform().is_hip
+            use_aiter()
             and is_gfx95_supported()
-            and envs.SGLANG_USE_AITER.get()
             and view.dsa_prefill_backend in (None, "triton", "tilelang")
             and view.dsa_decode_backend in (None, "triton", "tilelang")
         )
         kv_cache_dtype = (
             "fp8_e4m3"
-            if (major >= 10 or hip_gfx95_fp8) and not has_attention_sinks
+            if (major >= 10 or hip_gfx95_fp8)
+            and not has_attention_sinks
+            and checkpoint_allows_fp8
             else "bfloat16"
         )
         logger.warning(
@@ -594,11 +603,31 @@ def _check_dsa_backend_constraints(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     dcp_size: int = 1,
+    disaggregation_mode: str = "null",
+    shared_kv: bool = False,
 ) -> None:
     """Validate DSA backend / platform / kv-cache-dtype constraints."""
     from sglang.srt.configs.model_config import is_q8_raw_fp8_nope_layout
 
     chosen = {prefill_backend, decode_backend}
+
+    # A TRTLLM or Prims-TS consumer makes the shared pool store raw FP8 rows, which the
+    # other backend's scaled-FP8 / BF16 kernels cannot read.
+    if (
+        shared_kv
+        and not hip
+        and kv_cache_dtype == "fp8_e4m3"
+        and disaggregation_mode == "null"
+        and (prefill_backend in ("trtllm", "prims_ts"))
+        != (decode_backend in ("trtllm", "prims_ts"))
+    ):
+        raise ValueError(
+            f"FP8 KV with --dsa-prefill-backend {prefill_backend!r} and "
+            f"--dsa-decode-backend {decode_backend!r} is unsupported: trtllm and "
+            "prims_ts store raw FP8 rows that the other backend cannot read. "
+            "Use raw FP8 backends for both phases, or choose BF16-compatible "
+            "backends with --kv-cache-dtype bfloat16."
+        )
 
     # The SM100/SM103/SM107 check is check_prims_ts_sparse_mla_support, at backend init.
     if "prims_ts" in chosen and (hip or kv_cache_dtype != "fp8_e4m3"):
@@ -657,7 +686,11 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     HiSparse settings take precedence when enabled.
     """
-    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+    from sglang.srt.configs.model_config import (
+        dsa_shared_kv_providers,
+        is_deepseek_dsa,
+        is_kimi_k31,
+    )
 
     hf_config = model_config_of(view).hf_config
     kimi_k31 = is_kimi_k31(hf_config)
@@ -665,6 +698,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         return {}
     if not is_deepseek_dsa(hf_config):
         return {}
+    shared_kv = bool(dsa_shared_kv_providers(hf_config))
     if get_platform().is_npu:
         return {}
     if get_platform().is_xpu:
@@ -753,6 +787,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             decode,
             hip=get_platform().is_hip,
             dcp_size=getattr(view, "dcp_size", 1) or 1,
+            disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+            shared_kv=shared_kv,
             kv_lora_rank=model_config_of(view).kv_lora_rank,
             qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,
         )
@@ -789,6 +825,8 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         decode,
         hip=get_platform().is_hip,
         dcp_size=getattr(view, "dcp_size", 1) or 1,
+        disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+        shared_kv=shared_kv,
         kv_lora_rank=model_config_of(view).kv_lora_rank,
         qk_rope_head_dim=model_config_of(view).qk_rope_head_dim,
     )
@@ -907,6 +945,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "DeepseekV32ForCausalLM",
         "KimiK25ForConditionalGeneration",
         "MistralLarge3ForCausalLM",
+        "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
@@ -1297,18 +1336,27 @@ def _deterministic_attention_backend(view: Any) -> dict:
     decode_note = ""
     if decode_backend == "aiter":
         # AITER paged decode reduces fixed 256-token KV partitions per request, so it is
-        # batch-invariant (verified on gfx950); MLA decode sizes its KV splits by batch
-        # size, and speculative decoding would run AITER's unverified verify kernels.
+        # batch-invariant (verified on gfx950). MLA decode is too with a fixed KV split
+        # count, which the backend sets in deterministic mode; verified for the bf16
+        # KV cache without decode context parallelism. Speculative decoding would run
+        # AITER's unverified verify kernels.
         if (
             is_gfx95_supported()
-            and not use_mla_backend(view)
+            and (
+                not use_mla_backend(view)
+                or (
+                    view.kv_cache_dtype in ("auto", "bf16", "bfloat16")
+                    and view.dcp_size == 1
+                )
+            )
             and view.speculative_algorithm is None
         ):
             decode_choices.append("aiter")
         else:
             decode_note = (
-                " (aiter decode is accepted only on gfx950, for non-MLA models and "
-                "without speculative decoding)"
+                " (aiter decode is accepted only on gfx950, without speculative "
+                "decoding, and for MLA models only with a bf16 KV cache and no "
+                "--dcp-size)"
             )
 
     prefill_choices = list(DETERMINISTIC_ATTENTION_BACKEND_CHOICES)
@@ -1410,6 +1458,8 @@ def _attention_backend_default(view: Any) -> dict:
 @register_post_process
 def _mla_backend_page_constraints(view: Any) -> dict:
     """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
     page_size = view.page_size
     if (
         view.attention_backend == "flashmla"
@@ -1446,8 +1496,14 @@ def _mla_backend_page_constraints(view: Any) -> dict:
     ):
         # 128 runs on trtllm-gen's dynamic tokens-per-page kernels (flashinfer
         # >= 0.6.12), which require GQA and equal QK/V head dims — validated at
-        # TRTLLMHAAttnBackend init where the model config is known.
-        if page_size not in [16, 32, 64, 128]:
+        # TRTLLMHAAttnBackend init where the model config is known. A DSA
+        # model keeps its 64 * index_kpool page; the backend reads it as
+        # 64-token pages.
+        if page_size not in [16, 32, 64, 128] and not (
+            page_size is not None
+            and page_size % 64 == 0
+            and is_deepseek_dsa(model_config_of(view).hf_config)
+        ):
             logger.warning(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
             )
@@ -1853,7 +1909,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
             allowed.append("triton")
         if is_gfx95_mxfp8:
             # the aiter MXFP8 MoE quant info is built only when aiter is enabled
-            if envs.SGLANG_USE_AITER.get():
+            if use_aiter():
                 allowed.append("aiter")
 
         if view.moe_a2a_backend == "flashinfer_megamoe":

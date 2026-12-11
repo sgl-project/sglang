@@ -14,7 +14,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
-from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+from sglang.srt.layers.moe.utils import current_shared_experts
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -67,12 +67,12 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         if not get_exec().features.enable_return_routed_experts:
             return None
         # Created inside the served model's scope: its own layout.
-        num_fused_shared_experts = get_num_fused_shared_experts()
+        num_shared_columns = current_shared_experts().num_captured_shared_columns
         return RoutedExpertsCapturer(
             model_config,
             num_tokens=num_tokens,
             max_running_requests=max_running_requests,
-            num_fused_shared_experts=num_fused_shared_experts,
+            num_shared_columns=num_shared_columns,
             stage_start_layer=stage_start_layer,
             stage_end_layer=stage_end_layer,
             device=device,
@@ -83,12 +83,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         model_config: ModelConfig,
         num_tokens: int,
         max_running_requests: int,
-        num_fused_shared_experts: int,
+        num_shared_columns: int,
         stage_start_layer: int,
         stage_end_layer: int,
         device: str,
     ):
-        self.num_fused_shared_experts = num_fused_shared_experts
+        # Shared-expert columns of a captured row, after the routed ones.
+        self.num_shared_columns = num_shared_columns
         # Global ids [start, end) of this pipeline stage's layers; the whole
         # model without PP.
         self.stage_start_layer = stage_start_layer
@@ -116,7 +117,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             name="routed_experts",
             # Under PP the rows ride to the next stage instead of the host cache.
             no_copy_to_cpu=get_schedule().launches_before_result or self.is_pipelined,
-            device_topk_size=topk_size + num_fused_shared_experts,
+            device_topk_size=topk_size + num_shared_columns,
             # Other ranks compute the same ids (or join the gather below) and
             # send nothing, so they keep no rows. Under PP every rank sends its
             # slice of the rows to the next stage, so all keep a device cache.
@@ -141,15 +142,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         device_width = self.device_topk_size
         if topk_indices.shape[1] != device_width:
             # Routes whose shared columns are appended after capture pass routed ids only.
-            if topk_indices.shape[1] != device_width - self.num_fused_shared_experts:
+            if topk_indices.shape[1] != device_width - self.num_shared_columns:
                 raise ValueError(
                     f"Captured top-k width {topk_indices.shape[1]} is neither the "
                     f"device width {device_width} nor its routed part "
-                    f"{device_width - self.num_fused_shared_experts}"
+                    f"{device_width - self.num_shared_columns}"
                 )
-            topk_indices = F.pad(
-                topk_indices, (0, self.num_fused_shared_experts), value=-1
-            )
+            topk_indices = F.pad(topk_indices, (0, self.num_shared_columns), value=-1)
         if _is_scattered_a2a_backend():
             local_topk = topk_indices
             topk_indices = self.gather_buffer[
