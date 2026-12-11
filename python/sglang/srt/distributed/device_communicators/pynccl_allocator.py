@@ -411,6 +411,10 @@ class SymmetricMemoryContext:
 
 
 def use_symmetric_memory(group_coordinator: GroupCoordinator, disabled: bool = False):
+    # Dynamo cannot trace SymmetricMemoryContext's allocator-pool switches, and
+    # all_reduce bypasses symmetric memory under compile, so allocate normally.
+    if torch.compiler.is_compiling():
+        return nullcontext()
     disabled = (
         not is_symmetric_memory_enabled()
         or disabled
