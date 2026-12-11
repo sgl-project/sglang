@@ -23,7 +23,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     can_use_xpu_fp8_moe,
-    fp8_channel_batch_invariant_on_rocm,
+    fp8_channel_batch_invariant_on_gfx950,
     normalize_e4m3fn_to_e4m3fnuz,
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
@@ -413,7 +413,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 and get_moe_a2a_backend().supports_aiter()
                 # AITER's fused MoE is batch-variant; the Triton runner uses one
                 # fixed config in deterministic mode.
-                and not fp8_channel_batch_invariant_on_rocm()
+                and not fp8_channel_batch_invariant_on_gfx950()
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
             elif (

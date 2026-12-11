@@ -3723,10 +3723,10 @@ def _batch_invariant_fp8_channel_tile(n: int) -> Tuple[int, int, int, int]:
     return 128, 128, 128, 8
 
 
-def fp8_channel_batch_invariant_on_rocm() -> bool:
+def fp8_channel_batch_invariant_on_gfx950() -> bool:
     """Whether channel-wise FP8 linears and experts take the batch-invariant Triton
-    paths: on ROCm, AITER / CK, hipBLASLt and AITER's fused MoE pick kernels by M."""
-    return _is_hip and _deterministic_inference_enabled()
+    paths: on gfx950, AITER / CK, hipBLASLt and AITER's fused MoE pick kernels by M."""
+    return _is_gfx95_supported and _deterministic_inference_enabled()
 
 
 def apply_fp8_channel_linear_batch_invariant(

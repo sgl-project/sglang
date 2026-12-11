@@ -25,7 +25,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     check_deterministic_block_fp8_backend,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     dispatch_w8a8_block_fp8_linear,
-    fp8_channel_batch_invariant_on_rocm,
+    fp8_channel_batch_invariant_on_gfx950,
     normalize_e4m3fn_to_e4m3fnuz,
     prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
@@ -50,7 +50,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         self.strategy = self.weight_quant.strategy
         self.is_static_input_scheme = is_static_input_scheme
         self.weight_block_size = self.weight_quant.block_structure
-        # Set in process_weights_after_loading: channel-wise weights on ROCm in
+        # Set in process_weights_after_loading: channel-wise weights on gfx950 in
         # deterministic mode use a batch-invariant Triton GEMM.
         self.batch_invariant_channel = False
         if self.weight_block_size is not None:
@@ -188,7 +188,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             else:
                 weight_scale = layer.weight_scale.data
 
-            self.batch_invariant_channel = fp8_channel_batch_invariant_on_rocm()
+            self.batch_invariant_channel = fp8_channel_batch_invariant_on_gfx950()
             if _use_aiter and not self.batch_invariant_channel:
                 # keep the weight as (N, K)
                 layer.weight = Parameter(

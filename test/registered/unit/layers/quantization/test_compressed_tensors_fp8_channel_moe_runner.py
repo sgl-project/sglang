@@ -1,9 +1,9 @@
-"""CPU tests for the batch-invariant channel-wise FP8 paths on ROCm.
+"""CPU tests for the batch-invariant channel-wise FP8 paths on gfx950.
 
-Deterministic inference on ROCm runs compressed-tensors channel-wise FP8 linears
+Deterministic inference on gfx950 runs compressed-tensors channel-wise FP8 linears
 through a batch-invariant Triton GEMM and moves the automatic MoE runner choice from
-AITER's fused MoE to the Triton runner. Nothing changes outside ROCm or in normal
-mode, and an explicitly requested runner is kept.
+AITER's fused MoE to the Triton runner. Nothing changes on other devices or in
+normal mode, and an explicitly requested runner is kept.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -37,22 +37,24 @@ def _moe_scheme(strategy):
 
 
 class TestBatchInvariantPredicate(CustomTestCase):
-    def test_only_deterministic_mode_on_rocm(self):
-        for is_hip, deterministic, expected in [
+    def test_only_deterministic_mode_on_gfx950(self):
+        for is_gfx950, deterministic, expected in [
             (True, True, True),
             (True, False, False),
             (False, True, False),
         ]:
             with (
-                self.subTest(is_hip=is_hip, deterministic=deterministic),
-                mock.patch.object(fp8_utils, "_is_hip", is_hip),
+                self.subTest(is_gfx950=is_gfx950, deterministic=deterministic),
+                mock.patch.object(fp8_utils, "_is_gfx95_supported", is_gfx950),
                 mock.patch.object(
                     fp8_utils,
                     "_deterministic_inference_enabled",
                     return_value=deterministic,
                 ),
             ):
-                self.assertIs(fp8_utils.fp8_channel_batch_invariant_on_rocm(), expected)
+                self.assertIs(
+                    fp8_utils.fp8_channel_batch_invariant_on_gfx950(), expected
+                )
 
 
 class TestChannelExpertsRunner(CustomTestCase):
@@ -73,7 +75,7 @@ class TestChannelExpertsRunner(CustomTestCase):
             mock.patch.object(moe_module, "get_moe_a2a_backend", return_value=a2a),
             mock.patch.object(
                 moe_module,
-                "fp8_channel_batch_invariant_on_rocm",
+                "fp8_channel_batch_invariant_on_gfx950",
                 return_value=batch_invariant,
             ),
             mock.patch.object(moe_module, "MoeRunner") as runner_cls,
