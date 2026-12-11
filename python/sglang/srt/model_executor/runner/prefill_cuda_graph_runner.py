@@ -684,6 +684,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     if self._is_full_backend
                     else min(self.max_num_tokens, self.max_bs)
                 ),
+                decode_max_num_tokens=self._widest_decode_rows(),
             )
         self._full_cg_seq_lens_cpu = (
             torch.zeros((self._capture_req_slots,), dtype=torch.int64, device="cpu")
