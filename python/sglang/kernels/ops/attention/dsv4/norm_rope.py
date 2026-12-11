@@ -8,13 +8,14 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_hip, is_xpu
+from sglang.srt.utils import is_cpu, is_hip, is_xpu
 
 from .kv_layout import KVLayout
 from .utils import make_name
 
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_cpu = is_cpu()
 
 if _is_xpu:
     from sgl_kernel import fused_k_norm_rope_flashmla as fused_k_norm_rope_flashmla_xpu
@@ -166,6 +167,9 @@ def fused_rope_inplace(
         return
 
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2).contiguous()
+    if _is_cpu:
+        torch.ops.sgl_kernel.apply_rotary_emb_cpu(q, k, freqs_real, positions, inverse)
+        return
     module = _jit_fused_rope_module()
     module.forward(q, k, freqs_real, positions, inverse)
 
