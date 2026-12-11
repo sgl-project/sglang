@@ -173,7 +173,7 @@ class HunyuanDetector(BaseFormatDetector):
         self._streaming_tool_name: Optional[str] = None
         self._completed_args: Dict[str, Any] = {}
         self._streamed_json_len: int = 0
-        self._buffer_union_args = False
+        self._streaming_union_schema = None
 
     # ------------------------------------------------------------------
     # Type-normalization helpers
@@ -307,60 +307,48 @@ class HunyuanDetector(BaseFormatDetector):
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _oneof_schema(name: str, tools: List[Tool]) -> Optional[dict]:
-        for tool in tools:
-            schema = tool.function.parameters
-            if tool.function.name != name or not isinstance(schema, dict):
-                continue
-            if not isinstance(schema.get("oneOf"), list):
-                return None
-            seen = {}
-            for branch in schema["oneOf"]:
-                for key, field in get_schema_properties(branch).items():
-                    if not isinstance(field, dict):
-                        continue
+    def _needs_oneof_context(schema: Optional[dict]) -> bool:
+        if not schema or not isinstance(schema.get("oneOf"), list):
+            return False
+        seen = {}
+        for branch in schema["oneOf"]:
+            for key, field in get_schema_properties(branch).items():
+                if isinstance(field, dict):
                     types = HunyuanDetector._get_types(field)
                     if seen.setdefault(key, types) != types:
-                        return schema
-        return None
+                        return True
+        return False
 
     @staticmethod
-    def _decode_escaped_object_text(raw: str) -> str:
-        """Undo one JSON string escape layer, preserving the inner JSON text."""
+    def _decode_escaped_object_text(raw: str, branches: list, key: str) -> str:
+        """Undo one escape layer only for object text in a string/object union."""
         if not re.match(r'^\s*\{\s*\\"', raw):
+            return raw
+        types = set()
+        for branch in branches:
+            field = get_schema_properties(branch).get(key)
+            if isinstance(field, dict):
+                types.update(HunyuanDetector._get_types(field))
+        if types != {"object", "string"}:
             return raw
         try:
             text = json.loads('"' + raw + '"')
-            if isinstance(json.loads(text), dict):
-                return text
+            return text if isinstance(json.loads(text), dict) else raw
         except (ValueError, RecursionError):
-            pass
-        return raw
+            return raw
 
-    def _parse_pairs(self, text: str, name: str, tools: List[Tool]) -> Dict[str, Any]:
+    def _parse_pairs(self, text: str, schema: dict) -> Dict[str, Any]:
         pairs = {k.strip(): v for k, v in self.func_args_regex.findall(text)}
-        schema = self._oneof_schema(name, tools)
-        if schema is None:
-            return {
-                key: self._parse_value(raw, name, key, tools)
-                for key, raw in pairs.items()
-            }
-
         properties = resolve_schema_properties(schema, pairs)
-        result = {}
-        for key, raw in pairs.items():
-            field = properties.get(key, {})
-            types = self._get_types(field)
-            if field.get("type") == "string" and raw.lstrip().startswith("{"):
-                branch_types = set()
-                for branch in schema["oneOf"]:
-                    prop = get_schema_properties(branch).get(key)
-                    if isinstance(prop, dict):
-                        branch_types.update(self._get_types(prop))
-                if branch_types == {"object", "string"}:
-                    raw = self._decode_escaped_object_text(raw)
-            result[key] = self._convert_value(raw, types)
-        return result
+        branches = schema.get("oneOf")
+        if isinstance(branches, list):
+            for key, raw in pairs.items():
+                if properties.get(key, {}).get("type") == "string":
+                    pairs[key] = self._decode_escaped_object_text(raw, branches, key)
+        return {
+            key: self._convert_value(raw, self._get_types(properties.get(key, {})))
+            for key, raw in pairs.items()
+        }
 
     # Non-streaming
     # ------------------------------------------------------------------
@@ -388,11 +376,13 @@ class HunyuanDetector(BaseFormatDetector):
                     )
                     continue
 
-                arg_dict = self._parse_pairs(function_args, function_name, tools)
+                index = tool_indices.get(function_name, -1)
+                schema = tools[index].function.parameters if index >= 0 else None
+                arg_dict = self._parse_pairs(function_args, schema or {})
 
                 calls.append(
                     ToolCallItem(
-                        tool_index=tool_indices.get(function_name, -1),
+                        tool_index=index,
                         name=function_name,
                         parameters=json.dumps(arg_dict, ensure_ascii=False),
                     )
@@ -489,8 +479,10 @@ class HunyuanDetector(BaseFormatDetector):
                     )
 
                 self._streaming_tool_name = tool_name
-                self._buffer_union_args = (
-                    self._oneof_schema(tool_name, tools) is not None
+                index = self._tool_indices.get(tool_name, -1)
+                schema = tools[index].function.parameters if index >= 0 else None
+                self._streaming_union_schema = (
+                    schema if self._needs_oneof_context(schema) else None
                 )
                 self.current_tool_id += 1
                 while len(self.streamed_args_for_tool) <= self.current_tool_id:
@@ -525,12 +517,12 @@ class HunyuanDetector(BaseFormatDetector):
         else:
             args_text = self._buffer
 
-        if self._buffer_union_args:
+        if self._streaming_union_schema is not None:
             # A later discriminator can change the JSON type of an earlier field.
             if not is_complete:
                 return []
             self._completed_args = self._parse_pairs(
-                args_text, self._streaming_tool_name, tools
+                args_text, self._streaming_union_schema
             )
             args_text = ""
 
