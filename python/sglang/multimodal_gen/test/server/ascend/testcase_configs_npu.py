@@ -6,6 +6,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     DiffusionSamplingParams,
     DiffusionServerArgs,
     DiffusionTestCase,
+    MULTI_IMAGE_TI2I_sampling_params,
     T2I_sampling_params,
     TI2I_sampling_params,
     TI2V_sampling_params,
@@ -46,16 +47,12 @@ QWEN_IMAGE21_TRANSPARENT_PROMPT = (
     "background. A clean cutout with an alpha channel, transparent outside the "
     "cat, no floor, no shadow, no background."
 )
-QWEN_IMAGE21_MULTI_IMAGE_PROMPT = (
-    "The girl from image 1 is standing on the left, and the white rabbit from "
-    "image 2 is sitting on the right, in a park."
-)
 
 
 def _multi_image_inputs():
     """Both references are staged by prefetch_input_image.py in CI."""
-    first = envs.SGLANG_TEST_TI2I_INPUT_IMAGE.get()
-    second = envs.SGLANG_TEST_MULTI_IMAGE_INPUT_IMAGE.get()
+    first = envs.SGLANG_TEST_MULTI_IMAGE_INPUT_IMAGE_1.get()
+    second = envs.SGLANG_TEST_MULTI_IMAGE_INPUT_IMAGE_2.get()
     return [first, second] if first and second else None
 
 
@@ -196,11 +193,13 @@ ONE_NPU_CASES: list[DiffusionTestCase] = [
             model_path=QWEN_IMAGE_21_WEIGHTS_PATH,
             extras=EXTRAS_DISABLE_WARMUP,
         ),
-        # Two references staged by prefetch_input_image.py; the second upload
-        # exercises the <image2> slot.
-        DiffusionSamplingParams(
-            prompt=QWEN_IMAGE21_MULTI_IMAGE_PROMPT,
+        # Same prompt and reference pair as the GPU multi-image case; the NPU
+        # runner stages both files locally because the server has no direct
+        # egress.
+        replace(
+            MULTI_IMAGE_TI2I_sampling_params,
             image_path=_multi_image_inputs(),
+            direct_url_test=False,
             output_size="1024x1024",
             output_format="png",
             extras={
