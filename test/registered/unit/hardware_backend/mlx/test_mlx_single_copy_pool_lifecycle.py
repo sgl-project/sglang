@@ -41,16 +41,20 @@ if _HAS_MLX:
     from mlx_lm.models import llama
 
     from sglang.srt.hardware_backend.mlx.aot import (
+        MlxAOTKernelContext,
         MlxAOTKernelSet,
         MlxAOTPagedDecodeKernel,
     )
     from sglang.srt.hardware_backend.mlx.kv_cache import (
+        BatchedDecodeContext,
         ContiguousAttentionKVCache,
         MlxAttentionKVPool,
         MlxModelCacheLayout,
+        clear_context,
         find_attention_layers,
         get_layer_window_sizes,
         patch_model_attention,
+        set_context,
     )
     from sglang.srt.hardware_backend.mlx.model_runner import MlxModelRunner
     from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
@@ -243,6 +247,121 @@ class TestZeroBufferPoolBoundCache(CustomTestCase):
         self.assertEqual(cache.max_seq_len, 4)
         self.assertEqual(cache.offset, 0)
         self.assertEqual(cache._materialized_offset, 0)
+
+    def test_is_pool_backed_for_decode_and_unpooled_write_tracking(self):
+        pool, _ = self._populated_pool()
+        cache = ContiguousAttentionKVCache(max_seq_len=8)
+        self.assertFalse(cache.is_pool_backed_for_decode)
+
+        cache.bind_pooled_slots(pool, 0, [2, 5, 7], 2, 4, mx.float16)
+        self.assertTrue(cache.is_pool_backed_for_decode)
+
+        k_tok = mx.ones((1, 2, 1, 4), dtype=mx.float16)
+        cache.write_token(k_tok, -k_tok)
+        self.assertFalse(cache.is_pool_backed_for_decode)
+        self.assertTrue(cache._has_unpooled_writes)
+
+        # Re-binding clears _has_unpooled_writes; reset also clears it.
+        cache.bind_pooled_slots(pool, 0, [2, 5, 7, 9], 2, 4, mx.float16)
+        self.assertTrue(cache.is_pool_backed_for_decode)
+        cache.update_and_fetch(k_tok, -k_tok)
+        self.assertFalse(cache.is_pool_backed_for_decode)
+        cache.reset()
+        self.assertFalse(cache._has_unpooled_writes)
+        self.assertFalse(cache.is_pool_backed_for_decode)
+
+    def test_from_decode_and_wrapper_refuse_paged_decode_when_unpooled_or_unsynced(
+        self,
+    ):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+        pool, _ = self._populated_pool()
+        r2t = ReqToTokenPool(
+            size=2, row_width=16, device="cpu", enable_memory_saver=False
+        )
+        r2t.req_to_token[0, :6] = torch.tensor([2, 5, 7, 9, 10, 11], dtype=torch.int32)
+
+        fake_paged_fn = MagicMock(
+            side_effect=AssertionError("paged_decode_attn must not run")
+        )
+        fake_paged_write_fn = MagicMock(
+            side_effect=AssertionError("paged_decode_attn_write_kv must not run")
+        )
+        kset = MlxAOTKernelSet(
+            paged_decode_attn=MlxAOTPagedDecodeKernel(
+                head_dim=64,
+                num_qo_heads=4,
+                num_kv_heads=2,
+                paged_decode_attn=fake_paged_fn,
+                paged_decode_attn_write_kv=fake_paged_write_fn,
+            )
+        )
+
+        # 1) req_synced_offset lagging behind cache.offset disables paged_decode
+        c0 = ContiguousAttentionKVCache(max_seq_len=16)
+        c0.bind_pooled_slots(pool, 0, [2, 5, 7], 2, 4, mx.float16)
+        c0.offset = 4
+        aot_ctx = MlxAOTKernelContext.from_decode(
+            aot_kernels=kset,
+            kv_pool=pool,
+            req_ids=["r0"],
+            req_pool_idx={"r0": 0},
+            req_to_token_pool=r2t,
+            layer_caches=[[c0]],
+            req_owned_lens={"r0": 5},
+            req_synced_offset={"r0": 3},
+        )
+        self.assertIsNone(aot_ctx.paged_decode)
+
+        # 2) Wrapper refuses paged_decode if cache._has_unpooled_writes is True
+        model = llama.Model(
+            llama.ModelArgs(
+                model_type="llama",
+                hidden_size=4 * 64,
+                num_hidden_layers=1,
+                intermediate_size=4 * 64 * 2,
+                num_attention_heads=4,
+                rms_norm_eps=1e-5,
+                vocab_size=64,
+                head_dim=64,
+                num_key_value_heads=2,
+            )
+        )
+        patch_model_attention(model)
+        wrapper = model.model.layers[0].self_attn
+        q_pool = MlxAttentionKVPool(
+            pool_size=16, num_layers=1, n_kv_heads=2, head_dim=64, dtype=mx.float16
+        )
+        c_unpooled = ContiguousAttentionKVCache(max_seq_len=16)
+        c_unpooled.update_and_fetch(
+            mx.ones((1, 2, 2, 64), dtype=mx.float16),
+            mx.ones((1, 2, 2, 64), dtype=mx.float16),
+        )
+        self.assertTrue(c_unpooled._has_unpooled_writes)
+        ctx = BatchedDecodeContext(
+            batch_size=1,
+            seq_lens=[2],
+            attention_layer_caches=[[c_unpooled]],
+            full_kv_pool_index_by_layer={0: 0},
+        )
+        ctx.aot.paged_decode = SimpleNamespace(
+            kernel=kset.paged_decode_attn,
+            kv_pool=q_pool,
+            page_table=mx.array([[1, 2, 3]], dtype=mx.int32),
+            new_token_slots=mx.array([3], dtype=mx.int32),
+            new_token_slots_list=[3],
+        )
+        x_step = mx.random.normal((1, 1, 4 * 64)).astype(mx.float16)
+        set_context(ctx)
+        try:
+            out = wrapper(x_step)
+            mx.eval(out)
+        finally:
+            clear_context()
+        fake_paged_fn.assert_not_called()
+        fake_paged_write_fn.assert_not_called()
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, "requires Apple Silicon + MLX")
@@ -521,7 +640,7 @@ class TestPoolDirectPrefillAndLazyEval(CustomTestCase):
             self.assertIsNone(attn_c2.keys)
             self.assertIsNone(attn_c2.values)
             self.assertEqual(attn_c2.offset, 6)
-            self.assertEqual(attn_c2._pool_ref[5], [1, 2, 3, 4, 7, 8])
+            self.assertEqual(attn_c2._pool_ref.pending_slots, [1, 2, 3, 4, 7, 8])
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, "requires Apple Silicon + MLX")
@@ -600,7 +719,9 @@ class TestPoolDirectChunkedExtendLifecycle(CustomTestCase):
             self.assertIsNone(c.keys)
             self.assertIsNone(c.values)
             self.assertEqual(c.offset, len(full_prompt))
-            self.assertEqual(c._pool_ref[5], [s for sc in slot_chunks for s in sc])
+            self.assertEqual(
+                c._pool_ref.pending_slots, [s for sc in slot_chunks for s in sc]
+            )
 
         # Verify ALL 4 layers in pool match reference without extra eval
         mx.eval(*runner_ref._attention_kv_pool.all_buffers())
@@ -720,7 +841,7 @@ class TestPoolDirectChunkedExtendLifecycle(CustomTestCase):
         self.assertIsNone(attn_c.keys)
         self.assertIsNone(attn_c.values)
         self.assertEqual(attn_c.offset, 5)
-        self.assertEqual(attn_c._pool_ref[5], [1, 2, 3, 4, 5])
+        self.assertEqual(attn_c._pool_ref.pending_slots, [1, 2, 3, 4, 5])
 
     @unittest.skipUnless(
         _has_metal_paged_decode(),
@@ -882,6 +1003,138 @@ class TestPoolDirectChunkedExtendLifecycle(CustomTestCase):
             self.assertIsNone(c.values)
             self.assertEqual(c.offset, 13)
 
+    @unittest.skipUnless(
+        _has_metal_paged_decode(),
+        "Requires compiled sgl_kernel._metal paged_decode_attn",
+    )
+    def test_reentering_paged_decode_after_single_step_fallback_does_not_lose_token(
+        self,
+    ):
+        r2t_ref = ReqToTokenPool(
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
+        )
+        r2t_pd = ReqToTokenPool(
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
+        )
+        mx.random.seed(99)
+        runner_ref = _make_llama_runner(r2t_ref, num_layers=3, use_paged_decode=False)
+        mx.random.seed(99)
+        runner_pd = _make_llama_runner(r2t_pd, num_layers=3, use_paged_decode=True)
+        self.assertTrue(runner_pd._can_use_paged_decode_pool_direct())
+
+        r0_prefill, r0_slots = [1, 2, 3, 4], [1, 2, 3, 4]
+        r0_dec_slots = [5, 6, 7]
+        r1_prefill, r1_slots = [8, 9, 10], [20, 21, 22]
+
+        r2t_ref.req_to_token[0, :7] = torch.tensor(
+            r0_slots + r0_dec_slots, dtype=torch.int32
+        )
+        r2t_pd.req_to_token[0, :7] = torch.tensor(
+            r0_slots + r0_dec_slots, dtype=torch.int32
+        )
+        r2t_ref.req_to_token[1, :4] = torch.tensor(r1_slots + [23], dtype=torch.int32)
+        r2t_pd.req_to_token[1, :4] = torch.tensor(r1_slots + [23], dtype=torch.int32)
+
+        # Poison slot 5 in runner_pd so reading unwritten slot 5 corrupts logits immediately.
+        poison = mx.full((1, 2, 64), 999.0, dtype=mx.float16)
+        for li in range(3):
+            runner_pd._attention_kv_pool.set_kv(
+                li, mx.array([5], dtype=mx.int32), poison, poison
+            )
+        mx.eval(*runner_pd._attention_kv_pool.all_buffers())
+
+        kv_r0_ref = SimpleNamespace(
+            kv_allocated_len=4, kv_committed_len=4, mamba_last_track_seqlen=None
+        )
+        kv_r0_pd = SimpleNamespace(
+            kv_allocated_len=4, kv_committed_len=4, mamba_last_track_seqlen=None
+        )
+        kv_r1_ref = SimpleNamespace(
+            kv_allocated_len=3, kv_committed_len=3, mamba_last_track_seqlen=None
+        )
+        kv_r1_pd = SimpleNamespace(
+            kv_allocated_len=3, kv_committed_len=3, mamba_last_track_seqlen=None
+        )
+
+        t0_ref = runner_ref.prefill(
+            req_id="r0",
+            new_token_ids=r0_prefill,
+            full_token_ids=r0_prefill,
+            prefix_slot_ids=[],
+            new_slot_ids=r0_slots,
+            req_pool_idx=0,
+            req=SimpleNamespace(kv=kv_r0_ref),
+        )
+        t0_pd = runner_pd.prefill(
+            req_id="r0",
+            new_token_ids=r0_prefill,
+            full_token_ids=r0_prefill,
+            prefix_slot_ids=[],
+            new_slot_ids=r0_slots,
+            req_pool_idx=0,
+            req=SimpleNamespace(kv=kv_r0_pd),
+        )
+        self.assertEqual(t0_pd, t0_ref)
+
+        runner_ref.prefill(
+            req_id="r1",
+            new_token_ids=r1_prefill,
+            full_token_ids=r1_prefill,
+            prefix_slot_ids=[],
+            new_slot_ids=r1_slots,
+            req_pool_idx=1,
+            req=SimpleNamespace(kv=kv_r1_ref),
+        )
+        runner_pd.prefill(
+            req_id="r1",
+            new_token_ids=r1_prefill,
+            full_token_ids=r1_prefill,
+            prefix_slot_ids=[],
+            new_slot_ids=r1_slots,
+            req_pool_idx=1,
+            req=SimpleNamespace(kv=kv_r1_pd),
+        )
+
+        # Step 1: r0 owns slot 5, but batchmate r1 lacks slot ownership (3 < 4),
+        # forcing a 1-step non-paged fallback for the batch.
+        kv_r0_ref.kv_allocated_len += 1
+        kv_r0_pd.kv_allocated_len += 1
+        step1_ref = runner_ref.decode_batch(["r0", "r1"])
+        step1_pd = runner_pd.decode_batch(["r0", "r1"])
+        self.assertEqual(step1_pd, step1_ref)
+        self.assertEqual(runner_pd._req_synced_offset["r0"], 4)
+        for c in runner_pd._req_caches["r0"]:
+            self.assertFalse(c.is_pool_backed_for_decode)
+
+        # Remove batchmate r1; r0 now has owned_len covering step 2 & 3,
+        # so it looks slot-eligible again, yet must NOT re-enter paged decode
+        # because position 4 (slot 5) only exists in contiguous cache.
+        runner_ref.remove_request("r1")
+        runner_pd.remove_request("r1")
+
+        out_ref, out_pd = [], []
+        for _ in range(2):
+            kv_r0_ref.kv_allocated_len += 1
+            kv_r0_pd.kv_allocated_len += 1
+            out_ref.append(runner_ref.decode_batch(["r0"])[0])
+            out_pd.append(runner_pd.decode_batch(["r0"])[0])
+        self.assertEqual(out_pd, out_ref)
+        self.assertEqual(runner_pd._req_synced_offset["r0"], 4)
+
+        # Release syncs [4..7] cleanly into the pool, overwriting poisoned slot 5.
+        runner_ref.release_request_row("r0", kv_r0_ref.kv_allocated_len)
+        runner_pd.release_request_row("r0", kv_r0_pd.kv_allocated_len)
+        mx.eval(
+            *runner_ref._attention_kv_pool.all_buffers(),
+            *runner_pd._attention_kv_pool.all_buffers(),
+        )
+        all_r0_slots = mx.array(r0_slots + r0_dec_slots, dtype=mx.int32)
+        for li in range(3):
+            k_r, v_r = runner_ref._attention_kv_pool.get_kv(li, all_r0_slots)
+            k_p, v_p = runner_pd._attention_kv_pool.get_kv(li, all_r0_slots)
+            self.assertTrue(mx.array_equal(k_p, k_r).item())
+            self.assertTrue(mx.array_equal(v_p, v_r).item())
+
     def test_tp_worker_async_extend_evals_pool_buffers(self):
         mx.random.seed(55)
         runner = _make_llama_runner(num_layers=4, use_paged_decode=True)
@@ -939,17 +1192,21 @@ class TestPoolDirectChunkedExtendLifecycle(CustomTestCase):
 
 
 def _resolve_qwen3_4bit_model_path() -> str | None:
-    env_path = os.environ.get("SGLANG_MLX_TEST_MODEL")
-    if env_path:
+    env_path = os.environ.get("SGLANG_MLX_TEST_MODEL_DIR")
+    if env_path and os.path.isfile(os.path.join(env_path, "config.json")):
         return env_path
-    local_dir = "/Users/tallmessiwu/Codes/model-weights/Qwen3-0.6B-4bit"
-    if os.path.isdir(local_dir):
-        return local_dir
     try:
         from huggingface_hub import snapshot_download
+        from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
         return snapshot_download("mlx-community/Qwen3-0.6B-4bit", local_files_only=True)
-    except (OSError, ImportError, ValueError):
+    except (
+        OSError,
+        ImportError,
+        ValueError,
+        HFValidationError,
+        LocalEntryNotFoundError,
+    ):
         return None
 
 

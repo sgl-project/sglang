@@ -67,15 +67,21 @@ if _HAS_MLX:
 
 
 def _resolve_local_qwen3_4bit() -> str | None:
-    local_dir = "/Users/tallmessiwu/Codes/model-weights/Qwen3-0.6B-4bit"
-    if os.path.isfile(os.path.join(local_dir, "config.json")):
-        return local_dir
+    env_dir = os.environ.get("SGLANG_MLX_TEST_MODEL_DIR")
+    if env_dir and os.path.isfile(os.path.join(env_dir, "config.json")):
+        return env_dir
     try:
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
         return snapshot_download("mlx-community/Qwen3-0.6B-4bit", local_files_only=True)
-    except (ImportError, OSError, HFValidationError, LocalEntryNotFoundError):
+    except (
+        ImportError,
+        OSError,
+        HFValidationError,
+        LocalEntryNotFoundError,
+        ValueError,
+    ):
         return None
 
 
@@ -1714,7 +1720,9 @@ class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
         split = len(prompt_ids) // 2
         pool_size = 1024
 
-        def run_qwen3_lifecycle(kv_dtype: str, use_paged: bool):
+        def run_qwen3_lifecycle(
+            kv_dtype: str, use_paged: bool, q1_prefix_override: list[int] | None = None
+        ):
             gc.collect()
             mx.clear_cache()
             r2t = ReqToTokenPool(
@@ -1777,13 +1785,28 @@ class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
                 out0 = [t0]
                 for _ in range(4):
                     kv0.kv_allocated_len += 1
-                p0 = runner.decode_batch_start(["q0"])
+
+                captured_step0_logits: list[mx.array] = []
+                orig_select = runner._select_tokens_with_logprobs
+
+                def _capture_first_logits(last_logits, *args, **kwargs):
+                    if not captured_step0_logits:
+                        captured_step0_logits.append(last_logits[0].astype(mx.float32))
+                    return orig_select(last_logits, *args, **kwargs)
+
+                runner._select_tokens_with_logprobs = _capture_first_logits
+                try:
+                    p0 = runner.decode_batch_start(["q0"])
+                finally:
+                    runner._select_tokens_with_logprobs = orig_select
                 p1 = runner.decode_batch_start_chained(p0)
                 p2 = runner.decode_batch_start_chained(p1)
                 p3 = runner.decode_batch_start_chained(p2)
                 for pend in (p0, p1, p2, p3):
                     runner.eval_pending(pend)
                     out0.append(runner.decode_batch_finalize(pend)[0])
+                mx.eval(captured_step0_logits[0])
+                step0_logits = captured_step0_logits[0]
 
                 if use_paged:
                     for c in runner._req_caches["q0"]:
@@ -1830,7 +1853,29 @@ class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
                     for c in runner._req_caches["q1"]:
                         self.assertIsNone(c.keys)
                         self.assertIsNone(c.values)
-                return out0, out1, pool_bytes, kv_delta
+
+                same_prefix_tok1 = None
+                if q1_prefix_override is not None:
+                    full_override = prompt_ids + q1_prefix_override + new_tokens
+                    override_slots = list(range(200, 200 + len(full_override)))
+                    r2t.req_to_token[2, : len(full_override)] = torch.tensor(
+                        override_slots, dtype=torch.int32
+                    )
+                    kv2 = SimpleNamespace(
+                        kv_allocated_len=len(full_override),
+                        kv_committed_len=len(full_override),
+                        mamba_last_track_seqlen=None,
+                    )
+                    same_prefix_tok1 = runner.prefill(
+                        req_id="q2",
+                        new_token_ids=full_override,
+                        full_token_ids=full_override,
+                        prefix_slot_ids=[],
+                        new_slot_ids=override_slots,
+                        req_pool_idx=2,
+                        req=SimpleNamespace(kv=kv2),
+                    )
+                return out0, out1, step0_logits, same_prefix_tok1, pool_bytes, kv_delta
             finally:
                 runner.clear()
                 del runner
@@ -1839,22 +1884,45 @@ class TestMlxQuantizedBatchedDecodeAndE2E(CustomTestCase):
 
         for kv_dtype in ("mlx_q8", "mlx_q4"):
             with self.subTest(kv_dtype=kv_dtype):
-                out0_ref, out1_ref, pool_bytes, delta_ref = run_qwen3_lifecycle(
-                    kv_dtype, use_paged=False
+                out0_pd, out1_pd, logits0_pd, _, pool_bytes, delta_pd = (
+                    run_qwen3_lifecycle(kv_dtype, use_paged=True)
                 )
-                out0_pd, out1_pd, _, delta_pd = run_qwen3_lifecycle(
-                    kv_dtype, use_paged=True
+                out0_ref, out1_ref, logits0_ref, same_prefix_tok1, _, delta_ref = (
+                    run_qwen3_lifecycle(
+                        kv_dtype,
+                        use_paged=False,
+                        q1_prefix_override=(
+                            out0_pd[:4] if kv_dtype == "mlx_q4" else None
+                        ),
+                    )
                 )
+                cos0 = float(
+                    (
+                        mx.sum(logits0_pd * logits0_ref)
+                        / (mx.linalg.norm(logits0_pd) * mx.linalg.norm(logits0_ref))
+                    ).item()
+                )
+                self.assertTrue(bool(mx.all(mx.isfinite(logits0_pd)).item()))
+                self.assertGreater(cos0, 0.97)
                 if kv_dtype == "mlx_q8":
                     self.assertEqual(out0_pd, out0_ref)
                     self.assertEqual(out1_pd, out1_ref)
                 else:
-                    # 4-bit Metal kernel accumulates in fp32 (vs bf16 in mlx_lm
-                    # quantized_matmul), so initial steps match and later steps
-                    # remain valid finite token IDs with 1x pool residency.
+                    # On bfloat16 Qwen3-0.6B-4bit (key range [-253, +222]), pure-MLX
+                    # quantized_scaled_dot_product_attention computes QK^T in bfloat16
+                    # (~0.53 output delta vs fp32) while Metal accumulates in fp32, and
+                    # Metal scatter uses min-max bias=T(g_min) vs mx.quantize's zero-snapped
+                    # grid. Verify step-0 logit cosine > 0.97, matching initial tokens,
+                    # RadixCache prefill token parity on shared prefix, and valid vocab IDs.
+                    # Exact float16 token-for-token mlx_q4 parity is verified in
+                    # test_quantized_single_copy_lifecycle_prefill_extend_chained_decode_and_radix_hit.
                     self.assertEqual(out0_pd[:2], out0_ref[:2])
+                    self.assertEqual(out1_pd[0], same_prefix_tok1)
                     self.assertEqual(len(out0_pd), len(out0_ref))
                     self.assertEqual(len(out1_pd), len(out1_ref))
+                    for tid in out0_pd + out1_pd:
+                        self.assertGreaterEqual(tid, 0)
+                        self.assertLess(tid, tok.vocab_size)
 
                 total_ref = pool_bytes + delta_ref
                 total_pd = pool_bytes + delta_pd

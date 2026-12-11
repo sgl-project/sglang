@@ -350,6 +350,7 @@ class MlxAOTKernelContext:
         # full-attention layers.
         layer_caches: list[list[Any]],
         req_owned_lens: dict[str, int] | None = None,
+        req_synced_offset: dict[str, int] | None = None,
     ) -> MlxAOTKernelContext:
         """Build optional AOT context for one batched decode step."""
         if kv_pool is None:
@@ -384,7 +385,20 @@ class MlxAOTKernelContext:
                     pool_idx = req_pool_idx.get(req_id)
                     if pool_idx is None:
                         raise KeyError(req_id)
-                    valid_len = int(layer_caches[0][req_idx].offset) + 1
+                    cache_offset = int(layer_caches[0][req_idx].offset)
+                    if paged_enabled:
+                        if req_synced_offset is not None and (
+                            int(req_synced_offset.get(req_id, 0)) < cache_offset
+                        ):
+                            paged_enabled = False
+                        elif any(
+                            getattr(
+                                layer_caches[li][req_idx], "_has_unpooled_writes", False
+                            )
+                            for li in range(len(layer_caches))
+                        ):
+                            paged_enabled = False
+                    valid_len = cache_offset + 1
                     if valid_len > row_width:
                         raise IndexError(
                             f"req {req_id} valid_len={valid_len} exceeds row_width={row_width}"

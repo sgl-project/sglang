@@ -47,6 +47,52 @@ uint32_t pick_q_per_sg(uint32_t gqa_factor) {
   return 1u;
 }
 
+template <typename BindOutputsFn>
+void dispatch_kv_pool_scatter(
+    metal::Device& d,
+    metal::CommandEncoder& enc,
+    MTL::Library* lib,
+    const array& k_new,
+    const array& v_new,
+    const array& write_slots,
+    uint32_t hd,
+    uint32_t nq,
+    uint32_t nk,
+    const std::string& scatter_kname,
+    const char* op_name,
+    bool by_threadgroups,
+    MTL::Size grid,
+    MTL::Size tg,
+    BindOutputsFn&& bind_outputs) {
+  uint32_t dummy_sg = 1u;
+  bool dummy_sinks = false;
+  const uint32_t q_per_sg = pick_q_per_sg(nq / nk);
+  metal::MTLFCList scatter_consts{
+      {&hd, MTL::DataType::DataTypeUInt, 0},
+      {&nq, MTL::DataType::DataTypeUInt, 1},
+      {&nk, MTL::DataType::DataTypeUInt, 2},
+      {&q_per_sg, MTL::DataType::DataTypeUInt, 3},
+      {&dummy_sg, MTL::DataType::DataTypeUInt, 4},
+      {&dummy_sinks, MTL::DataType::DataTypeBool, 5},
+  };
+  const std::string scatter_hash =
+      scatter_kname + "_hd" + std::to_string(hd) + "_q" + std::to_string(nq) + "_k" + std::to_string(nk);
+  auto* scatter_pipe = d.get_kernel(scatter_kname, lib, scatter_hash, scatter_consts);
+  if (!scatter_pipe) {
+    throw std::runtime_error(std::string(op_name) + ": failed to resolve scatter kernel: " + scatter_kname);
+  }
+  enc.set_compute_pipeline_state(scatter_pipe);
+  enc.set_input_array(k_new, 0);
+  enc.set_input_array(v_new, 1);
+  const int slot_idx = bind_outputs(2);
+  enc.set_input_array(write_slots, slot_idx);
+  if (by_threadgroups) {
+    enc.dispatch_threadgroups(grid, tg);
+  } else {
+    enc.dispatch_threads(grid, tg);
+  }
+}
+
 template <typename BindPoolFn>
 void dispatch_paged_decode_kernels(
     metal::Device& d,
@@ -233,32 +279,26 @@ class PagedDecodeAttention : public Primitive {
     const std::string suffix = sgl_metal::dtype_suffix(q.dtype());
 
     if (write_kv_) {
-      uint32_t dummy_sg = 1u;
-      bool dummy_sinks = false;
-      const uint32_t gqa_factor = nq / nk;
-      const uint32_t q_per_sg = pick_q_per_sg(gqa_factor);
-      metal::MTLFCList scatter_consts{
-          {&hd, MTL::DataType::DataTypeUInt, 0},
-          {&nq, MTL::DataType::DataTypeUInt, 1},
-          {&nk, MTL::DataType::DataTypeUInt, 2},
-          {&q_per_sg, MTL::DataType::DataTypeUInt, 3},
-          {&dummy_sg, MTL::DataType::DataTypeUInt, 4},
-          {&dummy_sinks, MTL::DataType::DataTypeBool, 5},
-      };
-      const std::string scatter_kname = "kv_pool_scatter_" + suffix;
-      const std::string scatter_hash =
-          scatter_kname + "_hd" + std::to_string(hd) + "_q" + std::to_string(nq) + "_k" + std::to_string(nk);
-      auto* scatter_pipe = d.get_kernel(scatter_kname, lib, scatter_hash, scatter_consts);
-      if (!scatter_pipe) {
-        throw std::runtime_error("paged_decode_attn: failed to resolve scatter kernel");
-      }
-      enc.set_compute_pipeline_state(scatter_pipe);
-      enc.set_input_array(*k_new, 0);
-      enc.set_input_array(*v_new, 1);
-      enc.set_output_array(outputs[1], 2);
-      enc.set_output_array(outputs[2], 3);
-      enc.set_input_array(*write_slots, 4);
-      enc.dispatch_threads(MTL::Size::Make(hd, B, nk), pick_scatter_tg(hd, B, nk));
+      dispatch_kv_pool_scatter(
+          d,
+          enc,
+          lib,
+          *k_new,
+          *v_new,
+          *write_slots,
+          hd,
+          nq,
+          nk,
+          "kv_pool_scatter_" + suffix,
+          "paged_decode_attn",
+          /*by_threadgroups=*/false,
+          MTL::Size::Make(hd, B, nk),
+          pick_scatter_tg(hd, B, nk),
+          [&](int start_idx) {
+            enc.set_output_array(outputs[1], start_idx);
+            enc.set_output_array(outputs[2], start_idx + 1);
+            return start_idx + 2;
+          });
     }
 
     const array& k_pool_src = write_kv_ ? outputs[1] : k_pool_in;
@@ -374,36 +414,28 @@ class PagedDecodeAttentionQuant : public Primitive {
     const std::string quant_infix = "quant_" + quant_tag + "_";
 
     if (write_kv_) {
-      uint32_t dummy_sg = 1u;
-      bool dummy_sinks = false;
-      const uint32_t q_per_sg = pick_q_per_sg(nq / nk);
-      metal::MTLFCList scatter_consts{
-          {&hd, MTL::DataType::DataTypeUInt, 0},
-          {&nq, MTL::DataType::DataTypeUInt, 1},
-          {&nk, MTL::DataType::DataTypeUInt, 2},
-          {&q_per_sg, MTL::DataType::DataTypeUInt, 3},
-          {&dummy_sg, MTL::DataType::DataTypeUInt, 4},
-          {&dummy_sinks, MTL::DataType::DataTypeBool, 5},
-      };
-      const std::string scatter_kname = "kv_pool_scatter_quant_" + quant_tag + "_" + suffix;
-      const std::string scatter_hash =
-          scatter_kname + "_hd" + std::to_string(hd) + "_q" + std::to_string(nq) + "_k" + std::to_string(nk);
-      auto* scatter_pipe = d.get_kernel(scatter_kname, lib, scatter_hash, scatter_consts);
-      if (!scatter_pipe) {
-        throw std::runtime_error("paged_decode_attn_quant: failed to resolve scatter kernel: " + scatter_kname);
-      }
       const uint32_t num_groups = hd / 64u;
-      enc.set_compute_pipeline_state(scatter_pipe);
-      enc.set_input_array(*k_new, 0);
-      enc.set_input_array(*v_new, 1);
-      enc.set_output_array(outputs[1], 2);
-      enc.set_output_array(outputs[2], 3);
-      enc.set_output_array(outputs[3], 4);
-      enc.set_output_array(outputs[4], 5);
-      enc.set_output_array(outputs[5], 6);
-      enc.set_output_array(outputs[6], 7);
-      enc.set_input_array(*write_slots, 8);
-      enc.dispatch_threadgroups(MTL::Size::Make(num_groups, B, nk), MTL::Size::Make(32, 1, 1));
+      dispatch_kv_pool_scatter(
+          d,
+          enc,
+          lib,
+          *k_new,
+          *v_new,
+          *write_slots,
+          hd,
+          nq,
+          nk,
+          "kv_pool_scatter_quant_" + quant_tag + "_" + suffix,
+          "paged_decode_attn_quant",
+          /*by_threadgroups=*/true,
+          MTL::Size::Make(num_groups, B, nk),
+          MTL::Size::Make(32, 1, 1),
+          [&](int start_idx) {
+            for (int i = 1; i <= 6; ++i) {
+              enc.set_output_array(outputs[i], start_idx + i - 1);
+            }
+            return start_idx + 6;
+          });
     }
 
     const array& k_q_src = write_kv_ ? outputs[1] : k_pool_q_in;

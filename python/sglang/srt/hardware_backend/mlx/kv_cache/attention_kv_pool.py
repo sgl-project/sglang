@@ -203,6 +203,35 @@ class MlxAttentionKVPool:
         for i in range(self.num_layers):
             self.set_kv(i, slots, k_all[i], v_all[i])
 
+    def rebind_layer_buffers(
+        self,
+        full_pool_idx: int,
+        k_buf: mx.array,
+        v_buf: mx.array,
+        k_scales: mx.array | None = None,
+        k_biases: mx.array | None = None,
+        v_scales: mx.array | None = None,
+        v_biases: mx.array | None = None,
+    ) -> None:
+        """Rebind donated output buffers for *full_pool_idx* after an in-place kernel."""
+        self.k_buffer[full_pool_idx] = k_buf
+        self.v_buffer[full_pool_idx] = v_buf
+        if self.quant_bits is not None:
+            if (
+                k_scales is None
+                or k_biases is None
+                or v_scales is None
+                or v_biases is None
+            ):
+                raise ValueError(
+                    "Quantized KV pool requires k_scales, k_biases, "
+                    "v_scales, and v_biases when rebinding layer buffers."
+                )
+            self.k_scales[full_pool_idx] = k_scales
+            self.k_biases[full_pool_idx] = k_biases
+            self.v_scales[full_pool_idx] = v_scales
+            self.v_biases[full_pool_idx] = v_biases
+
     def all_buffers(self) -> list[mx.array]:
         """Return all buffer arrays (for ``mx.eval``)."""
         if self.quant_bits is not None:

@@ -141,6 +141,7 @@ class BatchedDecodeContext:
         attention_pool_index_by_layer: dict[int, int] | None = None,
         full_kv_pool_index_by_layer: dict[int, int] | None = None,
         req_owned_lens: dict[str, int] | None = None,
+        req_synced_offset: dict[str, int] | None = None,
     ) -> BatchedDecodeContext:
         batch_size = len(req_ids)
         if attention_layer_indices is None:
@@ -168,6 +169,7 @@ class BatchedDecodeContext:
                 req_to_token_pool=req_to_token_pool,
                 layer_caches=attention_layer_caches,
                 req_owned_lens=req_owned_lens,
+                req_synced_offset=req_synced_offset,
             ),
         )
 
@@ -184,16 +186,35 @@ def clear_context() -> None:
     _thread_local.batched_ctx = None
 
 
-def _pad_quant_kv_tuple(
-    kv_tuple: tuple[mx.array, mx.array, mx.array], n_kv_heads: int, pad: int
-) -> tuple[mx.array, mx.array, mx.array]:
-    return tuple(
-        mx.concatenate(
-            [arr, mx.zeros((1, n_kv_heads, pad, arr.shape[3]), dtype=arr.dtype)],
-            axis=2,
+def _pad_kv_zeros(kv: Any, n_kv_heads: int, head_dim: int, pad: int) -> Any:
+    if isinstance(kv, tuple):
+        return tuple(
+            mx.concatenate(
+                [arr, mx.zeros((1, n_kv_heads, pad, arr.shape[3]), dtype=arr.dtype)],
+                axis=2,
+            )
+            for arr in kv
         )
-        for arr in kv_tuple
+    return mx.concatenate(
+        [kv, mx.zeros((1, n_kv_heads, pad, head_dim), dtype=kv.dtype)],
+        axis=2,
     )
+
+
+def _concat_kv_batch(items: list[Any], is_quantized: bool) -> Any:
+    if is_quantized:
+        return tuple(
+            mx.concatenate([item[idx] for item in items], axis=0) for idx in range(3)
+        )
+    return mx.concatenate(items, axis=0)
+
+
+def _apply_gate_and_o_proj(
+    inner: nn.Module, output: mx.array, gate: mx.array | None
+) -> mx.array:
+    if gate is not None:
+        output = output * mx.sigmoid(gate)
+    return inner.o_proj(output)
 
 
 class MLXAttentionWrapper(nn.Module):
@@ -358,7 +379,11 @@ class MLXAttentionWrapper(nn.Module):
             and keys.dtype in (mx.float16, mx.bfloat16, mx.float32)
             and queries.dtype == keys.dtype
             and (self._sinks is None or self._sinks_f32 is not None)
-            and all(isinstance(c, ContiguousAttentionKVCache) for c in layer_caches)
+            and all(
+                isinstance(c, ContiguousAttentionKVCache)
+                and not getattr(c, "_has_unpooled_writes", False)
+                for c in layer_caches
+            )
             and (
                 (
                     pool_is_quantized
@@ -411,12 +436,15 @@ class MLXAttentionWrapper(nn.Module):
                     group_size=pool_quant_group_size,
                     sinks=self._sinks_f32,
                 )
-                paged_ctx.kv_pool.k_buffer[full_pool_idx] = k_q_new
-                paged_ctx.kv_pool.k_scales[full_pool_idx] = k_s_new
-                paged_ctx.kv_pool.k_biases[full_pool_idx] = k_b_new
-                paged_ctx.kv_pool.v_buffer[full_pool_idx] = v_q_new
-                paged_ctx.kv_pool.v_scales[full_pool_idx] = v_s_new
-                paged_ctx.kv_pool.v_biases[full_pool_idx] = v_b_new
+                paged_ctx.kv_pool.rebind_layer_buffers(
+                    full_pool_idx,
+                    k_q_new,
+                    v_q_new,
+                    k_scales=k_s_new,
+                    k_biases=k_b_new,
+                    v_scales=v_s_new,
+                    v_biases=v_b_new,
+                )
             else:
                 k_pool = paged_ctx.kv_pool.k_buffer[full_pool_idx]
                 v_pool = paged_ctx.kv_pool.v_buffer[full_pool_idx]
@@ -451,8 +479,9 @@ class MLXAttentionWrapper(nn.Module):
                             sinks=self._sinks_f32,
                         )
                     )
-                    paged_ctx.kv_pool.k_buffer[full_pool_idx] = k_pool_new
-                    paged_ctx.kv_pool.v_buffer[full_pool_idx] = v_pool_new
+                    paged_ctx.kv_pool.rebind_layer_buffers(
+                        full_pool_idx, k_pool_new, v_pool_new
+                    )
 
             slot_list = paged_ctx.new_token_slots_list
             for i in range(B):
@@ -465,45 +494,71 @@ class MLXAttentionWrapper(nn.Module):
                     keys.dtype,
                 )
 
-            output = attn_flat.reshape(B, 1, -1)
-            if gate is not None:
-                output = output * mx.sigmoid(gate)
-            return inner.o_proj(output)
+            return _apply_gate_and_o_proj(inner, attn_flat.reshape(B, 1, -1), gate)
 
+        output = self._padded_batched_sdpa(
+            queries,
+            keys,
+            values,
+            layer_caches,
+            ctx,
+            n_kv_heads,
+            head_dim,
+            is_quantized,
+        )
+        return _apply_gate_and_o_proj(inner, output, gate)
+
+    def _padded_batched_sdpa(
+        self,
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        layer_caches: list[ContiguousAttentionKVCache | WindowedAttentionKVCache],
+        ctx: BatchedDecodeContext,
+        n_kv_heads: int,
+        head_dim: int,
+        is_quantized: bool,
+    ) -> mx.array:
+        """Write per-request KV, right-pad to common width, and run SDPA."""
+        if is_quantized and self._sinks is not None:
+            raise ValueError("Quantized SDPA does not support attention sinks.")
+
+        B = ctx.batch_size
+        window = self._window_size
         # A sliding-window layer reads only the trailing ``window`` keys, so its
         # padded width differs from the unwindowed one.  Both are memoised on
         # the context and shared by every layer of their kind.
         pad_sizes, attn_mask = ctx.decode_padding(window)
 
-        if is_quantized:
-            if self._sinks is not None:
-                raise ValueError("Quantized SDPA does not support attention sinks.")
-            bits = layer_caches[0].bits
-            group_size = layer_caches[0].group_size
-            all_k = []
-            all_v = []
-            for i in range(B):
-                if getattr(layer_caches[i], "bits", None) != bits or (
-                    getattr(layer_caches[i], "group_size", None) != group_size
-                ):
-                    raise ValueError(
-                        "Batched decode requires uniform KV quantization parameters across requests."
-                    )
-                layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
-                k_all, v_all = layer_caches[i].get_kv(window)
-                pad = pad_sizes[i]
-                if pad > 0:
-                    k_all = _pad_quant_kv_tuple(k_all, n_kv_heads, pad)
-                    v_all = _pad_quant_kv_tuple(v_all, n_kv_heads, pad)
-                all_k.append(k_all)
-                all_v.append(v_all)
+        bits = layer_caches[0].bits if is_quantized else None
+        group_size = layer_caches[0].group_size if is_quantized else None
+        all_k = []
+        all_v = []
 
-            keys_b = tuple(
-                mx.concatenate([k[idx] for k in all_k], axis=0) for idx in range(3)
-            )
-            values_b = tuple(
-                mx.concatenate([v[idx] for v in all_v], axis=0) for idx in range(3)
-            )
+        # TODO: replace per-request loop with native batched/ragged
+        # attention once mx.fast.scaled_dot_product_attention supports
+        # variable-length sequences.
+        for i in range(B):
+            if is_quantized and (
+                getattr(layer_caches[i], "bits", None) != bits
+                or getattr(layer_caches[i], "group_size", None) != group_size
+            ):
+                raise ValueError(
+                    "Batched decode requires uniform KV quantization parameters across requests."
+                )
+            layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
+            k_all, v_all = layer_caches[i].get_kv(window)
+            pad = pad_sizes[i]
+            if pad > 0:
+                k_all = _pad_kv_zeros(k_all, n_kv_heads, head_dim, pad)
+                v_all = _pad_kv_zeros(v_all, n_kv_heads, head_dim, pad)
+            all_k.append(k_all)
+            all_v.append(v_all)
+
+        keys_b = _concat_kv_batch(all_k, is_quantized)
+        values_b = _concat_kv_batch(all_v, is_quantized)
+
+        if is_quantized:
             output = quantized_scaled_dot_product_attention(
                 queries,
                 keys_b,
@@ -513,48 +568,17 @@ class MLXAttentionWrapper(nn.Module):
                 group_size=group_size,
                 bits=bits,
             )
-            output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
-            if gate is not None:
-                output = output * mx.sigmoid(gate)
-            return inner.o_proj(output)
+        else:
+            output = mx.fast.scaled_dot_product_attention(
+                queries,
+                keys_b,
+                values_b,
+                scale=self._scale,
+                mask=attn_mask,
+                **self._sink_kwargs,
+            )
 
-        # TODO: replace per-request loop with native batched/ragged
-        # attention once mx.fast.scaled_dot_product_attention supports
-        # variable-length sequences.
-        all_k = []
-        all_v = []
-
-        for i in range(B):
-            layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
-
-            k_all, v_all = layer_caches[i].get_kv(window)
-
-            pad = pad_sizes[i]
-            if pad > 0:
-                k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
-                v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
-                k_all = mx.concatenate([k_all, k_pad], axis=2)
-                v_all = mx.concatenate([v_all, v_pad], axis=2)
-
-            all_k.append(k_all)
-            all_v.append(v_all)
-
-        keys_b = mx.concatenate(all_k, axis=0)
-        values_b = mx.concatenate(all_v, axis=0)
-
-        output = mx.fast.scaled_dot_product_attention(
-            queries,
-            keys_b,
-            values_b,
-            scale=self._scale,
-            mask=attn_mask,
-            **self._sink_kwargs,
-        )
-
-        output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
-        if gate is not None:
-            output = output * mx.sigmoid(gate)
-        return inner.o_proj(output)
+        return output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
 
     @staticmethod
     def _rope_custom_aot(
@@ -603,8 +627,7 @@ class MLXAttentionWrapper(nn.Module):
             rope_base=rope_ctx.kernel.base,
         )
         # Rebind pool buffers (zero-copy donation result).
-        rope_ctx.kv_pool.k_buffer[full_pool_idx] = k_pool_new
-        rope_ctx.kv_pool.v_buffer[full_pool_idx] = v_pool_new
+        rope_ctx.kv_pool.rebind_layer_buffers(full_pool_idx, k_pool_new, v_pool_new)
 
         # (B, n_heads, head_dim) -> (B, n_heads, 1, head_dim) for SDPA path
         return q_rot[:, :, None, :], k_rot[:, :, None, :]

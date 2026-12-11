@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -81,6 +82,10 @@ def _is_quantized_kv(value) -> bool:
     return isinstance(value, (tuple, list)) and len(value) == 3
 
 
+def _seq_len_of_kv(keys) -> int:
+    return keys[0].shape[2] if _is_quantized_kv(keys) else keys.shape[2]
+
+
 def _quantize_kv_pair(keys, values, bits: int, group_size: int):
     if _is_quantized_kv(keys):
         return tuple(keys), tuple(values)
@@ -88,6 +93,12 @@ def _quantize_kv_pair(keys, values, bits: int, group_size: int):
         tuple(mx.quantize(keys, group_size=group_size, bits=bits)),
         tuple(mx.quantize(values, group_size=group_size, bits=bits)),
     )
+
+
+def _maybe_quantize_kv(keys, values, quant_bits: int | None, quant_group_size: int):
+    if quant_bits is None:
+        return keys, values
+    return _quantize_kv_pair(keys, values, quant_bits, quant_group_size)
 
 
 def _alloc_quant_kv_pair(
@@ -117,6 +128,96 @@ def _alloc_quant_kv_pair(
     return _alloc_one(), _alloc_one()
 
 
+def _alloc_kv_pair(
+    batch_size: int,
+    n_kv_heads: int,
+    seq_len: int,
+    head_dim: int,
+    dtype: mx.Dtype,
+    quant_bits: int | None = None,
+    quant_group_size: int = 64,
+):
+    if quant_bits is not None:
+        return _alloc_quant_kv_pair(
+            batch_size,
+            n_kv_heads,
+            seq_len,
+            head_dim,
+            dtype,
+            quant_bits,
+            quant_group_size,
+        )
+    shape = (batch_size, n_kv_heads, seq_len, head_dim)
+    return mx.zeros(shape, dtype=dtype), mx.zeros(shape, dtype=dtype)
+
+
+def _alloc_kv_pair_like(sample_keys, seq_len: int):
+    if _is_quantized_kv(sample_keys):
+
+        def _alloc_one():
+            return tuple(
+                mx.zeros(
+                    (arr.shape[0], arr.shape[1], seq_len, arr.shape[3]), dtype=arr.dtype
+                )
+                for arr in sample_keys
+            )
+
+        return _alloc_one(), _alloc_one()
+
+    B, n_kv_heads, _, head_dim = sample_keys.shape
+    shape = (B, n_kv_heads, seq_len, head_dim)
+    return mx.zeros(shape, dtype=sample_keys.dtype), mx.zeros(
+        shape, dtype=sample_keys.dtype
+    )
+
+
+def _slice_kv_pair(keys, values, start: int, end: int):
+    if _is_quantized_kv(keys):
+        return (
+            tuple(arr[:, :, start:end, :] for arr in keys),
+            tuple(arr[:, :, start:end, :] for arr in values),
+        )
+    return keys[:, :, start:end, :], values[:, :, start:end, :]
+
+
+def _assign_kv_slice(
+    dst_k,
+    dst_v,
+    dst_start: int,
+    dst_end: int,
+    src_k,
+    src_v,
+    src_slice: slice | None = None,
+) -> None:
+    if _is_quantized_kv(dst_k):
+        for idx in range(3):
+            dst_k[idx][:, :, dst_start:dst_end, :] = (
+                src_k[idx] if src_slice is None else src_k[idx][:, :, src_slice, :]
+            )
+            dst_v[idx][:, :, dst_start:dst_end, :] = (
+                src_v[idx] if src_slice is None else src_v[idx][:, :, src_slice, :]
+            )
+        return
+    dst_k[:, :, dst_start:dst_end, :] = (
+        src_k if src_slice is None else src_k[:, :, src_slice, :]
+    )
+    dst_v[:, :, dst_start:dst_end, :] = (
+        src_v if src_slice is None else src_v[:, :, src_slice, :]
+    )
+
+
+@dataclass(slots=True)
+class _PoolBinding:
+    """Deferred binding from a contiguous cache entry to shared pool slots."""
+
+    pool: MlxAttentionKVPool
+    full_pool_idx: int
+    n_kv_heads: int
+    head_dim: int
+    dtype: mx.Dtype
+    pending_slots: list[int]
+
+
 class ContiguousAttentionKVCache:
     """Pre-allocated attention KV buffer for one request and one layer.
 
@@ -132,6 +233,7 @@ class ContiguousAttentionKVCache:
         "max_seq_len",
         "_initial_max_seq_len",
         "_materialized_offset",
+        "_has_unpooled_writes",
         "_pool_ref",
         "_quant_bits",
         "_quant_group_size",
@@ -158,23 +260,15 @@ class ContiguousAttentionKVCache:
             self.group_size = quant_group_size
 
         if n_kv_heads is not None and head_dim is not None and dtype is not None:
-            if quant_bits is not None:
-                self.keys, self.values = _alloc_quant_kv_pair(
-                    1,
-                    n_kv_heads,
-                    max_seq_len,
-                    head_dim,
-                    dtype,
-                    quant_bits,
-                    quant_group_size,
-                )
-            else:
-                self.keys = mx.zeros(
-                    (1, n_kv_heads, max_seq_len, head_dim), dtype=dtype
-                )
-                self.values = mx.zeros(
-                    (1, n_kv_heads, max_seq_len, head_dim), dtype=dtype
-                )
+            self.keys, self.values = _alloc_kv_pair(
+                1,
+                n_kv_heads,
+                max_seq_len,
+                head_dim,
+                dtype,
+                quant_bits,
+                quant_group_size,
+            )
         else:
             self.keys = None
             self.values = None
@@ -182,9 +276,17 @@ class ContiguousAttentionKVCache:
         self.max_seq_len = max_seq_len
         self._initial_max_seq_len = max_seq_len
         self._materialized_offset = 0
-        self._pool_ref: (
-            tuple[MlxAttentionKVPool, int, int, int, mx.Dtype, list[int]] | None
-        ) = None
+        self._has_unpooled_writes = False
+        self._pool_ref: _PoolBinding | None = None
+
+    @property
+    def is_pool_backed_for_decode(self) -> bool:
+        """Whether this cache can safely participate in zero-copy paged decode."""
+        return (
+            self.keys is None
+            and self._pool_ref is not None
+            and not self._has_unpooled_writes
+        )
 
     def make_mask(self, N, return_array=False, window_size=None, **kwargs):
         return make_attention_mask(
@@ -193,48 +295,19 @@ class ContiguousAttentionKVCache:
 
     def _allocate(self, keys) -> None:
         """Allocate buffers matching the first key tensor (or quantized 3-tuple)."""
-        if self._quant_bits is not None:
-            if _is_quantized_kv(keys):
-                q_arr, s_arr, _ = keys
-                B, n_kv_heads, _, packed_dim = q_arr.shape
-                num_groups = s_arr.shape[3]
-                dtype = s_arr.dtype
-
-                def _alloc_from_shapes():
-                    return (
-                        mx.zeros(
-                            (B, n_kv_heads, self.max_seq_len, packed_dim),
-                            dtype=mx.uint32,
-                        ),
-                        mx.zeros(
-                            (B, n_kv_heads, self.max_seq_len, num_groups), dtype=dtype
-                        ),
-                        mx.zeros(
-                            (B, n_kv_heads, self.max_seq_len, num_groups), dtype=dtype
-                        ),
-                    )
-
-                self.keys, self.values = _alloc_from_shapes(), _alloc_from_shapes()
-            else:
-                B, n_kv_heads, _, head_dim = keys.shape
-                self.keys, self.values = _alloc_quant_kv_pair(
-                    B,
-                    n_kv_heads,
-                    self.max_seq_len,
-                    head_dim,
-                    keys.dtype,
-                    self._quant_bits,
-                    self._quant_group_size,
-                )
+        if self._quant_bits is not None and not _is_quantized_kv(keys):
+            B, n_kv_heads, _, head_dim = keys.shape
+            self.keys, self.values = _alloc_kv_pair(
+                B,
+                n_kv_heads,
+                self.max_seq_len,
+                head_dim,
+                keys.dtype,
+                self._quant_bits,
+                self._quant_group_size,
+            )
             return
-
-        B, n_kv_heads, _, head_dim = keys.shape
-        self.keys = mx.zeros(
-            (B, n_kv_heads, self.max_seq_len, head_dim), dtype=keys.dtype
-        )
-        self.values = mx.zeros(
-            (B, n_kv_heads, self.max_seq_len, head_dim), dtype=keys.dtype
-        )
+        self.keys, self.values = _alloc_kv_pair_like(keys, self.max_seq_len)
 
     @property
     def state(self):
@@ -249,34 +322,11 @@ class ContiguousAttentionKVCache:
         while new_max < required:
             new_max *= 2
         valid = self._materialized_offset
-        if self._quant_bits is not None:
-            new_k = tuple(
-                mx.zeros(
-                    (arr.shape[0], arr.shape[1], new_max, arr.shape[3]), dtype=arr.dtype
-                )
-                for arr in self.keys
-            )
-            new_v = tuple(
-                mx.zeros(
-                    (arr.shape[0], arr.shape[1], new_max, arr.shape[3]), dtype=arr.dtype
-                )
-                for arr in self.values
-            )
-            if valid > 0:
-                for idx in range(3):
-                    new_k[idx][:, :, :valid, :] = self.keys[idx][:, :, :valid, :]
-                    new_v[idx][:, :, :valid, :] = self.values[idx][:, :, :valid, :]
-            self.keys = new_k
-            self.values = new_v
-            self.max_seq_len = new_max
-            return
-
-        B, n_kv_heads, _, head_dim = self.keys.shape
-        new_k = mx.zeros((B, n_kv_heads, new_max, head_dim), dtype=self.keys.dtype)
-        new_v = mx.zeros((B, n_kv_heads, new_max, head_dim), dtype=self.values.dtype)
+        new_k, new_v = _alloc_kv_pair_like(self.keys, new_max)
         if valid > 0:
-            new_k[:, :, :valid, :] = self.keys[:, :, :valid, :]
-            new_v[:, :, :valid, :] = self.values[:, :, :valid, :]
+            _assign_kv_slice(
+                new_k, new_v, 0, valid, self.keys, self.values, slice(0, valid)
+            )
         self.keys = new_k
         self.values = new_v
         self.max_seq_len = new_max
@@ -312,8 +362,16 @@ class ContiguousAttentionKVCache:
         self.values = None
         self.max_seq_len = self._initial_max_seq_len
         self._materialized_offset = 0
+        self._has_unpooled_writes = False
         self.offset = len(slots)
-        self._pool_ref = (pool, full_pool_idx, n_kv_heads, head_dim, dtype, slots)
+        self._pool_ref = _PoolBinding(
+            pool=pool,
+            full_pool_idx=full_pool_idx,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            pending_slots=slots,
+        )
 
     def record_pooled_token(
         self,
@@ -326,9 +384,16 @@ class ContiguousAttentionKVCache:
     ) -> None:
         """Record a token written directly to the shared KV pool without copying."""
         if self._pool_ref is None:
-            self._pool_ref = (pool, full_pool_idx, n_kv_heads, head_dim, dtype, [slot])
+            self._pool_ref = _PoolBinding(
+                pool=pool,
+                full_pool_idx=full_pool_idx,
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                dtype=dtype,
+                pending_slots=[slot],
+            )
         else:
-            self._pool_ref[5].append(slot)
+            self._pool_ref.pending_slots.append(slot)
         self.offset += 1
 
     def _materialize_pooled_tokens(self) -> None:
@@ -339,104 +404,61 @@ class ContiguousAttentionKVCache:
             raise RuntimeError(
                 "ContiguousAttentionKVCache offset ahead of materialized tokens without pool ref"
             )
-        pool, full_pool_idx, n_kv_heads, head_dim, dtype, pending_slots = self._pool_ref
-        if not pending_slots:
+        binding = self._pool_ref
+        if not binding.pending_slots:
             return
         if self.keys is None:
             self.max_seq_len = max(self.max_seq_len, self.offset)
-            if self._quant_bits is not None:
-                self.keys, self.values = _alloc_quant_kv_pair(
-                    1,
-                    n_kv_heads,
-                    self.max_seq_len,
-                    head_dim,
-                    dtype,
-                    self._quant_bits,
-                    self._quant_group_size,
-                )
-            else:
-                self.keys = mx.zeros(
-                    (1, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype
-                )
-                self.values = mx.zeros(
-                    (1, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype
-                )
+            self.keys, self.values = _alloc_kv_pair(
+                1,
+                binding.n_kv_heads,
+                self.max_seq_len,
+                binding.head_dim,
+                binding.dtype,
+                self._quant_bits,
+                self._quant_group_size,
+            )
         elif self.offset > self.max_seq_len:
             self._grow(self.offset)
-        k_p, v_p = pool.get_kv(full_pool_idx, mx.array(pending_slots, dtype=mx.int32))
+        k_p, v_p = binding.pool.get_kv(
+            binding.full_pool_idx, mx.array(binding.pending_slots, dtype=mx.int32)
+        )
         start = self._materialized_offset
-        end = start + len(pending_slots)
+        end = start + len(binding.pending_slots)
         if self._quant_bits is not None:
-            for idx in range(3):
-                self.keys[idx][:, :, start:end, :] = k_p[idx].transpose(1, 0, 2)[None]
-                self.values[idx][:, :, start:end, :] = v_p[idx].transpose(1, 0, 2)[None]
+            src_k = tuple(arr.transpose(1, 0, 2)[None] for arr in k_p)
+            src_v = tuple(arr.transpose(1, 0, 2)[None] for arr in v_p)
         else:
-            self.keys[:, :, start:end, :] = k_p.transpose(1, 0, 2)[None]
-            self.values[:, :, start:end, :] = v_p.transpose(1, 0, 2)[None]
-        pending_slots.clear()
+            src_k = k_p.transpose(1, 0, 2)[None]
+            src_v = v_p.transpose(1, 0, 2)[None]
+        _assign_kv_slice(self.keys, self.values, start, end, src_k, src_v)
+        binding.pending_slots.clear()
         self._materialized_offset = end
+
+    def _append_kv(self, keys, values) -> int:
+        self._materialize_pooled_tokens()
+        self._has_unpooled_writes = True
+        keys, values = _maybe_quantize_kv(
+            keys, values, self._quant_bits, self._quant_group_size
+        )
+        if self.keys is None:
+            self._allocate(keys)
+        end = self.offset + _seq_len_of_kv(keys)
+        if end > self.max_seq_len:
+            self._grow(end)
+        _assign_kv_slice(self.keys, self.values, self.offset, end, keys, values)
+        self.offset = end
+        self._materialized_offset = end
+        return end
 
     def update_and_fetch(self, keys, values):
         """Append K/V and return all valid K/V up to current offset."""
-        self._materialize_pooled_tokens()
-        if self._quant_bits is not None:
-            keys, values = _quantize_kv_pair(
-                keys, values, self._quant_bits, self._quant_group_size
-            )
-            if self.keys is None:
-                self._allocate(keys)
-            S = keys[0].shape[2]
-            end = self.offset + S
-            if end > self.max_seq_len:
-                self._grow(end)
-            for idx in range(3):
-                self.keys[idx][:, :, self.offset : end, :] = keys[idx]
-                self.values[idx][:, :, self.offset : end, :] = values[idx]
-            self.offset = end
-            self._materialized_offset = end
-            return (
-                tuple(arr[:, :, :end, :] for arr in self.keys),
-                tuple(arr[:, :, :end, :] for arr in self.values),
-            )
-
-        if self.keys is None:
-            self._allocate(keys)
-        S = keys.shape[2]
-        end = self.offset + S
-        if end > self.max_seq_len:
-            self._grow(end)
-        self.keys[:, :, self.offset : end, :] = keys
-        self.values[:, :, self.offset : end, :] = values
-        self.offset = end
-        self._materialized_offset = end
-        return self.keys[:, :, :end, :], self.values[:, :, :end, :]
+        end = self._append_kv(keys, values)
+        return _slice_kv_pair(self.keys, self.values, 0, end)
 
     def write_token(self, k, v) -> None:
         """Write one token. k, v shape: (1, n_kv_heads, 1, head_dim) or quantized tuple."""
-        self._materialize_pooled_tokens()
-        if self._quant_bits is not None:
-            k, v = _quantize_kv_pair(k, v, self._quant_bits, self._quant_group_size)
-            if self.keys is None:
-                self._allocate(k)
-            end = self.offset + 1
-            if end > self.max_seq_len:
-                self._grow(end)
-            for idx in range(3):
-                self.keys[idx][:, :, self.offset : end, :] = k[idx]
-                self.values[idx][:, :, self.offset : end, :] = v[idx]
-            self.offset = end
-            self._materialized_offset = end
-            return
-
-        if self.keys is None:
-            self._allocate(k)
-        end = self.offset + 1
-        if end > self.max_seq_len:
-            self._grow(end)
-        self.keys[:, :, self.offset : end, :] = k
-        self.values[:, :, self.offset : end, :] = v
-        self.offset = end
-        self._materialized_offset = end
+        self._append_kv(k, v)
 
     def get_kv(self, window: int | None = None):
         """Return valid K/V: (1, n_kv_heads, min(offset, window), ...).
@@ -446,34 +468,24 @@ class ContiguousAttentionKVCache:
         """
         self._materialize_pooled_tokens()
         if self.keys is None and self._pool_ref is not None:
-            _, _, n_kv_heads, head_dim, dtype, _ = self._pool_ref
-            if self._quant_bits is not None:
-                return _alloc_quant_kv_pair(
-                    1,
-                    n_kv_heads,
-                    0,
-                    head_dim,
-                    dtype,
-                    self._quant_bits,
-                    self._quant_group_size,
-                )
-            empty = mx.zeros((1, n_kv_heads, 0, head_dim), dtype=dtype)
-            return empty, empty
-        start = 0 if window is None else max(0, self.offset - window)
-        if self._quant_bits is not None:
-            return (
-                tuple(arr[:, :, start : self.offset, :] for arr in self.keys),
-                tuple(arr[:, :, start : self.offset, :] for arr in self.values),
+            binding = self._pool_ref
+            return _alloc_kv_pair(
+                1,
+                binding.n_kv_heads,
+                0,
+                binding.head_dim,
+                binding.dtype,
+                self._quant_bits,
+                self._quant_group_size,
             )
-        return (
-            self.keys[:, :, start : self.offset, :],
-            self.values[:, :, start : self.offset, :],
-        )
+        start = 0 if window is None else max(0, self.offset - window)
+        return _slice_kv_pair(self.keys, self.values, start, self.offset)
 
     def reset(self) -> None:
         """Reset for reuse, keeping allocated buffers unless grown past initial size."""
         self.offset = 0
         self._materialized_offset = 0
+        self._has_unpooled_writes = False
         self._pool_ref = None
         if self.max_seq_len > self._initial_max_seq_len:
             self.keys = None
@@ -530,9 +542,12 @@ class WindowedAttentionKVCache:
         return (self.keys, self.values)
 
     def reset(self) -> None:
-        """Reset for reuse, keeping allocated buffers."""
+        """Reset for reuse, reclaiming oversized buffers from large prefill chunks."""
         self.offset = 0
         self._local = 0
+        if self.keys is not None and _seq_len_of_kv(self.keys) > 2 * self.window:
+            self.keys = None
+            self.values = None
 
     def make_mask(self, N, return_array=False, window_size=None, **kwargs):
         kept = min(self._local, self.window)
@@ -555,63 +570,25 @@ class WindowedAttentionKVCache:
         Split out of ``update_and_fetch`` so the decode path can skip building
         the two return slices, which it discards in favour of ``get_kv``.
         """
-        if self._quant_bits is not None:
-            keys, values = _quantize_kv_pair(
-                keys, values, self._quant_bits, self._quant_group_size
-            )
-            S = keys[0].shape[2]
-            kept = min(self._local, self.window)
-            capacity = self.window + max(S, self.window)
-            held = self.keys[0].shape[2] if self.keys is not None else 0
-            if self._local + S > held or held > capacity:
-                new_k = tuple(
-                    mx.zeros(
-                        (arr.shape[0], arr.shape[1], capacity, arr.shape[3]),
-                        dtype=arr.dtype,
-                    )
-                    for arr in keys
-                )
-                new_v = tuple(
-                    mx.zeros(
-                        (arr.shape[0], arr.shape[1], capacity, arr.shape[3]),
-                        dtype=arr.dtype,
-                    )
-                    for arr in values
-                )
-                if kept:
-                    src = slice(self._local - kept, self._local)
-                    for idx in range(3):
-                        new_k[idx][:, :, :kept, :] = self.keys[idx][:, :, src, :]
-                        new_v[idx][:, :, :kept, :] = self.values[idx][:, :, src, :]
-                self.keys, self.values, self._local = new_k, new_v, kept
-            start, end = self._local - kept, self._local + S
-            for idx in range(3):
-                self.keys[idx][:, :, self._local : end, :] = keys[idx]
-                self.values[idx][:, :, self._local : end, :] = values[idx]
-            self._local = end
-            self.offset += S
-            return start, end
-
-        S = keys.shape[2]
+        keys, values = _maybe_quantize_kv(
+            keys, values, self._quant_bits, self._quant_group_size
+        )
+        S = _seq_len_of_kv(keys)
         kept = min(self._local, self.window)
         capacity = self.window + max(S, self.window)
-        held = self.keys.shape[2] if self.keys is not None else 0
+        held = _seq_len_of_kv(self.keys) if self.keys is not None else 0
         if self._local + S > held or held > capacity:
             # Compact the trailing window into a right-sized buffer: this
             # allocates on the first write, drops history when the buffer
             # fills (amortised O(1) per decode token), and shrinks back to
             # 2 * window once an oversized prefill chunk is behind us.
-            B, n_kv_heads, _, head_dim = keys.shape
-            new_k = mx.zeros((B, n_kv_heads, capacity, head_dim), dtype=keys.dtype)
-            new_v = mx.zeros((B, n_kv_heads, capacity, head_dim), dtype=keys.dtype)
+            new_k, new_v = _alloc_kv_pair_like(keys, capacity)
             if kept:
                 src = slice(self._local - kept, self._local)
-                new_k[:, :, :kept, :] = self.keys[:, :, src, :]
-                new_v[:, :, :kept, :] = self.values[:, :, src, :]
+                _assign_kv_slice(new_k, new_v, 0, kept, self.keys, self.values, src)
             self.keys, self.values, self._local = new_k, new_v, kept
         start, end = self._local - kept, self._local + S
-        self.keys[:, :, self._local : end, :] = keys
-        self.values[:, :, self._local : end, :] = values
+        _assign_kv_slice(self.keys, self.values, self._local, end, keys, values)
         self._local = end
         self.offset += S
         return start, end
@@ -623,12 +600,7 @@ class WindowedAttentionKVCache:
         ``make_mask`` clamps to earlier in the same forward pass.
         """
         start, end = self._append(keys, values)
-        if self._quant_bits is not None:
-            return (
-                tuple(arr[:, :, start:end, :] for arr in self.keys),
-                tuple(arr[:, :, start:end, :] for arr in self.values),
-            )
-        return self.keys[:, :, start:end, :], self.values[:, :, start:end, :]
+        return _slice_kv_pair(self.keys, self.values, start, end)
 
     def write_token(self, k, v) -> None:
         """Write one token. k, v shape: (1, n_kv_heads, 1, head_dim) or quantized tuple."""
@@ -642,15 +614,7 @@ class WindowedAttentionKVCache:
         tokens, so the trailing window starts from ``_local``, not ``offset``.
         """
         start = 0 if window is None else max(0, self._local - window)
-        if self._quant_bits is not None:
-            return (
-                tuple(arr[:, :, start : self._local, :] for arr in self.keys),
-                tuple(arr[:, :, start : self._local, :] for arr in self.values),
-            )
-        return (
-            self.keys[:, :, start : self._local, :],
-            self.values[:, :, start : self._local, :],
-        )
+        return _slice_kv_pair(self.keys, self.values, start, self._local)
 
 
 class PoolBackedAttentionKVCache:
