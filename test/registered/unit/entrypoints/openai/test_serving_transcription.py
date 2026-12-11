@@ -15,6 +15,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 
 import asyncio
+import base64
 import io
 import json
 import unittest
@@ -457,6 +458,90 @@ class TestLongAudioChunkedStreaming(CustomTestCase):
         )
         self.assertEqual(_deltas_from_sse(frames), [" Hello", " world"])
         self.assertEqual(self._finish_reasons(frames), ["length"])
+
+
+class _ChatMLTokenizer:
+    """Tokenizer double whose chat template is ChatML."""
+
+    def apply_chat_template(
+        self, messages, tokenize=False, add_generation_prompt=False
+    ):
+        text = "".join(
+            f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages
+        )
+        generation_prompt = "<|im_start|>assistant\n" if add_generation_prompt else ""
+        return f"<|startoftext|>{text}{generation_prompt}"
+
+
+class TestRealtimeTranscriptionPrompt(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(model_path="dummy", asr_max_concurrent_sessions=32),
+            role="tokenizer",
+        )
+
+    @staticmethod
+    def _utterance(language: str) -> List[dict]:
+        """Client events that set the session language, then commit 0.25 s of audio."""
+        audio_input = {
+            # 16 kHz matches the model rate, so the session does not resample.
+            "format": {"type": "audio/pcm", "rate": 16000},
+            "transcription": {"language": language},
+        }
+        pcm = np.zeros(4000, dtype=np.int16).tobytes()
+        return [
+            {
+                "type": "session.update",
+                "session": {"type": "transcription", "audio": {"input": audio_input}},
+            },
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(pcm).decode(),
+            },
+            {"type": "input_audio_buffer.commit"},
+        ]
+
+    def test_session_language_reaches_engine_prompt(self):
+        """/v1/realtime must prompt the engine like /v1/audio/transcriptions for
+        the session's current language, not with the adapter's static default."""
+        tm = _MockChunkTokenizerManager(
+            [[_chunk("hallo welt", finish="stop")], [_chunk("bonjour", finish="stop")]]
+        )
+        tm.model_config.hf_config.architectures = ["Lfm3AudioForConditionalGeneration"]
+        tm.tokenizer = _ChatMLTokenizer()
+        serving = OpenAIServingTranscription(tm)
+
+        def http_prompt(language: str) -> str:
+            adapted, _ = serving._convert_to_internal_request(
+                TranscriptionRequest(language=language)
+            )
+            return adapted.text
+
+        # Guards against a vacuous pass: this adapter's prompt depends on language.
+        self.assertNotEqual(http_prompt("de"), http_prompt("fr"))
+
+        events = self._utterance("de") + self._utterance("fr")
+        messages = [
+            {"type": "websocket.receive", "text": json.dumps(event)} for event in events
+        ]
+        messages.append({"type": "websocket.disconnect"})
+        websocket = Mock(
+            accept=AsyncMock(),
+            receive=AsyncMock(side_effect=messages),
+            send_text=AsyncMock(),
+            close=AsyncMock(),
+        )
+
+        get_or_create_event_loop().run_until_complete(
+            serving.handle_websocket(websocket)
+        )
+
+        self.assertEqual(
+            [request.text for request in tm.requests],
+            [http_prompt("de"), http_prompt("fr")],
+        )
 
 
 if __name__ == "__main__":
