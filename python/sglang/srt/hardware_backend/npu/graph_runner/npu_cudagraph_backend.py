@@ -353,8 +353,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 is_encoder_decoder=runner.is_encoder_decoder,
             )
             runner.attn_backend.init_forward_metadata_out_graph(fb_view)
-        # Preserve the legacy NPU pre-planned replay key.
-        runner._replay_graph_key = runner._make_graph_key(runner.bs)
+        # Preserve the legacy NPU pre-planned replay key, including any active
+        # LoRA or attention graph variant (e.g. arch22 QSA dense FIA vs sparse).
+        variant_label = runner._resolve_lora_variant(forward_batch)
+        attention_variant = runner._resolve_attention_variant(forward_batch, runner.bs)
+        runner._replay_graph_key = runner._make_graph_key(
+            runner.bs, variant_label, attention_variant
+        )
         return True
 
     @contextmanager
@@ -511,9 +516,41 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             hf_config = runner.model_runner.model_config.hf_config
             attn_backend = getattr(runner, "attn_backend", None)
             full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+            attention_variant = getattr(shape_key, "attention_variant", None)
+            if attention_variant == "qsa_dense_fia":
+                from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+                    EAGLEDraftCudaGraphRunner,
+                )
+
+                if isinstance(runner, EAGLEDraftCudaGraphRunner):
+                    cpu_update_input = self._build_eagle_draft_update_payload(
+                        static_forward_batch
+                    )
+                    return self.replay_with_input_update(
+                        shape_key, seq_lens=None, cpu_update_input=cpu_update_input
+                    )
+                return self.replay_with_input_update(
+                    shape_key,
+                    seq_lens=self._qsa_dense_fia_update_lengths(static_forward_batch),
+                    attr_name="actual_seq_lengths_kv",
+                    attr_type=[],
+                )
+            if attention_variant == "qsa_sparse":
+                self._graphs[shape_key].replay()
+                return self._outputs[shape_key]
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
+                needs_cpu_seq_lens = False
+            # QSA without dense FIA has no FIA nodes in the captured graph.
+            if attention_variant is None and (
+                getattr(full_attn_backend, "qsa_profile", None) is not None
+                or (
+                    getattr(full_attn_backend, "attn_backends", None)
+                    and getattr(full_attn_backend.attn_backends[0], "qsa_profile", None)
+                    is not None
+                )
+            ):
                 needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.
@@ -554,6 +591,21 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 
+    def _qsa_dense_fia_update_lengths(self, forward_batch):
+        runner = self._decode_runner
+        if forward_batch.forward_mode.is_target_verify():
+            width = int(runner.captured_req_width)
+            if forward_batch.seq_lens_cpu is not None:
+                base_list = forward_batch.seq_lens_cpu[: runner.raw_bs].tolist()
+            else:
+                base_list = forward_batch.seq_lens[: runner.raw_bs].cpu().tolist()
+            seq_lens = [int(b) + d for b in base_list for d in range(1, width + 1)]
+            pad_rows = (runner.bs - runner.raw_bs) * width
+            if pad_rows > 0:
+                seq_lens.extend([0] * pad_rows)
+            return seq_lens
+        return self._decode_update_lengths(forward_batch)
+
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
         seq_lens = forward_batch.seq_lens_cpu.tolist() + [0] * (
             runner.bs - runner.raw_bs
@@ -567,12 +619,15 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         # is written to KV per step); padding rows carry 0 so attention
         # skips them.
         attr_name = self.get_update_attr_name()
-        cpu_update_input = []
-        for step in range(runner.speculative_num_steps - 1):
-            seq_lens_cpu = forward_batch.seq_lens_cpu[: runner.raw_bs] + step + 1
-            seq_lens = seq_lens_cpu.tolist() + [0] * (runner.bs - runner.raw_bs)
-            cpu_update_input.append({attr_name: seq_lens})
-        return cpu_update_input
+        if forward_batch.seq_lens_cpu is not None:
+            base_list = forward_batch.seq_lens_cpu[: runner.raw_bs].tolist()
+        else:
+            base_list = forward_batch.seq_lens[: runner.raw_bs].cpu().tolist()
+        pad = [0] * (runner.bs - runner.raw_bs)
+        return [
+            {attr_name: [int(b) + step + 1 for b in base_list] + pad}
+            for step in range(runner.speculative_num_steps - 1)
+        ]
 
     def replay_with_input_update(
         self,

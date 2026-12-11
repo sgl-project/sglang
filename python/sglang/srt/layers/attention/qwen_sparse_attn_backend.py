@@ -62,6 +62,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
+    get_bool_env_var,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -74,6 +75,48 @@ from sglang.srt.utils.aiter import use_aiter
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+
+QSA_DENSE_FIA = "qsa_dense_fia"
+QSA_SPARSE = "qsa_sparse"
+
+
+def _is_npu_arch35() -> bool:
+    if not _is_npu:
+        return False
+    try:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        return is_npu_arch35()
+    except Exception:
+        return False
+
+
+class QsaDenseFiaGraphVariants:
+    """Dual NPU graph variants for arch22 QSA: Cube FIA when all requests fit
+    inside dense_limit (qsa_token_topk), falling back to exact sparse QSA above it."""
+
+    capture_labels = (QSA_DENSE_FIA, QSA_SPARSE)
+
+    def __init__(self, dense_limit: int, extra_tokens: int = 0) -> None:
+        self.dense_limit = int(dense_limit)
+        self.extra_tokens = int(extra_tokens)
+
+    def select(self, forward_batch) -> str:
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if (
+            seq_lens_cpu is not None
+            and isinstance(seq_lens_cpu, torch.Tensor)
+            and seq_lens_cpu.numel() > 0
+        ):
+            bs = int(getattr(forward_batch, "batch_size", 0) or 0)
+            active = (
+                seq_lens_cpu[:bs] if 0 < bs <= seq_lens_cpu.numel() else seq_lens_cpu
+            )
+            max_kv_len = int(active.max().item()) + self.extra_tokens
+            if max_kv_len <= self.dense_limit:
+                return QSA_DENSE_FIA
+        return QSA_SPARSE
+
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
@@ -326,12 +369,15 @@ class QSAMTPSharedSparseIndices:
         self.tail_width = tail_width
         self.trash_row = num_requests
         # Logical index 0 keeps never-captured rows (graph warmup dummies)
-        # attending exactly the first token instead of an empty/invalid set.
+        # attending exactly the first token instead of an empty/invalid set;
+        # tail slots default to -1 so compact dense-prefix tails leave no stale 0s.
         self.indices = torch.zeros(
             (len(self.layer_slots), num_requests + 1, token_topk + tail_width),
             dtype=torch.int32,
             device=device,
         )
+        if tail_width > 0:
+            self.indices[..., token_topk:].fill_(-1)
         self.captured_len = torch.ones(
             (len(self.layer_slots), num_requests + 1),
             dtype=torch.int32,
@@ -476,6 +522,206 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
+        self._npu_fia_workspaces: Dict[Tuple, torch.Tensor] = {}
+        self._npu_causal_mask: Optional[torch.Tensor] = None
+        self._allow_npu_dense_fia: bool = True
+        if self._npu_arch22_dense_fia_enabled():
+            self.needs_cpu_seq_lens = True
+
+    def _npu_arch22_dense_fia_enabled(self) -> bool:
+        if (
+            not _is_npu
+            or not self._allow_npu_dense_fia
+            or _is_npu_arch35()
+            or not get_bool_env_var("SGLANG_NPU_QSA_DENSE_FIA", "True")
+            or self._kv_shard_pool is not None
+        ):
+            return False
+        pool = self.token_to_kv_pool
+        if not isinstance(pool, QSATokenToKVPool) or not self._fused_kv_pool_eligible:
+            return False
+        page_size = int(getattr(pool, "page_size", 0) or 0)
+        token_topk = int(getattr(pool, "qsa_token_topk", 0) or 0)
+        full_page = int(getattr(pool, "qsa_compressed_page_size", 0) or 0) * int(
+            getattr(pool, "qsa_compress_ratio", 0) or 0
+        )
+        return (
+            pool.full_kv_pool.dtype in (torch.bfloat16, torch.float16)
+            and token_topk > 0
+            and 16 <= page_size <= 512
+            and page_size % 16 == 0
+            and full_page == page_size
+        )
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        if not self._npu_arch22_dense_fia_enabled():
+            return None
+        if capture_forward_mode not in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            return None
+        extra = (
+            int(captured_req_width) if capture_forward_mode.is_target_verify() else 0
+        )
+        return QsaDenseFiaGraphVariants(
+            dense_limit=int(self.token_to_kv_pool.qsa_token_topk),
+            extra_tokens=extra,
+        )
+
+    def _get_npu_causal_mask(self, device: torch.device) -> torch.Tensor:
+        if self._npu_causal_mask is None or self._npu_causal_mask.device != device:
+            self._npu_causal_mask = torch.triu(
+                torch.ones((2048, 2048), dtype=torch.bool, device=device), diagonal=1
+            )
+        return self._npu_causal_mask
+
+    def is_npu_dense_fia_active(self, forward_batch) -> bool:
+        if not self._npu_arch22_dense_fia_enabled():
+            return False
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_attention_variant,
+            get_is_capture_mode,
+        )
+
+        if get_is_capture_mode():
+            return get_capture_attention_variant() == QSA_DENSE_FIA
+        if is_cp_active(forward_batch):
+            return False
+        dense_limit = int(self.token_to_kv_pool.qsa_token_topk)
+        mode = forward_batch.forward_mode
+        seq_lens_cpu = getattr(self, "_eager_seq_lens_cpu", None)
+        if seq_lens_cpu is None:
+            seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if (
+            seq_lens_cpu is None
+            or not isinstance(seq_lens_cpu, torch.Tensor)
+            or seq_lens_cpu.numel() == 0
+        ):
+            return False
+        if mode.is_decode():
+            return int(seq_lens_cpu.max().item()) <= dense_limit
+        if mode.is_target_verify():
+            draft_num = int(getattr(forward_batch.spec_info, "draft_token_num", 0) or 0)
+            return int(seq_lens_cpu.max().item()) + draft_num <= dense_limit
+        if not mode.is_draft_extend_v2():
+            ext_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            if ext_cpu is None:
+                return False
+            bs = int(forward_batch.batch_size)
+            seq_list = seq_lens_cpu[:bs].tolist()
+            ext_list = (
+                ext_cpu[:bs].tolist()
+                if isinstance(ext_cpu, torch.Tensor)
+                else [int(x) for x in ext_cpu[:bs]]
+            )
+            if not seq_list or len(seq_list) != len(ext_list):
+                return False
+            return max(seq_list) <= dense_limit and all(
+                int(s) == int(e) and int(e) > 0 for s, e in zip(seq_list, ext_list)
+            )
+        return False
+
+    def _forward_npu_dense_fia(
+        self,
+        q: torch.Tensor,
+        k_buffer: torch.Tensor,
+        v_buffer: torch.Tensor,
+        layer,
+        metadata: QwenSparseAttnMetadata,
+        forward_batch,
+    ) -> torch.Tensor:
+        import torch_npu
+
+        pool = self.token_to_kv_pool
+        page_size = int(pool.page_size)
+        num_rows = q.shape[0]
+        k_flat = _flatten_qsa_kv_cache(k_buffer, "k_cache")
+        v_flat = _flatten_qsa_kv_cache(v_buffer, "v_cache")
+        k_paged = k_flat.view(-1, page_size, k_flat.shape[1] * k_flat.shape[2])
+        v_paged = v_flat.view(-1, page_size, v_flat.shape[1] * v_flat.shape[2])
+        q_bsnd = q.reshape(num_rows, 1, layer.tp_q_head_num, layer.head_dim)
+        if metadata.is_cuda_graph:
+            block_table = metadata.indexer_metadata.graph_compressed_page_table
+            dense_limit = min(
+                int(pool.qsa_token_topk), int(block_table.shape[1]) * page_size
+            )
+            cap_kv_lens = [dense_limit] * num_rows
+            ws_key = (
+                num_rows,
+                layer.tp_q_head_num,
+                layer.tp_k_head_num,
+                layer.head_dim,
+                q.dtype,
+                block_table.shape[1],
+            )
+            workspace = self._npu_fia_workspaces.get(ws_key)
+            if workspace is None:
+                workspace = (
+                    torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                        q_bsnd,
+                        k_paged,
+                        v_paged,
+                        num_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        input_layout="BSND",
+                        scale=layer.scaling,
+                        block_table=block_table,
+                        block_size=page_size,
+                        actual_seq_lengths_kv=cap_kv_lens,
+                        inner_precise=0,
+                    )
+                )
+                self._npu_fia_workspaces[ws_key] = workspace
+            out = torch.empty_like(q_bsnd)
+            lse = torch.empty(1, dtype=q.dtype, device=q.device)
+            torch_npu.npu_fused_infer_attention_score.out(
+                q_bsnd,
+                k_paged,
+                v_paged,
+                num_heads=layer.tp_q_head_num,
+                num_key_value_heads=layer.tp_k_head_num,
+                input_layout="BSND",
+                scale=layer.scaling,
+                block_table=block_table,
+                block_size=page_size,
+                actual_seq_lengths_kv=cap_kv_lens,
+                inner_precise=0,
+                workspace=workspace,
+                out=[out, lse],
+            )
+            return out.view(num_rows, -1)
+
+        # Eager decode or target_verify: derive page table & host KV lengths
+        table = metadata.token_slot_table
+        block_table = (
+            (table[:, ::page_size].to(torch.int32) // page_size)
+            .clamp_min(0)
+            .contiguous()
+        )
+        seq_lens_cpu = getattr(self, "_eager_seq_lens_cpu", None)
+        if seq_lens_cpu is None:
+            seq_lens_cpu = forward_batch.seq_lens_cpu
+        if forward_batch.forward_mode.is_target_verify():
+            width = int(forward_batch.spec_info.draft_token_num)
+            base = seq_lens_cpu[: forward_batch.batch_size].to(torch.int32)
+            offsets = torch.arange(1, width + 1, dtype=torch.int32)
+            kv_lens = (base[:, None] + offsets[None, :]).reshape(-1)[:num_rows].tolist()
+        else:
+            kv_lens = seq_lens_cpu[:num_rows].to(torch.int32).tolist()
+        out = torch_npu.npu_fused_infer_attention_score(
+            q_bsnd,
+            k_paged,
+            v_paged,
+            num_heads=layer.tp_q_head_num,
+            num_key_value_heads=layer.tp_k_head_num,
+            input_layout="BSND",
+            scale=layer.scaling,
+            block_table=block_table,
+            block_size=page_size,
+            actual_seq_lengths_kv=kv_lens,
+            inner_precise=0,
+        )[0]
+        return out.view(num_rows, -1)
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -801,6 +1047,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _metadata_from_forward_batch(self, forward_batch) -> QwenSparseAttnMetadata:
+        self._eager_seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         self._require_chain_speculation(
             forward_batch.forward_mode,
             getattr(forward_batch, "spec_info", None),
@@ -1298,16 +1545,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
-        # Guard NPU before the import, which precedes the is_cuda check below.
-        if _is_npu:
-            return False
         if self.req_to_token is None:
             return False
         from sglang.srt.layers.attention.qsa.graph_metadata import (
             supports_graph_metadata_kernels,
         )
 
-        return seq_lens.is_cuda and supports_graph_metadata_kernels(
+        return (
+            seq_lens.is_cuda or seq_lens.device.type == "npu"
+        ) and supports_graph_metadata_kernels(
             metadata.indexer_metadata.token_to_kv_pool, seq_lens.device
         )
 
@@ -1516,9 +1762,32 @@ class QwenSparseAttnBackend(AttentionBackend):
         row_to_req = metadata.get_token_to_batch_idx()[:num_rows].long()
         # Each request's last row by scatter-max: nonzero() would read its size back
         # (a stream sync); requests with no rows write the trash row.
-        last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
         rows = torch.arange(row_to_req.numel(), device=row_to_req.device)
-        last_row.scatter_reduce_(0, row_to_req, rows, "amax")
+        if row_to_req.device.type == "npu":
+            # NPU aten::scatter_reduce_("amax") falls back to CPU; row_to_req is
+            # monotonically non-decreasing, so each request has at most one
+            # boundary row. Scatter unique boundary indices into a B+1 buffer
+            # (non-boundary rows write to dummy slot B) with zero sync.
+            num_reqs = metadata.req_pool_indices.numel()
+            if num_rows > 0:
+                is_last = torch.ones(
+                    num_rows, dtype=torch.bool, device=row_to_req.device
+                )
+                if num_rows > 1:
+                    is_last[:-1] = row_to_req[:-1] != row_to_req[1:]
+                buf = torch.full(
+                    (num_reqs + 1,), -1, dtype=torch.long, device=row_to_req.device
+                )
+                dst = torch.where(is_last, row_to_req, num_reqs)
+                buf.scatter_(0, dst, rows)
+                last_row = buf[:num_reqs]
+            else:
+                last_row = torch.full(
+                    (num_reqs,), -1, dtype=torch.long, device=row_to_req.device
+                )
+        else:
+            last_row = torch.full_like(metadata.req_pool_indices, -1, dtype=torch.long)
+            last_row.scatter_reduce_(0, row_to_req, rows, "amax")
         anchor_rows = last_row.clamp(min=0)
         req_rows = torch.where(
             last_row >= 0, metadata.req_pool_indices.long(), state.trash_row
@@ -1645,10 +1914,19 @@ class QwenSparseAttnBackend(AttentionBackend):
     def _supports_fused_kv_pool(pool):
         if type(pool) in (HybridLinearKVPool, QSATokenToKVPool):
             storage = pool.full_kv_pool
-        elif type(pool) is MHATokenToKVPool:
+        elif type(pool) is MHATokenToKVPool or (
+            _is_npu and type(pool).__name__ == "NPUMHATokenToKVPool"
+        ):
             storage = pool
         else:
             return False
+        if _is_npu and type(storage).__name__ == "NPUMHATokenToKVPool":
+            return (
+                isinstance(storage, MHATokenToKVPool)
+                and not storage.is_quantized_kv_cache
+                and not getattr(storage, "is_modelslim_mxfp8", False)
+                and storage.dtype in (torch.bfloat16, torch.float16)
+            )
         return (
             type(storage) is MHATokenToKVPool
             and not storage.is_quantized_kv_cache
@@ -1683,7 +1961,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices):
-        if not self._fused_kv_pool_eligible or not q.is_cuda or k is None or v is None:
+        if (
+            _is_npu
+            or not self._fused_kv_pool_eligible
+            or not q.is_cuda
+            or k is None
+            or v is None
+        ):
             return None
         mode = forward_batch.forward_mode
         if mode.is_decode():
@@ -1808,6 +2092,51 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
+            if (
+                _is_npu
+                and k is not None
+                and v is not None
+                and self.is_npu_dense_fia_active(forward_batch)
+            ):
+                import torch_npu
+
+                ext_cpu = forward_batch.extend_seq_lens_cpu
+                bs = int(forward_batch.batch_size)
+                ext_list = (
+                    ext_cpu[:bs].tolist()
+                    if isinstance(ext_cpu, torch.Tensor)
+                    else [int(x) for x in ext_cpu[:bs]]
+                )
+                cu = []
+                acc = 0
+                for el in ext_list:
+                    acc += int(el)
+                    cu.append(acc)
+                if cu and cu[-1] == num_valid_rows:
+                    q_c = q.contiguous()
+                    k_c = (
+                        k[:num_valid_rows]
+                        .reshape(num_valid_rows, layer.tp_k_head_num, layer.head_dim)
+                        .contiguous()
+                    )
+                    v_c = (
+                        v[:num_valid_rows]
+                        .reshape(num_valid_rows, layer.tp_v_head_num, layer.v_head_dim)
+                        .contiguous()
+                    )
+                    output = torch_npu.npu_fusion_attention(
+                        q_c,
+                        k_c,
+                        v_c,
+                        layer.tp_q_head_num,
+                        input_layout="TND",
+                        scale=layer.scaling,
+                        atten_mask=self._get_npu_causal_mask(q.device),
+                        sparse_mode=3,
+                        actual_seq_qlen=cu,
+                        actual_seq_kvlen=cu,
+                    )[0]
+                    return self._pad_extend_output(output, num_output_rows)
             metadata = self._resolve_metadata(forward_batch)
             if layout is not None:
                 padded_rows = sum(layout.attention_splits)
@@ -2382,8 +2711,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.layer_router.read(layer.layer_id).key()
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
-        topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
+            if _is_npu and self.is_npu_dense_fia_active(forward_batch):
+                return self._forward_npu_dense_fia(
+                    q, k_buffer, v_buffer, layer, metadata, forward_batch
+                )
+            topk_indices = self._expand_block_indices(topk_indices, metadata)
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:
                 attention = _npu_sparse_attention
@@ -2391,6 +2724,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 attention = qsa_sparse_attention
             output = attention(q, k_buffer, v_buffer, slots, layer.scaling)
             return output.reshape(q.shape[0], -1)
+
+        topk_indices = self._expand_block_indices(topk_indices, metadata)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
         trtllm_decode = _resolve_trtllm_sparse_decode()
@@ -2625,6 +2960,26 @@ class QwenSparseMultiStepDraftBackend:
             QwenSparseAttnBackend(model_runner)
             for _ in range(speculative_num_steps - 1)
         ]
+        # Draft decode has only 1 QSA layer per step (~0.09 ms FIA vs ~0.19 ms
+        # hole-free sparse), so the NPUGraph.update + fence overhead outweighs
+        # FIA unless explicitly opted in.
+        allow_draft_fia = get_bool_env_var("SGLANG_NPU_QSA_DRAFT_DENSE_FIA", "False")
+        if not allow_draft_fia:
+            for backend in self.attn_backends:
+                backend._allow_npu_dense_fia = False
+                backend.needs_cpu_seq_lens = backend._kv_shard_pool is not None
+        if self.attn_backends and self.attn_backends[0].needs_cpu_seq_lens:
+            self.needs_cpu_seq_lens = True
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        if self.attn_backends and self.attn_backends[0]._npu_arch22_dense_fia_enabled():
+            return QsaDenseFiaGraphVariants(
+                dense_limit=int(self.attn_backends[0].token_to_kv_pool.qsa_token_topk),
+                extra_tokens=max(self.speculative_num_steps - 1, 0),
+            )
+        return None
 
     @staticmethod
     def _as_cpu_lengths(seq_lens_cpu, seq_lens: torch.Tensor) -> torch.Tensor:
@@ -2727,7 +3082,11 @@ class QwenSparseMultiStepDraftBackend:
 
         num_padding = getattr(forward_batch, "num_padding", None)
         num_padding = num_padding if num_padding is not None else 0
-        if forward_batch.seq_lens.is_cuda and self.attn_backends:
+        seq_on_accel = (
+            forward_batch.seq_lens.is_cuda
+            or forward_batch.seq_lens.device.type == "npu"
+        )
+        if seq_on_accel and self.attn_backends:
             from sglang.srt.layers.attention.qsa.graph_metadata import (
                 launch_draft_graph_metadata,
                 prepare_draft_graph_metadata,
@@ -2775,7 +3134,7 @@ class QwenSparseMultiStepDraftBackend:
                 backend._cuda_graph_metadata[
                     (ForwardMode.DECODE, forward_batch.batch_size)
                 ]
-                if forward_batch.seq_lens.is_cuda
+                if seq_on_accel
                 else None
             )
             if metadata is not None and backend._can_replay_with_gpu_kernels(
