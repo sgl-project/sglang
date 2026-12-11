@@ -360,6 +360,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             check_pending=MagicMock(return_value=False)
         )
         scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+        scheduler.kv_release_gate = None
         scheduler.external_corpus_manager = None
         scheduler.enable_unified_cache_external_linker = False
 
