@@ -23,7 +23,7 @@ register_npu_ci(
 
 # Environment variables and launch arguments for the GLM-5.3 PD-Sep 128k1k
 # deployment, aligned with the launch script of the Wiki page
-# "26.3.0版本-GLM5.3-完整PD分离-128K-1K-90%cache-TTFT-10s-TPOT-20ms".
+# "26.3.0 GLM5.3 full PD separation 128K-1K 90% cache TTFT 10s TPOT 20ms".
 # ASCEND_MF_STORE_URL is injected by the test harness.
 GLM_5_3_PD_SEP_PREFILL_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
