@@ -169,5 +169,45 @@ def test_mha_fp8_e4m3_pool_decode_numerics(k_scale, v_scale):
     torch.testing.assert_close(output, output_ref, atol=3e-2, rtol=1e-6)
 
 
+def test_store_and_gather_fp4_index_k_cpu():
+    torch.manual_seed(0)
+    num_tokens = 12
+    page_size = 4
+    num_pages = 8
+    x = torch.randn(num_tokens, 128, dtype=torch.bfloat16) * 0.5
+    cache = torch.zeros(num_pages, page_size * 68, dtype=torch.uint8)
+    slots = torch.tensor([0, 1, 2, 3, 5, 6, 9, 10, 14, 15, 20, 25], dtype=torch.long)
+
+    torch.ops.sgl_kernel.store_fp4_index_k_cpu(x, cache, slots, page_size)
+    out = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(cache, slots, page_size)
+    assert out.shape == x.shape
+    assert out.dtype == torch.bfloat16
+    cos_sim = torch.nn.functional.cosine_similarity(x.float(), out.float(), dim=-1)
+    assert (cos_sim > 0.95).all()
+
+
+@pytest.mark.parametrize("layout", [1, 2, 4, 5])
+def test_store_paged_kv_and_rope_fake_quant_cpu(layout):
+    torch.manual_seed(1)
+    num_tokens = 6
+    page_size = 4
+    num_pages = 4
+    row_bytes = page_size * (288 if layout in (2, 5) else 528)
+    cache = torch.zeros(num_pages, row_bytes, dtype=torch.uint8)
+    kv = torch.randn(num_tokens, 512, dtype=torch.bfloat16)
+    indices = torch.arange(num_tokens, dtype=torch.long)
+
+    torch.ops.sgl_kernel.store_paged_kv_cpu(kv, cache, indices, page_size, layout, None)
+    assert cache.any()
+
+    freqs = torch.view_as_complex(
+        torch.stack([torch.ones(num_tokens, 32), torch.zeros(num_tokens, 32)], dim=-1)
+    )
+    fq = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(kv, freqs, 64, True, None)
+    assert fq.shape == kv.shape
+    cos_sim = torch.nn.functional.cosine_similarity(kv.float(), fq.float(), dim=-1)
+    assert (cos_sim > 0.95).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
