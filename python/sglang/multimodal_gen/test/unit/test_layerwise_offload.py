@@ -283,6 +283,39 @@ def test_layerwise_offload_preserves_non_contiguous_stride(monkeypatch):
     assert torch.equal(reloaded_weight, original_weight)
 
 
+def test_layerwise_reload_keeps_size_one_dim_strides(monkeypatch):
+    """A contiguous weight's size-one-dim strides survive a reload; they decide
+    the memory format convolutions run in (a 1x1x1 conv in channels_last_3d)."""
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+
+    model = _DummyModel()
+    weight = torch.arange(12, dtype=torch.float32).reshape(4, 3, 1, 1, 1)
+    model.blocks[0].weight = torch.nn.Parameter(
+        weight.to(memory_format=torch.channels_last_3d)
+    )
+    original_stride = model.blocks[0].weight.stride()
+    assert model.blocks[0].weight.is_contiguous()
+    assert original_stride != weight.stride()
+
+    manager = LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str="blocks",
+        num_layers=1,
+        enabled=True,
+        pin_cpu_memory=False,
+        prefetch_size=1,
+    )
+    manager.release_layer(0)
+    manager.prefetch_layer(0, non_blocking=False)
+
+    reloaded_weight = model.blocks[0].weight.data
+    assert reloaded_weight.stride() == original_stride
+    assert torch.equal(reloaded_weight, weight)
+
+
 def test_layerwise_offload_uses_normal_tensors_under_inference_mode(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule

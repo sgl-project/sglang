@@ -2164,10 +2164,11 @@ class LayerwiseOffloadManager:
                 dtype = meta["dtype"]
                 gpu_buffer = gpu_buffers[dtype]
 
-                # map the parameter's data to the correct slice of the GPU buffer
+                # map the parameter's data to the correct slice of the GPU buffer;
+                # as_strided keeps size-one-dim strides, which pick the conv layout
                 local_tensor = gpu_buffer[
                     meta["offset"] : meta["offset"] + meta["numel"]
-                ].view(meta["shape"])
+                ].as_strided(meta["shape"], meta["stride"])
                 target.data = self._wrap_for_target(target, local_tensor)
 
         if self.copy_stream is not None:
