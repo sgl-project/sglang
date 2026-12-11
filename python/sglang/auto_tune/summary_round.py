@@ -1,0 +1,249 @@
+"""Summarize the raw results of the all-reduce timed benchmark into one table per mode and the champions.
+
+    python -m sglang.auto_tune.summary_round <raw dir> [<raw dir> ...] --output-dir out
+
+A raw dir is the raw results dir of the runs, or one ``<backend>_<mode>`` directory in it (see ``round``). Every CSV
+found is used. A CSV is one round of a backend in a mode (the launcher's ``--n-rounds`` gives several, each started in a
+shuffled order) and holds the kept calls of every size. The rounds are pooled. Rounds whose meta files differ (tp size,
+gfx arch, aiter pin, QuickReduce options, or the timing parameters, see ``META_KEYS`` in ``round``) are not pooled: the
+summary stops and names what differs. A CSV without a ``.meta.json`` has no known setup: it is pooled, and listed in a
+warning, except a graph one, whose ``ingraph_calls`` is unknown.
+
+``notes.csv`` says why backends are absent or ran with defaults, from the ``notes.jsonl`` the launcher and the workers
+wrote into the raw results dir (see ``add_note`` in ``round``): one row per backend, mode, stage and reason, with a
+count.
+
+For each mode, ``summary_<mode>.csv`` has one row per backend and size:
+
+    backend  the full class name of the communicator
+    size     message size in bytes
+    timing   microseconds per all-reduce, the last arrival: per call ``max(t1) - max(t0)`` over the ranks, from the
+             last rank's start to the last rank's end, divided by the calls it timed (1 in eager, ``ingraph_calls`` of
+             the meta file in graph mode), and the median of that over the calls and rounds. A rank that started
+             early only waits for the others, and that wait is not the backend's
+    p90      the 90th percentile of the same values: the tail a decode step can run into
+    n_rounds how many CSV files (rounds) the row pools
+    n_calls  how many timed calls the row pools, over the rounds
+    precision_error  the largest ``precision_error`` of the rows over the rounds and ranks
+    lossy    ``precision_error`` is above ``--max-precision-error``
+
+and ``champions_<mode>.csv`` has one row per size:
+
+    size  champion  timing_champion  runner_up  timing_runner_up  third  timing_third  gain_pct  <the setup: tp_size, ...>
+
+A lossy backend does not compete unless ``--allow-lossy``. The champion is the backend with the smallest ``timing``
+(ties go to the smaller name), the runner-up and the third are the next two by ``timing``, and ``gain_pct`` is how
+much faster the champion is than the runner-up, in percent of the runner-up's timing. A size that fewer backends ran
+has the missing places empty.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import pandas as pd
+
+from sglang.auto_tune.round import (
+    COLUMNS,
+    META_KEYS,
+    csv_files,
+    merge_meta,
+    read_meta,
+    read_notes,
+)
+
+
+def _last_arrival(csv: Path, mode: str) -> pd.DataFrame:
+    """Per (size, iter) of one CSV, the ``timing``: microseconds per all-reduce at the last arrival."""
+    raw = pd.read_csv(csv)
+    missing = [column for column in COLUMNS if column not in raw.columns]
+    if missing:
+        raise ValueError(
+            f"{csv} lacks the columns {missing}: it was not written by this version of the worker"
+        )
+    calls = 1
+    if mode == "graph":
+        meta = read_meta(csv)
+        if "ingraph_calls" not in meta:
+            raise ValueError(
+                f"{csv} has no .meta.json, so the all-reduces in one graph replay are unknown"
+            )
+        calls = int(meta["ingraph_calls"])
+    grouped = raw.groupby(["size", "iter"])
+    timing = (grouped["t1"].max() - grouped["t0"].max()) * 1e6 / calls
+    worst = raw.groupby("size")["precision_error"].max()
+    return (
+        timing.rename("timing")
+        .reset_index()
+        .join(worst, on="size")
+        .assign(run=str(csv))
+    )
+
+
+def summarize(
+    raw_dirs: Sequence[str | Path], max_precision_error: float
+) -> Dict[str, pd.DataFrame]:
+    """mode -> the summary frame, from every raw CSV under ``raw_dirs``."""
+    pooled = [
+        _last_arrival(csv, mode).assign(backend=backend, mode=mode)
+        for backend, mode, csv in csv_files(raw_dirs)
+    ]
+    if not pooled:
+        return {}
+    everything = pd.concat(pooled, ignore_index=True)
+    result = {}
+    for mode, frame in everything.groupby("mode"):
+        by_row = frame.groupby(["backend", "size"])
+        table = pd.DataFrame(
+            {
+                "timing": by_row["timing"].median(),
+                "p90": by_row["timing"].quantile(0.9),
+                "n_rounds": by_row["run"].nunique(),
+                "n_calls": by_row["timing"].size(),
+                "precision_error": by_row["precision_error"].max(),
+            }
+        ).reset_index()
+        table["lossy"] = table["precision_error"] > max_precision_error
+        ordered = table.sort_values(["size", "timing", "backend"]).reset_index(
+            drop=True
+        )
+        result[str(mode)] = ordered
+    return result
+
+
+def _setups(raw_dirs: Sequence[str | Path]) -> Dict[str, Dict[str, str]]:
+    """mode -> the one setup its raw CSVs were measured in. ValueError when they differ."""
+    metas: Dict[str, List[Dict[str, str]]] = {}
+    for _, mode, csv in csv_files(raw_dirs):
+        metas.setdefault(mode, []).append(read_meta(csv))
+    merged = {}
+    for mode, found in metas.items():
+        try:
+            merged[mode] = merge_meta(found)
+        except ValueError as error:
+            raise ValueError(f"{mode}: {error}") from None
+    return merged
+
+
+def _csvs_without_meta(raw_dirs: Sequence[str | Path]) -> List[Path]:
+    """The raw CSVs with no ``.meta.json``, whose setup is unknown and so does not constrain the pool."""
+    return [csv for _, _, csv in csv_files(raw_dirs) if not read_meta(csv)]
+
+
+def _notes_table(raw_dirs: Sequence[str | Path]) -> pd.DataFrame:
+    """Why backends are missing or ran degraded: a row per backend, mode, stage and reason, counted over rounds."""
+    columns = ["backend", "mode", "stage", "reason"]
+    found = read_notes(raw_dirs)
+    if not found:
+        return pd.DataFrame(columns=[*columns, "count"])
+    frame = pd.DataFrame(found).fillna("")[columns]
+    return frame.groupby(columns, sort=True).size().rename("count").reset_index()
+
+
+def _champions(summary: pd.DataFrame, allow_lossy: bool) -> pd.DataFrame:
+    """Per size the champion, the runner-up and the third by ``timing``, sizes ascending. See the module docstring."""
+    places = (
+        ("champion", "timing_champion"),
+        ("runner_up", "timing_runner_up"),
+        ("third", "timing_third"),
+    )
+    candidates = summary if allow_lossy else summary[~summary["lossy"]]
+    rows = []
+    for size, group in candidates.groupby("size"):
+        ranked = group.sort_values(["timing", "backend"]).reset_index(drop=True)
+        placed = [row for _, row in ranked.iterrows()]
+        champion = placed[0]
+        row = {"size": size}
+        for (name, timing), backend in zip(places, placed + [None] * len(places)):
+            row[name] = None if backend is None else backend["backend"]
+            row[timing] = None if backend is None else backend["timing"]
+        second = row["timing_runner_up"]
+        row["gain_pct"] = (
+            float("nan")
+            if second is None
+            else (second - champion["timing"]) / second * 100
+        )
+        rows.append(row)
+    columns = ["size", *(column for place in places for column in place), "gain_pct"]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "raw_dirs", nargs="+", help="raw results dirs, or <backend>_<mode> directories"
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=".",
+        help="where summary_<mode>.csv and champions_<mode>.csv go",
+    )
+    parser.add_argument(
+        "--max-precision-error",
+        type=float,
+        default=0.02,
+        help="A backend whose precision_error, the relative L2 error against a float32 all-reduce or between its "
+        "graph and its eager calls, exceeds this is lossy. Default 0.02.",
+    )
+    parser.add_argument(
+        "--allow-lossy",
+        action="store_true",
+        help="Let lossy backends compete for the champion.",
+    )
+    args = parser.parse_args(argv)
+
+    notes = _notes_table(args.raw_dirs)
+    try:
+        summaries = summarize(args.raw_dirs, args.max_precision_error)
+        modes_setup = _setups(args.raw_dirs)
+    except ValueError as error:
+        sys.exit(
+            f"{error}. Summarize the raw directories of one setup and one version at a time."
+        )
+    if not summaries:
+        if not notes.empty:
+            print(notes.to_string(index=False), file=sys.stderr)
+        sys.exit(
+            "no raw results found: expected <backend>_<eager|graph> directories with CSV files"
+        )
+    unknown = _csvs_without_meta(args.raw_dirs)
+    if unknown:
+        print(
+            f"WARNING: {len(unknown)} raw CSV(s) have no .meta.json, so their setup is unknown and was not checked "
+            "against the others (a CSV copied without its meta file):",
+            file=sys.stderr,
+        )
+        for csv in unknown:
+            print(f"  {csv}", file=sys.stderr)
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for mode, summary in summaries.items():
+        table = _champions(summary, args.allow_lossy)
+        for size in sorted(set(summary["size"]) - set(table["size"])):
+            print(
+                f"{mode}: no champion at {size} bytes, every backend there is lossy (--allow-lossy)",
+                file=sys.stderr,
+            )
+        for key in META_KEYS:
+            table[key] = modes_setup.get(mode, {}).get(key, "")
+        summary.to_csv(out / f"summary_{mode}.csv", index=False)
+        table.to_csv(out / f"champions_{mode}.csv", index=False)
+        print(f"\n{mode}: champion, runner-up and third (microseconds per call)")
+        print(table.drop(columns=list(META_KEYS)).to_string(index=False))
+        print(
+            f"wrote {out / f'summary_{mode}.csv'} and {out / f'champions_{mode}.csv'}"
+        )
+    if not notes.empty:
+        notes.to_csv(out / "notes.csv", index=False)
+        print(
+            "\nWhy backends are missing or ran with defaults (notes.jsonl of the raw results):"
+        )
+        print(notes.to_string(index=False))
+        print(f"wrote {out / 'notes.csv'}")
+
+
+if __name__ == "__main__":
+    main()
