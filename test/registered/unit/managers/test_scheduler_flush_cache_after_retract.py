@@ -1,5 +1,4 @@
 import unittest
-from collections import deque
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -19,6 +18,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -67,7 +67,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.is_empty.return_value = True
-        scheduler.result_queue = deque()
+        scheduler.inflight_steps = InflightSteps()
         scheduler.waiting_queue = []
         scheduler.dllm_manager = MagicMock()
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)

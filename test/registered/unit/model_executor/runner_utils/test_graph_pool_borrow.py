@@ -1,6 +1,7 @@
 """CUDA graph-pool borrowing allocator and lifetime regression tests."""
 
 import contextlib
+import os
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_utils, dflash_worker_v2, eagle_utils
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+from sglang.srt.utils.common import configure_torch_cuda_env
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -37,6 +39,8 @@ class TestGraphPoolBorrow(CustomTestCase):
         # ExitStack rather than enterContext, which is 3.11+.
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ))
+        configure_torch_cuda_env(borrow_graph_pool=True)
         stack.enter_context(pool.get_resources().override(graph_pool_borrow=self.state))
 
     def tearDown(self):
@@ -44,6 +48,15 @@ class TestGraphPoolBorrow(CustomTestCase):
             pool._teardown_borrow_pool()
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
+
+    def test_workspace_cache_is_only_defaulted_for_borrowing(self):
+        with patch.dict(os.environ):
+            os.environ.pop("TORCH_CUBLAS_WORKSPACE_CACHE", None)
+            configure_torch_cuda_env(borrow_graph_pool=False)
+            self.assertNotIn("TORCH_CUBLAS_WORKSPACE_CACHE", os.environ)
+            os.environ["TORCH_CUBLAS_WORKSPACE_CACHE"] = "0"
+            configure_torch_cuda_env(borrow_graph_pool=True)
+            self.assertEqual(os.environ["TORCH_CUBLAS_WORKSPACE_CACHE"], "0")
 
     def test_mixed_segment_runs_exclude_live_blocks(self):
         """A mixed segment's free runs are borrowable, but a returned run must

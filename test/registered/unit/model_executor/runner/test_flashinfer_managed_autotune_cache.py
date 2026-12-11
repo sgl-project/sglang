@@ -370,17 +370,21 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
     def assert_managed(self, expected):
         self.assertEqual(autotune.uses_flashinfer_managed_autotune_cache(), expected)
 
-    def test_fixed_multi_rank_layouts_on_one_node(self):
-        # Tensor and expert parallelism, and data-parallel replicas of them.
-        with get_parallel().override(max_world_size=4):
-            self.assert_managed(True)
-        with get_parallel().override(max_world_size=4, attn_dp_enabled=True):
-            self.assert_managed(True)
+    def test_fixed_multi_rank_layouts(self):
+        # Tensor and expert parallelism, and data-parallel replicas of them, on one
+        # node or across several.
+        for nnodes in (1, 2):
+            with self.subTest(nnodes=nnodes):
+                with get_parallel().override(max_world_size=8, nnodes=nnodes):
+                    self.assert_managed(True)
+                with get_parallel().override(
+                    max_world_size=8, nnodes=nnodes, attn_dp_enabled=True
+                ):
+                    self.assert_managed(True)
 
     def test_multi_rank_layouts_not_yet_validated_keep_the_per_rank_cache(self):
         for name, fields in (
             ("pipeline stages", dict(pp_size=2)),
-            ("more than one node", dict(nnodes=2)),
             ("elastic EP capacity", dict(max_ep_size=4)),
             ("elastic EP joiner", dict(ep_join_rank_offset=2)),
         ):
