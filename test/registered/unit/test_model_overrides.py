@@ -1487,6 +1487,52 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
+    def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
+        from sglang.srt.arg_groups import overrides as overrides_module
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        for is_dsa in (False, True):
+            hf_config = SimpleNamespace(
+                architectures=[
+                    "DeepseekV3ForCausalLM" if is_dsa else "LlamaForCausalLM"
+                ],
+                index_topk=2048 if is_dsa else None,
+            )
+            for draft_only in (False, True):
+                for page_size in (None, 64, 128, 192, 256, 65):
+                    with self.subTest(
+                        is_dsa=is_dsa, draft_only=draft_only, page_size=page_size
+                    ):
+                        view = ResolvedView(
+                            SimpleNamespace(
+                                _model_config=SimpleNamespace(hf_config=hf_config),
+                                page_size=page_size,
+                                attention_backend=None if draft_only else "trtllm_mha",
+                                prefill_attention_backend=None,
+                                decode_attention_backend=None,
+                                speculative_draft_attention_backend=(
+                                    "trtllm_mha" if draft_only else None
+                                ),
+                            )
+                        )
+                        preserve = page_size in (16, 32, 64, 128) or (
+                            is_dsa and page_size is not None and page_size % 64 == 0
+                        )
+                        expected = page_size if preserve else 64
+                        with patch.object(overrides_module.logger, "warning") as warn:
+                            self.assertEqual(
+                                overrides_module._backend_snapped_page_size(view),
+                                expected,
+                            )
+                            warn.assert_not_called()
+                            self.assertEqual(
+                                overrides_module._mla_backend_page_constraints(view),
+                                {}
+                                if expected == page_size
+                                else {"page_size": expected},
+                            )
+                            self.assertEqual(warn.call_count, 0 if preserve else 1)
+
     def test_mamba_radix_cache_resolution_sail_paths(self):
         """FlashMLA's page-64 snap is platform-independent; the FlashKDA
         extra-buffer allowance is SAIL-only."""
