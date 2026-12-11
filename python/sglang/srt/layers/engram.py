@@ -84,6 +84,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_memory,
     get_model,
     get_parallel,
     get_serving,
@@ -1415,6 +1416,7 @@ class EngramEmbedding(nn.Module):
         self.mxfp4 = mxfp4
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
+        self.storage = None
         self.host_table: Optional[_HostTable] = None
         self.npu_host_table = None
         self._offload_backend: Optional[EngramTableBackend] = None
@@ -1461,11 +1463,38 @@ class EngramEmbedding(nn.Module):
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
         self.rows = row_end - self.row_start
+        if get_memory().enable_hi_engram:
+            if storage is not None:
+                raise ValueError(
+                    "HiCache Engram does not support INT8 checkpoint tables"
+                )
+            from sglang.srt.mem_cache.engram.table import HiCacheEngramTable
+
+            self.storage = HiCacheEngramTable(
+                table_id=f"layer{layer_id}/rows",
+                layout=f"deepseek-engram-v2/{'mxfp4' if mxfp4 else 'fp8'}/dim{dim}",
+                num_rows=num_embeddings,
+                columns={
+                    "weight": (self.row_bytes, _table_dtype(mxfp4)),
+                    "scale": (dim // FP8_BLOCK_SIZE, torch.float8_e8m0fnu),
+                },
+                owned_range=(self.row_start, row_end),
+            )
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
-        if config.replication == EngramReplication.GROUP_SHARDS:
+        if self.storage is not None:
+            # Keep loader parameters without allocating full tables.
+            self.weight = nn.Parameter(
+                torch.empty(0, self.row_bytes, dtype=_table_dtype(mxfp4)),
+                requires_grad=False,
+            )
+            self.scale = nn.Parameter(
+                torch.empty(0, dim // FP8_BLOCK_SIZE, dtype=torch.float8_e8m0fnu),
+                requires_grad=False,
+            )
+        elif config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
                 dim,
@@ -1599,6 +1628,10 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        if self.storage is not None:
+            component = "weight" if param is self.weight else "scale"
+            self.storage.load_checkpoint_component(component, loaded_weight)
+            return
         if self.weight.dtype == torch.int8:
             if param is self.scale:
                 if loaded_weight.dtype not in (torch.float8_e8m0fnu, torch.uint8):
@@ -1635,6 +1668,8 @@ class EngramEmbedding(nn.Module):
         if self._offload_backend is not None:
             self._offload_backend.finish_load(label)
             return
+        if self.storage is not None:
+            self.storage.initialize()
         if self.peer is not None:
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
@@ -1746,6 +1781,8 @@ class EngramEmbedding(nn.Module):
             return self.new_rows(indices).zero_()
         if self.npu_host_table is not None:
             return self.npu_host_table.lookup(indices, self.row_start)
+        if self.storage is not None:
+            return self._remote_rows(indices)
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
@@ -1786,6 +1823,43 @@ class EngramEmbedding(nn.Module):
 
     def _sorts_host_reads(self, indices: torch.Tensor) -> bool:
         return self._sort_host_reads and indices.numel() >= _MIN_SORTED_HOST_READS
+
+    def _remote_rows(
+        self, indices: torch.Tensor, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        # Each rank contributes its owned rows to the same collective as native lookup.
+        if out is None:
+            out = self.new_rows(indices)
+        if not indices.numel():
+            return out
+        self.storage.lookup_into(indices, out, convert_rows=self._dequantize_rows)
+        return out
+
+    def _dequantize_rows(self, packed: torch.Tensor, dest: torch.Tensor) -> None:
+        weight = packed[..., : self.row_bytes].contiguous()
+        scale = packed[..., self.row_bytes :].contiguous()
+        if _cuda_kernels(packed):
+            engram_gather(
+                weight.data_ptr(),
+                scale.data_ptr(),
+                torch.arange(dest.numel() // self.dim, device=dest.device),
+                dest.view(-1, self.dim),
+                self.dim,
+                FP8_BLOCK_SIZE,
+                row_hi=dest.numel() // self.dim,
+                mxfp4=self.mxfp4,
+            )
+        else:
+            weight = (
+                unpack_mxfp4_rows(weight)
+                if self.mxfp4
+                else weight.view(self.weight.dtype)
+            )
+            values = (
+                weight.float().unflatten(-1, (-1, FP8_BLOCK_SIZE))
+                * _e8m0_to_float(scale).unsqueeze(-1)
+            ).flatten(-2)
+            dest.copy_(values)
 
     def _dp_sharded_lookup(
         self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]

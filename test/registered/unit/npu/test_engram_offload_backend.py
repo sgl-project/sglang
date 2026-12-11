@@ -183,6 +183,13 @@ class _OffloadHarness:
     def __enter__(self):
         self._stack = contextlib.ExitStack()
         stack = self._stack
+        stack.enter_context(
+            patch.object(
+                engram_mod,
+                "get_memory",
+                return_value=SimpleNamespace(enable_hi_engram=False),
+            )
+        )
         stack.enter_context(patch.object(engram_offload.atexit, "register"))
         stack.enter_context(
             patch.object(

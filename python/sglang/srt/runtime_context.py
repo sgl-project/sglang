@@ -698,6 +698,8 @@ class Resources(_FlagGroupBase):
     # from, as its target runner decided: a root, or False for the per-rank JSON
     # cache (owning accessor in model_executor.runner.flashinfer_autotune).
     flashinfer_autotune_root: Any = None
+    # Owned by sglang.srt.mem_cache.engram.
+    engram_store: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
