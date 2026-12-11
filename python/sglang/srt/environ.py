@@ -1603,6 +1603,9 @@ class Envs:
     # Opt-in SM103 FlashInfer CUDA KDA ReplaySSM exact fold kernel (default off).
     SGLANG_OPT_KDA_FOLD_SM103 = EnvBool(False)
     SGLANG_OPT_KDA_FOLD_SM103_VARIANT = EnvInt(4)
+    # Opt-in bit-exact post-attention row pruning in NextN draft_extend before
+    # the token-independent FFN/MoE block (preserves BF16 draft precision).
+    SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")
