@@ -1927,7 +1927,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 # warm-up/capture rows get dummy keys; the full backend's
                 # captured extend rounds to nearest; other backends get none
                 # (an SR store there raises instead of baking in dummy keys).
-                rids_int=(
+                mamba_sr_keys=(
                     torch.zeros((bs,), dtype=torch.int64)
                     if self._sr_dummy_capture_keys
                     else None
@@ -2390,9 +2390,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             lora_ids=forward_batch.lora_ids,
             rids=forward_batch.rids,
             sampling_info=forward_batch.sampling_info,
-            # Per-row request keys (GDN state stochastic rounding, KV canary): the
-            # breakable backend runs linear attention eagerly against this view.
-            rids_int=forward_batch.rids_int,
+            # Per-row GDN stochastic-rounding keys: the breakable backend runs
+            # linear attention eagerly against this view.
+            mamba_sr_keys=forward_batch.mamba_sr_keys,
             mm_inputs=forward_batch.mm_inputs,
             # Multimodal preparation consumes mm_inputs but retains embeddings for
             # later MTP draft extend, so copy that side channel into the replay view.

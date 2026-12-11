@@ -798,18 +798,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _sr_kwargs(self, forward_batch: ForwardBatch, layer) -> Optional[dict]:
         if self._sr_kwargs_base is None:
             return None
-        if forward_batch.rids_int is None:
+        if forward_batch.mamba_sr_keys is None:
             # No silent round-to-nearest fallback: every forward path that stores
             # GDN state with stochastic rounding on must carry the request keys.
             raise RuntimeError(
                 "--enable-mamba-cache-stochastic-rounding: the GDN state store of "
                 f"layer {layer.layer_id} ({forward_batch.forward_mode.name}, "
                 f"batch size {forward_batch.batch_size}) has no per-request keys "
-                "(forward_batch.rids_int is None); this forward path must set them."
+                "(forward_batch.mamba_sr_keys is None); this forward path must set "
+                "them."
             )
         return dict(
             self._sr_kwargs_base,
-            sr_key=forward_batch.rids_int,
+            sr_key=forward_batch.mamba_sr_keys,
             positions=forward_batch.positions,
             layer_id=layer.layer_id,
             hv_offset=self._sr_tp_rank * layer.num_v_heads,

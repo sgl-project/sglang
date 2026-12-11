@@ -1216,6 +1216,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if buffers.bootstrap_room_ids_int is not None
             else None
         )
+        mamba_sr_keys = (
+            buffers.mamba_sr_keys[:bs] if buffers.mamba_sr_keys is not None else None
+        )
 
         # Localize the count when this bucket is attn-TP sharded (SP on).
         attn_tp_sharded = self.model_runner.attn_tp_sequence_sharded(num_tokens)
@@ -1326,6 +1329,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             lora_ids=lora_ids,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            mamba_sr_keys=mamba_sr_keys,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 

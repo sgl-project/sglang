@@ -808,6 +808,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For dumper: int-hashed request / bootstrap-room IDs (derived from rids)
     rids_int: Optional[torch.Tensor] = None
     bootstrap_room_ids_int: Optional[torch.Tensor] = None
+    # Per-row int64 request keys for the GDN state's stochastic rounding
+    # (sr_request_key_str); kept apart from rids_int so a seeded request keeps
+    # its key when the KV-canary token oracle is also on.
+    mamba_sr_keys: Optional[torch.Tensor] = None
 
     # kv-canary token-id validator snapshot
     req_all_ids_flat: Optional[torch.Tensor] = None
@@ -1191,9 +1195,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             batch.sampling_info.bootstrap_room_ids_int = bootstrap_room_ids
             ret.rids_int = hashed
             ret.bootstrap_room_ids_int = bootstrap_room_ids
-        elif get_exec().mamba.enable_mamba_cache_stochastic_rounding:
+        if get_exec().mamba.enable_mamba_cache_stochastic_rounding:
             # Per-row request key for the GDN state's stochastic rounding.
-            ret.rids_int = _sr_keys_to_tensor(batch.reqs, device)
+            ret.mamba_sr_keys = _sr_keys_to_tensor(batch.reqs, device)
 
         if envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get():
             ret.req_all_ids_flat, ret.req_all_ids_lens = compute_req_all_ids_info(
@@ -2237,6 +2241,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
             if self.sampling_info is not None:
                 self.sampling_info.bootstrap_room_ids_int = self.bootstrap_room_ids_int
+        if self.mamba_sr_keys is not None:
+            self.mamba_sr_keys = self._pad_tensor_to_size(self.mamba_sr_keys, bs)
 
         if self.spec_info is not None and self.spec_info.is_draft_input():
             spec_info = self.spec_info

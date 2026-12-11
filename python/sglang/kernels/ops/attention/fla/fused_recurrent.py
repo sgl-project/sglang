@@ -337,7 +337,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     """Packed T=1 GDN decode. With ``sr_key`` and ``positions`` given and a bf16/fp16
     state pool, the state store uses stochastic rounding (Philox, position-keyed; see
     ``sr_store.py``). ``sr_key`` holds one request key per row (int32 or int64; the
-    low 32 bits are used), e.g. ``forward_batch.rids_int``. ``sr_debug``
+    low 32 bits are used), e.g. ``forward_batch.mamba_sr_keys``. ``sr_debug``
     and ``sr_debug_mode`` ("rand_from_ptr" or "dump_x") are test-only."""
     if mixed_qkv.ndim != 2:
         raise ValueError(

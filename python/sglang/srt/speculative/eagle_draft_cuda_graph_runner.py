@@ -69,6 +69,7 @@ class EagleDraftInputBuffers(ForwardInputBuffers):
     mrope_positions: torch.Tensor
     rids_int: Optional[torch.Tensor]
     bootstrap_room_ids_int: Optional[torch.Tensor]
+    mamba_sr_keys: Optional[torch.Tensor]
     seq_lens: torch.Tensor
     seq_lens_cpu: torch.Tensor
     extend_seq_lens: torch.Tensor
@@ -200,12 +201,16 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             rids_int = (
                 torch.zeros((self.max_bs,), dtype=torch.int64)
                 if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get()
-                or get_exec().mamba.enable_mamba_cache_stochastic_rounding
                 else None
             )
             bootstrap_room_ids_int = (
                 torch.full((self.max_bs,), -1, dtype=torch.int64)
                 if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get()
+                else None
+            )
+            mamba_sr_keys = (
+                torch.zeros((self.max_bs,), dtype=torch.int64)
+                if get_exec().mamba.enable_mamba_cache_stochastic_rounding
                 else None
             )
             seq_lens = torch.full(
@@ -297,6 +302,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             mrope_positions=mrope_positions,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            mamba_sr_keys=mamba_sr_keys,
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             extend_seq_lens=extend_seq_lens,
@@ -475,6 +481,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             if buffers.bootstrap_room_ids_int is not None
             else None
         )
+        mamba_sr_keys = (
+            buffers.mamba_sr_keys[:num_seqs]
+            if buffers.mamba_sr_keys is not None
+            else None
+        )
         hidden_states = (
             buffers.hidden_states[:num_seqs]
             if buffers.hidden_states is not None
@@ -560,6 +571,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             sampling_info=sampling_info,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            mamba_sr_keys=mamba_sr_keys,
             capture_hidden_mode=(
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
@@ -683,6 +695,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 buffers.rids_int.zero_()
             if buffers.bootstrap_room_ids_int is not None:
                 buffers.bootstrap_room_ids_int.fill_(-1)
+            if buffers.mamba_sr_keys is not None:
+                buffers.mamba_sr_keys.zero_()
             # draft_extend may have written this round's rows in place; clear only
             # the padding rows of such a buffer.
             spec_info = forward_batch.spec_info
@@ -754,6 +768,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+        if (
+            buffers.mamba_sr_keys is not None
+            and forward_batch.mamba_sr_keys is not None
+        ):
+            copy_dsts.append(buffers.mamba_sr_keys[:raw_bs])
+            copy_srcs.append(forward_batch.mamba_sr_keys)
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -812,6 +832,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch.bootstrap_room_ids_int = buffers.bootstrap_room_ids_int[
                     :bs
                 ]
+            if (
+                buffers.mamba_sr_keys is not None
+                and forward_batch.mamba_sr_keys is not None
+            ):
+                forward_batch.mamba_sr_keys = buffers.mamba_sr_keys[:bs]
 
         if forward_batch.seq_lens_cpu is not None:
             if bs != raw_bs:
@@ -854,6 +879,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch.bootstrap_room_ids_int = buffers.bootstrap_room_ids_int[
                     :raw_bs
                 ]
+            if (
+                buffers.mamba_sr_keys is not None
+                and forward_batch.mamba_sr_keys is not None
+            ):
+                forward_batch.mamba_sr_keys = buffers.mamba_sr_keys[:raw_bs]
             if forward_batch.seq_lens_cpu is not None:
                 forward_batch.seq_lens_cpu = buffers.seq_lens_cpu[:raw_bs]
             forward_batch.seq_lens_sum = raw_seq_lens_sum

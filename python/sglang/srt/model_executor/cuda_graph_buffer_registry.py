@@ -885,10 +885,11 @@ def build_decode_registry(
                     bind=_backing,
                 )
 
-        # KV-canary id buffers (off by default): plain bs-axis FB copies,
-        # adopt-only when the source carries them. Head [:raw_bs] is copied;
-        # the tail keeps its init (rids_int 0, bootstrap_room_ids_int -1).
-        for _cname in ("rids_int", "bootstrap_room_ids_int"):
+        # KV-canary id buffers and GDN stochastic-rounding keys (off by
+        # default): plain bs-axis FB copies, adopt-only when the source carries
+        # them. Head [:raw_bs] is copied; the tail keeps its init (rids_int 0,
+        # bootstrap_room_ids_int -1, mamba_sr_keys 0).
+        for _cname in ("rids_int", "bootstrap_room_ids_int", "mamba_sr_keys"):
             canary = getattr(source, _cname, None)
             if canary is not None:
                 reg.register_slot(
