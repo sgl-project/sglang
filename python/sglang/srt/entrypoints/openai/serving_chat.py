@@ -171,6 +171,9 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+_QWEN4_THINK_START_TOKEN = "<think>"
+_QWEN4_THINK_END_TOKEN = "</think>"
+_UNSET: Any = object()
 
 
 class _ClosingStreamingResponse(StreamingResponse):
@@ -501,6 +504,14 @@ def _normalize_qwen4_request(
     request.chat_template_kwargs = kwargs
     request.reasoning_effort = None
     request._enable_thinking_from_effort = False
+
+
+def _is_qwen4_effort_off(effort: Any) -> bool:
+    return (isinstance(effort, str) and effort.lower() in ("off", "none")) or (
+        isinstance(effort, (int, float))
+        and not isinstance(effort, bool)
+        and effort == 0
+    )
 
 
 class _InlineThinkSplitter:
@@ -1055,6 +1066,10 @@ class OpenAIServingChat(OpenAIServingBase):
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
+        finish_reason: dict[str, Any] | None = _UNSET,
+        stop_token_ids: list[int] | None = _UNSET,
+        tool_call_parsing_active: bool | None = None,
+        inline_think_splitters: (dict[int, _InlineThinkSplitter | None] | None) = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
         encoding_output = self._encoding_output()
@@ -1094,6 +1109,7 @@ class OpenAIServingChat(OpenAIServingBase):
         remaining_logprobs = choice_logprobs
 
         finishing = finish_reason_type is not None and finish_reason_type != "abort"
+        in_inline_reasoning = False
         # Handle reasoning content
         if self.reasoning_parser and request.separate_reasoning:
             reasoning_text, delta = self._process_reasoning_stream(
@@ -1144,49 +1160,57 @@ class OpenAIServingChat(OpenAIServingBase):
                     index=index,
                     reasoning_content="",
                 )
-        elif self.reasoning_parser == "qwen4" and not request.separate_reasoning:
-            splitter = reasoning_parser_dict.get(index)
-            if splitter is None:
-                splitter = _InlineThinkSplitter(
-                    self._reasoning_detector.think_end_token,
-                    in_reasoning=self._starts_in_inline_reasoning(request),
+        elif inline_think_splitters is not None:
+            splitter = inline_think_splitters.get(index, _UNSET)
+            if splitter is _UNSET:
+                splitter = _InlineThinkSplitter(self._inline_think_end_token(), True)
+                inline_think_splitters[index] = splitter
+            if splitter is not None:
+                # Drain any held </think> prefix on graceful abort too.
+                inline_content, delta = splitter.feed(
+                    delta, finishing=finish_reason_type is not None
                 )
-                reasoning_parser_dict[index] = splitter
-            inline_content, delta = splitter.feed(delta, finishing=finishing)
-            if inline_content:
-                usage = None
-                if continuous_usage_stats:
-                    usage = UsageProcessor.calculate_token_usage(
-                        prompt_tokens=prompt_tokens.get(index, 0),
-                        reasoning_tokens=reasoning_tokens.get(index, 0),
-                        completion_tokens=completion_tokens.get(index, 0),
-                        cached_tokens=self._continuous_usage_cached_details(content),
-                    ).model_dump()
+                in_inline_reasoning = splitter.in_reasoning
+                if not in_inline_reasoning:
+                    inline_think_splitters[index] = None
+                if inline_content:
+                    usage = None
+                    if continuous_usage_stats:
+                        usage = UsageProcessor.calculate_token_usage(
+                            prompt_tokens=prompt_tokens.get(index, 0),
+                            reasoning_tokens=reasoning_tokens.get(index, 0),
+                            completion_tokens=completion_tokens.get(index, 0),
+                            cached_tokens=self._continuous_usage_cached_details(
+                                content
+                            ),
+                        ).model_dump()
 
-                yield build_sse_content(
-                    omit_null_reasoning=wire.omit_null_delta,
-                    chunk_id=wire.response_id(content["meta_info"]["id"]),
-                    created=created,
-                    model=request.model,
-                    index=index,
-                    content=inline_content,
-                    logprobs=remaining_logprobs,
-                    usage=usage,
-                    internal_content=wire.internal_content(
-                        index, inline_content, kind="content"
-                    ),
-                )
-                remaining_logprobs = None
+                    yield build_sse_content(
+                        omit_null_reasoning=wire.omit_null_delta,
+                        chunk_id=wire.response_id(content["meta_info"]["id"]),
+                        created=created,
+                        model=request.model,
+                        index=index,
+                        content=inline_content,
+                        logprobs=remaining_logprobs,
+                        usage=usage,
+                        internal_content=wire.internal_content(
+                            index, inline_content, kind="content"
+                        ),
+                    )
+                    remaining_logprobs = None
 
         # Handle tool calls
-        parser_state = reasoning_parser_dict.get(index)
-        in_inline_reasoning = (
-            isinstance(parser_state, _InlineThinkSplitter) and parser_state.in_reasoning
-        )
+        if tool_call_parsing_active is None:
+            tool_call_parsing_active = self._tool_call_parsing_active(request)
         if (
-            self._tool_call_parsing_active(request)
+            tool_call_parsing_active
             and not in_inline_reasoning
-            and not self._answer_started(parser_state)
+            and not (
+                self.reasoning_parser
+                and request.separate_reasoning
+                and self._answer_started(reasoning_parser_dict.get(index))
+            )
         ):
             async for chunk in self._process_tool_call_stream(
                 index,
@@ -1199,6 +1223,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 continuous_usage_stats=continuous_usage_stats,
                 flush=finishing,
                 wire=wire,
+                finish_reason=finish_reason,
+                stop_token_ids=stop_token_ids,
             ):
                 if chunk:
                     yield chunk
@@ -1285,36 +1311,148 @@ class OpenAIServingChat(OpenAIServingBase):
         return request.tool_choice != "none"
 
     @staticmethod
-    def _answer_started(
-        reasoning_parser: ReasoningParser | _InlineThinkSplitter | None,
-    ) -> bool:
+    def _answer_started(reasoning_parser: ReasoningParser | None) -> bool:
         """Whether the output opened the answer that the template's grammar
         admits instead of calls, after which no text is a call."""
         return (
             reasoning_parser is not None
-            and not isinstance(reasoning_parser, _InlineThinkSplitter)
             and isinstance(reasoning_parser.detector, ResponseTemplateReasoningDetector)
             and reasoning_parser.detector.answer_started
         )
 
-    def _starts_in_inline_reasoning(self, request: ChatCompletionRequest) -> bool:
-        """Whether a separate_reasoning=False Qwen4 request opens inside <think>."""
+    def _inline_think_end_token(self) -> str:
+        if self._reasoning_detector is not None:
+            return self._reasoning_detector.think_end_token
+        return _QWEN4_THINK_END_TOKEN
+
+    def _qwen4_inline_thinking_enabled(self, request: ChatCompletionRequest) -> bool:
+        ctk = request.chat_template_kwargs or {}
+        enable = ctk.get("enable_thinking")
+        if enable is not None:
+            return bool(enable)
+        effort = ctk.get("reasoning_effort")
+        if effort is not None:
+            return not _is_qwen4_effort_off(effort)
+        if request.reasoning_effort is not None:
+            return not _is_qwen4_effort_off(request.reasoning_effort)
+        default_enable = self.default_chat_template_kwargs.get("enable_thinking")
+        if default_enable is not None:
+            return bool(default_enable)
+        default_effort = self.default_chat_template_kwargs.get("reasoning_effort")
+        if default_effort is not None:
+            return not _is_qwen4_effort_off(default_effort)
+        return True
+
+    def _input_ids_open_inline_reasoning(
+        self,
+        input_ids: list[int],
+        start_token: str,
+        end_token: str,
+    ) -> bool:
+        """Infer from precomputed prompt token IDs whether generation opens inside <think>."""
+        if not input_ids:
+            return False
+        tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
+        if tokenizer is None:
+            return False
+
+        convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        turn_start = 0
+        if callable(convert):
+            start_id = convert(start_token)
+            end_id = convert(end_token)
+            has_think_ids = (
+                type(start_id) is int
+                and type(end_id) is int
+                and start_id >= 0
+                and end_id >= 0
+                and start_id != end_id
+                and start_id != unk_id
+                and end_id != unk_id
+            )
+            turn_boundary_ids = set()
+            for boundary_tok in ("<|im_start|>", "<|im_end|>"):
+                tid = convert(boundary_tok)
+                if type(tid) is int and tid >= 0 and tid != unk_id:
+                    turn_boundary_ids.add(tid)
+            if turn_boundary_ids:
+                for pos in range(len(input_ids) - 1, -1, -1):
+                    if input_ids[pos] in turn_boundary_ids:
+                        turn_start = pos + 1
+                        break
+            if has_think_ids:
+                found_start = False
+                for tid in input_ids[turn_start:]:
+                    if not found_start:
+                        if tid == start_id:
+                            found_start = True
+                    elif tid == end_id:
+                        return False
+                return found_start
+
+        decode = getattr(tokenizer, "decode", None)
+        if not callable(decode):
+            return False
+        ids_to_decode = input_ids[turn_start:]
+        try:
+            decoded = decode(ids_to_decode, skip_special_tokens=False)
+        except TypeError:
+            decoded = decode(ids_to_decode)
+        if not isinstance(decoded, str):
+            return False
+        im_start = decoded.rfind("<|im_start|>")
+        tail = decoded[im_start:] if im_start != -1 else decoded
+        first_start = tail.find(start_token)
+        if first_start == -1:
+            return False
+        return end_token not in tail[first_start + len(start_token) :]
+
+    def _starts_in_inline_reasoning(
+        self,
+        request: ChatCompletionRequest,
+        *,
+        tool_call_parsing: bool | None = None,
+    ) -> bool:
+        """Whether a Qwen4 request without separate reasoning opens inside <think>."""
         if (
-            self.reasoning_parser != "qwen4"
-            or self._reasoning_detector is None
-            or request.separate_reasoning
-            or not self._tool_call_parsing_active(request)
+            not self.uses_qwen4_thinking_kwargs
+            or (self.reasoning_parser and request.separate_reasoning)
+            or not (
+                self._tool_call_parsing_active(request)
+                if tool_call_parsing is None
+                else tool_call_parsing
+            )
         ):
             return False
-        force_reasoning = (
-            self.template_manager.force_reasoning
-            or self._get_reasoning_from_request(request)
-        )
+        end_token = self._inline_think_end_token()
+        if request.input_ids is not None:
+            start_token = (
+                self._reasoning_detector.think_start_token
+                if self._reasoning_detector is not None
+                else _QWEN4_THINK_START_TOKEN
+            )
+            return self._input_ids_open_inline_reasoning(
+                request.input_ids, start_token, end_token
+            )
+        if self.reasoning_parser:
+            force_reasoning = (
+                self.template_manager.force_reasoning
+                or self._get_reasoning_from_request(request)
+            )
+        elif self.template_manager.chat_template_name is not None:
+            force_reasoning = self.template_manager.force_reasoning
+        else:
+            force_reasoning = (
+                self.template_manager.force_reasoning
+                or self._qwen4_inline_thinking_enabled(request)
+            )
         if not force_reasoning:
             return False
-        end_token = self._reasoning_detector.think_end_token
         return not (
             request.continue_final_message
+            and request.messages
+            and request.messages[-1].role == "assistant"
             and end_token in request.continuation_prefix()
         )
 
@@ -2964,6 +3102,18 @@ class OpenAIServingChat(OpenAIServingBase):
                 raw_request is not None
                 and raw_request.headers.get("x-sglext-ids-framed") == "1"
             )
+            tool_call_parsing_active = self._tool_call_parsing_active(request)
+            inline_think_splitters: dict[int, _InlineThinkSplitter | None] | None = (
+                {}
+                if (
+                    tool_call_parsing_active
+                    and self._starts_in_inline_reasoning(
+                        request, tool_call_parsing=True
+                    )
+                )
+                else None
+            )
+            stop_token_ids = request.stop_token_ids
 
             async for content in stream:
                 index = content.get("index", 0)
@@ -3130,6 +3280,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_tokens=reasoning_tokens,
                     completion_tokens=completion_tokens,
                     wire=wire,
+                    finish_reason=finish_reason,
+                    stop_token_ids=stop_token_ids,
+                    tool_call_parsing_active=tool_call_parsing_active,
+                    inline_think_splitters=inline_think_splitters,
                 ):
                     yield chunk
 
@@ -3488,9 +3642,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         status_code=500,
                     )
             elif self._starts_in_inline_reasoning(request):
-                head, sep, tail = text.partition(
-                    self._reasoning_detector.think_end_token
-                )
+                head, sep, tail = text.partition(self._inline_think_end_token())
                 if sep:
                     inline_reasoning_prefix = head + sep
                     text = tail
@@ -4227,6 +4379,8 @@ class OpenAIServingChat(OpenAIServingBase):
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
+        finish_reason: dict[str, Any] | None = _UNSET,
+        stop_token_ids: list[int] | None = _UNSET,
     ):
         """Process tool calls in streaming response.
 
@@ -4285,8 +4439,16 @@ class OpenAIServingChat(OpenAIServingBase):
             segments = parser.parse_stream_segments(
                 delta,
                 finished=flush,
-                finish_reason=content["meta_info"].get("finish_reason"),
-                stop_token_ids=request.stop_token_ids,
+                finish_reason=(
+                    content["meta_info"].get("finish_reason")
+                    if finish_reason is _UNSET
+                    else finish_reason
+                ),
+                stop_token_ids=(
+                    request.stop_token_ids
+                    if stop_token_ids is _UNSET
+                    else stop_token_ids
+                ),
             )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)

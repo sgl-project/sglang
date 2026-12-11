@@ -941,7 +941,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             stop=request.stop,
             reasoning_effort=(
                 request.reasoning.effort
-                if request.reasoning and "effort" in request.reasoning.model_fields_set
+                if request.reasoning
+                and (
+                    not self.uses_qwen4_thinking_kwargs
+                    or "effort" in request.reasoning.model_fields_set
+                )
                 else None
             ),
             chat_template_kwargs=chat_template_kwargs,
@@ -3611,8 +3615,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             }
             if self.enable_response_store and request.store:
                 async with self.response_store_lock:
-                    stored = self.response_store.get(failed.id)
-                    if stored is None or stored.status != "cancelled":
+                    if failed.id not in self.response_store:
                         self.response_store[failed.id] = failed
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)

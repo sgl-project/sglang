@@ -6103,9 +6103,12 @@ class TestQwen4Serving(CustomTestCase):
         "<parameter=command>\necho hi\n</param"
     )
 
-    def _tool_request(self, **kwargs):
+    def _tool_request(self, *, messages=None, **kwargs):
         return ChatCompletionRequest(
-            model="x", messages=self.MESSAGES, tools=self.TOOLS, **kwargs
+            model="x",
+            messages=self.MESSAGES if messages is None else messages,
+            tools=self.TOOLS,
+            **kwargs,
         )
 
     def _response(self, chat, request, text, finish_reason):
@@ -6113,7 +6116,11 @@ class TestQwen4Serving(CustomTestCase):
             "text": text,
             "meta_info": {
                 "id": "chatcmpl-test",
-                "finish_reason": finish_reason,
+                "finish_reason": (
+                    dict(finish_reason)
+                    if isinstance(finish_reason, dict)
+                    else finish_reason
+                ),
                 "prompt_tokens": 1,
                 "completion_tokens": 1,
                 "cached_tokens": 0,
@@ -6378,68 +6385,367 @@ class TestQwen4Serving(CustomTestCase):
                 # Split right inside </think> when present to verify boundary holdback.
                 cut = text.find("</think>")
                 pos = cut + 4 if cut != -1 else len(text) // 2
-                events = [
-                    {
-                        "text": text[:pos],
-                        "output_ids": [1],
-                        "index": 0,
-                        "meta_info": {
-                            "id": "chatcmpl-inline",
-                            "prompt_tokens": 1,
-                            "completion_tokens": 1,
-                            "cached_tokens": 0,
-                            "output_token_logprobs_length": 0,
-                            "finish_reason": None,
-                        },
-                    },
-                    {
-                        "text": text,
-                        "output_ids": [1, 2],
-                        "index": 0,
-                        "meta_info": {
-                            "id": "chatcmpl-inline",
-                            "prompt_tokens": 1,
-                            "completion_tokens": 2,
-                            "cached_tokens": 0,
-                            "output_token_logprobs_length": 0,
-                            "finish_reason": stop,
-                        },
-                    },
-                ]
                 frames = self._collect_stream_frames(
                     chat,
                     self._tool_request(stream=True, separate_reasoning=False),
-                    events,
+                    self._two_chunk_events(text, stop, cut=pos),
                 )
                 self.assertFalse(any("error" in frame for frame in frames), frames)
-                streamed_content = "".join(
-                    ch["delta"].get("content") or ""
-                    for frame in frames
-                    for ch in frame["choices"]
-                )
                 streamed_reasoning = "".join(
                     ch["delta"].get("reasoning_content") or ""
                     for frame in frames
                     for ch in frame["choices"]
                 )
-                self.assertEqual(streamed_content, expected_content)
                 self.assertEqual(streamed_reasoning, "")
-                calls_by_idx = {}
-                for frame in frames:
-                    for ch in frame["choices"]:
-                        for tc in ch["delta"].get("tool_calls") or []:
-                            entry = calls_by_idx.setdefault(
-                                tc["index"], {"name": "", "args": ""}
-                            )
-                            if tc["function"].get("name"):
-                                entry["name"] += tc["function"]["name"]
-                            if tc["function"].get("arguments"):
-                                entry["args"] += tc["function"]["arguments"]
-                streamed_calls = [
-                    (v["name"], json.loads(v["args"]))
-                    for _, v in sorted(calls_by_idx.items())
-                ]
+                streamed_content, streamed_calls, streamed_finish = (
+                    self._stream_content_and_calls(
+                        chat,
+                        self._tool_request(stream=True, separate_reasoning=False),
+                        self._two_chunk_events(text, stop, cut=pos),
+                    )
+                )
+                self.assertEqual(streamed_content, expected_content)
                 self.assertEqual(streamed_calls, expected_calls)
+                self.assertEqual(streamed_finish, expected_finish)
+
+    def _stream_content_and_calls(self, chat, request, events):
+        frames = self._collect_stream_frames(chat, request, events)
+        self.assertFalse(any("error" in frame for frame in frames), frames)
+        content = "".join(
+            ch["delta"].get("content") or ""
+            for frame in frames
+            for ch in frame["choices"]
+        )
+        calls_by_idx = {}
+        finish_reason = None
+        for frame in frames:
+            for ch in frame["choices"]:
+                if ch.get("finish_reason") is not None:
+                    finish_reason = ch["finish_reason"]
+                for tc in ch["delta"].get("tool_calls") or []:
+                    entry = calls_by_idx.setdefault(
+                        tc["index"], {"name": "", "args": ""}
+                    )
+                    if tc["function"].get("name"):
+                        entry["name"] += tc["function"]["name"]
+                    if tc["function"].get("arguments"):
+                        entry["args"] += tc["function"]["arguments"]
+        calls = [
+            (v["name"], json.loads(v["args"])) for _, v in sorted(calls_by_idx.items())
+        ]
+        return content, calls, finish_reason
+
+    @staticmethod
+    def _two_chunk_events(text, finish_reason, cut=None):
+        pos = cut if cut is not None else len(text) // 2
+        return [
+            {
+                "text": text[:pos],
+                "output_ids": [1],
+                "index": 0,
+                "meta_info": {
+                    "id": "chatcmpl-inline",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "cached_tokens": 0,
+                    "output_token_logprobs_length": 0,
+                    "finish_reason": None,
+                },
+            },
+            {
+                "text": text,
+                "output_ids": [1, 2],
+                "index": 0,
+                "meta_info": {
+                    "id": "chatcmpl-inline",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 2,
+                    "cached_tokens": 0,
+                    "output_token_logprobs_length": 0,
+                    "finish_reason": finish_reason,
+                },
+            },
+        ]
+
+    def test_tool_call_parser_alone_ignores_tool_call_inside_think(self):
+        """--tool-call-parser qwen4 without --reasoning-parser still shields
+        quoted <tool_call> inside <think> and parses real calls after </think>."""
+        chat = self._chat(Qwen4TokenizerFake(), reasoning_parser=None)
+        stop = {"type": "stop", "matched": None}
+        quoted = (
+            "<think>Consider <tool_call>\n<function=run_shell>\n<parameter=command>\n"
+            "ls</think>Normal answer"
+        )
+        valid_call = (
+            "<tool_call>\n<function=run_shell>\n<parameter=command>\nls\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+
+        for separate_reasoning in (False, True):
+            with self.subTest(separate_reasoning=separate_reasoning):
+                choice = self._response(
+                    chat,
+                    self._tool_request(separate_reasoning=separate_reasoning),
+                    quoted,
+                    stop,
+                ).choices[0]
+                self.assertEqual(choice.finish_reason, "stop")
+                self.assertEqual(choice.message.content, quoted)
+                self.assertIsNone(choice.message.tool_calls)
+
+                cut = quoted.find("</think>") + 4
+                content, calls, finish = self._stream_content_and_calls(
+                    chat,
+                    self._tool_request(
+                        stream=True, separate_reasoning=separate_reasoning
+                    ),
+                    self._two_chunk_events(quoted, stop, cut=cut),
+                )
+                self.assertEqual(content, quoted)
+                self.assertEqual(calls, [])
+                self.assertEqual(finish, "stop")
+
+        # Thinking explicitly disabled: immediate tool call must parse, not be swallowed.
+        choice = self._response(
+            chat,
+            self._tool_request(
+                separate_reasoning=False,
+                chat_template_kwargs={"enable_thinking": False},
+            ),
+            valid_call,
+            stop,
+        ).choices[0]
+        self.assertEqual(choice.finish_reason, "tool_calls")
+        self.assertEqual(
+            [
+                (tc.function.name, json.loads(tc.function.arguments))
+                for tc in choice.message.tool_calls
+            ],
+            [("run_shell", {"command": "ls"})],
+        )
+
+    def test_precomputed_input_ids_determine_inline_reasoning_state(self):
+        """Precomputed input_ids ending in <think></think> must not hide a tool call,
+        while input_ids ending in open <think> still shield quoted tool calls."""
+        stop = {"type": "stop", "matched": None}
+        valid_call = (
+            "<tool_call>\n<function=run_shell>\n<parameter=command>\nls\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        quoted = (
+            "Consider <tool_call>\n<function=run_shell>\n<parameter=command>\n"
+            "ls</think>Normal answer"
+        )
+
+        class Qwen4TokenizerWithConvert(Qwen4TokenizerFake):
+            unk_token_id = -1
+
+            def convert_tokens_to_ids(self, token):
+                if token in _QWEN4_CONTROL_TOKENS:
+                    return _qwen4_control_id(token)
+                return None
+
+        for tok_cls in (Qwen4TokenizerFake, Qwen4TokenizerWithConvert):
+            with self.subTest(tokenizer=tok_cls.__name__):
+                tok = tok_cls()
+                chat = self._chat(tok)
+                closed_ids = tok.apply_chat_template(
+                    self.MESSAGES,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    enable_thinking=False,
+                )
+                open_ids = tok.apply_chat_template(
+                    self.MESSAGES,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    enable_thinking=True,
+                )
+
+                # Closed <think></think>: immediate real call parses in non-stream and stream.
+                choice = self._response(
+                    chat,
+                    self._tool_request(separate_reasoning=False, input_ids=closed_ids),
+                    valid_call,
+                    stop,
+                ).choices[0]
+                self.assertEqual(choice.finish_reason, "tool_calls")
+                self.assertEqual(
+                    [
+                        (tc.function.name, json.loads(tc.function.arguments))
+                        for tc in choice.message.tool_calls
+                    ],
+                    [("run_shell", {"command": "ls"})],
+                )
+                _, calls, finish = self._stream_content_and_calls(
+                    chat,
+                    self._tool_request(
+                        stream=True, separate_reasoning=False, input_ids=closed_ids
+                    ),
+                    self._two_chunk_events(valid_call, stop),
+                )
+                self.assertEqual(calls, [("run_shell", {"command": "ls"})])
+                self.assertEqual(finish, "tool_calls")
+
+                # Open <think>: quoted unclosed tool call before </think> returns 200.
+                choice = self._response(
+                    chat,
+                    self._tool_request(separate_reasoning=False, input_ids=open_ids),
+                    quoted,
+                    stop,
+                ).choices[0]
+                self.assertEqual(choice.finish_reason, "stop")
+                self.assertEqual(choice.message.content, quoted)
+                self.assertIsNone(choice.message.tool_calls)
+
+                content, calls, finish = self._stream_content_and_calls(
+                    chat,
+                    self._tool_request(
+                        stream=True, separate_reasoning=False, input_ids=open_ids
+                    ),
+                    self._two_chunk_events(
+                        quoted, stop, cut=quoted.find("</think>") + 4
+                    ),
+                )
+                self.assertEqual(content, quoted)
+                self.assertEqual(calls, [])
+                self.assertEqual(finish, "stop")
+
+    def test_continue_final_message_with_user_turn_keeps_inline_reasoning_active(self):
+        """continue_final_message only continues assistant turns; a final user message
+        mentioning </think> must not disable inline reasoning protection."""
+        chat = self._chat(Qwen4TokenizerFake())
+        stop = {"type": "stop", "matched": None}
+        quoted_complete = (
+            "<think>Example: <tool_call>\n<function=run_shell>\n<parameter=command>\n"
+            "ls\n</parameter>\n</function>\n</tool_call></think>Done."
+        )
+        valid_call = (
+            "<tool_call>\n<function=run_shell>\n<parameter=command>\nls\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        user_messages = [{"role": "user", "content": "Explain </think> tags"}]
+        assistant_closed = [
+            {"role": "user", "content": "run ls"},
+            {"role": "assistant", "content": "thinking</think>"},
+        ]
+
+        # Final message is user containing </think>: inline protection stays active.
+        choice = self._response(
+            chat,
+            self._tool_request(
+                messages=user_messages,
+                continue_final_message=True,
+                separate_reasoning=False,
+            ),
+            quoted_complete,
+            stop,
+        ).choices[0]
+        self.assertEqual(choice.finish_reason, "stop")
+        self.assertEqual(choice.message.content, quoted_complete)
+        self.assertIsNone(choice.message.tool_calls)
+
+        content, calls, finish = self._stream_content_and_calls(
+            chat,
+            self._tool_request(
+                messages=user_messages,
+                stream=True,
+                continue_final_message=True,
+                separate_reasoning=False,
+            ),
+            self._two_chunk_events(
+                quoted_complete, stop, cut=quoted_complete.find("</think>") + 4
+            ),
+        )
+        self.assertEqual(content, quoted_complete)
+        self.assertEqual(calls, [])
+        self.assertEqual(finish, "stop")
+
+        # Final message is assistant containing </think>: reasoning is already closed.
+        choice = self._response(
+            chat,
+            self._tool_request(
+                messages=assistant_closed,
+                continue_final_message=True,
+                separate_reasoning=False,
+            ),
+            valid_call,
+            stop,
+        ).choices[0]
+        self.assertEqual(choice.finish_reason, "tool_calls")
+        self.assertEqual(
+            [
+                (tc.function.name, json.loads(tc.function.arguments))
+                for tc in choice.message.tool_calls
+            ],
+            [("run_shell", {"command": "ls"})],
+        )
+
+    def test_plain_stream_without_tools_skips_inline_think_splitter(self):
+        """No-tool Qwen4 streams must not allocate or feed _InlineThinkSplitter."""
+        chat = self._chat(Qwen4TokenizerFake())
+        stop = {"type": "stop", "matched": None}
+        request = ChatCompletionRequest.model_validate(
+            {
+                "model": self.tm.served_model_name,
+                "messages": self.MESSAGES,
+                "stream": True,
+                "separate_reasoning": False,
+            }
+        )
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat._InlineThinkSplitter",
+            side_effect=AssertionError("splitter must not be created without tools"),
+        ):
+            content, calls, finish = self._stream_content_and_calls(
+                chat,
+                request,
+                self._two_chunk_events("<think>hi</think>hello", stop),
+            )
+        self.assertEqual(content, "<think>hi</think>hello")
+        self.assertEqual(calls, [])
+        self.assertEqual(finish, "stop")
+
+    def test_graceful_abort_flushes_buffered_inline_think_prefix(self):
+        """A graceful abort must drain any </think> prefix held by _InlineThinkSplitter."""
+        chat = self._chat(Qwen4TokenizerFake())
+        text = "<think>hello </thi"
+        events = [
+            {
+                "text": text,
+                "output_ids": [1],
+                "index": 0,
+                "meta_info": {
+                    "id": "chatcmpl-abort",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "cached_tokens": 0,
+                    "output_token_logprobs_length": 0,
+                    "finish_reason": None,
+                },
+            },
+            {
+                "text": text,
+                "output_ids": [1],
+                "index": 0,
+                "meta_info": {
+                    "id": "chatcmpl-abort",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "cached_tokens": 0,
+                    "output_token_logprobs_length": 0,
+                    "finish_reason": {"type": "abort"},
+                },
+            },
+        ]
+        content, calls, finish = self._stream_content_and_calls(
+            chat,
+            self._tool_request(stream=True, separate_reasoning=False),
+            events,
+        )
+        self.assertEqual(content, text)
+        self.assertEqual(calls, [])
+        self.assertEqual(finish, "abort")
 
     def test_required_tool_choice_takes_the_qwen4_grammar(self):
         chat = self._chat(Qwen4TokenizerFake())

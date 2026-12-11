@@ -1335,6 +1335,29 @@ class Qwen4ThinkingTestCase(CustomTestCase):
             "high",
         )
 
+    def test_reasoning_summary_only_preserves_non_qwen4_default_effort(self):
+        """Non-Qwen4 models keep Pydantic's default effort='medium' when reasoning
+        specifies only summary, so opt-in thinking models stay enabled."""
+        tm = MockTokenizerManager()
+        tm.server_args.reasoning_parser = None
+        template_manager = MockTemplateManager()
+        template_manager.chat_template_name = None
+        non_qwen4 = OpenAIServingResponses(tm, template_manager)
+        self.assertFalse(non_qwen4.uses_qwen4_thinking_kwargs)
+        tm.tokenizer.apply_chat_template.return_value = "rendered"
+
+        summary_only = ResponsesRequest.model_validate(
+            {
+                "model": "x",
+                "input": "hi",
+                "store": False,
+                "reasoning": {"summary": "auto"},
+            }
+        )
+        asyncio.run(non_qwen4._make_request(summary_only, None, tm.tokenizer))
+        rendered = tm.tokenizer.apply_chat_template.call_args.kwargs
+        self.assertTrue(rendered.get("enable_thinking"))
+
     def test_streamed_tool_call_parse_error_persists_failed_response_in_store(self):
         """A streamed response.failed with store=True must be retrievable from response_store."""
         self.serving.enable_response_store = True
@@ -1394,6 +1417,64 @@ class Qwen4ThinkingTestCase(CustomTestCase):
         self.assertIsInstance(stored, ResponsesResponse)
         self.assertEqual(stored.status, "failed")
         self.assertEqual(stored.error["code"], "incomplete_tool_call")
+
+    def test_duplicate_request_id_stream_failure_preserves_live_background_response(
+        self,
+    ):
+        """A streaming retry rejected for duplicate request_id must not overwrite an
+        existing live background response in response_store."""
+        self.serving.enable_response_store = True
+        self.serving.tool_call_parser = "qwen4"
+        self.serving.reasoning_parser = None
+
+        bg_request = ResponsesRequest(
+            model="x", input="first", store=True, background=True
+        )
+        live_response = ResponsesResponse.from_request(
+            bg_request,
+            {},
+            model_name="x",
+            created_time=0,
+            output=[],
+            status="in_progress",
+            usage=None,
+        )
+        self.serving.response_store[bg_request.request_id] = live_response
+
+        retry_request = ResponsesRequest(
+            model="x",
+            input="first",
+            store=True,
+            stream=True,
+            request_id=bg_request.request_id,
+        )
+
+        async def duplicate_id_gen():
+            raise ValueError(f"Duplicate request id {bg_request.request_id}")
+            yield  # pragma: no cover
+
+        async def run():
+            events = [
+                ev
+                async for ev in self.serving._responses_stream_generator_non_harmony(
+                    retry_request,
+                    {},
+                    duplicate_id_gen(),
+                    "x",
+                    self.tokenizer,
+                    RequestResponseMetadata(request_id=retry_request.request_id),
+                    created_time=0,
+                    require_reasoning=False,
+                )
+            ]
+            stored = await self.serving.retrieve_responses(bg_request.request_id)
+            return event_payloads(events), stored
+
+        payloads, stored = asyncio.run(run())
+        self.assertEqual(payloads[-1]["type"], "response.failed")
+        self.assertIs(stored, live_response)
+        self.assertEqual(stored.status, "in_progress")
+        self.assertIsNone(stored.error)
 
     def test_background_tool_call_parse_error_persists_typed_error(self):
         """Background failure must keep the typed error and never clobber cancelled state."""
