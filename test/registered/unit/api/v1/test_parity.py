@@ -89,6 +89,10 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "top-level `null` or `-1` as unset.",
     ),
     "conversation_id": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
+    "decision_layout": (
+        RustServer.REFUSED,
+        "Python uses it to set the attention mask for packed Decision reads.",
+    ),
     "encoder_urls": (
         RustServer.IGNORED_BY_DESIGN,
         "Encoder-dispatch state the tokenizer sets; --language-only is refused "

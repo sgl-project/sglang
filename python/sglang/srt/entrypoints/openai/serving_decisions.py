@@ -162,6 +162,14 @@ class OpenAIServingDecisions(OpenAIServingBase):
             return (
                 "return_prompt_token_ids cannot replay image inputs through /v1/score"
             )
+        # Token IDs alone cannot replay the packed attention mask.
+        if (
+            self.question_encoder is not None
+            and request.return_prompt_token_ids
+            and self.question_encoder.resolve_attention_layout(request.read_kwargs)
+            == "state_sees_no_questions"
+        ):
+            return "return_prompt_token_ids cannot replay shared attention through /v1/score"
         version = request.prompt_format_version
         if version is not None and version != self.prompt_format_version:
             return (
@@ -435,19 +443,29 @@ class OpenAIServingDecisions(OpenAIServingBase):
         raw_request: Request,
         temperature: float = 1.0,
         lora_path: Optional[str] = None,
+        read_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        """Encode every question, then score them all in one call."""
         prompts, label_token_ids, image_data = await _encode_all(adapted_request)
-        result = await self.tokenizer_manager.score_prompts(
-            prompts=prompts,
-            label_token_ids=label_token_ids,
-            apply_softmax=True,
-            request=raw_request,
-            temperature=temperature,
-            return_token_logprobs=True,
-            image_data=image_data if any(image_data) else None,
-            lora_path=lora_path,
-        )
+        if self.question_encoder is None:
+            result = await self.tokenizer_manager.score_prompts(
+                prompts=prompts,
+                label_token_ids=label_token_ids,
+                apply_softmax=True,
+                request=raw_request,
+                temperature=temperature,
+                return_token_logprobs=True,
+                image_data=image_data if any(image_data) else None,
+            )
+        else:
+            result = await self.question_encoder.score(
+                manager=self.tokenizer_manager,
+                prompts=prompts,
+                label_token_ids=label_token_ids,
+                request=raw_request,
+                read_kwargs=read_kwargs,
+                temperature=temperature,
+                lora_path=lora_path,
+            )
         return prompts, label_token_ids, result
 
     async def _handle_non_streaming_request(
@@ -465,6 +483,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
         prompts, label_token_ids, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
+            read_kwargs=request.read_kwargs,
             temperature=request.temperature if self.question_encoder is None else 1.0,
             lora_path=adapter,
         )
