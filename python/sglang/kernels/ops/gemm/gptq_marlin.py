@@ -52,6 +52,7 @@ def gptq_marlin_gemm(
     use_atomic_add: bool = False,
     use_fp32_reduce: bool = False,
     is_zp_float: bool = False,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     device = a.device
 
@@ -113,6 +114,7 @@ def gptq_marlin_gemm(
         use_atomic_add,
         use_fp32_reduce,
         is_zp_float,
+        batch_invariant,
     )
 
     return c
