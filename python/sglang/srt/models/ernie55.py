@@ -40,9 +40,20 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.mhc import mhc_post, mhc_pre
 from sglang.kernels.ops.layernorm.mhc_head import fused_hc_head
 from sglang.kernels.ops.moe.multi_router import multi_router_topk
-from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
+from sglang.srt.configs.ernie55 import (
+    Ernie5_5_MoeConfig,
+    check_mega_moe_situ_betas,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
+    bind_low_latency_mhc,
+    bind_low_latency_moe,
+    build_low_latency_attention,
+    low_latency_moe_enabled,
+    register_linear_hooks,
+)
 from sglang.srt.layers.activation import SituAndMul
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
@@ -93,6 +104,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -109,7 +121,7 @@ from sglang.srt.models.deepseek_v4 import (
     make_hc_head_params,
     make_hc_mixing_params,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import BumpAllocator, is_cuda
 
 
@@ -358,6 +370,7 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        enable_flashindexer: bool = False,
     ):
         super().__init__(
             config=config,
@@ -378,6 +391,7 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             layer_id=layer_id,
             prefix=prefix,
+            enable_flashindexer=enable_flashindexer,
         )
         if not self.use_dsa or self.skip_topk:
             raise ValueError(
@@ -495,8 +509,11 @@ class Ernie5_5Moe(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.alt_stream = alt_stream
         self.layer_id = layer_id
+        self.config = config
+        self._shared_sharded = low_latency_moe_enabled(quant_config)
         self.num_experts = config.n_routed_experts
         latent_size = config.moe_latent_size
         self.latent_size = latent_size
@@ -541,7 +558,7 @@ class Ernie5_5Moe(nn.Module):
             config.moe_intermediate_size * config.n_shared_experts,
             quant_config,
             add_prefix("shared_experts", prefix),
-            parallel_group="replicated",
+            parallel_group=None if self._shared_sharded else "replicated",
             reduce_results=False,
         )
         self.fc1_latent_proj = ReplicatedLinear(
@@ -559,6 +576,13 @@ class Ernie5_5Moe(nn.Module):
             prefix=add_prefix("fc2_latent_proj", prefix),
         )
         self.latent_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
+        self._mega_top_k = config.num_experts_per_tok
+        self._mega_intermediate_size = config.moe_intermediate_size
+        self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        if self._use_mega_moe:
+            # Each checkpoint (target, or a separate MTP draft) carries its own pair.
+            check_mega_moe_situ_betas(config)
+        self._low_latency_moe = bind_low_latency_moe(self)
 
     def _route(self, hidden_states, gating_output, topk, renormalize):
         # gating_output is the raw [T, 2E] gate|gate_1 GEMM output.
@@ -571,19 +595,71 @@ class Ernie5_5Moe(nn.Module):
             num_routers=2,
         )
 
+    def mega_moe_buffer(self):
+        from sglang.srt.layers.moe.mega_moe import (
+            _get_mega_moe_symm_buffer,
+            _mega_moe_mma_type,
+        )
+
+        return _get_mega_moe_symm_buffer(
+            get_parallel().moe_ep_group.device_group,
+            num_experts=self.experts.num_experts,
+            num_max_tokens_per_rank=(
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            ),
+            num_topk=self._mega_top_k,
+            hidden=self.latent_size,
+            intermediate_hidden=self._mega_intermediate_size,
+            mma_type=_mega_moe_mma_type(self.experts),
+            activation="situ",
+        )
+
+    def _run_experts(self, latent: torch.Tensor, topk_output) -> torch.Tensor:
+        if not self._use_mega_moe:
+            return self.experts(latent, topk_output)
+        from sglang.srt.layers.moe.mega_moe import (
+            is_mega_moe_experts_ready,
+            run_mega_routed_experts,
+        )
+
+        if not is_mega_moe_experts_ready(self.experts):
+            raise RuntimeError(
+                "--moe-a2a-backend megamoe needs MXFP4 routed experts on an SM100 "
+                "GPU; load an FP4-expert checkpoint."
+            )
+        # The router weights already carry per_expert_scale: no routed scaling here.
+        return run_mega_routed_experts(
+            self.experts,
+            latent,
+            topk_output.topk_ids,
+            topk_output.topk_weights,
+            hidden_size=self.latent_size,
+            intermediate_size=self._mega_intermediate_size,
+            top_k=self._mega_top_k,
+            num_tokens=latent.shape[0],
+            # The kernel bakes SiTU beta=4.0/linear_beta=25.0, checked at startup.
+            activation="situ",
+            # The buffer allocated at load, so the forward never keys a second one.
+            buf=self.mega_moe_buffer(),
+        )
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
-            if get_moe_a2a_backend().is_none():
+            if self.moe_a2a_backend.is_none():
                 # Every TP rank sees the same (DP-gathered) tokens: all skip together.
                 return hidden_states
             # An all-to-all dispatch still needs this rank, tokens or not.
-            self.experts(
+            self._run_experts(
                 hidden_states.new_empty((0, self.latent_size)),
                 self.topk.empty_topk_output(
                     hidden_states.device, layer_id=self.layer_id
                 ),
             )
             return hidden_states
+        if self._low_latency_moe is not None and self._low_latency_moe.should_run(
+            hidden_states.shape[0]
+        ):
+            return self._low_latency_moe.run(hidden_states)
         shared = None
         in_dispatch = None
         # A breakable graph's eager break inside the routed experts would leave one
@@ -599,7 +675,7 @@ class Ernie5_5Moe(nn.Module):
         elif (
             not get_is_capture_mode()
             and not is_in_breakable_cuda_graph()
-            and get_moe_a2a_backend().is_deepep()
+            and self.moe_a2a_backend.is_deepep()
             and get_is_extend_in_batch()
         ):
             in_dispatch = self._shared_experts_in_dispatch(hidden_states)
@@ -607,20 +683,22 @@ class Ernie5_5Moe(nn.Module):
             hidden_states, linear_bf16_fp32(hidden_states, self.gate_weight)
         )
         latent, _ = self.fc1_latent_proj(hidden_states)
-        routed = self.experts(latent, topk_output)
+        routed = self._run_experts(latent, topk_output)
         # An all-to-all combine already returns the complete sum, so all-reducing
         # it again would multiply by tp_size.
-        if get_parallel().tp_size > 1 and get_moe_a2a_backend().is_none():
+        if get_parallel().tp_size > 1 and self.moe_a2a_backend.is_none():
             routed = tensor_model_parallel_all_reduce(routed)
         routed, _ = self.fc2_latent_proj(self.latent_norm(routed))
         if in_dispatch:
-            return routed + in_dispatch[0]
-        if shared is None:
+            shared = in_dispatch[0]
+        elif shared is None:
             shared = self.shared_experts(hidden_states)
         else:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
             # Allocated on alt_stream, consumed on the main one.
             shared.record_stream(torch.cuda.current_stream())
+        if self._shared_sharded:
+            shared = tensor_model_parallel_all_reduce(shared)
         return routed + shared
 
     def _shared_experts_in_dispatch(self, hidden_states: torch.Tensor) -> list:
@@ -645,11 +723,18 @@ class Ernie5_5DecoderLayer(nn.Module):
         quant_config: Optional[QuantizationConfig],
         prefix: str,
         alt_streams: Optional[list] = None,
+        enable_flashindexer: bool = False,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.self_attn = self._build_self_attn(
-            config, layer_id, quant_config, add_prefix("self_attn", prefix), alt_streams
+            config,
+            layer_id,
+            quant_config,
+            add_prefix("self_attn", prefix),
+            alt_streams,
+            enable_flashindexer=enable_flashindexer,
         )
         # Attention DP with whole heads per rank: replicate the dense MLP, with no
         # DP gather, all-reduce or scatter.
@@ -693,9 +778,21 @@ class Ernie5_5DecoderLayer(nn.Module):
         ) = make_hc_mixing_params(self.hc_mult, config.hidden_size)
 
     @staticmethod
-    def _build_self_attn(config, layer_id, quant_config, prefix, alt_streams):
+    def _build_self_attn(
+        config, layer_id, quant_config, prefix, alt_streams, *, enable_flashindexer
+    ):
+        if megakernel_enabled():
+            return build_low_latency_attention(
+                config, layer_id, quant_config, prefix, alt_streams
+            )
         if layer_id in config.mla_layer_ids:
-            return Ernie5_5MlaAttention(config, layer_id, quant_config, prefix)
+            return Ernie5_5MlaAttention(
+                config,
+                layer_id,
+                quant_config,
+                prefix,
+                enable_flashindexer=enable_flashindexer,
+            )
         return Ernie5_5HcaAttention(config, layer_id, quant_config, prefix, alt_streams)
 
     def _hc_pre(self, residual, fn, scale, base, norm):
@@ -737,13 +834,12 @@ class Ernie5_5DecoderLayer(nn.Module):
             self._dense_replicated
             or get_parallel().attn_dp_size == 1
             or (
-                isinstance(self.mlp, Ernie5_5Moe)
-                and not get_moe_a2a_backend().is_none()
+                isinstance(self.mlp, Ernie5_5Moe) and not self.moe_a2a_backend.is_none()
             )
         )
 
     def _forward_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch):
-        if isinstance(self.mlp, Ernie5_5Moe) and not get_moe_a2a_backend().is_none():
+        if isinstance(self.mlp, Ernie5_5Moe) and not self.moe_a2a_backend.is_none():
             if not _heads_are_split():
                 return self.mlp(x)
             if forward_batch.attn_tp_sequence_sharded:
@@ -863,11 +959,18 @@ class Ernie5_5Model(nn.Module):
             if envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
+        # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
+        enable_flashindexer = get_exec().kernel.enable_flashindexer
         # Out-of-stage slots are PPMissingLayer, so global layer ids stay indices.
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Ernie5_5DecoderLayer(
-                config, idx, quant_config, prefix, self.alt_streams
+                config,
+                idx,
+                quant_config,
+                prefix,
+                self.alt_streams,
+                enable_flashindexer=enable_flashindexer,
             ),
             prefix=add_prefix("layers", prefix),
         )
@@ -875,6 +978,12 @@ class Ernie5_5Model(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.hc_head = Ernie5_5HcHead(config)
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self.mhc_chain = None
+        if megakernel_enabled():
+            register_linear_hooks()
+            self.mhc_chain = bind_low_latency_mhc(
+                self.layers, range(self.start_layer, self.end_layer)
+            )
 
     def forward(
         self,
@@ -907,7 +1016,18 @@ class Ernie5_5Model(nn.Module):
         )
         captures = self.dspark_layers_to_capture or ()
         aux_hidden_states = []
-        for layer_id in range(self.start_layer, self.end_layer):
+        layers = range(self.start_layer, self.end_layer)
+        if self.mhc_chain is not None:
+            hidden_states = self.mhc_chain.forward(
+                positions,
+                hidden_states,
+                forward_batch,
+                zero_allocator,
+                captures,
+                aux_hidden_states,
+            )
+            layers = ()
+        for layer_id in layers:
             hidden_states = self.layers[layer_id](
                 positions, hidden_states, forward_batch, zero_allocator
             )
@@ -975,6 +1095,18 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         self.logits_processor = Ernie5_5LogitsProcessor(config)
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.hybrid_mla_q_lora_rank, is_dsa=True)
+        # The FlashIndexer gate tensors sit in a checkpoint subfolder, outside the
+        # main weight index.
+        self.secondary_weights = []
+        if get_exec().kernel.enable_flashindexer:
+            self.secondary_weights.append(
+                DefaultModelLoader.Source(
+                    model_or_path=get_model().model_path,
+                    revision=get_model().revision,
+                    allow_patterns_overrides=["flashindexer/*.safetensors"],
+                    safetensors_index_file=None,
+                )
+            )
 
     @torch.no_grad()
     def forward(

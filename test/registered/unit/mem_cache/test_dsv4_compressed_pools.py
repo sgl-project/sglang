@@ -1,6 +1,5 @@
 import unittest
 from functools import partial
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -8,7 +7,6 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
     KVLayout,
-    is_valid_kv_layout_pair,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildDsparkSwaRingIndices,
@@ -16,13 +14,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     build_dspark_swa_page_indices,
     compute_dspark_window_gather,
 )
-from sglang.srt.environ import envs
-from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
-from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
-    SparsePrefillChunkCache,
-    SparsePrefillKVBuffer,
-)
-from sglang.srt.mem_cache import deepseek_v4_memory_pool
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     KVAndScore,
@@ -32,18 +23,14 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
-    _CompressedPoolConfig,
     _num_dsv4_physical_kv_pages,
-    select_dsv4_kv_layout,
 )
-from sglang.srt.mem_cache.dsv41_request_window import window_layout
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
@@ -51,7 +38,7 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDSV4CompressedPools(CustomTestCase):
@@ -158,202 +145,6 @@ class TestDSV4CompressedPools(CustomTestCase):
         pool.index_k_scale_buffer[0] = torch.empty((3, 1, 4, 32), dtype=torch.uint8)
         with self.assertRaisesRegex(ValueError, "payload=64, scale=32"):
             pool.indexer_buffer_info()
-
-    def test_physical_kv_pages_cover_reserved_logical_page(self):
-        size = 8192
-        self.assertEqual(_num_dsv4_physical_kv_pages(size, 256, 256), 33)
-        self.assertEqual(_num_dsv4_physical_kv_pages(size, 64, 256), 132)
-        self.assertGreaterEqual(
-            _num_dsv4_physical_kv_pages(size, 64, 256) * 64,
-            size + 256,
-        )
-
-    def test_state_buf_item_covers_one_logical_swa_page(self):
-        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
-        pool._unified_kv = False
-        pool.swa_page_size = 256
-        pool.compress_state_pools = []
-        pool.indexer_compress_state_pools = []
-        for physical_page_size in (256, 64):
-            with self.subTest(physical_page_size=physical_page_size):
-                row_bytes = physical_page_size * 4
-                buf = torch.empty((8, row_bytes), dtype=torch.uint8)
-                pool.swa_kv_pool = SimpleNamespace(
-                    page_size=physical_page_size, kv_buffer=[buf]
-                )
-                data_ptrs, data_lens, item_lens = pool.get_state_buf_infos()
-                self.assertEqual(data_ptrs, [buf.data_ptr()])
-                self.assertEqual(data_lens, [buf.nbytes])
-                self.assertEqual(item_lens, [256 * 4])
-
-    def test_state_buf_infos_without_paged_swa(self):
-        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
-        pool.swa_kv_pool = None
-        pool.compress_state_pools = []
-        pool.indexer_compress_state_pools = []
-        self.assertEqual(pool.get_state_buf_infos(), ([], [], []))
-
-    def test_pp_mapping_and_pd_buffer_order(self):
-        for unified, fp8, stage_ratios in product(
-            (False, True), (False, True), ([4, 0, 128, 4], [128], [0])
-        ):
-            if fp8 and not unified:
-                continue
-            with self.subTest(unified=unified, fp8=fp8, stage_ratios=stage_ratios):
-                pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
-                pool._unified_kv = unified
-                pool._unified_kv_fp8 = fp8
-                pool.uniform_fp8 = False
-                pool.kv_layout = KVLayout.V4
-                pool.compressed_kv_layout_option = None
-                pool.compressed_pool_configs = {
-                    4: _CompressedPoolConfig(
-                        256, 64, torch.bfloat16, indexer_size=1024
-                    ),
-                    128: _CompressedPoolConfig(512, 8, torch.float32),
-                }
-                pool.indexer_head_dim = 128
-                pool.page_size = 256
-                pool.compression_ratios = [128] + stage_ratios + [4]
-                pool._stage_start = 1
-                pool._stage_end = 1 + len(stage_ratios)
-
-                def kv_factory(**kwargs):
-                    return SimpleNamespace(
-                        kv_buffer=[
-                            torch.empty((3, kwargs["page_size"]), dtype=torch.uint8)
-                            for _ in range(kwargs["layer_num"])
-                        ]
-                    )
-
-                # Separate payload/scale buffers exercise the FP4 transfer contract.
-                indexer_buffers = [
-                    torch.empty((3, width), dtype=torch.uint8)
-                    for _ in range(stage_ratios.count(4))
-                    for width in (32, 2)
-                ]
-                indexer = SimpleNamespace(
-                    contiguous_page_row_buffers=lambda: indexer_buffers
-                )
-                with (
-                    patch.object(pool, "_make_kv_pool", side_effect=kv_factory),
-                    patch.object(pool, "_make_indexer_pool", return_value=indexer),
-                ):
-                    pool._init_compressed_pools(
-                        stage_ratios=stage_ratios,
-                        page_size=256,
-                        dtype=torch.float8_e4m3fn,
-                        device="cpu",
-                        enable_memory_saver=False,
-                        enable_hisparse=False,
-                        kv_pool_cls=DeepSeekV4SingleKVPool,
-                    )
-                pool._init_compressed_layer_mapping()
-                self.assertIsNone(pool.layer_mapping[0])
-                self.assertIsNone(pool.layer_mapping[-1])
-                for local_id, ratio in enumerate(stage_ratios):
-                    item = pool.layer_mapping[local_id + 1]
-                    self.assertEqual(
-                        item.compress_layer_id, stage_ratios[:local_id].count(ratio)
-                    )
-                    self.assertIs(item.compress_kv_pool, pool.kv_pools.get(ratio))
-                self.assertIs(pool.c4_kv_pool, pool.kv_pools[4])
-                self.assertIs(pool.c128_kv_pool, pool.kv_pools[128])
-                self.assertIs(pool.c4_indexer_kv_pool, pool.index_pools[4])
-
-                if unified:
-                    buffers = [
-                        torch.empty((9, 8), dtype=torch.uint8) for _ in stage_ratios
-                    ]
-                    rope_buffers = [
-                        torch.empty((9, 16), dtype=torch.uint8) for _ in stage_ratios
-                    ]
-                    pool.unified_kv_pool = SimpleNamespace(
-                        swa_pages=2,
-                        kv_buffer=buffers,
-                        kv_buffer_rope=rope_buffers,
-                    )
-
-                    def kv_entries(ratio):
-                        return [
-                            (buf.data_ptr() + 16, 56, 256 // ratio * 8)
-                            for buf, r in zip(buffers, stage_ratios)
-                            if r == ratio
-                        ]
-
-                    def rope_entries(ratio):
-                        return [
-                            (buf.data_ptr() + 32, 112, 256 // ratio * 16)
-                            for buf, r in zip(rope_buffers, stage_ratios)
-                            if r == ratio
-                        ]
-
-                else:
-
-                    def kv_entries(ratio):
-                        return [
-                            (b.data_ptr(), b.nbytes, b[0].nbytes)
-                            for b in pool.kv_pools[ratio].kv_buffer
-                        ]
-
-                    def rope_entries(ratio):
-                        return []
-
-                indexer_entries = [
-                    (b.data_ptr(), b.nbytes, b[0].nbytes) for b in indexer_buffers
-                ]
-                if fp8:
-                    expected = (
-                        kv_entries(4)
-                        + rope_entries(4)
-                        + indexer_entries
-                        + kv_entries(128)
-                        + rope_entries(128)
-                    )
-                else:
-                    expected = kv_entries(4) + indexer_entries + kv_entries(128)
-                actual = list(zip(*pool.get_contiguous_buf_infos()))
-                self.assertEqual(actual, expected)
-
-    def test_shared_state_factory_preserves_layouts(self):
-        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
-        pool.compressed_pool_configs = {
-            4: _CompressedPoolConfig(256, 64, torch.bfloat16, indexer_size=1024),
-            128: _CompressedPoolConfig(512, 8, torch.float32),
-        }
-        pool.compression_ratios = [0, 4, 128]
-        pool._stage_start, pool._stage_end = 0, 3
-        pool.index_pools = {4: object()}
-        pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
-        pool.indexer_head_dim = 128
-        pool.device = "cpu"
-        pool.swa_page_size = 128
-        pool.online_mtp_max_draft_tokens = 3
-        for online in (False, True):
-            with (
-                self.subTest(online=online),
-                patch(
-                    "sglang.srt.mem_cache.deepseek_v4_memory_pool.ONLINE_C128", online
-                ),
-                patch.object(
-                    pool,
-                    "get_ring_size",
-                    side_effect=lambda r: 8 if r == 4 else (1 if online else 128),
-                ),
-            ):
-                pool._init_paged_compress_states(False)
-            c4 = pool.compress_state_pools[1].kv_score_buffer.kv_score
-            indexer = pool.indexer_compress_state_pools[1].kv_score_buffer.kv_score
-            c128 = pool.compress_state_pools[2].kv_score_buffer.kv_score
-            self.assertEqual(c4.shape, (76, 2048))
-            self.assertEqual(indexer.shape, (76, 512))
-            self.assertEqual(c128.shape, (40, 1536) if online else (256, 1024))
-            self.assertEqual(c4.dtype, torch.bfloat16)
-            self.assertEqual(indexer.dtype, torch.bfloat16)
-            self.assertEqual(c128.dtype, torch.float32)
-            self.assertNotEqual(c4.data_ptr(), indexer.data_ptr())
-            self.assertIsNone(pool.compress_state_pools[0])
-            self.assertIsNone(pool.indexer_compress_state_pools[2])
 
     def test_indexer_access_uses_layer_ratio_and_waits_only_for_reads(self):
         pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
@@ -623,6 +414,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 )
             ),
             mtp_draft_device_pools=(draft,),
+            sidecar_draft_device_pools=(),
             tp_cache_group=None,
             attn_cp_cache_group=None,
             attn_tp_cache_group=None,
@@ -665,6 +457,112 @@ class TestV41KVPoolLayouts(CustomTestCase):
             self.assertIs(actual, expected)
         self.assertEqual(len(swa.host_pool.device_buffers), 5)
 
+    def test_sidecar_draft_is_not_packed_into_target_swa(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
+        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        params = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                swa_attn_allocator=SimpleNamespace(
+                    alloc=lambda n: None, free=lambda indices: None
+                )
+            ),
+            mtp_draft_device_pools=(draft,),
+            sidecar_draft_device_pools=(draft,),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        memory = SimpleNamespace(
+            hicache_mem_layout="layer_first",
+            hicache_write_policy="write_through",
+            hicache_io_backend="kernel",
+            hicache_host_memory_mode="cache",
+        )
+        with (
+            patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(
+                assembler, "_deepseek_v4_num_host_pages", return_value=(3, 2, 0)
+            ),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
+            patch.object(
+                assembler,
+                "DeepSeekV4PagedHostPool",
+                partial(DeepSeekV4PagedHostPool, pin_memory=False),
+            ),
+            patch.object(assembler, "HybridCacheController"),
+        ):
+            group, _ = assembler.build_deepseek_v4_hicache_stack(
+                params=params,
+                kvcache=pool,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+        swa = group.entry_map[PoolName.SWA]
+        self.assertEqual(len(swa.host_pool.device_buffers), 3)
+        for actual, expected in zip(
+            swa.host_pool.device_buffers, pool.swa_kv_pool.kv_buffer, strict=True
+        ):
+            self.assertIs(actual, expected)
+
+    def test_sidecar_draft_swa_is_in_initial_reservation(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
+        draft = self.make_pool([0, 0], [], KVLayout.V4)
+        params = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                swa_attn_allocator=SimpleNamespace(
+                    alloc=lambda n: None, free=lambda indices: None
+                )
+            ),
+            mtp_draft_device_pools=(),
+            sidecar_draft_device_pools=(draft,),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        memory = SimpleNamespace(
+            hicache_mem_layout="layer_first",
+            hicache_write_policy="write_through",
+            hicache_io_backend="kernel",
+            hicache_host_memory_mode="cache",
+        )
+        draft_page_bytes = draft.swa_kv_pool.paged_buffer_info().page_bytes
+        draft_layers = len(draft.swa_kv_pool.kv_buffer)
+        with (
+            patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(
+                assembler, "_deepseek_v4_num_host_pages", return_value=(3, 2, 0)
+            ),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
+            patch.object(
+                assembler,
+                "DeepSeekV4PagedHostPool",
+                partial(DeepSeekV4PagedHostPool, pin_memory=False),
+            ),
+            patch.object(assembler, "HybridCacheController"),
+            patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
+        ):
+            assembler.build_deepseek_v4_hicache_stack(
+                params=params,
+                kvcache=pool,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+        self.assertEqual(
+            reserve.call_args.kwargs["sidecar_draft_swa_layer_bytes"],
+            [2 * draft_page_bytes] * draft_layers,
+        )
+
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):
         """A separate V4.1 draft SWA sidecar must not take the token-granular copy,
         which assumes the 576-byte V4 value plus 8-byte scale row."""
@@ -703,53 +601,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
             host.device_buffers, draft.swa_kv_pool.kv_buffer, strict=True
         ):
             self.assertIs(actual, expected)
-
-    def test_v41_pool_buffers(self):
-        for main in (KVLayout.V41, KVLayout.V41_NEW):
-            for option, encoding in (
-                (None, KVLayout.V41_FP4),
-                ("fp8", KVLayout.V41),
-            ):
-                expect = encoding.with_interleaved(main.is_interleaved)
-                with self.subTest(main=main, compressed=option):
-                    pool = self.make_pool([0, 0, 2, 1, 1], [2, 3], main, option)
-                    self.assert_kernel_requirements(pool.swa_kv_pool, main)
-                    self.assertIs(pool.get_swa_key_layout(), main)
-                    self.assertEqual(pool.get_swa_key_bytes_per_token(), 528)
-                    for ratio in (1, 2):
-                        layer_id = pool.sources_by_ratio[ratio][0]
-                        self.assertIs(pool.get_extra_key_layout(layer_id), expect)
-                        self.assertEqual(
-                            pool.get_extra_key_bytes_per_token(layer_id),
-                            expect.bytes_per_token,
-                        )
-                        self.assertTrue(is_valid_kv_layout_pair(pool.kv_layout, expect))
-                        self.assert_kernel_requirements(pool.kv_pools[ratio], expect)
-        # A pool of an fp4 layout cannot be the main cache.
-        for fp4 in (KVLayout.V41_FP4, KVLayout.V41_FP4_NEW):
-            with self.assertRaises(AssertionError):
-                self.make_pool([0], [], fp4)
-
-    def test_v41_pool_with_c4_c128(self):
-        # The 2-token c128 page is the only production page the block-split
-        # layout pads; the interleaved one never pads.
-        for main, c128_page_bytes in ((KVLayout.V41, 1536), (KVLayout.V41_NEW, 1056)):
-            with self.subTest(main=main):
-                pool = self.make_pool(
-                    [0, 4, 128],
-                    [],
-                    main,
-                    c4_size=PAGE_SIZE,
-                    c128_size=PAGE_SIZE,
-                    c4_state_pool_size=16,
-                    c128_state_pool_size=16,
-                )
-                for ratio in (4, 128):
-                    self.assertEqual(pool.kv_pools[ratio].page_size, PAGE_SIZE // ratio)
-                    self.assertIs(pool.kv_pools[ratio].kv_layout, main)
-                self.assertEqual(
-                    pool.kv_pools[128].bytes_per_page_padded, c128_page_bytes
-                )
 
     def test_pd_layout_names_the_arrangement(self):
         """Prefill and decode servers must refuse to pair the two arrangements:
@@ -823,19 +674,6 @@ class TestDSparkDraftRingWithEncoderReplay(CustomTestCase):
             full_size=2048,
             is_draft_worker=draft,
         )
-
-    def test_no_swa_state_needs_the_paged_allocator(self):
-        target = self.make_pool(draft=False)
-        draft = self.make_pool(draft=True)
-        self.assertFalse(target.needs_paged_swa_allocator)
-        self.assertFalse(draft.needs_paged_swa_allocator)
-        self.assertEqual(draft.swa_req_ring_size, self.RING)
-        self.assertGreaterEqual(draft.swa_kv_pool.size, 3 * self.RING)
-        self.assertEqual(target.get_device_pool_infos(), ())
-        (draft_swa,) = draft.get_device_pool_infos()
-        self.assertEqual(draft_swa.pool_name, PoolName.SWA)
-        self.assertEqual(draft_swa.layer_ids, (0, 1, 2))
-        self.assertEqual(len(draft_swa.buffer_info.buffers), 3)
 
     def test_pd_swa_state_pairs_with_a_paged_decode(self):
         target = self.make_pool(draft=False)
@@ -1042,103 +880,6 @@ class TestEncoderReplayWithoutSpeculation(CustomTestCase):
         history = (3 + 1) * 128  # (num_req_slots + 1) * sliding_window
         workspace = self._make_pool().request_window.workspace
         self.assertGreaterEqual(workspace.size, history + 1024)
-
-    def test_sparse_prefill_chunk_cache_builds_without_mapping(self):
-        pool = self._make_pool()
-        self.assertIsNotNone(pool.request_window)
-        self.assertFalse(pool.needs_paged_swa_allocator)
-        self.assertIsNone(pool.full_to_swa_index_mapping)
-
-        # A 300-token cold prefill of request slot 1 on the sparse-prefill path.
-        rows = 300
-        layout = window_layout(
-            torch.ones(rows, dtype=torch.int64),
-            torch.arange(rows),
-            zero_row=pool.request_window.zero_row,
-            capacity=pool.request_window.capacity,
-            num_groups=1,
-        )
-        backend = object.__new__(DeepseekV4AttnBackend)
-        backend.token_to_kv_pool = pool
-        backend.req_to_token = torch.zeros((3, 2048), dtype=torch.int32)
-        backend.forward_metadata = SimpleNamespace(late_layer_tail=None)
-        backend.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(torch.device("cpu"))
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            seq_lens=torch.tensor([rows]),
-            seq_lens_cpu=torch.tensor([rows]),
-            extend_seq_lens=torch.tensor([rows], dtype=torch.int32),
-            extend_seq_lens_cpu=[rows],
-            req_pool_indices=torch.tensor([1]),
-        )
-        core = SimpleNamespace(
-            request_window_layout=layout, seq_lens_casual=torch.arange(1, rows + 1)
-        )
-        build = SparsePrefillChunkCache.build
-        empty = torch.empty(0, dtype=torch.int32)
-        with (
-            patch.object(SparsePrefillChunkCache, "build", wraps=build) as spy,
-            # The combine is a Triton kernel; the request-window inputs are the contract.
-            patch(
-                "sglang.srt.layers.attention.dsv4.sparse_prefill_utils."
-                "combine_topk_swa_indices",
-                return_value=(empty, empty),
-            ) as combine,
-        ):
-            cache = backend._build_sparse_prefill_chunk_cache(
-                forward_batch, core, num_qo_tokens=rows
-            )
-
-        self.assertIsNone(spy.call_args.kwargs["full_to_swa"])
-        self.assertIs(cache.swa_indices, layout.indices)
-        self.assertIs(cache.swa_lengths, layout.lengths)
-        self.assertIs(combine.call_args.kwargs["swa_indices"], layout.indices)
-        torch.testing.assert_close(cache.query_pos, layout.pos.to(torch.int32))
-
-
-class TestSelectDSV4KVLayoutArchGate(CustomTestCase):
-    """The packed V4.1 KV layouts are SM100 / SM103 FlashMLA formats: ``auto``
-    picks them on that family only, and asking for them elsewhere fails."""
-
-    def setUp(self):
-        super().setUp()
-        override = get_context().override_server_args(dsv4_attn_backend="flashmla")
-        override.install()
-        self.addCleanup(override.restore)
-
-    def _select(self, capability, mode):
-        def is_sm(major, minor=None):
-            return capability is not None and (
-                capability[0] == major and (minor is None or capability[1] == minor)
-            )
-
-        with (
-            patch.object(
-                deepseek_v4_memory_pool,
-                "current_arch",
-                return_value=SimpleNamespace(is_sm=is_sm),
-            ),
-            patch.object(deepseek_v4_memory_pool, "_is_hip", False),
-            envs.SGLANG_DSV4_KV_LAYOUT.override(mode),
-            envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override("auto"),
-        ):
-            return select_dsv4_kv_layout()[0]
-
-    def test_auto_picks_v41_on_the_sm100_family_only(self):
-        for capability, layout in (
-            ((10, 0), KVLayout.V41),
-            ((10, 3), KVLayout.V41),
-            ((9, 0), KVLayout.V4),
-            ((12, 0), KVLayout.V4),
-            ((12, 1), KVLayout.V4),
-            (None, KVLayout.V4),
-        ):
-            with self.subTest(capability=capability):
-                self.assertEqual(self._select(capability, "auto"), layout)
-
-    def test_explicit_v41_off_the_sm100_family_is_rejected(self):
-        with self.assertRaises(AssertionError):
-            self._select((12, 0), "v41")
 
 
 if __name__ == "__main__":

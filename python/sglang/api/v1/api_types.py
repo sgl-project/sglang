@@ -1473,6 +1473,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, frozen=True):
     beam_width: Optional[int] = None
     watermark: Optional[WatermarkRequestConfig] = None
     choice: List[str] = []
+    use_remaining_context: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "SamplingParams":
@@ -1543,6 +1544,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     routed_experts_start_len: int = 0
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
+    encoder_handoff: Optional[Any] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -3108,8 +3110,8 @@ class OpenAiClassifyData(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.OpenAiClassifyData: JSON object (unknown keys ignored)."""
 
     index: int = 0
-    label: str = ""
-    probs: List[float] = []
+    label: Optional[StringOrList] = None
+    probs: Optional[OpenAiClassifyProbabilities] = None
     num_classes: int = 0
 
     @classmethod
@@ -4500,6 +4502,12 @@ OpenAiEmbeddingVector = Union[DoubleList, str]
 
 # sglang.api.v1.OpenAiClassifyInput: JSON: the value's shape picks the arm.
 OpenAiClassifyInput = Union[str, StringList, TokenIds]
+
+# sglang.api.v1.OpenAiClassifyProbabilityRows: JSON bare array.
+OpenAiClassifyProbabilityRows = List[DoubleList]
+
+# sglang.api.v1.OpenAiClassifyProbabilities: JSON: the value's shape picks the arm.
+OpenAiClassifyProbabilities = Union[DoubleList, OpenAiClassifyProbabilityRows]
 
 # sglang.api.v1.OpenAiScoreQuery: JSON: the value's shape picks the arm.
 OpenAiScoreQuery = Union[str, TokenIds]
@@ -6847,7 +6855,7 @@ def encode_FinishReason(v: FinishReason) -> Any:
     raise TypeError(f"FinishReason: unsupported value {type(v).__name__}")
 
 
-_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice",)
+_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context",)
 
 
 def decode_SamplingParams(value: Any) -> SamplingParams:
@@ -6910,6 +6918,8 @@ def decode_SamplingParams(value: Any) -> SamplingParams:
             kw["watermark"] = None if x is None else decode_WatermarkRequestConfig(x)
         elif key == "choice":
             kw["choice"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+        elif key == "use_remaining_context":
+            kw["use_remaining_context"] = None if x is None else _expect_bool(x, expected="a boolean")
         else:
             raise _unknown_field(key, fields=_FIELDS_SamplingParams)
     return SamplingParams(**kw)
@@ -6972,6 +6982,8 @@ def encode_SamplingParams(v: SamplingParams) -> Dict[str, Any]:
         d["watermark"] = encode_WatermarkRequestConfig(v.watermark)
     if v.choice:
         d["choice"] = list(v.choice)
+    if v.use_remaining_context is not None:
+        d["use_remaining_context"] = v.use_remaining_context
     return d
 
 
@@ -7086,6 +7098,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["return_sampling_mask"] = None if x is None else decode_BoolOrList(x)
         elif key == "modalities":
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
+        elif key == "encoder_handoff":
+            kw["encoder_handoff"] = x
     return GenerateRequest(**kw)
 
 
@@ -7167,6 +7181,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["return_sampling_mask"] = encode_BoolOrList(v.return_sampling_mask)
     if v.modalities is not None:
         d["modalities"] = encode_OptionalStringList(v.modalities)
+    if v.encoder_handoff is not None:
+        d["encoder_handoff"] = v.encoder_handoff
     return d
 
 
@@ -10296,6 +10312,34 @@ def encode_OpenAiClassifyRequest(v: OpenAiClassifyRequest) -> Dict[str, Any]:
     return d
 
 
+def decode_OpenAiClassifyProbabilityRows(value: Any) -> OpenAiClassifyProbabilityRows:
+    return [decode_DoubleList(e) for e in _expect_seq(value, expected="a sequence")]
+
+
+def encode_OpenAiClassifyProbabilityRows(v: OpenAiClassifyProbabilityRows) -> List[Any]:
+    return [encode_DoubleList(e) for e in v]
+
+
+def decode_OpenAiClassifyProbabilities(value: Any) -> OpenAiClassifyProbabilities:
+    if isinstance(value, list):
+        if not value:
+            return decode_DoubleList(value)
+        if _is_int(value[0]) or _is_number(value[0]):
+            return decode_DoubleList(value)
+        if isinstance(value[0], list):
+            return decode_OpenAiClassifyProbabilityRows(value)
+        raise _invalid_type(value, expected="one of the OpenAiClassifyProbabilities list shapes")
+    raise _invalid_type(value, expected="one of the OpenAiClassifyProbabilities shapes")
+
+
+def encode_OpenAiClassifyProbabilities(v: OpenAiClassifyProbabilities) -> Any:
+    if isinstance(v, list) and (not v or _is_int(v[0]) or _is_number(v[0])):
+        return encode_DoubleList(v)
+    if isinstance(v, list) and bool(v) and (isinstance(v[0], list)):
+        return encode_OpenAiClassifyProbabilityRows(v)
+    return v
+
+
 def decode_OpenAiClassifyData(value: Any) -> OpenAiClassifyData:
     m = _expect_map(value, expected="struct OpenAiClassifyData")
     kw: Dict[str, Any] = {}
@@ -10303,9 +10347,9 @@ def decode_OpenAiClassifyData(value: Any) -> OpenAiClassifyData:
         if key == "index":
             kw["index"] = _expect_int(x, expected="i64")
         elif key == "label":
-            kw["label"] = _expect_str(x, expected="a string")
+            kw["label"] = None if x is None else decode_StringOrList(x)
         elif key == "probs":
-            kw["probs"] = [] if x is None else [_expect_float(e, expected="f64") for e in _expect_seq(x, expected="a sequence")]
+            kw["probs"] = None if x is None else decode_OpenAiClassifyProbabilities(x)
         elif key == "num_classes":
             kw["num_classes"] = _expect_int(x, expected="i64")
     return OpenAiClassifyData(**kw)
@@ -10314,9 +10358,10 @@ def decode_OpenAiClassifyData(value: Any) -> OpenAiClassifyData:
 def encode_OpenAiClassifyData(v: OpenAiClassifyData) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["index"] = v.index
-    d["label"] = v.label
-    if v.probs:
-        d["probs"] = [float(e) for e in v.probs]
+    if v.label is not None:
+        d["label"] = encode_StringOrList(v.label)
+    if v.probs is not None:
+        d["probs"] = encode_OpenAiClassifyProbabilities(v.probs)
     d["num_classes"] = v.num_classes
     return d
 

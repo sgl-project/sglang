@@ -10,7 +10,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.utils.device import async_h2d_stack
 
@@ -87,7 +87,7 @@ def build_eagle_disagg_draft_input(
         no_seed = torch.all(dsa_topk_indices_cpu < 0, dim=1)
         remap = should_remap_pd_dsa_seed_to_local_slots()
         if remap:
-            req_to_token_row_width = batch.req_to_token_pool.req_to_token.shape[1]
+            req_to_token_row_width = batch.req_to_token_pool.row_width
             no_seed |= torch.any(
                 (dsa_topk_indices_cpu < -1)
                 | (dsa_topk_indices_cpu >= batch.seq_lens_cpu[:, None])
@@ -100,7 +100,6 @@ def build_eagle_disagg_draft_input(
             # PD sends request-relative positions; fused TopK consumes
             # decode-local physical slots. Remap once before the draft loop/graph.
             req_to_token = batch.req_to_token_pool.req_to_token
-            req_to_token_row_width = req_to_token.shape[1]
             valid_positions = dsa_topk_indices >= 0
             gather_positions = dsa_topk_indices.clamp(
                 min=0, max=req_to_token_row_width - 1
@@ -149,7 +148,7 @@ def build_eagle_disagg_draft_input(
     )
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
 
-    if batch.enable_overlap:
+    if get_schedule().launches_before_result:
         spec_info.future_dsa_topk_indices_available = dsa_topk_indices is not None
         spec_info.future_indices = batch.req_pool_indices
         # Seed the relay buf with the known seq_lens; publish's chained record

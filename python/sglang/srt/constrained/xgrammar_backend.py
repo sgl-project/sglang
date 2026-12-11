@@ -131,8 +131,12 @@ class XGrammarGrammar(BaseGrammarObject):
                 self.accepted_tokens.append(token)
 
     def rollback(self, k: int):
+        if k < 0:
+            raise ValueError(f"rollback count must be non-negative, got {k}")
+        if k == 0:
+            return
         self.matcher.rollback(k)
-        self.accepted_tokens = self.accepted_tokens[:-k]
+        del self.accepted_tokens[-k:]
 
     def try_accept_tokens(self, tokens: List[int]) -> bool:
         if self.is_terminated():
@@ -224,6 +228,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 # Not supported tokenizer
                 raise TokenizerNotSupportedError(
                     f"Tokenizer type {type(tokenizer).__name__} is not supported by XGrammar"
+                )
+            if get_bitmask_shape(1, tokenizer_info.vocab_size) != get_bitmask_shape(
+                1, vocab_size
+            ):
+                raise TokenizerNotSupportedError(
+                    f"Tokenizer type {type(tokenizer).__name__} registers "
+                    f"{tokenizer_info.vocab_size} tokens with XGrammar but the model "
+                    f"has {vocab_size}; grammar bitmasks would not match"
                 )
         else:
             # Create TokenizerInfo with model's EOS tokens as the authoritative stop tokens

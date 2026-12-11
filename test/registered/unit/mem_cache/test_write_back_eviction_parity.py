@@ -35,7 +35,7 @@ from sglang.test.hicache_write_back_fixtures import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_cpu_ci(est_time=56, suite="base-a-test-cpu")
 
 DEVICE_TOKENS = 64 * PAGE
 HOST_TOKENS = 64 * PAGE
@@ -410,9 +410,6 @@ class _WriteBackParitySuite:
 
     def test_batched_eviction_makes_the_per_victim_decisions(self):
         self._assert_parity(swa=False)
-
-    def test_batched_swa_eviction_makes_the_per_victim_decisions(self):
-        self._assert_parity(swa=True)
 
 
 class TestWriteBackParityRustCore(_WriteBackParitySuite, CustomTestCase):

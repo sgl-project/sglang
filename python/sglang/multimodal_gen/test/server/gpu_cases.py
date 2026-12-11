@@ -1,3 +1,5 @@
+import json
+import shlex
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     IDEOGRAM4_CI_sampling_params,
     JOY_ECHO_T2V_CI_sampling_params,
     LINGBOT_VIDEO_T2V_CI_sampling_params,
+    LINGBOT_VIDEO_TI2V_CI_sampling_params,
     LONGLIVE2_I2V_CI_sampling_params,
     LONGLIVE2_T2V_CI_sampling_params,
     MINIMAX_H3_IMAGE_EDIT_sampling_params,
@@ -73,6 +76,26 @@ from sglang.multimodal_gen.test.test_utils import (
 
 _CACHE_DIT_CONFIG_DIR = Path(__file__).parent / "configs"
 
+# Match both media grids, not their contents: equal grids bypass FlexAttention on Hopper.
+_WAN_WARMUP_DIR = Path(__file__).resolve().parent / "fixtures" / "wan_animate"
+_WAN_ANIMATE_WARMUP = [
+    f"--warmup-resolutions {WAN_2_2_ANIMATE_2_14B_sampling_params.output_size}",
+    shlex.join(
+        [
+            "--warmup-sampling-params",
+            json.dumps(
+                {
+                    "image_path": str(_WAN_WARMUP_DIR / "reference.png"),
+                    "video_path": str(_WAN_WARMUP_DIR / "driving.mp4"),
+                    "clip_len": WAN_2_2_ANIMATE_2_14B_sampling_params.extras[
+                        "clip_len"
+                    ],
+                    "enable_audio": False,
+                }
+            ),
+        ]
+    ),
+]
 
 # All test cases with clean default values
 # To test different models, simply add more DiffusionCase entries
@@ -462,7 +485,11 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="video",
             dit_layerwise_offload=True,
             text_encoder_cpu_offload=True,
-            extras=["--layerwise-offload-components", "transformer"],
+            extras=[
+                "--layerwise-offload-components",
+                "transformer",
+                *_WAN_ANIMATE_WARMUP,
+            ],
         ),
         WAN_2_2_ANIMATE_2_14B_sampling_params,
         # The DiT forward takes a per-clip conditioning container and runs forward_ref,
@@ -479,7 +506,11 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="video",
             dit_layerwise_offload=True,
             text_encoder_cpu_offload=True,
-            extras=["--layerwise-offload-components", "transformer"],
+            extras=[
+                "--layerwise-offload-components",
+                "transformer",
+                *_WAN_ANIMATE_WARMUP,
+            ],
         ),
         WAN_2_2_ANIMATE_2_14B_DISTILLED_sampling_params,
         run_perf_check=True,
@@ -542,6 +573,25 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             text_encoder_cpu_offload=True,
         ),
         LINGBOT_VIDEO_T2V_CI_sampling_params,
+        run_perf_check=False,
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+    DiffusionTestCase(
+        "lingbot_video_moe_ti2v",
+        DiffusionServerArgs(
+            model_path="robbyant/lingbot-video-moe-30b-a3b",
+            modality="video",
+            num_gpus=1,
+            text_encoder_cpu_offload=True,
+            extras=[
+                f"--warmup-resolutions {LINGBOT_VIDEO_TI2V_CI_sampling_params.output_size}"
+            ],
+        ),
+        LINGBOT_VIDEO_TI2V_CI_sampling_params,
+        min_input_first_frame_psnr=18.0,
         run_perf_check=False,
         run_consistency_check=False,
         run_component_accuracy_check=False,
@@ -647,6 +697,8 @@ if not current_platform.is_hip():
                 model_path=DEFAULT_WAN_2_1_T2V_1_3B_MODEL_NAME_FOR_TEST,
                 lora_path="Cseti/Wan-LoRA-Arcane-Jinx-v1",
                 extras=[
+                    "--lora-weight-name",
+                    "664463-csetiarcane-Nfj1nx-e15-e7-s5070-ipv.safetensors",
                     "--lora-merge-mode",
                     "dynamic",
                     # layerwise offload leaves placeholder weights, which keep
@@ -1222,6 +1274,7 @@ TWO_GPU_CASES = [
             dit_layerwise_offload=True,
             text_encoder_cpu_offload=True,
             extras=[
+                *_WAN_ANIMATE_WARMUP,
                 "--layerwise-offload-components",
                 "transformer",
                 "--encoder-parallel",
@@ -1752,7 +1805,9 @@ PARAMETRIZED_CASE_GROUPS = {
 
 STANDALONE_FILES = {
     "1-gpu": [
+        "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py",
+        "../single_test_file/test_ideogram4_nf4_http.py",
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_nomas_offline.py",
@@ -1838,9 +1893,11 @@ if current_platform.is_hip():
 # scheduling estimates use full-process H100 CI medians, rounded up to 10s
 STANDALONE_FILE_EST_TIMES = {
     "1-gpu": {
+        "../single_test_file/test_lingbot_vla_v2.py": 320.0,  # Base 164s + RoboTwin 148s on SM90
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py": 210.0,
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 360.0,
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,
+        "../single_test_file/test_ideogram4_nf4_http.py": 80.0,
         # Initial H200 full-process observation: 97 s; refresh on H100 CI.
         # This is a partitioning estimate, not a performance gate.
         "../single_test_file/test_nomas_offline.py": 100.0,
