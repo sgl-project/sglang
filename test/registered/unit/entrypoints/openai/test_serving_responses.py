@@ -1476,6 +1476,114 @@ class Qwen4ThinkingTestCase(CustomTestCase):
         self.assertEqual(stored.status, "in_progress")
         self.assertIsNone(stored.error)
 
+    def test_duplicate_request_id_retry_cannot_claim_live_foreground_stream_store_slot(
+        self,
+    ):
+        """A duplicate-ID retry failing while a live store=True foreground stream is
+        still running must not claim response_store before the original stream finishes."""
+        self.serving.enable_response_store = True
+        self.serving.tool_call_parser = "qwen4"
+        self.serving.reasoning_parser = None
+
+        orig_request = ResponsesRequest(
+            model="x",
+            input="weather?",
+            store=True,
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+        )
+        retry_request = ResponsesRequest(
+            model="x",
+            input="weather?",
+            store=True,
+            stream=True,
+            request_id=orig_request.request_id,
+        )
+        unfinished = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+
+        async def run():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def orig_gen():
+                started.set()
+                await release.wait()
+                yield {
+                    "text": unfinished,
+                    "meta_info": {
+                        "id": orig_request.request_id,
+                        "prompt_tokens": 5,
+                        "completion_tokens": 10,
+                        "finish_reason": {"type": "stop", "matched": None},
+                    },
+                }
+
+            async def duplicate_id_gen():
+                raise ValueError(f"Duplicate request id {orig_request.request_id}")
+                yield  # pragma: no cover
+
+            async def consume_orig():
+                return [
+                    ev
+                    async for ev in self.serving._responses_stream_generator_non_harmony(
+                        orig_request,
+                        {},
+                        orig_gen(),
+                        "x",
+                        self.tokenizer,
+                        RequestResponseMetadata(request_id=orig_request.request_id),
+                        created_time=0,
+                        require_reasoning=False,
+                    )
+                ]
+
+            orig_task = asyncio.create_task(consume_orig())
+            await started.wait()
+
+            retry_events = [
+                ev
+                async for ev in self.serving._responses_stream_generator_non_harmony(
+                    retry_request,
+                    {},
+                    duplicate_id_gen(),
+                    "x",
+                    self.tokenizer,
+                    RequestResponseMetadata(request_id=retry_request.request_id),
+                    created_time=0,
+                    require_reasoning=False,
+                )
+            ]
+            # Retry failed first, but must NOT have claimed the unoccupied store slot.
+            self.assertNotIn(orig_request.request_id, self.serving.response_store)
+
+            release.set()
+            orig_events = await orig_task
+            stored = await self.serving.retrieve_responses(orig_request.request_id)
+            return event_payloads(retry_events), event_payloads(orig_events), stored
+
+        retry_payloads, orig_payloads, stored = asyncio.run(run())
+        self.assertEqual(retry_payloads[-1]["type"], "response.failed")
+        self.assertEqual(
+            retry_payloads[-1]["response"]["error"]["code"], "server_error"
+        )
+        self.assertEqual(orig_payloads[-1]["type"], "response.failed")
+        self.assertEqual(
+            orig_payloads[-1]["response"]["error"]["code"], "incomplete_tool_call"
+        )
+        self.assertIsInstance(stored, ResponsesResponse)
+        self.assertEqual(stored.status, "failed")
+        self.assertEqual(stored.error["code"], "incomplete_tool_call")
+        self.assertEqual(self.serving._active_stream_owners, {})
+
     def test_background_tool_call_parse_error_persists_typed_error(self):
         """Background failure must keep the typed error and never clobber cancelled state."""
         self.serving.enable_response_store = True

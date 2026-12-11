@@ -369,6 +369,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         # with TTL/expiration to prevent memory leaks
         self.response_store: dict[str, ResponsesResponse] = {}
         self.response_store_lock = asyncio.Lock()
+        self._active_stream_owners: dict[str, object] = {}
 
         # Message storage for conversation continuity
         # Note: In production, this should use a proper storage backend (Redis, database)
@@ -2838,6 +2839,51 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         tool_adapter=None,
     ) -> AsyncGenerator[str, None]:
+        response_id = request.request_id
+        stream_owner: object | None = None
+        if self.enable_response_store and request.store:
+            async with self.response_store_lock:
+                if (
+                    response_id not in self.response_store
+                    and response_id not in self._active_stream_owners
+                ):
+                    stream_owner = object()
+                    self._active_stream_owners[response_id] = stream_owner
+        try:
+            async for event in self._stream_responses_non_harmony(
+                request,
+                sampling_params,
+                result_generator,
+                model_name,
+                tokenizer,
+                request_metadata,
+                created_time,
+                require_reasoning=require_reasoning,
+                tool_adapter=tool_adapter,
+                stream_owner=stream_owner,
+            ):
+                yield event
+        finally:
+            if (
+                stream_owner is not None
+                and self._active_stream_owners.get(response_id) is stream_owner
+            ):
+                del self._active_stream_owners[response_id]
+
+    async def _stream_responses_non_harmony(
+        self,
+        request: ResponsesRequest,
+        sampling_params: Any,
+        result_generator: AsyncIterator[Any],
+        model_name: str,
+        tokenizer: Any,
+        request_metadata: RequestResponseMetadata,
+        created_time: Optional[int] = None,
+        *,
+        require_reasoning: bool,
+        tool_adapter=None,
+        stream_owner: object | None = None,
+    ) -> AsyncGenerator[str, None]:
         """Stream a /v1/responses response as typed OpenAI SSE events for
         non-harmony models. Each engine chunk is run through the reasoning
         and function-call parsers; leftover text becomes
@@ -3613,9 +3659,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 "message": str(e),
             }
-            if self.enable_response_store and request.store:
+            if stream_owner is not None:
                 async with self.response_store_lock:
-                    if failed.id not in self.response_store:
+                    if (
+                        self._active_stream_owners.get(failed.id) is stream_owner
+                        and failed.id not in self.response_store
+                    ):
                         self.response_store[failed.id] = failed
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
@@ -3657,10 +3706,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         final_response.error = (
             self._error_from_finish_reason(finish_reason) or final_response.error
         )
-        if self.enable_response_store and request.store:
+        if stream_owner is not None:
             async with self.response_store_lock:
                 stored = self.response_store.get(final_response.id)
-                if stored is None or stored.status != "cancelled":
+                if self._active_stream_owners.get(
+                    final_response.id
+                ) is stream_owner and (stored is None or stored.status != "cancelled"):
                     self.response_store[final_response.id] = final_response
                     self._store_history(request, final_response.output)
 

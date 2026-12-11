@@ -1053,6 +1053,9 @@ class ChatCompletionRequest(PDRoutingFields):
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
+    # Whether prompt construction left generation inside an open <think> block
+    # for Qwen4 inline-think shielding (None when _process_messages did not run).
+    _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa
