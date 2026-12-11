@@ -372,6 +372,8 @@ class RMSNorm(CustomOp):
         else:
             weight = self._get_weight(x.dtype)
             out = F.rms_norm(x, (self.hidden_size,), weight, self.variance_epsilon)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
         out = out.view(shape)
         return out
 

@@ -252,6 +252,37 @@ def flash_attn_varlen_func(
                 return_attn_probs=return_softmax_lse,
             )
 
+    if is_musa() and q.dtype == torch.float32:
+        # TODO: Remove this cast boundary when MATE FA3 supports float32 inputs.
+        from sglang.srt.hardware_backend.musa.attention.flash_attention import (
+            flash_attn_varlen_func_musa_fp32,
+        )
+
+        return flash_attn_varlen_func_musa_fp32(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            qv=qv,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            pack_gqa=pack_gqa,
+            only_qv=only_qv,
+            return_softmax_lse=return_softmax_lse,
+            sinks=sinks,
+            out=out,
+        )
+
     return _call_fa3_kernel(
         _load_fa3_kernels()["flash_attn_varlen_func"],
         q=q,

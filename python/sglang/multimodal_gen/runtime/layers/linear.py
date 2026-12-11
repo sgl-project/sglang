@@ -411,6 +411,8 @@ def rows_of_one_buffer(parts: list[torch.Tensor]) -> torch.Tensor | None:
     """``torch.cat(parts)`` without a copy while the parts are still consecutive
     rows of one buffer; None once a move, load or offload gave one its own."""
     first = parts[0]
+    if hasattr(first, "to_local"):
+        return None
     storage = first.untyped_storage().data_ptr()
     offset = first.storage_offset()
     for part in parts:
