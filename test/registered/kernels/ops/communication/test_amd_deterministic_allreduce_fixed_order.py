@@ -7,8 +7,8 @@ CUDA graphs, with data whose float32 sum depends on the order of the ranks.
 
 import multiprocessing as mp
 import os
-import socket
 import sys
+import tempfile
 import traceback
 
 import pytest
@@ -25,12 +25,6 @@ HIDDEN = 4096
 # thresholds at 8 and 4 ranks. The largest size stays under the 16 MiB buffer.
 EAGER_ROWS = (1, 7, 31, 32, 33, 63, 64, 65, 128, 500, 1024, 2047)
 GRAPH_ROWS = (1, 16, 32, 64, 256)
-
-
-def _open_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _order_sensitive(rows, dtype, rank):
@@ -53,7 +47,7 @@ def _fixed_order_sum(x, world_size):
     return acc.to(x.dtype)
 
 
-def _worker(world_size, rank, port, failures):
+def _worker(world_size, rank, init_method, failures):
     try:
         os.environ["SGLANG_USE_1STAGE_ALLREDUCE"] = (
             "1"  # selects the deterministic path
@@ -61,7 +55,7 @@ def _worker(world_size, rank, port, failures):
         torch.cuda.set_device(rank)
         dist.init_process_group(
             "nccl",
-            init_method=f"tcp://127.0.0.1:{port}",
+            init_method=init_method,
             rank=rank,
             world_size=world_size,
         )
@@ -112,15 +106,20 @@ def test_fixed_rank_order_at_every_size(world_size):
         pytest.skip(f"needs {world_size} GPUs")
     ctx = mp.get_context("spawn")
     failures = ctx.Queue()
-    port = _open_port()
-    procs = [
-        ctx.Process(target=_worker, args=(world_size, rank, port, failures))
-        for rank in range(world_size)
-    ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=600)
+    with tempfile.TemporaryDirectory() as tmp:
+        init_method = f"file://{tmp}/store"
+        procs = [
+            ctx.Process(target=_worker, args=(world_size, rank, init_method, failures))
+            for rank in range(world_size)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=600)
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+                p.join()
     found = []
     while not failures.empty():
         found.append(failures.get())
