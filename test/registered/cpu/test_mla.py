@@ -160,6 +160,78 @@ class TestMLA(CustomTestCase):
         for B, H_Q, H_KV, D, D_V, seqlen in configs:
             self._test_grouped_decode_attention_once(B, H_Q, H_KV, D, D_V, seqlen)
 
+    def test_decode_attention_unequal_lengths_same_at_any_thread_count(self):
+        # each thread count splits the work differently, but every head and KV split
+        # is computed the same way, so the output is bitwise the same
+        dtype = torch.bfloat16
+        # the long sequence second: at 8 threads some threads start inside it and
+        # run on into sequences with fewer head blocks
+        seq_lens = [300, 4099, 1, 33, 1024]
+        B, D, D_V, num_kv_splits = len(seq_lens), 576, 512, 2
+        max_len = max(seq_lens)
+        sm_scale = 1.0 / (D**0.5)
+        req_to_token = torch.randperm(B * max_len).reshape(B, max_len).to(torch.int32)
+        b_req_idx = torch.arange(B).to(torch.int64)
+        b_seq_len = torch.tensor(seq_lens, dtype=torch.int64)
+        loc = torch.randperm(B * max_len)[:B].to(torch.int64)
+        k_buffer = torch.randn(B * max_len, 1, D, dtype=dtype)
+        key = torch.randn(B, 1, D, dtype=dtype)
+
+        for H_Q in (16, 128):
+            q = torch.randn(B, H_Q, D, dtype=dtype)
+            outputs = []
+            default_threads = torch.get_num_threads()
+            try:
+                for threads in (1, 2, 3, 8):
+                    torch.set_num_threads(threads)
+                    o = torch.zeros(B, H_Q, D_V, dtype=dtype)
+                    attn_logits = torch.empty(
+                        (B, H_Q, num_kv_splits, D_V + 1), dtype=torch.float32
+                    )
+                    torch.ops.sgl_kernel.decode_attention_cpu(
+                        q,
+                        k_buffer,
+                        k_buffer.narrow(2, 0, D_V),
+                        1.0,
+                        1.0,
+                        o,
+                        key,
+                        key.narrow(2, 0, D_V),
+                        loc,
+                        attn_logits,
+                        req_to_token,
+                        b_req_idx,
+                        b_seq_len,
+                        sm_scale,
+                        0.0,
+                        False,
+                        0,
+                        None,
+                        None,
+                    )
+                    outputs.append(o)
+            finally:
+                torch.set_num_threads(default_threads)
+
+            for o in outputs[1:]:
+                self.assertTrue(torch.equal(o, outputs[0]))
+            o_ref = torch.zeros(B, H_Q, D_V, dtype=dtype)
+            self._run_sdpa_forward_decode(
+                q,
+                o_ref,
+                k_buffer,
+                k_buffer.narrow(2, 0, D_V),
+                key,
+                loc,
+                req_to_token,
+                b_req_idx,
+                b_seq_len,
+                scaling=sm_scale,
+                enable_gqa=True,
+            )
+            atol = rtol = precision[q.dtype]
+            torch.testing.assert_close(outputs[0], o_ref, atol=atol, rtol=rtol)
+
 
 if __name__ == "__main__":
     unittest.main()
