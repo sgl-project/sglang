@@ -215,9 +215,9 @@ pub fn frame_decode_batch_cols(header: &[u8], data_cols: &[&[u8]]) -> Bytes {
 }
 
 /// Columnar scalar header for a whole decode batch. The first six fields are
-/// required; every field after `reasoning_tokens` defaults empty, so the hot
-/// path emits a six-element header. Field order is the wire ABI and must match
-/// `RustTokenizerManager.push_generation`'s `header_cols` in
+/// required; every field after `reasoning_tokens` defaults empty, so a frame
+/// with no optional columns has six fields. Field order is the wire ABI and
+/// must match `RustTokenizerManager.push_generation`'s `header_cols` in
 /// `python/sglang/srt/rust_server/server.py`.
 ///
 /// Field names follow `direction_family_shape`:
@@ -309,6 +309,10 @@ pub struct BatchHeader {
     /// request in the batch has them.
     #[serde(default)]
     pub in_top_weights_lens: Vec<Option<u32>>,
+    /// Each request's speculative verify steps so far, sent while speculative
+    /// decoding is on; empty otherwise.
+    #[serde(default)]
+    pub spec_verify_ct: Vec<u32>,
 }
 
 /// The `meta_info` keys Python's TokenizerManager derives from scheduler
@@ -664,6 +668,7 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
         || !(h.cached_tokens_split.is_empty() || h.cached_tokens_split.len() == n)
         || !(h.request_stats.is_empty() || h.request_stats.len() == n)
         || !(h.in_top_weights_lens.is_empty() || h.in_top_weights_lens.len() == n)
+        || !(h.spec_verify_ct.is_empty() || h.spec_verify_ct.len() == n)
     {
         reject!()
     }
@@ -919,6 +924,7 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
             prompt_tokens: h.prompt_tokens.get(i).copied().unwrap_or(0),
             cached_tokens,
             reasoning_tokens: h.reasoning_tokens.get(i).copied().unwrap_or(0),
+            spec_verify_ct: h.spec_verify_ct.get(i).copied().unwrap_or(0),
             extras,
             // Listed explicitly, NOT `..Default::default()`: a new column added to
             // `ChunkEvent` and wired into the response must fail to compile here
@@ -1032,6 +1038,8 @@ pub struct ChunkEvent {
     /// latest chunk's value is the request's.
     pub cached_tokens: u32,
     pub reasoning_tokens: u64,
+    /// Speculative verify steps so far, a running total like the two above.
+    pub spec_verify_ct: u32,
     /// Decoded text **delta** for this chunk (empty in skip mode / on partial UTF-8),
     /// filled by the detok shard. `token_ids` doubles as `output_ids`;
     /// `completion_tokens` is this chunk's count.
