@@ -19,11 +19,15 @@ import torch
 
 from sglang.kernels.ops.moe import smallm_moe_gfx950
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.quark import quark as quark_config_mod
 from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _build_mixed_precision_layer_quant_config,
     _mixed_precision_layer_map,
+)
+from sglang.srt.layers.quantization.quark.schemes import (
+    quark_w4a4_mxfp4_moe as quark_moe,
 )
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
@@ -334,7 +338,7 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         kernel = SimpleNamespace(enable_amd_monokernel=monokernel)
         with (
             patch.dict(os.environ, env or {}),
-            patch.object(quark_moe, "_use_aiter", True),
+            patch.object(quark_moe, "_use_aiter_moe_layout", True),
             patch.object(quark_moe, "_is_gfx95", gfx95),
             patch.object(quark_moe, "_aiter_k3_opt", False),
             patch.object(quark_moe, "_use_triton_w4a16", False),
