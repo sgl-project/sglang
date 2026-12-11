@@ -64,7 +64,8 @@ Choose one loss with `--loss l2` or `--loss p50` if needed.
 
 Use `--fit pooled-log` to fit log latency and recover positive predictions in
 seconds. Use `--forward-modes 1 2 --fit phase-log` to fit separate log-latency
-models for steps where every request extends by one token and for all other steps.
+models for decode and prefill. A verify step uses the decode model even when it
+checks multiple tokens per request. A mixed prefill/decode step uses prefill.
 Training and inference use the same `is_decode` feature to select the model.
 Phase fitting requires training samples of both kinds.
 
