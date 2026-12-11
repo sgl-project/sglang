@@ -470,6 +470,8 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
+        self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
@@ -1795,18 +1797,11 @@ class ModelRunner:
         return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
 
     def model_context(self):
-        """Select the per-model values of this runner's current model.
-
-        Values come from the entry resolved for the runner's role before its
-        model was built (none without one); the previous values are restored
-        on exit, including on exceptions.
-        """
+        """Select this runner's resolved entry and restore prior values on exit, even on error."""
         return get_model().override(**entry_leaf_values(self._execution_config()))
 
     def weight_update_scope(self):
-        """The scope a weight update of this runner runs in: its model scope,
-        which selects the MoE choices its layers were built with, since
-        post-processing prepares the reloaded weights for them."""
+        """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table
@@ -1876,6 +1871,9 @@ class ModelRunner:
 
         Subclasses can override this to install specialized decode graph runners.
         """
+        if self.decode_graph_runner_cls is not None:
+            return self.decode_graph_runner_cls
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
@@ -2104,6 +2102,9 @@ class ModelRunner:
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
@@ -2287,6 +2288,9 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -2703,6 +2707,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         capture = recapture_elastic_cuda_graph(model_runner=self)
         self.decode_cuda_graph_runner = capture.runner
+        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
             capture.memory_usage,
