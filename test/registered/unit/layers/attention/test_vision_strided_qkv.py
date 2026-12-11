@@ -13,6 +13,7 @@ from sglang.srt.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import vision
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -234,6 +235,67 @@ def test_eager_rotary_keeps_transformers_arithmetic(monkeypatch, single_rank):
     torch.testing.assert_close(
         layer.qkv_backend.received[0], expected.bfloat16(), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("fast_path", [True, False])
+@pytest.mark.parametrize(
+    "eager_rotary, compiled_in_graph, expect_compiled",
+    [(False, False, False), (False, True, True), (True, True, False)],
+)
+def test_cuda_graph_rotary_honors_compiled_rotary_in_cuda_graph(
+    monkeypatch,
+    single_rank,
+    fast_path,
+    eager_rotary,
+    compiled_in_graph,
+    expect_compiled,
+):
+    """With ViT CUDA graphs on, both forward paths take the eager rotary unless
+    a runner that warms up every shape opts into the compiled one; a layer
+    built with eager_rotary always stays eager."""
+    if eager_rotary and not fast_path:
+        pytest.skip("eager_rotary requires the QKV-parallel fast path")
+    calls = []
+
+    def recording(name, fn):
+        def rotary(*args, **kwargs):
+            calls.append(name)
+            return fn(*args, **kwargs)
+
+        return rotary
+
+    monkeypatch.setattr(
+        vision,
+        "apply_rotary_pos_emb",
+        recording("compiled", apply_rotary_pos_emb_native_eager),
+    )
+    monkeypatch.setattr(
+        vision,
+        "apply_rotary_pos_emb_native_eager",
+        recording("eager", apply_rotary_pos_emb_native_eager),
+    )
+    monkeypatch.setattr(
+        vision,
+        "_apply_rotary_pos_emb_eager",
+        recording("eager", vision._apply_rotary_pos_emb_eager),
+    )
+    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "fa3", _RecordingBackend)
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
+        layer = _build("fa3", eager_rotary=eager_rotary)
+        assert layer._fast_qkv_parallel
+        layer.compiled_rotary_in_cuda_graph = compiled_in_graph
+        if not fast_path:
+            monkeypatch.setattr(layer, "_fast_qkv_parallel", False)
+        angles = torch.randn(TOKENS, EMBED_DIM // NUM_HEADS // 2)
+        x = torch.randn(1, TOKENS, EMBED_DIM)
+        with torch.no_grad():
+            layer(
+                x,
+                cu_seqlens=CU_SEQLENS,
+                rotary_pos_emb_cos=angles.cos(),
+                rotary_pos_emb_sin=angles.sin(),
+            )
+    assert calls == ["compiled" if expect_compiled else "eager"]
 
 
 @pytest.mark.parametrize("cos_dtype", [torch.float32, torch.bfloat16])

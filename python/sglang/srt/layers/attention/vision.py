@@ -254,9 +254,9 @@ def resolve_seqlens(
         resolved_seqlens = cu_seqlens.get_data()
     else:
         resolved_seqlens = cu_seqlens
-    assert isinstance(resolved_seqlens, torch.Tensor), (
-        "cu_seqlens must be a torch.Tensor"
-    )
+    assert isinstance(
+        resolved_seqlens, torch.Tensor
+    ), "cu_seqlens must be a torch.Tensor"
     return resolved_seqlens
 
 
@@ -1790,7 +1790,8 @@ class VisionAttention(nn.Module):
             # see forward for why ViT CUDA graphs take the eager rotary
             rotary_fn = (
                 _apply_rotary_pos_emb_eager
-                if self._rotary_eager
+                if self.eager_rotary
+                or (self._rotary_eager and not self.compiled_rotary_in_cuda_graph)
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)
