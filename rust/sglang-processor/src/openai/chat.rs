@@ -13,23 +13,22 @@ use sglang_api_types::api::v1::{
     token_ids_or_list,
 };
 
-use super::kimi_k3_tag::auto_tool_call_tag;
+use super::kimi_k3_wire::{self, ChatWire, KimiK3Wire};
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
-    lora_path, one, usage_flags, yes,
+    lax_bool, lora_path, one, usage_flags, yes,
 };
 use super::wire::{
-    Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
-    logprobs_length, now, unary_reply,
+    Reply, StreamState, abort_event, abort_status, cached_per_prompt, client_abort_reply,
+    finish_fields, logprob_slice, logprobs_length, now, unary_reply, unary_response,
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
-use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
 
-use tools::RequestTools;
+use tools::{ConstraintContext, RequestTools, ToolChoice};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -201,6 +200,12 @@ impl ChatModel {
         self.chat_encoding_spec.as_deref() == Some("kimi_k3")
     }
 
+    /// The encoding adapter's `renders_response_format`: K3's states the
+    /// request's `response_format` in the prompt.
+    fn renders_response_format(&self) -> bool {
+        self.is_kimi_k3()
+    }
+
     /// Match Python chat's detokenization for models whose parsers need special tokens.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
         matches!(
@@ -359,6 +364,8 @@ struct ChatRequest {
     #[serde(default = "yes")]
     stream_reasoning: bool,
     chat_template_kwargs: Option<Map<String, Value>>,
+    #[serde(default = "yes", deserialize_with = "lax_bool")]
+    parallel_tool_calls: bool,
     custom_logit_processor: Option<OneOrList<Option<String>>>,
     custom_params: Option<Map<String, Value>>,
     watermark: Option<WatermarkRequestConfig>,
@@ -461,14 +468,35 @@ pub fn lower_chat(
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
     let tools = RequestTools::parse(&raw)?;
+    // Only K3's tool parser has its forced-call structural tag here; strict
+    // tools and every other parser's forced call depend on the engine's own
+    // grammars. Without a tool parser or a chat encoding spec, a forced call
+    // takes `get_json_schema_constraint`'s schema below.
     if let Some(tools) = &tools
-        && (tools.choice.forces_call() || tools.strict())
+        && (tools.strict() || (tools.choice.forces_call() && tool_call_parser != Some("kimi_k3")))
         && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
     {
         return Err(Unsupported("tool_choice"));
     }
+    // `SGLANG_TOOL_STRICT_LEVEL`: above `OFF` Python constrains `auto` over any
+    // tools (`FUNCTION`) and holds every tool strict (`PARAMETER`), which the
+    // grammars here do not model. A forced call, lowered only by this layer's
+    // own tag, also needs the engine to report the level; `auto`, lowered
+    // before the level was reported, assumes the default.
+    if let (Some(_), Some(tools)) = (tool_call_parser, &tools)
+        && tools.callable()
+        && !match settings.tool_strict_level {
+            Some(level) => level == 0,
+            None => tools.choice == ToolChoice::Auto,
+        }
+    {
+        return Err(Unsupported("tool_strict_level"));
+    }
+    // `tool_choice: "none"` keeps the tools out of parsing and the prompt's
+    // tool framing (`_process_messages` skips both for it).
+    let parses_tools = tools.as_ref().is_some_and(RequestTools::callable);
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, &original, parses_tools)?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -486,12 +514,13 @@ pub fn lower_chat(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
-    let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
-        (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
+    // The tool parser and its tags read the schemas `_validate_request`
+    // hoists; `render` hoists its own from `original`.
+    let tool_definitions = tools.as_ref().map(RequestTools::definitions);
+    let tool_parsing = match (tool_call_parser, parses_tools, tool_definitions) {
+        (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
-            Some((parser.to_owned(), definitions.clone()))
+            Some((parser.to_owned(), definitions.to_vec()))
         }
         _ => None,
     };
@@ -511,6 +540,17 @@ pub fn lower_chat(
     {
         return Err(Unsupported("invalid_request"));
     }
+    // The K3 wire's `internal_content` needs token provenance this layer does
+    // not keep.
+    if model.is_kimi_k3()
+        && raw.get("stream") == Some(&Value::Bool(true))
+        && raw
+            .get("stream_options")
+            .and_then(|options| options.get("include_internal_content"))
+            .is_some_and(|wants| !wants.is_null() && wants != false)
+    {
+        return Err(Unsupported("internal_content"));
+    }
     let mut request: ChatRequest =
         serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
     validate(&request, settings, model)?;
@@ -529,7 +569,7 @@ pub fn lower_chat(
         request.skip_special_tokens = false;
     }
     // `_process_messages`: tool output keeps the parser's special tokens.
-    if tools.is_some() {
+    if parses_tools {
         request.skip_special_tokens = false;
     }
     // K3 also stops on its tool parser's `eot_token`.
@@ -557,13 +597,31 @@ pub fn lower_chat(
         _ => None,
     };
 
+    // `_process_messages` builds the tool-call constraint before
+    // `to_sampling_params` merges it with the request's own.
+    let think_tokens = parser
+        .map(|config| config.think_tokens())
+        .unwrap_or_default();
+    let think_tokens: Vec<&str> = think_tokens.into_iter().filter(|t| !t.is_empty()).collect();
+    let tool_call = match &tools {
+        Some(tools) => tools.constraint(&ConstraintContext {
+            tool_parser: tool_call_parser,
+            parallel_tool_calls: request.parallel_tool_calls,
+            think_tokens: &think_tokens,
+            kimi_k3_encoding: model.is_kimi_k3(),
+        })?,
+        None => None,
+    };
+    if let Some(tool_call) = &tool_call {
+        request.response_format = request.response_format.take().filter(|format| {
+            !tool_call.drops_response_format(format, model.renders_response_format())
+        });
+    }
+
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
     lowered.custom_labels = labels;
-    // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
-    // its structural tag, unless the request is already constrained; Python
-    // tests the constraints by truthiness, so empty strings are unset.
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
         .as_mut()
@@ -571,37 +629,8 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
-    if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
-        && tool_parser == "kimi_k3"
-        && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
-            .iter()
-            .all(|value| value.as_deref().is_none_or(str::is_empty))
-    {
-        // `strip_structural_tag_excludes`: the reasoning parser owns the think tokens.
-        let strip = parser
-            .map(|config| config.think_tokens())
-            .unwrap_or_default();
-        let strip: Vec<&str> = strip.into_iter().filter(|t| !t.is_empty()).collect();
-        if let Some(tag) = auto_tool_call_tag(definitions, parallel_tool_calls, &strip)? {
-            sampling.structural_tag = Some(python_json(&tag, true));
-        }
-    }
-    if let Some(tools) = &tools
-        && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
-    {
-        let constrained = [
-            &sampling.regex,
-            &sampling.ebnf,
-            &sampling.structural_tag,
-            &sampling.json_schema,
-        ]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
-        // `to_sampling_params` refuses a forced call next to another constraint.
-        if constrained {
-            return Err(Unsupported("invalid_request"));
-        }
-        sampling.json_schema = Some(python_json(&schema, true));
+    if let Some(tool_call) = &tool_call {
+        tool_call.apply(sampling)?;
     }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {
@@ -616,6 +645,9 @@ pub fn lower_chat(
     }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
+    let wire = ChatWire::new(model.is_kimi_k3());
+    // The K3 wires report usage only at each choice's end and in the summary.
+    let continuous_usage_stats = continuous_usage_stats && !wire.is_kimi_k3_stream();
     let reasoning = parser
         .filter(|_| request.separate_reasoning)
         .map(|config| ReasoningConfig {
@@ -628,21 +660,9 @@ pub fn lower_chat(
                     == Some(&Value::Bool(true)),
             },
         });
-    let history_tool_calls = request
-        .messages
-        .iter()
-        .filter(|m| {
-            m["role"]
-                .as_str()
-                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
-        })
-        .filter_map(|m| m["tool_calls"].as_array())
-        .map(|calls| calls.len() as i64)
-        .sum();
     let responder = ChatResponder {
         model: request.model,
         unreported_prompt_tokens: model.unreported_prompt_tokens(),
-        history_tool_calls,
         n: request.n as usize,
         logprobs: request.logprobs,
         parsing: match deepseek {
@@ -654,7 +674,6 @@ pub fn lower_chat(
         },
         include_usage,
         continuous_usage_stats,
-        kimi_messages_stream: false,
         settings: settings.clone(),
         tokenizer,
         created: now(),
@@ -664,6 +683,8 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
+        wire,
+        interruption: None,
     };
     Ok((lowered, responder))
 }
@@ -692,7 +713,6 @@ fn schema_is_standard(schema: &Value) -> bool {
             set.len() == l.len() && allowed.is_none_or(|a| set.iter().all(|t| a.contains(t)))
         })
     };
-    let strings = |v: &Value| v.as_array().is_some_and(|l| l.iter().all(Value::is_string));
     map.iter().all(|(key, value)| match key.as_str() {
         "type" => match value {
             Value::String(t) => SCHEMA_TYPES.contains(&t.as_str()),
@@ -717,7 +737,9 @@ fn schema_is_standard(schema: &Value) -> bool {
         "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties"
         | "minContains" | "maxContains" => value.is_u64(),
         "uniqueItems" | "readOnly" | "writeOnly" | "deprecated" => value.is_boolean(),
-        "dependentRequired" => value.as_object().is_some_and(|m| m.values().all(strings)),
+        "dependentRequired" => value
+            .as_object()
+            .is_some_and(|m| m.values().all(|names| unique_strings(names, None))),
         // Python `re` and Rust `regex` accept different patterns; normalization
         // also walks the remaining keywords, which tool schemas rarely use.
         "pattern"
@@ -730,6 +752,9 @@ fn schema_is_standard(schema: &Value) -> bool {
         | "propertyNames"
         | "unevaluatedItems"
         | "unevaluatedProperties" => false,
+        // Metaschema keywords, which `check_schema` constrains and tool
+        // schemas have no use for.
+        "$vocabulary" | "$recursiveAnchor" | "$recursiveRef" => false,
         _ => true,
     })
 }
@@ -1078,14 +1103,11 @@ pub struct ChatResponder {
     model: String,
     /// Prompt tokens `_reported_prompt_tokens` leaves out of usage.
     unreported_prompt_tokens: u64,
-    /// `_get_history_tool_calls_cnt`, which numbers K3 tool-call ids.
-    history_tool_calls: i64,
     n: usize,
     logprobs: bool,
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
-    kimi_messages_stream: bool,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -1096,13 +1118,33 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
+    /// The response shape: OpenAI's, or one of the K3 chat encoding's.
+    wire: ChatWire,
+    /// How a K3 stream that cannot finish ends its open choices.
+    interruption: Option<Interruption>,
+}
+
+/// Why a K3 stream ends its open choices as `server_interrupted` rather than
+/// with an error event (`errors_end_choices`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interruption {
+    /// An abort with a status code; the usage summary still follows.
+    Abort,
+    /// An engine error mid-stream; nothing follows the end frames.
+    Error,
 }
 
 impl ChatResponder {
+    /// A K3 stream that sgl-router converts for the Messages API, which
+    /// `serving_chat` serves with `_KIMI_MESSAGES_WIRE` when the
+    /// `x-sgl-messages-stream` header is set: the role frame carries the prompt
+    /// usage, and cached tokens are always reported.
     pub fn use_kimi_messages_stream(&mut self) {
-        self.kimi_messages_stream = true;
-        self.continuous_usage_stats = false;
-        self.settings.enable_cache_report = true;
+        self.wire = std::mem::replace(&mut self.wire, ChatWire::OpenAi).for_messages_stream();
+        if self.wire.is_messages_stream() {
+            self.continuous_usage_stats = false;
+            self.settings.enable_cache_report = true;
+        }
     }
 
     /// `_handle_non_streaming_request` over a `/generate` response.
@@ -1142,6 +1184,9 @@ impl ChatResponder {
             if !tool_calls.is_null() {
                 message["tool_calls"] = tool_calls;
             }
+            if self.wire.kimi_k3().is_some() {
+                finish_type = finish_type.map(|f| kimi_k3_wire::finish_reason(&f).to_owned());
+            }
             choices.push(json!({
                 "index": index,
                 "message": message,
@@ -1150,14 +1195,47 @@ impl ChatResponder {
                 "matched_stop": matched_stop,
             }));
         }
-        unary_reply(
+        let cache_report = self.settings.enable_cache_report;
+        let ChatWire::KimiK3(mut wire) = self.wire else {
+            return unary_reply(
+                &ret,
+                self.n,
+                cache_report,
+                "chat.completion",
+                &self.model,
+                choices,
+            );
+        };
+        let mut response = unary_response(
             &ret,
             self.n,
-            self.settings.enable_cache_report,
+            cache_report,
             "chat.completion",
             &self.model,
             choices,
-        )
+        )?;
+        let rid = response["id"].as_str().unwrap_or_default().to_owned();
+        let created = response["created"].as_u64().unwrap_or_default();
+        response["id"] = json!(wire.response_id(created, &rid));
+        kimi_k3_wire::finalize_usage(&mut response["usage"], cached_per_prompt(&ret, self.n));
+        Some(Reply {
+            status: 200,
+            body: response.to_string(),
+        })
+    }
+
+    /// An error reply in the shape of this response's wire (`error_body`), for
+    /// the host's own errors after lowering as for the engine's.
+    pub fn error_reply(&self, reply: Reply) -> Reply {
+        self.wire.error_reply(reply)
+    }
+
+    /// `response_id`: the K3 wire's own, once a frame set it, else the rid.
+    fn response_id(&self) -> &str {
+        self.wire
+            .kimi_k3()
+            .and_then(KimiK3Wire::id)
+            .unwrap_or(&self.stream.last_id)
     }
 
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
@@ -1191,10 +1269,13 @@ impl ChatResponder {
         if self.stream.done {
             return Ok(Vec::new());
         }
+        let started = self.stream.started;
         let mut events = match data {
             Ok(content) => {
-                if self.kimi_messages_stream
-                    && !self.stream.started
+                // `check_abort`: before a K3 stream starts, a client error is
+                // the reply, as the `HTTPException` handler shapes it.
+                if self.wire.is_kimi_k3_stream()
+                    && !started
                     && let Some(reply) = client_abort_reply(
                         content
                             .meta_info
@@ -1202,12 +1283,22 @@ impl ChatResponder {
                             .and_then(|m| m.finish_reason.as_ref()),
                     )
                 {
-                    return Err(reply);
+                    return Err(self.wire.error_reply(reply));
                 }
                 self.stream.started = true;
                 self.stream_frame(&content)
             }
-            Err(error) => self.stream.error(error)?,
+            // `errors_end_choices`: a K3 stream that fails mid-response ends
+            // its open choices instead of sending an error event.
+            Err(_) if self.wire.kimi_k3().is_some() && started => {
+                self.interruption = Some(Interruption::Error);
+                self.stream.stopped = true;
+                Vec::new()
+            }
+            Err(error) => self
+                .stream
+                .error(error)
+                .map_err(|reply| self.error_reply(reply))?,
         };
         if self.stream.ending() {
             events.extend(self.stream_end());
@@ -1220,11 +1311,15 @@ impl ChatResponder {
         self.stream.done
     }
 
+    /// One `/generate` frame.
     fn stream_frame(&mut self, content: &GenerateResponse) -> Vec<String> {
         let index = u64::from(content.index.unwrap_or(0));
         let mut meta = content.meta_info.clone().unwrap_or_default();
         self.report_prompt_tokens(&mut meta);
         self.stream.record(index, &meta);
+        if let Some(wire) = self.wire.kimi_k3_mut() {
+            wire.response_id(self.created, &meta.id);
+        }
         let (finish_type, matched_stop) = finish_fields(meta.finish_reason.as_ref());
 
         let mut logprobs = None;
@@ -1248,6 +1343,17 @@ impl ChatResponder {
 
         let mut events = Vec::new();
         if let Some(finish_type) = &finish_type {
+            // `errors_end_choices`: a K3 abort with a status code (a client
+            // error before the stream started is already the reply) ends the
+            // open choices.
+            if self.wire.kimi_k3().is_some() && abort_status(meta.finish_reason.as_ref()).is_some()
+            {
+                self.finish_reasons
+                    .push((index, "abort".into(), Value::Null));
+                self.interruption = Some(Interruption::Abort);
+                self.stream.stopped = true;
+                return Vec::new();
+            }
             if let Some(event) = abort_event(meta.finish_reason.as_ref()) {
                 self.stream.stopped = true;
                 return vec![event];
@@ -1258,9 +1364,9 @@ impl ChatResponder {
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
                 index,
-                self.delta_without_reasoning(json!({"role": "assistant", "content": ""})),
+                self.delta(json!({"role": "assistant", "content": ""})),
                 None,
-                self.kimi_messages_stream.then(|| {
+                self.wire.is_messages_stream().then(|| {
                     super::wire::usage(
                         meta.prompt_tokens.into(),
                         0,
@@ -1302,11 +1408,13 @@ impl ChatResponder {
                 .entry(index)
                 .or_insert_with(|| ThinkDetector::new(config.think, &config.options));
             let (mut reasoning, mut normal) = detector.push(&delta);
-            if finish_type.as_deref().is_some_and(|t| t != "abort") {
+            let finishing = finish_type.as_deref().is_some_and(|t| t != "abort");
+            if finishing {
                 let (end_reasoning, end_normal) = detector.finish();
                 reasoning.push_str(&end_reasoning);
                 normal.push_str(&end_normal);
             }
+            let in_reasoning = detector.in_reasoning();
             delta = normal;
             if !reasoning.is_empty() {
                 let usage = self.chunk_usage(index);
@@ -1316,6 +1424,11 @@ impl ChatResponder {
                     remaining_logprobs.take(),
                     usage,
                 ));
+            }
+            if let Some(wire) = self.wire.kimi_k3_mut()
+                && wire.ends_reasoning(index, &reasoning, in_reasoning, finishing)
+            {
+                events.push(self.chunk(index, json!({"reasoning_content": ""}), None, None));
             }
         }
         if let Some(tools) = tools {
@@ -1334,23 +1447,23 @@ impl ChatResponder {
             }
             for call in calls {
                 self.has_tool_calls.insert(index);
-                let mut tool_call = self.tool_call(call.tool_index, &call);
-                // Python streams an id and name only for a non-empty name.
-                if call.name.is_empty() {
-                    tool_call["id"] = Value::Null;
-                    tool_call["function"]["name"] = Value::Null;
+                for tool_call in self.stream_tool_calls(&call) {
+                    let calls = json!([tool_call]);
+                    let mut chunk = self.chunk_json(
+                        index,
+                        self.tool_delta(Value::Null, Some(calls)),
+                        None,
+                        None,
+                    );
+                    chunk["usage"] = usage.clone();
+                    events.push(format!("data: {chunk}\n\n"));
                 }
-                let calls = json!([tool_call]);
-                let mut chunk =
-                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
-                chunk["usage"] = usage.clone();
-                events.push(format!("data: {chunk}\n\n"));
             }
         } else if !delta.is_empty() {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                self.delta_without_reasoning(json!({"content": delta})),
+                self.delta(json!({"content": delta})),
                 remaining_logprobs.take(),
                 usage,
             ));
@@ -1359,14 +1472,39 @@ impl ChatResponder {
             self.settings.reasoning_parser.is_some() || self.settings.tool_call_parser.is_some();
         if remaining_logprobs.is_some() && has_parser {
             let usage = self.chunk_usage(index);
-            events.push(self.chunk(
-                index,
-                self.delta_without_reasoning(json!({})),
-                remaining_logprobs,
-                usage,
-            ));
+            events.push(self.chunk(index, self.delta(json!({})), remaining_logprobs, usage));
         }
         events
+    }
+
+    /// The `ToolCall` deltas one streamed call item sends. Python streams an id
+    /// and name only for a non-empty name; on the K3 wires a continuation delta
+    /// carries only the index and the arguments (`STREAM_DELTA_CONTEXT`), and
+    /// `KimiK3WireResponse` opens a named call with `arguments: ""`
+    /// (`split_tool_call_opening`).
+    fn stream_tool_calls(&self, call: &ToolCallItem) -> Vec<Value> {
+        let named = !call.name.is_empty();
+        let arguments = |arguments: &str| json!({"index": call.tool_index, "function": {"arguments": arguments}});
+        if !named && self.wire.is_kimi_k3_stream() {
+            return vec![arguments(&call.parameters)];
+        }
+        if self.wire.kimi_k3().is_none() {
+            let mut tool_call = self.tool_call(call.tool_index, call);
+            if !named {
+                tool_call["id"] = Value::Null;
+                tool_call["function"]["name"] = Value::Null;
+            }
+            return vec![tool_call];
+        }
+        let opening = ToolCallItem {
+            parameters: String::new(),
+            ..call.clone()
+        };
+        let mut deltas = vec![self.tool_call(call.tool_index, &opening)];
+        if !call.parameters.is_empty() {
+            deltas.push(arguments(&call.parameters));
+        }
+        deltas
     }
 
     /// `token_output_sse_chunks`: a reasoning chunk, a content chunk, then one
@@ -1385,7 +1523,7 @@ impl ChatResponder {
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         if !content.is_empty() {
-            let delta = self.delta_without_reasoning(json!({"content": content}));
+            let delta = self.delta(json!({"content": content}));
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         for piece in pieces {
@@ -1406,12 +1544,7 @@ impl ChatResponder {
             events.push(format!("data: {chunk}\n\n"));
         }
         if logprobs.is_some() {
-            events.push(self.chunk(
-                index,
-                self.delta_without_reasoning(json!({})),
-                logprobs,
-                usage,
-            ));
+            events.push(self.chunk(index, self.delta(json!({})), logprobs, usage));
         }
         events
     }
@@ -1423,26 +1556,54 @@ impl ChatResponder {
         self.stream.done = true;
         let mut events = Vec::new();
         if !self.stream.failed && self.stream.started {
+            if self.interruption.is_some() {
+                // `end_frames(close_open_choices=True)`: a choice that has not
+                // finished ends as an abort.
+                for index in 0..self.n as u64 {
+                    if !self.finish_reasons.iter().any(|(i, ..)| *i == index) {
+                        self.finish_reasons
+                            .push((index, "abort".into(), Value::Null));
+                    }
+                }
+            }
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
-                let mut chunk =
-                    self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
-                let tool_calls = self.has_tool_calls.contains(&index);
-                chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
-                    "tool_calls".into()
-                } else {
-                    finish_type.into()
+                let mut chunk = self.chunk_json(index, self.delta(json!({})), None, None);
+                // A call the stream left open does not finish as `tool_calls`.
+                let tool_calls = self.has_tool_calls.contains(&index)
+                    && !self
+                        .tool_detectors
+                        .get(&index)
+                        .is_some_and(|detector| detector.has_incomplete_call());
+                let finish_reason = match finish_type.as_str() {
+                    "stop" if tool_calls => "tool_calls",
+                    _ if self.wire.kimi_k3().is_some() => kimi_k3_wire::finish_reason(&finish_type),
+                    _ => &finish_type,
                 };
+                chunk["choices"][0]["finish_reason"] = json!(finish_reason);
                 chunk["choices"][0]["matched_stop"] = matched_stop;
+                if self.wire.kimi_k3().is_some() {
+                    // `choice_usage`: each choice's end frame carries its usage.
+                    let (mut usage, cached) = self.stream.reported_choice_usage(index);
+                    kimi_k3_wire::finalize_usage(&mut usage, cached);
+                    chunk["choices"][0]["usage"] = usage;
+                }
                 events.push(format!("data: {chunk}\n\n"));
             }
-            if self.include_usage {
+            // A stream that failed mid-response sends no usage summary.
+            if self.include_usage && self.interruption != Some(Interruption::Error) {
+                let mut usage = self
+                    .stream
+                    .total_usage(self.n, self.settings.enable_cache_report);
+                if self.wire.kimi_k3().is_some() {
+                    kimi_k3_wire::finalize_usage(&mut usage, self.stream.cached_per_prompt(self.n));
+                }
                 let chunk = json!({
-                    "id": self.stream.last_id,
+                    "id": self.response_id(),
                     "object": "chat.completion.chunk",
                     "created": self.created,
                     "model": self.model,
                     "choices": [],
-                    "usage": self.stream.total_usage(self.n, self.settings.enable_cache_report),
+                    "usage": usage,
                 });
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1461,23 +1622,11 @@ impl ChatResponder {
         }
     }
 
-    /// A `ToolCall` as Pydantic dumps it, with `_process_tool_call_id`'s id.
+    /// A `ToolCall` as Pydantic dumps it, with `_process_tool_call_id`'s id: a
+    /// uuid for every parser served here, Kimi-K3's included.
     fn tool_call(&self, index: i64, call: &ToolCallItem) -> Value {
-        let id = match self
-            .parsing
-            .text_parsers()
-            .1
-            .map(|(parser, _)| parser.as_str())
-        {
-            Some("kimi_k3") => format!(
-                "{}:{}",
-                call.name,
-                self.history_tool_calls + call.tool_index
-            ),
-            _ => tool_call_id(),
-        };
         json!({
-            "id": id,
+            "id": tool_call_id(),
             "index": index,
             "type": "function",
             "function": {"name": call.name, "arguments": call.parameters},
@@ -1498,16 +1647,19 @@ impl ChatResponder {
         )
     }
 
+    /// `ChatCompletionResponseStreamChoice._serialize` omits absent tool calls.
     fn tool_delta(&self, content: Value, calls: Option<Value>) -> Value {
-        let mut delta = self.delta_without_reasoning(json!({"role": null, "content": content}));
+        let mut delta = self.delta(json!({"role": null, "content": content}));
         if let Some(calls) = calls {
             delta["tool_calls"] = calls;
         }
         delta
     }
 
-    fn delta_without_reasoning(&self, mut delta: Value) -> Value {
-        if !self.kimi_messages_stream {
+    /// A `DeltaMessage`, whose unset `reasoning_content` OpenAI's wire sends as
+    /// null; `chunk_json` drops it with the other null fields on the K3 wires.
+    fn delta(&self, mut delta: Value) -> Value {
+        if delta.get("reasoning_content").is_none() {
             delta["reasoning_content"] = Value::Null;
         }
         delta
@@ -1520,8 +1672,15 @@ impl ChatResponder {
         logprobs: Option<Value>,
         usage: Option<Value>,
     ) -> Value {
+        // The K3 wires' deltas leave out null fields (`omit_null_delta`).
+        let delta = match delta {
+            Value::Object(fields) if self.wire.is_kimi_k3_stream() => {
+                Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null()).collect())
+            }
+            delta => delta,
+        };
         let mut chunk = json!({
-            "id": self.stream.last_id,
+            "id": self.response_id(),
             "object": "chat.completion.chunk",
             "created": self.created,
             "model": self.model,
@@ -1580,6 +1739,125 @@ impl ChatResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `parallel_tool_calls` is read as pydantic's lax `bool`: a false word
+    /// or 0 limits K3's tags to one call as `false` does, a true one keeps
+    /// them parallel, and a value pydantic refuses, `null` included, goes to
+    /// the engine for its 400.
+    #[test]
+    fn parallel_tool_calls_is_a_lax_bool() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let lower = |choice: &str, parallel: Option<Value>| {
+            let mut body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": choice,
+            });
+            if let Some(parallel) = parallel {
+                body["parallel_tool_calls"] = parallel;
+            }
+            let (generate, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )?;
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            Ok(
+                serde_json::from_str::<Value>(sampling["structural_tag"].as_str().unwrap())
+                    .unwrap(),
+            )
+        };
+        // The auto tag stops after its first call, then admits the message close.
+        let auto_serial = |tag: Value| tag["format"]["type"] == "sequence";
+        // The forced tag's tools section holds the one call itself.
+        let forced_serial = |tag: Value| tag["format"]["elements"][1]["content"]["type"] == "tag";
+        for (parallel, serial) in [
+            (None, false),
+            (Some(json!(true)), false),
+            (Some(json!("true")), false),
+            (Some(json!("YES")), false),
+            (Some(json!(1)), false),
+            (Some(json!(false)), true),
+            (Some(json!("false")), true),
+            (Some(json!("0")), true),
+            (Some(json!("Off")), true),
+            (Some(json!(0)), true),
+            (Some(json!(0.0)), true),
+        ] {
+            assert_eq!(
+                auto_serial(lower("auto", parallel.clone()).unwrap()),
+                serial,
+                "{parallel:?}"
+            );
+            assert_eq!(
+                forced_serial(lower("required", parallel.clone()).unwrap()),
+                serial,
+                "{parallel:?}"
+            );
+        }
+        for parallel in [
+            json!(null),
+            json!("maybe"),
+            json!(2),
+            json!([false]),
+            json!({}),
+        ] {
+            assert_eq!(
+                lower("auto", Some(parallel.clone())).err(),
+                Some(Unsupported("unparsed_request")),
+                "{parallel}"
+            );
+        }
+    }
+
+    /// Without a tool parser, a forced call's JSON schema allows one call for a
+    /// lax false `parallel_tool_calls` (`maxItems: 1`) and any number for a
+    /// true one.
+    #[test]
+    fn parallel_tool_calls_bounds_the_forced_call_schema() {
+        let lower = |parallel: Value| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": "required",
+                "parallel_tool_calls": parallel,
+            });
+            let (generate, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            serde_json::from_str::<Value>(sampling["json_schema"].as_str().unwrap()).unwrap()
+        };
+        for (parallel, max_items) in [
+            (json!(true), Value::Null),
+            (json!("yes"), Value::Null),
+            (json!(false), json!(1)),
+            (json!("false"), json!(1)),
+            (json!(0), json!(1)),
+        ] {
+            assert_eq!(lower(parallel.clone())["maxItems"], max_items, "{parallel}");
+        }
+    }
 
     /// Kimi K3 starts in reasoning unless the merged kwargs turn `thinking` off;
     /// a parser the port does not cover keeps its own default.
@@ -1897,8 +2175,396 @@ mod tests {
         }
     }
 
+    /// A K3 request with ordinary and deferred tools whose `tool_choice` forces
+    /// a call gets the forced-call tag and tools-close stop, and its output's
+    /// calls are parsed as under `auto`. Another tool parser has no such tag.
+    #[test]
+    fn forced_tool_choice_lowers_and_parses_kimi_k3_calls() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let tools = json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "get_time"}},
+            {"type": "function", "defer_loading": true, "function": {
+                "name": "DeferredToolPlaceholder", "parameters": {"type": "object", "properties": {}}}},
+        ]);
+        let output = "I need the weather.<|close|>think<|sep|><|open|>tools<|sep|>\
+            <|open|>call tool=\"get_weather\" index=\"1\"<|sep|>\
+            <|open|>argument key=\"city\" type=\"string\"<|sep|>Paris<|close|>argument<|sep|>\
+            <|close|>call<|sep|>";
+        for (choice, callable) in [
+            (
+                json!("required"),
+                vec!["get_weather", "get_time", "DeferredToolPlaceholder"],
+            ),
+            (
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                vec!["get_weather"],
+            ),
+        ] {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": tools,
+                "tool_choice": choice,
+            });
+            let lower = |settings: &OpenAiSettings| {
+                lower_chat(
+                    &serde_json::to_vec(&body).unwrap(),
+                    &OpenAiHeaders::default(),
+                    settings,
+                    &k3,
+                    |_: &Value| Some(vec![1]),
+                    None,
+                )
+            };
+            let (generate, responder) = lower(&settings).unwrap();
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            let tag: Value =
+                serde_json::from_str(sampling["structural_tag"].as_str().unwrap()).unwrap();
+            let calls = &tag["format"]["elements"][1]["content"]["tags"];
+            let names: Vec<&str> = calls
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|call| call["begin"].as_str().unwrap())
+                .map(|begin| begin.split('"').nth(1).unwrap())
+                .collect();
+            assert_eq!(names, callable, "{choice}");
+            assert_eq!(sampling["stop"], json!([KIMI_K3_TOOLS_CLOSE]), "{choice}");
+
+            let frame: GenerateResponse = serde_json::from_value(json!({
+                "text": output,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": {"type": "stop", "matched": KIMI_K3_TOOLS_CLOSE},
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                },
+            }))
+            .unwrap();
+            let reply = responder.unary(vec![frame]).expect("unary reply");
+            let choice_out = &serde_json::from_str::<Value>(&reply.body).unwrap()["choices"][0];
+            assert_eq!(choice_out["finish_reason"], "tool_calls", "{choice}");
+            let message = &choice_out["message"];
+            assert_eq!(message["reasoning_content"], "I need the weather.");
+            assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
+            assert_eq!(
+                message["tool_calls"][0]["function"]["arguments"],
+                "{\"city\": \"Paris\"}"
+            );
+
+            let qwen = OpenAiSettings {
+                tool_call_parser: Some("qwen3_coder".into()),
+                ..settings.clone()
+            };
+            assert_eq!(lower(&qwen).err(), Some(Unsupported("tool_choice")));
+
+            // Unreported or above `OFF`, the engine's forced grammar may hold
+            // every tool strict, which this tag does not.
+            for level in [None, Some(1), Some(2)] {
+                let strict = OpenAiSettings {
+                    tool_strict_level: level,
+                    ..settings.clone()
+                };
+                assert_eq!(
+                    lower(&strict).err(),
+                    Some(Unsupported("tool_strict_level")),
+                    "{choice} {level:?}"
+                );
+            }
+        }
+    }
+
+    /// A reported `SGLANG_TOOL_STRICT_LEVEL` above `OFF` leaves a request
+    /// whose tools a tool parser constrains to the engine, `tool_choice:
+    /// "none"` aside. An unreported level still lowers `auto`, which assumes
+    /// the default.
+    #[test]
+    fn a_strict_level_above_off_leaves_tool_requests_to_the_engine() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let lower = |choice: &str, parser: Option<&str>, level: Option<i64>| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "time?"}],
+                "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                "tool_choice": choice,
+            });
+            let settings = OpenAiSettings {
+                tool_call_parser: parser.map(Into::into),
+                tool_strict_level: level,
+                ..OpenAiSettings::default()
+            };
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .map(|_| ())
+        };
+        for level in [None, Some(0)] {
+            assert_eq!(lower("auto", Some("kimi_k3"), level), Ok(()), "{level:?}");
+        }
+        for level in [Some(1), Some(2)] {
+            assert_eq!(
+                lower("auto", Some("kimi_k3"), level),
+                Err(Unsupported("tool_strict_level")),
+                "{level:?}"
+            );
+            assert_eq!(lower("none", Some("kimi_k3"), level), Ok(()), "{level:?}");
+            // Without a tool parser the tools only reach the prompt.
+            assert_eq!(lower("auto", None, level), Ok(()), "{level:?}");
+        }
+    }
+
+    /// A K3 request with ordinary and deferred tools and `tool_choice: "none"`
+    /// gets the nonempty-response tag, no tools-close stop, and its output as
+    /// content. Another constraint or tool parser leaves it untagged.
+    #[test]
+    fn none_tool_choice_constrains_kimi_k3_to_a_response() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [
+                {"type": "function", "function": {"name": "get_time"}},
+                {"type": "function", "defer_loading": true, "function": {
+                    "name": "DeferredToolPlaceholder", "parameters": {"type": "object", "properties": {}}}},
+            ],
+            "tool_choice": "none",
+        });
+        let lower = |body: &Value, settings: &OpenAiSettings| {
+            lower_chat(
+                &serde_json::to_vec(body).unwrap(),
+                &OpenAiHeaders::default(),
+                settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+        };
+        let (generate, responder) = lower(&body, &settings).unwrap();
+        let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+        let tag: Value =
+            serde_json::from_str(sampling["structural_tag"].as_str().unwrap()).unwrap();
+        let response = &tag["format"]["elements"][0]["elements"];
+        assert_eq!(response[0]["begin"], "<|open|>response<|sep|>");
+        assert_eq!(response[1]["begin"], "");
+        assert!(
+            sampling.get("stop").is_none_or(Value::is_null),
+            "{sampling}"
+        );
+
+        let output = "Greet back.<|close|>think<|sep|>\
+            <|open|>response<|sep|>Hello!<|close|>response<|sep|><|close|>message<|sep|>";
+        let frame: GenerateResponse = serde_json::from_value(json!({
+            "text": output,
+            "output_ids": [2],
+            "meta_info": {
+                "id": "r",
+                "finish_reason": {"type": "stop"},
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+            },
+        }))
+        .unwrap();
+        let reply = responder.unary(vec![frame]).expect("unary reply");
+        let choice = &serde_json::from_str::<Value>(&reply.body).unwrap()["choices"][0];
+        assert_eq!(choice["message"]["reasoning_content"], "Greet back.");
+        assert_eq!(choice["message"]["content"], "Hello!");
+        assert_eq!(choice["message"]["tool_calls"], Value::Null);
+
+        // `to_sampling_params` only warns: another constraint wins, unserved.
+        let mut constrained = body.clone();
+        constrained["regex"] = json!("[a-z]+");
+        let (generate, _) = lower(&constrained, &settings).unwrap();
+        let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+        assert!(sampling.get("structural_tag").is_none_or(Value::is_null));
+
+        let qwen = OpenAiSettings {
+            tool_call_parser: Some("qwen3_coder".into()),
+            ..settings.clone()
+        };
+        let (generate, _) = lower(&body, &qwen).unwrap();
+        let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+        assert!(sampling.get("structural_tag").is_none_or(Value::is_null));
+    }
+
+    /// A K3 stream asking for `internal_content` goes to the engine, which
+    /// keeps the token provenance it needs; other models ignore the option.
+    #[test]
+    fn kimi_k3_internal_content_goes_to_the_engine() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let lower = |model: &ChatModel| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "stream_options": {"include_internal_content": true},
+            });
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .err()
+            .map(|reason| reason.0)
+        };
+        assert_eq!(lower(&k3), Some("internal_content"));
+        assert_eq!(lower(&ChatModel::default()), None);
+    }
+
+    /// A K3 stream sgl-router converts for the Messages API takes
+    /// `_KIMI_MESSAGES_WIRE`: OpenAI's ids and finish reasons, deltas without
+    /// null fields, the prompt usage on the role frame, continuation tool-call
+    /// deltas with only the index and arguments, and a client abort before the
+    /// stream starts as the K3 error reply.
+    #[test]
+    fn kimi_k3_messages_stream_takes_the_messages_wire() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let responder = || {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "time?"}],
+                "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                "stream": true,
+            });
+            let (_, mut responder) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            responder.use_kimi_messages_stream();
+            responder
+        };
+        let frame = |text: &str, finish_reason: Value| -> GenerateResponse {
+            serde_json::from_value(json!({
+                "text": text,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": 5,
+                    "completion_tokens": 1,
+                    "cached_tokens": 2,
+                },
+            }))
+            .unwrap()
+        };
+        let chunks = |events: Vec<String>| -> Vec<Value> {
+            events
+                .iter()
+                .filter_map(|e| serde_json::from_str(e.strip_prefix("data: ")?.trim()).ok())
+                .collect()
+        };
+
+        let mut stream = responder();
+        let mut events = stream
+            .stream_data(Ok(frame(
+                "<|open|>tools<|sep|><|open|>call tool=\"get_time\" index=\"1\"<|sep|>",
+                Value::Null,
+            )))
+            .unwrap();
+        events.extend(
+            stream
+                .stream_data(Ok(frame(
+                    "<|close|>call<|sep|>",
+                    json!({"type": "abort", "message": "Cancelled."}),
+                )))
+                .unwrap(),
+        );
+        events.extend(stream.stream_end());
+        let chunks = chunks(events);
+        assert!(chunks.iter().all(|c| c["id"] == "r"), "{chunks:?}");
+        let role = &chunks[0];
+        assert_eq!(
+            role["choices"][0]["delta"],
+            json!({"role": "assistant", "content": ""})
+        );
+        // K3's generation stub is left out of the reported prompt tokens.
+        assert_eq!(role["usage"]["prompt_tokens"], 2);
+        assert_eq!(role["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+        let calls: Vec<&Value> = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+            .collect();
+        assert_eq!(calls[0][0]["function"]["name"], "get_time");
+        assert_eq!(calls[0][0]["function"]["arguments"], "{");
+        for call in &calls[1..] {
+            let keys: Vec<&String> = call[0].as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["function", "index"], "{call}");
+        }
+        for chunk in &chunks {
+            let delta = &chunk["choices"][0]["delta"];
+            assert!(
+                delta
+                    .as_object()
+                    .is_none_or(|d| d.values().all(|v| !v.is_null()))
+            );
+        }
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c["choices"][0]["finish_reason"] == "abort")
+        );
+
+        let mut aborted = responder();
+        let reply = aborted
+            .stream_data(Ok(frame(
+                "",
+                json!({"type": "abort", "message": "Rejected.", "status_code": 429}),
+            )))
+            .unwrap_err();
+        assert_eq!(reply.status, 429);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["error"]["message"], "Rejected.");
+    }
+
     /// The usage of a one-frame chat reply with cache reporting on: unary
-    /// without `stream_options`, streamed with them.
+    /// without `stream_options`, streamed with them. A K3 stream has no
+    /// continuous usage; its first usage is on the choice's end frame.
     fn one_frame_usage(
         model: &ChatModel,
         stream_options: Option<&Value>,
@@ -1944,7 +2610,13 @@ mod tests {
         events
             .iter()
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
-            .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
+            .find_map(|chunk| {
+                let choice_usage = chunk["choices"].get(0).and_then(|c| c.get("usage"));
+                choice_usage
+                    .or_else(|| chunk.get("usage"))
+                    .filter(|u| !u.is_null())
+                    .cloned()
+            })
             .expect("usage chunk")
     }
 }

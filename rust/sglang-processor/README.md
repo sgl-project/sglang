@@ -304,8 +304,25 @@ needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
 that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
-values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/kimi_k3_tag.rs`;
-`tests/fixtures/openai_parity/kimi-k3.json` checks it byte for byte.
+values by their schemas. Kimi-K3's tool-call structural tags, for `auto`, for a
+`required` or named `tool_choice` over non-strict tools, and for `none` over
+declared tools, are in `openai/kimi_k3_tag.rs`, built from the xgrammar
+formats in `openai/structural_tag.rs`, which dumps each as the xgrammar pinned
+in `python/pyproject.toml` does;
+`tests/fixtures/openai_parity/kimi-k3.json` checks them byte for byte.
+`openai/chat/tools.rs` builds the request's tool-call constraint (K3's tag, or
+without a tool parser the forced call's JSON schema) and sets it beside the
+request's own `regex`, `ebnf` and `response_format` as `to_sampling_params`
+does: a forced call replaces a JSON `response_format` that K3's renderer
+states in the prompt, and beside any other of them is Python's 400, which the
+engine returns. The lowered chat path serves a forced `tool_choice` under a
+tool parser only for `kimi_k3`. The grammars model only the default
+`SGLANG_TOOL_STRICT_LEVEL`, `OFF`: above it Python constrains `auto` over any
+tools, and at `PARAMETER` holds every tool strict. `/server_info` reports the
+level as `tool_strict_level`. Above `OFF`, a request whose tools a tool parser
+constrains goes to the engine, and so does a forced `tool_choice` when the
+engine does not report the level; `auto` then assumes `OFF`. The Rust server
+refuses any other level at startup.
 
 Pass-through for parsing:
 - Other reasoning parsers go through
@@ -333,6 +350,8 @@ lower_chat(body, &headers, &settings, &chat_model, render, tokenizer) -> Result<
 responder.unary(items) / responder.stream_data(item) -> OpenAI JSON or SSE events
 // item is Result<GenerateResponse, GenerateStreamError>; unary accepts a Vec of items
 responder.stream_end() // after the transport receives [DONE]
+responder.rejected(error) / responder.malformed_output(field) -> Reply // in the response's shape
+chat_responder.error_reply(reply) -> Reply // a host's own error after lowering, in the response's shape
 ```
 
 SGLang-only: Python's OpenAI layer (`entrypoints/openai/`) over the engine's
@@ -350,9 +369,23 @@ Chat splits reasoning with `think/`, and serves only the parser names
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
 (`openai/chat/tools.rs`), and the model's array comes back as `content`,
-as SGLang returns it without a parser. A forced call or strict tools under a
-tool-call parser or a chat encoding spec, and tool schemas with definitions
-nested below their root, are `Unsupported`.
+as SGLang returns it without a parser. Under the `kimi_k3` tool parser a
+forced call takes K3's structural tag (above). Strict tools under a tool-call
+parser or a chat encoding spec, a forced call under any other, and a forced
+call over tool schemas with definitions nested below their root, are
+`Unsupported`.
+
+A `kimi_k3` chat encoding answers chat in Kimi-K3's shape (`openai/kimi_k3_wire.rs`,
+after `kimi_k3_wire.py`): `chatcmpl-` ids, deltas without null fields, a
+`reasoning_content: ""` frame where reasoning ends, tool calls opened with
+empty arguments, each choice's usage on its end frame, both usage details,
+`server_interrupted` for an abort, a stream that fails mid-response ending its
+choices, and errors under an `error` key. A K3 stream that sgl-router converts
+for the Messages API takes `_KIMI_MESSAGES_WIRE` instead
+(`ChatResponder::use_kimi_messages_stream`): deltas without null fields and a
+client error before the stream starts as the reply, with OpenAI's ids, finish
+reasons and errors. Its usage headers are not sent, and a stream asking for
+`internal_content` is `Unsupported`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>

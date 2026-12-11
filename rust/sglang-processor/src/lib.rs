@@ -22,6 +22,8 @@ mod parser;
 mod py;
 #[cfg(feature = "render")]
 mod render;
+#[cfg(any(feature = "openai", feature = "render"))]
+mod schema_defs;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod think;
 #[cfg(feature = "tokenizer")]
