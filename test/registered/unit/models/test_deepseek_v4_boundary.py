@@ -18,6 +18,42 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestHcConsumer(unittest.TestCase):
+    def test_draft_attention_boundary_keeps_its_bf16_consumer_contract(self):
+        from sglang.srt.layers.layernorm import RMSNorm
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+
+        attention = DSparkAttention.__new__(DSparkAttention)
+        torch.nn.Module.__init__(attention)
+        norm = RMSNorm(5120, eps=1e-6).to(dtype=torch.bfloat16)
+        hc = mhc.HcSubLayer(
+            mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, True),
+            torch.empty(24, 20480),
+            torch.ones(3),
+            torch.zeros(24),
+            norm,
+        )
+        layer = SimpleNamespace(
+            boundary_mhc_fusions=True,
+            mega_mhc_enabled_phases=(True, True),
+            engram=None,
+            self_attn=attention,
+            attn_hc=hc,
+            input_layernorm=norm,
+        )
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2):
+            batch = SimpleNamespace(forward_mode=mode)
+            next_boundary = (
+                boundary.HcRead(layer, True)
+                .bind(batch, boundary.LayerCall())
+                .next_boundary
+            )
+            self.assertTrue(next_boundary.norm_fusable)
+            self.assertTrue(next_boundary.mega_mhc_enabled)
+            self.assertFalse(next_boundary.accepts_mxfp8)
+            self.assertFalse(next_boundary.accepts_mxfp8_deepgemm)
+            self.assertIs(next_boundary.hc, hc)
+
     def test_dspark_tap_hands_materialized_stream_to_next_layer(self):
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
