@@ -1816,6 +1816,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>fp8</code>, <code>mxfp8</code></td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-dflash-lm-head-dtype`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFLASH only. Online quantized dtype for the draft's projection through the shared target lm_head; quantized once before CUDA graph capture while leaving the target lm_head weight untouched in exact precision for verification. `nvfp4` repacks to Marlin W4A16 (~0.56 bytes/param, NVIDIA Blackwell SM100+) and `fp8` uses per-row `torch._scaled_mm` (~1 byte/param, NVIDIA CUDA SM89+ or ROCm gfx95x). Online target weight updates are unsupported while enabled. Keeps the lm_head's own dtype if unset.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>fp8</code>, <code>nvfp4</code></td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-moe-runner-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE runner backend for the speculative draft model, see `--moe-runner-backend` for options. For the algorithms that use it, unset means the target's resolved runner (`flashinfer_megamoe` gives `flashinfer_trtllm`, `lora_*` gives `auto`); the others keep the target's runner unchanged. Which algorithms use it: [MoE backends for the draft model](/docs/advanced_features/speculative_decoding#moe-backends-for-the-draft-model).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>

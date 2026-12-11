@@ -193,7 +193,6 @@ class Spec(msgspec.Struct):
             "weight updates are unsupported while enabled. Default keeps the "
             "lm_head's own dtype.",
             choices=["fp8", "nvfp4"],
-            resolvable=True,
         ),
     ] = None
     speculative_draft_window_size: A[

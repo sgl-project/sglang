@@ -1300,21 +1300,25 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self._install_draft_l2_prefetch()
             if self._draft_sampler is None and self._draft_lm_head_dtype is not None:
                 lm_head = unwrap_lora_layer(
-                    getattr(self._target_worker.model_runner.model, "lm_head", None)
+                    self._target_worker.model_runner.model.lm_head
                 )
-                if lm_head is not None:
-                    if self.selector is not None and self.draft_model.lm_head is None:
+                if self.selector is not None:
+                    if self._fused_select is not None:
+                        if self._target_tp_rank == 0:
+                            logger.warning(
+                                "Ignoring --speculative-dflash-lm-head-dtype=%s "
+                                "because DFlash2 fused selection is enabled.",
+                                self._draft_lm_head_dtype,
+                            )
+                    elif self.draft_model.lm_head is None:
                         self.draft_model.lm_head = lm_head
                         self.draft_model.draft_lm_head_cache = _prepare_draft_lm_head(
                             lm_head, self._draft_lm_head_dtype
                         )
-                    elif (
-                        self.lilicorr is not None
-                        and self._lilicorr_lm_head_cache is None
-                    ):
-                        self._lilicorr_lm_head_cache = _prepare_draft_lm_head(
-                            lm_head, self._draft_lm_head_dtype
-                        )
+                elif self.lilicorr is not None and self._lilicorr_lm_head_cache is None:
+                    self._lilicorr_lm_head_cache = _prepare_draft_lm_head(
+                        lm_head, self._draft_lm_head_dtype
+                    )
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
@@ -1506,13 +1510,30 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
-            self.draft_model.draft_lm_head_cache = _prepare_draft_lm_head(
-                lm_head, self._draft_lm_head_dtype
-            )
             if self._runtime is not None:
                 sampler = self._runtime.draft_sampler(lm_head)
                 if sampler is not None:
+                    if (
+                        self._draft_lm_head_dtype is not None
+                        and self._target_tp_rank == 0
+                    ):
+                        logger.warning(
+                            "Ignoring --speculative-dflash-lm-head-dtype=%s because "
+                            "the bound DFLASH runtime provides its own draft sampler.",
+                            self._draft_lm_head_dtype,
+                        )
                     return _BoundRuntimeDraftSampler(sampler)
+            if self._fused_select is not None:
+                if self._draft_lm_head_dtype is not None and self._target_tp_rank == 0:
+                    logger.warning(
+                        "Ignoring --speculative-dflash-lm-head-dtype=%s because "
+                        "DFlash2 fused selection is enabled.",
+                        self._draft_lm_head_dtype,
+                    )
+            else:
+                self.draft_model.draft_lm_head_cache = _prepare_draft_lm_head(
+                    lm_head, self._draft_lm_head_dtype
+                )
             if self._target_tp_rank == 0:
                 logger.info(
                     "DFLASH selector decode folded into the draft cuda graph "

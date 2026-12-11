@@ -149,12 +149,16 @@ def test_resolve_dflash_lm_head_dtype_platform_guards():
 
 
 def test_prepare_skips_ineligible_and_preserves_target_weight():
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _unsupported_derived_weight_cache_error,
+    )
+
     w = torch.randn(32, 64, dtype=torch.bfloat16)
     head = nn.Embedding.from_pretrained(w.clone(), freeze=True)
     assert quant.prepare_dflash_draft_lm_head(head, None, num_org=32) is None
     assert quant.prepare_dflash_draft_lm_head(head, "nvfp4", num_org=32) is None  # CPU
     assert quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=32) is None  # CPU
-    assert not hasattr(head, "_derived_weight_cache_error")
+    assert _unsupported_derived_weight_cache_error(head) is None
     assert torch.equal(head.weight, w)
 
     # Already-quantized head never gets re-quantized
@@ -168,16 +172,16 @@ def test_prepare_skips_ineligible_and_preserves_target_weight():
             )
             is None
         )
-        assert not hasattr(qhead, "_derived_weight_cache_error")
+        assert _unsupported_derived_weight_cache_error(qhead) is None
 
         # K not divisible by 16 or zero org-vocab skips cleanly
         unaligned = nn.Embedding.from_pretrained(
             torch.randn(32, 24, dtype=torch.bfloat16), freeze=True
         )
         assert quant.prepare_dflash_draft_lm_head(unaligned, "fp8", num_org=32) is None
-        assert not hasattr(unaligned, "_derived_weight_cache_error")
+        assert _unsupported_derived_weight_cache_error(unaligned) is None
         assert quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=0) is None
-        assert not hasattr(head, "_derived_weight_cache_error")
+        assert _unsupported_derived_weight_cache_error(head) is None
 
 
 def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
@@ -200,7 +204,6 @@ def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
     assert (cache.num_org, cache.hidden_size) == (24, 64)
     assert cache.w_fp8 is not None and cache.w_fp8.shape == (24, 64)
     assert cache.w_scale_t is not None and cache.w_scale_t.shape == (1, 24)
-    assert not hasattr(head, "_dflash_draft_lm_head_cache")
     assert torch.equal(head.weight, w)
 
     error = _unsupported_derived_weight_cache_error(target_model)
@@ -400,6 +403,45 @@ def test_worker_maybe_build_draft_sampler_wiring():
     prep_mock.assert_called_once_with(
         lm_head, "nvfp4", num_org=32, is_quantized=False, has_org_vocab=True
     )
+
+    # 2b. Selector with fused_select active skips preparation and logs a warning.
+    fused_worker = make_worker(selector=object(), dtype="nvfp4")
+    fused_worker._fused_select = object()
+    with (
+        mock.patch.object(worker_mod, "get_exec", return_value=fake_exec),
+        mock.patch.object(
+            worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
+        ) as prep_mock,
+        mock.patch.object(
+            worker_mod, "_SelectorDraftSampler", return_value="fused_selector_sampler"
+        ),
+        mock.patch.object(worker_mod.logger, "warning") as warn_mock,
+    ):
+        assert fused_worker._maybe_build_draft_sampler() == "fused_selector_sampler"
+    assert fused_worker.draft_model.draft_lm_head_cache is None
+    prep_mock.assert_not_called()
+    warn_mock.assert_called_once()
+    assert "fused selection" in warn_mock.call_args.args[0]
+
+    # 2c. Selector with a bound runtime draft sampler skips preparation and warns.
+    runtime_sampler = object()
+    runtime_worker = make_worker(selector=object(), dtype="fp8")
+    runtime_worker._runtime = SimpleNamespace(
+        draft_sampler=mock.Mock(return_value=runtime_sampler)
+    )
+    with (
+        mock.patch.object(
+            worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
+        ) as prep_mock,
+        mock.patch.object(worker_mod.logger, "warning") as warn_mock,
+    ):
+        bound = runtime_worker._maybe_build_draft_sampler()
+    assert isinstance(bound, worker_mod._BoundRuntimeDraftSampler)
+    assert bound.runtime_sampler is runtime_sampler
+    assert runtime_worker.draft_model.draft_lm_head_cache is None
+    prep_mock.assert_not_called()
+    warn_mock.assert_called_once()
+    assert "bound DFLASH runtime" in warn_mock.call_args.args[0]
 
     # 3. LiLiCorr path passes quant_cache into build_lilicorr_draft_sampler.
     lilicorr_worker = make_worker(lilicorr=object(), dtype="fp8")
