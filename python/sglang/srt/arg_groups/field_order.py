@@ -609,5 +609,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "moe_topk_norm_calibration",
+    "moe_k_train",
 )
 # fmt: on

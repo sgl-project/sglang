@@ -1990,6 +1990,18 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>deep_gemm</code>, <code>triton</code>, <code>flashinfer_trtllm</code>, <code>experimental_sgl_trtllm</code>, <code>flashinfer_trtllm_routed</code>, <code>flashinfer_cutlass</code>, <code>flashinfer_mxfp4</code>, <code>flashinfer_cutedsl</code>, <code>flashinfer_megamoe</code>, <code>cutlass</code>, <code>aiter</code>, <code>marlin</code>, <code>humming</code>, <code>experimental_sgl_marlin</code>, <code>lora_cutedsl</code>, <code>lora_triton</code>, <code>lora_marlin</code>, <code>hpc_ops</code>, <code>gluon</code>, <code>megamoe</code>, <code>intel_xpu</code></td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-topk-norm-calibration`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Test-time TopK norm calibration mode for dynamic <code>num_experts_per_tok</code> ("Watch Your Norms", Eq. 4 <code>token_alpha</code>). <code>none</code> disables calibration; <code>token_alpha</code> scales renormalized routed top-<code>r</code> weights by <code>sum(top-r probs) / sum(top-k_train probs)</code> when <code>r != k_train</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>token_alpha</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-k-train`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Training-time top-k value (<code>k_train</code>) used as the reference probability mass denominator by <code>--moe-topk-norm-calibration token_alpha</code>. Defaults to the checkpoint's unmodified <code>num_experts_per_tok</code> before <code>--json-model-override-args</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>int (&gt;= 1) or None</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--flashinfer-mxfp4-moe-precision`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose the computation precision of flashinfer mxfp4 moe. On SM90, `fp8` selects the Humming-style MXFP4-weight x FP8-activation path introduced by FlashInfer #3738 and requires FlashInfer &gt;= 0.6.18.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`default`</td>
