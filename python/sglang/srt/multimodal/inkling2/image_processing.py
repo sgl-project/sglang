@@ -4,6 +4,8 @@ import base64
 import io
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -75,6 +77,32 @@ def _decode_rgb(image_bytes: bytes) -> np.ndarray:
     return (
         (rgba[:, :, :3] * alpha + background[:, :, None] * (255 - alpha) + 127) // 255
     ).astype(np.uint8)
+
+
+def _host_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
+
+
+_ENCODE_POOL: ThreadPoolExecutor | None = None
+_ENCODE_POOL_THREADS = 0
+_ENCODE_POOL_LOCK = threading.Lock()
+
+
+def _encode_pool(threads: int) -> ThreadPoolExecutor:
+    global _ENCODE_POOL, _ENCODE_POOL_THREADS
+    # Created on the first request that needs it, never larger than the CPUs this
+    # process may run on. One pool per process: with --tokenizer-worker-num > 1
+    # each worker process has its own, so the total is workers x threads.
+    threads = max(1, min(threads, _host_cpus()))
+    with _ENCODE_POOL_LOCK:
+        if _ENCODE_POOL is None or _ENCODE_POOL_THREADS != threads:
+            _ENCODE_POOL = ThreadPoolExecutor(
+                max_workers=threads, thread_name_prefix="inkling2-enc"
+            )
+            _ENCODE_POOL_THREADS = threads
+        return _ENCODE_POOL
 
 
 class Inkling2ImageProcessor:
@@ -189,12 +217,24 @@ class Inkling2ImageProcessor:
         self,
         images: bytes | str | os.PathLike | Image.Image | list,
         return_tensors: str = "pt",
+        encode_threads: int = 0,
     ) -> BatchFeature:
         if return_tensors != "pt":
             raise ValueError("Inkling2 image preprocessing returns PyTorch tensors")
         if not isinstance(images, (list, tuple)):
             images = [images]
-        spans = [self._encode(image, 200005) for image in images]
+        if encode_threads > 1 and len(images) > 1:
+            # The images are independent and the heavy steps (PIL decode, numpy and
+            # torch ops) release the GIL. A dedicated pool, not the tokenizer
+            # io_executor this call already runs on: a nested submit to that executor
+            # could deadlock. map() keeps the image order.
+            spans = list(
+                _encode_pool(encode_threads).map(
+                    lambda image: self._encode(image, 200005), images
+                )
+            )
+        else:
+            spans = [self._encode(image, 200005) for image in images]
         num_tokens = [len(span.int_tokens) for span in spans]
         data = {
             "vision_patches_bthwc": (
