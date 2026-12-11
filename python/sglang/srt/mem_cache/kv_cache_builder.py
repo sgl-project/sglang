@@ -605,7 +605,8 @@ def build_kv_cache(
         tree_cache.validate_retraction_host_capacity()
 
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
+    host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
+    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
