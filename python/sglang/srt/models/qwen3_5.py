@@ -343,6 +343,25 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
     )
 
 
+def _is_gptq_extra_bias(quant_config: QuantizationConfig | None, name: str) -> bool:
+    """Return True if a missing non-visual `.bias` tensor is expected for GPTQ."""
+    if not name.endswith(".bias") or "visual" in name or quant_config is None:
+        return False
+    get_name = getattr(quant_config, "get_name", None)
+    quant_name = get_name() if callable(get_name) else type(quant_config).__name__
+    if not isinstance(quant_name, str):
+        return False
+    if quant_name.startswith("gptq"):
+        return True
+    if quant_name == "moe_wna16":
+        return getattr(quant_config, "linear_quant_method", None) == "gptq"
+    if quant_name == "auto-round":
+        return "gptq" in getattr(
+            quant_config, "packing_format", ""
+        ) or "gptq" in getattr(quant_config, "backend", "")
+    return False
+
+
 if _is_npu:
     from sgl_kernel_npu.operators.norm import (
         split_qkv_rmsnorm_mrope,
@@ -1794,6 +1813,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.quant_config = quant_config
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
 
@@ -2056,9 +2076,6 @@ class Qwen3_5ForCausalLM(nn.Module):
 
                 name = name.replace(weight_name, param_name)
                 validate_quant_param_compatibility(name, params_dict)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
                 # Skip layers on other devices.
                 # if is_pp_missing_parameter(name, self):
                 #     continue
@@ -2071,7 +2088,9 @@ class Qwen3_5ForCausalLM(nn.Module):
             else:
                 validate_quant_param_compatibility(name, params_dict)
                 # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
+                if name not in params_dict and _is_gptq_extra_bias(
+                    getattr(self, "quant_config", None), name
+                ):
                     continue
                 if name not in params_dict:
                     logger.warning(f"Parameter {name} not found in params_dict")
@@ -2533,9 +2552,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
                 name = name.replace(weight_name, param_name)
                 validate_quant_param_compatibility(name, params_dict)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
                 # Skip layers on other devices.
                 # if is_pp_missing_parameter(name, self):
                 #     continue
@@ -2554,7 +2570,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 validate_quant_param_compatibility(name, params_dict)
                 # print(name, loaded_weight.shape)
                 # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
+                if name not in params_dict and _is_gptq_extra_bias(
+                    getattr(self, "quant_config", None), name
+                ):
                     continue
                 if name not in params_dict:
                     logger.warning(f"Parameter {name} not found in params_dict")
