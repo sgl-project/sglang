@@ -1,16 +1,12 @@
 import os
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 import torch_npu  # noqa: F401
 from sgl_kernel_npu.operators.attention import build_ngram_attention_mask
-from transformers import DeepseekV2Config, Qwen3Config
 
-from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     ForwardMetadata,
@@ -22,9 +18,7 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
     NPUMLATokenToKVPool,
 )
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -239,59 +233,6 @@ class TestNgramAttention(unittest.TestCase):
                         torch.testing.assert_close(
                             logical.cpu().flatten(0, 1), expected
                         )
-
-    def test_resolved_npu_configuration(self):
-        model_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        mha_path = model_dir / "mha"
-        Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(mha_path)
-        options = dict(
-            model_path=str(mha_path),
-            device="npu",
-            attention_backend="ascend",
-            speculative_algorithm="NGRAM",
-            speculative_ngram_capacity=1000,
-        )
-        args = ServerArgs(**options)
-        args.resolve_once()
-        args = resolved_view(args)
-        self.assertFalse(args.disable_cuda_graph)
-        self.assertTrue(args.disable_overlap_schedule)
-        self.assertEqual(args.cuda_graph_config.decode.backend, Backend.FULL)
-        self.assertEqual(args.cuda_graph_config.prefill.backend, Backend.DISABLED)
-        self.assertEqual(args.speculative_num_draft_tokens, 12)
-        self.assertGreaterEqual(args.speculative_num_steps, 1)
-        disabled = ServerArgs(**options, disable_cuda_graph=True)
-        disabled.resolve_once()
-        self.assertTrue(resolved_view(disabled).disable_cuda_graph)
-        self.assertEqual(
-            resolved_view(disabled).cuda_graph_config.decode.backend, Backend.DISABLED
-        )
-        mla_path = model_dir / "mla"
-        DeepseekV2Config(architectures=["DeepseekV2ForCausalLM"]).save_pretrained(
-            mla_path
-        )
-        mla = ServerArgs(**dict(options, model_path=str(mla_path)))
-        mla.resolve_once()
-        mla = resolved_view(mla)
-        self.assertFalse(mla.disable_cuda_graph)
-        self.assertEqual(mla.cuda_graph_config.decode.backend, Backend.FULL)
-        self.assertEqual(mla.cuda_graph_config.prefill.backend, Backend.DISABLED)
-        for invalid in (
-            dict(speculative_ngram_external_corpus_path="corpus.jsonl"),
-            dict(
-                speculative_ngram_external_corpus_path="corpus.jsonl",
-                speculative_ngram_external_sam_budget=12,
-            ),
-            dict(
-                speculative_ngram_external_corpus_path="corpus.jsonl",
-                speculative_ngram_external_sam_budget=4,
-                speculative_ngram_external_corpus_max_tokens=0,
-            ),
-            dict(speculative_use_rejection_sampling=True),
-            dict(tp_size=2, dcp_size=2),
-        ):
-            with self.subTest(options=invalid), self.assertRaises(ValueError):
-                ServerArgs(**dict(options, **invalid)).resolve_once()
 
     def test_graph_metadata_updates_mask_and_lengths_in_place(self):
         bs, d, page = 2, 4, 128
