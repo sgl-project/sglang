@@ -22,6 +22,9 @@ from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.communication import (
+    muse_spark_registered_all_reduce as registered_all_reduce,
+)
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -213,6 +216,8 @@ class DFlashAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj" if prefix else "o_proj",
         )
+        # The draft's registered all-reduce pair (post_load_weights), None off that path.
+        self.registered_ar = None
 
         self.use_gemma_norm = bool(getattr(config, "use_gemma_norm", False))
         norm_cls = GemmaRMSNorm if self.use_gemma_norm else RMSNorm
@@ -412,7 +417,13 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output = (
+            None
+            if self.registered_ar is None
+            else self.registered_ar.linear(self.o_proj, attn_output)
+        )
+        if output is None:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def apply_attention_output(
@@ -669,6 +680,8 @@ class DFlashMLP(nn.Module):
             quant_config=quant_config,
             prefix="down_proj" if not prefix else f"{prefix}.down_proj",
         )
+        # The draft's registered all-reduce pair (post_load_weights), None off that path.
+        self.registered_ar = None
         hidden_act = getattr(config, "hidden_act", "silu")
         if hidden_act == "silu":
             self.act_fn = SiluAndMul()
@@ -702,8 +715,14 @@ class DFlashMLP(nn.Module):
         else:
             gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        out = (
+            None
+            if self.registered_ar is None
+            else self.registered_ar.linear(self.down_proj, x)
+        )
+        if out is None:
+            out, _ = self.down_proj(x)
+        return out
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
@@ -1472,6 +1491,21 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+        registered_all_reduce.attach(
+            owner="dflash_draft",
+            targets=[
+                (layer.self_attn, layer.self_attn.o_proj)
+                for layer in self.layers
+                if isinstance(layer.self_attn, DFlashAttention)
+            ]
+            + [
+                (layer.mlp, layer.mlp.down_proj)
+                for layer in self.layers
+                if isinstance(layer.mlp, DFlashMLP)
+            ],
+            hidden=int(self.config.hidden_size),
+            device=next(self.parameters()).device,
+        )
 
 
 class DFlashLagunaAttention(DFlashAttention):

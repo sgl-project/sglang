@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import inspect
 import logging
 import time
 from enum import Enum
@@ -120,6 +121,9 @@ if _use_aiter:
         a16w16_into,
         prefer_hipblaslt,
     )
+
+    # Older aiter pins (e.g. the rocm720 images) have no ``out`` on TunedGemm.mm.
+    _tgemm_takes_out = "out" in inspect.signature(tgemm.mm).parameters
 
 _use_tlx_gemm = _is_gfx95 and envs.SGLANG_USE_TLX_GEMM.get()
 if _use_tlx_gemm:
@@ -1069,6 +1073,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
+        # The small-M GEMM routes of apply; process_weights_after_loading opts the tuned shapes in.
+        layer.small_m_tiled_weight = None
+        layer.small_m_rowmajor = False
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
@@ -1085,6 +1092,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         ):
             # Remade on every weight load, from the loaded values.
             layer.small_m_tiled_weight = prepare_tiled_weight(layer.weight.data)
+        else:
+            layer.small_m_tiled_weight = None
         layer.small_m_rowmajor = (
             _rowmajor_ok
             and envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
@@ -1106,7 +1115,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """``x @ W.T (+ bias)``. ``out`` (contiguous ``[m, n]`` of ``x.dtype``) is written and returned by the routes
+        whose kernel takes caller storage (the row-major small-M GEMM off its FlyDSL launch, aiter's tgemm when its
+        ``mm`` takes ``out``); every other route returns a new tensor and leaves ``out`` untouched."""
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm
@@ -1117,12 +1130,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         ):
             return tlx_gemm.linear(x, layer.weight)
         if (
-            getattr(layer, "small_m_rowmajor", False)
+            layer.small_m_rowmajor
             and bias is None
             and rowmajor_gemm_applies(x, layer.weight)
         ):
-            return rowmajor_gemm(x, layer.weight)
-        tiled = getattr(layer, "small_m_tiled_weight", None)
+            return rowmajor_gemm(x, layer.weight, out=out)
+        tiled = layer.small_m_tiled_weight
         if tiled is not None and bias is None and tiled_gemm_applies(x, tiled):
             return tiled_gemm(x, tiled, *layer.weight.shape)
         if use_intel_amx_backend(layer):
@@ -1165,7 +1178,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 and tuple(layer.weight.shape) in _GFX1250_HIPBLASLT_WEIGHTS
             ):
                 return F.linear(x, layer.weight, bias)
-            return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
+            if out is None or not _tgemm_takes_out:
+                return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
+            return tgemm.mm(x, layer.weight, bias, otype=x.dtype, out=out)
 
         elif (
             (get_bf16_gemm_backend().is_cutedsl() or get_bf16_gemm_backend().is_gemv())
