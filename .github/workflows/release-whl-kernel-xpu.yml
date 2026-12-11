@@ -3,6 +3,11 @@ name: Release SGLang XPU Kernel
 on:
   workflow_dispatch:
     inputs:
+      publish_from_branch:
+        description: "Publish from a branch other than main (otherwise a branch run builds and tests only)"
+        type: boolean
+        required: false
+        default: false
       tag_name:
         description: "Version number, must be in the form of vX.Y.Z (e.g. v0.1.0)"
         type: string
@@ -145,7 +150,7 @@ jobs:
           if-no-files-found: error
 
   release-xpu:
-    if: github.repository == 'sgl-project/sglang'
+    if: ${{ (github.ref == 'refs/heads/main' || inputs.publish_from_branch) && (github.repository == 'sgl-project/sglang') }}
     needs: build-xpu
     runs-on: ubuntu-latest
     steps:
