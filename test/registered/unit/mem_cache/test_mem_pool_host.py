@@ -13,6 +13,7 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
@@ -31,6 +32,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
+    DeepSeekV4StateHostPool,
     LogicalHostPool,
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
@@ -593,6 +595,87 @@ class TestLazyHostPoolRelease(CustomTestCase):
             pool.alloc(1)
         with self.assertRaises(ValueError):
             pool.free(torch.tensor([0]))
+
+
+class TestDeepSeekV4HostPoolSize(CustomTestCase):
+    """size_per_token counts one slot across all layers, like every other host pool."""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _cpu_host_memory():
+        def alloc(dims, dtype, **_):
+            return torch.zeros(dims, dtype=dtype)
+
+        with (
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.memory_pool_host.host_memory_preflight",
+                return_value=(0, 1),
+            ),
+            unittest.mock.patch.dict(common.ALLOC_MEMORY_FUNCS, {"cpu": alloc}),
+        ):
+            yield
+
+    def _assert_one_page_of_slots_covers_the_host_page(self, pool):
+        page_bytes = pool.kv_buffer.numel() // pool.num_host_pages
+        covered = pool.size_per_token * pool.page_size
+        self.assertGreaterEqual(covered, page_bytes)
+        self.assertLess(covered - page_bytes, pool.page_size)
+        self.assertEqual(pool.get_size_per_token(), pool.size_per_token)
+        self.assertEqual(pool.get_ksize_per_token(), pool.size_per_token)
+
+    def test_paged_pool(self):
+        # The DeepSeek-V4.1-Flash SWA and C1 indexer pools,
+        # and a page row that does not split evenly into slots.
+        for layer_num, item_bytes, slot_page_size in (
+            (43, 131072, 256),
+            (1, 17408, 256),
+            (3, 11, 2),
+        ):
+            with self.subTest(
+                layer_num=layer_num,
+                item_bytes=item_bytes,
+                slot_page_size=slot_page_size,
+            ):
+                with self._cpu_host_memory():
+                    pool = DeepSeekV4PagedHostPool(
+                        pool_name="test",
+                        device_buffers=[
+                            torch.empty(1, item_bytes, dtype=torch.uint8)
+                            for _ in range(layer_num)
+                        ],
+                        item_bytes=item_bytes,
+                        num_host_pages=1,
+                        slot_page_size=slot_page_size,
+                        layout="page_first",
+                        pin_memory=False,
+                    )
+                self._assert_one_page_of_slots_covers_the_host_page(pool)
+
+    def test_state_pool(self):
+        for layer_num, state_page_bytes, swa_page_size in ((3, 4096, 256), (3, 11, 2)):
+            with self.subTest(
+                layer_num=layer_num,
+                state_page_bytes=state_page_bytes,
+                swa_page_size=swa_page_size,
+            ):
+                state_infos = [
+                    DSV4StateBufferInfo(
+                        pages=torch.empty(1, state_page_bytes, dtype=torch.uint8),
+                        ring_size=8,
+                        dtype=torch.uint8,
+                    )
+                    for _ in range(layer_num)
+                ]
+                with self._cpu_host_memory():
+                    pool = DeepSeekV4StateHostPool(
+                        pool_name="test",
+                        state_infos=state_infos,
+                        num_host_pages=1,
+                        swa_page_size=swa_page_size,
+                        layout="page_first",
+                        pin_memory=False,
+                    )
+                self._assert_one_page_of_slots_covers_the_host_page(pool)
 
 
 class TestHostMemoryBudget(CustomTestCase):
