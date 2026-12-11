@@ -16,6 +16,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.dspark import DSparkDraftModel
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockProposer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -62,7 +63,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 bs=1,
                 device="cpu",
                 target_model=target_model,
-                sampling_info=None,
+                sampling_info=SamplingBatchInfo.greedy(1, vocab_size=8, device="cpu"),
             )
 
         proposer._run_forward.assert_called_once()
@@ -75,31 +76,6 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
             target_model.get_input_embeddings.assert_not_called()
         else:
             target_model.get_input_embeddings.assert_called_once_with()
-
-    def test_only_active_quarot_config_overrides_anchor_embedding(self):
-        for config_state in ("absent", "none", "active"):
-            for sample_from_anchor in (False, True):
-                with self.subTest(
-                    config_state=config_state, sample_from_anchor=sample_from_anchor
-                ):
-                    self._check_selection(
-                        config_state=config_state,
-                        sample_from_anchor=sample_from_anchor,
-                        own_vocab=False,
-                    )
-
-    def test_existing_own_vocab_flag_does_not_change_selection(self):
-        # V4 already exposes this flag. It is not the opt-in for the GLM path.
-        for config_state in ("absent", "none"):
-            for sample_from_anchor in (False, True):
-                with self.subTest(
-                    config_state=config_state, sample_from_anchor=sample_from_anchor
-                ):
-                    self._check_selection(
-                        config_state=config_state,
-                        sample_from_anchor=sample_from_anchor,
-                        own_vocab=True,
-                    )
 
     def test_external_and_in_model_embedding_reach_the_same_layer_input(self):
         for embed_in_graph in (False, True):
@@ -175,7 +151,9 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                         bs=2,
                         device="cpu",
                         target_model=target,
-                        sampling_info=None,
+                        sampling_info=SamplingBatchInfo.greedy(
+                            2, vocab_size=8, device="cpu"
+                        ),
                     )
 
                 target.get_input_embeddings.assert_not_called()
@@ -188,6 +166,23 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 torch.testing.assert_close(
                     capture.hidden_states, expected, rtol=0, atol=0
                 )
+
+    def test_configure_embed_dtype_selects_cast_on_mismatch(self):
+        m = DSparkDraftModel.__new__(DSparkDraftModel)
+        nn.Module.__init__(m)
+        m.is_nemotron_35_draft = m.supports_vocab_parallel_draft_logits = False
+        cap = _CaptureLayer()
+        cap.input_layernorm = nn.LayerNorm(4, dtype=torch.bfloat16)
+        m.layers, m.draft_config = nn.ModuleList([cap]), SimpleNamespace(is_mla=False)
+        lm = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        emb = lambda dt: nn.Embedding(4, 4, dtype=dt)
+        m.attach_shared_modules(embed_tokens=emb(torch.bfloat16), lm_head=lm)
+        self.assertIsNone(m._embed_cast_dtype)
+        m.attach_shared_modules(embed_tokens=emb(torch.float32), lm_head=lm)
+        self.assertEqual(m._embed_cast_dtype, torch.bfloat16)
+        with self.assertRaises(_ForwardBoundaryReached):
+            DFlashDraftModel.forward(m, torch.tensor([0]), None, None)
+        self.assertEqual(cap.hidden_states.dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

@@ -527,9 +527,9 @@ def _run_ranks(test, world: int, port: int, marker: str, *worker_args: str, **en
         timeout=1200,
         env={**os.environ, **env},
     )
-    print(proc.stdout[-4000:])
+    print(proc.stdout if proc.returncode else proc.stdout[-4000:])
     if proc.returncode != 0:
-        print(proc.stderr[-4000:], file=sys.stderr)
+        print(proc.stderr, file=sys.stderr)
     test.assertEqual(proc.returncode, 0, "copy-engine all-to-all diverged")
     if "SKIP" not in proc.stdout:
         test.assertIn(f"{marker} PASS world={world}", proc.stdout)
@@ -583,31 +583,34 @@ class TestPeerTimeoutMultiGpu(CustomTestCase):
 class TestAutoPipelineGroups(CustomTestCase):
     def test_group_counts_at_known_shapes(self):
         """148 SMs: MiniMax-H3 at Ulysses 4 runs 7 two-head groups at 1280x704
-        and 1344x768; Wan 1.3B at Ulysses 4 (one head per group) stays sequential."""
+        and 1344x768 and stays sequential at Ulysses 8 (one head per group);
+        Wan 1.3B at Ulysses 4 (one head per group) stays sequential. 132 SMs:
+        MiniMax-H3 at Ulysses 8 runs 7 one-head groups."""
         from sglang.multimodal_gen.runtime.distributed.device_communicators import (
             ipc_a2a_multi,
         )
 
-        def groups(rows, heads):
+        def groups(rows, heads, world=4):
             plan = ipc_a2a_multi._PipelinePlan(
                 batch=1,
-                s_local=rows // 4,
+                s_local=rows // world,
                 heads=(heads,) * 3,
                 head_dim=128,
                 replicated=(0, 0, 0),
                 replicated_first=True,
-                world=4,
+                world=world,
                 groups=-1,
             )
             return ipc_a2a_multi._auto_pipeline_groups(plan)
 
-        with (
-            mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148),
-            mock.patch.object(torch.cuda, "current_device", return_value=0),
-        ):
-            self.assertEqual(groups(33024, 56), 7)
-            self.assertEqual(groups(37120, 56), 7)
-            self.assertEqual(groups(32768, 12), 0)
+        with mock.patch.object(torch.cuda, "current_device", return_value=0):
+            with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148):
+                self.assertEqual(groups(33024, 56), 7)
+                self.assertEqual(groups(37120, 56), 7)
+                self.assertEqual(groups(37120, 56, world=8), 0)
+                self.assertEqual(groups(32768, 12), 0)
+            with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=132):
+                self.assertEqual(groups(37120, 56, world=8), 7)
 
 
 class TestPlainExchangeTransport(CustomTestCase):

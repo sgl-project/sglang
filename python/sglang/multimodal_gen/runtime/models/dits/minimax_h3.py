@@ -33,25 +33,26 @@ from sglang.kernels.ops.diffusion import (
     can_use_aten_head_rmsnorm,
     can_use_aten_head_rmsnorm_rope,
     can_use_fused_inplace_qknorm_rope,
-    can_use_indexed_gate_bf16_sum2,
     can_use_indexed_gate_rmsnorm_scale_shift,
     can_use_rmsnorm_indexed_scale_shift,
     fused_inplace_qknorm_rope,
     fused_qknorm_rope_out_of_place,
     indexed_gate_bf16,
     indexed_gate_bf16_,
-    indexed_gate_bf16_sum2_,
     indexed_gate_fp32,
     indexed_gate_fp32_,
     indexed_gate_rmsnorm_scale_shift_,
-    indexed_gate_rmsnorm_scale_shift_sum2_,
     indexed_scale_shift_bf16_,
     indexed_scale_shift_fp32_,
     indexed_scale_shift_mxfp8_,
     rmsnorm_indexed_scale_shift,
     tensors_equal,
 )
-from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.layernorm.norm import (
+    can_use_fused_inplace_qknorm,
+    fused_inplace_qknorm,
+)
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     can_use_mxfp8_swizzled,
 )
@@ -75,7 +76,8 @@ from sglang.multimodal_gen.runtime.distributed import (
     tensor_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
-    staged_partials,
+    defers_reduce,
+    row_parallel_deferred,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
@@ -89,7 +91,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
-    PIPELINED_ATTENTION_BACKENDS,
+    supports_pipelined_attention,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
@@ -110,6 +112,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    quant_sub_configs,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
@@ -182,9 +187,11 @@ def _diffusers_h3_checkpoint(
     """Map Diffusers H3 names/layout to the fused native checkpoint layout."""
     mapping = get_param_names_mapping(_ARCH_DEFAULTS.param_names_mapping)
     pending: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    has_rope_inv_freq = False
 
     for source_name, tensor in iterator:
         target_name, merge_index, merge_count = mapping(source_name)
+        has_rope_inv_freq |= target_name == "rope.inv_freq"
 
         # Diffusers SwiGLU stores [value, gate]; the native fused MLP consumes
         # [gate, value]. Packed GPTQ tensors carry output channels on dim 1.
@@ -217,6 +224,26 @@ def _diffusers_h3_checkpoint(
     if pending:
         incomplete = ", ".join(sorted(pending))
         raise ValueError(f"Incomplete Diffusers H3 fused parameters: {incomplete}")
+    if not has_rope_inv_freq:
+        # Diffusers computes the rope frequencies from rope_theta instead of
+        # storing them: base^-(arange(0, 2n, 2) / 2n) with base 10000.
+        inv_freq_len = _ARCH_DEFAULTS.rope_inv_freq_len
+        exponents = torch.arange(0, 2 * inv_freq_len, 2, dtype=torch.float64)
+        yield (
+            "rope.inv_freq",
+            (10000.0 ** (-exponents / (2 * inv_freq_len))).to(_FP32_DTYPE),
+        )
+
+
+def _dwd_varlen_attention_available() -> bool:
+    """The DWD pixel head runs torch's varlen flash attention (CUDA, not ROCm)."""
+    if not current_platform.is_cuda() or torch.version.hip is not None:
+        return False
+    try:
+        from torch.nn.attention.varlen import varlen_attn  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 _BF16_DTYPE = torch.bfloat16
@@ -289,6 +316,8 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "local_embedding_layout",
         "packed_seq_params",
         "refiner_packed_seq_params",
+        # pi-H3 DWD: also return the generated video rows' pixel-head features
+        "return_dwd_features",
     }
 )
 
@@ -504,31 +533,36 @@ def _modulate_scale_shift(
 def _modulate_gate(
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor,
+    other: torch.Tensor | PartialSum,
     indices: torch.Tensor,
     *,
     dtype: torch.dtype,
     allow_inplace: bool = True,
 ) -> torch.Tensor:
-    """Apply an indexed gated residual, optionally reusing the input buffer."""
+    """Apply an indexed gated residual, optionally reusing the input buffer.
+    ``other`` may be a two-rank row-parallel ``PartialSum``: the BF16 gate
+    kernels add it as they read; the other paths take it reduced."""
     # Apply the per-index gated residual: x + gate[idx] * other.
-    if (
+    rows = other.mine if isinstance(other, PartialSum) else other
+    kernel = (
         x.is_cuda
         and x.dtype == _BF16_DTYPE
         and dtype == _BF16_DTYPE
-        and other.dtype == _BF16_DTYPE
+        and rows.dtype == _BF16_DTYPE
         and x.is_contiguous()
-        and other.is_contiguous()
+        and rows.is_contiguous()
         and gate.stride(-1) == 1
-    ):
-        if gate.dtype == _BF16_DTYPE:
-            if allow_inplace:
-                return indexed_gate_bf16_(x, gate, other, indices)
-            return indexed_gate_bf16(x, gate, other, indices)
-        if gate.dtype == _FP32_DTYPE:
-            if allow_inplace:
-                return indexed_gate_fp32_(x, gate, other, indices)
-            return indexed_gate_fp32(x, gate, other, indices)
+    )
+    if kernel and gate.dtype == _BF16_DTYPE:
+        if allow_inplace:
+            return indexed_gate_bf16_(x, gate, other, indices)
+        return indexed_gate_bf16(x, gate, other, indices)
+    if isinstance(other, PartialSum):
+        other = other.reduce()
+    if kernel and gate.dtype == _FP32_DTYPE:
+        if allow_inplace:
+            return indexed_gate_fp32_(x, gate, other, indices)
+        return indexed_gate_fp32(x, gate, other, indices)
     return (x + gate.index_select(0, indices) * other).to(dtype)
 
 
@@ -569,7 +603,7 @@ def _apply_qk_norm(
         and q.stride(-2) == k.stride(-2) == head_dim
         and q_norm.eps == k_norm.eps
         and not torch.compiler.is_compiling()
-        and current_platform.is_cuda()
+        and can_use_fused_inplace_qknorm(head_dim, q.dtype)
     ):
         fused_inplace_qknorm(
             q,
@@ -821,7 +855,7 @@ def _minimax_h3_pad_only_tail(
     )
 
 
-def _minimax_h3_sequential_dense_attention(
+def _minimax_h3_sequential_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -830,9 +864,15 @@ def _minimax_h3_sequential_dense_attention(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """The exchange-attend-exchange the pipelined dense attention replaces."""
+    """The exchange-attend-exchange the pipelined attention replaces."""
     impl = attention._attention_impl
+    attention_kwargs = {}
+    if attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        attention_kwargs["first_segment_sparse_query_block_mask"] = (
+            sparse_query_block_mask
+        )
     # once per shape: leave no staging behind that later calls never use
     with uncached_a2a_staging():
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
@@ -843,6 +883,7 @@ def _minimax_h3_sequential_dense_attention(
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             cu_seqlens_host=cu_seqlens_host,
+            **attention_kwargs,
         )
         out = _usp_output_all_to_all(out[None], head_dim=2)[0]
     if _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen):
@@ -852,7 +893,7 @@ def _minimax_h3_sequential_dense_attention(
     return out
 
 
-def _minimax_h3_pipelined_dense_attention(
+def _minimax_h3_pipelined_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -863,11 +904,12 @@ def _minimax_h3_pipelined_dense_attention(
     max_seqlen: int,
     sequential,
     fill=None,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Dense attention with the Ulysses exchange pipelined over head groups.
+    """Attention with the Ulysses exchange pipelined over head groups.
 
     Returns None (caller keeps the sequential exchange) unless head-group
-    pipelining is enabled and a dense backend that runs a head group exactly
+    pipelining is enabled and a backend that runs a head group exactly
     as it runs those heads in the full call would serve it. ``sequential()``
     returns what the sequential exchange gives for this call; the first call
     of each shape checks the pipeline against it.
@@ -879,12 +921,18 @@ def _minimax_h3_pipelined_dense_attention(
         or torch.compiler.is_compiling()
     ):
         return None
-    if attention._attention_backend_enum not in PIPELINED_ATTENTION_BACKENDS:
+    backend = attention._attention_backend_enum
+    if not supports_pipelined_attention(backend, attention._attention_impl, q.device):
         return None
     impl = attention._attention_impl
     skip_softmax = getattr(impl, "_request_skip_softmax_threshold", None)
     if skip_softmax is not None and skip_softmax()[0]:
         return None
+    attention_kwargs = {}
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        attention_kwargs["first_segment_sparse_query_block_mask"] = (
+            sparse_query_block_mask
+        )
     from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
         ulysses_pipelined_attention,
     )
@@ -894,6 +942,7 @@ def _minimax_h3_pipelined_dense_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        **attention_kwargs,
     )
     return ulysses_pipelined_attention(
         q,
@@ -917,6 +966,7 @@ def _minimax_h3_group_attend(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    **attention_kwargs,
 ):
     """One head group's attention over the gathered packed sequence.
 
@@ -926,8 +976,25 @@ def _minimax_h3_group_attend(
     """
     used = max_seqlen
     pad_only_tail = _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen)
+    missing_sparse_mask = (
+        "first_segment_sparse_query_block_mask" in attention_kwargs
+        and attention_kwargs["first_segment_sparse_query_block_mask"] is None
+    )
 
     def attend(q_group, k_group, v_group):
+        if (
+            missing_sparse_mask
+            and cu_seqlens_host is not None
+            and impl._sparse_ready(q_group, k_group)
+            and any(
+                stop - start >= impl.schedule.min_seq_len
+                for start, stop in itertools.pairwise(cu_seqlens_host)
+            )
+        ):
+            raise ValueError(
+                "MiniMax H3 requires subblock_sparse_query_block_mask "
+                "when SubBlock sparse attention is active"
+            )
         if not pad_only_tail:
             return impl.forward_varlen(
                 q_group,
@@ -936,6 +1003,7 @@ def _minimax_h3_group_attend(
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 cu_seqlens_host=cu_seqlens_host,
+                **attention_kwargs,
             )
         out = torch.empty_like(q_group)
         real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
@@ -1002,6 +1070,37 @@ def _minimax_h3_collective_pipelined_attention(
     return ulysses_head_group_pipelined_attention(q, k, v, attend, groups)
 
 
+def _supports_device_varlen_graph(impl) -> bool:
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+    from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
+        get_request_skip_softmax_params,
+    )
+
+    # Native FA consumes device offsets and a static sequence-length bound.
+    # Skip-softmax needs host planning. FA3's packed-padding specialization
+    # also slices and zeroes the tail using a host length; keep its eager break.
+    return (
+        isinstance(impl, flash_attn.FlashAttentionImpl)
+        and get_request_skip_softmax_params() is None
+        and (
+            flash_attn.fa_ver == 4
+            or (flash_attn.fa_ver == 3 and not impl.packed_trailing_padding)
+        )
+    )
+
+
+def _live_attention_bounds() -> tuple[tuple[int, ...], int]:
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        live_packed_prompt,
+    )
+
+    branch = live_packed_prompt.get()
+    if branch is None:
+        raise RuntimeError("H3 packed attention requires a live request branch")
+    bounds = branch.bounds
+    return bounds, max(bounds[1], bounds[-1] - bounds[1])
+
+
 def _minimax_h3_qknorm_rope_pipelined_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
@@ -1012,6 +1111,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """The pipelined attention with QK-norm + RoPE writing into the exchange.
 
@@ -1029,6 +1129,9 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
+    if cu_seqlens_host == ():
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+        cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
     _minimax_h3_bind_attention_backend(attention, q.dtype)
     cos_sin_cache, positions = rope_cache
     head_dim = attention.head_dim
@@ -1037,6 +1140,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        sparse_query_block_mask=sparse_query_block_mask,
     )
 
     def sequential():
@@ -1055,7 +1159,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             rope_dim=cos_sin_cache.shape[-1],
             round_norm_before_rope=True,
         )
-        return _minimax_h3_sequential_dense_attention(
+        return _minimax_h3_sequential_attention(
             attention, q_normed, k_normed, v, **pipeline_kwargs
         )
 
@@ -1079,7 +1183,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             round_norm_before_rope=True,
         )
 
-    return _minimax_h3_pipelined_dense_attention(
+    return _minimax_h3_pipelined_attention(
         attention, q, k, v, **pipeline_kwargs, sequential=sequential, fill=fill
     )
 
@@ -1105,7 +1209,61 @@ def _minimax_h3_attention_core_impl(
     kernel and sequence-parallel collectives execute eagerly.
     """
 
+    if cu_seqlens_host == ():
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+        cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
+
     _minimax_h3_bind_attention_backend(attention, q.dtype)
+
+    if (
+        ulysses_active
+        and not ring_active
+        and gate_compress is None
+        and attention._attention_backend_enum
+        is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+        and attention._attention_impl.schedule.quantize_before_a2a
+    ):
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+            prepared_subblock_sage_attention_forward,
+        )
+
+        out = prepared_subblock_sage_attention_forward(
+            q,
+            k,
+            v,
+            impl=attention._attention_impl,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
+            ulysses_active=ulysses_active,
+            ring_active=ring_active,
+            query_block_mask=subblock_sparse_query_block_mask,
+        )
+        if out is not None:
+            return out
+
+    if (
+        ulysses_active
+        and not ring_active
+        and gate_compress is None
+        and attention._attention_backend_enum is AttentionBackendEnum.SAGE_ATTN
+        and getattr(attention._attention_impl, "quantize_before_a2a", False)
+    ):
+        from sglang.multimodal_gen.runtime.layers.attention.backends.prepared_sage_attn import (
+            prepared_dense_sage_attention_forward,
+        )
+
+        out = prepared_dense_sage_attention_forward(
+            q,
+            k,
+            v,
+            impl=attention._attention_impl,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
+            ulysses_active=ulysses_active,
+            ring_active=ring_active,
+        )
+        if out is not None:
+            return out
 
     if ulysses_active and not ring_active and gate_compress is None:
         pipeline_kwargs = dict(
@@ -1113,15 +1271,21 @@ def _minimax_h3_attention_core_impl(
             cu_seqlens_host=cu_seqlens_host,
             max_seqlen=max_seqlen,
         )
-        out = _minimax_h3_pipelined_dense_attention(
+        out = _minimax_h3_pipelined_attention(
             attention,
             q,
             k,
             v,
             **pipeline_kwargs,
-            sequential=lambda: _minimax_h3_sequential_dense_attention(
-                attention, q, k, v, **pipeline_kwargs
+            sequential=lambda: _minimax_h3_sequential_attention(
+                attention,
+                q,
+                k,
+                v,
+                **pipeline_kwargs,
+                sparse_query_block_mask=subblock_sparse_query_block_mask,
             ),
+            sparse_query_block_mask=subblock_sparse_query_block_mask,
         )
         if out is None:
             out = _minimax_h3_collective_pipelined_attention(
@@ -1191,7 +1355,9 @@ def _minimax_h3_attention_core_impl(
             k,
             v,
             attn_impl=attention._attention_impl,
-            real_seq_len=max_seqlen,
+            real_seq_len=cu_seqlens_host[1]
+            if cu_seqlens_host is not None
+            else max_seqlen,
             ring_ws=ring_ws,
         )
     else:
@@ -1333,15 +1499,14 @@ class MiniMaxH3Attention(nn.Module):
         # Not apply_qk_norm_rope: Q/K are [tokens, heads, head_dim] and the norms
         # are torch nn.RMSNorm, so the fused kernel is called directly.
         self._use_fused_qknorm_rope = (
-            current_platform.is_cuda()
-            and can_use_fused_inplace_qknorm_rope(
-                arch.attention_head_dim,
-                rope_dim,
-                True,
-                _BF16_DTYPE,
-                cache_dtype=_BF16_DTYPE,
-                round_norm_before_rope=True,
-            )
+            current_platform.is_cuda() or current_platform.is_rocm()
+        ) and can_use_fused_inplace_qknorm_rope(
+            arch.attention_head_dim,
+            rope_dim,
+            True,
+            _BF16_DTYPE,
+            cache_dtype=_BF16_DTYPE,
+            round_norm_before_rope=True,
         )
         self.out_proj = RowParallelLinear(
             self.inner_dim,
@@ -1395,6 +1560,14 @@ class MiniMaxH3Attention(nn.Module):
                 selected_attention_backend=AttentionBackendEnum.FA,
             )
         impl_cls = backend.get_impl_cls()
+        extra_impl_args = {}
+        if backend.get_enum() is AttentionBackendEnum.SAGE_ATTN:
+            from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+            config = get_global_server_args().attention_backend_config or {}
+            extra_impl_args["quantize_before_a2a"] = config.get(
+                "quantize_before_a2a", False
+            )
         self._attention_impl = impl_cls(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -1404,6 +1577,7 @@ class MiniMaxH3Attention(nn.Module):
             prefix=self.prefix,
             packed_trailing_padding=True,
             quant_config=self._quant_config,
+            **extra_impl_args,
         )
         # Ring only supports _RING_ATTENTION_BACKENDS; keep the resolved enum
         # alongside the impl instance instead of a second get_attn_backend()
@@ -1715,6 +1889,7 @@ class MiniMaxH3Attention(nn.Module):
                         cu_seqlens=cu_seqlens,
                         cu_seqlens_host=cu_seqlens_host,
                         max_seqlen=max_seqlen,
+                        sparse_query_block_mask=subblock_sparse_query_block_mask,
                     )
                     if out is not None:
                         return out.reshape(total, self.num_heads * self.head_dim)
@@ -1761,7 +1936,18 @@ class MiniMaxH3Attention(nn.Module):
             gate_compress=gate_compress,
         )
         if self.bcg_breakpoint and is_in_breakable_cuda_graph():
-            out = _minimax_h3_attention_core_bcg(self, q, k, v, **core_kwargs)
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+                live_packed_prompt,
+            )
+
+            branch = live_packed_prompt.get()
+            if cu_seqlens_host == () and branch is not None and branch.capture_varlen:
+                # The normal two capture-stream warmups initialize the same backend and workspace.
+                out = self._attention_impl.forward_varlen(
+                    q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+                )
+            else:
+                out = _minimax_h3_attention_core_bcg(self, q, k, v, **core_kwargs)
         else:
             out = _minimax_h3_attention_core_impl(self, q, k, v, **core_kwargs)
         return out.reshape(total, self.num_heads * self.head_dim)
@@ -1879,7 +2065,8 @@ class MiniMaxH3AdalnProj(nn.Module):
             bias=True,
             gather_output=False,
             params_dtype=params_dtype,
-            quant_config=quant_config,
+            # an online quantization config must not touch that FP32 island
+            quant_config=None if arch.adaln_curve_grid is not None else quant_config,
             prefix=f"{prefix}.linear",
         )
 
@@ -2089,56 +2276,35 @@ class MiniMaxH3DiTBlock(nn.Module):
             ring_active=ring_active,
             project_out=not peer,
         )
-        # two-rank TP: the gate kernels add both ranks' out_proj partial sums
-        # as they load them instead of reading an all-reduced tensor
-        partials = staged_partials(self.attn.out_proj, h, residual) if peer else None
-        if peer and partials is None:
-            h, _ = self.attn.out_proj(h)
+        if peer:
+            # two-rank TP: the gate kernels add both ranks' out_proj partial
+            # sums as they load them instead of reading an all-reduced tensor
+            h = row_parallel_deferred(self.attn.out_proj, h, residual)
         if self._fuses_gate_norm2(
-            residual,
-            gate_msa,
-            h if partials is None else partials[0],
-            shift_mlp,
-            scale_mlp,
-            combined_indices,
+            residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
         ):
             # the gated residual and norm2 in one pass, at the same roundings
-            norm2_args = (
+            h = indexed_gate_rmsnorm_scale_shift_(
+                residual,
+                gate_msa,
+                h,
                 self.norm2.weight,
                 shift_mlp,
                 scale_mlp,
                 combined_indices,
                 self.norm2.eps,
             )
-            if partials is None:
-                h = indexed_gate_rmsnorm_scale_shift_(
-                    residual, gate_msa, h, *norm2_args
-                )
-            else:
-                h = indexed_gate_rmsnorm_scale_shift_sum2_(
-                    residual, gate_msa, *partials, *norm2_args
-                )
             return self._mlp_gated_residual(
                 residual, gate_mlp, h, combined_indices, peer
             )
-        if partials is not None and (
-            self.preserve_input_for_cache_dit
-            or not can_use_indexed_gate_bf16_sum2(
-                residual, gate_msa, *partials, combined_indices
-            )
-        ):
-            h, partials = partials[0] + partials[1], None
-        if partials is not None:
-            x = indexed_gate_bf16_sum2_(residual, gate_msa, *partials, combined_indices)
-        else:
-            x = _modulate_gate(
-                residual,
-                gate_msa,
-                h,
-                combined_indices,
-                dtype=_BF16_DTYPE,
-                allow_inplace=not self.preserve_input_for_cache_dit,
-            )
+        x = _modulate_gate(
+            residual,
+            gate_msa,
+            h,
+            combined_indices,
+            dtype=_BF16_DTYPE,
+            allow_inplace=not self.preserve_input_for_cache_dit,
+        )
 
         residual = x
         if _accepts_mxfp8_input(self.mlp.fc1):
@@ -2178,18 +2344,14 @@ class MiniMaxH3DiTBlock(nn.Module):
 
     def _takes_peer_partials(self, x: torch.Tensor) -> bool:
         """Whether out_proj and fc2 may hand their two-rank TP partial sums to
-        the gate kernels (``staged_partials`` makes the per-call decision)."""
-        # unquantized only: a declined call then runs the forward unchanged
+        the gate kernels (``row_parallel_deferred`` makes the per-call
+        decision)."""
         return (
             x.is_cuda
             and x.dtype == _BF16_DTYPE
             and self.attn.hybrid is None
-            and self.attn.out_proj.tp_size == 2
-            and all(
-                type(layer) is RowParallelLinear
-                and type(layer.quant_method) is UnquantizedLinearMethod
-                for layer in (self.attn.out_proj, self.mlp.fc2)
-            )
+            and defers_reduce(self.attn.out_proj)
+            and defers_reduce(self.mlp.fc2)
         )
 
     def _mlp_gated_residual(
@@ -2201,25 +2363,17 @@ class MiniMaxH3DiTBlock(nn.Module):
         peer: bool,
     ) -> torch.Tensor:
         """``residual`` updated in place with ``gate[indices] * mlp(h)``."""
-        if not peer:
-            return _modulate_gate(
-                residual, gate, self.mlp(h), indices, dtype=_BF16_DTYPE
-            )
-        hidden = self.mlp.fc2_input(h)
-        partials = staged_partials(self.mlp.fc2, hidden, residual)
-        if partials is None:
-            out, _ = self.mlp.fc2(hidden)
-        elif can_use_indexed_gate_bf16_sum2(residual, gate, *partials, indices):
-            return indexed_gate_bf16_sum2_(residual, gate, *partials, indices)
+        if peer:
+            out = row_parallel_deferred(self.mlp.fc2, self.mlp.fc2_input(h), residual)
         else:
-            out = partials[0] + partials[1]
+            out = self.mlp(h)
         return _modulate_gate(residual, gate, out, indices, dtype=_BF16_DTYPE)
 
     def _fuses_gate_norm2(
         self,
         x: torch.Tensor,
         gate: torch.Tensor,
-        other: torch.Tensor,
+        other: torch.Tensor | PartialSum,
         shift: torch.Tensor,
         scale: torch.Tensor,
         indices: torch.Tensor,
@@ -2227,7 +2381,8 @@ class MiniMaxH3DiTBlock(nn.Module):
         """Whether the attention's gated residual (in place) and the fused
         norm2 modulation run as one kernel."""
         return (
-            not self.preserve_input_for_cache_dit
+            not current_platform.is_npu()
+            and not self.preserve_input_for_cache_dit
             and not _accepts_mxfp8_input(self.mlp.fc1)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and self.norm2.weight is not None
@@ -2799,8 +2954,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             and quant_config is not None
             and not (
                 adaln_cache_path is None
-                and quant_config.get_name() in ("fp8", "mxfp8")
-                and not getattr(quant_config, "is_checkpoint_fp8_serialized", True)
+                and all(
+                    config.get_name() in ("fp8", "mxfp8")
+                    and not getattr(config, "is_checkpoint_fp8_serialized", True)
+                    for config in quant_sub_configs(quant_config)
+                )
             )
         ):
             raise ValueError(
@@ -2936,6 +3094,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         pdd_heads = envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS
         if pdd_heads:
             self.final_layer.load_pdd_fused_heads(pdd_heads)
+        self.dwd_norm_out = None
+        self.dwd_pixel_refiner = None
+        if arch.dwd_head_config is not None:
+            self._init_dwd_head(arch)
         self.adaln_cache = (
             MiniMaxH3AdalnCache(
                 arch,
@@ -3088,6 +3250,51 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 module._set_attention_backend(backend)
         self._resolved_attention_backend = backend.get_enum()
 
+    def _init_dwd_head(self, arch: MiniMaxH3DiTArchConfig) -> None:
+        """The pi-H3 decoder-free pixel head (minimax_h3_dwd.py)."""
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_dwd import (
+            MiniMaxH3DWDNormOut,
+            MiniMaxH3DWDPixelRefiner,
+        )
+
+        config = arch.dwd_head_config
+        refiner = config.get("pixel_refiner") or {}
+        if (
+            config.get("linear_head", True)
+            or refiner.get("type") != "SolH3DWDHead"
+            or arch.adaln_curve_grid is None
+        ):
+            raise ValueError(
+                "MiniMax H3 serves only the Sol pixel refiner DWD head without a "
+                "linear head on a pruned (AdaLN curve) DiT, got "
+                f"dwd_head_config={config!r}"
+            )
+        if not _dwd_varlen_attention_available():
+            raise ValueError(
+                "the MiniMax H3 DWD pixel head needs PyTorch's CUDA varlen "
+                "attention (torch.nn.attention.varlen), which this platform lacks; "
+                "serve a VAE-output variant (e.g. --model-variant 4step-vae) instead"
+            )
+        # Under TP and SP every rank holds the whole (0.6B) head and decodes
+        # the frames from the gathered features.
+        self.dwd_norm_out = MiniMaxH3DWDNormOut(
+            arch.hidden_size, arch.time_embed_dim, arch.final_norm_eps
+        )
+        self.dwd_pixel_refiner = MiniMaxH3DWDPixelRefiner(
+            arch.hidden_size,
+            src_patch_size=tuple(config["pixel_patch_size"]),
+            first_frame_period=int(config["first_frame_period"]),
+            num_layers=int(refiner.get("num_layers", 8)),
+        )
+
+    def decode_dwd_pixels(
+        self, features: torch.Tensor, token_grid: tuple[int, int, int]
+    ) -> torch.Tensor:
+        """ImageNet-normalized frames (1, 3, F, H, W) from the last step's features."""
+        if self.dwd_pixel_refiner is None:
+            raise ValueError("this MiniMax H3 checkpoint has no DWD pixel head")
+        return self.dwd_pixel_refiner(features.unsqueeze(0), token_grid)
+
     def _mark_missing_params_required(self) -> None:
         for _, param in self.named_parameters():
             # A quant method's create_weights() declares its own policy for scales
@@ -3173,34 +3380,49 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         refiner_cu_seqlens: torch.Tensor,
         *,
         device: torch.device,
+        text_len: int | None = None,
     ) -> torch.Tensor:
         """Project and refine request-static text conditioning once."""
         self.materialize_mps_non_layer_weights(
             "condition_proj", "token_refiner.final_norm"
         )
-        text_len = int(refiner_cu_seqlens[1].item())
-        if text_len <= 0 or text_len > int(prompt_embeds.shape[0]):
+        if text_len is None:
+            # Compatibility for direct padded calls that only provide device boundaries.
+            text_len = int(refiner_cu_seqlens[1])
+            refiner_cu_seqlens = torch.cat(
+                (refiner_cu_seqlens[:2], refiner_cu_seqlens[1:2])
+            )
+        if not 0 < text_len <= prompt_embeds.shape[0]:
             raise ValueError(
-                "refiner cu_seqlens live text length must be in "
-                f"[1, {int(prompt_embeds.shape[0])}], got {text_len}"
+                f"invalid live prompt length {text_len} for {prompt_embeds.shape[0]} rows"
             )
         text_rows = prompt_embeds[:text_len].to(device=device, dtype=_BF16_DTYPE)
-        true_refiner_cu = torch.stack(
-            (
-                refiner_cu_seqlens[0],
-                refiner_cu_seqlens[1],
-                refiner_cu_seqlens[1],
-            )
-        )
         text_embed, _ = self.condition_proj(text_rows)
         refined = self.token_refiner(
             text_embed,
-            cu_seqlens=true_refiner_cu,
+            cu_seqlens=refiner_cu_seqlens,
             cu_seqlens_host=(0, text_len, text_len),
             max_seqlen=text_len,
         )
         self.release_mps_non_layer_weights("condition_proj", "token_refiner.final_norm")
         return refined
+
+    def supports_graph_device_varlen(self) -> bool:
+        # The embedding and PDD head remain eager breaks. Only independent
+        # self-attention can be folded into the intervening graph segment.
+        if hasattr(self, "_resolve_attention_backend_once"):
+            self._resolve_attention_backend_once()
+        for block in self.blocks:
+            attn = block.attn
+            if (
+                not isinstance(attn, MiniMaxH3Attention)
+                or attn.to_gate_compress is not None
+            ):
+                return False
+            _minimax_h3_bind_attention_backend(attn, _BF16_DTYPE)
+            if not _supports_device_varlen_graph(attn._attention_impl):
+                return False
+        return True
 
     def build_rope_cache(
         self,
@@ -3277,6 +3499,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         text_pos: torch.Tensor,
         refiner_cu_seqlens: torch.Tensor,
         refiner_max_seqlen: int,
+        use_live_text_len: bool = False,
+        refiner_text_len: int | None = None,
         row_start: int,
         row_stop: int,
         device: torch.device,
@@ -3289,21 +3513,24 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         Returns embeddings [S_local, H] bf16 and t_emb [M, t_dim] fp32.
         During BCG capture/replay, embeddings are filled directly in the pool.
         """
-        # BCG pads the prompt tensor only to stabilize its input signature.
-        # Raw-input callers recover the live length from refiner metadata;
-        # request-static refined inputs carry it as a host integer and avoid a
-        # per-step device scalar read. Running the refiner at the bucketed M
-        # dimension changes GEMM selection and is not bitwise equivalent.
-        if refined_prompt_embeds_length is None:
-            text_len = int(refiner_cu_seqlens[1].item())
-        elif torch.is_tensor(refined_prompt_embeds_length):
-            # BCG turns this request-varying host constant into a scalar input
-            # so different live lengths can replay one padded-text signature.
-            # _embed is an eager graph break, so this value is read outside
-            # captured CUDA graphs.
-            text_len = int(refined_prompt_embeds_length.item())
-        else:
+        # The embedding break keeps the live GEMM extent even when the graph's
+        # prompt and position buffers are padded to a request bucket.
+        if use_live_text_len:
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+                live_packed_prompt,
+            )
+
+            branch = live_packed_prompt.get()
+            if branch is None:
+                raise RuntimeError("H3 packed replay requires the live request branch")
+            text_len = branch.text_len
+        elif refined_prompt_embeds_length is not None:
             text_len = int(refined_prompt_embeds_length)
+        elif refiner_text_len is not None:
+            text_len = refiner_text_len
+        else:
+            # Direct callers that have neither refined rows nor host bounds.
+            text_len = int(refiner_cu_seqlens[1])
         if text_len <= 0 or text_len > int(text_embeddings_selected.shape[0]):
             raise ValueError(
                 "refiner cu_seqlens live text length must be in "
@@ -3320,10 +3547,15 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     f"{self.hidden_size}, got {int(text_embed.shape[-1])}"
                 )
         else:
+            if not use_live_text_len:
+                refiner_cu_seqlens = torch.cat(
+                    (refiner_cu_seqlens[:2], refiner_cu_seqlens[1:2])
+                )
             text_embed = self.refine_prompt_embeds(
                 text_embeddings_selected,
                 refiner_cu_seqlens,
                 device=device,
+                text_len=text_len,
             )
 
         local_seq_len = row_stop - row_start
@@ -3480,14 +3712,17 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             torch.int32
         )
         raw_cu_seqlens_host = self._psp_optional_field(psp, "cu_seqlens_q_host")
-        cu_seqlens_host = tuple(
-            int(value)
-            for value in (
-                cu_seqlens.tolist()
-                if raw_cu_seqlens_host is None
-                else raw_cu_seqlens_host
+        if self._psp_optional_field(psp, "bcg_live_bounds"):
+            cu_seqlens_host = ()
+        else:
+            cu_seqlens_host = tuple(
+                int(value)
+                for value in (
+                    cu_seqlens.tolist()
+                    if raw_cu_seqlens_host is None
+                    else raw_cu_seqlens_host
+                )
             )
-        )
         # max_seqlen_q is set to cu_seqlens[1] (`used`, the real/non-padding
         # row count) by construction -- already a plain host int here, so
         # ring can reuse it as real_seq_len below with no new device sync.
@@ -3496,6 +3731,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         refiner_cu = self._psp_field(
             refiner_psp, "refiner_packed_seq_params", "cu_seqlens_q"
         ).to(torch.int32)
+        refiner_bounds = self._psp_optional_field(refiner_psp, "cu_seqlens_q_host")
         refiner_max = int(
             self._psp_field(refiner_psp, "refiner_packed_seq_params", "max_seqlen_q")
         )
@@ -3584,6 +3820,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             text_pos=text_pos,
             refiner_cu_seqlens=refiner_cu.to(device),
             refiner_max_seqlen=refiner_max,
+            use_live_text_len=bool(self._psp_optional_field(psp, "bcg_live_bounds")),
+            refiner_text_len=refiner_bounds[1] if refiner_bounds is not None else None,
             row_start=row_start,
             row_stop=row_stop,
             device=device,
@@ -3714,6 +3952,24 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             ),
         )
         self.release_mps_non_layer_weights("final_layer")
+        dwd_features = None
+        if kwargs.get("return_dwd_features"):
+            if self.dwd_norm_out is None:
+                raise ValueError("this MiniMax H3 checkpoint has no DWD pixel head")
+            # full-width rows under TP; sequence-parallel ranks gather their
+            # row shards like the logits below
+            dwd_features = self.dwd_norm_out(hidden, adaln_input, block_inverse)
+            if sp_ws > 1:
+                from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+                    get_sp_group,
+                )
+
+                dwd_features = get_sp_group().all_gather(dwd_features, dim=0)
+            dwd_features = dwd_features.index_select(0, infer_out_pos.to(device))
+            if not skip_mask_out_condition:
+                # condition rows have no frames to predict
+                live = update_mask.view(-1).to(device).bool()
+                dwd_features = dwd_features[live]
         if sp_ws > 1:
             from sglang.multimodal_gen.runtime.distributed.parallel_state import (
                 get_sp_group,
@@ -3755,6 +4011,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             update_audio_mask = kwargs.get("update_audio_mask")
             if update_audio_mask is not None:
                 audio_logits = audio_logits * update_audio_mask.view(-1).unsqueeze(-1)
+        if dwd_features is not None:
+            return video_logits, audio_logits, dwd_features
         return video_logits, audio_logits
 
 

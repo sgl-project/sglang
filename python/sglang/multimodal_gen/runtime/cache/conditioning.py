@@ -167,7 +167,62 @@ def _gpu_tensor_digest(tensor):
     return gpu_tensor_blake3(tensor)
 
 
+@dataclass(frozen=True, slots=True)
+class DeferredCudaInput:
+    """Contiguous CPU source, fingerprinted in the dtype consumed on CUDA."""
+
+    host: torch.Tensor
+    device: torch.device
+    dtype: torch.dtype
+
+    def digest(self):
+        from blake3 import blake3
+
+        source = self.host.view(-1)
+        if source.dtype == self.dtype:
+            return blake3(source.view(torch.uint8).numpy(), max_threads=4).digest()
+        # Never keep a feature-sized BF16 staging buffer alive during the
+        # forward. A blocking upload performs the same host-side conversion.
+        digest = blake3(max_threads=4)
+        for block in source.split(1 << 20):
+            digest.update(block.to(self.dtype).view(torch.uint8).numpy())
+        return digest.digest()
+
+    @staticmethod
+    def enabled(model):
+        # HIP also uses torch.device("cuda"). Only NVIDIA copy/cast parity is tested.
+        if torch.version.hip is not None or torch.version.cuda is None:
+            return False
+        cache = _inference_cache(model)
+        return (
+            cache is not None
+            and cache.max_bytes > 0
+            and model is not _stage_encoder.get()
+            and cache._gpu_conditioning_hash.get()
+        )
+
+    @staticmethod
+    def upload(kwargs):
+        return {
+            k: v.host.to(v.device, v.dtype) if isinstance(v, DeferredCudaInput) else v
+            for k, v in kwargs.items()
+        }
+
+
+def _tensor_key(t, dtype, device, digest):
+    return (
+        "tensor",
+        str(dtype),
+        str(device),
+        tuple(t.shape),
+        tuple(t.stride()),
+        digest,
+    )
+
+
 def _fingerprint(value):
+    if isinstance(value, DeferredCudaInput):
+        return _tensor_key(value.host, value.dtype, value.device, value.digest())
     if isinstance(value, torch.Tensor):
         if (
             type(value) is not torch.Tensor
@@ -176,15 +231,13 @@ def _fingerprint(value):
         ):
             raise Uncacheable("only dense inference tensors can be cached")
         cache = _active_cache.get()
-        return (
-            "tensor",
-            str(value.dtype),
-            str(value.device),
-            tuple(value.shape),
-            tuple(value.stride()),
-            _gpu_tensor_digest(value.detach().contiguous())
+        digest = (
+            _gpu_tensor_digest
             if cache is not None and cache._gpu_conditioning_hash.get()
-            else _tensor_digest(value.detach().contiguous()),
+            else _tensor_digest
+        )
+        return _tensor_key(
+            value, value.dtype, value.device, digest(value.detach().contiguous())
         )
     if isinstance(value, Image.Image):
         return (
@@ -578,6 +631,31 @@ class ConditioningCache:
             _refresh_cache.reset(refresh_token)
             _active_cache.reset(token)
 
+    def decoded_image(self, data: bytes, load):
+        key = ("decoded_rgb", _digest(data))
+        entry = self._entries.get(key)
+        if entry is not None:
+            self.hits += 1
+            self._reindex(key=key, entry=entry)
+            return entry.output.copy()
+
+        self.misses += 1
+        image = load(data)
+        # PIL's RGB storage uses four bytes per pixel. Metadata may be mutable.
+        size = image.width * image.height * 4
+        if (
+            image.mode == "RGB"
+            and not image.info
+            and self._make_room(size=size, preferred=False)
+        ):
+            self._put(
+                key=key,
+                entry=_CacheEntry(
+                    image.copy(), size, ready=(), owner=-1, preferred=False
+                ),
+            )
+        return image
+
     def run(
         self,
         model,
@@ -717,6 +795,32 @@ class ConditioningCache:
         return output
 
 
+def cached_condition_image(source, load):
+    """Decode a local PNG upload against the worker's conditioning budget."""
+    cache = _active_cache.get()
+    if (
+        cache is None
+        or not cache.max_bytes
+        or not _cross_request_cache.get()
+        or _refresh_cache.get()
+        or not isinstance(source, str)
+        or not source.lower().endswith(".png")
+        or not os.path.isfile(source)
+    ):
+        return load(source)
+    with open(source, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > cache.max_bytes:
+            return load(source)
+        # Hash and decode the same bytes even if the upload path is replaced.
+        data = stream.read(size + 1)
+        if len(data) > size:
+            return load(source)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return load(data)
+    return cache.decoded_image(data, load)
+
+
 def _inference_cache(model, *, share_in_group=False, cross_request=True):
     if torch.compiler.is_compiling():
         return None
@@ -853,17 +957,24 @@ def _vae_numeric_settings(vae):
     }
 
 
-def cached_vae_call(vae, method, args, compute, *, group=None):
+def cached_vae_call(vae, method, args, compute, *, group=None, nested=False):
     """Cache a deterministic result derived from ``vae`` across requests.
 
     When ``compute`` issues collectives, ``group`` must hold every rank that
-    runs it, so those ranks agree on hit or miss.
+    runs it, so those ranks agree on hit or miss. A nested miss can reuse
+    independently cacheable work, such as unchanged spatial tiles.
     """
     cache = _inference_cache(vae)
     if cache is None:
         return compute()
     return cache.run(
-        vae, method, (args, _vae_numeric_settings(vae)), {}, compute, group
+        vae,
+        method,
+        (args, _vae_numeric_settings(vae)),
+        {},
+        compute,
+        group,
+        nested=nested,
     )
 
 

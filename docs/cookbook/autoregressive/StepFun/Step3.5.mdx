@@ -2,6 +2,7 @@
 title: Step-3.5-Flash
 metatags:
     description: "Deploy Step-3.5 reasoning engine with SGLang. "
+modalities: [text]
 ---
 
 import { Step35Deployment } from '/src/snippets/autoregressive/step-35-deployment.jsx';

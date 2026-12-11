@@ -19,6 +19,7 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     MSAV1PrefillPlan,
     build_msa_v1_page_table,
     msa_v1_qmul4_decode_capability,
+    msa_v1_qmul4_prefill_capability,
 )
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -69,11 +70,24 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self._msa_v1_num_kv_heads = self.kv_pool.head_num
         # One index head per KV head: decode attention reads each head's top-k.
         self._msa_v1_num_index_heads = self._msa_v1_num_kv_heads
-        self._msa_v1_qmul4_available, self.qmul4_unavailable_reason = (
+        self._msa_v1_q8kv4_decode_available, self.qmul4_unavailable_reason = (
             msa_v1_qmul4_decode_capability()
         )
+        # Q8KV4 prefill needs the QMUL4 PTX; Q8KV4 decode has an FP16 dequant fallback
+        # (SM107), so prefill can drop to Q8KV8 while decode stays on Q8KV4.
+        self._msa_v1_q8kv4_prefill_available = False
+        if self._msa_v1_q8kv4_decode_available:
+            self._msa_v1_q8kv4_prefill_available, prefill_reason = (
+                msa_v1_qmul4_prefill_capability()
+            )
+            if not self._msa_v1_q8kv4_prefill_available:
+                logger.info(
+                    "MSA-v1 Q8KV4 prefill attention is unavailable (%s); "
+                    "prefill uses Q8KV8, decode keeps Q8KV4.",
+                    prefill_reason,
+                )
         self._msa_v1_index_fp8_scratch = None
-        if not self._msa_v1_qmul4_available:
+        if not self._msa_v1_q8kv4_decode_available:
             logger.warning(
                 "MSA-v1 Q8KV4 decode is unavailable (%s); "
                 "using the slower FP8 fallback.",
@@ -209,7 +223,11 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             if forward_batch.forward_mode.is_target_verify()
             else 1
         )
-        max_pages = max(1, (int(max_seq_len) + self.page_size - 1) // self.page_size)
+        # The MSA-v1 indexer kernels address at most 8192 pages; the req_to_token row
+        # runs past the model context by one decode step's reach, so a 1M row exceeds it.
+        max_pages = min(
+            max(1, (int(max_seq_len) + self.page_size - 1) // self.page_size), 8192
+        )
         key = (
             forward_batch.forward_mode,
             batch_size,
@@ -217,7 +235,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             max_pages,
         )
         if self._msa_v1_attention_workspace is None and (
-            not self._msa_v1_qmul4_available
+            not self._msa_v1_q8kv4_decode_available
             or self._msa_v1_num_q_heads // self._msa_v1_num_kv_heads != 16
         ):
             from sglang.kernels.ops.attention.msa_v1.flashinfer_decode import (
@@ -238,7 +256,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                     device=forward_batch.seq_lens.device,
                     use_cuda_graph=True,
                     num_index_heads=self._msa_v1_num_index_heads,
-                    prefer_qmul4=self._msa_v1_qmul4_available,
+                    prefer_qmul4=self._msa_v1_q8kv4_decode_available,
                     fp8_fallback_scratch=self._msa_v1_index_fp8_scratch,
                 )
                 self._msa_v1_cuda_graph_plans[key] = plan
@@ -252,7 +270,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                     num_kv_heads=self._msa_v1_num_kv_heads,
                     device=forward_batch.seq_lens.device,
                     sm_scale=self.idx_head_dim**-0.5,
-                    prefer_qmul4=self._msa_v1_qmul4_available,
+                    prefer_qmul4=self._msa_v1_q8kv4_decode_available,
                     workspace_buffer=self._msa_v1_attention_workspace,
                     page_table_buffer=plan.page_table,
                     final_seq_lens_buffer=plan.final_seq_lens,
@@ -266,7 +284,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 device=forward_batch.seq_lens.device,
                 use_cuda_graph=False,
                 num_index_heads=self._msa_v1_num_index_heads,
-                prefer_qmul4=self._msa_v1_qmul4_available,
+                prefer_qmul4=self._msa_v1_q8kv4_decode_available,
                 fp8_fallback_scratch=self._msa_v1_index_fp8_scratch,
             )
             attention_plan = MSAV1DecodeAttentionPlan(
@@ -277,7 +295,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 num_kv_heads=self._msa_v1_num_kv_heads,
                 device=forward_batch.seq_lens.device,
                 sm_scale=self.idx_head_dim**-0.5,
-                prefer_qmul4=self._msa_v1_qmul4_available,
+                prefer_qmul4=self._msa_v1_q8kv4_decode_available,
                 workspace_buffer=self._msa_v1_attention_workspace,
             )
         if (
@@ -389,7 +407,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             total_q=total_q,
             max_seqlen_q=self._max_seqlen_q,
             max_seqlen_k=self._max_seqlen_k,
-            prefer_qmul4=self._msa_v1_qmul4_available,
+            prefer_qmul4=self._msa_v1_q8kv4_prefill_available,
             num_index_heads=self._msa_v1_num_index_heads,
         )
         return self.forward_metadata.msa_v1_prefill_plan
