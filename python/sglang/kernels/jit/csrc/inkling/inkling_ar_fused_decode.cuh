@@ -337,6 +337,7 @@ struct ArSconvNormVerifyParams {
   const void* __restrict__ cache_mask;     // bool  [B] per-SEQ prefix gate
   const void* __restrict__ conv_weight;    // [D, W]
   void* __restrict__ inter_out;            // [max_bs, q, W-1, D]
+  const int32_t* __restrict__ inter_rows;  // optional int32 [B] inter_out row per SEQ
   const void* __restrict__ residual_in;    // [T, D]
   void* __restrict__ residual_out;         // [T, D]
   void* __restrict__ hs_out;               // [T, D]
@@ -514,7 +515,8 @@ __launch_bounds__(1024, 1) void inkling_ar_sconv_norm_verify_kernel(const __grid
       // save_intermediate_conv_windows: window after draft position tq is raw
       // copies of {cache prefix rows | reduced x rows} (no cm gating).
       if (valid) {
-        auto* op = static_cast<__nv_bfloat16*>(p.inter_out) + static_cast<int64_t>(seq) * p.inter_stride_b +
+        const int64_t inter_row = p.inter_rows != nullptr ? p.inter_rows[seq] : static_cast<int64_t>(seq);
+        auto* op = static_cast<__nv_bfloat16*>(p.inter_out) + inter_row * p.inter_stride_b +
                    static_cast<int64_t>(tq) * p.inter_stride_t + c0;
 #pragma unroll
         for (int w = 0; w < W1; ++w) {
@@ -730,7 +732,8 @@ struct ArSconvNormVerifyKernel {
       int64_t state_ptr,
       int64_t rank,
       int64_t enable_pdl,
-      tvm::ffi::TensorView shared) {
+      tvm::ffi::TensorView shared,
+      tvm::ffi::TensorView inter_rows) {
     using namespace host;
     auto T = SymbolicSize{"T"};
     auto B = SymbolicSize{"B"};
@@ -767,13 +770,26 @@ struct ArSconvNormVerifyKernel {
     RuntimeCheck(d_num % kVecElems == 0, "D must be a multiple of 8");
     RuntimeCheck(d_num / kVecElems <= 1024, "D/8 must fit one block");
     RuntimeCheck(cache.stride(2) == 1, "cache must be channel-contiguous");
-    // inter_out: [max_bs, q, W-1, D], channel-contiguous, batch B rows used.
+    // inter_out: [rows, q, W-1, D], channel-contiguous; its rows may sit apart.
     auto MB = SymbolicSize{"max_bs"};
     auto Qs = SymbolicSize{"q"};
     Qs.set_value(q);
-    TensorMatcher({MB, Qs, W1s, D}).with_dtype<DType>().with_device(dev).verify(inter_out);
-    RuntimeCheck(MB.unwrap() >= b_num, "inter_out batch dim too small");
-    RuntimeCheck(inter_out.stride(3) == 1, "inter_out must be channel-contiguous");
+    TensorMatcher({MB, Qs, W1s, D})
+        .with_strides({-1, -1, -1, 1})
+        .with_dtype<DType>()
+        .with_device(dev)
+        .verify(inter_out);
+    // Without inter_rows sequence b writes row b; with them, the caller's rows.
+    const bool do_inter_rows = inter_rows.numel() > 0;
+    if (do_inter_rows) {
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(dev).verify(inter_rows);
+    } else {
+      RuntimeCheck(MB.unwrap() >= b_num, "inter_out batch dim too small");
+    }
+    RuntimeCheck(
+        std::bit_cast<intptr_t>(inter_out.data_ptr()) % 16 == 0 && inter_out.stride(0) % kVecElems == 0 &&
+            inter_out.stride(1) % kVecElems == 0 && inter_out.stride(2) % kVecElems == 0,
+        "inter_out rows must keep 16B alignment");
     RuntimeCheck(mc_stage_ptr % 16 == 0, "mc_stage_ptr not 16B aligned");
     RuntimeCheck(local_stage_ptr != 0 && local_stage_ptr % 16 == 0, "bad local_stage_ptr");
     RuntimeCheck(flag_ptrs_dev != 0 && state_ptr != 0, "null barrier resources");
@@ -793,6 +809,7 @@ struct ArSconvNormVerifyKernel {
         .cache_mask = cache_mask.data_ptr(),
         .conv_weight = conv_weight.data_ptr(),
         .inter_out = inter_out.data_ptr(),
+        .inter_rows = do_inter_rows ? static_cast<const int32_t*>(inter_rows.data_ptr()) : nullptr,
         .residual_in = residual_in.data_ptr(),
         .residual_out = residual_out.data_ptr(),
         .hs_out = hs_out.data_ptr(),
