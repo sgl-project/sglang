@@ -1,0 +1,120 @@
+name: PR Test (AMD Monokernel, CPU)
+
+# Runs the unit tests of sgl-amd-mono (the out-of-tree plugin behind
+# --enable-amd-monokernel) against a PR's SGLang source, on a GitHub-hosted CPU
+# runner. The plugin reads SGLang by name, so a rename, a removed CLI flag or a
+# changed copy of SGLang code here breaks it with no failing SGLang test. The
+# check fails only on failures the PR adds: one that the base branch has too is a
+# warning in the job summary (scripts/ci/amd_mono_cpu_check.py).
+#
+# It uses no secrets and a read-only token, so it runs on fork PRs without a
+# label.
+
+on:
+  pull_request:
+    paths:
+      - "python/sglang/**"
+      - "!python/sglang/**/*.md"
+      - "python/pyproject.toml"
+      - "python/pyproject_other.toml"
+      - "scripts/ci/amd_mono_cpu_check.py"
+      - ".github/workflows/pr-test-amd-mono-cpu.yml"
+  push:
+    branches: [main]
+    paths:
+      - "python/sglang/**"
+      - "!python/sglang/**/*.md"
+      - "python/pyproject.toml"
+      - "python/pyproject_other.toml"
+      - "scripts/ci/amd_mono_cpu_check.py"
+      - ".github/workflows/pr-test-amd-mono-cpu.yml"
+  workflow_dispatch:
+    inputs:
+      mono_ref:
+        description: "sgl-amd-mono branch, tag or full commit SHA; 'pin' tests the monokernels_hip pin"
+        type: string
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  # one group a PR; every push to main keeps its own run
+  group: pr-test-amd-mono-cpu-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mono-unit:
+    name: sgl-amd-mono unit tests (CPU)
+    if: github.repository == 'sgl-project/sglang' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # the install, then two runs of the plugin's test/unit: about a minute each,
+    # 15 minutes at most (TIMEOUT_S in the script)
+    timeout-minutes: 60
+    env:
+      MONO_REF: ${{ inputs.mono_ref || 'main' }}
+      # What the change is compared with. A PR's checkout is the PR merged into its
+      # base branch, so its first parent is the commit the PR lands on. A push to
+      # main is compared with main before the push, and a manual run with main.
+      BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before || 'origin/main' }}
+    steps:
+      - name: Validate inputs
+        run: |
+          [[ "$MONO_REF" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] || { echo "bad mono_ref: $MONO_REF"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          path: pr
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out the base
+        run: |
+          case "$BASE" in
+            'HEAD^1') ;;
+            origin/main) git -C pr fetch -q --depth=1 origin "+refs/heads/main:refs/remotes/origin/main" ;;
+            *) git -C pr fetch -q --depth=1 origin "$BASE" ;;
+          esac
+          git -C pr worktree add -q --detach ../base "$BASE"
+          echo "change: $(git -C pr log -1 --format='%h %s')"
+          echo "base:   $(git -C base log -1 --format='%h %s')"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The same install as sgl-amd-mono's own .github/workflows/cpu-tests.yml: CPU
+      # torch first, at SGLang's pin so its metadata does not replace it with a
+      # CUDA build; FlyDSL at AITER's pin in the ROCm image; and without the
+      # CUDA-only kernel libraries, which are not in that image (FlashInfer's
+      # CUTLASS DSL aborts next to FlyDSL). Both sides run on the change's
+      # dependencies; each side's sglang is its source tree. So a failure that
+      # comes from a dependency the change moves shows on both sides, as a warning.
+      - name: Install SGLang's dependencies
+        env:
+          SGLANG_BUILD_RUST_EXTS: none
+        run: |
+          torch="$(grep -m1 -oE '"torch==[0-9.]+"' pr/python/pyproject.toml | tr -d '"')"
+          python -m pip install -q uv
+          uv pip install --system -q "${torch:-torch}" --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --system -q pytest requests msgspec setuptools setuptools-rust setuptools-scm wheel "flydsl==0.4.2"
+          uv pip install --system -q --no-build-isolation --prerelease allow ./pr/python
+          uv pip uninstall --system flashinfer-python flashinfer-cubin flashinfer-jit-cache nvidia-cutlass-dsl || true
+          uv pip list --system 2>/dev/null | grep -iE "^(torch|flydsl|sglang|triton|transformers) " || true
+
+      # (shell: bash sets pipefail, so the script's exit code is the step's, not tee's)
+      - name: Run sgl-amd-mono's test/unit against the change and the base
+        shell: bash
+        run: |
+          python pr/scripts/ci/amd_mono_cpu_check.py \
+            --pr pr --base base --mono-ref "$MONO_REF" --out results \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amd-mono-cpu-check
+          path: results/*.xml
+          retention-days: 14
+          if-no-files-found: warn
