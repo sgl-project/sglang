@@ -19,6 +19,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
+    pack_token_prefix,
 )
 
 from sglang.srt.disaggregation.kv_events import _unescape_causal_extra_key
@@ -199,15 +200,16 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         req_id = request.rid
         if req_id in self._external_flows:
             return
-        local_tokens = list(matched_prefix_tokens or [])
-        token_ids = local_tokens + list(new_input_tokens)
+        token_ids = array("q", matched_prefix_tokens or ())
+        local_hit_tokens = len(token_ids)
+        token_ids.extend(new_input_tokens)
         anchor_extra_key, anchor_cache_salt = self.tree_core.prefetch_anchor_info(
             last_host_node_id
         )
         extra_key = extra_key or anchor_extra_key
         cache_salt = cache_salt or anchor_cache_salt
         key = RadixKey(
-            array("q", token_ids),
+            token_ids,
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
@@ -215,11 +217,19 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return
-        token_ids = key.raw_token_ids()[: len(key)]
+        try:
+            token_bytes = pack_token_prefix(key.token_ids, end=len(key))
+        except OverflowError:
+            # Multimodal padding can use int64 sentinels outside LMCache's wire range.
+            logger.warning(
+                "LMCache lookup skipped for rid=%s: token IDs must fit in uint32",
+                req_id,
+            )
+            return
         lookup = self.lmcache_connector.submit_lookup(
             req_id,
-            token_ids,
-            local_hit_tokens=min(len(local_tokens), len(key)),
+            token_bytes,
+            local_hit_tokens=min(local_hit_tokens, len(key)),
             cache_salt=self.lmcache_connector.build_cache_salt(
                 cache_salt, _unescape_causal_extra_key(extra_key)
             ),
@@ -980,7 +990,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         try:
             operation = self.lmcache_connector.submit_store(
                 req.rid,
-                key.raw_token_ids()[: len(key)],
+                pack_token_prefix(key.token_ids, end=len(key)),
                 self.lmcache_connector.device_indices_by_group(
                     store_indices,
                     mamba_value=mamba_value,
