@@ -110,6 +110,9 @@ The maintained tests define the supported first-version scope:
   paged decode and device, host, and storage cache hits;
 - [`test/test_simulation_sglang_serving.py`](test/test_simulation_sglang_serving.py):
   BLOCKING HTTP serving with Replay for independent DP and multi-node attention DP;
+- [`test/test_simulation_pp.py`](test/test_simulation_pp.py):
+  pipeline parallelism (`--pp-size`) with intra-stage TP/EP folding, per-stage
+  predictors, and BLOCKING / OFFLINE serving;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
   request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
@@ -233,6 +236,64 @@ on both hosts. Add `--node-rank 0` on the first and `--node-rank 1` on the secon
 Use `--host 0.0.0.0 --port 30000` to make the HTTP endpoint accessible and point
 the serving benchmark at `http://<node-0-ip>:30000`. Workers use system wall
 time for shared forward deadlines and assume each host already runs NTP.
+
+### Pipeline parallelism (`--pp-size > 1`)
+
+Pipeline parallelism (`--pp-size > 1`) is supported in both `BLOCKING` and
+`OFFLINE` modes, including intra-stage TP/EP folding (e.g.
+`--pp-size 2 --tp-size 4 --ep-size 4` runs two native PP scheduler processes
+while budgeting weights and KV cache against the full TP/EP topology) and
+multi-node PP when `pp_size % nnodes == 0`. Non-last stages exchange
+lightweight causal timing metadata through native `PPProxyTensors` with zero
+activation tensor payloads.
+
+End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simulate on CPU):
+
+1. **Collect per-stage traces** on real GPUs with
+   [`sglang-simulator-collect`](src/sglang_simulator/tools/collect_baseline/README.md)
+   using the target `--pp-size` / `--tp-size` / `--ep-size` (single-node or
+   multi-node). Each stage writes `TP0-PP<rank>*.schedule_batch.jsonl` with
+   `pp_rank`, `pp_size`, and `prefill_count`.
+2. **Train per-stage predictors** with
+   [`sglang-simulator-train`](src/sglang_simulator/tools/train_ml_time_predictor/README.md):
+   ```bash
+   for rank in 0 1; do
+     sglang-simulator-train \
+       --data-root /path/to/baseline-pp2 \
+       --pp-rank "$rank" \
+       --forward-modes 1 2 3 \
+       --feature-schema v2 \
+       --loss l2 \
+       --out-dir "/path/to/predictor-pp${rank}"
+   done
+   ```
+   Configure `stage_database_paths` (or role-specific
+   `prefill_stage_database_paths` / `decode_stage_database_paths`) alongside
+   `pp_comm_ms` / `decode_pp_comm_ms` in `sim_config.json`. Alternatively, a
+   single `database_path` (or `aisimulate`) splits latency proportionally across
+   stages via native `get_pp_indices` / `SGLANG_PP_LAYER_PARTITION` or explicit
+   `stage_weights`.
+3. **Run PP simulation on a single CPU host** — even when simulating a
+   multi-node GPU PP deployment (e.g. 2 nodes × 8 GPUs with
+   `--pp-size 2 --tp-size 8`), omit `--nnodes` on the CPU simulator and supply
+   the cross-node inter-stage latency via `pp_comm_ms` / `decode_pp_comm_ms`:
+   ```bash
+   CUDA_VISIBLE_DEVICES="" SGLANG_USE_CPU_ENGINE=1 \
+   SGLANG_SIMULATOR_CONFIG_PATH=/path/to/sim_config.json \
+   SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING \
+   python3 -m sglang_simulator.simulation.sglang.launch_server \
+     --model-path /path/to/model \
+     --sim-config-path /path/to/sim_config.json \
+     --pp-size 2 --tp-size 4 --ep-size 4 \
+     --host 127.0.0.1 --port 30000 \
+     --max-total-tokens <from /server_info> \
+     --page-size <from /server_info> \
+     --kv-cache-dtype <from /server_info> \
+     --disable-overlap-schedule
+   ```
+   Use `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` with `SGLANG_SIMULATOR_OUTPUT_DIR`
+   and `benchmark/simulator/bench_serving.py --simulator-mode offline` to export
+   per-step `stage_latencies` and `pp_comm_latency` in `iteration.jsonl`.
 
 When comparing a CPU simulation with a CUDA deployment, copy the resolved
 KV dtype, page size and placement settings from the real server's
@@ -368,22 +429,18 @@ finally:
 ```
 
 For several instances, pass a list of `ServerArgs` per role and optionally a
-`PDRouter`. The simulator-side `PyPolicy` binding calls public Rust policy APIs
-from the same checkout, without modifying `sgl-router`, joining its workspace,
-or starting a proxy. Install it first (Rust and protoc are required):
+`PDRouter`. Both roles support two built-in Python placement policies.
+`round_robin` (the Prefill default) cycles through instances in pool order,
+starting at index zero each round. `power_of_two` (the Decode default) samples
+two distinct instances and picks the one with fewer in-flight requests, choosing
+the first sample on a tie. A single-instance pool always selects index zero.
+Other policy names and policy arguments raise `ValueError`.
 
-```bash
-uv pip install ./tools/sglang-simulator/bindings/python
-```
-
-Prefill defaults to `round_robin`; it also supports `random`, `power_of_two`
-and `load_based`. Decode defaults to its native `power_of_two` proposal and
-also supports `legacy_host_affinity`. For historical placement experiments,
-Decode may explicitly use the basic `round_robin`, `random` or `load_based`
-policy; these are simulator placement choices, not native Decode configurations.
-Unsupported policies and policy arguments raise instead of silently falling back.
-The binding reuses selection algorithms, not the complete online Router's
-capacity admission, cache-event stream, session expiry or service discovery.
+The policies live in `sglang_simulator.simulation.benchmark.routing_policy`.
+Both roles use the `sgl-router`-style `Policy.select(workers, ctx)` interface.
+It returns a candidate worker, or `None` for an empty pool. Each worker exposes
+its pool index, URL and active request count. The context carries the request
+and, during Decode selection, the selected Prefill URL.
 
 ```python
 from benchmark.simulator.pd_bench_runner import PDRouter
@@ -401,19 +458,14 @@ runner = PDDisaggBenchmarkRunner(
 `{rid: {"prefill": prefill_done, "decode": decode_done}}`, which releases each
 role's load separately. Without completion times, the runner simulates the
 workload twice by default (`routing_rounds=2`) and estimates in-flight requests
-from the previous round; this is an offline iterative estimate, not live routing
-feedback. Policies use Router-local in-flight counts released by those completion
-events, not engine-reported token pressure. `routing_prefix` and
-`routing_engine_loads` are explicitly rejected rather than ignored. The native
-Random and Power-of-Two policies own their RNG. The runner's `seed` controls
-bootstrap IDs; `kv_transfer_config.seed` independently controls KV excursions.
-Neither controls the native policies' draws. Use recorded placement
-for deterministic, measurement-matched comparisons.
+from the previous round. The simulator rejects `routing_prefix` and
+`routing_engine_loads`. Power-of-two sampling uses Python's `random` module.
+The runner's `seed` controls bootstrap IDs and `kv_transfer_config.seed`
+controls KV excursions. Use recorded placement for measurement-matched runs.
 
 `RecordedPDRouter` replays a mapping from request ID to `(prefill_index,
-decode_index)` in one pass. Every input ID must have exactly one valid assignment;
-missing IDs, duplicate requests and out-of-pool indices raise. It does not require
-the binding and does not claim that recorded routes match current native policies:
+decode_index)` in one pass. Missing IDs, duplicate requests and out-of-pool
+indices raise `ValueError`.
 
 ```python
 from benchmark.simulator.pd_bench_runner import RecordedPDRouter
@@ -588,7 +640,6 @@ process-global simulator hooks and state. PD unit contracts are grouped in one
 module, with actual scheduler handoff checked separately by all five E2E cases:
 
 ```bash
-uv pip install ./tools/sglang-simulator/bindings/python
 python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
 ```
