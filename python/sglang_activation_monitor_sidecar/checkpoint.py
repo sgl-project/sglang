@@ -12,10 +12,14 @@ import msgspec
 import torch
 from sglang_activation_monitor_core.checkpoint import load_checkpoint as load_artifact
 from sglang_activation_monitor_core.checkpoint import (
+    covariance_tensor_shapes,
     mlp_tensor_shapes,
     validate_tensors,
 )
 from sglang_activation_monitor_core.linear import LinearProjection
+from sglang_activation_monitor_core.schemas import (
+    CovarianceCheckpoint as BaseCovarianceCheckpoint,
+)
 from sglang_activation_monitor_core.schemas import (
     LinearCheckpoint,
 )
@@ -51,6 +55,19 @@ class MLPCheckpoint(BaseMLPCheckpoint):
 
     def tensor_shapes(self):
         return mlp_tensor_shapes(self)
+
+
+class CovarianceCheckpoint(BaseCovarianceCheckpoint):
+    """Keep the sidecar's strict output metadata and single nonempty tap."""
+
+    outputs: tuple[OutputSpec, ...]
+
+    def __post_init__(self):
+        _validate_specs(self)
+        super().__post_init__()
+
+    def tensor_shapes(self):
+        return covariance_tensor_shapes(self)
 
 
 class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
@@ -132,7 +149,7 @@ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
 
 @dataclass(frozen=True)
 class LoadedCheckpoint:
-    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint
+    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint | CovarianceCheckpoint
     weights: dict[str, torch.Tensor]
     config_digest: str
     weights_digest: str
@@ -149,9 +166,11 @@ def load_checkpoint(path: str | Path) -> LoadedCheckpoint:
     path = Path(path)
     raw = (path / "config.json").read_bytes()
     metadata = msgspec.json.decode(raw, type=dict)
-    schema = {"linear": LinearCheckpoint, "mlp": MLPCheckpoint}.get(
-        metadata.get("architecture"), ProbeCheckpoint
-    )
+    schema = {
+        "linear": LinearCheckpoint,
+        "mlp": MLPCheckpoint,
+        "covariance": CovarianceCheckpoint,
+    }.get(metadata.get("architecture"), ProbeCheckpoint)
     config, weights, config_digest, digest = load_artifact(
         path, schema, raw=raw, description="Probe"
     )

@@ -87,3 +87,27 @@ class LinearCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
             raise ValueError(f"Unsupported linear normalization: {normalization!r}")
         if Path(self.weights).is_absolute():
             raise ValueError("Monitor weights must be relative to the checkpoint")
+
+
+class CovarianceCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
+    format_version: Literal[1]
+    architecture: Literal["covariance"]
+    base_model: ModelIdentity
+    weights: str
+    tap_ids: tuple[str, ...]
+    outputs: tuple[OutputSpec, ...]
+    hidden_size: int
+    rank: int
+    normalization: RMSNormalization | None = None
+    compute_dtype: Literal["float32", "float16", "bfloat16"] = "float32"
+    weights_dtype: Literal["float32"] = "float32"
+    weights_sha256: str | None = None
+
+    def __post_init__(self):
+        validate_monitor_specs(self.tap_ids, self.outputs)
+        if len(self.tap_ids) != 1 or min(self.hidden_size, self.rank) <= 0:
+            raise ValueError(
+                "Covariance monitor needs one tap and positive dimensions"
+            )
+        if Path(self.weights).is_absolute():
+            raise ValueError("Monitor weights must be relative to the checkpoint")
