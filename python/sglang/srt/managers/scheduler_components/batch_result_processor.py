@@ -738,6 +738,7 @@ class SchedulerBatchResultProcessor:
         embeddings = result.embeddings
 
         if is_sparse:
+            embeddings = embeddings.cpu()
             batch_ids, token_ids = embeddings.indices()
             values = embeddings.values()
 
