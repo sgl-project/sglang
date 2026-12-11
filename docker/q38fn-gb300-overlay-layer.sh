@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build one OCI layer (tar.gz) that moves the editable SGLang checkout of lmsysorg/sglang:qwen38-fn-rubin-a89019e
-# (/sgl-workspace/sglang at a89019e3) to a later qwen38-fn-rubin commit, for `crane append` onto that image's
-# arm64 manifest. Same result as rebuilding the image when the commits only add or change files that need no
+# Build one OCI layer (tar.gz) that moves the editable SGLang checkout of the base image (/sgl-workspace/sglang at
+# SGL_BASE, default c2f1df56: lmsysorg/sglang:qwen38-fn-rubin-c2f1df5) to a later qwen38-fn-rubin commit, for
+# `crane append` onto that image's arm64 manifest. Same result as rebuilding the image when the commits only add or change files that need no
 # compilation (Python and JIT sources):
 #   - every file the commits add or change, with its git mode (deletes, renames and compiled sources are refused);
 #   - /sgl-workspace/sglang/.git replaced (opaque) by a depth-1 repository at the new commit, no auth header.
@@ -9,14 +9,14 @@
 # usage: q38fn-gb300-overlay-layer.sh SGLANG_REPO_DIR NEW_COMMIT OUT.tar.gz
 set -euo pipefail
 SGL_REPO=$1 SGL_NEW=$2 OUT=$3
-SGL_BASE=a89019e3c6118be44d820516aaeab3056433e7ea
+SGL_BASE=${SGL_BASE:-c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd}
 SGL_URL=https://github.com/sgl-project/sglang
 STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
 
 if git -C "$SGL_REPO" diff --name-status --no-renames "$SGL_BASE" "$SGL_NEW" | grep -qv '^[AM]'; then
     echo "unexpected delete/rename between $SGL_BASE and $SGL_NEW" >&2; exit 1
 fi
-if git -C "$SGL_REPO" diff --name-only "$SGL_BASE" "$SGL_NEW" | grep -qE '^(sgl-kernel|rust|docker)/|(^|/)(setup\.py|pyproject\.toml|CMakeLists\.txt)$'; then
+if git -C "$SGL_REPO" diff --name-only "$SGL_BASE" "$SGL_NEW" | grep -v '^docker/q38fn-gb300-overlay-layer\.sh$' | grep -qE '^(sgl-kernel|rust|docker)/|(^|/)(setup\.py|pyproject\.toml|CMakeLists\.txt)$'; then
     echo "a compiled or packaging file changed between $SGL_BASE and $SGL_NEW: rebuild the image instead" >&2; exit 1
 fi
 dest=sgl-workspace/sglang

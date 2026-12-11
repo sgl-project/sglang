@@ -1,8 +1,8 @@
 name: Build and Push Development Docker Images
 
 # Branch qwen38-fn-rubin only: publish the Qwen3.8-Flash-Next GB300 image without the self-hosted docker build
-# runners (idle since 11-22). lmsysorg/sglang:qwen38-fn-rubin-a89019e (arm64, the cu134 build of this branch at
-# a89019e3) gets one appended layer that moves its editable /sgl-workspace/sglang checkout to SGLANG_COMMIT
+# runners (idle since 11-22). lmsysorg/sglang:qwen38-fn-rubin-c2f1df5 (arm64, the cu134 build of this branch at
+# c2f1df56) gets one appended layer that moves its editable /sgl-workspace/sglang checkout to SGLANG_COMMIT
 # (docker/q38fn-gb300-overlay-layer.sh refuses deletes, renames and compiled sources); the base layers stay on
 # Docker Hub, so nothing large is pulled.
 
@@ -26,8 +26,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BASE_IMAGE: index.docker.io/lmsysorg/sglang@sha256:3b08340eb9690ab29ba223bc91f6cdd7bc62b7191fd54ed3a9489fa36e28e189
-  BASE_TAG: lmsysorg/sglang:qwen38-fn-rubin-a89019e@sha256:3b08340eb9690ab29ba223bc91f6cdd7bc62b7191fd54ed3a9489fa36e28e189
+  # arm64 manifest of lmsysorg/sglang:qwen38-fn-rubin-c2f1df5 (index sha256:a615a3826ca5...)
+  BASE_IMAGE: index.docker.io/lmsysorg/sglang@sha256:4b926c6be5aac443dd1ad86ace5138c10e520a49867e907f1dd3e0d2b48a1f0b
+  BASE_TAG: lmsysorg/sglang:qwen38-fn-rubin-c2f1df5@sha256:a615a3826ca587e788522171180a0ec7265c3f6a5c7565efa87e8322aab60c57
+  SGL_BASE: c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd
   CRANE_VERSION: v0.22.1
   CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
 
@@ -50,9 +52,9 @@ jobs:
           SGLANG_COMMIT: ${{ inputs.commit }}
         run: |
           set -euo pipefail
-          git -C sglang cat-file -e a89019e3c6118be44d820516aaeab3056433e7ea
+          git -C sglang cat-file -e "$SGL_BASE"
           git -C sglang cat-file -e "$SGLANG_COMMIT"
-          git -C sglang merge-base --is-ancestor a89019e3c6118be44d820516aaeab3056433e7ea "$SGLANG_COMMIT"
+          git -C sglang merge-base --is-ancestor "$SGL_BASE" "$SGLANG_COMMIT"
 
       - name: Build the layer
         run: bash sglang/docker/q38fn-gb300-overlay-layer.sh sglang "${{ inputs.commit }}" layer.tar.gz
