@@ -760,6 +760,9 @@ class Envs:
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
     SGLANG_RETRACT_DECODE_STEPS = EnvInt(20)
     SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
+    # Scales the projected decode peak that admits an ignore_eos request; values
+    # below 1 count as 1, which admits by the projection as is.
+    SGLANG_DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)
     SGLANG_MAX_NEW_TOKENS_LIMIT = EnvInt(None)
     SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR = EnvFloat(0.75)
     # Window for the token-weighted recent cache-hit rate used to estimate
@@ -1172,6 +1175,12 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
+    # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
+    # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
+    # stores kv_b_proj in BF16; one already stored as mxfp4 stays mxfp4, with
+    # a warning.
+    SGLANG_USE_MLA_ABSORB_BF16 = EnvBool(False)
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)

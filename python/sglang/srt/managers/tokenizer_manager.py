@@ -2320,6 +2320,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs = {**self.preferred_sampling_params, **obj.sampling_params}
         else:
             sampling_kwargs = dict(obj.sampling_params)
+        # Schema-only flag: "max_new_tokens": null unless the client set a limit.
+        if sampling_kwargs.pop("use_remaining_context", None) and (
+            "max_new_tokens" not in obj.sampling_params
+        ):
+            sampling_kwargs["max_new_tokens"] = None
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(

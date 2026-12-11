@@ -362,6 +362,7 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        enable_flashindexer: bool = False,
     ):
         super().__init__(
             config=config,
@@ -382,6 +383,7 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             layer_id=layer_id,
             prefix=prefix,
+            enable_flashindexer=enable_flashindexer,
         )
         if not self.use_dsa or self.skip_topk:
             raise ValueError(
@@ -704,12 +706,18 @@ class Ernie5_5DecoderLayer(nn.Module):
         quant_config: Optional[QuantizationConfig],
         prefix: str,
         alt_streams: Optional[list] = None,
+        enable_flashindexer: bool = False,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.self_attn = self._build_self_attn(
-            config, layer_id, quant_config, add_prefix("self_attn", prefix), alt_streams
+            config,
+            layer_id,
+            quant_config,
+            add_prefix("self_attn", prefix),
+            alt_streams,
+            enable_flashindexer=enable_flashindexer,
         )
         # Attention DP with whole heads per rank: replicate the dense MLP, with no
         # DP gather, all-reduce or scatter.
@@ -753,9 +761,17 @@ class Ernie5_5DecoderLayer(nn.Module):
         ) = make_hc_mixing_params(self.hc_mult, config.hidden_size)
 
     @staticmethod
-    def _build_self_attn(config, layer_id, quant_config, prefix, alt_streams):
+    def _build_self_attn(
+        config, layer_id, quant_config, prefix, alt_streams, *, enable_flashindexer
+    ):
         if layer_id in config.mla_layer_ids:
-            return Ernie5_5MlaAttention(config, layer_id, quant_config, prefix)
+            return Ernie5_5MlaAttention(
+                config,
+                layer_id,
+                quant_config,
+                prefix,
+                enable_flashindexer=enable_flashindexer,
+            )
         return Ernie5_5HcaAttention(config, layer_id, quant_config, prefix, alt_streams)
 
     def _hc_pre(self, residual, fn, scale, base, norm):
@@ -922,19 +938,21 @@ class Ernie5_5Model(nn.Module):
             if envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
+        # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
+        enable_flashindexer = get_exec().kernel.enable_flashindexer
         # Out-of-stage slots are PPMissingLayer, so global layer ids stay indices.
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Ernie5_5DecoderLayer(
-                config, idx, quant_config, prefix, self.alt_streams
+                config,
+                idx,
+                quant_config,
+                prefix,
+                self.alt_streams,
+                enable_flashindexer=enable_flashindexer,
             ),
             prefix=add_prefix("layers", prefix),
         )
-        # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
-        if get_exec().kernel.enable_flashindexer:
-            for layer in self.layers[self.start_layer : self.end_layer]:
-                if isinstance(layer.self_attn, Ernie5_5MlaAttention):
-                    layer.self_attn.indexer.enable_flashindexer()
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.hc_head = Ernie5_5HcHead(config)
