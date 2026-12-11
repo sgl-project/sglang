@@ -180,9 +180,7 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
                     ),
                     expected,
                 )
-        self.assertEqual(
-            self._resolve("trtllm_mha", mla=False, is_causal=False), "fa4"
-        )
+        self.assertEqual(self._resolve("trtllm_mha", mla=False, is_causal=False), "fa4")
         self.assertEqual(
             self._resolve(None, mla=False, is_causal=False, page_size=64), "fa3"
         )

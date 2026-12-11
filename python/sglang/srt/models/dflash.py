@@ -27,8 +27,8 @@ from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.communication import k3_ar_fusion
-from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -1755,7 +1755,9 @@ class DFlashDraftModel(nn.Module):
                 name for name in params_dict if not name.startswith("lm_head.")
             } - loaded_params
             if missing:
-                raise ValueError(f"DFLASH checkpoint is missing weights: {sorted(missing)}.")
+                raise ValueError(
+                    f"DFLASH checkpoint is missing weights: {sorted(missing)}."
+                )
         if self.projector_type == "domino":
             required = {
                 "prefix_gru.weight_ih_l0",
