@@ -85,16 +85,16 @@ For detailed instructions, refer to [test/README.md](https://github.com/t-head/s
 If you need to use a model that is not in the PPU CI model list of the test framework in the [SGLang-for-SAIL repository](https://github.com/t-head/sglang-for-sail). Follow these steps:
 
 1. Register account and upload your model to [modelscope](https://modelscope.cn/models).
-2. Make sure your model is pre-cached on the CI server and is at the path "/data/ppu-ci-share-pkking-sglang/modelscope/hub/models/{your_model_repo}/{your_model}".
+2. Make sure your model is pre-cached on the CI server at `{your_model_cache_dir}/modelscope/hub/models/{your_model_repo}/{your_model}`, where `{your_model_cache_dir}` is the ModelScope cache root on that server (for example, `/root/.cache`).
   If this is not the case, use following command on CI server:
 
     ```bash
     modelscope download \
       --model {your_model_repo}/{your_model} \
-      --local_dir /data/ppu-ci-share-pkking-sglang/modelscope/hub/models/{your_model_repo}/{your_model}
+      --local_dir {your_model_cache_dir}/modelscope/hub/models/{your_model_repo}/{your_model}
     ```
 
-  > Note: If you don’t have access to CI server, please ask maintainers (zl19940307@163.com) to download your model.
+  > Note: If you don’t have access to CI server, please open an issue in this repository and ask the maintainers to download your model.
 
 3. Add the model to the test framework model list (use docker `"/root/.cache/modelscope/hub/models/{your_model_repo}/{your_model}"` path).
 
