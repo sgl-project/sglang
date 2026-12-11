@@ -272,6 +272,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         sched._pp_commit_comm_work = Mock()
         sched.process_prefill_chunk = Mock()
         sched._process_hicache_events = Mock()
+        sched.profiler_manager = Mock()
 
         def ingest(stop_at_pause):
             sched.abort_request(AbortReq(rid=req.rid))

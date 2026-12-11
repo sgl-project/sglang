@@ -2912,6 +2912,7 @@ class Scheduler(
     def init_profiler(self) -> None:
         self.profiler_manager = SchedulerProfilerManager(
             get_forward_ct=lambda: self.forward_ct,
+            defer_stop_for_comm=get_parallel().pp_size > 1,
         )
 
     def init_weight_updater(self) -> None:

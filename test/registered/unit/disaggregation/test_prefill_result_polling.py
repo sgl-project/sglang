@@ -1611,6 +1611,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self._process_hicache_events = Mock()
         self.process_disagg_prefill_transfer_queue = Mock()
         self.on_idle = Mock()
+        self.profiler_manager = Mock()
 
     def run(self):
         def all_stages_vote_alike(votes, vote, group=None):

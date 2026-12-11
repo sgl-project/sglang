@@ -147,14 +147,54 @@ class GraphCaptureContext:
     stream: torch.Stream
 
 
-@dataclass
+@dataclass(eq=False)
 class P2PWork:
+    """An async send. Wait it through ``wait()``, never ``work.wait()``.
+
+    A gloo send must be waited exactly once: a second ``wait()`` blocks until the
+    gloo timeout and then closes every pair of the context.
+    """
+
     work: Optional[torch.distributed.Work]
     payload: Optional[torch.Tensor]
 
+    def __post_init__(self) -> None:
+        # CPU payloads travel over gloo, whose profiled Work ends its
+        # RecordFunction only on wait(). A device send's RecordFunction ends at
+        # enqueue, so it never outlives a profiler session.
+        if self.work is not None and (self.payload is None or self.payload.is_cpu):
+            global _cpu_sends_issued
+            self.seq = _cpu_sends_issued
+            _cpu_sends_issued += 1
+            _pending_cpu_sends[self] = None
+
     def wait(self) -> None:
-        if self.work is not None:
-            self.work.wait()
+        if self.work is None:
+            return
+        self.work.wait()
+        self.work = None
+        _pending_cpu_sends.pop(self, None)
+
+
+# Unwaited CPU sends of this process, in issue order. Scheduler thread only.
+_pending_cpu_sends: Dict[P2PWork, None] = {}
+_cpu_sends_issued = 0
+
+
+def cpu_sends_issued() -> int:
+    """Number of CPU sends this process has issued so far."""
+    return _cpu_sends_issued
+
+
+def cpu_sends_waited_before(seq: int) -> bool:
+    """Whether every CPU send issued before the ``seq``-th one has been waited.
+
+    The profiler stops only once this holds for the sends issued while it
+    recorded: a profiled gloo Work waited after its session stopped writes into
+    that session's freed event buffer.
+    """
+    oldest = next(iter(_pending_cpu_sends), None)
+    return oldest is None or oldest.seq >= seq
 
 
 def _split_tensor_dict(

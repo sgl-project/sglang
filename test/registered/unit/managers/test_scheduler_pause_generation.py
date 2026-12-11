@@ -1015,6 +1015,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.last_mbs = [mb_a, None]
         scheduler.mb_metadata = [None, None]
         scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+        scheduler.profiler_manager = SimpleNamespace(run_deferred_stop=lambda: None)
         # A pause, then a later input, arrive while b is in flight.
         pause = PauseGenerationReqInput(mode="retract")
         later = MagicMock()
