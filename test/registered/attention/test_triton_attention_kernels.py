@@ -324,6 +324,55 @@ class TestTritonAttention(CustomTestCase):
         for value in attention_values:
             self._test_extend_attention_once(19, 12331, 12, 4, value)
 
+    def test_extend_attention_head_dim_512(self):
+        # Gemma 4 global-attention layers: head_dim 512, 31B is GQA 8
+        # (32 q / 4 kv heads), 26B-A4B is GQA 8 (16 q / 2 kv heads). The
+        # reference is the fp32 torch implementation: context_attention_fwd
+        # (redundant_attention) does not fit head_dim 512 in gfx942 LDS.
+        device = get_device()
+        prefix_lens, extend_lens = [1500, 0, 333], [700, 517, 64]
+        D = 512
+        for h_q, h_kv in ((32, 4), (16, 2)):
+            with self.subTest(h_q=h_q, h_kv=h_kv):
+                total = sum(prefix_lens) + sum(extend_lens)
+                k_buffer = torch.empty(total, h_kv, D, device=device).normal_(0.1, 0.2)
+                v_buffer = torch.empty(total, h_kv, D, device=device).normal_(0.1, 0.2)
+                k_buffer = k_buffer.to(torch.bfloat16)
+                v_buffer = v_buffer.to(torch.bfloat16)
+                q = torch.empty(sum(extend_lens), h_q, D, device=device)
+                q = q.normal_(0.1, 0.2).to(torch.bfloat16)
+                prefix_idx, extend_idx, start = [], [], 0
+                for p, e in zip(prefix_lens, extend_lens):
+                    prefix_idx.append(torch.arange(start, start + p, device=device))
+                    extend_idx.append(
+                        torch.arange(start + p, start + p + e, device=device)
+                    )
+                    start += p + e
+                kv_indices = torch.cat(prefix_idx).to(torch.int64)
+                ext = torch.cat(extend_idx)
+                k_ext, v_ext = k_buffer[ext].contiguous(), v_buffer[ext].contiguous()
+                qo_indptr = torch.zeros(4, dtype=torch.int32, device=device)
+                qo_indptr[1:] = torch.cumsum(
+                    torch.tensor(extend_lens, device=device), 0
+                )
+                kv_indptr = torch.zeros(4, dtype=torch.int32, device=device)
+                kv_indptr[1:] = torch.cumsum(
+                    torch.tensor(prefix_lens, device=device), 0
+                )
+
+                o = torch.empty_like(q)
+                extend_attention_fwd(
+                    q, k_ext, v_ext, o, k_buffer, v_buffer, qo_indptr, kv_indptr,
+                    kv_indices, None, True, None, max(extend_lens), 1.0, 1.0,
+                )  # fmt: skip
+                o_ref = torch.empty(q.shape, dtype=torch.float32, device=device)
+                extend_attention_fwd_torch(
+                    q.float(), k_ext.float(), v_ext.float(), o_ref,
+                    k_buffer.float(), v_buffer.float(), qo_indptr, kv_indptr,
+                    kv_indices, -1,
+                )  # fmt: skip
+                torch.testing.assert_close(o.float(), o_ref, atol=2e-2, rtol=2e-2)
+
     def test_extend_attention_block_sizes(self):
         from sglang.kernels.ops.attention import extend_attention as ea
 
@@ -337,7 +386,27 @@ class TestTritonAttention(CustomTestCase):
                 ea._get_block_sizes_for_extend_attention(head_dim, head_dim)[3:],
                 expected,
             )
-        # head_dim > 256 falls back to the default unless the automatic
+        # head_dim 512 takes the N32 tile on gfx942 to avoid VGPR spills.
+        expected_d512 = (
+            (64, 32, 4)
+            if ea._is_gfx942 and ea.envs.SGLANG_ROCM_GFX942_D512_TILES.get()
+            else (64, 64, 4)
+        )
+        self.assertEqual(
+            ea._get_block_sizes_for_extend_attention(512, 512)[3:], expected_d512
+        )
+        with (
+            ea.envs.SGLANG_ROCM_GFX942_D512_TILES.override(True),
+            unittest.mock.patch.object(ea, "_is_gfx942", True),
+            unittest.mock.patch.object(ea, "_is_gfx95", False),
+        ):
+            self.assertEqual(
+                ea._get_block_sizes_for_extend_attention(512, 512)[3:], (64, 32, 4)
+            )
+            self.assertEqual(
+                ea._get_block_sizes_for_extend_attention(576, 512)[3:], (64, 64, 4)
+            )
+        # Other head_dim > 256 fall back to the default unless the automatic
         # Triton-3.7 gfx950 Lq=576/Lv=512 spill workaround applies.
         self.assertEqual(
             ea._get_block_sizes_for_extend_attention(576, 576)[3:], (64, 64, 4)
@@ -1466,6 +1535,7 @@ class TestTritonAttention(CustomTestCase):
             (4, 512, 32, 8, 128),  # Standard config
             (2, 2048, 32, 8, 128),  # Long sequence (test 2048 specifically)
             (8, 256, 64, 8, 80),  # Non-standard head dim
+            (2, 1024, 16, 2, 512),  # Gemma 4 global layers
         ]
 
         for B, N_CTX, H_Q, H_KV, D in configs:
