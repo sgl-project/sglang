@@ -484,10 +484,7 @@ def compute_spec_logprobs(
     token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
 
-    if (
-        batch.sampling_info.facts.all_greedy
-        or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
-    ):
+    if envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
         gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
     else:
         temperatures = torch.repeat_interleave(
