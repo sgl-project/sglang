@@ -53,8 +53,6 @@ class BertEmbedding(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        input_shape = input_ids.size()
-
         # Input embeddings.
         inputs_embeds = self.word_embeddings(input_ids)
 
@@ -64,6 +62,10 @@ class BertEmbedding(nn.Module):
         token_type_ids = forward_batch.token_type_ids
 
         if token_type_ids is None:
+            input_shape = input_ids.shape
+            # All tokens use segment zero. Reduce one row for a nonempty TP batch.
+            if self.token_type_embeddings.tp_size > 1 and input_ids.numel():
+                input_shape = (1,)
             token_type_ids = torch.zeros(
                 input_shape, dtype=torch.long, device=inputs_embeds.device
             )
