@@ -98,8 +98,36 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
                 )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton kernel")
+    def test_zero_residual_uses_a_valid_token(self):
+        from sglang.kernels.ops.communication.dspark_sharded_accept import (
+            accept_sampling_sharded,
+        )
+
+        # An empty target distribution forces rejection with zero residual mass.
+        width = 128
+
+        def gather(local):
+            self.assertEqual(local.stride(0) * local.element_size() % 16, 0)
+            return local
+
+        length, bonus, _ = accept_sampling_sharded(
+            candidates=torch.zeros((1, 2), dtype=torch.int64, device="cuda"),
+            target_logits=torch.full((2, width), -torch.inf, device="cuda"),
+            draft_logits=torch.zeros((1, 1, width), device="cuda"),
+            temperatures=torch.ones(1, device="cuda"),
+            vocab_start=0,
+            width=width,
+            gather_stacked=gather,
+            key=123,
+            offset=torch.zeros((), dtype=torch.int64, device="cuda"),
+            target_sharded=True,
+        )
+        self.assertEqual(length.item(), 0)
+        self.assertEqual(bonus.item(), 0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton kernel")
     def test_accept_sampling_sharded_target_sharded_parity(self):
-        from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+        from sglang.kernels.ops.communication.dspark_sharded_accept import (
             accept_sampling_sharded,
         )
 

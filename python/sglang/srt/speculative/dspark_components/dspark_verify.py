@@ -6,6 +6,9 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.communication.dspark_sharded_accept import (
+    accept_sampling_sharded,
+)
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -27,9 +30,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     ScatterCompactToStrided,
     build_ring_commit_inject_layout,
     scatter_compact_to_strided_into,
-)
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
-    accept_sampling_sharded,
 )
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_partials_graph,
