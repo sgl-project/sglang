@@ -12,6 +12,9 @@ same logits give the same bits on every call and device.
 Both kernels are built without floating-point contraction. With it, the compiler fuses
 multiply-adds in some unrolled copies of the element code and not in others, and two
 tokens with one logit then differ in the last bit depending on where they sit.
+
+No serving path calls this module: the one-call top-p kernel (``top_p_probs``) runs the
+same arithmetic, and the tests hold it to this reference.
 """
 
 from __future__ import annotations

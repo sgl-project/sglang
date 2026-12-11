@@ -811,7 +811,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
     def prewarm_sampling(self) -> "SamplingPrewarmResult":
-        # The startup warmup requests are greedy and never reach the sampling accept.
+        # The startup warmup requests are greedy and never reach the sampling accept:
+        # load the one-call top-p kernel module now, not at the first top-p request.
         if self._hosts_draft and is_cuda():
             prewarm_top_p_accept()
         return super().prewarm_sampling()

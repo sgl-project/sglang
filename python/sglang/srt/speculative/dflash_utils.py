@@ -1222,23 +1222,6 @@ def _adjust_top_p_for_top_k(
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
 
 
-_TOP_P_ONE_CALL_FALLBACK_LOGGED = False
-
-
-def _warn_top_p_one_call_fallback(logits: torch.Tensor) -> None:
-    global _TOP_P_ONE_CALL_FALLBACK_LOGGED
-    if _TOP_P_ONE_CALL_FALLBACK_LOGGED:
-        return
-    _TOP_P_ONE_CALL_FALLBACK_LOGGED = True
-    logger.warning(
-        "Top-p target probs: the one-call kernel takes row-contiguous 2-D FP32 logits "
-        "on an NVIDIA GPU, got %s %s on %s; using the separate softmax and renorm.",
-        logits.dtype,
-        tuple(logits.shape),
-        logits.device,
-    )
-
-
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1248,17 +1231,13 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
-    fused_softmax: bool = False,
     one_call_top_p: bool = False,
 ) -> torch.Tensor:
-    """``fused_softmax``: for top-p without top-k on CUDA, take the temperature
-    softmax from ``softmax_temp_keep_ties`` instead of ``F.softmax(logits / T)``. It
-    normalizes a row with one maximum and one sum, so tied logits stay tied and the
-    top-p cut still keeps or drops a tie group as a whole; only the last bits of the
-    normalizer differ from torch's.
-
-    ``one_call_top_p``: for the same case, on FP32 logits, take softmax, threshold and
-    renorm from ``top_p_probs``, one kernel call for the whole chain."""
+    """``one_call_top_p``: for top-p rows without top-k or min-p, on row-contiguous
+    FP32 logits on an NVIDIA GPU, take softmax, threshold and renorm from
+    ``top_p_probs``, one kernel call for the whole chain. Its softmax normalizes a row
+    with one maximum and one sum, so tied logits stay tied and the top-p cut keeps or
+    drops a tie group as a whole. Any other batch takes the path below unchanged."""
     from sglang.srt.utils import is_cuda
 
     facts = sampling_info.facts
@@ -1282,7 +1261,6 @@ def build_speculative_verify_target_probs(
                 rows_per_request=draft_token_num,
             )
             return target_probs.view(bs, draft_token_num, -1)
-        _warn_top_p_one_call_fallback(next_token_logits)
 
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
@@ -1344,23 +1322,7 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        if (
-            fused_softmax
-            and need_top_p
-            and not need_top_k
-            and next_token_logits.is_cuda
-        ):
-            from sglang.kernels.ops.speculative.dspark.softmax_ties import (
-                softmax_temp_keep_ties,
-            )
-
-            target_probs = softmax_temp_keep_ties(
-                logits=next_token_logits.contiguous(),
-                temperatures=sampling_info.temperatures,
-                rows_per_request=draft_token_num,
-            )
-        else:
-            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,

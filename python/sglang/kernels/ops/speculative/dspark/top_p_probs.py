@@ -4,6 +4,10 @@
 that launches every device kernel of the chain. The softmax gives equal logits equal
 bits (see ``softmax_ties``, the reference implementation of the same arithmetic), and
 the threshold is FlashInfer's deterministic AIR top-p, run unchanged.
+
+DSpark's sampling accept takes it on NVIDIA GPUs for batches whose rows truncate with
+top-p only, on row-contiguous FP32 logits (``dspark_accept.top_p_one_call`` and
+``can_top_p_probs``); every other batch keeps the separate softmax and renorm.
 """
 
 from __future__ import annotations
