@@ -988,10 +988,10 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
-        A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes. A streaming turn that publishes its
-        KV keeps every checkpoint: its finish inserts nothing."""
+        its branching point or once its prompt is complete. A sliding-window
+        tree keeps every chunk: prefill frees window rows only behind a
+        checkpoint the tree takes. A streaming turn that publishes its KV keeps
+        every checkpoint: its finish inserts nothing."""
         if (
             self.checkpoints_level >= 3
             or self.cache.is_swa_enabled
@@ -1004,11 +1004,26 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
+        prompt_len = len(req.origin_input_ids)
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
-        return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and completed_len >= len(req.origin_input_ids)
-        )
+        if completed_len < prompt_len:
+            return True
+        if get_disagg().disaggregation_mode == "prefill":
+            return False
+        # The prompt's last checkpoint: a chat template that does not replay the
+        # generated turn makes the next prompt diverge at the end of this one,
+        # before any decode checkpoint. A grid-aligned prompt can keep its
+        # checkpoint one grid step earlier (prepare_for_extend).
+        return not 0 <= prompt_len - checkpoint_len <= self.mamba_checkpoint_grid
+
+    def _mark_no_slot_checkpoint(self, insert_params: InsertParams) -> None:
+        """No free state slot can take the running request's checkpoint. With
+        windows, drop it so retirement stops keeping the window behind it;
+        otherwise keep it tracked so the request's finish publishes it."""
+        if self.cache.is_swa_enabled:
+            insert_params.mamba_checkpoint_dropped = True
+        else:
+            insert_params.mamba_checkpoint_deferred = True
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.
@@ -1125,7 +1140,7 @@ class MambaComponent(TreeComponent):
                 if self.cache.enable_mamba_extra_buffer:
                     new_slot = self._try_alloc_mamba_slot(req)
                     if new_slot is None:
-                        insert_params.mamba_checkpoint_dropped = True
+                        self._mark_no_slot_checkpoint(insert_params)
                         return 0
                     storage, sub_pool = self._state()
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
@@ -1138,7 +1153,7 @@ class MambaComponent(TreeComponent):
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
-                    insert_params.mamba_checkpoint_dropped = True
+                    self._mark_no_slot_checkpoint(insert_params)
                     return 0
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(
@@ -1147,7 +1162,7 @@ class MambaComponent(TreeComponent):
             else:
                 mamba_value_donated = self._try_alloc_mamba_slot(req)
                 if mamba_value_donated is None:
-                    insert_params.mamba_checkpoint_dropped = True
+                    self._mark_no_slot_checkpoint(insert_params)
                     return 0
                 storage, sub_pool = self._state()
                 storage.copy_state(
