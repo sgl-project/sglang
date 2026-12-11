@@ -119,7 +119,7 @@ Some models require an additional speculative-decoding draft model or special pa
 
 - Kimi-K3: Kimi-K3-DSpark draft weights (see the tutorial).
 - Kimi-K3.1: Kimi-K3.1-Dflash2-Preview (RadixArk) draft weights; DFlash/KDA verification and MegaMoE paths
-  require ZhenWu M890 (SM89+).
+  require ZhenWu M890.
 - Qwen3.8-27B: NEXTN speculative decoding is built into the weights; DSpark/DFlash2 draft weights are also
   available (RadixArk/Qwen3.8-27B-DSpark, z-lab/Qwen3.8-27B-DFlash2).
 - DeepSeek-V4-Pro-0813 / DeepSeek-V4.1-Flash-1017: DSpark speculative decoding on the prefill nodes; the V4.1
@@ -145,8 +145,7 @@ general deployment flow; for quantization options, see
 <Warning>
 Known limitations (from SGLang-for-SAIL v0.5.23 release notes):
 
-- PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890 (SM89 or newer); they are not available on
-  ZhenWu 810E (SM80).
+- PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890; they are not available on ZhenWu 810E.
 - MegaMoE cannot be combined with two-batch overlap or single-batch overlap. MegaMoE per-rank token capacity
   must cover the largest valid prefill, decode, and speculative-verification forward; some model paths have no
   oversized-batch fallback.

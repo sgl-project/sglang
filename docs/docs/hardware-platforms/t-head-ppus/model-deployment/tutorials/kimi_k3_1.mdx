@@ -22,7 +22,7 @@ For tuned launch commands and platform-measured performance, see
 | Quantization | MXFP4 W4A4 / W4A8 / W4A16 (ZhenWu M890 only) |
 | Attention Backend | `--attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda` (DSA sparse attention with DeepSelect) |
 | Speculative Decoding | `--speculative-algorithm DSPARK` with block verification; DFlash/KDA verification |
-| MegaMoE | `--moe-a2a-backend megamoe` (requires SM89+, matching quantized weights) |
+| MegaMoE | `--moe-a2a-backend megamoe` (requires ZhenWu M890, matching quantized weights) |
 | MTP | MXFP4-MTP draft weights (via the built-in NEXTN-style path) |
 
 <Note>

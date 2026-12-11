@@ -156,7 +156,7 @@ The following known issues are tracked in the [SGLang-for-SAIL User Guide](https
 - **DeepGEMM warmup takes a long time:** SGLang v0.5.23 warms up and JIT-compiles DeepGEMM and other PPU kernels at server startup.
   - Warmup is slow; increase server timeouts, e.g., `--watchdog-timeout 3600 --dist-timeout 3600`.
   - `SGLANG_JIT_DEEPGEMM_PRECOMPILE` disables the deepgemm warmup. When measuring performance, make sure no DeepGEMM JIT compilation happens, otherwise performance drops. Keep `SGLANG_DG_CACHE_DIR` on a persistent volume so subsequent launches reuse the cache.
-- **Hardware limits of fused paths:** PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890 (SM89 or newer); they are not available on ZhenWu 810E (SM80).
+- **Hardware limits of fused paths:** PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890; they are not available on ZhenWu 810E.
 - **MegaMoE overlap limits:** MegaMoE cannot be combined with two-batch overlap or single-batch overlap. Per-rank token capacity must cover the largest valid prefill, decode, and speculative-verification forward; some model paths have no oversized-batch fallback.
 - **Kimi-K3.1 configuration scope:** the v0.5.23 adaptation does not include prefill BCG and CP16; do not infer these combinations from CP8 / PP2 / PD support.
 - **MiniMax-M3.1-Flash prefill:** SAIL MSA with FP8 index-K cache runs prefill in eager mode (no prefill CUDA Graph capture).

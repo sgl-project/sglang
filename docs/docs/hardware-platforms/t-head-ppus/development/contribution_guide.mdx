@@ -149,7 +149,7 @@ For CI to run on a pull request, maintainers apply a PPU workload label; a PR wi
 
 - `run-ci-ppu` requests **Fast Sanity**: single-node `fast_sanity` policies, covering all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs and expanding the touched `OAM-810E` models on recipe or policy changes.
 - `run-ci-ppu-nightly` requests **Model Sanity**: real weights across all runnable `ZW-M890P` and `OAM-810E` policies, with GSM8K reconciliation, a KV-cache gauge check after a flush, and the native microbench.
-- Do **not** add the upstream `run-ci` label in `t-head/sglang-for-sail` — it targets the upstream NVIDIA GPU runners. After a new push, remove and reapply the workload label to approve the current head; apply the same labels to fork PRs only after reviewing the exact revision.
+- Do **not** add the upstream `run-ci` label in `t-head/sglang-for-sail` — it targets the upstream GPU runners. After a new push, remove and reapply the workload label to approve the current head; apply the same labels to fork PRs only after reviewing the exact revision.
 - `/rerun-failed-ci`: Reruns workflows from the latest commit with conclusion **failed, flaky, skipped, cancelled, or timed out**.
 - `/rerun-test <test-spec> [<test-spec> ...]`: Reruns one or more specific tests directly, bypassing stage boundaries. Each `<test-spec>` is pytest-style `<file>::<TestClass>[.<test_method>]` (the `::TestClass` and `.<test_method>` parts are optional). The handler resolves each spec, groups specs by their registered runner-label, and dispatches one [Rerun Test workflow](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/workflows/rerun-test.yml) per group. Examples: `/rerun-test test_srt_endpoint.py`, `/rerun-test registered/core/test_srt_endpoint.py::TestSRTEndpoint.test_simple_decode`, `/rerun-test test_a.py test_b.py` (multiple at once).
 
@@ -192,7 +192,7 @@ Users listed in [CI_PERMISSIONS.json](https://github.com/t-head/sglang-for-sail/
 - When supporting new hardware or features, follow these guidelines:
   - Do not drastically change existing code.
   - Always prefer new files to introduce specific components for your new hardware (e.g., `allocator_ppu.py`).
-  - If you write multiple if/else blocks for new features, ensure the common path (e.g., NVIDIA hardware or the existing code path) is the first branch.
+  - If you write multiple if/else blocks for new features, ensure the common path (e.g., the existing upstream code path) is the first branch.
 
 ## How to update PPU kernels
 
