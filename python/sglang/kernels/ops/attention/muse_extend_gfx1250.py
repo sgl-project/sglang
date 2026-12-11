@@ -59,14 +59,19 @@ def _tile(
     WINDOW: tl.constexpr,
     FP8_DOT: tl.constexpr,
 ):
-    kpos = j * TILE + tl.arange(0, TILE)
-    d = tl.arange(0, D)
+    d = tl.max_contiguous(tl.multiple_of(tl.arange(0, D), 16), D)
     if MASKED:
+        kpos = j * TILE + tl.arange(0, TILE)
         live = (kpos < seq_len) & (kpos >= lo)
         page = tl.load(bt + kpos // PAGE, mask=live, other=0).to(tl.int64)
+        off = kpos % PAGE
     else:
-        page = tl.load(bt + kpos // PAGE).to(tl.int64)
-    off = kpos % PAGE
+        NP: tl.constexpr = TILE // PAGE
+        p_idx = tl.load(bt + j * NP + tl.arange(0, NP)).to(tl.int64)
+        page = tl.reshape(tl.broadcast_to(p_idx[:, None], [NP, PAGE]), [TILE])
+        off = tl.reshape(
+            tl.broadcast_to(tl.arange(0, PAGE)[None, :], [NP, PAGE]), [TILE]
+        )
     kp = K + page[:, None] * k_s0 + off[:, None] * k_s1 + kvh * k_s2 + d[None, :]
     vp = V + page[:, None] * v_s0 + off[:, None] * v_s1 + kvh * v_s2 + d[None, :]
     if MASKED:
@@ -130,7 +135,7 @@ def _muse_extend_gfx1250_kernel(
 ):
     BM: tl.constexpr = BLOCK_Q * GQA
     kvh = tl.program_id(0)
-    qb = tl.program_id(1)
+    qb = tl.num_programs(1) - 1 - tl.program_id(1)
     seq = _find_seq(CU_Q, qb, num_seqs, BLOCK_Q)
     q_start = tl.load(CU_Q + seq)
     q_len = tl.load(CU_Q + seq + 1) - q_start
@@ -142,7 +147,7 @@ def _muse_extend_gfx1250_kernel(
         r = tl.arange(0, BM)
         tok = local * BLOCK_Q + r // GQA
         head = kvh * GQA + r % GQA
-        d = tl.arange(0, D)
+        d = tl.max_contiguous(tl.multiple_of(tl.arange(0, D), 16), D)
         q = tl.load(
             Q
             + (q_start + tok).to(tl.int64)[:, None] * q_stride0
@@ -266,7 +271,7 @@ def _muse_extend_gfx1250_kernel(
 
 
 # (BLOCK_Q, TILE, num_warps, STAGES, waves_per_eu, FP8_DOT)
-CONFIG = dict(BLOCK_Q=16, TILE=64, num_warps=4, STAGES=3, waves_per_eu=2, FP8_DOT=True)
+CONFIG = dict(BLOCK_Q=16, TILE=64, num_warps=4, STAGES=2, waves_per_eu=4, FP8_DOT=True)
 CONFIG_WINDOW = dict(STAGES=2)
 
 
@@ -311,7 +316,7 @@ def _q_fp8_kernel(
     tl.store(OUT + r[:, None] * W + c[None, :], q, mask=mask)
 
 
-def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
+def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 16):
     """Per-tensor FP8 E4M3 of the extend query ``q`` [tokens, heads * head_dim] (rows may be strided): returns
     ([tokens, heads, head_dim] FP8, descale [1] fp32), equal to ``(q.abs().amax().float() / 448).clamp_min(1e-12)``
     and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy."""
