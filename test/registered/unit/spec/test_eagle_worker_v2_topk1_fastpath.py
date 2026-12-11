@@ -8,11 +8,12 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_worker_v2
@@ -90,6 +91,53 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
         override = get_context().override_server_args(max_running_requests=8)
         override.install()
         self.addCleanup(override.restore)
+
+    def test_draft_logits_track_adaptive_width(self):
+        """A worker switching width keeps BF16 logits only for four-token drafts."""
+        worker = _make_worker(num_steps=3, num_draft_tokens=4)
+        worker.device = "cpu"
+        worker.hot_token_id = None
+        worker.index_share_for_mtp_iteration = False
+        worker.seed_dsa_topk_from_draft_extend = False
+        processor = SimpleNamespace(keep_decode_logits_dtype=False)
+        worker._bf16_draft_logits_processor = processor
+        worker.draft_runner = Mock(canary_manager=None)
+        worker.draft_attn_backend = SimpleNamespace(attn_backends=[None])
+        token = torch.zeros(1, dtype=torch.long)
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+            input_ids=token,
+            req_pool_indices=token,
+            seq_lens=torch.ones_like(token),
+            seq_lens_sum=1,
+            out_cache_loc=token,
+            spec_info=EagleDraftInput(
+                topk_index=token[:, None], topk_p=torch.ones(1, 1)
+            ),
+        )
+
+        class FirstForward(Exception):
+            pass
+
+        for width, expected in ((4, True), (8, False)):
+            with (
+                self.subTest(width=width),
+                patch.object(eagle_worker_v2, "_is_cuda", True),
+            ):
+                worker.speculative_num_draft_tokens = width
+                worker.speculative_num_steps = width - 1
+                worker._rebuild_topk1_chain_buffers()
+                batch.out_cache_loc = torch.zeros(width - 1, dtype=torch.long)
+
+                def observe(_):
+                    self.assertEqual(processor.keep_decode_logits_dtype, expected)
+                    raise FirstForward
+
+                worker.draft_runner.forward.side_effect = observe
+                with self.assertRaises(FirstForward):
+                    worker.draft_forward(batch, greedy=True)
+                self.assertFalse(processor.keep_decode_logits_dtype)
 
     def test_fast_path_matches_slow_path(self):
         bs = 3

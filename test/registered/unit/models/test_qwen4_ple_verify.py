@@ -4,10 +4,11 @@ forward leaves no prefetch pending."""
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.kernels.ops.mamba import qwen4_short_conv
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -21,8 +22,8 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 class TestQwen4PLEVerifyPadding(CustomTestCase):
     @contextmanager
-    def _case(self, pp_spec, lengths, padding_slot=-1, with_cache_loc=True):
-        width, pool_size, channels, history = 3, 6, 2, 2
+    def _case(self, pp_spec, lengths, padding_slot=-1, with_cache_loc=True, width=3):
+        pool_size, channels, history = 6, 2, 2
         conv = ShortConvPool(
             size=pool_size,
             state_shape=(channels, history),
@@ -50,11 +51,13 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
         fb = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=3,
-            input_ids=torch.arange(1, 10),
+            input_ids=torch.arange(1, 3 * width + 1),
             req_pool_indices=torch.tensor([4, pool_size, 0]),
             seq_lens=torch.tensor([9, 9, 0]),
             seq_lens_sum=18,
-            out_cache_loc=torch.tensor([1, 2, 3, 4, 5, 6, 0, 0, 0])
+            out_cache_loc=torch.cat(
+                (torch.arange(1, 2 * width + 1), torch.zeros(width, dtype=torch.long))
+            )
             if with_cache_loc
             else None,
             extend_seq_lens=None if lengths is None else torch.tensor(lengths),
@@ -88,6 +91,34 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                 fb.input_ids, fb, ngram_size=history + 1, ngram_eos_token_id=17
             )
             yield SimpleNamespace(fb=fb, batch=batch, conv=conv, ngram=ngram)
+
+    def test_verify_conv_tracks_adaptive_width(self):
+        """A layer initialized for one-pass conv must fall back on wider verify batches."""
+        layer = qwen4_exp.Qwen4ExpPLELayer.__new__(qwen4_exp.Qwen4ExpPLELayer)
+        torch.nn.Module.__init__(layer)
+        layer.layer_id, layer.hidden_size, layer.hc_count = 0, 2, 1
+        layer._verify_conv_one_pass = True
+        layer._prefetch_state = None
+        layer.ple_embedding = Mock(enable_ple_fusion=True)
+        layer.key_proj = layer.value_proj = lambda value: (value, None)
+        layer.norm_key = layer.norm_query = layer.norm_conv = torch.nn.Identity()
+        layer.conv1d = torch.nn.Conv1d(2, 2, 3, groups=2)
+        layer.short_conv_dilation = 1
+
+        for width, expected_one_pass in ((4, True), (8, False)):
+            with (
+                self.subTest(width=width),
+                self._case(False, None, width=width) as case,
+                patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=False),
+                patch.object(
+                    qwen4_short_conv, "can_fuse_qwen4_verify_conv", return_value=True
+                ),
+                patch.object(qwen4_short_conv, "fused_qwen4_verify_conv") as conv,
+            ):
+                hidden = torch.ones(case.batch.processed_tokens, layer.hidden_size)
+                layer.ple_embedding.return_value = conv.return_value = hidden
+                layer(hidden, case.fb, case.batch)
+                self.assertEqual(conv.call_args.kwargs["one_pass"], expected_one_pass)
 
     def test_verify_padding_masks_tokens_without_length_metadata(self):
         for padding_slot, with_cache_loc in ((-1, True), (5, True), (-1, False)):
