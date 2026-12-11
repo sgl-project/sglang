@@ -59,7 +59,7 @@ from sglang.srt.models.inkling_common.util import (
 )
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _FP32_GEMM_UPCAST = is_hip()
 
@@ -243,7 +243,7 @@ def renorm_topk_logits_scaled(
     route_scale: float,
     global_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if not logits.is_cuda:
+    if not is_cuda() or not logits.is_cuda:
         weights = _renorm_topk_logits(logits, topk_indices, n_shared_experts, "sigmoid")
         weights = weights * route_scale
         weights = weights * global_scale
@@ -342,7 +342,8 @@ class InklingGate(nn.Module):
         # before CUDA graph capture (with --skip-server-warmup nothing runs
         # eagerly first, so allocating lazily would land in the capture pool).
         if (
-            envs.SGLANG_OPT_GATE_GEMV_MODE.get() >= GateGemvMode.FUSED
+            is_cuda()
+            and envs.SGLANG_OPT_GATE_GEMV_MODE.get() >= GateGemvMode.FUSED
             and torch.cuda.is_available()
             and torch.version.hip is None
         ):
@@ -405,7 +406,9 @@ class InklingGate(nn.Module):
         # the standard path; the fused kernel's packed output never exposes them, so
         # bypass the fused shortcut whenever an experts capturer is active.
         if (
-            get_global_experts_capturer() is None
+            is_cuda()
+            and x.is_cuda
+            and get_global_experts_capturer() is None
             and envs.SGLANG_OPT_USE_FUSED_GATE_TOPK.get()
             and self.n_total_experts == _INKLING_FUSED_GATE_OUT_FEATURES
             and self.gate_activation == "sigmoid"
@@ -922,9 +925,13 @@ class InklingMoE(nn.Module):
         # trtllm_routed runner (unquantized ckpts only — a quantized ckpt's excluded
         # bf16 layers resolve to the triton runner, which needs standard topk).
         # moe_tp_forward and MoE-LoRA also need standard topk (LoRA packs internally).
-        self.gate.emit_packed_topk = not lora_compatible_layout_enabled() and (
-            not isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
-            or bf16_routed_uses_stock_fused_moe(self.quant_config)
+        self.gate.emit_packed_topk = (
+            not is_npu()
+            and not lora_compatible_layout_enabled()
+            and (
+                not isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
+                or bf16_routed_uses_stock_fused_moe(self.quant_config)
+            )
         )
 
     def _forward_routed(
@@ -935,7 +942,8 @@ class InklingMoE(nn.Module):
         packed_topk_ids: torch.Tensor | None,
     ) -> torch.Tensor:
         if (
-            isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
+            not is_npu()
+            and isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
             and not lora_compatible_layout_enabled()
             and not bf16_routed_uses_stock_fused_moe(self.quant_config)
         ):
