@@ -494,6 +494,35 @@ pub(crate) fn chat_sampling(
     parallel_tool_calls: Option<bool>,
     server_args: &ServerArgs,
 ) -> Result<SamplingParams, String> {
+    let mut sampling = prepare_chat_sampling(
+        request,
+        defaults,
+        parser,
+        tool_choice,
+        tools,
+        parallel_tool_calls,
+        server_args,
+    )?;
+    sampling
+        .normalize(
+            server_args.skip_tokenizer_init,
+            server_args.model_config.vocab_size,
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(sampling)
+}
+
+/// Build the shared chat sampling parameters without normalizing them.
+/// Callers that apply endpoint-specific fields must normalize before submission.
+pub(crate) fn prepare_chat_sampling(
+    request: &CreateChatCompletionRequest,
+    defaults: SamplingDefaults,
+    parser: Option<&str>,
+    tool_choice: &DynamoToolChoice,
+    tools: &[ToolDefinition],
+    parallel_tool_calls: Option<bool>,
+    server_args: &ServerArgs,
+) -> Result<SamplingParams, String> {
     let mut sampling = chat_sampling_params(
         request,
         &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
@@ -505,12 +534,6 @@ pub(crate) fn chat_sampling(
         tools,
         parallel_tool_calls,
     )?;
-    sampling
-        .normalize(
-            server_args.skip_tokenizer_init,
-            server_args.model_config.vocab_size,
-        )
-        .map_err(|error| error.to_string())?;
     Ok(sampling)
 }
 
