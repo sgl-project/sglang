@@ -224,5 +224,63 @@ class TestEncoderDecoderForward(unittest.TestCase):
         )
 
 
+class TestXpuBackendAttentionTpHeads(unittest.TestCase):
+    def _runner(self, num_attention_heads):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                is_encoder_decoder=False,
+                hf_text_config=SimpleNamespace(num_attention_heads=num_attention_heads),
+                attention_arch=xpu_backend.AttentionArch.MHA,
+                head_dim=64,
+                v_head_dim=64,
+            ),
+            sliding_window_size=None,
+            device="cpu",
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros(1, 256, dtype=torch.int32), row_width=256
+            ),
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(routes_to=lambda kind: False)
+            ),
+            runner_ids=None,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_dtype_str="auto",
+            page_size=128,
+            is_hybrid_swa=False,
+            is_draft_worker=False,
+        )
+
+    def test_local_heads_follow_attention_tp_width(self):
+        for tp_size, attn_tp_size, expected in ((4, 1, 14), (2, 2, 7)):
+            parallel = SimpleNamespace(
+                tp_size=tp_size,
+                attn_tp_size=attn_tp_size,
+                attn_dcp_size=1,
+                attn_dcp_rank=0,
+            )
+            with (
+                self.subTest(tp_size=tp_size, attn_tp_size=attn_tp_size),
+                patch.object(xpu_backend, "get_parallel", return_value=parallel),
+                patch.object(
+                    xpu_backend,
+                    "get_spec",
+                    return_value=SimpleNamespace(
+                        speculative_eagle_topk=None, speculative_num_draft_tokens=None
+                    ),
+                ),
+                patch.object(
+                    xpu_backend,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        deterministic=SimpleNamespace(
+                            enable_deterministic_inference=False
+                        )
+                    ),
+                ),
+            ):
+                backend = XPUAttentionBackend(self._runner(num_attention_heads=14))
+                self.assertEqual(backend.num_local_heads, expected)
+
+
 if __name__ == "__main__":
     unittest.main()
