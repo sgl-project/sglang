@@ -190,6 +190,14 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
             logits = logits + embedding_bias
         return logits
 
+    def _gather_row_argmax(self, local: torch.Tensor) -> torch.Tensor | None:
+        # The fp32 [tokens, 2] (max, id) rows travel as [tokens / 2, 4] (whole 16-byte rows) through the TLX gather.
+        tokens = local.shape[0]
+        if tokens % 2 or not local.is_contiguous():
+            return None
+        gathered = decode_gathers.gather_rank_major(local.view(tokens // 2, 4))
+        return None if gathered is None else gathered.view(-1, tokens, 2)
+
     def _gather_vocab_shards(self, logits: torch.Tensor) -> torch.Tensor:
         gathered = decode_gathers.gather_rank_major(logits)
         if gathered is None:
