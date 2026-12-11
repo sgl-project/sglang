@@ -93,7 +93,7 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "kimi_k3",
     "--enable-cache-report",
     "--random-seed",
-    249964608,
+    540332093,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
