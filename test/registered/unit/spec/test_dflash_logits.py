@@ -422,11 +422,6 @@ def test_worker_folds_a_gate_admitted_quantized_selector_head(monkeypatch):
 
     monkeypatch.setattr(
         worker_mod,
-        "_SelectorDraftSampler",
-        build_sampler,
-    )
-    monkeypatch.setattr(
-        worker_mod,
         "get_exec",
         lambda: SimpleNamespace(
             graph=SimpleNamespace(
@@ -448,6 +443,7 @@ def test_worker_folds_a_gate_admitted_quantized_selector_head(monkeypatch):
         _selector_sampling_enabled=True,
         _acceptance_estimator=None,
         _runtime=None,
+        _selector_sampler_cls=build_sampler,
         _target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(model=SimpleNamespace(lm_head=quant_head))
         ),
