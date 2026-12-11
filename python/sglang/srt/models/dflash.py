@@ -982,6 +982,7 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
+    _embed_cast_dtype: Optional[torch.dtype] = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1179,10 +1180,21 @@ class DFlashDraftModel(nn.Module):
     def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
         return self.embed_tokens
 
+    def configure_embed_dtype(self, embed_module: Optional[nn.Module]) -> None:
+        ew = getattr(embed_module, "weight", None)
+        ln = getattr(self.layers[0], "input_layernorm", None) if self.layers else None
+        nw = getattr(ln, "weight", None)
+        ok = ew is not None and nw is not None and ew.dtype != nw.dtype
+        self._embed_cast_dtype = nw.dtype if ok else None
+
     def prepare_context_hidden_for_kv(
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return ctx_hidden
+
+    @property
+    def target_hidden_width(self) -> int:
+        return int(self.fc.input_size if self.quantizable else self.fc.in_features)
 
     def supports_stacked_mla_context_kv(self) -> bool:
         """Whether one GEMM can write every layer's context KV: each layer reads
@@ -1197,7 +1209,7 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -1295,7 +1307,8 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
-        hidden_states = input_embeds
+        dt = self._embed_cast_dtype
+        hidden_states = input_embeds if dt is None else input_embeds.to(dt)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:
@@ -1544,10 +1557,14 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected = int(
+    @property
+    def target_hidden_width(self) -> int:
+        return int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "Laguna DFLASH target_hidden feature dim mismatch. "
