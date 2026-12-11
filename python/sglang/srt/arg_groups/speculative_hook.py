@@ -1586,6 +1586,15 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             "--speculative-eagle-topk 1; tree drafting is not supported."
         )
 
+    if cfg.speculative_eagle_topk != 1:
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        if is_qwen_qsa(model_config_of(server_args).hf_config):
+            raise ValueError(
+                "Qwen QSA speculative decoding currently supports only "
+                f"--speculative-eagle-topk 1; got {cfg.speculative_eagle_topk}."
+            )
+
     if "trtllm_mha" in attention_backends_of(resolved_view(server_args)):
         if cfg.speculative_eagle_topk > 1:
             raise ValueError(

@@ -6684,5 +6684,106 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestQsaSpeculativeTopkValidation(CustomTestCase):
+    """Regression tests for #44099: Qwen QSA with an EAGLE-family speculative
+    algorithm and speculative_eagle_topk != 1 must fail during argument
+    validation, rather than loading weights and crashing in scheduler init."""
+
+    def _make_args(
+        self,
+        *,
+        is_qsa: bool = True,
+        nested_text_config: bool = True,
+        model_arch: str = "Qwen4ExpForConditionalGeneration",
+        speculative_algorithm: str = "EAGLE",
+        speculative_num_steps: int | None = 2,
+        speculative_eagle_topk: int | None = 2,
+        speculative_num_draft_tokens: int | None = 4,
+        attention_backend: str = "triton",
+        page_size: int = 64,
+    ) -> ServerArgs:
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            attention_backend=attention_backend,
+            page_size=page_size,
+            speculative_algorithm=speculative_algorithm,
+            speculative_num_steps=speculative_num_steps,
+            speculative_eagle_topk=speculative_eagle_topk,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
+        )
+        qsa_fields = (
+            dict(
+                indexer_n_heads=4,
+                indexer_kv_heads=1,
+                indexer_head_dim=128,
+                indexer_budget=2048,
+                indexer_compress_ratio=4,
+            )
+            if is_qsa
+            else {}
+        )
+        if nested_text_config:
+            text_config = SimpleNamespace(**qsa_fields)
+            hf_config = SimpleNamespace(
+                architectures=[model_arch],
+                text_config=text_config,
+                get_text_config=lambda: text_config,
+            )
+        else:
+            hf_config = SimpleNamespace(architectures=[model_arch], **qsa_fields)
+            hf_config.get_text_config = lambda cfg=hf_config: cfg
+        args._model_config = SimpleNamespace(hf_config=hf_config)
+        return args
+
+    def test_qsa_rejects_non_unit_topk_in_eagle_family(self):
+        for algorithm in ("EAGLE", "NEXTN", "EAGLE3", "STANDALONE"):
+            for topk in (2, 4, 0, -1):
+                with self.subTest(algorithm=algorithm, topk=topk):
+                    args = self._make_args(
+                        speculative_algorithm=algorithm,
+                        speculative_eagle_topk=topk,
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, r"QSA.*--speculative-eagle-topk 1"
+                    ):
+                        handle_speculative_decoding(args)
+
+        with self.subTest(nested_text_config=False):
+            args = self._make_args(nested_text_config=False, speculative_eagle_topk=2)
+            with self.assertRaisesRegex(ValueError, r"QSA.*--speculative-eagle-topk 1"):
+                handle_speculative_decoding(args)
+
+    def test_qsa_accepts_unit_and_auto_topk(self):
+        explicit_args = self._make_args(
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        handle_speculative_decoding(explicit_args)
+        self.assertEqual(resolution_result(explicit_args, "speculative_eagle_topk"), 1)
+
+        auto_args = self._make_args(
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=None,
+            speculative_eagle_topk=None,
+            speculative_num_draft_tokens=None,
+        )
+        handle_speculative_decoding(auto_args)
+        self.assertEqual(resolution_result(auto_args, "speculative_eagle_topk"), 1)
+
+    def test_non_qsa_still_allows_tree_topk(self):
+        for model_arch in ("Qwen4ExpForConditionalGeneration", "LlamaForCausalLM"):
+            with self.subTest(model_arch=model_arch):
+                args = self._make_args(
+                    is_qsa=False,
+                    model_arch=model_arch,
+                    speculative_eagle_topk=2,
+                )
+                handle_speculative_decoding(args)
+                self.assertEqual(resolution_result(args, "speculative_eagle_topk"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
