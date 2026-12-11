@@ -1150,6 +1150,21 @@ def install_megakernel(
     tensor_entry = None
     if tensor_verify:
         tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
+        from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_binding import (
+            K31VerifyHostBinding,
+        )
+
+        if isinstance(tensor_entry, K31VerifyHostBinding):
+            stream = tensor_entry.model.language_model.model.dspark_aux_hidden_stream
+            megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec.name}")
+            if not tensor_entry.supports_aux_stream():
+                logger.info(
+                    "NVIDIA megakernel: %s does not support the %r aux stream; "
+                    "keeping standard forward and CUDA graphs",
+                    spec.name,
+                    stream,
+                )
+                return
         weights = tensor_entry.weights_view(
             int(get_model().context_length), query_width=tokens
         )
