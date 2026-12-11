@@ -615,8 +615,7 @@ class KimiK3MoE(nn.Module):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
         num_physical_experts = (
-            getattr(config, "n_routed_experts", config.num_experts)
-            + get_exec().moe.ep_num_redundant_experts
+            config.num_experts + get_exec().moe.ep_num_redundant_experts
         )
         if get_moe_a2a_backend().is_megamoe() and not _is_hip:
             from sglang.srt.layers.moe.mega_moe import check_mega_moe_num_experts
