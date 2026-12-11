@@ -7,7 +7,11 @@ import torch
 
 from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     INDEX_HEAD_DIM,
+    _append_kpool_tail_to_topk_kernel,
+    _kpool_decode_update_and_maybe_write_cache_kernel,
+    append_kpool_tail_to_topk,
     kpool_assemble_softmax_rotate_write_cache,
+    kpool_decode_update_and_maybe_write_cache,
     kpool_max_closed_pools,
     kpool_write_tail_and_maybe_compress,
     update_kpool_write_plan_cuda_graph,
@@ -208,6 +212,110 @@ class TestDsaKpoolMultiPool(CustomTestCase):
 
     def test_effective_n_only_compresses_accepted_pools(self):
         self._run_compress_case(effective_n=2, expected_closed_pools=1)
+
+    @staticmethod
+    def _num_compiled(kernel):
+        caches = getattr(kernel, "device_caches", None)
+        if caches is None:
+            return None
+        return sum(
+            len(v[0]) if isinstance(v, tuple) else len(v) for v in caches.values()
+        )
+
+    def test_append_kpool_tail_to_topk_reuses_kernel_across_page_table_widths(self):
+        topk_result = torch.arange(8, dtype=torch.int32, device="cuda").repeat(2, 1)
+        seq_lens = torch.tensor([10, 11], dtype=torch.int32, device="cuda")
+        pool_lens = torch.tensor([2, 2], dtype=torch.int32, device="cuda")
+        expected = torch.tensor(
+            [
+                [0, 1, 2, 3, 4, 5, 6, 7, 108, 109, -1],
+                [0, 1, 2, 3, 4, 5, 6, 7, 108, 109, 110],
+            ],
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+        # Widths are all >1 and divisible by 16 so Triton's integer specialization
+        # buckets stay identical and only a runtime table-width arg avoids recompiles.
+        compiled_before = None
+        for cols in (32, 48, 64):
+            page_table = (
+                torch.arange(cols, dtype=torch.int32, device="cuda")
+                .unsqueeze(0)
+                .expand(2, cols)
+                .contiguous()
+                + 100
+            )
+            out = append_kpool_tail_to_topk(
+                topk_result=topk_result,
+                seq_lens=seq_lens,
+                pool_lens=pool_lens,
+                kpool=self.POOL_SIZE,
+                page_table=page_table,
+            )
+            torch.testing.assert_close(out, expected, atol=0, rtol=0)
+            if compiled_before is None:
+                compiled_before = self._num_compiled(_append_kpool_tail_to_topk_kernel)
+            else:
+                self.assertEqual(
+                    self._num_compiled(_append_kpool_tail_to_topk_kernel),
+                    compiled_before,
+                )
+
+    def test_decode_update_reuses_kernel_across_block_table_widths(self):
+        torch.manual_seed(42)
+        pool = self._pool()
+        tail_size = self.POOL_SIZE + self.NUM_DRAFT_TOKENS
+        tail_k_init = torch.randn(
+            2, tail_size, INDEX_HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+        )
+        tail_score_init = torch.randn_like(tail_k_init)
+        key = torch.randn(2, INDEX_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        slot_score = torch.randn_like(key)
+        ape = torch.randn(
+            self.POOL_SIZE, INDEX_HEAD_DIM, dtype=torch.float32, device="cuda"
+        )
+        req_pool_indices = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+        positions = torch.tensor([3, 7], dtype=torch.int32, device="cuda")
+        seq_lens = torch.tensor([4, 8], dtype=torch.int32, device="cuda")
+        out_cache_loc = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+
+        compiled_before = None
+        ref_buf = None
+        for cols in (32, 48, 64):
+            buf = self._empty_cache()
+            tail_k = tail_k_init.clone()
+            tail_score = tail_score_init.clone()
+            block_tables = torch.zeros((2, cols), dtype=torch.int32, device="cuda")
+            kpool_decode_update_and_maybe_write_cache(
+                pool=pool,
+                buf=buf,
+                tail_k=tail_k,
+                tail_score=tail_score,
+                key=key,
+                slot_score=slot_score,
+                ape=ape,
+                block_tables=block_tables,
+                req_pool_indices=req_pool_indices,
+                positions=positions,
+                seq_lens=seq_lens,
+                out_cache_loc=out_cache_loc,
+                round_scale=False,
+            )
+            if ref_buf is None:
+                compiled_before = self._num_compiled(
+                    _kpool_decode_update_and_maybe_write_cache_kernel
+                )
+                ref_buf = buf
+            else:
+                torch.testing.assert_close(buf, ref_buf, atol=0, rtol=0)
+                if compiled_before is not None:
+                    self.assertEqual(
+                        self._num_compiled(
+                            _kpool_decode_update_and_maybe_write_cache_kernel
+                        ),
+                        compiled_before,
+                    )
 
 
 if __name__ == "__main__":
