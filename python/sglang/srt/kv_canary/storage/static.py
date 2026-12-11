@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    HybridLinearKVPool,
     KVCache,
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
@@ -32,13 +33,16 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
 logger = logging.getLogger(__name__)
 
-# The pool classes whose labels have conformance coverage; the gate refuses
-# the rest by name.
+# The pool classes whose labels have conformance coverage, as a whole pool or
+# as a sub-pool of a window or hybrid linear pool; the gate refuses the rest by
+# name. A hybrid linear pool's state is not labelled.
 _SERVED_POOLS: set[type] = {
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
+    MHATokenToKVPoolMXFP8,
     MLATokenToKVPool,
     SWAKVPool,
+    HybridLinearKVPool,
     DeepSeekV4TokenToKVPool,
 }
 
@@ -51,7 +55,8 @@ def serve_pool_class(pool_class: type) -> None:
 class StaticCanaryStorage:
     """A static pool's bands: one per token sub-pool its layer router lists,
     each with a label buffer of its own. A window sub-pool's band translates
-    token ids through the pool's full-to-window table."""
+    token ids through the pool's full-to-window table. MHA and MLA sub-pools
+    differ only in the rows a band fingerprints."""
 
     def __init__(
         self, *, bands: tuple[CanaryBand, ...], carriage: CanaryCarriage
@@ -196,6 +201,10 @@ def _retraction_carried(pool: KVCache) -> bool:
         return _copy_carries_labels(
             pool.full_kv_pool, window=False
         ) and _copy_carries_labels(pool.swa_kv_pool, window=True)
+    # Its copy is its full-attention sub-pool's, beside the state the canary
+    # does not label.
+    if isinstance(pool, HybridLinearKVPool):
+        return _copy_carries_labels(pool.full_kv_pool, window=False)
     return _copy_carries_labels(pool, window=False)
 
 

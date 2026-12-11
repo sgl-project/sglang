@@ -28,6 +28,11 @@ class TestPDBaselineSwa(CanaryPDFixture):
         self.assert_no_violation(side="decode")
 
 
+# At its default memory fraction a PD decode leaves the one-layer hybrid too
+# little room beside its recurrent state, with the canary off as well.
+_HYBRID_PD_ARGS = (*CanaryPDFixture.extra_server_args, "--mem-fraction-static", "0.8")
+
+
 class TestPDRetractionMha(CanaryPDFixture):
     model_mode = "mha"
     extra_decode_env = {"SGLANG_TEST_RETRACT": "true"}
@@ -42,6 +47,13 @@ class TestPDRetractionMha(CanaryPDFixture):
         )
         self.assertGreater(num_retractions, 0)
         self.assert_no_violation(side="decode")
+
+
+class TestPDRetractionHybridLinear(TestPDRetractionMha):
+    """The hybrid's backup wraps its KV sub-pool's copy, which carries the labels."""
+
+    model_mode = "hybrid_linear"
+    extra_server_args = _HYBRID_PD_ARGS
 
 
 if __name__ == "__main__":

@@ -18,7 +18,11 @@ from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import (
@@ -206,6 +210,10 @@ def _pool_name(pool: object) -> str:
         return (
             f"sliding-window attention over the {type(pool.swa_kv_pool).__name__} pool"
         )
+    if isinstance(pool, HybridLinearKVPool):
+        return (
+            f"hybrid linear attention over the {type(pool.full_kv_pool).__name__} pool"
+        )
     if isinstance(pool, MHATokenToKVPool) and pool.kv_cache_layout != "nhd":
         return f"the {pool.kv_cache_layout} KV cache layout"
     if isinstance(pool, MHATokenToKVPool) and pool.is_quantized_kv_cache:
@@ -217,15 +225,15 @@ def _family_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
     if isinstance(pool, DeepSeekV4TokenToKVPool):
         return _deepseek_v4_refusals(pool, config=config)
     if isinstance(pool, SWAKVPool):
-        if pool.swa_req_ring_size is not None or pool.request_window is not None:
-            return ["a per-request sliding-window ring"]
+        return _window_refusals(pool, config=config)
+    if isinstance(pool, HybridLinearKVPool):
         return [
-            *_window_sub_pool_refusals(pool.full_kv_pool),
-            *_window_sub_pool_refusals(pool.swa_kv_pool),
+            *_sub_pool_refusals(pool.full_kv_pool, owner="hybrid linear attention"),
+            *_untested_with(
+                "hybrid linear attention", config=config, pp=True, spec=True
+            ),
         ]
-    if isinstance(pool, MHATokenToKVPool):
-        return _layout_refusals(pool)
-    return []
+    return _layout_refusals(pool)
 
 
 def _deepseek_v4_refusals(
@@ -247,17 +255,54 @@ def _deepseek_v4_refusals(
     return reasons
 
 
-def _window_sub_pool_refusals(sub_pool: object) -> list[str]:
-    if not isinstance(sub_pool, MHATokenToKVPool):
-        return [f"sliding-window attention over the {type(sub_pool).__name__} pool"]
+def _window_refusals(pool: SWAKVPool, *, config: CanaryGateConfig) -> list[str]:
+    if pool.swa_req_ring_size is not None or pool.request_window is not None:
+        return ["a per-request sliding-window ring"]
+    reasons = [
+        *_sub_pool_refusals(pool.full_kv_pool, owner="sliding-window attention"),
+        *_sub_pool_refusals(pool.swa_kv_pool, owner="sliding-window attention"),
+    ]
+    if isinstance(pool.swa_kv_pool, MLATokenToKVPool):
+        reasons += _untested_with(
+            "sliding-window attention over MLA",
+            config=config,
+            pd=True,
+            pp=True,
+            spec=True,
+        )
+    return reasons
+
+
+def _sub_pool_refusals(sub_pool: object, *, owner: str) -> list[str]:
+    if not StaticCanaryStorage.serves(sub_pool):
+        return [f"{owner} over the {type(sub_pool).__name__} pool"]
     return _layout_refusals(sub_pool)
 
 
-def _layout_refusals(pool: MHATokenToKVPool) -> list[str]:
+def _layout_refusals(pool: object) -> list[str]:
     # The labels are indexed per token slot; HND and 5-D rows are not.
-    if pool.kv_cache_layout != "nhd":
+    if isinstance(pool, MHATokenToKVPool) and pool.kv_cache_layout != "nhd":
         return [f"the {pool.kv_cache_layout} KV cache layout"]
     return []
+
+
+def _untested_with(
+    family: str,
+    *,
+    config: CanaryGateConfig,
+    pd: bool = False,
+    pp: bool = False,
+    spec: bool = False,
+) -> list[str]:
+    """The features ``family`` has no end-to-end canary test with yet."""
+    reasons = []
+    if pd and config.disaggregation_mode != "null":
+        reasons.append(f"{family} with PD disaggregation")
+    if pp and config.pp_size > 1:
+        reasons.append(f"{family} with --pp-size > 1")
+    if spec and config.speculative_algorithm is not None:
+        reasons.append(f"{family} with speculative decoding")
+    return reasons
 
 
 def _refusal(reasons: list[str]) -> Optional[str]:
