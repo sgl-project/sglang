@@ -78,6 +78,7 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -4046,7 +4047,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Non-streaming outputs are batched; use the scheduler's first-token time.
         if getattr(state.obj, "stream", False):
             return None
-        stamp = _scheduler_time_stats(request_stats).prefill_finished_time
+        time_stats = _scheduler_time_stats(request_stats)
+        # A PD decode server never stamps prefill_finished_time.
+        stamp = (
+            time_stats.prefill_finished_time or time_stats.decode_prebuilt_finish_time
+        )
         if stamp is None:
             return None
         ts = convert_realtime_to_time(stamp)
@@ -4478,7 +4483,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.last_completion_tokens = completion_tokens
                 self.metrics_collector.observe_time_to_first_token(
                     labels,
-                    state.time_stats.get_first_token_latency(),
+                    state.time_stats.since_prefill_received
+                    + state.time_stats.get_first_token_latency(),
                     stream=getattr(state.obj, "stream", False),
                 )
         else:
@@ -5245,6 +5251,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         created_time = obj.received_time
+        received_ts = (
+            prefill_received_ts(request.headers)
+            if request is not None and envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get()
+            else None
+        )
 
         external_trace_header = None
         if self.enable_trace:
@@ -5287,6 +5298,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.enable_trace:
                 time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
             time_stats.set_created_time(created_time)
+            if received_ts is not None:
+                # Never negative: a prefill clock ahead of this one must not make
+                # the TTFT shorter than this server's own.
+                time_stats.since_prefill_received = max(
+                    0.0, convert_time_to_realtime(time_stats.created_time) - received_ts
+                )
             new_states[rid] = state
 
         self.rid_to_state.update(new_states)
