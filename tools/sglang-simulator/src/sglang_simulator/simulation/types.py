@@ -1,12 +1,33 @@
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
+from sglang_simulator.compat import resolved_server_arg
 from sglang_simulator.spec import AcceleratorInfo, DataType
+
+if TYPE_CHECKING:
+    from sglang.srt.server_args import ServerArgs
+
+
+def _parallel_field(name, default=None):
+    def getter(config):
+        args = config.server_info
+        if args is None:  # Standalone predictor, without a running SGLang engine.
+            return default
+        parallel = getattr(args, "_simulator_parallel", None)
+        if parallel is not None:
+            return getattr(parallel, name)
+
+        return resolved_server_arg(args, name, default)
+
+    return property(getter)
 
 
 @dataclass
 class SchedulerConfig:
+    """Predictor overrides and a read-only view of deployment parallelism."""
+
+    server_info: Optional["ServerArgs"] = field(default=None, kw_only=True, repr=False)
     data_type: Optional[DataType] = (
         None  # Data type for model weights and activations. If none is set, it will be automatically detected.
     )
@@ -18,31 +39,14 @@ class SchedulerConfig:
     moe_quant_mode_override: Optional[str] = None
     fmha_quant_mode_override: Optional[str] = None
     comm_quant_mode_override: Optional[str] = None
-    mem_fraction_static: Optional[float] = None
-    max_total_tokens: Optional[int] = None
 
-    tp_size: int = 1
-    ep_size: int = 1
-    dp_size: int = 1
-    pp_size: int = 1
-    cp_size: int = 1
-    cp_style: str = "none"
-
-    # DSv4 KV cache calculator inputs (sourced from server_args)
-    page_size: Optional[int] = None
-    swa_full_tokens_ratio: Optional[float] = None
-
-    # Optional explicit override of per-GPU KV bytes/token, sourced from
-    # sglang server startup log: "KV Cache is allocated. #tokens: N, KV size: G GB"
-    #   kv_bytes_per_token_per_gpu = G * 1024**3 / N
-    # When set, takes priority over the model-derived calculator path.
-    # Useful for models where sglang doesn't expose its KV calculator output
-    # (e.g. GlmMoeDsa) and we want metrics to match the live sglang server.
-    kv_bytes_per_token_per_gpu: Optional[float] = None
-
-    # L2 host KV pool sizing: host_pool_tokens = hicache_ratio * max_total_tokens.
-    hicache_ratio: Optional[float] = None
-    enable_hierarchical_cache: Optional[bool] = None
+    tp_size = _parallel_field("tp_size", 1)
+    ep_size = _parallel_field("ep_size", 1)
+    dp_size = _parallel_field("dp_size", 1)
+    pp_size = _parallel_field("pp_size", 1)
+    attention_dp_width = _parallel_field("attn_dp_size")
+    cp_size = _parallel_field("attn_cp_size", 1)
+    dcp_size = _parallel_field("dcp_size", 1)
 
     # framework backend
     backend_name: str = "sglang"
@@ -50,17 +54,19 @@ class SchedulerConfig:
 
     @property
     def attn_tp_size(self) -> int:
-        divisor = self.dp_size * self.cp_size
+        divisor = self.attn_dp_size * self.cp_size
         if self.tp_size % divisor != 0:
             raise ValueError(
-                "tp_size must be divisible by dp_size * cp_size: "
-                f"{self.tp_size} % ({self.dp_size} * {self.cp_size}) != 0"
+                "tp_size must be divisible by attn_dp_size * cp_size: "
+                f"{self.tp_size} % ({self.attn_dp_size} * {self.cp_size}) != 0"
             )
         return self.tp_size // divisor
 
     @property
     def attn_dp_size(self) -> int:
-        return self.dp_size
+        return (
+            self.dp_size if self.attention_dp_width is None else self.attention_dp_width
+        )
 
     @property
     def moe_tp_size(self) -> int:
@@ -70,10 +76,6 @@ class SchedulerConfig:
                 f"{self.tp_size} % {self.ep_size} != 0"
             )
         return self.tp_size // self.ep_size
-
-    @property
-    def moe_ep_size(self) -> int:
-        return self.ep_size
 
 
 class SimulationMode(Enum):

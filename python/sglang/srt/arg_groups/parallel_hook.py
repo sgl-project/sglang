@@ -250,7 +250,34 @@ def handle_shared_experts_tp(server_args: Any):
         )
 
 
-_KDA_DWDP_LOAD_FORMATS_REFUSED = (
+def handle_lm_head_vp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.lm_head_vp_size
+    if size == 1:
+        return
+    if size < 1 or cfg.tp_size % size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must be a positive number that divides "
+            f"the TP size ({cfg.tp_size})."
+        )
+    # GPUs serving one attention DP replica.
+    replica_size = cfg.tp_size // cfg.attn_dp_size
+    if replica_size % size != 0 and size % replica_size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of "
+            f"TP size / attention DP size ({replica_size})."
+        )
+    # TODO(kpham-sgl): Extend VP to other architectures by picking the group in ParallelLMHead.
+    model_arch = (
+        None
+        if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+        else model_config_of(server_args).hf_config.architectures[0]
+    )
+    if model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")
+
+
+_DENSE_DWDP_LOAD_FORMATS_REFUSED = (
     "sharded_state",
     "presharded",
     "remote",
@@ -259,21 +286,21 @@ _KDA_DWDP_LOAD_FORMATS_REFUSED = (
 )
 
 
-def handle_kda_dwdp(server_args: Any):
+def handle_dense_dwdp(server_args: Any):
     cfg = resolving_view(server_args)
-    size = cfg.kda_dwdp_size
+    size = cfg.dense_dwdp_size
     if size is None:
         return
     if cfg.disaggregation_mode != "prefill":
         raise ValueError(
-            "--kda-dwdp-size runs on PD prefill workers only "
+            "--dense-dwdp-size runs on PD prefill workers only "
             f"(--disaggregation-mode prefill; got {cfg.disaggregation_mode!r}): a "
             "decoding server would re-gather the sharded weights every step (about "
             "54 GB per rank for K3 at attention TP 1 and N=8)."
         )
     if size < 2 or cfg.tp_size % size != 0:
         raise ValueError(
-            f"--kda-dwdp-size ({size}) must be >= 2 and divide TP size ({cfg.tp_size})."
+            f"--dense-dwdp-size ({size}) must be >= 2 and divide TP size ({cfg.tp_size})."
         )
     view = resolved_view(server_args)
     attn_tp_size = derive_attn_tp_size(
@@ -283,39 +310,39 @@ def handle_kda_dwdp(server_args: Any):
     )
     if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
         raise ValueError(
-            f"--kda-dwdp-size ({size}) needs attention DP and must divide the "
+            f"--dense-dwdp-size ({size}) needs attention DP and must divide the "
             f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."
         )
     if view.attn_cp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support --attn-cp-size > 1.")
+        raise ValueError("--dense-dwdp-size does not support --attn-cp-size > 1.")
     if cfg.pp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support pipeline parallelism.")
-    if cfg.load_format in _KDA_DWDP_LOAD_FORMATS_REFUSED:
+        raise ValueError("--dense-dwdp-size does not support pipeline parallelism.")
+    if cfg.load_format in _DENSE_DWDP_LOAD_FORMATS_REFUSED:
         raise ValueError(
-            f"--kda-dwdp-size does not support --load-format {cfg.load_format}: "
+            f"--dense-dwdp-size does not support --load-format {cfg.load_format}: "
             "the shards are filled by the model's load_weights (use a checkpoint format "
             "such as auto or safetensors, or dummy)."
         )
     if cfg.weight_cache_mode != "off":
         raise ValueError(
-            "--kda-dwdp-size does not support --weight-cache-mode "
+            "--dense-dwdp-size does not support --weight-cache-mode "
             f"{cfg.weight_cache_mode}: cached weights skip the shard loaders."
         )
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
-        raise ValueError("--kda-dwdp-size requires a Kimi-K3 model configuration.")
+        raise ValueError("--dense-dwdp-size requires a Kimi-K3 model configuration.")
     from sglang.srt.configs.model_config import is_kimi_k3
 
     hf_config = model_config_of(server_args).hf_config
     if not is_kimi_k3(hf_config):
         raise ValueError(
-            "--kda-dwdp-size is only supported for Kimi-K3 "
+            "--dense-dwdp-size is only supported for Kimi-K3 "
             f"(got {hf_config.architectures[0]})."
         )
     graph = cfg.cuda_graph_config
     for phase in ("prefill", "decode"):
         if graph is not None and getattr(graph, phase).backend == Backend.FULL:
             raise ValueError(
-                "--kda-dwdp-size issues its layer-weight gathers between graph "
+                "--dense-dwdp-size issues its layer-weight gathers between graph "
                 f"segments and cannot run inside a full {phase} CUDA graph; use "
                 f"--cuda-graph-backend-{phase} breakable or disabled."
             )

@@ -36,6 +36,8 @@ UNIFIED_SWA_ARGS = [
     "--random-seed",
     "1",
     "--enable-unified-memory",
+    "--moe-runner-backend",
+    "flashinfer_mxfp4",
     # gpt-oss uses attention sinks, which flashinfer does not support; triton
     # reads both sub-pools' per-layer views.
     "--attention-backend",
