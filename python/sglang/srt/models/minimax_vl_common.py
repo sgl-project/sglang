@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionMetadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.conv import Conv3dLayer
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     reject_attn_tp_shard_with_tp_reduce,
@@ -27,11 +28,12 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding.utils import rotate_half
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import add_prefix, envs, get_compiler_backend, round_up
+from sglang.srt.utils import envs, get_compiler_backend, round_up
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +251,9 @@ class CLIPVisionEmbeddings(nn.Module):
             "temporal_patch_size", 2
         )
 
-        self.patch_embedding = nn.Conv3d(
+        # These non-overlapping patches are equivalent to unfold + linear and
+        # avoid MIOpen's per-batch-size convolution search on ROCm.
+        self.patch_embedding = Conv3dLayer(
             in_channels=self.input_num_channels,
             out_channels=self.embed_dim,
             kernel_size=(self.temporal_patch_size, self.patch_size, self.patch_size),
@@ -323,7 +327,7 @@ class CLIPEncoderLayer(nn.Module):
             prefix=f"{prefix}.mlp.fc1",
             parallel_group="replicated" if use_data_parallel else "attn_tp",
         )
-        hidden_act = getattr(config, "hidden_act", "gelu")
+        hidden_act = config.hidden_act
         assert hidden_act == "gelu", (
             f"Only gelu activation is supported, got {hidden_act}"
         )
@@ -805,6 +809,10 @@ class MiniMaxVLVisionModel(nn.Module):
         self.dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
         # Required by run_dp_sharded_mrope_vision_model when input is empty.
         self.out_hidden_size = text_hidden_size
+
+    @property
+    def device(self) -> torch.device:
+        return self.vision_model.embeddings.patch_embedding.weight.device
 
     def forward(
         self,

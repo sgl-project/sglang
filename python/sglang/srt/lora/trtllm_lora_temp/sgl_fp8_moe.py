@@ -49,7 +49,7 @@ def fused_experts_fp8_sgl(
         sgl_trtllm_fp8_block_scale_routed_moe_wrapper as trtllm_fp8_block_scale_routed_moe_wrapper,
     )
     from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.utils.common import next_power_of_2
+    from sglang.srt.utils.triton_utils import next_power_of_2
 
     _SUPPORTED_FP8_ACTIVATIONS = {"silu", "relu2"}
     assert runner_config.activation in _SUPPORTED_FP8_ACTIVATIONS, (
@@ -90,7 +90,15 @@ def fused_experts_fp8_sgl(
             assert quant_info.weight_block_k == 32
             from flashinfer import mxfp8_quantize
 
-            a_q, a_sf = mxfp8_quantize(hidden_states, False)
+            from sglang.srt.layers.quantization.batch_invariant_quant import (
+                use_flashinfer_bi_quantizers,
+            )
+
+            a_q, a_sf = mxfp8_quantize(
+                hidden_states,
+                False,
+                batch_invariant=use_flashinfer_bi_quantizers(hidden_states.device),
+            )
             # FlashInfer TRT-LLM MxFP8 expects token-major activation scales:
             # [num_tokens, hidden_size // 32] (no transpose).
             a_sf_t = a_sf.view(torch.uint8).reshape(hidden_states.shape[0], -1)

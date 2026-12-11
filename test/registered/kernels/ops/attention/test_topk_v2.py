@@ -49,12 +49,15 @@ from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 PAGE_SIZE = 64  # c4 page size = 256 // 4
 PAGE_BITS = PAGE_SIZE.bit_length() - 1
 PAGE_MASK = PAGE_SIZE - 1
 MAX_PERMIT_ERROR = 5
+# The default top-k mode is exact, so CUDA pins the packed kernel to exact
+# (ROCm keeps the default tolerance).
+PACKED_PERMIT_ERROR = MAX_PERMIT_ERROR if is_hip() else 0
 
 # (batch, seq) chosen to land on each template and each dispatch boundary.
 FIXED_CONFIGS = [
@@ -232,6 +235,89 @@ def test_topk_v2(batch: int, seq: int, k: int, page_mode: str) -> None:
     our_raw = _run(scores, seq_lens, page_table, inv_cpu, k)
     ref_raw = _reference(scores, seq_lens, k)
     _assert_topk_close(scores.cpu(), ref_raw, our_raw, batch, seq_lens.cpu(), k)
+
+
+def _late_release_copy_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def late_copy(SRC, DST, N, BLOCK: tl.constexpr, spin_ns: tl.constexpr):
+        tl.extra.cuda.gdc_launch_dependents()
+        t0 = tl.inline_asm_elementwise(
+            "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+        )
+        t = t0
+        while t - t0 < spin_ns:
+            t = tl.inline_asm_elementwise(
+                "mov.u64 $0, %globaltimer;",
+                "=l",
+                [],
+                dtype=tl.int64,
+                is_pure=False,
+                pack=1,
+            )
+        for start in range(tl.program_id(0) * BLOCK, N, tl.num_programs(0) * BLOCK):
+            i = start + tl.arange(0, BLOCK)
+            tl.store(DST + i, tl.load(SRC + i, i < N), i < N)
+
+    return late_copy
+
+
+# Long rows go to the persistent cluster pool, the rest to topk_main_kernel<3>, whose non-pool rows do not wait.
+PDL_CONFIGS = [
+    (
+        "pool",
+        [262144 if r % 2 == 0 else (12000 if r % 4 == 1 else 40000) for r in range(40)],
+    ),
+    ("pool31", [131072] * 16 + [9000] * 15),
+    ("small_batch", [131072 - 7 * r for r in range(8)]),
+    ("main_level2", [16000 + 1000 * r for r in range(8)]),
+]
+
+
+@pytest.mark.skipif(
+    is_hip(), reason="the producer uses CUDA PDL and the PTX %globaltimer register"
+)
+@pytest.mark.parametrize("entry", [False, True])
+@pytest.mark.parametrize("name,lengths", PDL_CONFIGS)
+@torch.inference_mode()
+def test_topk_v2_waits_for_a_producer_that_releases_early(
+    name, lengths, entry: bool
+) -> None:
+    """The paged top-k selects from a producer's final scores even when the producer releases it at entry."""
+    torch.manual_seed(len(lengths) * 31 + max(lengths))
+    device, k = "cuda", 2048
+    batch, width = len(lengths), (max(lengths) + 3) & ~3
+    final = torch.randn(batch, width, dtype=torch.float32, device=device)
+    scores = torch.zeros_like(final)
+    seq_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+    metadata = _plan(seq_lens)
+    ref = [
+        sorted(torch.topk(final[r, : lengths[r]], k).indices.tolist())
+        if lengths[r] > k
+        else list(range(lengths[r]))
+        for r in range(batch)
+    ]
+    copy = _late_release_copy_kernel()
+    for attempt in range(3):
+        scores.zero_()
+        out = torch.full((batch, k), -1, dtype=torch.int32, device=device)
+        torch.cuda.synchronize()
+        n = final.numel()
+        copy[(1,)](final.view(-1), scores.view(-1), n, BLOCK=1024, spin_ns=100_000)
+        topk_transform_paged_v2(
+            scores, seq_lens, None, out, PAGE_SIZE, metadata, trigger_at_entry=entry
+        )
+        torch.cuda.synchronize()
+        got = [set(v for v in row if v != -1) for row in out.cpu().tolist()]
+        # a stale read selects from zeros (nearly every slot wrong); allow the module tolerance on ties
+        bad = [
+            r for r in range(batch) if len(got[r] ^ set(ref[r])) > 2 * MAX_PERMIT_ERROR
+        ]
+        assert not bad, (
+            f"{name} entry={entry} attempt {attempt}: rows {bad[:8]} selected from stale scores"
+        )
 
 
 @pytest.mark.parametrize("k", [512, 1024, 2048])
@@ -773,7 +859,15 @@ def test_topk_v2_packed_rows(extend_lens: list[int], k: int) -> None:
         window = scores_cpu[r, start : start + L]
         ref = torch.topk(window, k, sorted=False).indices.tolist()
         our = _invert(out_cpu[r], inv_cpu[req])
-        _assert_topk_close(window.unsqueeze(0), [ref], [our], 1, [L], k)
+        _assert_topk_close(
+            window.unsqueeze(0),
+            [ref],
+            [our],
+            1,
+            [L],
+            k,
+            max_permit_error=PACKED_PERMIT_ERROR,
+        )
 
 
 @pytest.mark.parametrize("residue", [1, 2, 3])
@@ -835,7 +929,15 @@ def test_topk_v2_packed_level_boundary(boundary: int, residue: int) -> None:
             assert all(v == -1 for v in out_cpu[r][L:]), f"row {r} padding wrong"
             continue
         ref = torch.topk(window, k, sorted=False).indices.tolist()
-        _assert_topk_close(window.unsqueeze(0), [ref], [our], 1, [L], k)
+        _assert_topk_close(
+            window.unsqueeze(0),
+            [ref],
+            [our],
+            1,
+            [L],
+            k,
+            max_permit_error=PACKED_PERMIT_ERROR,
+        )
 
 
 @pytest.mark.skipif(is_hip(), reason="ROCm split path keeps its own tie merge")
@@ -1161,6 +1263,41 @@ def test_topk_v2_zero_candidates_graph_replay(batch: int, seq: int, k: int) -> N
             assert (out_cpu == seq - 1).any(dim=1).all()
         for row in range(batch):
             _assert_topk_values(scores_cpu[row], out_cpu[row], k)
+
+
+@pytest.mark.skipif(not is_hip(), reason="ROCm split path")
+@pytest.mark.parametrize(
+    "lens,width",
+    [
+        ([20000], 41024),  # every row short, the width alone takes the split launch
+        ([33822], 1 << 20),  # a static graph-width score buffer
+        ([605805, 33822], 605824),  # one split row next to one short row
+    ],
+)
+@torch.inference_mode()
+def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
+    """Short rows of a split launch, staged for the page transform.
+
+    Rows at or below split_floor run on rank 0 of topk_split_select with the
+    ordinary one-block paths, staging their picks in shared memory before the
+    page transform. Scores that all round to binary16 +0 but are not all +0
+    overflow the zero bin and take the streaming path's exact refinement.
+    Rows are 4 per request, as in MTP verify and draft extend.
+    """
+    k = 2048
+    device = "cuda"
+    rows = [n - 3 + j for n in lens for j in range(4)]
+    batch = len(rows)
+    g = torch.Generator().manual_seed(width + batch)
+    scores = (torch.randn((batch, width), generator=g) * 1e-7).to(device)
+    seq_lens = torch.tensor(rows, dtype=torch.int32, device=device)
+    num_pages = (width + PAGE_SIZE - 1) // PAGE_SIZE
+    page_table, inv_cpu = _make_page_table(
+        batch, num_pages, "perm", device, per_row=True
+    )
+    our_raw = _run(scores, seq_lens, page_table, inv_cpu, k)
+    for row, n in enumerate(rows):
+        _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
 
 
 if __name__ == "__main__":

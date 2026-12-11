@@ -55,6 +55,7 @@ pub(super) fn configured_handle(
         CoreConfig {
             response_capacity,
             response_activity,
+            thread_panics: Default::default(),
             startup_ready,
             is_disaggregation,
             mm_limits,
@@ -62,6 +63,9 @@ pub(super) fn configured_handle(
             metrics: None,
             peer_endpoints: Vec::new(),
             metadata: CoreMetadata::default(),
+            request_log: None,
+            generate_validator: None,
+            abort_hook: None,
         },
     )
 }

@@ -195,6 +195,37 @@ def get_glm_dsa_cp_layer_shard_info(
     return get_parallel().attn_cp_rank, shard_size
 
 
+def is_dsv4_cache_layer_split_enabled(model_runner: "ModelRunner") -> bool:
+    """Whether DSV4 KV cache layers are sharded across CP ranks.
+
+    Layer split is a prefill-CP-only optimization for the compressed-KV
+    (DeepSeek-V4 family) pools. Draft workers keep the full cache.
+    """
+    from sglang.srt.configs.model_config import uses_compressed_kv_attention
+
+    return (
+        not model_runner.is_draft_worker
+        and get_parallel().enable_dsa_cache_layer_split
+        and not model_runner.use_mla_backend
+        and uses_compressed_kv_attention(model_runner.model_config.hf_config)
+    )
+
+
+def get_dsv4_cp_layer_shard_info(
+    model_runner: "ModelRunner",
+) -> Tuple[Optional[int], int]:
+    """Return ``(layer_shard_rank, layer_shard_size)`` for the DSV4 KV pool.
+
+    ``(None, 1)`` disables sharding (feature off or only one CP rank).
+    """
+    if not is_dsv4_cache_layer_split_enabled(model_runner):
+        return None, 1
+    shard_size = get_parallel().attn_cp_size
+    if shard_size <= 1:
+        return None, 1
+    return get_parallel().attn_cp_rank, shard_size
+
+
 def get_glm_dsa_layer_split_effective_num_layers(
     model_runner: "ModelRunner", num_layers: int
 ) -> int:
@@ -268,7 +299,11 @@ def is_mla_cp_active(forward_batch) -> bool:
 
 
 def prepare_cp_forward(forward_batch) -> None:
-    """Build CP metadata for an active context-parallel prefill batch."""
+    """Build CP metadata for an active context-parallel prefill batch.
+
+    Device metadata may be uploaded non-blocking on the current stream, so call
+    this on the stream that runs the forward.
+    """
     assert is_cp_active(forward_batch)
     strategy = get_cp_strategy()
     assert strategy is not None
@@ -345,6 +380,43 @@ def cp_shard_position_ids(complete_position_ids: Any, forward_batch):
     assert complete_position_ids is not None
     assert getattr(forward_batch, "attn_cp_metadata", None) is not None
     return strategy.shard_position_ids(complete_position_ids, forward_batch)
+
+
+def cp_local_rope_positions(forward_batch, positions: Any, local_k: Any) -> Any:
+    """Return the CP-local positions matching the local K shard, row for row.
+
+    ``forward_batch.positions`` stays global in every mode (eager CP and
+    breakable prefill graph capture/replay); the shard is taken here from the
+    CP metadata, which BCG rewrites to the captured per-rank geometry, so the
+    result is padded to the same physical rows as the local K shard.
+    """
+    assert is_cp_active(forward_batch)
+    positions = cp_shard_position_ids(positions, forward_batch)
+    assert positions.shape[0] == local_k.shape[0], (
+        "CP prefill: rope positions do not match the local K shard "
+        f"(positions={positions.shape[0]}, k={local_k.shape[0]})"
+    )
+    return positions
+
+
+def cp_live_store_rows(forward_batch, gathered_rows: int, what: str) -> int:
+    """Rows to write to the KV cache after a CP all-gather: the live tokens.
+
+    The gathered tensor may carry padded bucket rows at its tail and BCG replay
+    hands over a bucket-sized static out_cache_loc; both must cover the live
+    rows and only those rows are written.
+    """
+    assert is_cp_active(forward_batch)
+    n_store = int(forward_batch.attn_cp_metadata.total_seq_lens)
+    n_loc = int(forward_batch.out_cache_loc.shape[0])
+    assert n_store <= gathered_rows, (
+        f"CP prefill ({what}): gathered rows {gathered_rows} < live tokens {n_store}"
+    )
+    assert n_store <= n_loc, (
+        f"CP prefill ({what}): out_cache_loc has {n_loc} rows < live tokens "
+        f"{n_store}; padding must sit at the tail of out_cache_loc"
+    )
+    return n_store
 
 
 def cp_interleave_input_ids(input_ids: Any, forward_batch):

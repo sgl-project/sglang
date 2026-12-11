@@ -1,6 +1,7 @@
 # Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
+# .dockerignore links here; Docker needs explicit recursive patterns.
+**/__pycache__/
+**/*.py[cod]
 *$py.class
 
 # C extensions
@@ -188,6 +189,7 @@ work_dirs/
 
 !logo.png
 !docs/images/*.png
+!rust/sglang-processor/tests/fixtures/mm_parity/images/*.png
 
 # Prerequisites
 *.d

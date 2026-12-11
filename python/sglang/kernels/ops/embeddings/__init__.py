@@ -1,7 +1,12 @@
 """Embedding kernels."""
 
 from sglang.kernels.registry import register_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import (
+    CUDA_ONLY,
+    CapabilityRequirement,
+    KernelBackend,
+    KernelSpec,
+)
 
 register_kernel(
     KernelSpec(
@@ -24,9 +29,13 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
-        op="embeddings.engram_gather_peer",
+        op="embeddings.engram_gather_host_int8",
         backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.embeddings.engram_gather:engram_gather_peer",
+        target=(
+            "sglang.kernels.ops.embeddings.engram_gather_host_int8:"
+            "engram_gather_host_int8"
+        ),
+        capabilities=frozenset({CapabilityRequirement.NPU}),
     )
 )
 

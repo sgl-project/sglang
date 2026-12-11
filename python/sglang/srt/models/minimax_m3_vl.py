@@ -7,6 +7,7 @@ from typing import Iterable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -14,7 +15,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
-from sglang.srt.layers.utils.common import get_layer_id
+from sglang.srt.layers.utils.common import add_prefix, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
@@ -22,11 +23,15 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.deepseek_common.utils import quant_blocks_shared_experts_fusion
+from sglang.srt.models.minimax_common.minimax_weight_loader import (
+    mxfp8_linear_scale_alias,
+    remap_llm_compressor_nvfp4_expert,
+)
 from sglang.srt.models.minimax_m3 import (
     MiniMaxM3Model,
     MiniMaxM3SparseForCausalLM,
@@ -41,18 +46,15 @@ from sglang.srt.models.minimax_vl_common import (
     load_vision_weight,
     merge_vit_qkv_weights,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import (
-    add_prefix,
     get_device_sm,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     log_info_on_rank0,
 )
-from sglang.srt.utils.hf_transformers import get_rope_config
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +91,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
+        self.language_model_only = config.language_model_only
 
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
@@ -108,19 +111,21 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         assert text_hidden_size is not None, "text_hidden_size is required"
         projector_hidden_size = getattr(config, "projector_hidden_size", None)
 
-        # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
-        # compatible with MXFP8 kernel alignment requirements (128).
-        self.vision_tower = MiniMaxVLVisionModel(
-            config=vision_config,
-            text_hidden_size=text_hidden_size,
-            projector_hidden_size=projector_hidden_size,
-            quant_config=None,
-            prefix=add_prefix("vision_tower", prefix),
-            multimodal_projector_bias=getattr(
-                config, "multimodal_projector_bias", True
-            ),
-            patch_merge_bias=getattr(config, "patch_merge_bias", True),
-        )
+        self.vision_tower = None
+        if not self.language_model_only:
+            # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
+            # compatible with MXFP8 kernel alignment requirements (128).
+            self.vision_tower = MiniMaxVLVisionModel(
+                config=vision_config,
+                text_hidden_size=text_hidden_size,
+                projector_hidden_size=projector_hidden_size,
+                quant_config=None,
+                prefix=add_prefix("vision_tower", prefix),
+                multimodal_projector_bias=getattr(
+                    config, "multimodal_projector_bias", True
+                ),
+                patch_merge_bias=getattr(config, "patch_merge_bias", True),
+            )
 
         self.encoder_processor = None
         if config.encoder_only:
@@ -151,8 +156,12 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             self.lm_head = PPMissingLayer()
 
         _, text_rope_scaling = get_rope_config(text_config)
+        # ModelConfig keeps model_is_mrope off under --language-model-only, so no
+        # mrope positions reach the forward batch.
         self.is_mrope_enabled = (
-            text_rope_scaling is not None and "mrope_section" in text_rope_scaling
+            not self.language_model_only
+            and text_rope_scaling is not None
+            and "mrope_section" in text_rope_scaling
         )
 
         self.logits_processor = LogitsProcessor(text_config)
@@ -176,7 +185,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 "Shared and routed experts may use different quantization formats "
                 "in mixed-precision checkpoints."
             )
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "
@@ -389,6 +398,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 )
                 continue
 
+            if self.language_model_only:
+                # No tower to fill, and the qkv shards would otherwise be held in
+                # host memory until the merge below.
+                continue
+
             load_vision_weight(
                 name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
             )
@@ -429,6 +443,16 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         ):
             return
 
+        # minimax_m3_nvfp4 reads weight_global_scale itself; remapping it inverts the scale twice.
+        # The Quark remap and scale alias are ROCm-only, like Quark's MXFP8 loading.
+        if (
+            _is_hip
+            and self.quant_config is not None
+            and self.quant_config.get_name() == "quark"
+            and "mlp.experts." in name
+        ):
+            name, loaded_weight = remap_llm_compressor_nvfp4_expert(name, loaded_weight)
+
         for param_name, weight_name, shard_id in llm_stacked_params_mapping:
             if weight_name not in name:
                 continue
@@ -437,6 +461,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             new_name = name.replace(weight_name, param_name)
             if new_name.endswith(".bias") and new_name not in params_dict:
                 continue
+            if _is_hip:
+                new_name = mxfp8_linear_scale_alias(new_name, params_dict)
             if new_name not in params_dict:
                 continue
             param = params_dict[new_name]
@@ -469,6 +495,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         remapped = maybe_remap_kv_scale_name(name, params_dict)
         if remapped is None:
             return
+        if _is_hip:
+            remapped = mxfp8_linear_scale_alias(remapped, params_dict)
         if remapped not in params_dict:
             logger.warning(f"Parameter {remapped} not found in params_dict")
             return
