@@ -147,16 +147,20 @@ def _qwen3_vl_legacy_videos(video_processor):
         preprocess_qwen3_vl_video_sync,
     )
 
-    async def preprocess_video(video, video_config):
-        return preprocess_qwen3_vl_video_sync(
-            video,
-            image_factor=video_processor.patch_size * video_processor.merge_size,
-            video_config={
-                key: value
-                for key, value in video_config.items()
-                if key in QWEN_VIDEO_PREPROCESS_CONFIG_KEYS
-            },
-        )
+    async def preprocess_video(videos, io_executor, *, video_config):
+        config = {
+            key: value
+            for key, value in video_config.items()
+            if key in QWEN_VIDEO_PREPROCESS_CONFIG_KEYS
+        }
+        return [
+            preprocess_qwen3_vl_video_sync(
+                video,
+                image_factor=video_processor.patch_size * video_processor.merge_size,
+                video_config=config,
+            )
+            for video in videos
+        ]
 
     with (
         mock.patch.object(qwen_vl, "preprocess_video", preprocess_video),

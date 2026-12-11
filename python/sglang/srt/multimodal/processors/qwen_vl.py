@@ -56,8 +56,9 @@ from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import get_mm, get_parallel, get_resources
 from sglang.srt.utils import cpu_has_amx_support, is_cpu
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -190,9 +191,17 @@ def _chunk_by_byte_budget(
 
 
 async def preprocess_video(videos, io_executor, *, video_config):
+    def select_executor(video):
+        if isinstance(video, VideoDecoderWrapper) and not video.uses_gpu:
+            return get_resources().cpu_video_executor
+        return io_executor
+
     preprocess = partial(preprocess_video_sync, video_config=video_config)
     return await run_media_batch(
-        io_executor, preprocess, ((video,) for video in videos)
+        io_executor,
+        preprocess,
+        ((video,) for video in videos),
+        select_executor=select_executor,
     )
 
 

@@ -8,7 +8,7 @@ from sglang.srt.multimodal.media_budget import MediaThreadPool
 T = TypeVar("T")
 
 
-async def run_media_batch(io_executor, function, arguments):
+async def run_media_batch(io_executor, function, arguments, *, select_executor=None):
     """Run jobs in parallel and drain workers before callers release media."""
     loop = asyncio.get_running_loop()
     stop = threading.Event()
@@ -40,9 +40,10 @@ async def run_media_batch(io_executor, function, arguments):
     async def run_one(args):
         if stop.is_set():
             return
-        if io_executor is None:
+        executor = io_executor if select_executor is None else select_executor(*args)
+        if executor is None:
             return await loop.run_in_executor(None, run_if_pending, args)
-        future = io_executor.submit(run_if_pending, args)
+        future = executor.submit(run_if_pending, args)
         submitted.append(future)
         return await asyncio.wrap_future(future)
 
