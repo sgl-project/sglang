@@ -2,6 +2,7 @@
 title: Kimi-Linear
 metatags:
     description: "Deploy Kimi-Linear with SGLang - community contribution guide for Moonshot AI's Kimi-Linear model deployment."
+modalities: [text]
 ---
 
 import { KimiLinearDeployment } from '/src/snippets/autoregressive/kimi-linear-deployment.jsx';

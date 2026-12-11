@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
@@ -151,6 +151,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         self.clear()
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+        self._warmup_swa_page_free_kernel()
 
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
@@ -163,9 +164,47 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             is SWAKVPool.translate_loc_from_full_to_swa
         )
 
+    def _warmup_swa_page_free_kernel(self) -> None:
+        """Compile the segment-free kernel now, not on the scheduler thread
+        mid-serving: req_to_token rows (int32) and radix-tree values (int64)
+        each need their own specialization."""
+        if self._swa_req_ring or _is_npu or not self.full_to_swa_index_mapping.is_cuda:
+            return
+        for dtype in (torch.int32, torch.int64):
+            # Slot 0 is the padding page, which maps to 0, so clearing it is a no-op.
+            get_and_clear_swa_pages(
+                torch.zeros(1, dtype=dtype, device=self.device),
+                self.full_to_swa_index_mapping,
+                self.page_size,
+                check_page_mappings=self.page_size > 1
+                and self.swa_attn_allocator.debug_mode,
+            )
+
     @property
     def swa_req_ring(self) -> bool:
         return self._swa_req_ring
+
+    @property
+    def frees_follow_forward_stream(self) -> bool:
+        # A subclass can add pools or reuse paths, so it answers for itself.
+        return (
+            type(self) is SWATokenToKVPoolAllocator and self._members_follow_forward()
+        )
+
+    @property
+    def frees_act_at_once(self) -> bool:
+        return (
+            self.full_attn_allocator.frees_act_at_once
+            or self.swa_attn_allocator.frees_act_at_once
+        )
+
+    def _members_follow_forward(self) -> bool:
+        """Whether both pools free behind the forward stream, with no request ring."""
+        return (
+            not self._swa_req_ring
+            and self.full_attn_allocator.frees_follow_forward_stream
+            and self.swa_attn_allocator.frees_follow_forward_stream
+        )
 
     @property
     def swa_ring_cost_tokens(self) -> int:
@@ -197,10 +236,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """Free room for a decode-node preallocation; None means it is ready.
 
         Returns a description of the shortfall when it cannot be met, for the
-        caller to attach to whichever request it was admitting. Separate
-        buffers make the sliding-window side the only one that needs
-        reclaiming here, since the full side is priced by the caller's budget
-        and state slots (in a pool of their own) by the caller's state check.
+        caller to attach to whichever request it was admitting. Reclaims the
+        sliding-window side, then the full side, whose evictable pages a decode
+        radix cache also credits to the caller's budget. State slots live in a
+        pool of their own, priced by the caller's state check.
         """
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
@@ -217,7 +256,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return (
                 f"SWA eviction insufficient: needed={swa_tokens}, available={available}"
             )
-        return None
+        return super().reclaim_for_prealloc(tree_cache, demand)
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
         return (
@@ -485,7 +524,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         if _is_npu:
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
-            torch_npu.npu_scatter_nd_update_(
+            scatter_nd_update_(
                 self.full_to_swa_index_mapping,
                 indices_2d,
                 alloc_swa_indices.to(torch.int64),
