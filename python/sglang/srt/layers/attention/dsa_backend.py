@@ -1190,9 +1190,9 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        # Fused KPool top-k writes the live indices as a compact prefix.
         self.use_tilelang_topk_lengths = (
-            envs.SGLANG_OPT_DSA_TILELANG_TOPK_LENGTHS.get()
-            and "tilelang" in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            "tilelang" in (self.dsa_prefill_impl, self.dsa_decode_impl)
             and _is_cuda
             and self.device_sm_major == 9
             and model_runner.kv_cache_dtype == torch.bfloat16
