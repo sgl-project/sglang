@@ -20,6 +20,7 @@ import msgspec
 import zmq
 
 from sglang.srt.disaggregation.kv_events import (
+    CURSOR_REQUEST,
     SNAPSHOT_FORMAT,
     SNAPSHOT_REQUEST,
     AllBlocksCleared,
@@ -56,9 +57,9 @@ FIXTURE_BATCHES = [
     )
     for pair in ("6566", "6667")
 ]
-# The snapshot header after them, without its last element (the id):
-# [format 1, status 0, cursor 1, index 0, total 1, ...].
-FIXTURE_HEADER_PREFIX = bytes.fromhex("960100010001")
+# The snapshot header after them, without its last two elements (the id
+# and the topic): [format 1, status 0, cursor 1, index 0, total 1, ...].
+FIXTURE_HEADER_PREFIX = bytes.fromhex("970100010001")
 
 
 class Index:
@@ -660,13 +661,87 @@ class TestSnapshotSocket(CustomTestCase):
         dealer = self._dealer(self.snapshot)
         dealer.send_multipart([b"", SNAPSHOT_REQUEST])
         _delimiter, header, _batch = dealer.recv_multipart()
-        self.assertEqual(header, FIXTURE_HEADER_PREFIX + b"\xc4\x10" + publisher_id)
+        # The default topic is empty, a msgpack fixstr of length 0.
+        self.assertEqual(
+            header, FIXTURE_HEADER_PREFIX + b"\xc4\x10" + publisher_id + b"\xa0"
+        )
 
         # Replayed batches are the bytes that went out live.
         self.assertEqual(self._replay(0), with_id)
         _first_seq, live = self._live_fixture(publisher)
         self.assertEqual(live, with_id)
         self.assertEqual(msgspec.msgpack.decode(live[0])[3], publisher_id)
+
+    def _cursor(self):
+        """The lone header a cursor request is answered with."""
+        dealer = self._dealer(self.snapshot)
+        dealer.send_multipart([b"", CURSOR_REQUEST])
+        delimiter, header = dealer.recv_multipart()
+        self.assertEqual(delimiter, b"")
+        return msgspec.msgpack.decode(header, type=KVSnapshotHeader)
+
+    def test_header_carries_the_live_topic(self):
+        # A subscriber can apply a snapshot before any live batch reached it.
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, topic="kv@TestModel"
+        )
+        publisher.publish(decode(FIXTURE_BATCHES[0]))
+        publisher._event_queue.join()
+        dealer = self._dealer(self.snapshot)
+        dealer.send_multipart([b"", SNAPSHOT_REQUEST])
+        _delimiter, header, _batch = dealer.recv_multipart()
+        header = msgspec.msgpack.decode(header, type=KVSnapshotHeader)
+        self.assertEqual(header.topic, "kv@TestModel")
+        sub = self._subscribe()
+        self._first_seq(publisher, sub)
+        publisher.publish(decode(FIXTURE_BATCHES[1]))
+        topic, _seq, _payload = sub.recv_multipart()
+        self.assertEqual(topic.decode(), header.topic)
+
+    def test_cursor_request_reports_the_stream_without_an_export(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, topic="kv@TestModel"
+        )
+        before = self._cursor()
+        self.assertEqual(
+            (before.status, before.cursor, before.index, before.total),
+            (SnapshotStatus.OK, -1, 0, 0),
+        )
+        self.assertEqual(before.publisher_id, publisher._publisher_id)
+        self.assertEqual(before.topic, "kv@TestModel")
+        for frame in FIXTURE_BATCHES:
+            publisher.publish(decode(frame))
+        publisher._event_queue.join()
+        exports = []
+        export = publisher._shadow.export
+        publisher._shadow.export = lambda: exports.append(1) or export()
+        after = self._cursor()
+        self.assertEqual((after.cursor, after.total), (len(FIXTURE_BATCHES) - 1, 0))
+        self.assertEqual(exports, [])
+        # A snapshot at the same moment agrees with the cursor reply.
+        cursor, _chunks = self._request()
+        self.assertEqual(cursor, after.cursor)
+        self.assertEqual(exports, [1])
+
+    def test_cursor_reveals_a_batch_lost_while_idle(self):
+        # The last batch before a quiet spell never reaches the subscriber:
+        # nothing on the live stream shows it, the cursor does.
+        publisher = self._publisher(snapshot_endpoint=self.snapshot)
+        sub = self._subscribe()
+        seen = self._first_seq(publisher, sub)
+        sub.close(0)
+        publisher.publish(decode(FIXTURE_BATCHES[0]))
+        publisher._event_queue.join()
+        self.assertEqual(self._cursor().cursor, seen + 1)
+
+    def test_cursor_reports_unavailable_after_the_shadow_failed(self):
+        publisher = self._publisher(snapshot_endpoint=self.snapshot)
+        publisher._shadow = None
+        header = self._cursor()
+        self.assertEqual(
+            (header.status, header.cursor, header.total),
+            (SnapshotStatus.FAILED, -1, 0),
+        )
 
     def test_idle_publisher_sends_nothing(self):
         # Snapshots add no traffic of their own to the live stream.
@@ -871,6 +946,7 @@ class TestSnapshotBackpressure(CustomTestCase):
         publisher._shadow = shadow
         publisher._last_seq = 0
         publisher._publisher_id = bytes(16)
+        publisher._topic = "kv@prefill@model"
         publisher._dp_rank = 0
         publisher._pack = encoder
         publisher._snapshot_socket_setup()
@@ -1011,6 +1087,22 @@ class TestSnapshotBackpressure(CustomTestCase):
             (SnapshotStatus.BUSY, 0, 1),
         )
         self.assertEqual(decode(batch).events, [])
+
+    def test_cursor_is_answered_at_the_pending_limit(self):
+        self.publisher.MAX_PENDING_SNAPSHOTS = 1
+        stalled = self._client(b"stalled")
+        self._request(stalled)
+        client = self._client(b"cursor")
+        client.send_multipart((b"", CURSOR_REQUEST))
+        self.assertTrue(self.publisher._snapshot.poll(1000, zmq.POLLIN))
+        self.publisher._service_snapshot()
+        self.assertTrue(client.poll(1000, zmq.POLLIN))
+        _delimiter, header = client.recv_multipart()
+        header = msgspec.msgpack.decode(header, type=KVSnapshotHeader)
+        self.assertEqual(
+            (header.status, header.total, header.cursor), (SnapshotStatus.OK, 0, 0)
+        )
+        self.assertEqual(list(self.publisher._pending_snapshots), [b"stalled"])
 
     def test_idle_snapshot_expires_and_releases_its_slot(self):
         self.publisher.MAX_PENDING_SNAPSHOTS = 1
