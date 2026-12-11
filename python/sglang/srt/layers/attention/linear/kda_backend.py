@@ -25,7 +25,9 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     kda_extend_in_graph,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
+    FlashInferKDAKernel,
     build_fused_accept_indices,
+    flat_verify_indices,
     scratch_pitch,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
@@ -232,10 +234,6 @@ class KDAKernelDispatcher:
             # FlashInfer recurrent_kda: SM100 decode + MTP (target_verify).
             if not is_cuda():
                 raise ValueError("KDA FlashInfer backend requires CUDA")
-            from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
-                FlashInferKDAKernel,
-            )
-
             self.decode_kernel = FlashInferKDAKernel()
         else:
             raise ValueError(
@@ -262,10 +260,6 @@ class KDAKernelDispatcher:
             else:
                 if not is_cuda():
                     raise ValueError("KDA FlashInfer verify backend requires CUDA")
-                from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
-                    FlashInferKDAKernel,
-                )
-
                 self.verify_kernel = FlashInferKDAKernel()
         elif verify_backend.is_nv_cutedsl():
             self.verify_kernel = triton_kernel
@@ -775,6 +769,58 @@ class KDAAttnBackend(MambaAttnBackendBase):
             num_tokens < boundary <= bucket_tokens
         )
 
+    def _verify_state_indices(
+        self,
+        *,
+        scratch_rows: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_state_cache: torch.Tensor,
+        draft_token_num: int,
+    ) -> torch.Tensor:
+        """FlashInfer verify's flat scratch slots without fused accept, built
+        once per forward like :meth:`_fused_accept_indices`."""
+        metadata = self.forward_metadata
+        if metadata.verify_state_indices is None:
+            batch_size = query_start_loc.shape[0] - 1
+            metadata.verify_state_indices = flat_verify_indices(
+                scratch_rows[:batch_size],
+                scratch_pitch(intermediate_state_cache),
+                draft_token_num,
+            )
+        return metadata.verify_state_indices
+
+    def _flashinfer_verify_kwargs(
+        self,
+        *,
+        cache_indices: torch.Tensor,
+        scratch_rows: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_state_cache: torch.Tensor,
+        draft_token_num: int,
+    ) -> dict:
+        """The per-forward indices FlashInfer verify takes from the backend."""
+        if self.accept_count is not None:
+            state_indices, num_accepted = self._fused_accept_indices(
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                intermediate_state_cache=intermediate_state_cache,
+                draft_token_num=draft_token_num,
+            )
+            return {
+                "fused_accept_state_indices": state_indices,
+                "fused_accept_num_accepted": num_accepted,
+            }
+        if isinstance(self.kernel_dispatcher.verify_kernel, FlashInferKDAKernel):
+            return {
+                "verify_state_indices": self._verify_state_indices(
+                    scratch_rows=scratch_rows,
+                    query_start_loc=query_start_loc,
+                    intermediate_state_cache=intermediate_state_cache,
+                    draft_token_num=draft_token_num,
+                )
+            }
+        return {}
+
     def _fused_accept_rows(self, metadata) -> torch.Tensor:
         """The scratch rows fused accept keys on: request units (padding at
         the sink unit 0) where the pool keeps verify scratch per request unit,
@@ -796,6 +842,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if metadata is not None:
             metadata.fused_accept_state_indices = None
             metadata.fused_accept_num_accepted = None
+            metadata.verify_state_indices = None
 
     def _stage_fused_accept(
         self,
@@ -1748,20 +1795,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
             retrieve_parent_token=retrieve_parent_token,
             lower_bound=layer.lower_bound,
             **ring_kwargs,
-            **(
-                dict(
-                    zip(
-                        ("fused_accept_state_indices", "fused_accept_num_accepted"),
-                        self._fused_accept_indices(
-                            cache_indices=cache_indices,
-                            query_start_loc=query_start_loc,
-                            intermediate_state_cache=intermediate_state_cache,
-                            draft_token_num=draft_token_num,
-                        ),
-                    )
-                )
-                if self.accept_count is not None
-                else {}
+            **self._flashinfer_verify_kwargs(
+                cache_indices=cache_indices,
+                scratch_rows=intermediate_state_indices,
+                query_start_loc=query_start_loc,
+                intermediate_state_cache=intermediate_state_cache,
+                draft_token_num=draft_token_num,
             ),
         )
         if dense_token_indices is not None:

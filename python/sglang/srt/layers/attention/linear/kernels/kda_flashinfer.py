@@ -90,6 +90,17 @@ def scratch_state_pool(scratch: torch.Tensor, pitch: int) -> torch.Tensor:
     )
 
 
+def flat_verify_indices(
+    scratch_rows: torch.Tensor, scratch_pitch: int, draft_token_num: int
+) -> torch.Tensor:
+    """The ``[N, T]`` slots of each row's draft steps in the flat pool
+    :func:`scratch_state_pool` builds."""
+    step = torch.arange(draft_token_num, device=scratch_rows.device, dtype=torch.int32)
+    return (
+        scratch_rows.to(torch.int32)[:, None] * scratch_pitch + step[None, :]
+    ).contiguous()
+
+
 def build_fused_accept_indices(
     *,
     scratch_rows: torch.Tensor,
@@ -116,10 +127,7 @@ def build_fused_accept_indices(
     """
     valid = (scratch_rows > 0) & (slots >= 0)
     rows = torch.where(valid, scratch_rows.to(torch.int32), -1)
-    step = torch.arange(draft_token_num, device=rows.device, dtype=torch.int32)
-    ssm_state_indices = (
-        rows[:, None] * scratch_pitch + step[None, :]
-    ).contiguous()  # [N, T]
+    ssm_state_indices = flat_verify_indices(rows, scratch_pitch, draft_token_num)
     num_accepted_tokens = (
         accept_count.index_select(0, rows.clamp(min=0).to(torch.int64))
         .clamp(0, draft_token_num - 1)
@@ -304,6 +312,7 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         fused_accept_state_indices: Optional[torch.Tensor] = None,
         fused_accept_num_accepted: Optional[torch.Tensor] = None,
+        verify_state_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if retrieve_parent_token is not None:
@@ -370,10 +379,12 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         else:
             num_accepted_tokens = None
             rows = intermediate_state_indices[:batch_size].to(torch.int64)
-            step = torch.arange(draft_token_num, device=q.device, dtype=torch.int32)
+            # The backend builds these once per forward; built here otherwise.
             ssm_state_indices = (
-                rows.to(torch.int32)[:, None] * pitch + step[None, :]
-            ).contiguous()  # [N, T]
+                verify_state_indices
+                if verify_state_indices is not None
+                else flat_verify_indices(rows, pitch, draft_token_num)
+            )  # [N, T]
 
             # Seed step 0 of each request's scratch row from committed state,
             # then recurrent_kda overwrites it with token-0 post-state. Padded

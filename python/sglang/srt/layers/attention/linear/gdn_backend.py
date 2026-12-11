@@ -41,7 +41,9 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    ArenaVerifyIndices,
     PoolStaging,
+    arena_verify_indices,
     stage_pool_states,
     unstage_pool_states,
 )
@@ -55,6 +57,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -649,6 +652,42 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_request_scratch: bool = True
     # TritonGDNKernel binds the XPU kernels on XPU.
     request_scratch_refused_on_xpu: bool = True
+
+    def _arena_verify_indices(
+        self,
+        layer_id: int,
+        cache_indices: torch.Tensor,
+        scratch_rows: torch.Tensor,
+        draft_token_num: int,
+    ) -> Optional[ArenaVerifyIndices]:
+        """This layer's slots for FlashInfer verify through the arena view, from
+        one build per forward that every layer shares (None off that path)."""
+        if not (
+            self.kernel_dispatcher.verify_kernel_is_flashinfer
+            and self.state_pool.verify_scratch_by_request_unit
+        ):
+            return None
+        metadata = self.forward_metadata
+        state = self.state_layer(layer_id)
+        if metadata.arena_verify_indices is None:
+            cache = state.view.mamba_cache
+            batch_size = metadata.query_start_loc.shape[0] - 1
+            metadata.arena_verify_indices = arena_verify_indices(
+                cache.temporal,
+                cache.intermediate_ssm,
+                cache_indices[:batch_size],
+                scratch_rows[:batch_size],
+                draft_token_num,
+                ADDRESS_GRANULE_BYTES,
+            )
+        return metadata.arena_verify_indices.layer(state.view_layer_id)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # Warmup and capture share one metadata object: drop the previous run's
+        # build so the capture records its own.
+        super().init_forward_metadata_in_graph(forward_batch)
+        if self.forward_metadata is not None:
+            self.forward_metadata.arena_verify_indices = None
 
     def request_scratch_verify_kernels(self) -> dict:
         dispatcher = self.kernel_dispatcher
@@ -1735,6 +1774,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     # Scratch in request entries shares the arena with the
                     # committed states; FlashInfer reaches both in place.
                     arena_scratch_rows=mamba_pool.verify_scratch_by_request_unit,
+                    arena_indices=self._arena_verify_indices(
+                        layer.layer_id,
+                        cache_indices,
+                        intermediate_state_indices,
+                        forward_batch.spec_info.draft_token_num,
+                    ),
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,
