@@ -11,10 +11,15 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
+from sglang.multimodal_gen.configs.sample.lora import (
+    LoRAAdapterRequest,
+    normalize_request_lora,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
@@ -304,18 +309,45 @@ def align_num_frames_for_num_gpus(
     return new_latent_num_frames
 
 
+class MissingSidePolicy(Enum):
+    """How request-size alignment treats an unset or non-positive side."""
+
+    # Align only when both sides are set and positive.
+    KEEP = "keep"
+    # Align each set, positive side on its own.
+    PER_SIDE = "per_side"
+    # Derive an unset side from 16:9 first, as InputValidationStage does, then KEEP.
+    FILL_16_9 = "fill_16_9"
+
+
+def _fill_missing_side_16_9(
+    *, width: int | None, height: int | None
+) -> tuple[int | None, int | None]:
+    if height is None and width is not None:
+        return width, width * 720 // 1280
+    if width is None and height is not None:
+        return height * 1280 // 720, height
+    return width, height
+
+
 def _floor_to_multiple(size: int, multiple: int) -> int:
     return max(multiple, size // multiple * multiple)
 
 
 def _round_down_request_size(
-    *, width: int | None, height: int | None, multiple: int
-) -> tuple[int, int] | None:
+    *, width: int | None, height: int | None, multiple: int, per_side: bool
+) -> tuple[int | None, int | None] | None:
     """Round a request size down to ``multiple``; None leaves it unchanged.
 
-    A missing or non-positive side is never rounded up, so request validation still
-    rejects it.
+    A non-positive side is never rounded up, so request validation still rejects it.
     """
+    if per_side:
+        return tuple(
+            _floor_to_multiple(size, multiple)
+            if size is not None and size > 0
+            else size
+            for size in (width, height)
+        )
     if width is None or height is None or width <= 0 or height <= 0:
         return None
     return _floor_to_multiple(width, multiple), _floor_to_multiple(height, multiple)
@@ -419,6 +451,15 @@ class SamplingParams:
     #
     # It intentionally participates in the dynamic-batch signature.
     quality: str = "lossless"
+    # Which network decodes the final latents: "full" (the model's VAE) or
+    # "light", the lightweight decoder the server loaded with
+    # --light-decoder-path. "light" changes the output and is never implied by
+    # a quality level; None takes the server's --default-vae-decoder.
+    vae_decoder: str | None = None
+    # Send a preview every N denoising steps, decoded from the denoised
+    # estimate by the light decoder (0: none). Previews leave the output
+    # unchanged; the video API serves the latest one while the job runs.
+    preview_interval: int = 0
 
     # Frame interpolation
     enable_frame_interpolation: bool = False
@@ -468,6 +509,7 @@ class SamplingParams:
     # A model whose pipeline rejects sizes off its grid names itself here (for the
     # warning) and overrides _request_size_multiple; None means no alignment rule.
     _request_size_model_name: ClassVar[str | None] = None
+    _request_size_missing_side: ClassVar[MissingSidePolicy] = MissingSidePolicy.KEEP
 
     height: int | None = None
     width: int | None = None
@@ -508,6 +550,10 @@ class SamplingParams:
     # Valid keys: CACHE_DIT_REQUEST_PARAM_KEYS in cache_dit_integration.py.
     cache_dit_params: dict[str, Any] | None = None
 
+    # LoRA adapters for this request (see configs/sample/lora.py). None uses
+    # the server's LoRA state; a list replaces it for this request only.
+    lora: tuple[LoRAAdapterRequest, ...] | None = None
+
     # Per-request DiT attention backend ("fa", "torch_sdpa", "sage_attn",
     # "sage_attn_3", "fp8_fa_sm120"; the last three are lossy). Incompatible
     # server settings reject the request; see
@@ -523,6 +569,11 @@ class SamplingParams:
     # last steps on 16-bit attention and the rest on a quantized backend. None
     # takes the model's pipeline_config.high_quality_step_precision.
     step_precision: dict[str, Any] | None = None
+
+    # "fp8": carry the Ulysses all-to-alls of dense 16-bit attention in E4M3,
+    # one FP32 scale per token and head (about half the bytes). An explicit
+    # lossy opt-in for PCIe and multi-node groups; not with quality="exact".
+    ulysses_comm_quantization: str | None = None
 
     # Spectrum parameters
     enable_spectrum: bool = False
@@ -743,8 +794,16 @@ class SamplingParams:
         if multiple is None:
             return
         requested_size = (self.width, self.height)
+        if self._request_size_missing_side is MissingSidePolicy.FILL_16_9:
+            # Kept even when the size is then left to validation.
+            self.width, self.height = _fill_missing_side_16_9(
+                width=self.width, height=self.height
+            )
         aligned_size = _round_down_request_size(
-            width=self.width, height=self.height, multiple=multiple
+            width=self.width,
+            height=self.height,
+            multiple=multiple,
+            per_side=self._request_size_missing_side is MissingSidePolicy.PER_SIDE,
         )
         if aligned_size is None:
             return
@@ -810,6 +869,20 @@ class SamplingParams:
             )
 
         self.quality = normalize_quality(self.quality)
+        self.lora = normalize_request_lora(self.lora)
+        if self.vae_decoder not in (None, "full", "light"):
+            raise ValueError(
+                f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
+            )
+        if (
+            isinstance(self.preview_interval, bool)
+            or not isinstance(self.preview_interval, int)
+            or self.preview_interval < 0
+        ):
+            raise ValueError(
+                "preview_interval must be a non-negative int, "
+                f"got {self.preview_interval!r}"
+            )
 
         if self.allow_dynamic_batching is not None and not isinstance(
             self.allow_dynamic_batching, bool
@@ -820,6 +893,15 @@ class SamplingParams:
         if resolve_step_precision(self.step_precision) and self.quality != "high":
             raise ValueError(
                 "step_precision changes precision per step and needs quality='high'"
+            )
+        if self.ulysses_comm_quantization not in (None, "fp8"):
+            raise ValueError(
+                "ulysses_comm_quantization must be None or 'fp8', got "
+                f"{self.ulysses_comm_quantization!r}"
+            )
+        if self.ulysses_comm_quantization is not None and self.quality == "exact":
+            raise ValueError(
+                "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
             )
 
         # These are always required to be sane regardless of pipeline.
@@ -1057,6 +1139,18 @@ class SamplingParams:
 
         if task_type.is_visual_gen():
             self._adjust_visual_fields(server_args, pipeline_config)
+            self._adjust_vae_decoder(pipeline_config)
+
+    def _adjust_vae_decoder(self, pipeline_config):
+        if self.vae_decoder is None:
+            self.vae_decoder = getattr(pipeline_config, "default_vae_decoder", "full")
+        if (self.vae_decoder == "light" or self.preview_interval) and not getattr(
+            pipeline_config, "light_decoder_path", None
+        ):
+            raise ValueError(
+                'vae_decoder="light" and previews need a light decoder; start '
+                "the server with --light-decoder-path"
+            )
 
     def _adjust_output_path(self, server_args):
         if self.output_path is None:
@@ -1198,7 +1292,10 @@ class SamplingParams:
 
         backend = kwargs.pop("backend", None)
         model_id = kwargs.pop("model_id", None)
-        model_info = get_model_info(model_path, backend=backend, model_id=model_id)
+        revision = kwargs.pop("revision", None)
+        model_info = get_model_info(
+            model_path, backend=backend, model_id=model_id, revision=revision
+        )
         sampling_params: SamplingParams = model_info.sampling_param_cls(**kwargs)
         return sampling_params
 
@@ -1222,6 +1319,7 @@ class SamplingParams:
                     model_path,
                     backend=server_args.backend,
                     model_id=server_args.model_id,
+                    revision=getattr(server_args, "revision", None),
                 )
         except (AttributeError, ValueError):
             # Handle safetensors files or other cases where model_index.json is not available
@@ -1343,6 +1441,11 @@ class SamplingParams:
         add_argument(
             "--step-precision",
             type=json.loads,
+        )
+        add_argument(
+            "--ulysses-comm-quantization",
+            type=str,
+            choices=["fp8"],
         )
         add_argument(
             "--enable-spectrum",
@@ -1527,6 +1630,17 @@ class SamplingParams:
                 "also enable model-owned approximate paths. 'extra-high' is "
                 "accepted as the former name of 'lossless'. Support and "
                 "validated deployment constraints are model-specific."
+            ),
+        )
+        add_argument(
+            "--vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            help=(
+                "Decoder for the final latents: 'full' runs the model's VAE; "
+                "'light' runs the lightweight decoder loaded with "
+                "--light-decoder-path, cheaper but approximate. Unset takes "
+                "--default-vae-decoder."
             ),
         )
         add_argument(

@@ -202,7 +202,7 @@ class StagePlan:
                     writes_residual=path.output.update.applied_at_exit
                     or writes_at_handoff
                 )
-                if row_transport is not None
+                if row_transport is not None and row_transport.rows[variant] is not None
                 else exit_facts(kind, self, variant, path)
             )
             self.paths[variant] = msgspec.structs.replace(path, exit=fixed_exit)

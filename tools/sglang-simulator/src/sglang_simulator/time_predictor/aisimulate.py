@@ -1,3 +1,4 @@
+from functools import cached_property
 from typing import Optional
 
 import numpy as np
@@ -16,14 +17,13 @@ try:
     from aisimulate.sdk.config import ModelConfig, RuntimeConfig
     from aisimulate.sdk.inference_session import InferenceSession
     from aisimulate.sdk.perf_database import get_database, get_systems_paths
+    from aisimulate.sdk.rust_engine_step import RustForwardPassPerfModel
 except ModuleNotFoundError as exc:
     if exc.name not in {"aisimulate", "aisimulate.sdk"}:
         raise
     raise ModuleNotFoundError(
         "Install the AISimulate SDK with: "
         "pip install -e 'tools/sglang-simulator[aisimulate]'. "
-        "For Replay or ML without automatic KV-cache memory estimation, "
-        "set --max-total-tokens explicitly."
     ) from exc
 
 from sglang_simulator.simulation.types import (
@@ -36,6 +36,7 @@ from sglang_simulator.time_predictor.base import (
     InferTimePredictor,
     ScheduleBatch,
     ScheduleRequest,
+    stage_layer_weight,
 )
 from sglang_simulator.utils import get_logger
 
@@ -111,13 +112,13 @@ def get_perf_model(
     workload_distribution: str = "balanced",
 ) -> models.BaseModel:
     model_config = ModelConfig(
+        nextn=sched_config.num_proposed_drafts,
         pp_size=sched_config.pp_size,
         tp_size=sched_config.attn_tp_size,
         moe_tp_size=sched_config.moe_tp_size,
-        moe_ep_size=sched_config.moe_ep_size,
+        moe_ep_size=sched_config.ep_size,
         attention_dp_size=sched_config.attn_dp_size,
         cp_size=sched_config.cp_size,
-        cp_style=sched_config.cp_style,
         gemm_quant_mode=MAP_DTYPE_TO_GEMMQuantMode.get(
             sched_config.data_type, GEMMQuantMode.bfloat16
         ),
@@ -162,10 +163,17 @@ class AISimulateTimePredictor(InferTimePredictor):
         prefill_scale_factor: float = 1,
         decode_scale_factor: float = 1,
         prefill_min_latency: float = 0,
-        workload_distribution: str = "balanced",
+        workload_distribution: str | None = None,
         enable_oom_check: bool = False,
+        **kwargs,
     ):
-        super().__init__(model, hw, config)
+        super().__init__(model, hw, config, **kwargs)
+
+        if config.attn_dp_size > 1 and workload_distribution is not None:
+            raise ValueError(
+                "AISimulate's attention-DP forward-pass estimator does not support "
+                "workload_distribution. Omit it to use the SDK's native distribution."
+            )
 
         self.prefill_scale_factor = prefill_scale_factor
         self.decode_scale_factor = decode_scale_factor
@@ -173,13 +181,17 @@ class AISimulateTimePredictor(InferTimePredictor):
         if isinstance(database_mode, str):
             database_mode = self._get_database_mode(database_mode)
 
+        self._database_mode = database_mode
+        self._systems_paths = (
+            (database_path,)
+            if database_path is not None
+            else tuple(get_systems_paths())
+        )
         database = get_database(
             system=hw.name,
             backend=config.backend_name,
             version=config.backend_version,
-            systems_paths=(
-                [database_path] if database_path is not None else get_systems_paths()
-            ),
+            systems_paths=list(self._systems_paths),
         )
 
         if database is None:
@@ -189,7 +201,11 @@ class AISimulateTimePredictor(InferTimePredictor):
         logger.info(f"AISimulate database mode: {database_mode}")
 
         self._session = InferenceSession(
-            model=get_perf_model(config, model, workload_distribution),
+            model=get_perf_model(
+                config,
+                model,
+                "balanced" if workload_distribution is None else workload_distribution,
+            ),
             backend=get_backend(self.config.backend_name),
             database=database,
         )
@@ -281,19 +297,130 @@ class AISimulateTimePredictor(InferTimePredictor):
                 latency_dict = results[0]
         return latency_dict
 
-    def predict_infer_time(self, batch: ScheduleBatch) -> float:
-        latency_dict = self.predict_infer_latency_dict(batch)
-        infer_time = sum(latency_dict.values())
+    @cached_property
+    def _attn_dp_perf_model(self):
+        topology = self._session._model.config
+        return RustForwardPassPerfModel.best_available(
+            dict(
+                model=self.model.model_path,
+                system=self.hw.name,
+                backend=self.config.backend_name,
+                backend_version=self.config.backend_version,
+                worker_type="aggregated",
+                nextn=self.config.num_proposed_drafts,
+                estimation_mode="op_level",
+                database_mode=self._database_mode.name,
+                systems_paths=self._systems_paths,
+                tp=topology.tp_size,
+                pp=topology.pp_size,
+                cp_size=topology.cp_size,
+                attention_dp=topology.attention_dp_size,
+                moe_tp_size=topology.moe_tp_size,
+                moe_ep_size=topology.moe_ep_size,
+                gemm_quant_mode=topology.gemm_quant_mode.name,
+                moe_quant_mode=topology.moe_quant_mode.name,
+                fmha_quant_mode=topology.fmha_quant_mode.name,
+                kvcache_quant_mode=topology.kvcache_quant_mode.name,
+                comm_quant_mode=topology.comm_quant_mode.name,
+            )
+        )
 
+    @staticmethod
+    def _build_rank_input(batch: ScheduleBatch) -> dict:
+        # SGLang schedules prefill rows first, followed by decode rows.
+        extend = [req.extend_length for req in batch.reqs]
+        past = [req.past_kv_length for req in batch.reqs]
+        n = batch.num_ctx_requests
+        return {
+            "scheduled_requests": {
+                "num_prefill_requests": n,
+                "sum_prefill_tokens": sum(extend[:n]),
+                "sum_prefill_kv_tokens": sum(past[:n]),
+                "num_decode_requests": len(past) - n,
+                # SGLang FPM uses the decode sequence length including the new token.
+                "sum_decode_kv_tokens": sum(past[n:]) + sum(extend[n:]),
+                "extend_lengths": extend,
+                "past_kv_lengths": past,
+            }
+        }
+
+    def predict_infer_time(self, batch: ScheduleBatch) -> float:
+        infer_time = sum(self.predict_infer_latency_dict(batch).values())
+        return self._scaled_seconds(infer_time, batch.is_decode())
+
+    def _split_compute_and_p2p(self, batch: ScheduleBatch) -> tuple[float, float]:
+        breakdown = self.predict_infer_latency_dict(batch)
+        p2p_ms = sum(v for k, v in breakdown.items() if "p2p" in k.lower())
+        compute_ms = sum(breakdown.values()) - p2p_ms
+        return compute_ms, p2p_ms
+
+    def predict_stage_time(
+        self, batch: ScheduleBatch, pp_rank: int = 0, pp_size: int = 1
+    ) -> float:
+        if pp_size <= 1:
+            return self.predict_infer_time(batch)
+        if batch.is_empty():
+            return 0.0
+        compute_ms, _ = self._split_compute_and_p2p(batch)
+        weight = stage_layer_weight(
+            getattr(self.model, "num_hidden_layers", None),
+            pp_rank,
+            pp_size,
+            stage_weights=self._stage_weights,
+        )
+        return self._scaled_seconds(compute_ms, batch.is_decode()) * weight
+
+    def predict_pp_comm_time(
+        self,
+        batch: ScheduleBatch,
+        src_stage: int,
+        dst_stage: int,
+        pp_size: int = 1,
+    ) -> float:
+        if pp_size <= 1 or batch.is_empty():
+            return 0.0
+        override = super().predict_pp_comm_time(
+            batch, src_stage=src_stage, dst_stage=dst_stage, pp_size=pp_size
+        )
+        if (
+            override > 0.0
+            or self._pp_comm_s is not None
+            or self._decode_pp_comm_s is not None
+        ):
+            return override
+        _, p2p_ms = self._split_compute_and_p2p(batch)
+        if p2p_ms <= 0.0:
+            return 0.0
+        scale = (
+            self.decode_scale_factor if batch.is_decode() else self.prefill_scale_factor
+        )
+        return (p2p_ms * scale) / (pp_size - 1) / 1e3
+
+    def predict_step(self, batches: tuple[ScheduleBatch, ...]) -> float:
+        if len(batches) <= 1:
+            return super().predict_step(batches)
+        if not any(batch.reqs for batch in batches):
+            return 0.0
+        infer_time = self._attn_dp_perf_model.estimate_forward_pass_time_ms(
+            [self._build_rank_input(batch) for batch in batches]
+        )
+        if infer_time is None:
+            raise ValueError(
+                "AISimulate returned no forward-pass latency for this DP step"
+            )
+        is_decode = all(batch.is_decode() for batch in batches if batch.reqs)
+        return self._scaled_seconds(infer_time, is_decode)
+
+    def _scaled_seconds(self, infer_time: float, is_decode: bool) -> float:
         if self._is_oom:
             logger.warning("Out of memory detected during estimation.")
             infer_time = -infer_time
-        if batch.is_decode():
+        if is_decode:
             infer_time *= self.decode_scale_factor
         else:
             infer_time *= self.prefill_scale_factor
 
-        if not batch.is_decode():
+        if not is_decode:
             infer_time = (
                 max(infer_time, self.prefill_min_latency)
                 if infer_time > 0
