@@ -2,12 +2,15 @@
 
 import unittest
 
+from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.perf_bench_kit import at_least, check_perf
 from sglang.test.test_utils import (
     DEFAULT_MOE_MODEL_NAME_FOR_TEST,
+    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    run_bench_offline_throughput,
+    run_bench_one_batch_server,
     run_bench_serving,
 )
 
@@ -36,15 +39,28 @@ class TestMoEThroughput(CustomTestCase):
         )
 
     def test_moe_tp2_bs1(self):
-        output_throughput = run_bench_offline_throughput(
-            DEFAULT_MOE_MODEL_NAME_FOR_TEST,
-            ["--tp", "2", "--cuda-graph-max-bs-decode", "2"],
+        model = DEFAULT_MOE_MODEL_NAME_FOR_TEST
+        results, _ = run_bench_one_batch_server(
+            model,
+            DEFAULT_URL_FOR_TEST,
+            server_args=ServerArgs(model_path=model),
+            bench_args=OneBatchBenchArgs(
+                batch_size=(1,),
+                input_len=(256,),
+                output_len=(256,),
+                base_url=DEFAULT_URL_FOR_TEST,
+            ),
+            other_server_args=["--tp", "2", "--cuda-graph-max-bs-decode", "2"],
         )
 
         check_perf(
             self,
             at_least(
-                "output_throughput", output_throughput, 139, amd=85, unit="token/s"
+                "output_throughput",
+                results[0].last_gen_throughput,
+                139,
+                amd=85,
+                unit="token/s",
             ),
         )
 

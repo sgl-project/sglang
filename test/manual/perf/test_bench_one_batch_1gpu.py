@@ -1,16 +1,21 @@
-import os
+import io
 import re
-import subprocess
 import unittest
 
 import numpy as np
 
+from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
+from sglang.benchmark.one_batch_server import run_benchmark as run_one_batch_benchmark
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
+    DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     is_in_ci,
+    popen_launch_server,
     run_bench_one_batch,
     write_github_step_summary,
 )
@@ -24,45 +29,30 @@ class TestBenchOneBatch1GPU(CustomTestCase):
         self.assertGreater(output_throughput, 50)
 
     def test_bs1_default(self):
-        env = os.environ.copy()
-        env["SGLANG_ENABLE_METRICS_DEVICE_TIMER"] = "1"
-
-        command = [
-            "python3",
-            "-m",
-            "sglang.benchmark.offline_throughput",
-            "--num-prompts",
-            "1",
-            "--dataset-name",
-            "random",
-            "--random-input-len",
-            "256",
-            "--random-output-len",
-            "1024",
-            "--model-path",
-            DEFAULT_MODEL_NAME_FOR_TEST,
-            "--cuda-graph-max-bs-decode",
-            "2",
-        ]
-
-        print(f"command={' '.join(command)}")
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+        model = DEFAULT_MODEL_NAME_FOR_TEST
+        server_stderr = io.StringIO()
+        process = popen_launch_server(
+            model,
+            DEFAULT_URL_FOR_TEST,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            other_args=["--cuda-graph-max-bs-decode", "2"],
+            env={"SGLANG_ENABLE_METRICS_DEVICE_TIMER": "1"},
+            return_stdout_stderr=(io.StringIO(), server_stderr),
         )
-
         try:
-            stdout, stderr = process.communicate()
-            output = stdout.decode(errors="backslashreplace")
-            error = stderr.decode(errors="backslashreplace")
-            print(f"Output: {output}", flush=True)
-            print(f"Error: {error}", flush=True)
-
-            output_throughput = -1
-            for line in output.split("\n"):
-                if "Last generation throughput (tok/s):" in line:
-                    output_throughput = float(line.split(":")[-1])
+            results, _ = run_one_batch_benchmark(
+                ServerArgs(model_path=model),
+                OneBatchBenchArgs(
+                    batch_size=(1,),
+                    input_len=(256,),
+                    output_len=(1024,),
+                    base_url=DEFAULT_URL_FOR_TEST,
+                ),
+            )
         finally:
             kill_process_tree(process.pid)
+        output_throughput = results[0].last_gen_throughput
+        error = server_stderr.getvalue()
 
         if is_in_ci():
             write_github_step_summary(

@@ -1594,44 +1594,6 @@ def run_bench_one_batch(model, other_args, env=None):
     return prefill_latency, decode_throughput, decode_latency
 
 
-def run_bench_offline_throughput(model, other_args):
-    command = [
-        "python3",
-        "-m",
-        "sglang.benchmark.offline_throughput",
-        "--num-prompts",
-        "1",
-        "--dataset-name",
-        "random",
-        "--random-input-len",
-        "256",
-        "--random-output-len",
-        "256",
-        "--model-path",
-        model,
-        *[str(x) for x in other_args],
-    ]
-
-    print(f"command={' '.join(command)}")
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    try:
-        stdout, stderr = process.communicate()
-        output = stdout.decode(errors="backslashreplace")
-        error = stderr.decode(errors="backslashreplace")
-        print(f"Output: {output}", flush=True)
-        print(f"Error: {error}", flush=True)
-
-        output_throughput = -1
-        for line in output.split("\n"):
-            if "Last generation throughput (tok/s):" in line:
-                output_throughput = float(line.split(":")[-1])
-    finally:
-        kill_process_tree(process.pid)
-
-    return output_throughput
-
-
 def run_bench_one_batch_server(
     model,
     base_url,
@@ -1655,7 +1617,7 @@ def run_bench_one_batch_server(
         env=env,
     )
     try:
-        run_benchmark(server_args=server_args, bench_args=bench_args)
+        return run_benchmark(server_args=server_args, bench_args=bench_args)
     finally:
         kill_process_tree(process.pid)
 

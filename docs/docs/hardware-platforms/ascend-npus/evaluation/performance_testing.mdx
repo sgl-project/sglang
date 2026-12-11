@@ -47,7 +47,7 @@ sglang serve --model-path Qwen/Qwen3-Embedding-8B --is-embedding
 
 ### 1.2 Install benchmarking tools
 
-`bench_serving` and `bench_offline_throughput` are built into SGLang and require no extra installation. For Evalscope and AISBench, set up each in its own virtual environment:
+`bench_serving` is built into SGLang and requires no extra installation. For Evalscope and AISBench, set up each in its own virtual environment:
 
 <Tabs>
   <Tab title="Evalscope">
@@ -741,21 +741,23 @@ P99 E2E Latency (ms):                    1445.94
 
 ## 5. Offline Performance Testing
 
-SGLang's `Engine` API runs inference in-process, without an HTTP server, letting you measure maximum throughput. `bench_offline_throughput` is built into SGLang and requires no extra installation or running server.
+To measure the maximum throughput of offline batch processing, submit all prompts to the server at once with `bench_serving`. Make sure the text-generation server is running at `http://127.0.0.1:30000`; see [Start SGLang server](#1-1-start-sglang-server).
 
-<Note>`bench_offline_throughput` currently only supports text-generation (LLM) benchmarks. Multimodal and embedding models are not supported.</Note>
+### 5.1 Using bench_serving
 
-### 5.1 Using bench_offline_throughput
-
-`bench_offline_throughput` uses the `Engine` API internally and measures pure inference throughput without HTTP overhead:
+`--request-rate inf` without `--max-concurrency` sends every request at time 0, so the server's scheduler batches them as an offline job would:
 
 ```shell Command
-python -m sglang.benchmark.offline_throughput \
-  --model-path Qwen/Qwen2.5-7B-Instruct \
+python -m sglang.benchmark.serving \
+  --backend sglang-oai \
+  --base-url http://127.0.0.1:30000 \
+  --model Qwen/Qwen2.5-7B-Instruct \
   --dataset-name random \
   --random-input-len 1024 \
   --random-output-len 512 \
-  --num-prompts 500
+  --random-range-ratio 1 \
+  --num-prompts 500 \
+  --request-rate inf
 ```
 
 <Note>`--dataset-name random` samples token IDs from the ShareGPT dataset; the first run downloads ShareGPT from Hugging Face automatically. Set `export HF_ENDPOINT=https://hf-mirror.com` if network is not available.</Note>

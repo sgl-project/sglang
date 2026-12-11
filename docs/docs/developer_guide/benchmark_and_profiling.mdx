@@ -5,7 +5,7 @@ metatags:
 ---
 ## Benchmark
 
-SGLang provides four benchmark tools that operate at different levels of the stack. The table below summarizes their key differences:
+SGLang provides three benchmark tools that operate at different levels of the stack. The table below summarizes their key differences:
 
 <table>
   <thead>
@@ -30,12 +30,6 @@ SGLang provides four benchmark tools that operate at different levels of the sta
       <td>End-to-end single-batch latency including HTTP and scheduler overhead</td>
     </tr>
     <tr>
-      <td><code>bench_offline_throughput</code></td>
-      <td>No</td>
-      <td>Yes (directly uses <code>Engine</code> in-process)</td>
-      <td>Maximum throughput measurement without HTTP overhead</td>
-    </tr>
-    <tr>
       <td><code>bench_one_batch</code></td>
       <td>No</td>
       <td>No (directly calls <code>ModelRunner</code>)</td>
@@ -52,6 +46,12 @@ Use `bench_serving` by default unless there are specific needs.
   python3 -m sglang.benchmark.serving --backend sglang --max-concurrency 16 --num-prompts 80 --random-input-len 256 --random-output-len 32 --dataset-name random
   ```
 
+  To measure the maximum throughput of offline batch processing, submit all prompts at once with `--request-rate inf` and no `--max-concurrency`; the server's scheduler then handles batching and execution.
+
+  ```bash Command
+  python3 -m sglang.benchmark.serving --backend sglang --num-prompts 10 --request-rate inf
+  ```
+
 **`bench_one_batch_server`** sends a single batch as one HTTP request to a running server. Due to only having a single batch, the server is never in a steady-state and metrics will be biased. Launch a server with `sglang.launch_server` first.
 
   ```bash Command
@@ -61,12 +61,6 @@ Use `bench_serving` by default unless there are specific needs.
   - Pass `--enable-multi-batch` and set `--batch-size` to a multiple of the server's `--max-running-requests` to stabilize throughput measurements. Surplus requests are queued by the scheduler and promoted batch-by-batch, amortizing per-request prefill and first-step transients into steady-state decode. Under this flag, only `overall_throughput` is authoritative; `input_throughput`, `output_throughput`, `last_ttft`, and ITL include cross-batch queueing in their denominators and should be treated as informational.
   - Pass `--disable-ignore-eos` when benchmarking with real prompts, where forcing decode past EOS would shift the output distribution toward gibberish. Requests then early-stop, so the whole-run `output_throughput`/ITL include the decaying-batch tail; the report gains steady-state columns measured only over the window where every request is still decoding (from the last request's first token to the first request's finish). Replay recorded traffic with `--dataset-name sharegpt` or `--dataset-name custom --dataset-path <conversations.jsonl>` (recorded completion lens are ignored; `--output-len` is the shared `max_new_tokens` cap). For OpenAI-format traces with per-request parameters, use `bench_serving`.
   - Pass `--lora-name <name>` to route every prompt through a pre-loaded LoRA adapter. Requires the server to be launched with `--enable-lora --lora-paths <name>=<path>`.
-
-**`bench_offline_throughput`** directly instantiates the `Engine` object in-process (no HTTP server) and submits all requests at once via `engine.generate()`. The engine's scheduler handles batching and execution. This measures maximum achievable throughput without any network overhead.
-
-  ```bash Command
-  python3 -m sglang.benchmark.offline_throughput --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --num-prompts 10
-  ```
 
 **`bench_one_batch`** is the lowest-level tool. It directly instantiates a `ModelRunner` and calls `extend()` / `decode()` on a fixed static batch, bypassing the scheduler entirely. The prefill and decode phases are run separately, making profiling easier but rendering the metrics unrealistic. Because there is no dynamic batching, it may run out of memory for batch sizes that a real server can handle (a real server chunks prefill into smaller batches). This is best suited for profiling individual kernel performance.
 
@@ -156,17 +150,16 @@ python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1
 - Make sure `SGLANG_TORCH_PROFILER_DIR` is set on all worker nodes before starting the servers
 - For more details on setting up PD disaggregation, see [PD Disaggregation Guide](../advanced_features/pd_disaggregation)
 
-### Profile a server with `sglang.benchmark.offline_throughput`
+### Profile one batch with `sglang.benchmark.one_batch`
 ```bash Command
 export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 
 # profile one batch with bench_one_batch.py
 # batch size can be controlled with --batch-size argument
 python3 -m sglang.benchmark.one_batch --model-path meta-llama/Llama-3.1-8B-Instruct --batch-size 32 --input-len 1024 --output-len 10 --profile
-
-# profile multiple batches with bench_offline_throughput.py
-python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-8B-Instruct --dataset-name random --num-prompts 10 --profile --mem-frac=0.8
 ```
+
+To profile multiple batches, run `bench_serving` with `--request-rate inf --profile` against a running server, as shown in the `sglang.benchmark.serving` profiling section above.
 
 ### Profile a server with `sglang.profiler`
 
@@ -403,7 +396,11 @@ RuntimeError: !stack.empty() INTERNAL ASSERT FAILED at "/pytorch/torch/csrc/auto
 This is likely a PyTorch Bug reported in [Bug: vLLM Profiler](https://github.com/vllm-project/vllm/issues/18240) and [Bug: torch.profiler.profile](https://github.com/pytorch/pytorch/issues/101632). As a workaround, you may disable `with_stack` with an environment variable such as follows:
 ```bash Command
 export SGLANG_PROFILE_WITH_STACK=False
-python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-8B-Instruct --dataset-name random --num-prompts 10 --profile --mem-frac=0.8
+export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
+python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
+
+# in another terminal with the same SGLANG_ADMIN_API_KEY, once the server is up
+python -m sglang.benchmark.serving --backend sglang --dataset-name random --num-prompts 10 --request-rate inf --profile
 ```
 
 ### View traces
