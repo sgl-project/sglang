@@ -12,13 +12,8 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
-from sglang.srt.layers.dp_attention import get_dp_tp_group, lm_head_vp_spans_replicas
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from sglang.srt.layers.vocab_parallel_embedding import (
-    VocabParallelEmbedding,
-    lm_head_vp_group,
-)
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -97,6 +92,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     target_model_type,
 )
 from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    DsparkVpShard,
     resolve_verify_shards,
 )
 from sglang.srt.speculative.online_acceptance_estimator import (
@@ -481,61 +477,27 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
-        vp_group = lm_head_vp_group()
-        draft_lm_head = self.draft_model.lm_head
-        uses_vp_lm_head = (
-            vp_group is not None
-            and isinstance(draft_lm_head, VocabParallelEmbedding)
-            and draft_lm_head.tp_group is vp_group
-        )
-        self._lm_head_vp_group = vp_group if uses_vp_lm_head else None
-        self._vp_spans_dp = (
-            self._lm_head_vp_group is not None and lm_head_vp_spans_replicas()
-        )
+        self._vp_shard = DsparkVpShard.for_head(self.draft_model.lm_head)
+        self._vp_spans_dp = self._vp_shard is not None and self._vp_shard.spans_replicas
         if self._vp_spans_dp:
-            if (
-                get_parallel().attn_tp_size != 1
-                or not self._draft_is_moe
-                or not self._decode_graph_allowed
-                or not envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
-                or self._acceptance_estimator is not None
-                or markov_head is None
-                or markov_head.vocab_shard is None
-                or self.enable_dp_spec_prefill_coordination
-                or get_exec().graph.disable_cuda_graph_padding
-            ):
-                raise ValueError(
-                    "--lm-head-vp-size spanning DP replicas with DSpark requires "
-                    "attn_tp_size == 1, an MoE draft model with vocab-sharded markov_head, "
-                    "decode CUDA graphs, SGLANG_DSPARK_FOLDED_PROPOSAL=1, no online "
-                    "acceptance estimator, padded graphs, and no DP spec prefill coordination."
-                )
+            self._vp_shard.check_draft_config(
+                is_moe=self._draft_is_moe,
+                graphs_allowed=self._decode_graph_allowed,
+                estimator=self._acceptance_estimator,
+                markov_head=markov_head,
+                prefill_coordination=self.enable_dp_spec_prefill_coordination,
+            )
         self._sharded_accept = (
-            (is_hip() or self._lm_head_vp_group is not None)
+            (is_hip() or self._vp_shard is not None)
             and not self._greedy_draft
             and self._acceptance_estimator is None
             and markov_head is not None
             and markov_head.vocab_shard is not None
         )
-        if self._sharded_accept and self._lm_head_vp_group is not None:
-            processors = [
-                module
-                for module in self.model_runner.model.modules()
-                if isinstance(module, LogitsProcessor)
-            ]
-            self._sharded_accept = (
-                len(processors) == 1
-                and not self._verify_planner.is_compact_mode
-                and not get_spec().speculative_use_block_verification
-                and not envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
-                and not envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+        if self._sharded_accept and self._vp_shard is not None:
+            self._sharded_accept = self._vp_shard.enable_verify(
+                self.model_runner.model, compact=self._verify_planner.is_compact_mode
             )
-            if self._sharded_accept:
-                processors[0].enable_vp_sharded_verify()
-            elif self._vp_spans_dp:
-                raise ValueError(
-                    "Cross-replica LM-head sampling requires sharded target verify."
-                )
         if self._sharded_accept and self._target_tp_rank == 0:
             logger.info("DSpark sampling accept runs on the vocab shards.")
         if self._acceptance_estimator is not None and self._greedy_draft:
@@ -599,7 +561,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             (self._verify_planner.is_compact_mode or static_epilogue_supported)
             and self._decode_graph_allowed
-            and self._lm_head_vp_group is None
+            and self._vp_shard is None
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
@@ -1249,9 +1211,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         draft_block: DraftBlockResult,
         logits_output,
     ) -> tuple[bool, DraftBlockResult]:
-        vp_group = self._lm_head_vp_group
-        if vp_group is None:
+        if self._vp_shard is None:
             return False, draft_block
+        vp_group = self._vp_shard.group
         shard = logits_output.next_token_logits_vocab_shard
         needs_full = self._vp_verify_needs_full_logits(
             batch=batch, sampling_info=sampling_info, run_compact=run_compact

@@ -14,13 +14,8 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )
-from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
-from sglang.srt.layers.nvlink_vocab_gather import (
-    pack_and_gather_draft_meta,
-)
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
-    lm_head_vp_group,
 )
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
@@ -34,6 +29,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     select_draft_hidden_without_anchor,
     step_logits_width,
 )
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import DsparkVpShard
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -116,25 +112,16 @@ class DsparkDraftSampler:
             )
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
-        vp_group = lm_head_vp_group()
-        lm_head = self.model.lm_head
-        self._vp_group = (
-            vp_group
-            if (
-                vp_group is not None
-                and lm_head_vp_spans_replicas()
-                and isinstance(lm_head, VocabParallelEmbedding)
-                and lm_head.tp_group is vp_group
-                and self.markov_head is not None
-                and self.markov_head.vocab_shard is not None
-                and (self.sharded_accept or self.greedy_draft)
-                and acceptance_estimator is None
-            )
-            else None
-        )
-        self.vp_size: int = (
-            self._vp_group.world_size if self._vp_group is not None else 1
-        )
+        self._vp_shard = DsparkVpShard.for_head(self.model.lm_head)
+        if self._vp_shard is not None and not (
+            self._vp_shard.spans_replicas
+            and self.markov_head is not None
+            and self.markov_head.vocab_shard is not None
+            and (sharded_accept or greedy_draft)
+            and acceptance_estimator is None
+        ):
+            self._vp_shard = None
+        self.vp_size = self._vp_shard.group.world_size if self._vp_shard else 1
         self._noise = noise
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
@@ -263,41 +250,21 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        if self.vp_size > 1:
-            vp_group = self._vp_group
-            vp_rank = vp_group.rank_in_group
-            vp_bs = self.vp_size * bs
-            shard = self.markov_head.vocab_shard
-            vp_anchors, vp_temps = pack_and_gather_draft_meta(
-                shard.gather.gather_stacked,
+        if self._vp_shard is not None:
+            return self._vp_shard.draft_markov(
+                self.model,
+                model_hidden,
                 anchor,
-                self.params.step_temperatures,
                 bs,
-            )
-            vp_base_logits, confidence_features = self.model.compute_vp_base_logits(
-                model_hidden, vp_group
-            )
-            vp_base_logits = vp_base_logits.view(vp_bs, self.gamma, -1)
-            vp_tokens, _ = draft_markov_block(
-                markov_head=self.markov_head,
-                base_logits=vp_base_logits,
-                anchor_tokens=vp_anchors,
-                draft_hidden=None,
-                step_temperatures=vp_temps,
+                gamma=self.gamma,
+                step_temperatures=self.params.step_temperatures,
                 noise=self._noise,
                 tp_sync=self._tp_sync,
-                logits_out=(
-                    None
-                    if self.greedy_draft
-                    else self._step_logits(vp_base_logits)[:vp_bs]
-                ),
+                step_logits=self._step_logits,
+                out=self.out,
                 greedy_draft=self.greedy_draft,
                 sharded_accept=self.sharded_accept,
             )
-            start = vp_rank * bs
-            draft_tokens = vp_tokens[start : start + bs]
-            self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
-            return draft_tokens, confidence_features
         # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
         # LM-head gather stays within attention TP via the layout resolved once
         # in target scope. Standalone callers leave base_logits_layout as None.
@@ -332,9 +299,9 @@ class DsparkDraftSampler:
             step_temperatures=self.params.step_temperatures[:bs],
             noise=self._noise,
             tp_sync=self._tp_sync,
-            logits_out=None
-            if self.greedy_draft
-            else self._step_logits(base_logits)[:bs],
+            logits_out=(
+                None if self.greedy_draft else self._step_logits(base_logits)[:bs]
+            ),
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
         )
