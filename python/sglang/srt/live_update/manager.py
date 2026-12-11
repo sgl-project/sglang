@@ -210,6 +210,7 @@ class _RankTx:
         self.swap_reports: list[SwapReport] = []
         self.kernel_undos: list[tuple[KernelAdapter, list[KernelBuild]]] = []
         self.unloaded_edited_modules: list[str] = []
+        self.reenter_event_loop: bool = False
 
 
 class RankUpdater:
@@ -417,6 +418,7 @@ class RankUpdater:
             raise ValueError("RankStep.SWAP_AND_FLUSH requires a Plan")
         ctx = self._require_tx(tx_id, "quiesced")
         ctx.state = "swapping"
+        ctx.reenter_event_loop = bool(plan.reenter_event_loop)
 
         if plan.level == Level.MODEL_FORWARD:
             ctx.baseline_sig = self._teardown_fn(
@@ -425,6 +427,7 @@ class RankUpdater:
                 release_graphs=True,
             )
         else:
+            _stages_mod.clear_sglang_lru_caches()
             if plan.invalidate_graph_archive:
                 self._scheduler.invalidate_cuda_graph_archive()
             ctx.baseline_sig = self._scheduler.capture_model_signature()
@@ -492,10 +495,13 @@ class RankUpdater:
     def _step_finalize(self, tx_id: str) -> RankStepReply:
         if self._tx is None and self._last_finalized_tx == tx_id:
             return self._reply(tx_id, RankStep.FINALIZE)
-        self._require_tx(tx_id, "rebuilt")
+        ctx = self._require_tx(tx_id, "rebuilt")
+        need_reentry = bool(getattr(ctx, "reenter_event_loop", False))
         self._tx = None
         self._last_finalized_tx = tx_id
         self._scheduler.set_live_update_gate(False)
+        if need_reentry and hasattr(self._scheduler, "request_event_loop_reentry"):
+            self._scheduler.request_event_loop_reentry()
         return self._reply(tx_id, RankStep.FINALIZE)
 
     def _step_undo(self, tx_id: str) -> RankStepReply:
@@ -545,12 +551,14 @@ class LiveUpdateManager:
         kernels: Sequence[KernelAdapter] = (),
         plan_fn: Callable[..., Plan] = _plan_mod.plan,
         backend_certified: bool = False,
+        allow_live_runtime: bool = False,
     ):
         self._source_tree = source_tree
         self._supervisor = supervisor
         self._kernels = tuple(kernels)
         self._plan_fn = plan_fn
         self._backend_certified = backend_certified
+        self._allow_live_runtime = allow_live_runtime
 
         self._lock = threading.Lock()
         self._state = EngineState.SERVING
@@ -647,6 +655,7 @@ class LiveUpdateManager:
         tx_id: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,
         deadline_s: float = 120.0,
+        force_reload_weights: bool = False,
     ) -> LiveUpdateReply:
         """Unified dispatcher invoked by the HTTP / TokenizerManager control route."""
         if phase == Phase.STATUS:
@@ -680,6 +689,7 @@ class LiveUpdateManager:
                 target_digest=target_digest,
                 files=files,
                 deadline_s=deadline_s,
+                force_reload_weights=force_reload_weights,
             )
         return self._fail_unlocked(f"Unknown phase: {phase}")
 
@@ -838,16 +848,16 @@ class LiveUpdateManager:
             cand_f = staged.forward_digest()
             w_changed = cand_w != self._last_good_w
             f_changed = cand_f != self._last_good_f
-            expected_proc = [(role, pid) for role, _, pid, _ in roster]
             computed_plan = self._plan_fn(
                 changes=changes,
                 records=records,
+                source_tree=staged,
                 kernels=self._kernels,
-                expected_processes=expected_proc,
+                expected_processes=list(roster),
                 weight_changed=w_changed,
                 forward_changed=f_changed,
                 backend_certified=self._backend_certified,
-                allow_live_runtime=False,
+                allow_live_runtime=self._allow_live_runtime,
             )
             return (
                 staged,
@@ -1548,7 +1558,6 @@ class LiveUpdateManager:
         if q_err is not None:
             return q_err
 
-        bundle.staged_tree.discard_staged()
         if from_pending:
             self._pending = None
 
@@ -1584,18 +1593,21 @@ class LiveUpdateManager:
                 )
             )
 
-        b_err = self._run_four_step_barriers(
-            expected_ranks=expected_ranks,
-            tx_id=prep.tx_id,
-            old_files=bundle.old_files,
-            files=bundle.files,
-            plan=prep.plan,
-            kernel_builds=prep.kernel_builds,
-            write_tree_fn=_write_tree,
-            finalize_state_fn=_finalize_commit,
-            timings=timings,
-            budget=budget,
-        )
+        try:
+            b_err = self._run_four_step_barriers(
+                expected_ranks=expected_ranks,
+                tx_id=prep.tx_id,
+                old_files=bundle.old_files,
+                files=bundle.files,
+                plan=prep.plan,
+                kernel_builds=prep.kernel_builds,
+                write_tree_fn=_write_tree,
+                finalize_state_fn=_finalize_commit,
+                timings=timings,
+                budget=budget,
+            )
+        finally:
+            bundle.staged_tree.discard_staged()
         if b_err is not None:
             return b_err
 
@@ -1793,6 +1805,7 @@ class LiveUpdateManager:
         target_digest: str = "",
         files: Optional[Mapping[str, Optional[str]]] = None,
         deadline_s: float = 120.0,
+        force_reload_weights: bool = False,
     ) -> LiveUpdateReply:
         """Warm-restart the worker group onto ``files``, ``target_digest``, or last-good recovery."""
         try:
@@ -1814,6 +1827,7 @@ class LiveUpdateManager:
                 target_digest=target_digest,
                 files=files,
                 budget=budget,
+                force_reload_weights=force_reload_weights,
             )
         except Exception as exc:
             self._publish_state(
@@ -1868,6 +1882,7 @@ class LiveUpdateManager:
         target_digest: str,
         files: Optional[Mapping[str, Optional[str]]],
         budget: _Deadline,
+        force_reload_weights: bool = False,
     ) -> LiveUpdateReply:
         active = self._source_tree.digest()
         if target_digest:
@@ -1906,7 +1921,12 @@ class LiveUpdateManager:
                 "plan requires full restart; restart the server externally", plan=p
             )
 
-        reload_w = p.level == Level.WEIGHT or p.reload_weights or self._weights_tainted
+        reload_w = (
+            force_reload_weights
+            or p.level == Level.WEIGHT
+            or p.reload_weights
+            or self._weights_tainted
+        )
         if reload_w:
             self._weights_tainted = True
         inv_arch = p.invalidate_graph_archive or reload_w

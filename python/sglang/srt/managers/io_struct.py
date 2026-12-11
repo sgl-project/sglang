@@ -2649,6 +2649,7 @@ class LiveUpdateReqInput(BaseReq, kw_only=True):
     # Relative path under the sglang package -> UTF-8 file text, or None to delete.
     files: Optional[Dict[str, Optional[str]]] = None
     deadline_s: float = 120.0
+    force_reload_weights: bool = False
 
 
 class LiveUpdateReqOutput(BaseReq, kw_only=True):

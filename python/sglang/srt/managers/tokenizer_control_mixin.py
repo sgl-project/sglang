@@ -1073,6 +1073,7 @@ class TokenizerControlMixin:
             tx_id=obj.tx_id,
             files=obj.files,
             deadline_s=obj.deadline_s,
+            force_reload_weights=obj.force_reload_weights,
         )
         return format_live_update_reply(reply)
 
