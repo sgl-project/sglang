@@ -159,3 +159,28 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("long_prefill_sampled_decode")
+async def long_prefill_sampled_decode(
+    disaggregation_mode: str, tokenizer_manager: TokenizerManager
+):
+    """One ~180k-token prefill from scratch (the QSA union prefill's CP kernel) and a 16-token
+    top_k-20 sampled decode at every batch size up to max_running_requests (at most 16): the paths
+    that otherwise JIT-compile or capture on the first served requests. The same requests as the
+    GB300 TEP server warmup in http_server, for launchers that run only --warmups."""
+    sampling = {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "max_new_tokens": 16, "ignore_eos": True}
+    ctx = tokenizer_manager.model_config.context_len
+    long_len = min(180001, ctx - 64)
+    batches = [[[1000 + (i * 7919) % 30000 for i in range(long_len)]]]
+    max_bs = min(tokenizer_manager.server_args.max_running_requests or 4, 16)
+    for bs in range(1, max_bs + 1):
+        batches.append([[2000 + 131 * b + i for i in range(64)] for b in range(bs)])
+    for ids in batches:
+        req = GenerateReqInput(input_ids=ids, sampling_params=[dict(sampling) for _ in ids])
+        if disaggregation_mode != "null":
+            req.bootstrap_room = [0] * len(ids)
+            req.bootstrap_host = [FAKE_BOOTSTRAP_HOST] * len(ids)
+        async for _ in tokenizer_manager.generate_request(req, None):
+            pass
+    logger.info(f"Warmup long_prefill_sampled_decode: prefill {long_len} tokens, sampled decode bs 1-{max_bs}")

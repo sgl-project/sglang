@@ -2539,7 +2539,12 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
-            if model_info["is_generation"] and _sampled_decode_warmup_applies():
+            if (
+                model_info["is_generation"]
+                and _sampled_decode_warmup_applies()
+                # --warmups long_prefill_sampled_decode already ran the same requests
+                and "long_prefill_sampled_decode" not in (get_serving().warmups or "").split(",")
+            ):
                 _run_sampled_decode_warmup(url, headers, ssl_verify, warmup_timeout)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
