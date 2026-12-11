@@ -204,6 +204,7 @@ NIGHTLY_SUITES = {
         "nightly-acc-test-8-npu-a3",
         "nightly-acc-test-16-npu-a3",
         "nightly-acc-test-4-npu-a5",
+        "nightly-acc-test-8-npu-a5",
         "nightly-perf-test-2-npu-a3",
         "nightly-perf-test-4-npu-a3",
         "nightly-perf-test-16-npu-a3",
