@@ -564,9 +564,12 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
         dt_bias_flat.dtype,
         indices_flat.dtype,
     )
-    tile_v = _select_tile_v(
-        N, HV, V, h0_source.dtype, sm_major=_get_sm_major(h0_source.device)
+    sm_major = (
+        None
+        if h0_source.dtype in (torch.bfloat16, torch.float16)
+        else _get_sm_major(h0_source.device)
     )
+    tile_v = _select_tile_v(N, HV, V, h0_source.dtype, sm_major=sm_major)
     compiled_kernel = _get_compiled_kernel(
         N, H, HV, K, V, h0_source, tensor_dtypes, tile_v
     )
