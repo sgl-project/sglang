@@ -473,10 +473,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 post_warmup_hook()
 
         runner = self._decode_runner
-        if runner is not None and getattr(runner.attn_backend, "ring_triton", False):
+        attn_backend = getattr(runner, "attn_backend", None)
+        if getattr(attn_backend, "ring_triton", False):
             # The warmups just ran the ring path eagerly; drop what it cached
             # so capture records fresh tensors instead of reusing eager ones.
-            runner.attn_backend.reset_decode_graph_cache()
+            attn_backend.reset_decode_graph_cache()
 
         graph = torch.npu.NPUGraph()
 
