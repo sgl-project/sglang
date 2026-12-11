@@ -2757,6 +2757,10 @@ class Envs:
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
+    # Muse Spark Triton MoE expert tiles: "" keeps the original MI355X table.
+    # "gfx950" / "gfx942" explicitly select a built-in table; anything else is
+    # the path of a JSON table of row-bucketed configs (benchmark/kernels/muse_spark_moe writes one).
+    SGLANG_ROCM_MUSE_MOE_CONFIG = EnvStr("")
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================
