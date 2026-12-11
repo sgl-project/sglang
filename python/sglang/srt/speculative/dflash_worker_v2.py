@@ -799,6 +799,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        if hasattr(self.draft_model, "configure_embed_dtype"):
+            emb = _resolve_dflash_embedding_module(self.draft_model, target_model)
+            with draft_model_scope():
+                self.draft_model.configure_embed_dtype(unwrap_lora_layer(emb))
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
