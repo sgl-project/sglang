@@ -169,6 +169,20 @@ def _copy_jit_dict_in_place(
             "do_bench",
         ) and isinstance(v, types.FunctionType):
             setattr(dst_obj, k, _rebind_fn(v))
+        elif k in ("fn", "base_fn") and isinstance(v, types.FunctionType):
+            target_mod_name = mod_dict.get("__name__")
+            if v.__module__ == target_mod_name and v.__globals__ is not mod_dict:
+                rf = types.FunctionType(
+                    v.__code__,
+                    mod_dict,
+                    v.__name__,
+                    v.__defaults__,
+                    v.__closure__,
+                )
+                rf.__qualname__ = v.__qualname__
+                rf.__kwdefaults__ = v.__kwdefaults__
+                rf.__annotations__ = dict(getattr(v, "__annotations__", {}) or {})
+                setattr(dst_obj, k, rf)
         elif k == "configs" and isinstance(v, list):
             for cfg in v:
                 ph = getattr(cfg, "pre_hook", None)
@@ -375,6 +389,17 @@ class TritonKernelAdapter(KernelAdapter):
                     for oc, nc in zip(old_chain, new_chain):
                         saved_chains.append((oc, dict(oc.__dict__)))
                         _copy_jit_dict_in_place(oc, nc, mod_obj.__dict__)
+                    # Re-link wrapper chain (`Autotuner -> Heuristics -> JITFunction`) so
+                    # outer wrappers stay bound to the live inner objects (preserving
+                    # `pre_run_hooks`, `_triton_jit_function_registry`, and live identity).
+                    inner_fn = getattr(old_chain[-1], "fn", None)
+                    for idx in range(len(old_chain) - 1):
+                        old_chain[idx].fn = old_chain[idx + 1]
+                        if (
+                            hasattr(old_chain[idx], "base_fn")
+                            and isinstance(inner_fn, types.FunctionType)
+                        ):
+                            old_chain[idx].base_fn = inner_fn
                     _clear_triton_runtime_caches(old_val)
                     if _triton_jit_function_registry is not None:
                         inner = old_chain[-1]
