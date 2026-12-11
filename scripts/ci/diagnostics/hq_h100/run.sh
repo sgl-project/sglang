@@ -170,27 +170,10 @@ private_run() {
     setup B > "$root/state/setup-B.log" 2>&1
     phase=B
     arm B B B
-    phase=plan
-    selector=$("$base" -I -B "$compare" plan "$root")
-    [[ $selector =~ ^[[:alnum:]_.-]+$ ]] || die 'invalid replay selector'
-    phase=B-replay
-    arm B-replay B BB
-    phase=gates
-    gates
-}
-
-gates() {
-    tensor_rc=0; media_rc=0
-    "$base" -I -B "$compare" gate-bb "$root" || tensor_rc=$?
-    "$root/state/venv-B/bin/python" -B "$HQ_ENDPOINTS_PY" "$root" || media_rc=$?
-    (( tensor_rc == 0 && media_rc == 0 )) || die "BB trace gate=$tensor_rc; A/B/BB endpoint oracle=$media_rc"
-    eligible=$("$base" -I -B -c 'import json,sys; e=json.load(open(sys.argv[1]))["crossover_eligible"]; assert type(e) is bool; print(int(e))' "$root/report/plan.json")
-    if [[ $eligible == 1 ]]; then
-        phase=A-from-B
-        arm A-from-B A AB
-        phase=cross
-        "$base" -I -B "$compare" cross "$root"
-    fi
+    phase=endpoints
+    "$root/state/venv-B/bin/python" -I -B "$HQ_ENDPOINTS_PY" "$root"
+    phase=first-dit
+    "$root/state/venv-B/bin/python" -I -B "$HQ_PROBE_PATH/first_dit.py" "$root"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

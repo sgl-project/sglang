@@ -187,7 +187,14 @@ def denoise(stack, t, s, stage, b):
                     model_kwargs[f] if "mask" not in f else model_kwargs.get(f),
                     optional="mask" in f,
                 )
-        result = orig(ctx, step, model_kwargs)
+        if s == "s1" and step_i == 0 and calls == 0:
+            from first_dit import capture
+
+            peer = t.out.parent / "A" / "dit" if t.out.name == "B" else None
+            with capture(step.current_model, t.out / "dit", peer):
+                result = orig(ctx, step, model_kwargs)
+        else:
+            result = orig(ctx, step, model_kwargs)
         if step_i == 0:
             for label, x in zip(("video", "audio"), result[:2], strict=True):
                 t.tensor(prefix + ".pred." + label, x)

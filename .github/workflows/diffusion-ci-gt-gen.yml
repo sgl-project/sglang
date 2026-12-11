@@ -44,10 +44,10 @@ jobs:
               "$GITHUB_API_URL/repos/sgl-project/sglang/actions/artifacts/$id/zip" -o "$HQ_DIAG_ROOT/$id.zip"
           done
           /opt/sglang-ci-py3.12/bin/python -I -B scripts/ci/diagnostics/hq_h100/endpoints.py "$HQ_DIAG_ROOT" --extract
-      - name: Capture both native stacks and replay on the same GPU
+      - name: Observe the first stage-1 forward on both native stacks
         timeout-minutes: 98
         run: bash scripts/ci/diagnostics/hq_h100/run.sh
-      - name: Check original endpoints and replay independently
+      - name: Verify both historical MP4s and their decoded streams independently
         if: ${{ !cancelled() && env.HQ_DIAG_ROOT != '' }}
         run: |
           /opt/sglang-ci-py3.12/bin/python -I -B scripts/ci/diagnostics/hq_h100/endpoints.py "$HQ_DIAG_ROOT"
@@ -60,17 +60,10 @@ jobs:
             ${{ env.HQ_DIAG_ROOT }}/report/driver-failure.json
             ${{ env.HQ_DIAG_ROOT }}/report/capture-A.json
             ${{ env.HQ_DIAG_ROOT }}/report/capture-B.json
-            ${{ env.HQ_DIAG_ROOT }}/report/capture-B-replay.json
-            ${{ env.HQ_DIAG_ROOT }}/report/capture-A-from-B.json
             ${{ env.HQ_DIAG_ROOT }}/report/driver-A.json
             ${{ env.HQ_DIAG_ROOT }}/report/driver-B.json
-            ${{ env.HQ_DIAG_ROOT }}/report/driver-B-replay.json
-            ${{ env.HQ_DIAG_ROOT }}/report/driver-A-from-B.json
             ${{ env.HQ_DIAG_ROOT }}/report/endpoints.json
-            ${{ env.HQ_DIAG_ROOT }}/report/plan.json
-            ${{ env.HQ_DIAG_ROOT }}/report/gate-bb.json
-            ${{ env.HQ_DIAG_ROOT }}/report/cross.json
-            ${{ env.HQ_DIAG_ROOT }}/report/cross-media.json
+            ${{ env.HQ_DIAG_ROOT }}/report/first-dit.json
           if-no-files-found: warn
           retention-days: 5
       - name: Delete this run's scratch, never shared weights or environments

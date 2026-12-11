@@ -90,7 +90,7 @@ def main():
         extract(root)
         return
     result = {}
-    for arm in ("A", "B", "B-replay"):
+    for arm in ("A", "B"):
         ref = root / f"oracle-{arm[0]}.mp4"
         actual = root / "endpoints" / f"{arm}.mp4"
         expected = fingerprint(ref)
@@ -99,7 +99,8 @@ def main():
             "reference": expected,
             "actual": found,
             "match": bool(found)
-            and all(found[s] == expected[s] for s in ("rgb", "pcm")),
+            and found == expected
+            and found["container"] == REFERENCES[arm][2],
         }
     output = root / "report" / "endpoints.json"
     output.write_text(json.dumps(result, indent=2) + "\n")
