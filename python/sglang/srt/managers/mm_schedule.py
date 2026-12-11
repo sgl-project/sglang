@@ -18,6 +18,7 @@ from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
@@ -943,23 +944,6 @@ def _video_chunk_by_frame_group(
     return slices
 
 
-def _reconstruct_deferred_videos(
-    request: _FrameGroupRequest, device: torch.device
-) -> None:
-    """Copy every deferred feature of the request, acking its transport lease,
-    at the first chunk that touches any of its videos, as the whole-video path
-    does."""
-    if get_parallel().tp_size != 1:
-        return
-    for item in request.items:
-        if _is_deferred(item):
-            item.reconstruct(
-                device.index
-                if device.index is not None
-                else torch.cuda.current_device()
-            )
-
-
 def _encode_frame_group_request(
     data_embedding_func: DataEmbeddingFunc,
     request: _FrameGroupRequest,
@@ -967,9 +951,23 @@ def _encode_frame_group_request(
 ) -> List[torch.Tensor]:
     """The request's chunk slices in item order: a split video by frame group,
     its other videos per item through the cache."""
-    _reconstruct_deferred_videos(request, device)
     chunk_len = request.chunk_end - request.chunk_start
-    whole = [item for item, split in zip(request.items, request.split) if not split]
+    single_gpu = get_parallel().tp_size == 1
+    whole = []
+    for item, split in zip(request.items, request.split):
+        # Release all deferred leases on the first chunk, even for cached videos.
+        if (
+            single_gpu
+            and isinstance(item.feature, CudaIpcTensorTransportProxy)
+            and _is_deferred(item)
+        ):
+            item.reconstruct(
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+        if not split:
+            whole.append(item)
     whole_slices = iter(
         _get_chunked_embedding_by_item(
             data_embedding_func, whole, request.chunk_start, chunk_len, device

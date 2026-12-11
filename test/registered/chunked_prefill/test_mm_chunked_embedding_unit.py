@@ -995,10 +995,11 @@ def copies(monkeypatch):
     log = {"chunk": None, "copies": []}
 
     def reconstruct(item, target_device, ipc_consumer_count=1):
-        if isinstance(item.feature, _DeferredFeature):
-            log["copies"].append((item.hash, log["chunk"]))
-            item.feature = item.feature.tensor
+        assert isinstance(item.feature, _DeferredFeature)
+        log["copies"].append((item.hash, log["chunk"]))
+        item.feature = item.feature.tensor
 
+    monkeypatch.setattr(mm_schedule, "CudaIpcTensorTransportProxy", _DeferredFeature)
     monkeypatch.setattr(MultimodalDataItem, "reconstruct", reconstruct)
     # The copy targets the current GPU, which a CPU-only run does not have.
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
