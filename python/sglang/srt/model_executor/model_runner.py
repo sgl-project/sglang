@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Union
@@ -1985,6 +1987,95 @@ class ModelRunner:
             return
         self.init_decode_cuda_graph()
 
+    def reload_monokernel(
+        self,
+        buckets: Optional[list[int]] = None,
+        recapture_graphs: bool = True,
+        workers: Optional[int] = None,
+    ) -> dict:
+        """Hot-reload AMD monokernel Python modules, recompile updated kernels,
+        and cleanly tear down + recapture decode/target-verify CUDA graphs
+        without reloading model weights."""
+        if getattr(self, "device", "cpu") != "cpu":
+            current_platform.synchronize()
+
+        try:
+            from sgl_amd_mono.kimi_k31.wide import hot_reload_monokernel
+
+            res = hot_reload_monokernel(self, buckets=buckets, workers=workers)
+        except Exception as exc:
+            logger.exception("Monokernel hot-reload failed")
+            res = {
+                "success": False,
+                "message": f"{type(exc).__name__}: {exc}",
+                "compile_s": 0.0,
+                "reloaded_modules": [],
+            }
+
+        # Synchronize reload status across TP ranks before graph recapture so
+        # no rank enters a collective capture after a peer failed.
+        try:
+            tp_group = get_parallel().tp_group
+            if (
+                torch.distributed.is_initialized()
+                and tp_group is not None
+                and tp_group.world_size > 1
+            ):
+                statuses = [None] * tp_group.world_size
+                torch.distributed.all_gather_object(
+                    statuses,
+                    (bool(res.get("success", False)), str(res.get("message", ""))),
+                    group=tp_group.cpu_group,
+                )
+                failed = [
+                    f"rank {r}: {msg}"
+                    for r, (ok, msg) in enumerate(statuses)
+                    if not ok
+                ]
+                if failed:
+                    res["success"] = False
+                    res["message"] = " | ".join(failed)
+        except Exception:
+            # Single-process / unit-test contexts without published runtime parallel config.
+            pass
+
+        recapture_s = 0.0
+        if recapture_graphs and res.get("success", False):
+            owns_decode_graph = (
+                getattr(self, "decode_cuda_graph_runner", None) is not None
+                and self.decode_cuda_graph_runner
+                is not getattr(self, "eager_runner", None)
+            )
+            if owns_decode_graph:
+                t_cap = time.perf_counter()
+                try:
+                    release_decode_cuda_graph(
+                        decode_runner=self.decode_cuda_graph_runner,
+                        eager_runner=self.eager_runner,
+                    )
+                    self.decode_cuda_graph_runner = None
+                    gc.collect()
+                    if getattr(self, "device", "cpu") != "cpu":
+                        current_platform.empty_cache()
+                    self.init_decode_cuda_graph()
+                    recapture_s = time.perf_counter() - t_cap
+                except Exception as exc:
+                    logger.exception("CUDA graph recapture after monokernel reload failed")
+                    recapture_s = time.perf_counter() - t_cap
+                    res["success"] = False
+                    res["message"] = (
+                        f"Monokernel reloaded, but CUDA graph recapture failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+
+        return {
+            "success": bool(res.get("success", False)),
+            "message": str(res.get("message", "")),
+            "compile_s": float(res.get("compile_s", 0.0)),
+            "recapture_s": float(recapture_s),
+            "reloaded_modules": list(res.get("reloaded_modules", ())),
+        }
+
     def ensure_decode_cuda_graphs(self, capture_bs: Optional[list[int]] = None):
         """Idempotently capture decode CUDA graphs after startup.
 
@@ -2446,14 +2537,34 @@ class ModelRunner:
 
     def _maybe_release_rocm_fragmented_cache(self) -> None:
         """Coordinate HIP caching-allocator cleanup across all TP ranks when
-        any rank accumulates >= 6 GiB of cached-free segments.
+        VRAM headroom is low or cached-free fragmentation exceeds the high
+        watermark.
+
+        Gating avoids draining the GPU (`torch.cuda.synchronize`) and churning
+        `hipFree`/`hipMalloc` + reusable prefill slabs on every steady-state
+        prefill chunk when driver-level free VRAM is already healthy.
+
+        Env knobs (in GiB):
+          - ``SGLANG_ROCM_EMPTY_CACHE_FREE_VRAM_GB`` (default ``6.0``):
+            trigger cleanup when any TP rank's free VRAM drops below this and
+            any rank holds ``>= SGLANG_ROCM_EMPTY_CACHE_MIN_CACHED_GB`` cached
+            free segments (or unconditionally at emergency ``< 0.5x`` free VRAM).
+          - ``SGLANG_ROCM_EMPTY_CACHE_MIN_CACHED_GB`` (default ``5.0``):
+            minimum cross-rank max cached-free segments under low-VRAM trigger.
+          - ``SGLANG_ROCM_EMPTY_CACHE_HIGH_WATERMARK_GB`` (default ``12.0``):
+            unconditionally reclaim cached-free fragmentation above this even
+            when free VRAM is healthy, preventing unbounded fragmentation.
 
         Unsynchronized empty_cache() triggers hipFree() while peers still run
         in-flight collectives or launch the next step's collectives (e.g.,
-        DFlash project_target_hidden), deadlocking ROCm event waits. Fence both
-        sides with torch.cuda.synchronize() + CPU Gloo barriers.
+        DFlash project_target_hidden), deadlocking ROCm event waits. All TP
+        ranks reduce `[cached_free, -free_vram]` via one CPU Gloo all-reduce so
+        every rank makes the exact same release decision, and fence both sides
+        of `empty_cache()` with `torch.cuda.synchronize()` + CPU Gloo barriers.
         """
         device = torch.cuda.current_device()
+        free_vram, _ = torch.cuda.mem_get_info(device)
+        free_vram = int(free_vram)
         cached_free = int(
             torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
         )
@@ -2464,11 +2575,40 @@ class ModelRunner:
             else None
         )
         max_cached_free = cached_free
+        min_free_vram = free_vram
         if cpu_group is not None:
-            t = torch.tensor([cached_free], dtype=torch.int64)
+            t = torch.tensor([cached_free, -free_vram], dtype=torch.int64)
             dist.all_reduce(t, op=dist.ReduceOp.MAX, group=cpu_group)
-            max_cached_free = int(t.item())
-        if max_cached_free < 2 * (1024**3):
+            max_cached_free = int(t[0].item())
+            min_free_vram = int(-t[1].item())
+
+        gib = 1024**3
+        low_vram_bytes = int(
+            float(os.environ.get("SGLANG_ROCM_EMPTY_CACHE_FREE_VRAM_GB", "6.0")) * gib
+        )
+        min_cached_bytes = int(
+            float(os.environ.get("SGLANG_ROCM_EMPTY_CACHE_MIN_CACHED_GB", "5.0")) * gib
+        )
+        high_watermark_bytes = int(
+            float(
+                os.environ.get("SGLANG_ROCM_EMPTY_CACHE_HIGH_WATERMARK_GB", "12.0")
+            )
+            * gib
+        )
+        emergency_vram_bytes = low_vram_bytes // 2
+
+        need_release = (
+            (high_watermark_bytes > 0 and max_cached_free >= high_watermark_bytes)
+            or (
+                low_vram_bytes > 0
+                and min_free_vram < low_vram_bytes
+                and (
+                    max_cached_free >= min_cached_bytes
+                    or min_free_vram < emergency_vram_bytes
+                )
+            )
+        )
+        if not need_release:
             return
         torch.cuda.synchronize(device)
         if cpu_group is not None:

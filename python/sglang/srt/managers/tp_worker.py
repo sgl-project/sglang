@@ -41,6 +41,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
+    ReloadMonokernelReqInput,
     SendWeightsToRemoteInstanceReqInput,
     UnloadLoRAAdapterReqInput,
 )
@@ -283,6 +284,13 @@ class BaseTpWorker(ABC):
             recv_req.added_tokens_config,
         )
         return result
+
+    def reload_monokernel(self, recv_req: ReloadMonokernelReqInput) -> dict:
+        return self.model_runner.reload_monokernel(
+            buckets=recv_req.buckets,
+            recapture_graphs=recv_req.recapture_graphs,
+            workers=recv_req.workers,
+        )
 
     def forward_batch_embedding(self, batch: ScheduleBatch):
         forward_batch = ForwardBatch.init_new(

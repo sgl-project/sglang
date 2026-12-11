@@ -74,6 +74,8 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ReleaseUocrDocReqInput,
+    ReloadMonokernelReqInput,
+    ReloadMonokernelReqOutput,
     RemoveExternalCorpusReqInput,
     RemoveExternalCorpusReqOutput,
     ResumeMemoryOccupationReqInput,
@@ -146,6 +148,7 @@ _COMMUNICATOR_SPECS = [
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
     ("flush_cache", FlushCacheReqOutput),
+    ("reload_monokernel", ReloadMonokernelReqOutput),
     ("checkpoint", CheckpointReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
@@ -387,6 +390,29 @@ class TokenizerControlMixin:
         if result.success and self.mm_processor is not None:
             self.mm_processor.clear_preprocess_cache()
         return result
+
+    async def reload_monokernel(
+        self: TokenizerManager,
+        obj: ReloadMonokernelReqInput,
+        request: Optional[fastapi.Request] = None,
+    ) -> ReloadMonokernelReqOutput:
+        """Hot-reload AMD monokernel Python modules, recompile kernels, and
+        optionally recapture decode CUDA graphs while draining active requests."""
+        results = await self._weight_update_session_replies(
+            self.reload_monokernel_communicator, obj
+        )
+        all_success = all(r.success for r in results)
+        messages = list(dict.fromkeys(r.message for r in results if r.message))
+        compile_s = max((float(r.compile_s) for r in results), default=0.0)
+        recapture_s = max((float(r.recapture_s) for r in results), default=0.0)
+        reloaded_modules = list(results[0].reloaded_modules) if results else []
+        return ReloadMonokernelReqOutput(
+            success=all_success,
+            message=" | ".join(messages),
+            compile_s=compile_s,
+            recapture_s=recapture_s,
+            reloaded_modules=reloaded_modules,
+        )
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""

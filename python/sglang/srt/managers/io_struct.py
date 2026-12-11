@@ -2298,6 +2298,23 @@ class UpdateCacheLinkerReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class ReloadMonokernelReqInput(BaseReq, kw_only=True):
+    # Optional list of bucket row counts M to recompile; None reloads all active buckets.
+    buckets: Optional[List[int]] = None
+    # Whether to tear down and recapture decode/target-verify CUDA graphs after reload.
+    recapture_graphs: bool = True
+    # Optional CPU worker count for parallel FlyDSL compilation; None uses default.
+    workers: Optional[int] = None
+
+
+class ReloadMonokernelReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
+    compile_s: float = 0.0
+    recapture_s: float = 0.0
+    reloaded_modules: List[str] = msgspec.field(default_factory=list)
+
+
 class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
     Note that the PauseGenerationRequests is only supported in SGLang Server.

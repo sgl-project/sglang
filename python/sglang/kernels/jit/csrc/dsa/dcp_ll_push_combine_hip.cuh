@@ -252,8 +252,91 @@ SGL_DEVICE void note_failure(const Params<kWorld>& p, uint32_t flags) {
   }
 }
 
-// Wave 1: the N partials of this rank's own heads, combined by LSE weight in rank order.
-// `tail` is the lane of the row's last line, which holds every source's LSE.
+// Repack 19 lanes x 14 bytes (18 full 14-byte lines + 4 tail bytes = 256 bytes =
+// 16 x uint4) into 16 lanes x 16 bytes via wave-level shuffles (0 LDS, 0 barrier)
+// and emit one 16-byte coalesced uint4 store per lane (line < 16).
+// Every lane of the row [row_base, row_base + kRowLines) must be active.
+SGL_DEVICE void store_row_coalesced(
+    uint8_t* __restrict__ out, int row, int line, int row_base, const uint32_t (&o)[4]) {
+  static_assert(kRowBytes == 256 && kLineBytes == 14 && kFullLines == 18, "repack layout");
+  // Output uint4 q (bytes [16*q, 16*q+16)) spans exactly two adjacent input lines
+  // l_lo = q + q/7 and l_lo + 1, starting at bf16 offset r = q % 7 (byte offset 2*r).
+  const int q = line < 16 ? line : 0;
+  const int q_div7 = q >= 14 ? 2 : (q >= 7 ? 1 : 0);
+  const int r = q - q_div7 * 7;
+  const int s0 = row_base + q + q_div7;
+  const int s1 = s0 + 1;
+
+  const uint32_t a0 = __shfl(o[0], s0, kWave);
+  const uint32_t a1 = __shfl(o[1], s0, kWave);
+  const uint32_t a2 = __shfl(o[2], s0, kWave);
+  const uint32_t a3 = __shfl(o[3], s0, kWave);
+  const uint32_t b0 = __shfl(o[0], s1, kWave);
+  const uint32_t b1 = __shfl(o[1], s1, kWave);
+  const uint32_t b2 = __shfl(o[2], s1, kWave);
+  const uint32_t b3 = __shfl(o[3], s1, kWave);
+
+  if (line < 16) {
+    const uint32_t d0 = a0;
+    const uint32_t d1 = a1;
+    const uint32_t d2 = a2;
+    const uint32_t d3 = (a3 & 0xffffu) | (b0 << 16);
+    const uint32_t d4 = (b0 >> 16) | (b1 << 16);
+    const uint32_t d5 = (b1 >> 16) | (b2 << 16);
+    const uint32_t d6 = (b2 >> 16) | (b3 << 16);
+
+    uint32_t u0, u1, u2, u3;
+    switch (r) {
+      case 0:
+        u0 = d0;
+        u1 = d1;
+        u2 = d2;
+        u3 = d3;
+        break;
+      case 1:
+        u0 = (a0 >> 16) | (a1 << 16);
+        u1 = (a1 >> 16) | (a2 << 16);
+        u2 = (a2 >> 16) | (a3 << 16);
+        u3 = b0;
+        break;
+      case 2:
+        u0 = d1;
+        u1 = d2;
+        u2 = d3;
+        u3 = d4;
+        break;
+      case 3:
+        u0 = (a1 >> 16) | (a2 << 16);
+        u1 = (a2 >> 16) | (a3 << 16);
+        u2 = b0;
+        u3 = b1;
+        break;
+      case 4:
+        u0 = d2;
+        u1 = d3;
+        u2 = d4;
+        u3 = d5;
+        break;
+      case 5:
+        u0 = (a2 >> 16) | (a3 << 16);
+        u1 = b0;
+        u2 = b1;
+        u3 = b2;
+        break;
+      default:  // r == 6
+        u0 = d3;
+        u1 = d4;
+        u2 = d5;
+        u3 = d6;
+        break;
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * kRowBytes + line * 16) =
+        make_uint4(u0, u1, u2, u3);
+  }
+}
+
+// Wave 1 (and wave 3 in 4-wave mode): the N partials of this rank's own heads, combined by LSE
+// weight in rank order. `tail` is the lane of the row's last line, which holds every source's LSE.
 // With kGated = true, applies the K3 MLA output gate in registers with the exact double
 // bf16 rounding of kimi_k3/mla_output_gate.cuh: bf16(bf16(acc) * bf16(sigmoid(gate))).
 template <int kWorld, bool kStop, bool kGated>
@@ -384,28 +467,28 @@ SGL_DEVICE void combine_row(const Params<kWorld>& p, uint32_t flag, int row, int
     o[2] = bf16_bits(acc[4]) | (bf16_bits(acc[5]) << 16);
     o[3] = bf16_bits(acc[6]);
   }
-  // 14 bytes at a 2-byte aligned offset: the neighbours' bytes are not this lane's to write
-  uint8_t* const dst = p.out + static_cast<int64_t>(row) * kRowBytes + line * kLineBytes;
-  __builtin_memcpy(dst, &o[0], 4);
-  if (line < kFullLines) {
-    __builtin_memcpy(dst + 4, &o[1], 8);
-    __builtin_memcpy(dst + 12, &o[3], 2);
-  }
+  store_row_coalesced(p.out, row, line, tail - kFullLines, o);
 }
 
-template <int kWorld, bool kStop, bool kGated>
-__global__ __launch_bounds__(kThreads, 1) void push_combine_kernel(const Params<kWorld> p, int total_blocks) {
-  const int lane = threadIdx.x % kWave;
+template <int kWorld, bool kStop, bool kGated, int kWavePairs = 1>
+__global__ __launch_bounds__(kWavePairs * kThreads, 4) void push_combine_kernel(
+    const Params<kWorld> p, int total_blocks) {
+  static_assert(kWavePairs >= 1, "at least one push+combine wave pair");
+  constexpr int kRowsPerBlock = kWavePairs * kBlockRows;
+  const int wave = static_cast<int>(threadIdx.x) / kWave;
+  const int pair = wave >> 1;
+  const bool is_push = (wave & 1) == 0;
+  const int lane = static_cast<int>(threadIdx.x) % kWave;
   const int group = lane / kRowLines;
   const int line = lane - group * kRowLines;
   for (int blk = static_cast<int>(blockIdx.x); blk < total_blocks; blk += static_cast<int>(gridDim.x)) {
-    const int row = blk * kBlockRows + group;
+    const int row = blk * kRowsPerBlock + pair * kBlockRows + group;
     const bool live = group < kBlockRows && row < p.num_rows;
     const uint32_t flag = live ? next_flag(p.epochs, row) : 0u;
-    // both waves hold the flags before the combining wave moves the epochs on
+    // every wave holds its flags before any combining wave moves the epochs on
     lds_barrier();
     if (live) {
-      if (threadIdx.x < kWave) {
+      if (is_push) {
         push_row(p, flag, row, line);
       } else {
         combine_row<kWorld, kStop, kGated>(p, flag, row, line, group * kRowLines + kFullLines);
@@ -464,6 +547,7 @@ struct DcpLLPushCombineKernel {
     p.gate_stride_b = gate_stride_b;
     p.gate_stride_h = gate_stride_h;
     p.out = static_cast<uint8_t*>(out.data_ptr());
+    RuntimeCheck((reinterpret_cast<uintptr_t>(p.out) & 15) == 0, "DCP LL push-combine requires 16-byte aligned out");
     for (int i = 0; i < kWorld; ++i) {
       p.scratch[i] =
           reinterpret_cast<uint4*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
@@ -477,11 +561,36 @@ struct DcpLLPushCombineKernel {
     p.heads_per_rank = static_cast<int32_t>(hpr);
     p.rank = communicator->rank_;
     p.lse_base_e = lse_base_e;
-    const int total_blocks = static_cast<int>((num_rows + kBlockRows - 1) / kBlockRows);
+    constexpr int kRows1 = kBlockRows;
+    constexpr int kRows2 = 2 * kBlockRows;
     const int ncu = host::runtime::get_sm_count(device.unwrap().device_id);
-    const int max_blocks = ncu > 0 ? ncu * 4 : total_blocks;
-    const int grid_blocks = total_blocks < max_blocks ? total_blocks : max_blocks;
-    LaunchKernel(grid_blocks, kThreads, device.unwrap())(push_combine_kernel<kWorld, kStop, kGated>, p, total_blocks);
+    static const int occ_1 = []() {
+      int occ = 0;
+      const auto st = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+          &occ, push_combine_kernel<kWorld, kStop, kGated, 1>, kThreads, 0);
+      return (st == hipSuccess && occ > 0) ? (occ < 4 ? occ : 4) : 4;
+    }();
+    const int total_blocks_1 = static_cast<int>((num_rows + kRows1 - 1) / kRows1);
+    const int max_blocks_1 = ncu > 0 ? ncu * occ_1 : total_blocks_1;
+    if (total_blocks_1 <= max_blocks_1) {
+      LaunchKernel(total_blocks_1, kThreads, device.unwrap())(
+          push_combine_kernel<kWorld, kStop, kGated, 1>, p, total_blocks_1);
+    } else {
+      // Larger batches (e.g. M=384 -> 4608 rows, M=512 -> 6144 rows on 256 CUs):
+      // dispatch 4-wave (256-thread, 6-row) workgroups so up to 16 waves/CU
+      // (1024 blocks * 6 rows = 6144 rows) run in a single xGMI round-trip.
+      static const int occ_2 = []() {
+        int occ = 0;
+        const auto st = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, push_combine_kernel<kWorld, kStop, kGated, 2>, 2 * kThreads, 0);
+        return (st == hipSuccess && occ > 0) ? (occ < 4 ? occ : 4) : 4;
+      }();
+      const int total_blocks_2 = static_cast<int>((num_rows + kRows2 - 1) / kRows2);
+      const int max_blocks_2 = ncu > 0 ? ncu * occ_2 : total_blocks_2;
+      const int grid_blocks_2 = total_blocks_2 < max_blocks_2 ? total_blocks_2 : max_blocks_2;
+      LaunchKernel(grid_blocks_2, 2 * kThreads, device.unwrap())(
+          push_combine_kernel<kWorld, kStop, kGated, 2>, p, total_blocks_2);
+    }
   }
 
   // `comm` is the dedicated aiter CustomAllreduce* whose meta buffer tail holds the scratch of

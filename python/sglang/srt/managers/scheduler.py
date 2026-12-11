@@ -213,6 +213,8 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ReleaseUocrDocReqInput,
+    ReloadMonokernelReqInput,
+    ReloadMonokernelReqOutput,
     RemoveExternalCorpusReqInput,
     RemoveExternalCorpusReqOutput,
     ResumeMemoryOccupationReqInput,
@@ -2212,6 +2214,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (ReloadMonokernelReqInput, self.reload_monokernel),
                 (CheckpointReqInput, self.checkpoint_manager.handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (UpdateCacheLinkerReqInput, self.update_cache_linker_wrapped),
@@ -7193,6 +7196,21 @@ class Scheduler(
             )
             success = False
         return success
+
+    def reload_monokernel(
+        self, recv_req: ReloadMonokernelReqInput
+    ) -> ReloadMonokernelReqOutput:
+        """Wait for any launched forward to settle, then hot-reload monokernels
+        on the target TP worker and optionally recapture decode CUDA graphs."""
+        self.wait_for_launched_forward()
+        res = self.tp_worker.reload_monokernel(recv_req)
+        return ReloadMonokernelReqOutput(
+            success=bool(res.get("success", False)),
+            message=str(res.get("message", "")),
+            compile_s=float(res.get("compile_s", 0.0)),
+            recapture_s=float(res.get("recapture_s", 0.0)),
+            reloaded_modules=list(res.get("reloaded_modules", ())),
+        )
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
         return self.internal_state.get_internal_state(recv_req)

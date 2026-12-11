@@ -1112,6 +1112,36 @@ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
     )
 
 
+@app.post("/reload_monokernel")
+async def reload_monokernel(request: Request):
+    """Hot-reload AMD monokernel Python modules, recompile updated kernels in
+    parallel on CPU, and optionally recapture decode/target-verify CUDA graphs."""
+    from sglang.srt.managers.io_struct import ReloadMonokernelReqInput
+
+    raw = await request.body()
+    try:
+        payload = orjson.loads(raw) if raw and raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise TypeError("Request body must be a JSON object.")
+        obj = ReloadMonokernelReqInput(**payload)
+    except (TypeError, ValueError) as e:
+        return ORJSONResponse(
+            {"success": False, "message": str(e)},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    res = await _global_state.tokenizer_manager.reload_monokernel(obj, request)
+    return ORJSONResponse(
+        {
+            "success": res.success,
+            "message": res.message,
+            "compile_s": res.compile_s,
+            "recapture_s": res.recapture_s,
+            "reloaded_modules": res.reloaded_modules,
+        },
+        status_code=200 if res.success else HTTPStatus.BAD_REQUEST,
+    )
+
+
 @app.post("/add_external_corpus")
 async def add_external_corpus(request: Request):
     """Add an external corpus for ngram speculative decoding."""

@@ -4,6 +4,7 @@ logits matrix (csrc/dsa/prefill_filter_topk_fp4_hip.cuh).
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -126,6 +127,16 @@ def _splits_fp4(blocks: int, keys: int) -> int:
     return max(1, min(want, _FP4_MAX_SPLITS, keys // (_FP4_MIN_SPLIT_TILES * _TILE)))
 
 
+def _default_rpw_fp4() -> int:
+    raw = os.environ.get("SGLANG_ROCM_FILTER_TOPK_FP4_RPW", "4").strip()
+    val = int(raw) if raw else 4
+    if val not in (1, 2, 4):
+        raise ValueError(
+            f"SGLANG_ROCM_FILTER_TOPK_FP4_RPW must be 1, 2, or 4, got {raw!r}"
+        )
+    return val
+
+
 def prefill_filter_topk_fp4(
     q_fp4,
     weights: torch.Tensor,
@@ -137,12 +148,14 @@ def prefill_filter_topk_fp4(
     out: torch.Tensor,
     offsets: Optional[torch.Tensor] = None,
     *,
-    rows_per_wave: int = 2,
+    rows_per_wave: Optional[int] = None,
     splits: Optional[int] = None,
     sigmas: float = SIGMAS,
 ) -> None:
     """MXFP4 version of ``prefill_filter_topk`` scoring ``Fp4IndexQuery`` directly
     against gathered 68-byte ``kv_rows`` [n_kv, 68] uint8."""
+    if rows_per_wave is None:
+        rows_per_wave = _default_rpw_fp4()
     qp = q_fp4.payload.contiguous()
     qs = q_fp4.scale.contiguous()
     w = weights

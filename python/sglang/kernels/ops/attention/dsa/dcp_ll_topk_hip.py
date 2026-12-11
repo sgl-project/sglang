@@ -5,8 +5,9 @@ ordered keys per rank via tagged 16-byte LL lines in the meta buffer tail of a
 dedicated ``aiter.CustomAllreduce``, checks the exact certificate, and falls
 back in-kernel to an exact 4-round 256-bin radix histogram exchange on skewed
 rows. Replaces ``dcp_local_candidates_hip`` + ``allgather_vec`` +
-``dcp_global_slots_localized_hip`` with 1 launch (<=131k ctx at world=8) or
-2 launches (>131k ctx) and 4.6x less xGMI traffic at 2 resident CTAs/CU.
+``dcp_global_slots_localized_hip`` with 1 launch (<=262k ctx at world=8) or
+2 launches (>262k ctx / wide static graph buffers) and 4.6x less xGMI traffic
+at 2-3 resident CTAs/CU.
 """
 
 from __future__ import annotations
@@ -23,8 +24,10 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 TOPK = 2048
-_LOCAL_PER_THREAD = 24
-_LOCAL_MIN_CHUNKS = 3
+_SINGLE_PER_THREAD = 32
+_SINGLE_MAX_LOCAL = _SINGLE_PER_THREAD * 512 * 2  # 32,768 local (262k global @ world=8)
+_LOCAL_PER_THREAD = 20
+_LOCAL_MIN_CHUNKS = 2
 _FLAG_LINES = 16
 _CLOCK_HZ = 100_000_000
 WORLD_SIZES = (2, 4, 8)
@@ -77,10 +80,10 @@ def create_dcp_ll_topk_comm(
 
 
 @cache_once
-def _module(world_size: int, per: int, stop: bool) -> Module:
+def _module(world_size: int, single_per: int, chunk_per: int, stop: bool) -> Module:
     from aiter.jit.core import AITER_CSRC_DIR
 
-    args = make_cpp_args(world_size, per, stop)
+    args = make_cpp_args(world_size, single_per, chunk_per, stop)
     return load_jit(
         "dcp_ll_topk_hip",
         *args,
@@ -95,10 +98,10 @@ def _module(world_size: int, per: int, stop: bool) -> Module:
 
 
 def _max_chunks(width: int, world_size: int) -> int:
-    chunks = triton.cdiv(width, _LOCAL_PER_THREAD * 512)
-    if chunks < _LOCAL_MIN_CHUNKS:
+    if width <= _SINGLE_MAX_LOCAL:
         return 1
-    return min(chunks, 8 * 512 // _CAND_K[world_size])
+    chunks = triton.cdiv(width, _LOCAL_PER_THREAD * 512)
+    return min(max(chunks, _LOCAL_MIN_CHUNKS), 8 * 512 // _CAND_K[world_size])
 
 
 def dcp_ll_topk_localized_hip(
@@ -121,7 +124,7 @@ def dcp_ll_topk_localized_hip(
         return local_out
     ll = local_lens.to(torch.int32)
     gl = global_lens.to(torch.int32)
-    mod = _module(comm.world_size, _LOCAL_PER_THREAD, comm.stop)
+    mod = _module(comm.world_size, _SINGLE_PER_THREAD, _LOCAL_PER_THREAD, comm.stop)
     max_chunks = _max_chunks(logits.shape[1], comm.world_size)
     if max_chunks > 1:
         cand_k = _CAND_K[comm.world_size]

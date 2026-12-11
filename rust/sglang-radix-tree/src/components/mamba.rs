@@ -3,7 +3,7 @@
 //! Mamba data is per-leaf single-slot state; sizes count slots, not tokens.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 use tch::Tensor;
 
@@ -163,6 +163,138 @@ impl MambaComponent {
         tree_core.device_lru_list(MAMBA).in_list(Some(node_id))
             && tree_core.arena.has_device_value(node_id, MAMBA)
             && tree_core.arena.node(node_id).device_lock_ref(MAMBA) == 0
+    }
+
+    /// Recompute the prefill to rebuild a state from the nearest shallower
+    /// resident Mamba state (device, or device+host when `include_host` is
+    /// true), or from token 0 without one, without mutating `node.cost_gain`.
+    fn cost_compute_priority_<K: ChildKeyType>(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        (d, e): (f64, f64),
+        include_host: bool,
+    ) -> f64 {
+        let mut depth = 0usize;
+        let mut gap = None;
+        let mut x = node_id;
+        while let Some(parent) = tree_core.arena.node(x).try_parent() {
+            depth += tree_core.arena.node(x).key.atom_len();
+            if gap.is_none()
+                && (tree_core.arena.has_device_value(parent, MAMBA)
+                    || (include_host && tree_core.arena.has_host_value(parent, MAMBA)))
+            {
+                gap = Some(depth);
+            }
+            x = parent;
+        }
+        let fallback = gap.map_or(0, |gap| depth - gap);
+        let span = (depth - fallback) as f64;
+        let quadratic = (depth * depth - fallback * fallback) as f64;
+        let gain = d * span + e * quadratic / 2e5;
+        let node = tree_core.arena.node(node_id);
+        let stamp = if node.cost_stamp.is_nan() {
+            tree_core.mamba_cost_watermark
+        } else {
+            node.cost_stamp
+        };
+        stamp + gain
+    }
+
+    fn cost_is_host_candidate_<K: ChildKeyType>(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+    ) -> bool {
+        tree_core.host_lru_list(MAMBA).in_list(Some(node_id))
+            && tree_core.arena.has_host_value(node_id, MAMBA)
+            && tree_core.arena.node(node_id).host_lock_ref(MAMBA) == 0
+    }
+
+    /// Evict host Mamba states in ascending `state_cost` priority order:
+    /// lowest `(stamp + rebuild_gain)` first, breaking exact ties by host LRU
+    /// order (oldest first). Uses a local heap so host eviction never disturbs
+    /// an active device-eviction walk's `mamba_cost_heap`.
+    fn drive_host_eviction_state_cost_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        cost: (f64, f64),
+        num_tokens: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        let ct = MAMBA;
+        if tracker[&ct] >= num_tokens {
+            return;
+        }
+        let seed_watermark = tree_core.mamba_cost_watermark;
+        let mut heap: BinaryHeap<Reverse<(CostPriority, usize, NodeIdx_)>> = BinaryHeap::new();
+        let mut lru_rank = 0usize;
+        let mut cursor = tree_core
+            .host_lru_list(MAMBA)
+            .get_lru_no_lock(&tree_core.arena);
+        while let Some(x) = cursor {
+            assert!(
+                tree_core.arena.has_host_value(x, MAMBA),
+                "Mamba host LRU member {x} has no host value"
+            );
+            // Freeze any unstamped host node at the seed watermark so later
+            // watermark advances inside this loop cannot artificially raise
+            // its stamp above already-stamped peers.
+            if tree_core.arena.node(x).cost_stamp.is_nan() {
+                tree_core.arena.node_mut(x).cost_stamp = seed_watermark;
+            }
+            let priority = self.cost_compute_priority_(tree_core, x, cost, /* include_host = */ true);
+            heap.push(Reverse((CostPriority(priority), lru_rank, x)));
+            lru_rank += 1;
+            cursor = tree_core
+                .host_lru_list(MAMBA)
+                .get_prev_no_lock(x, &tree_core.arena);
+        }
+
+        while tracker[&ct] < num_tokens {
+            let Some(Reverse((CostPriority(priority), rank, cur))) = heap.pop() else {
+                break;
+            };
+            if !self.cost_is_host_candidate_(tree_core, cur) {
+                continue;
+            }
+            let current =
+                self.cost_compute_priority_(tree_core, cur, cost, /* include_host = */ true);
+            if current > priority {
+                heap.push(Reverse((CostPriority(current), rank, cur)));
+                continue;
+            }
+            tree_core.mamba_cost_watermark = tree_core.mamba_cost_watermark.max(current);
+            // The host LRU filters Mamba's own locks. A Full load-back pin may
+            // cover an ancestor whose Mamba state is not being transferred.
+            if tree_core.evictable_host_leaves.contains(cur) {
+                // Host leaf: atomic eviction (all components host + delete)
+                tree_core.evict_host_leaf_(cur, tracker, device_frees, host_frees, cache_actions);
+            } else {
+                // Internal: tombstone Mamba + cascade
+                tree_core.evict_component_and_detach_lru_(
+                    cur,
+                    ct,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    EvictLayer::Host,
+                    Some(tracker),
+                );
+                tree_core.cascade_evict_(
+                    cur,
+                    ct,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    EvictLayer::Host,
+                );
+            }
+        }
     }
 
     fn cost_pop_<K: ChildKeyType>(
@@ -325,6 +457,7 @@ impl MambaComponent {
         }
         let tick = tree_core.arena.get_and_bump_access_counter();
         tree_core.arena.node_mut(node_id).last_access_counter = tick;
+        self.cost_mark_used_(tree_core, node_id);
         result.mamba_exist = false;
         self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
     }
@@ -362,6 +495,8 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             LRURefreshPhase::MatchEnd => {
                 if tree_core.arena.has_device_value(node_id, MAMBA) {
                     tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
+                    self.cost_mark_used_(tree_core, node_id);
+                } else if tree_core.arena.has_host_value(node_id, MAMBA) {
                     self.cost_mark_used_(tree_core, node_id);
                 }
             }
@@ -768,11 +903,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             );
             node.dec_host_lock_ref(MAMBA);
             if node.host_lock_ref(MAMBA) == 0 {
-                if !node.has_device_value(MAMBA) && node.has_host_value(MAMBA) {
+                let reinsert_host = !node.has_device_value(MAMBA) && node.has_host_value(MAMBA);
+                if reinsert_host {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(node_id)) {
                         host_lru.insert_mru(node_id);
                     }
+                    self.cost_mark_used_(tree_core, node_id);
                 }
                 tree_core.update_evictable_leaf_sets_(node_id);
             }
@@ -1006,6 +1143,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     if !host_lru.in_list(Some(target)) {
                         host_lru.insert_mru(target);
                     }
+                    self.cost_mark_used_(tree_core, target);
                 }
                 if let Some(insert_result) = insert_result {
                     insert_result.mamba_exist = false;
@@ -1043,6 +1181,25 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
         // Reverse LRU -> MRU so hottest GPU-resident states are reclaimed first.
         candidates.reverse();
+        if let Some(cost) = self.state_cost {
+            // Under state_cost, highest-priority GPU states are least likely to
+            // demote soon, so reclaim their duplicate host copies first.
+            let mut scored: Vec<(CostPriority, usize, NodeIdx_)> = candidates
+                .into_iter()
+                .enumerate()
+                .map(|(mru_rank, node_id)| {
+                    let p = self.cost_compute_priority_(
+                        tree_core,
+                        node_id,
+                        cost,
+                        /* include_host = */ false,
+                    );
+                    (CostPriority(p), mru_rank, node_id)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            candidates = scored.into_iter().map(|(_, _, id)| id).collect();
+        }
         for spare_imminent_demotes in [true, false] {
             if tracker[&MAMBA] >= num_tokens {
                 break;
@@ -1087,6 +1244,18 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
+        if let Some(cost) = self.state_cost {
+            self.drive_host_eviction_state_cost_(
+                tree_core,
+                cost,
+                num_tokens,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+            return;
+        }
         let ct = MAMBA;
         let mut x = tree_core
             .host_lru_list(MAMBA)

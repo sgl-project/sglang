@@ -23,6 +23,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     accept_sampling,
 )
+from sglang.kernels.ops.speculative.reject_sampling import can_use_sparse_q_verify
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
@@ -905,14 +906,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         # budget.
         self._runtime = bind_dflash_runtime(self, target_model)
         # Side stream only where KV frees wait on it (overlap scheduler, no unified
-        # memory or HiCache), and beside a bound runtime only if it joins the aux.
+        # memory, and either no HiCache or the draft KV ring isolates draft writes
+        # from HiCache/target KV), and beside a bound runtime only if it joins the aux.
         self._aux_overlap = (
             self._use_aux_graph
             and (self._runtime is None or "join_aux" in self._runtime.bindings)
             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
             and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
-            and not get_memory().enable_hierarchical_cache
+            and (
+                not get_memory().enable_hierarchical_cache
+                or self.draft_kv_ring is not None
+                or bool(get_spec().speculative_dflash_draft_kv_ring)
+            )
         )
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._aux_done: Optional[torch.cuda.Event] = None
@@ -1131,6 +1137,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
+        if get_memory().enable_hierarchical_cache and self.draft_kv_ring is None:
+            self._aux_overlap = False
         if self.corrector is not None:
             self.corrector_context = CorrectorContext(
                 self.corrector,
@@ -1314,6 +1322,26 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 for rows in rows_list:
                     self.corrector.project_context(x_corr[:rows])
+
+    def _aux_projects_on_main_stream(self) -> bool:
+        """Whether ``project_target_hidden`` runs on the main stream before the aux graph
+        so TP collectives stay in program order on the main stream."""
+        if self.draft_model.fc_tp_columns is not None:
+            return True
+        if not getattr(self, "_aux_overlap", False):
+            return False
+        if getattr(self.draft_model, "_fc_tp_shard_range", None) is not None:
+            return True
+        with draft_tp_context(self.draft_parallel_layout):
+            parallel = get_parallel()
+            return bool(
+                getattr(self.draft_model, "shards_context_fc", False)
+                and is_gfx95_supported()
+                and parallel.tp_size > 1
+                and not parallel.attn_dp_enabled
+                and not getattr(self.draft_model, "quantizable", False)
+                and self.draft_model.fc.out_features % parallel.tp_size == 0
+            )
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2218,10 +2246,37 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_input,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        """Accept proposals using sparse selector/corrector q (zero dense draft_probs when supported)."""
         bs, block = candidates.shape
         gamma = block - 1
+        if (
+            not _is_npu
+            and candidates.is_cuda
+            and can_use_sparse_q_verify(
+                num_slots=block, q_ids=candidate_ids, q_vals=q_rows
+            )
+        ):
+            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
+                candidates=candidates,
+                target_logits=next_token_logits,
+                draft_probs=None,
+                sparse_draft_ids=candidate_ids,
+                sparse_draft_probs=q_rows,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=gamma,
+                verify_num_draft_tokens=block,
+                cutoff_verify_lens=cutoff_verify_lens,
+                block_verification=self._block_verification,
+            )
+            return (
+                num_correct_drafts.to(torch.int32),
+                bonus_tokens.to(torch.int64),
+                cap_trim_lens,
+            )
+
         vocab = int(next_token_logits.shape[-1])
+        # Dense fallback for platforms/shapes without the sparse-q kernel.
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
         buffer = self._draft_probs_buf
         if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
@@ -2777,10 +2832,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         running = int(target_runner.max_running_requests)
         buckets = [bs for bs in decode_bs if bs < running]
         buckets.append(next((bs for bs in decode_bs if bs >= running), decode_bs[-1]))
-        projected = self.draft_model.fc_tp_columns is not None or (
-            getattr(self, "_aux_overlap", False)
-            and getattr(self.draft_model, "_fc_tp_shard_range", None) is not None
-        )
+        projected = self._aux_projects_on_main_stream()
         width = self.draft_model.target_hidden_width
         hidden_dtype = target_runner.dtype
         if projected:
@@ -2850,12 +2902,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 corrector_locs=corrector_locs,
             )
             return
-        # A TP-split fc all-reduces, so project on the main stream in program order;
+        # Ensure any previous overlapped aux replay has finished before mutating shared static buffers.
+        self._join_aux()
+        # A TP-split fc all-reduces/all-gathers, so project on the main stream in program order;
         # the aux graph may replay on a side stream beside other collectives.
-        projected = self.draft_model.fc_tp_columns is not None or (
-            getattr(self, "_aux_overlap", False)
-            and getattr(self.draft_model, "_fc_tp_shard_range", None) is not None
-        )
+        projected = self._aux_projects_on_main_stream()
         if projected:
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)

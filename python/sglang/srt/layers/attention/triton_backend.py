@@ -1160,6 +1160,19 @@ class TritonAttnBackend(AttentionBackend):
         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
         self.mla_dcp_window_verify.draft_kv_ring = ring
 
+    def glue_draft_metadata(self) -> str:
+        """Allow the draft runner's metadata glue graph when ROCm DCP window verify
+        handles draft attention (its out-of-graph replay prep is host-free)."""
+        for bad, why in (
+            (not self.is_draft_runner, "not a draft runner"),
+            (self.mla_dcp_window_verify is None, "no DCP window verify reader"),
+            (self.dllm_attention is not None, "dLLM attention"),
+            (bool(self.window_write_sub_pools), "sliding-window KV sub-pools"),
+        ):
+            if bad:
+                return why
+        return ""
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for triton attention backend."""
 

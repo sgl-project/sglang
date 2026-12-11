@@ -12,6 +12,7 @@ in ``sglang.kernels.kda_kernels.kda_prefill_gfx950``.
 from __future__ import annotations
 
 from functools import lru_cache
+import weakref
 
 import torch
 
@@ -102,12 +103,13 @@ def extend(
         if capturing:
             return t.reshape(-1).float().contiguous()
         key = (t.data_ptr(), t.numel(), t._version, t.device)
-        cached = _PARAM_F32_CACHE.get(key)
-        if cached is None:
-            if len(_PARAM_F32_CACHE) > 512:
-                _PARAM_F32_CACHE.clear()
-            cached = t.reshape(-1).float().contiguous()
-            _PARAM_F32_CACHE[key] = cached
+        entry = _PARAM_F32_CACHE.get(key)
+        if entry is not None and entry[0]() is t:
+            return entry[1]
+        if len(_PARAM_F32_CACHE) > 512:
+            _PARAM_F32_CACHE.clear()
+        cached = t.reshape(-1).float().contiguous()
+        _PARAM_F32_CACHE[key] = (weakref.ref(t), cached)
         return cached
 
     def _as_i32_contig(slot: str, t: torch.Tensor) -> torch.Tensor:
@@ -141,6 +143,18 @@ def extend(
             return t
         return t.contiguous()
 
+    onorm_gate = kwargs.get("onorm_gate")
+    onorm_weight = kwargs.get("onorm_weight")
+    onorm_eps = kwargs.get("onorm_eps", 1e-5)
+    onorm_consumed_out = kwargs.get("onorm_consumed_out")
+    use_onorm = (
+        onorm_gate is not None
+        and onorm_weight is not None
+        and onorm_gate.dtype == torch.bfloat16
+        and onorm_gate.shape == q.shape
+        and onorm_weight.numel() == 128
+    )
+
     output = get_kernel("attention.kda_prefill_gfx950", KernelBackend.KDA)(
         _as_strided_4d(q),
         _as_strided_4d(k),
@@ -161,8 +175,85 @@ def extend(
             else track_chunk_idx.to(torch.int64).contiguous()
         ),
         path_seqs=1 if padded else 0,
+        onorm_gate=_as_strided_4d(onorm_gate) if use_onorm else None,
+        onorm_weight=_as_f32_1d(onorm_weight) if use_onorm else None,
+        onorm_eps=float(onorm_eps) if use_onorm else 1e-5,
     )
+    if use_onorm and onorm_consumed_out is not None:
+        onorm_consumed_out[0] = True
     return (output, None) if return_intermediate_states else output
+
+
+def causal_conv1d_prefill(
+    mixed_qkv: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    query_start_loc: torch.Tensor,
+) -> torch.Tensor | None:
+    """Fast gfx950 causal conv1d prefill on ``[T, D]`` bf16, or None if not covered."""
+    if not (
+        available()
+        and mixed_qkv.ndim == 2
+        and mixed_qkv.dtype == torch.bfloat16
+        and mixed_qkv.stride(1) == 1
+        and (mixed_qkv.shape[1] & 7) == 0
+        and (mixed_qkv.shape[0] <= 1 or (mixed_qkv.stride(0) & 7) == 0)
+        and (mixed_qkv.data_ptr() & 15) == 0
+        and weight.ndim == 2
+        and weight.shape == (mixed_qkv.shape[1], 4)
+        and weight.dtype == torch.float32
+        and weight.is_contiguous()
+        and (bias is None or (bias.numel() == mixed_qkv.shape[1] and bias.dtype == torch.float32))
+        and conv_states is not None
+        and conv_states.ndim == 3
+        and conv_states.dtype == torch.bfloat16
+        and conv_states.shape[1:] == (mixed_qkv.shape[1], 3)
+        and conv_states.stride(1) == 1
+        and (conv_states.stride(0) & 7) == 0
+        and (conv_states.stride(2) & 7) == 0
+        and (conv_states.data_ptr() & 15) == 0
+    ):
+        return None
+
+    capturing = torch.cuda.is_current_stream_capturing()
+
+    def _as_i32_contig(slot: str, t: torch.Tensor) -> torch.Tensor:
+        if t.dtype == torch.int32 and t.is_contiguous():
+            return t
+        if capturing:
+            return t.to(torch.int32).contiguous()
+        key = (slot, t.device)
+        sig = (t.data_ptr(), t.shape, t._version)
+        prev = _IDX_I32_CACHE.get(key)
+        if prev is not None and prev[0] == sig:
+            return prev[1]
+        out = t.to(torch.int32).contiguous()
+        _IDX_I32_CACHE[key] = (sig, out)
+        return out
+
+    if has_initial_state is not None and not (
+        has_initial_state.dtype == torch.bool and has_initial_state.is_contiguous()
+    ):
+        has_initial_state = has_initial_state.to(torch.bool).contiguous()
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+
+    from sglang.kernels.kda_kernels.kda_prefill_gfx950 import (
+        kda_causal_conv1d_prefill_gfx950,
+    )
+
+    return kda_causal_conv1d_prefill_gfx950(
+        mixed_qkv,
+        weight,
+        bias,
+        conv_states,
+        _as_i32_contig("cache_indices", cache_indices),
+        has_initial_state,
+        _as_i32_contig("query_start_loc", query_start_loc),
+    )
 
 
 def preload() -> None:

@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from typing import NamedTuple, Optional
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     _fp4_e2m1_code_rne,
     quantize_fp4_indexer_row,
@@ -122,6 +124,24 @@ def _q_fp4_head_gate_kernel(
     )
 
 
+@cache_once
+def _fp4_q_gate_hip_module():
+    return load_jit(
+        "fp4_q_gate_gfx950",
+        cuda_files=["dsa/fp4_q_gate_gfx950.cuh"],
+        cuda_wrappers=[("fp4_q_head_gate", "Fp4QGateGfx950Kernel::run")],
+        extra_cuda_cflags=["-O3", "-ffp-contract=off"],
+    )
+
+
+def _use_fp4_q_gate_hip() -> bool:
+    if os.environ.get("SGLANG_ROCM_FP4_Q_GATE_HIP", "1") == "0":
+        return False
+    from sglang.srt.utils import is_gfx95_supported
+
+    return is_gfx95_supported()
+
+
 def indexer_q_fp4_head_gate(
     query: torch.Tensor,
     gate: torch.Tensor,
@@ -150,20 +170,37 @@ def indexer_q_fp4_head_gate(
     scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8, device=query.device)
     weights = torch.empty((tokens, heads, 1), dtype=weights_dtype, device=query.device)
     if tokens:
-        hb = _Q_HEADS_PER_PROGRAM
-        _q_fp4_head_gate_kernel[(tokens, 64 // hb)](
-            query,
-            gate,
-            payload,
-            scale,
-            weights,
-            heads,
-            query.stride(0),
-            gate.stride(0),
-            heads**-0.5,
-            softmax_scale,
-            hb,
-        )
+        if (
+            _use_fp4_q_gate_hip()
+            and gate.dtype in (torch.bfloat16, torch.float32)
+            and weights_dtype in (torch.bfloat16, torch.float32)
+            and query.data_ptr() % 16 == 0
+            and query.stride(0) % 8 == 0
+        ):
+            _fp4_q_gate_hip_module().fp4_q_head_gate(
+                query,
+                gate,
+                payload,
+                scale,
+                weights,
+                float(heads**-0.5),
+                float(softmax_scale),
+            )
+        else:
+            hb = _Q_HEADS_PER_PROGRAM
+            _q_fp4_head_gate_kernel[(tokens, 64 // hb)](
+                query,
+                gate,
+                payload,
+                scale,
+                weights,
+                heads,
+                query.stride(0),
+                gate.stride(0),
+                heads**-0.5,
+                softmax_scale,
+                hb,
+            )
     return Fp4IndexQuery(payload, scale), weights
 
 

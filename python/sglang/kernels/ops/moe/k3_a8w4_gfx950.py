@@ -1,9 +1,8 @@
 """Kimi-K3 routed experts on gfx950: MXFP8 activations x MXFP4 weights (A8W4), the precision of
 AITER's ``AITER_SITUV2_A8W4`` path, on AITER's preshuffled weights.
 
-Pipeline: counting sort into AITER moe_sorting's layout -> AITER per-1x32 MXFP8 quant (natural
-scales, no scale sort) -> gateup (SiTUv2 + MXFP8 requant fused) -> down (bf16 per sorted row) ->
-fp32 top-k reduce.
+Pipeline: AITER moe_sorting -> AITER per-1x32 MXFP8 quant (natural scales, no scale sort) ->
+gateup (SiTUv2 + MXFP8 requant fused) -> down (bf16 per sorted row) -> fp32 top-k reduce.
 Kernels: ``python/sglang/kernels/jit/csrc/moe/k3_a8w4_gfx950.cuh``.
 """
 
@@ -20,6 +19,8 @@ if TYPE_CHECKING:
 
 # Blocks of one expert per down work item, so a hot expert's blocks spread over workgroups.
 _DOWN_SEG_BLOCKS = 8
+# Hot-expert segment size for adaptive A4W4 compact-y down (cold experts <= 4 blocks stay whole).
+_DOWN_A4W4_HOT_SEG_BLOCKS = 2
 # The down's y column chunk: 8 waves x 64 columns a workgroup (DownWsCfg::BN in the .cuh).
 _Y_CHUNK_COLS = 512
 
@@ -30,12 +31,14 @@ def _module() -> Module:
         "k3_a8w4_moe_gfx950",
         cuda_files=["moe/k3_a8w4_gfx950.cuh"],
         cuda_wrappers=[
-            ("sort", "K3A8W4MoE::sort"),
             ("gateup", "K3A8W4MoE::gateup"),
             ("down", "K3A8W4MoE::down"),
             ("gateup_a4w4", "K3A8W4MoE::gateup_a4w4"),
             ("down_a4w4", "K3A8W4MoE::down_a4w4"),
+            ("down_reduce_a4w4_i8", "K3A8W4MoE::down_reduce_a4w4_i8"),
+            ("down_reduce_a4w4_i8_rs", "K3A8W4MoE::down_reduce_a4w4_i8_rs"),
             ("reduce", "K3A8W4MoE::reduce"),
+            ("sort", "K3A8W4MoE::sort"),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -204,7 +207,7 @@ def k3_a8w4_moe(
     w2 [E, N, I/2] / w2_scale [E * N, pad8(I/32)] likewise with ``gate_up=False``.
     out [T, N] bf16 may be a row-strided view.
     """
-    num_tokens = hidden_states.shape[0]
+    num_tokens, hidden = hidden_states.shape
     num_experts = w13.shape[0]
     if out is None:
         out = torch.empty(
@@ -259,20 +262,24 @@ def pick_block_m_a4w4(
     max_rows_128 = -(-(num_tokens * top_k + num_experts * 128 - top_k) // 128) * 128
     if (
         (56 <= rows_per_expert <= 115 or rows_per_expert >= 220)
-        and max_rows_128 * _Y_CHUNK_COLS * 2 < (1 << 32)
+        and max_rows_128 * _Y_CHUNK_COLS < (1 << 32)
     ):
         return 128
     return 64
 
 
-def _get_a4w4_y_buf(device: torch.device, rows: int, n: int) -> torch.Tensor:
+def _get_a4w4_y_i8_bufs(
+    device: torch.device, rows: int, n: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     from sglang.kernels.ops.prefill_scratch_hip import get_prefill_scratch_bytes
 
-    return (
-        get_prefill_scratch_bytes(device, rows * n * 2)
-        .view(torch.bfloat16)
-        .view(rows, n)
-    )
+    y_bytes = rows * n
+    ys_bytes = rows * (n // 64) * 2
+    # Align scale slice to 16 B (rows * n is already a multiple of 512 B).
+    buf = get_prefill_scratch_bytes(device, y_bytes + ys_bytes)
+    y_i8 = buf[:y_bytes].view(rows, n)
+    y_sc = buf[y_bytes : y_bytes + ys_bytes].view(torch.bfloat16).view(rows, n // 64)
+    return y_i8, y_sc
 
 
 def k3_a4w4_moe(
@@ -289,14 +296,25 @@ def k3_a4w4_moe(
     out: Optional[torch.Tensor] = None,
     a_mx: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     block_m_override: Optional[int] = None,
+    rs_chunk_rows: int = 0,
+    rs_world_size: int = 1,
 ) -> torch.Tensor:
     """Routed experts of one K3 MoE layer in A4W4 (MXFP4 activations x MXFP4 weights)
-    on AITER's A8W4 GU-interleaved preshuffled weights."""
+    on AITER's A8W4 GU-interleaved preshuffled weights.
+
+    When ``rs_chunk_rows > 0`` (and ``rs_world_size > 1``), scatters token outputs
+    directly into rank-major chunked layout ``[c, rank, local_row, N]`` (with
+    ``out`` shaped ``[rs_world_size * ceil(T / rs_world_size), N]`` and padding
+    rows zero-filled) so callers can run per-chunk ``reduce_scatter_tensor`` calls
+    (e.g. <= 64 MiB DDA IPC) with zero copy.
+    """
     num_tokens, hidden = hidden_states.shape
     num_experts = w13.shape[0]
+    rows_per_rank = -(-num_tokens // rs_world_size) if rs_chunk_rows > 0 else 0
+    out_rows = rs_world_size * rows_per_rank if rs_chunk_rows > 0 else num_tokens
     if out is None:
         out = torch.empty(
-            num_tokens,
+            out_rows,
             w2.shape[1],
             dtype=torch.bfloat16,
             device=hidden_states.device,
@@ -331,24 +349,47 @@ def k3_a4w4_moe(
         float(linear_beta),
     )
     dev = inter.device
-    max_items = -(-expert_ids.shape[0] // _DOWN_SEG_BLOCKS) + w2.shape[0]
+    max_items = -(-expert_ids.shape[0] // _DOWN_A4W4_HOT_SEG_BLOCKS) + w2.shape[0]
     work = torch.empty(4 * (1 + max_items), dtype=torch.int32, device=dev)
-    y = _get_a4w4_y_buf(dev, sorted_ids.shape[0], w2.shape[1])
+    y_i8, y_sc = _get_a4w4_y_i8_bufs(dev, sorted_ids.shape[0], w2.shape[1])
     pos = torch.empty(num_tokens * topk_weights.shape[1], dtype=torch.int32, device=dev)
-    _module().down_a4w4(
-        inter,
-        inter_scale,
-        w2.view(torch.uint8),
-        w2_scale.view(torch.uint8),
-        sorted_ids,
-        expert_ids,
-        num_valid,
-        y,
-        pos,
-        topk_weights,
-        work,
-        block_m,
-        _DOWN_SEG_BLOCKS,
-    )
-    _module().reduce(y, topk_weights, pos, out, _Y_CHUNK_COLS)
+    if rs_chunk_rows > 0:
+        _module().down_reduce_a4w4_i8_rs(
+            inter,
+            inter_scale,
+            w2.view(torch.uint8),
+            w2_scale.view(torch.uint8),
+            sorted_ids,
+            expert_ids,
+            num_valid,
+            y_i8,
+            y_sc,
+            pos,
+            topk_weights,
+            work,
+            out,
+            block_m,
+            _DOWN_A4W4_HOT_SEG_BLOCKS,
+            rs_world_size,
+            rows_per_rank,
+            rs_chunk_rows,
+        )
+    else:
+        _module().down_reduce_a4w4_i8(
+            inter,
+            inter_scale,
+            w2.view(torch.uint8),
+            w2_scale.view(torch.uint8),
+            sorted_ids,
+            expert_ids,
+            num_valid,
+            y_i8,
+            y_sc,
+            pos,
+            topk_weights,
+            work,
+            out,
+            block_m,
+            _DOWN_A4W4_HOT_SEG_BLOCKS,
+        )
     return out

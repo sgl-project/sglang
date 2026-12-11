@@ -1,5 +1,5 @@
-"""BF16 GEMMs at 17..128 rows (row-major: from 1 row where tuned) on gfx950, split-K over programs that each
-stream BN weight rows.
+"""BF16 GEMMs at 17..128 rows (row-major: up to 512 rows with M-tiling where tuned) on gfx950, split-K over
+programs that each stream BN weight rows.
 
 Tiled: ``W [N, K]`` is copied once at load into ``[N/BN, K/BK, BN, BK]`` so each program streams one contiguous
 slab. Row-major: the same programs read the stored ``W`` (BN rows of BK contiguous elements per step), no copy.
@@ -36,7 +36,8 @@ LAUNCH = {
     (8192, 3584, 32): (2, 4),
     (8192, 3584, 64): (1, 4),
 }
-ROW_MAX_M = 128
+ROW_MAX_M = 512
+ROW_TILE_MAX_M = 128
 # (N, K, BM) -> (BN, BK, SK, warps, stages) of the row-major path.
 ROW_MAJOR = {
     (4096, 8192, 32): (64, 128, 8, 8, 2),
@@ -98,7 +99,10 @@ ROW_MAJOR = {
     (1792, 7168, 32): (64, 128, 8, 4, 3),
     (1792, 7168, 64): (32, 256, 4, 4, 3),
     (1792, 7168, 128): (64, 128, 8, 8, 3),
+    (1792, 7168, 256): (64, 128, 4, 8, 3),
+    (1792, 7168, 512): (64, 128, 2, 8, 3),
     # context fc TP8 slice [896, 43008] (6 captured target layers x 7168),
+    # (M > 128 stays on hipBLASLt / AITER tuned GEMM, which beats split-K Triton by 13..42 us).
     (896, 43008, 16): (64, 128, 16, 4, 3),
     (896, 43008, 32): (64, 128, 16, 4, 3),
     (896, 43008, 64): (64, 128, 16, 4, 3),
@@ -271,9 +275,9 @@ def _rowmajor_partial(
     SK: tl.constexpr,
     ROT: tl.constexpr,
 ):
-    pn, pk = tl.program_id(0), tl.program_id(1)
+    pm, pn, pk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     KT_PER: tl.constexpr = K // BK // SK
-    m = tl.arange(0, BM)
+    m = pm * BM + tl.arange(0, BM)
     kk = tl.arange(0, BK)
     n = pn * BN + tl.arange(0, BN)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -284,7 +288,9 @@ def _rowmajor_partial(
             kt = (start + i) % KT_PER
             k0 = (pk * KT_PER + kt) * BK
             a = tl.load(
-                X + m[:, None] * K + (k0 + kk)[None, :], mask=m[:, None] < M, other=0.0
+                X + m[:, None].to(tl.int64) * K + (k0 + kk)[None, :],
+                mask=m[:, None] < M,
+                other=0.0,
             )
             b = tl.load(
                 W + n[None, :].to(tl.int64) * K + (k0 + kk)[:, None],
@@ -293,7 +299,7 @@ def _rowmajor_partial(
             acc = tl.dot(a, b, acc)
     else:
         bp = W + n[None, :].to(tl.int64) * K + (pk * KT_PER * BK + kk)[:, None]
-        ap = X + m[:, None] * K + (pk * KT_PER * BK + kk)[None, :]
+        ap = X + m[:, None].to(tl.int64) * K + (pk * KT_PER * BK + kk)[None, :]
         for _ in range(KT_PER):
             a = tl.load(ap, mask=m[:, None] < M, other=0.0)
             b = tl.load(bp, cache_modifier=".cg")
@@ -301,7 +307,7 @@ def _rowmajor_partial(
             ap += BK
             bp += BK
     tl.store(
-        P + pk * M * N + m[:, None] * N + n[None, :],
+        P + (pk.to(tl.int64) * M + m[:, None].to(tl.int64)) * N + n[None, :],
         acc.to(P.dtype.element_ty),
         mask=m[:, None] < M,
     )
@@ -445,19 +451,20 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     n = weight.shape[0]
     bm = _bm(m)
     bn, bk, sk, warps, stages = ROW_MAJOR[(n, k, bm)]
+    tile_m = min(bm, ROW_TILE_MAX_M)
     p = (
         torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
         if sk == 1
         else torch.empty((sk, m, n), device=x.device, dtype=torch.float32)
     )
-    _rowmajor_partial[(n // bn, sk)](
+    _rowmajor_partial[(triton.cdiv(m, tile_m), n // bn, sk)](
         x,
         weight,
         p,
         m,
         n,
         k,
-        bm,
+        tile_m,
         bn,
         bk,
         sk,

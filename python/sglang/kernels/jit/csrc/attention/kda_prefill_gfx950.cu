@@ -1083,11 +1083,22 @@ struct StageNone {
   DEVM void half1() {}
   DEVM void vt() {}
 };
+#define F_OBUF_STRIDE 136
+
+struct OnormArgs {
+  const uint16_t* g;
+  const float* w;
+  uint16_t* obuf;
+  int64_t s_og_t;
+  float eps;
+};
+
 // OUT: compute and store the outputs; UV: the step has values (U starts from T (beta v), else from zero)
-template <int VS, class ST, bool OUT = true, bool UV = true>
+// ONORM_MODE: 0 = raw output, 1 = fused sigmoid-gated RMSNorm in-kernel (VS == 1, coalesced via dead LB), 2 = stage bf16 output to obuf
+template <int VS, class ST, bool OUT = true, bool UV = true, int ONORM_MODE = 0>
 DEVI void recur_chunk_p(
     f32x4* S,
-    const char* LB,
+    char* LB,
     ST& st,
     uint16_t* __restrict__ o,
     char* __restrict__ trash,
@@ -1099,7 +1110,8 @@ DEVI void recur_chunk_p(
     int wl,
     int lane,
     int lg,
-    int lr) {
+    int lr,
+    const OnormArgs* onorm = nullptr) {
   const char* const LW = LB + GB_W + lane * 16;
   const char* const LQ = LB + GB_Q + lane * 16;
   const char* const LK = LB + GB_K + lane * 16;
@@ -1205,18 +1217,33 @@ DEVI void recur_chunk_p(
     kd[ks] = *(const u32x4*)(LK + (3 * 2 + ks) * 1024);
   }
   SCHED_FENCE();
+  u32x2 o_pk[4];
   if constexpr (OUT) {
     MFMA_SA(o_acc[0], o_acc[1], Ub, aq0, aq1, 1);
     MFMA_SA(o_acc[2], o_acc[3], Ub, aq2, aq3, 2);
-    char* const tr = trash + lane * 8;
+    if constexpr (ONORM_MODE == 0) {
+      char* const tr = trash + lane * 8;
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
-      const int i = 16 * mt + lr;
-      const bool ok = i < L;
-      const long row = ok ? t0 + i : t0;
-      char* const real = (char*)(o + ((size_t)row * H + h) * KD + 16 * sw + 4 * lg);
-      char* dst = ok ? real : tr;
-      *(u32x2*)dst = pack4(o_acc[mt][0], o_acc[mt][1], o_acc[mt][2], o_acc[mt][3]);
+      for (int mt = 0; mt < 4; ++mt) {
+        const int i = 16 * mt + lr;
+        const bool ok = i < L;
+        const long row = ok ? t0 + i : t0;
+        char* const real = (char*)(o + ((size_t)row * H + h) * KD + 16 * sw + 4 * lg);
+        char* dst = ok ? real : tr;
+        *(u32x2*)dst = pack4(o_acc[mt][0], o_acc[mt][1], o_acc[mt][2], o_acc[mt][3]);
+      }
+    } else if constexpr (ONORM_MODE == 1) {
+      static_assert(VS == 1, "ONORM_MODE == 1 requires VS == 1 (all 8 waves in one workgroup)");
+#pragma unroll
+      for (int mt = 0; mt < 4; ++mt)
+        o_pk[mt] = pack4(o_acc[mt][0], o_acc[mt][1], o_acc[mt][2], o_acc[mt][3]);
+    } else if constexpr (ONORM_MODE == 2) {
+#pragma unroll
+      for (int mt = 0; mt < 4; ++mt) {
+        const int i = 16 * mt + lr;
+        *(u32x2*)(onorm->obuf + i * F_OBUF_STRIDE + 16 * sw + 4 * lg) =
+            pack4(o_acc[mt][0], o_acc[mt][1], o_acc[mt][2], o_acc[mt][3]);
+      }
     }
   }
 #pragma unroll
@@ -1228,6 +1255,17 @@ DEVI void recur_chunk_p(
   }
   st.half0();
   SCHED_FENCE();
+  u32x4 gv0, gv1;
+  if constexpr (OUT && ONORM_MODE == 1) {
+    const int c_col = lane & 15;
+    const int r0 = 4 * sw + (lane >> 4);
+    const int r1 = 32 + r0;
+    const size_t gh_off = (size_t)h * KD + 8 * c_col;
+    const long row0 = (r0 < L) ? t0 + r0 : t0;
+    const long row1 = (r1 < L) ? t0 + r1 : t0;
+    gv0 = *(const u32x4*)(onorm->g + (size_t)row0 * (size_t)onorm->s_og_t + gh_off);
+    gv1 = *(const u32x4*)(onorm->g + (size_t)row1 * (size_t)onorm->s_og_t + gh_off);
+  }
 #pragma unroll
   for (int mt = 4; mt < 8; ++mt)
     gv[mt] = *(const f32x4*)(LG + mt * 64);
@@ -1254,6 +1292,46 @@ DEVI void recur_chunk_p(
   MFMA_SB(S[4], S[5], ke, kf, Ub, 2);
   MFMA_SB(S[6], S[7], kg, kh, Ub, 2);
   st.vt();
+  if constexpr (OUT && ONORM_MODE == 1) {
+    SYNC();
+    uint16_t* obuf = (uint16_t*)LB;
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+      *(u32x2*)(obuf + (16 * mt + lr) * F_OBUF_STRIDE + 16 * sw + 4 * lg) = o_pk[mt];
+    SYNC();
+    const int c_col = lane & 15;
+    const int r0 = 4 * sw + (lane >> 4);
+    const int r1 = 32 + r0;
+    const u32x4 ov0 = *(const u32x4*)(obuf + r0 * F_OBUF_STRIDE + 8 * c_col);
+    const u32x4 ov1 = *(const u32x4*)(obuf + r1 * F_OBUF_STRIDE + 8 * c_col);
+    SYNC();
+    const f32x4 w0 = *(const f32x4*)(onorm->w + 8 * c_col);
+    const f32x4 w1 = *(const f32x4*)(onorm->w + 8 * c_col + 4);
+    const f32x2 w01 = mk2(w0[0], w0[1]);
+    const f32x2 w23 = mk2(w0[2], w0[3]);
+    const f32x2 w45 = mk2(w1[0], w1[1]);
+    const f32x2 w67 = mk2(w1[2], w1[3]);
+    auto calc_row = [&](u32x4 ov, u32x4 gv_in) -> u32x4 {
+      const f32x2 x0 = bf2(ov[0]), x1 = bf2(ov[1]), x2 = bf2(ov[2]), x3 = bf2(ov[3]);
+      const f32x2 sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+      const float inv_rms = RSQ(row_sum16(sq[0] + sq[1]) * (1.0f / 128.0f) + onorm->eps);
+      const f32x2 g0 = bf2(gv_in[0]), g1 = bf2(gv_in[1]), g2 = bf2(gv_in[2]), g3 = bf2(gv_in[3]);
+      const f32x2 s0 = rcpv(sp2(1.0f) + exp2v(g0 * sp2(-LOG2E_F)));
+      const f32x2 s1 = rcpv(sp2(1.0f) + exp2v(g1 * sp2(-LOG2E_F)));
+      const f32x2 s2 = rcpv(sp2(1.0f) + exp2v(g2 * sp2(-LOG2E_F)));
+      const f32x2 s3 = rcpv(sp2(1.0f) + exp2v(g3 * sp2(-LOG2E_F)));
+      u32x4 out;
+      out[0] = pk2(x0 * sp2(inv_rms) * w01 * s0);
+      out[1] = pk2(x1 * sp2(inv_rms) * w23 * s1);
+      out[2] = pk2(x2 * sp2(inv_rms) * w45 * s2);
+      out[3] = pk2(x3 * sp2(inv_rms) * w67 * s3);
+      return out;
+    };
+    const u32x4 out0 = calc_row(ov0, gv0);
+    const u32x4 out1 = calc_row(ov1, gv1);
+    if (r0 < L) *(u32x4*)(o + ((size_t)(t0 + r0) * H + h) * KD + 8 * c_col) = out0;
+    if (r1 < L) *(u32x4*)(o + ((size_t)(t0 + r1) * H + h) * KD + 8 * c_col) = out1;
+  }
 }
 DEVI void store_recur_state(f32x4* S, float* state, int n, int H, int h, int sw, int lg, int lr) {
   float* dst = state + (size_t)(n * H + h) * (KD * KD);
@@ -1305,7 +1383,7 @@ DEVI RecurSeq recur_seq(int p, const int* __restrict__ cu, int N) {
 // 5. Whole-head and value-half walks (vs1, vs2)
 // =====================================================================================================================
 
-template <int VS, int PFD, class ST>
+template <int VS, int PFD, class ST, bool FUSED_ONORM = false>
 DEVI void kda_recur_body_t(
     char* smem,
     const char* __restrict__ gbuf,
@@ -1322,7 +1400,11 @@ DEVI void kda_recur_body_t(
     int H,
     int N,
     int64_t sv_t,
-    int bid) {
+    int bid,
+    const uint16_t* __restrict__ onorm_g = nullptr,
+    const float* __restrict__ onorm_w = nullptr,
+    int64_t s_og_t = 0,
+    float onorm_eps = 0.f) {
   constexpr int NL = RecurPF<VS>::NL;
   constexpr int LBS = RecurPF<VS>::STRIDE;
   const int tid = TID;
@@ -1364,7 +1446,7 @@ DEVI void kda_recur_body_t(
 #define CH_L(c) ((len - (c) * KC) < KC ? (len - (c) * KC) : KC)
 #define CH_FETCH(Pd, VPd, BPd, c) \
   recur_fetch<VS>(Pd, VPd, BPd, gbase + (size_t)(c) * bstride, v, bos + (long)(c) * KC, CH_L(c), sv_t, h, hf, tid)
-    if (PFD == 2) {
+    if constexpr (PFD == 2) {
       u32x4 P0[NL], P1[NL], VP0[2], VP1[2];
       u32x2 BP0, BP1;
       CH_FETCH(P0, VP0, BP0, 0);
@@ -1419,15 +1501,17 @@ DEVI void kda_recur_body_t(
           SYNC();
         }
       } else {
+        OnormArgs oa{onorm_g, onorm_w, nullptr, s_og_t, onorm_eps};
         SYNC();
         for (int c = 0; c < nch; ++c) {
           if (track_state && c == track_c) store_recur_state(S, track_state, n, H, h, sw, lg, lr);
           const int cn = (c + 1 < nch) ? c + 1 : nch - 1;
           CH_FETCH(P0, VP0, BP0, cn);
           StageP1<VS> st{smem + ((c + 1) & 1) * LBS, P0, VP0, BP0, tid};
-          recur_chunk_p<VS>(
-              S, smem + (c & 1) * LBS, st, o, trash, bos + (long)c * KC, CH_L(c), H, h, sw, w, lane, lg, lr);
-          SYNC();
+          recur_chunk_p<VS, StageP1<VS>, true, true, FUSED_ONORM ? 1 : 0>(
+              S, smem + (c & 1) * LBS, st, o, trash, bos + (long)c * KC, CH_L(c), H, h, sw, w, lane, lg, lr,
+              FUSED_ONORM ? &oa : nullptr);
+          if constexpr (!FUSED_ONORM) SYNC();
         }
       }
     }
@@ -1639,7 +1723,7 @@ struct StageGrp {
   }
 };
 // whole-head sequence-group walk (VS 1, all eight waves do math and loads, one chunk of loads in flight)
-template <int LM, bool OUT, bool UV>
+template <int LM, bool OUT, bool UV, bool FUSED_ONORM = false>
 DEVI void grp_walk1(
     f32x4* S,
     char* smem,
@@ -1660,7 +1744,8 @@ DEVI void grp_walk1(
     int tid,
     int lane,
     int lg,
-    int lr) {
+    int lr,
+    const OnormArgs* onorm = nullptr) {
   const int w = tid >> 6;
   GrpChunk<1, LM> ch;
   auto fetch = [&](int c) {
@@ -1677,9 +1762,10 @@ DEVI void grp_walk1(
     fetch(c + 1);
     StageGrp<LM> st{smem + ((c + 1) & 1) * RecurPF<1>::STRIDE, ch, tid};
     const int L = (len - (long)c * KC) < KC ? (int)(len - (long)c * KC) : KC;
-    recur_chunk_p<1, StageGrp<LM>, OUT, UV>(
-        S, smem + (c & 1) * RecurPF<1>::STRIDE, st, o, trash, bos + (long)c * KC, L, H, h, w, w, lane, lg, lr);
-    SYNC();
+    recur_chunk_p<1, StageGrp<LM>, OUT, UV, FUSED_ONORM ? 1 : 0>(
+        S, smem + (c & 1) * RecurPF<1>::STRIDE, st, o, trash, bos + (long)c * KC, L, H, h, w, w, lane, lg, lr,
+        FUSED_ONORM ? onorm : nullptr);
+    if constexpr (!(OUT && FUSED_ONORM)) SYNC();
   }
 }
 // loader waves of a sequence-group walk in value parts: chunk c + 1 is staged while the math waves run chunk
@@ -1726,7 +1812,7 @@ DEVI void grp_load(
 //   Scan:   kda_recur_grp_scan chains E_{g+1} = E_g M_g + B_g for g = 1..G_n-2 in fp32.
 //   Pass 1: walks groups 1..G_n-1 from E_g (outputs; group G_n-1 writes final state ht).
 // gst holds [N, 3, G, H, 128, 128] fp32 (E, B, M per sequence).
-template <int VS, class ST>
+template <int VS, class ST, bool FUSED_ONORM = false>
 DEVI void kda_recur_body_grp(
     char* smem,
     const char* __restrict__ gbuf,
@@ -1746,7 +1832,11 @@ DEVI void kda_recur_body_grp(
     int G,
     int gc,
     int pass,
-    int bid) {
+    int bid,
+    const uint16_t* __restrict__ onorm_g = nullptr,
+    const float* __restrict__ onorm_w = nullptr,
+    int64_t s_og_t = 0,
+    float onorm_eps = 0.f) {
   constexpr int NM = 8 / VS;
   const int tid = TID;
   const int wu = WAVE_U();
@@ -1809,10 +1899,12 @@ DEVI void kda_recur_body_grp(
     const long tc = (track_state && mode == 0) ? (long)track_chunk_idx[n] - c0 : -1;
     if (nch > 0) {
       if constexpr (VS == 1) {
-        if (mode == 0)
-          grp_walk1<0, true, true>(
-              S, smem, gbase, bstride, v, o, trash, track_state, n, tc, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
-        else if (mode == 1)
+        if (mode == 0) {
+          OnormArgs oa{onorm_g, onorm_w, nullptr, s_og_t, onorm_eps};
+          grp_walk1<0, true, true, FUSED_ONORM>(
+              S, smem, gbase, bstride, v, o, trash, track_state, n, tc, bos, len, nch, H, sv_t, h, tid, lane, lg, lr,
+              FUSED_ONORM ? &oa : nullptr);
+        } else if (mode == 1)
           grp_walk1<1, false, true>(
               S, smem, gbase, bstride, v, o, trash, nullptr, n, -1, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
         else
@@ -2291,6 +2383,62 @@ DEVI void intra_process_fp(char* smem, int L, IntraRaw& cur, char* gb, float sca
 }
 #define SMEM_FP SMEM_F2
 static_assert(SMEM_FP <= 163840, "pipelined fused kernel must fit the 160 KB LDS");
+#define F_OBUF SMEM_F2
+#define SMEM_FP_ONORM (F_OBUF + KC * F_OBUF_STRIDE * 2)
+static_assert(SMEM_FP_ONORM <= 163840, "pipelined fused kernel with onorm must fit the 160 KB LDS");
+
+DEVI void fused_apply_onorm(
+    const uint16_t* obuf,
+    const uint16_t* __restrict__ onorm_g,
+    const float* __restrict__ onorm_w,
+    float onorm_eps,
+    uint16_t* __restrict__ o,
+    long t0,
+    int L,
+    int H,
+    int h,
+    int64_t s_og_t,
+    int wu,
+    int lane) {
+  const int c = lane & 15;
+  const int r_base = 4 * (wu - 4) + (lane >> 4);
+  const f32x4 w0 = *(const f32x4*)(onorm_w + 8 * c);
+  const f32x4 w1 = *(const f32x4*)(onorm_w + 8 * c + 4);
+  const f32x2 w01 = mk2(w0[0], w0[1]);
+  const f32x2 w23 = mk2(w0[2], w0[3]);
+  const f32x2 w45 = mk2(w1[0], w1[1]);
+  const f32x2 w67 = mk2(w1[2], w1[3]);
+  const size_t gh_off = (size_t)h * KD + 8 * c;
+  u32x4 gv_arr[4];
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int i = 16 * it + r_base;
+    const long row = (i < L) ? t0 + i : t0;
+    gv_arr[it] = *(const u32x4*)(onorm_g + (size_t)row * (size_t)s_og_t + gh_off);
+  }
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int i = 16 * it + r_base;
+    const bool ok = i < L;
+    const long row = ok ? t0 + i : t0;
+    const u32x4 ov = *(const u32x4*)(obuf + i * F_OBUF_STRIDE + 8 * c);
+    const u32x4 gv = gv_arr[it];
+    const f32x2 x0 = bf2(ov[0]), x1 = bf2(ov[1]), x2 = bf2(ov[2]), x3 = bf2(ov[3]);
+    const f32x2 sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    const float inv_rms = RSQ(row_sum16(sq[0] + sq[1]) * (1.0f / 128.0f) + onorm_eps);
+    const f32x2 g0 = bf2(gv[0]), g1 = bf2(gv[1]), g2 = bf2(gv[2]), g3 = bf2(gv[3]);
+    const f32x2 s0 = rcpv(sp2(1.0f) + exp2v(g0 * sp2(-LOG2E_F)));
+    const f32x2 s1 = rcpv(sp2(1.0f) + exp2v(g1 * sp2(-LOG2E_F)));
+    const f32x2 s2 = rcpv(sp2(1.0f) + exp2v(g2 * sp2(-LOG2E_F)));
+    const f32x2 s3 = rcpv(sp2(1.0f) + exp2v(g3 * sp2(-LOG2E_F)));
+    u32x4 out;
+    out[0] = pk2(x0 * sp2(inv_rms) * w01 * s0);
+    out[1] = pk2(x1 * sp2(inv_rms) * w23 * s1);
+    out[2] = pk2(x2 * sp2(inv_rms) * w45 * s2);
+    out[3] = pk2(x3 * sp2(inv_rms) * w67 * s3);
+    if (ok) *(u32x4*)(o + ((size_t)row * H + h) * KD + 8 * c) = out;
+  }
+}
 DEVI void fused_load_gb(
     IntraRaw& r,
     long t0,
@@ -2355,7 +2503,7 @@ struct FusedPF2 {
     fused_load_qk(r, t0n, Ln, q, k, sq_t, sk_t, h, w, lg, lr);
   }
 };
-template <class ST>
+template <class ST, bool FUSED_ONORM = false>
 DEVI void kda_fused_body_pipe(
     char* smem,
     const uint16_t* __restrict__ q,
@@ -2380,7 +2528,11 @@ DEVI void kda_fused_body_pipe(
     int64_t sg_t,
     int64_t sb_t,
     float scale,
-    int bid) {
+    int bid,
+    const uint16_t* __restrict__ onorm_g = nullptr,
+    const float* __restrict__ onorm_w = nullptr,
+    int64_t s_og_t = 0,
+    float onorm_eps = 0.f) {
   const int wu = WAVE_U();
   const int p = bid / H;
   const int h = bid - p * H;
@@ -2411,6 +2563,7 @@ DEVI void kda_fused_body_pipe(
         intra_process_fp(smem, L, raw, BLK, scale, pf, z1);
         SYNC();
       }
+      if constexpr (FUSED_ONORM) SYNC();
     }
   } else {
     const float* BETA = (const float*)(smem + LA_BETA);
@@ -2444,19 +2597,22 @@ DEVI void kda_fused_body_pipe(
       SYNC();
       int zs = opq_pre(smem, wu);
       SYNC();
+      OnormArgs oa{onorm_g, onorm_w, (uint16_t*)(smem + F_OBUF), s_og_t, onorm_eps};
       for (int c = 0; c < nch; ++c) {
         const long t0 = bos + (long)c * KC;
         const int L = CH_L(c);
         const bool more = c + 1 < nch;
         {
           const int ls = opq_lane(zs);
-          recur_chunk_p<1>(S0, BLK, st, o, trash, t0, L, H, h, sw0, sw0, ls, ls >> 4, ls & 15);
+          recur_chunk_p<1, StageNone, true, true, FUSED_ONORM ? 2 : 0>(
+              S0, BLK, st, o, trash, t0, L, H, h, sw0, sw0, ls, ls >> 4, ls & 15, FUSED_ONORM ? &oa : nullptr);
         }
         zs = opq_pre(smem, wu);
         if (more) SYNC();
         {
           const int ls = opq_lane(zs);
-          recur_chunk_p<1>(S1, BLK, st, o, trash, t0, L, H, h, sw1, sw1, ls, ls >> 4, ls & 15);
+          recur_chunk_p<1, StageNone, true, true, FUSED_ONORM ? 2 : 0>(
+              S1, BLK, st, o, trash, t0, L, H, h, sw1, sw1, ls, ls >> 4, ls & 15, FUSED_ONORM ? &oa : nullptr);
         }
         if (more) {
           const int zv = opq_pre(smem, wu);
@@ -2464,12 +2620,28 @@ DEVI void kda_fused_body_pipe(
           const int lt = 64 * (wu - 4) + opq_lane(zv);
           fused_stage_vt(BLK + LB_VT, VP, BETA, lt);
           const int c2 = (c + 2 < nch) ? c + 2 : c + 1;
-          fused_fetch_v(VP, v, bos + (long)c2 * KC, CH_L(c2), sv_t, h, lt);
-          SYNC();
-          SYNC();
-          SYNC();
+          if constexpr (FUSED_ONORM) {
+            SYNC();
+            fused_apply_onorm(
+                (const uint16_t*)(smem + F_OBUF), onorm_g, onorm_w, onorm_eps, o, t0, L, H, h, s_og_t, wu,
+                opq_lane(zv));
+            fused_fetch_v(VP, v, bos + (long)c2 * KC, CH_L(c2), sv_t, h, lt);
+            SYNC();
+            SYNC();
+          } else {
+            fused_fetch_v(VP, v, bos + (long)c2 * KC, CH_L(c2), sv_t, h, lt);
+            SYNC();
+            SYNC();
+            SYNC();
+          }
           zs = opq_pre(smem, wu);
           SYNC();
+        } else if constexpr (FUSED_ONORM) {
+          const int zf = opq_pre(smem, wu);
+          SYNC();
+          fused_apply_onorm(
+              (const uint16_t*)(smem + F_OBUF), onorm_g, onorm_w, onorm_eps, o, t0, L, H, h, s_og_t, wu,
+              opq_lane(zf));
         }
       }
     }
@@ -2540,6 +2712,34 @@ KDA_RECUR_KERNEL(kda_recur_kernel_vs1, __launch_bounds__(512), 1, SMEM_B1, float
 KDA_RECUR_KERNEL(kda_recur_kernel_vs2_bf16, __launch_bounds__(256, 2), 2, SMEM_B2, uint16_t)
 KDA_RECUR_KERNEL(kda_recur_kernel_vs1_bf16, __launch_bounds__(512), 1, SMEM_B1, uint16_t)
 
+#define KDA_RECUR_VS1_ONORM_KERNEL(NAME, ST)                                                                         \
+  extern "C" __global__ void __launch_bounds__(512) NAME(                                                            \
+      const char* __restrict__ gbuf,                                                                                 \
+      const uint16_t* __restrict__ v,                                                                                \
+      const ST* h0,                                                                                                  \
+      const int* __restrict__ cu,                                                                                    \
+      const int* __restrict__ slots,                                                                                 \
+      uint16_t* __restrict__ o,                                                                                      \
+      ST* ht,                                                                                                        \
+      float* __restrict__ track_state,                                                                               \
+      const long long* __restrict__ track_chunk_idx,                                                                 \
+      char* __restrict__ trash,                                                                                      \
+      int T,                                                                                                         \
+      int H,                                                                                                         \
+      int N,                                                                                                         \
+      int64_t sv_t,                                                                                                  \
+      const uint16_t* __restrict__ onorm_g,                                                                          \
+      const float* __restrict__ onorm_w,                                                                             \
+      int64_t s_og_t,                                                                                                \
+      float onorm_eps) {                                                                                             \
+    __shared__ __attribute__((aligned(16))) char smem[SMEM_B1];                                                      \
+    kda_recur_body_t<1, 1, ST, true>(                                                                                \
+        smem, gbuf, v, h0, cu, slots, o, ht, track_state, track_chunk_idx, trash, T, H, N, sv_t, BID, onorm_g,       \
+        onorm_w, s_og_t, onorm_eps);                                                                                 \
+  }
+KDA_RECUR_VS1_ONORM_KERNEL(kda_recur_kernel_vs1_onorm, float)
+KDA_RECUR_VS1_ONORM_KERNEL(kda_recur_kernel_vs1_bf16_onorm, uint16_t)
+
 // warp-specialized value-part workgroups: NM math waves + NM loader waves (NM = 8 / VS).
 // ws2: value halves, 512 threads (two waves per SIMD, so at most 256 registers each, VGPR-form
 // MFMAs); ws4: value quarters (4 N H <= #CU), 256 threads, two-wave budget.
@@ -2595,6 +2795,37 @@ KDA_RECUR_GRP_KERNEL(kda_recur_grp_vs1, __launch_bounds__(512), 1, SMEM_B1, floa
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws2_bf16, __launch_bounds__(512), 2, SMEM_B2, uint16_t)
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws4_bf16, __launch_bounds__(256, 2), 4, SMEM_B4, uint16_t)
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_vs1_bf16, __launch_bounds__(512), 1, SMEM_B1, uint16_t)
+
+#define KDA_RECUR_GRP_VS1_ONORM_KERNEL(NAME, ST)                                                                      \
+  extern "C" __global__ void __launch_bounds__(512) NAME(                                                             \
+      const char* __restrict__ gbuf,                                                                                  \
+      const uint16_t* __restrict__ v,                                                                                 \
+      const ST* h0,                                                                                                   \
+      const int* __restrict__ cu,                                                                                     \
+      const int* __restrict__ slots,                                                                                  \
+      uint16_t* __restrict__ o,                                                                                       \
+      ST* ht,                                                                                                         \
+      float* __restrict__ track_state,                                                                                \
+      const long long* __restrict__ track_chunk_idx,                                                                  \
+      float* __restrict__ gst,                                                                                        \
+      char* __restrict__ trash,                                                                                       \
+      int H,                                                                                                          \
+      int N,                                                                                                          \
+      int64_t sv_t,                                                                                                   \
+      int G,                                                                                                          \
+      int gc,                                                                                                         \
+      int pass,                                                                                                       \
+      const uint16_t* __restrict__ onorm_g,                                                                           \
+      const float* __restrict__ onorm_w,                                                                              \
+      int64_t s_og_t,                                                                                                 \
+      float onorm_eps) {                                                                                              \
+    __shared__ __attribute__((aligned(16))) char smem[SMEM_B1];                                                       \
+    kda_recur_body_grp<1, ST, true>(                                                                                  \
+        smem, gbuf, v, h0, cu, slots, o, ht, track_state, track_chunk_idx, gst, trash, H, N, sv_t, G, gc, pass, BID, \
+        onorm_g, onorm_w, s_og_t, onorm_eps);                                                                         \
+  }
+KDA_RECUR_GRP_VS1_ONORM_KERNEL(kda_recur_grp_vs1_onorm, float)
+KDA_RECUR_GRP_VS1_ONORM_KERNEL(kda_recur_grp_vs1_bf16_onorm, uint16_t)
 
 // entry states of the sequence groups, E_{g+1} = E_g M_g + B_g for g = 1..G_n-2 in fp32: one 512-thread
 // workgroup per (sequence, head, 16 value rows), wave w computes the key columns 16 w .. 16 w + 15
@@ -2696,28 +2927,107 @@ extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(
 KDA_FUSEDP_KERNEL(kda_fusedp_kernel, float)
 KDA_FUSEDP_KERNEL(kda_fusedp_kernel_bf16, uint16_t)
 
+#define KDA_FUSEDP_ONORM_KERNEL(NAME, ST)                                                                             \
+  extern "C" __global__ void __launch_bounds__(512) NAME(                                                             \
+      const uint16_t* __restrict__ q,                                                                                 \
+      const uint16_t* __restrict__ k,                                                                                 \
+      const uint16_t* __restrict__ v,                                                                                 \
+      const uint16_t* __restrict__ g,                                                                                 \
+      const uint16_t* __restrict__ beta,                                                                              \
+      const float* __restrict__ A_log,                                                                                \
+      const float* __restrict__ dt_bias,                                                                              \
+      const ST* h0,                                                                                                   \
+      const int* __restrict__ cu,                                                                                     \
+      const int* __restrict__ slots,                                                                                  \
+      uint16_t* __restrict__ o,                                                                                       \
+      ST* ht,                                                                                                         \
+      char* __restrict__ trash,                                                                                       \
+      int T,                                                                                                          \
+      int H,                                                                                                          \
+      int N,                                                                                                          \
+      int64_t sq_t,                                                                                                   \
+      int64_t sk_t,                                                                                                   \
+      int64_t sv_t,                                                                                                   \
+      int64_t sg_t,                                                                                                   \
+      int64_t sb_t,                                                                                                   \
+      float scale,                                                                                                    \
+      const uint16_t* __restrict__ onorm_g,                                                                           \
+      const float* __restrict__ onorm_w,                                                                              \
+      int64_t s_og_t,                                                                                                 \
+      float onorm_eps) {                                                                                              \
+    __shared__ __attribute__((aligned(16))) char smem[SMEM_FP_ONORM];                                                 \
+    kda_fused_body_pipe<ST, true>(                                                                                    \
+        smem, q, k, v, g, beta, A_log, dt_bias, h0, cu, slots, o, ht, trash, T, H, N, sq_t, sk_t, sv_t, sg_t, sb_t,   \
+        scale, BID, onorm_g, onorm_w, s_og_t, onorm_eps);                                                             \
+  }
+KDA_FUSEDP_ONORM_KERNEL(kda_fusedp_kernel_onorm, float)
+KDA_FUSEDP_ONORM_KERNEL(kda_fusedp_kernel_bf16_onorm, uint16_t)
+
+// Fast in-place sigmoid-gated RMSNorm fallback for value-split recurrence paths (ws4 / ws2 / vs2 / grp vs > 1):
+// 16 lanes per (token, head) row, 4 rows per wave64, 16 rows per 256-thread workgroup.
+extern "C" __global__ void __launch_bounds__(256) kda_onorm_inplace_kernel(
+    uint16_t* __restrict__ o,
+    const uint16_t* __restrict__ onorm_g,
+    const float* __restrict__ onorm_w,
+    float onorm_eps,
+    int T,
+    int H,
+    int64_t s_og_t) {
+  const int row_idx = BID * 16 + (TID >> 4);
+  if (row_idx >= T * H) return;
+  const int c = TID & 15;
+  const int t = row_idx / H;
+  const int h = row_idx - t * H;
+  uint16_t* o_ptr = o + (size_t)row_idx * KD + 8 * c;
+  const uint16_t* g_ptr = onorm_g + (size_t)t * (size_t)s_og_t + (size_t)h * KD + 8 * c;
+  const u32x4 ov = *(const u32x4*)o_ptr;
+  const u32x4 gv = *(const u32x4*)g_ptr;
+  const f32x4 w0 = *(const f32x4*)(onorm_w + 8 * c);
+  const f32x4 w1 = *(const f32x4*)(onorm_w + 8 * c + 4);
+  const f32x2 x0 = bf2(ov[0]), x1 = bf2(ov[1]), x2 = bf2(ov[2]), x3 = bf2(ov[3]);
+  const f32x2 sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+  const float inv_rms = RSQ(row_sum16(sq[0] + sq[1]) * (1.0f / 128.0f) + onorm_eps);
+  const f32x2 g0 = bf2(gv[0]), g1 = bf2(gv[1]), g2 = bf2(gv[2]), g3 = bf2(gv[3]);
+  const f32x2 s0 = rcpv(sp2(1.0f) + exp2v(g0 * sp2(-LOG2E_F)));
+  const f32x2 s1 = rcpv(sp2(1.0f) + exp2v(g1 * sp2(-LOG2E_F)));
+  const f32x2 s2 = rcpv(sp2(1.0f) + exp2v(g2 * sp2(-LOG2E_F)));
+  const f32x2 s3 = rcpv(sp2(1.0f) + exp2v(g3 * sp2(-LOG2E_F)));
+  u32x4 out;
+  out[0] = pk2(x0 * sp2(inv_rms) * mk2(w0[0], w0[1]) * s0);
+  out[1] = pk2(x1 * sp2(inv_rms) * mk2(w0[2], w0[3]) * s1);
+  out[2] = pk2(x2 * sp2(inv_rms) * mk2(w1[0], w1[1]) * s2);
+  out[3] = pk2(x3 * sp2(inv_rms) * mk2(w1[2], w1[3]) * s3);
+  *(u32x4*)o_ptr = out;
+}
+
 // the recurrence entry points for one state-pool element type
 template <class ST>
 struct KdaRecurKernels;
 template <>
 struct KdaRecurKernels<float> {
   static constexpr auto fused = kda_fusedp_kernel;
+  static constexpr auto fused_onorm = kda_fusedp_kernel_onorm;
   static constexpr auto vs1 = kda_recur_kernel_vs1;
+  static constexpr auto vs1_onorm = kda_recur_kernel_vs1_onorm;
   static constexpr auto vs2 = kda_recur_kernel_vs2;
   static constexpr auto ws2 = kda_recur_kernel_ws2;
   static constexpr auto ws4 = kda_recur_kernel_ws4;
   static constexpr auto grp_vs1 = kda_recur_grp_vs1;
+  static constexpr auto grp_vs1_onorm = kda_recur_grp_vs1_onorm;
   static constexpr auto grp_ws2 = kda_recur_grp_ws2;
   static constexpr auto grp_ws4 = kda_recur_grp_ws4;
 };
 template <>
 struct KdaRecurKernels<uint16_t> {
   static constexpr auto fused = kda_fusedp_kernel_bf16;
+  static constexpr auto fused_onorm = kda_fusedp_kernel_bf16_onorm;
   static constexpr auto vs1 = kda_recur_kernel_vs1_bf16;
+  static constexpr auto vs1_onorm = kda_recur_kernel_vs1_bf16_onorm;
   static constexpr auto vs2 = kda_recur_kernel_vs2_bf16;
   static constexpr auto ws2 = kda_recur_kernel_ws2_bf16;
   static constexpr auto ws4 = kda_recur_kernel_ws4_bf16;
   static constexpr auto grp_vs1 = kda_recur_grp_vs1_bf16;
+  static constexpr auto grp_vs1_onorm = kda_recur_grp_vs1_bf16_onorm;
   static constexpr auto grp_ws2 = kda_recur_grp_ws2_bf16;
   static constexpr auto grp_ws4 = kda_recur_grp_ws4_bf16;
 };
@@ -2847,9 +3157,14 @@ static void kda_fwd_launch(
     int path_seqs,
     float scale,
     int ncu,
+    const uint16_t* onorm_g,
+    const float* onorm_w,
+    int64_t s_og_t,
+    float onorm_eps,
     hipStream_t stream) {
   if (N <= 0 || H <= 0) return;
   using K = KdaRecurKernels<ST>;
+  const bool has_onorm = (onorm_g != nullptr);
   // path_seqs > 0: N is a padded bound (a captured batch), pick the path for path_seqs real sequences
   const KdaPath path = path_seqs > 0 ? kda_recur_path(T, H, path_seqs, max_seqlen, track_state != nullptr, false, ncu)
                                      : kda_recur_path(T, H, N, max_seqlen, track_state != nullptr, true, ncu);
@@ -2857,34 +3172,69 @@ static void kda_fwd_launch(
   // rows past the end of a sequence are stored to this scratch slot, right after the per-(chunk, head) blocks
   char* trash = gbuf + (size_t)nwork * GB_BYTES;
   if (path == KDA_FUSED) {
-    hipLaunchKernelGGL(
-        K::fused,
-        dim3(N * H),
-        dim3(512),
-        0,
-        stream,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        A_log,
-        dt_bias,
-        state,
-        cu,
-        slots,
-        o,
-        state,
-        trash,
-        T,
-        H,
-        N,
-        sq_t,
-        sk_t,
-        sv_t,
-        sg_t,
-        sb_t,
-        scale);
+    if (has_onorm) {
+      hipLaunchKernelGGL(
+          K::fused_onorm,
+          dim3(N * H),
+          dim3(512),
+          0,
+          stream,
+          q,
+          k,
+          v,
+          g,
+          beta,
+          A_log,
+          dt_bias,
+          state,
+          cu,
+          slots,
+          o,
+          state,
+          trash,
+          T,
+          H,
+          N,
+          sq_t,
+          sk_t,
+          sv_t,
+          sg_t,
+          sb_t,
+          scale,
+          onorm_g,
+          onorm_w,
+          s_og_t,
+          onorm_eps);
+    } else {
+      hipLaunchKernelGGL(
+          K::fused,
+          dim3(N * H),
+          dim3(512),
+          0,
+          stream,
+          q,
+          k,
+          v,
+          g,
+          beta,
+          A_log,
+          dt_bias,
+          state,
+          cu,
+          slots,
+          o,
+          state,
+          trash,
+          T,
+          H,
+          N,
+          sq_t,
+          sk_t,
+          sv_t,
+          sg_t,
+          sb_t,
+          scale);
+    }
     return;
   }
   hipLaunchKernelGGL(
@@ -2910,15 +3260,19 @@ static void kda_fwd_launch(
       sb_t,
       scale,
       nwork);
+  bool onorm_done = false;
   switch (path) {
     case KDA_GRP: {
       const int eff_max = (max_seqlen > 0 && max_seqlen <= T) ? max_seqlen : T;
       const int G = kda_grp_groups(T, H, N, eff_max, ncu);
       float* gst = (float*)(trash + 4096);
       const int gc = ((eff_max + KC - 1) / KC + G - 1) / G;
+      const int vs0 = kda_grp_vs(kda_grp_active_items(T, N, eff_max, G, 0), H, ncu);
+      const int vs1 = kda_grp_vs(kda_grp_active_items(T, N, eff_max, G, 1), H, ncu);
+      const bool grp_fuse_onorm = has_onorm && (vs0 == 1) && (vs1 == 1);
       for (int pass = 0; pass < 2; ++pass) {
         const int items = N * (pass ? G - 1 : 2 * G - 3);
-        const int64_t active = kda_grp_active_items(T, N, eff_max, G, pass);
+        const int vs = pass ? vs1 : vs0;
         if (pass)
           hipLaunchKernelGGL(
               kda_recur_grp_scan, dim3(N * H * 8), dim3(512), 0, stream, gst, cu, slots, N, H, G, gc);
@@ -2946,8 +3300,35 @@ static void kda_fwd_launch(
       G,                               \
       gc,                              \
       pass)
-        const int vs = kda_grp_vs(active, H, ncu);
-        if (vs == 4)
+        if (grp_fuse_onorm) {
+          hipLaunchKernelGGL(
+              K::grp_vs1_onorm,
+              dim3(items * H),
+              dim3(512),
+              0,
+              stream,
+              gbuf,
+              v,
+              state,
+              cu,
+              slots,
+              o,
+              state,
+              track_state,
+              track_chunk_idx,
+              gst,
+              trash,
+              H,
+              N,
+              sv_t,
+              G,
+              gc,
+              pass,
+              onorm_g,
+              onorm_w,
+              s_og_t,
+              onorm_eps);
+        } else if (vs == 4)
           KDA_LAUNCH_GRP(K::grp_ws4, 4);
         else if (vs == 2)
           KDA_LAUNCH_GRP(K::grp_ws2, 2);
@@ -2955,6 +3336,7 @@ static void kda_fwd_launch(
           KDA_LAUNCH_GRP(K::grp_vs1, 1);
 #undef KDA_LAUNCH_GRP
       }
+      onorm_done = grp_fuse_onorm;
       break;
     }
     case KDA_WS4:
@@ -2990,27 +3372,71 @@ static void kda_fwd_launch(
           sv_t);
       break;
     default:
-      hipLaunchKernelGGL(
-          K::vs1,
-          dim3(N * H),
-          dim3(512),
-          0,
-          stream,
-          gbuf,
-          v,
-          state,
-          cu,
-          slots,
-          o,
-          state,
-          track_state,
-          track_chunk_idx,
-          trash,
-          T,
-          H,
-          N,
-          sv_t);
+      if (has_onorm) {
+        hipLaunchKernelGGL(
+            K::vs1_onorm,
+            dim3(N * H),
+            dim3(512),
+            0,
+            stream,
+            gbuf,
+            v,
+            state,
+            cu,
+            slots,
+            o,
+            state,
+            track_state,
+            track_chunk_idx,
+            trash,
+            T,
+            H,
+            N,
+            sv_t,
+            onorm_g,
+            onorm_w,
+            s_og_t,
+            onorm_eps);
+        onorm_done = true;
+      } else {
+        hipLaunchKernelGGL(
+            K::vs1,
+            dim3(N * H),
+            dim3(512),
+            0,
+            stream,
+            gbuf,
+            v,
+            state,
+            cu,
+            slots,
+            o,
+            state,
+            track_state,
+            track_chunk_idx,
+            trash,
+            T,
+            H,
+            N,
+            sv_t);
+      }
       break;
+  }
+  if (has_onorm && !onorm_done && T > 0) {
+    const int n_rows = T * H;
+    hipLaunchKernelGGL(
+        kda_onorm_inplace_kernel,
+        dim3((n_rows + 15) / 16),
+        dim3(256),
+        0,
+        stream,
+        o,
+        onorm_g,
+        onorm_w,
+        onorm_eps,
+        T,
+        H,
+        s_og_t);
   }
 }
 
@@ -3035,6 +3461,9 @@ void kda_prefill_gfx950(
     tvm::ffi::TensorView track_chunk_idx,
     double scale,
     int64_t path_seqs,
+    tvm::ffi::TensorView onorm_g,
+    tvm::ffi::TensorView onorm_w,
+    double onorm_eps,
     tvm::ffi::TensorView output) {
   using namespace host;
   auto device = SymbolicDevice{};
@@ -3087,6 +3516,21 @@ void kda_prefill_gfx950(
     TensorMatcher({N}).with_dtype<int64_t>().with_device(device).verify(track_chunk_idx);
   }
 
+  const bool has_onorm = onorm_g.numel() != 0;
+  CHECK_HOST(has_onorm == (onorm_w.numel() != 0)) << "onorm_g and onorm_w must be passed together";
+  int64_t s_og_t = (int64_t)H * KD;
+  if (has_onorm) {
+    TensorMatcher({1, tokens, heads, 128})
+        .with_strides({-1, -1, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(onorm_g);
+    check_strided_4d(onorm_g, "onorm_g");
+    CHECK_HOST(is_type<float>(onorm_w.dtype()) && onorm_w.numel() == 128 && onorm_w.IsContiguous())
+        << "onorm_w must be contiguous fp32 with 128 elements";
+    s_og_t = T > 1 ? onorm_g.stride(1) : (int64_t)H * KD;
+  }
+
   const int ncu = host::runtime::get_sm_count(device.unwrap().device_id);
   const int64_t gbuf_bytes = (T / KC + N) * H * GB_BYTES;
   const int64_t eff_max = (max_seqlen > 0 && max_seqlen <= T) ? max_seqlen : T;
@@ -3122,12 +3566,255 @@ void kda_prefill_gfx950(
         (int)path_seqs,
         (float)scale,
         ncu,
+        has_onorm ? reinterpret_cast<const uint16_t*>(onorm_g.data_ptr()) : nullptr,
+        has_onorm ? static_cast<const float*>(onorm_w.data_ptr()) : nullptr,
+        s_og_t,
+        (float)onorm_eps,
         stream);
   };
   if (is_type<bf16_t>(ssm_states.dtype()))
     launch(reinterpret_cast<uint16_t*>(ssm_states.data_ptr()));
   else
     launch(static_cast<float*>(ssm_states.data_ptr()));
+}
+
+// =====================================================================================================================
+// 12. Fast causal_conv1d prefill kernel for gfx950 (width=4, bf16 x/out/states, fp32 weight/bias, SiLU)
+// =====================================================================================================================
+
+DEVI f32x2 conv_silu2(f32x2 x) {
+  return mk2(
+      x[0] * RCP(1.0f + EXP2(-x[0] * LOG2E_F)),
+      x[1] * RCP(1.0f + EXP2(-x[1] * LOG2E_F)));
+}
+
+template <int TW>
+__global__ void __launch_bounds__(256) kda_causal_conv1d_prefill_kernel(
+    const uint16_t* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    uint16_t* __restrict__ conv_states,
+    const int* __restrict__ slots,
+    const uint8_t* __restrict__ has_init,
+    const int* __restrict__ cu,
+    uint16_t* __restrict__ out,
+    int T,
+    int D,
+    int N,
+    int64_t sx_t,
+    int64_t cs_s0,
+    int64_t cs_s2) {
+  const int lane = TID & 63;
+  const int wave = TID >> 6;
+  const int col = (int)blockIdx.x * 512 + lane * 8;
+  if (col >= D) return;
+  const int wid = (int)blockIdx.y * 4 + wave;
+
+  int seq = -1, ch = 0, acc = 0;
+  for (int n = 0; n < N; ++n) {
+    const int len = cu[n + 1] - cu[n];
+    const int cnt = len > 0 ? (len + TW - 1) / TW : 0;
+    if (wid < acc + cnt) {
+      seq = n;
+      ch = wid - acc;
+      break;
+    }
+    acc += cnt;
+  }
+  if (seq < 0) return;
+  const int slot = slots[seq];
+  if (slot < 0) return;
+
+  const int bos = cu[seq];
+  const int eos = cu[seq + 1];
+  const int len = eos - bos;
+  const int t0 = bos + ch * TW;
+  const int t1 = (t0 + TW < eos) ? (t0 + TW) : eos;
+
+  f32x2 w0[4], w1[4], w2[4], w3[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const f32x4 wa = *(const f32x4*)(w + (size_t)(col + 2 * i) * 4);
+    const f32x4 wb = *(const f32x4*)(w + (size_t)(col + 2 * i + 1) * 4);
+    w0[i] = mk2(wa[0], wb[0]);
+    w1[i] = mk2(wa[1], wb[1]);
+    w2[i] = mk2(wa[2], wb[2]);
+    w3[i] = mk2(wa[3], wb[3]);
+  }
+  f32x2 bv[4];
+  if (bias) {
+    const f32x4 b0 = *(const f32x4*)(bias + col);
+    const f32x4 b1 = *(const f32x4*)(bias + col + 4);
+    bv[0] = mk2(b0[0], b0[1]);
+    bv[1] = mk2(b0[2], b0[3]);
+    bv[2] = mk2(b1[0], b1[1]);
+    bv[3] = mk2(b1[2], b1[3]);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      bv[i] = sp2(0.f);
+  }
+
+  u32x4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0}, c2 = {0, 0, 0, 0};
+  if (ch == 0) {
+    uint16_t* cs_base = conv_states + (size_t)slot * (size_t)cs_s0 + col;
+    if (has_init && has_init[seq]) {
+      c0 = *(const u32x4*)(cs_base);
+      c1 = *(const u32x4*)(cs_base + cs_s2);
+      c2 = *(const u32x4*)(cs_base + 2 * cs_s2);
+    }
+    u32x4 ns0, ns1, ns2;
+    if (len >= 3) {
+      ns0 = *(const u32x4*)(x + (size_t)(eos - 3) * (size_t)sx_t + col);
+      ns1 = *(const u32x4*)(x + (size_t)(eos - 2) * (size_t)sx_t + col);
+      ns2 = *(const u32x4*)(x + (size_t)(eos - 1) * (size_t)sx_t + col);
+    } else if (len == 2) {
+      ns0 = c2;
+      ns1 = *(const u32x4*)(x + (size_t)bos * (size_t)sx_t + col);
+      ns2 = *(const u32x4*)(x + (size_t)(bos + 1) * (size_t)sx_t + col);
+    } else {
+      ns0 = c1;
+      ns1 = c2;
+      ns2 = *(const u32x4*)(x + (size_t)bos * (size_t)sx_t + col);
+    }
+    *(u32x4*)(cs_base) = ns0;
+    *(u32x4*)(cs_base + cs_s2) = ns1;
+    *(u32x4*)(cs_base + 2 * cs_s2) = ns2;
+  } else {
+    c0 = *(const u32x4*)(x + (size_t)(t0 - 3) * (size_t)sx_t + col);
+    c1 = *(const u32x4*)(x + (size_t)(t0 - 2) * (size_t)sx_t + col);
+    c2 = *(const u32x4*)(x + (size_t)(t0 - 1) * (size_t)sx_t + col);
+  }
+
+  f32x2 f0[4], f1[4], f2[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    f0[i] = bf2(c0[i]);
+    f1[i] = bf2(c1[i]);
+    f2[i] = bf2(c2[i]);
+  }
+
+  const uint16_t* xp = x + (size_t)t0 * (size_t)sx_t + col;
+  uint16_t* op = out + (size_t)t0 * (size_t)D + col;
+  const int steps = t1 - t0;
+  int k = 0;
+  for (; k + 4 <= steps; k += 4) {
+    const u32x4 r0 = *(const u32x4*)(xp);
+    const u32x4 r1 = *(const u32x4*)(xp + sx_t);
+    const u32x4 r2 = *(const u32x4*)(xp + 2 * sx_t);
+    const u32x4 r3 = *(const u32x4*)(xp + 3 * sx_t);
+    xp += 4 * sx_t;
+    u32x4 rs[4] = {r0, r1, r2, r3};
+    u32x4 os[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const f32x2 f3 = bf2(rs[s][i]);
+        const f32x2 y = bv[i] + f0[i] * w0[i] + f1[i] * w1[i] + f2[i] * w2[i] + f3 * w3[i];
+        os[s][i] = pk2(conv_silu2(y));
+        f0[i] = f1[i];
+        f1[i] = f2[i];
+        f2[i] = f3;
+      }
+    }
+    *(u32x4*)(op) = os[0];
+    *(u32x4*)(op + D) = os[1];
+    *(u32x4*)(op + 2 * D) = os[2];
+    *(u32x4*)(op + 3 * D) = os[3];
+    op += 4 * D;
+  }
+  for (; k < steps; ++k) {
+    const u32x4 c3 = *(const u32x4*)(xp);
+    xp += sx_t;
+    u32x4 ov;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const f32x2 f3 = bf2(c3[i]);
+      const f32x2 y = bv[i] + f0[i] * w0[i] + f1[i] * w1[i] + f2[i] * w2[i] + f3 * w3[i];
+      ov[i] = pk2(conv_silu2(y));
+      f0[i] = f1[i];
+      f1[i] = f2[i];
+      f2[i] = f3;
+    }
+    *(u32x4*)(op) = ov;
+    op += D;
+  }
+}
+
+void kda_causal_conv1d_prefill_gfx950(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView weight,
+    tvm::ffi::TensorView bias,
+    tvm::ffi::TensorView conv_states,
+    tvm::ffi::TensorView cache_indices,
+    tvm::ffi::TensorView has_initial_state,
+    tvm::ffi::TensorView cu_seqlens,
+    tvm::ffi::TensorView output) {
+  using namespace host;
+  auto device = SymbolicDevice{};
+  auto tokens = SymbolicSize{"tokens"};
+  auto dim = SymbolicSize{"dim"};
+  auto slots = SymbolicSize{"slots"};
+  auto seqs = SymbolicSize{"sequences"};
+  TensorMatcher({tokens, dim}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device<kDLGPU>(device).verify(x);
+  TensorMatcher({dim, 4}).with_dtype<float>().with_device(device).verify(weight);
+  TensorMatcher({tokens, dim}).with_dtype<bf16_t>().with_device(device).verify(output);
+  TensorMatcher({slots, dim, 3})
+      .with_strides({-1, 1, -1})
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .verify(conv_states);
+  TensorMatcher({seqs}).with_dtype<int32_t>().with_device(device).verify(cache_indices);
+
+  const int64_t T = tokens.unwrap();
+  const int64_t D = dim.unwrap();
+  const int64_t N = seqs.unwrap();
+  TensorMatcher({N + 1}).with_dtype<int32_t>().with_device(device).verify(cu_seqlens);
+  CHECK_HOST((D & 7) == 0) << "dim must be a multiple of 8";
+  CHECK_HOST((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0) << "x must be 16-byte aligned";
+  CHECK_HOST((reinterpret_cast<uintptr_t>(conv_states.data_ptr()) & 15) == 0) << "conv_states must be 16-byte aligned";
+  const int64_t sx_t = T > 1 ? x.stride(0) : D;
+  const int64_t cs_s0 = conv_states.stride(0);
+  const int64_t cs_s2 = conv_states.stride(2);
+  CHECK_HOST((sx_t & 7) == 0 && sx_t >= D) << "x row stride must be 8-element aligned";
+  CHECK_HOST((cs_s0 & 7) == 0 && (cs_s2 & 7) == 0) << "conv_states strides must be 8-element aligned";
+
+  const bool has_bias = bias.numel() != 0;
+  if (has_bias) {
+    CHECK_HOST(is_type<float>(bias.dtype()) && bias.numel() == D && bias.IsContiguous())
+        << "bias must be contiguous fp32 with D elements";
+  }
+  const bool has_init_arr = has_initial_state.numel() != 0;
+  if (has_init_arr) {
+    TensorMatcher({N}).with_dtype<uint8_t>().with_device(device).verify(has_initial_state);
+  }
+  if (T <= 0 || N <= 0 || D <= 0) return;
+
+  constexpr int TW = 32;
+  const int max_waves = (int)(T / TW + N);
+  const dim3 grid((unsigned)((D + 511) / 512), (unsigned)((max_waves + 3) / 4));
+  const hipStream_t stream = LaunchKernel::resolve_device(x.device());
+  hipLaunchKernelGGL(
+      kda_causal_conv1d_prefill_kernel<TW>,
+      grid,
+      dim3(256),
+      0,
+      stream,
+      reinterpret_cast<const uint16_t*>(x.data_ptr()),
+      static_cast<const float*>(weight.data_ptr()),
+      has_bias ? static_cast<const float*>(bias.data_ptr()) : nullptr,
+      reinterpret_cast<uint16_t*>(conv_states.data_ptr()),
+      static_cast<const int*>(cache_indices.data_ptr()),
+      has_init_arr ? static_cast<const uint8_t*>(has_initial_state.data_ptr()) : nullptr,
+      static_cast<const int*>(cu_seqlens.data_ptr()),
+      reinterpret_cast<uint16_t*>(output.data_ptr()),
+      (int)T,
+      (int)D,
+      (int)N,
+      sx_t,
+      cs_s0,
+      cs_s2);
 }
 
 }  // namespace sglang

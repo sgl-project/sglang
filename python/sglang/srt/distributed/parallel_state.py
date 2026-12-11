@@ -1236,6 +1236,8 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if self._maybe_aiter_reduce_scatter(output, input):
+            return output
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1266,17 +1268,20 @@ class GroupCoordinator:
             )
         elif _is_cpu:
             self._reduce_scatter_tensor(output, input)
-        elif self._maybe_aiter_reduce_scatter(output, input):
-            return
         else:
             reg_reduce_scatter_tensor(output, input, group_name=self.unique_name)
 
     def _has_aiter_custom_reduce_scatter(self) -> bool:
+        if self._deterministic_collectives_enabled():
+            return False
         ca_comm = self.ca_comm
         return (
             ca_comm is not None
             and not getattr(ca_comm, "disabled", True)
-            and hasattr(ca_comm, "should_custom_ar")
+            and (
+                hasattr(ca_comm, "should_custom_rs")
+                or hasattr(ca_comm, "should_custom_ar")
+            )
             and hasattr(ca_comm, "reduce_scatter")
         )
 
@@ -1285,9 +1290,10 @@ class GroupCoordinator:
     ) -> bool:
         # Aiter custom reduce-scatter (ROCm). Mirrors `_all_gather_into_tensor`'s
         # custom all-gather path: an equal-chunk (no variable sizes) reduce-scatter
-        # using the registered symmetric-memory buffers, which is faster than the
-        # generic RCCL kernel for the small, latency-bound decode collective.
-        # Gated by SGLANG_DP_USE_REDUCE_SCATTER. Falls back (returns False)
+        # using the registered symmetric-memory buffers.
+        # Gated by SGLANG_DP_USE_REDUCE_SCATTER and AITER_CUSTOM_RS_MAX_SIZE
+        # (via ca_comm.should_custom_rs(input, 0), independent of AR cutoffs and
+        # bounded by the pre-allocated IPC input pool). Falls back (returns False)
         # for non-ROCm / unsupported shape/size/topology so the caller uses RCCL.
         if not (
             is_hip()
@@ -1296,15 +1302,29 @@ class GroupCoordinator:
             and input.is_contiguous()
             and output.is_contiguous()
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and (
+                getattr(self.ca_comm, "_IS_CAPTURING", False)
+                or torch.cuda.current_stream(input.device)
+                == torch.cuda.default_stream(input.device)
+            )
         ):
             return False
         ca_comm = self.ca_comm
-        # input is the full (pre-reduce) buffer; should_custom_ar bounds its size.
-        if not ca_comm.should_custom_ar(input):
+        # input is the full (pre-reduce) buffer; should_custom_rs checks
+        # AITER_CUSTOM_RS_MAX_SIZE (<= IPC input pool), world_size kernel support,
+        # and dim-0 vectorization alignment. Fall back to should_custom_ar only
+        # for older AITER builds lacking should_custom_rs.
+        if hasattr(ca_comm, "should_custom_rs"):
+            if not ca_comm.should_custom_rs(input, 0):
+                return False
+        elif not ca_comm.should_custom_ar(input):
             return False
         # Equal-chunk only: input rows must split evenly into world_size chunks
-        # matching the per-rank output rows.
-        if input.shape[0] != output.shape[0] * self.world_size:
+        # matching the per-rank output rows and total numel.
+        if (
+            input.shape[0] != output.shape[0] * self.world_size
+            or input.numel() != output.numel() * self.world_size
+        ):
             return False
         if getattr(ca_comm, "_IS_CAPTURING", False):
             if torch.cuda.is_current_stream_capturing():
@@ -1446,6 +1466,11 @@ class GroupCoordinator:
             and output.is_contiguous()
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
             and ca_comm.should_custom_ag(input)
+            and (
+                getattr(ca_comm, "_IS_CAPTURING", False)
+                or torch.cuda.current_stream(input.device)
+                == torch.cuda.default_stream(input.device)
+            )
         ):
             if getattr(ca_comm, "_IS_CAPTURING", False):
                 if torch.cuda.is_current_stream_capturing():
@@ -1502,6 +1527,11 @@ class GroupCoordinator:
             and output.is_contiguous()
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
             and ca_comm.should_custom_ag(input)
+            and (
+                getattr(ca_comm, "_IS_CAPTURING", False)
+                or torch.cuda.current_stream(input.device)
+                == torch.cuda.default_stream(input.device)
+            )
         ):
             return False
         try:

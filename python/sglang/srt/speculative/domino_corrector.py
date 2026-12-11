@@ -555,8 +555,13 @@ class TransformerCorrector(nn.Module):
             out_2d = torch.empty(
                 (bs * num_slots, emb), dtype=wide, device=hidden_2d.device
             )
-            if a16w16_into(hidden_2d, w_hid_bf16, out_2d):
-                hidden_part = out_2d.view(bs, num_slots, emb)
+            if not a16w16_into(hidden_2d, w_hid_bf16, out_2d):
+                # Avoid casting the BF16 weight to FP32 and running an FP32
+                # F.linear fallback when a16w16_into has no FlyDSL entry for M:
+                # run a BF16xBF16 GEMM accumulating directly into FP32 out_2d.
+                if hidden_2d.shape[0] > 0:
+                    torch.mm(hidden_2d, w_hid_bf16.T, out_dtype=wide, out=out_2d)
+            hidden_part = out_2d.view(bs, num_slots, emb)
         if hidden_part is None:
             w_hid_wide = self._head_weight_hid_wide(embed_proj, wide, hidden_size)
             hidden_part = F.linear(hidden_2d.to(wide), w_hid_wide).view(

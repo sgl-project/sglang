@@ -393,10 +393,40 @@ SGL_DEVICE Threshold select_threshold(int tid, Keys& keys, uint32_t& nvalid, Sm&
     const int width = min(kDigitBits, t.shift);
     const int s = t.shift - width;
     const uint32_t mask = (1u << width) - 1u;
-    keys.for_each([&](uint32_t k, int) {
-      const uint32_t u = k - t.kmin;
-      if (high_bits(u, t.shift) == t.prefix) atomicAdd(&sm.hist[(u >> s) & mask], 1u);
-    });
+    if (pass == 0) {
+      // Pass 0 spans the entire [lo, hi] range (high_bits(u, t.shift) == 0 always).
+      // Coalesce the hottest repeated bin (0.0f in ReLU DSA logits, or bin 0) per wave
+      // to eliminate 512-thread LDS atomic contention on a single histogram bin.
+      const uint32_t hot_b = (t.kmin <= 0x80000000u && hi >= 0x80000000u)
+          ? (((0x80000000u - t.kmin) >> s) & mask)
+          : 0u;
+      uint32_t hot_cnt = 0u;
+      keys.for_each([&](uint32_t k, int) {
+        const uint32_t b = ((k - t.kmin) >> s) & mask;
+        if (b == hot_b) {
+          ++hot_cnt;
+        } else {
+          atomicAdd(&sm.hist[b], 1u);
+        }
+      });
+      hot_cnt = wave_sum(hot_cnt);
+      if (lane == 0 && hot_cnt) atomicAdd(&sm.hist[hot_b], hot_cnt);
+    } else {
+      uint32_t zero_cnt = 0u;
+      keys.for_each([&](uint32_t k, int) {
+        const uint32_t u = k - t.kmin;
+        if (high_bits(u, t.shift) == t.prefix) {
+          const uint32_t b = (u >> s) & mask;
+          if (b == 0u) {
+            ++zero_cnt;
+          } else {
+            atomicAdd(&sm.hist[b], 1u);
+          }
+        }
+      });
+      zero_cnt = wave_sum(zero_cnt);
+      if (lane == 0 && zero_cnt) atomicAdd(&sm.hist[0], zero_cnt);
+    }
     lds_barrier();
     // Each thread reads and zeroes its 4 disjoint bins before block_inclusive_scan's barrier,
     // leaving sm.hist[0..bins-1] zeroed for the next pass (bins is monotonically non-increasing).
@@ -439,28 +469,109 @@ SGL_DEVICE void emit_selected(int tid, Keys& keys, const Threshold& t, uint32_t 
 
 template <int kPer>
 struct FloatRowKeys {
+  static_assert(kPer % 4 == 0, "kPer must be a multiple of 4");
+  static constexpr int kVecPer = kPer / 4;
   uint32_t key[kPer];
   const float* s;
   int n;
   int tid;
+  bool vec4;
+
+  // Keep wave-uniform base pointer in SGPRs so LLVM LICM does not hoist 64-bit
+  // VGPR addresses per unrolled slot (cuts VGPRs by 20-36, preserving bpsm>=2).
+  SGL_DEVICE const float* uniform_s() const {
+    const uint64_t addr = reinterpret_cast<uint64_t>(s);
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(addr)));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(addr >> 32)));
+    return reinterpret_cast<const float*>((static_cast<uint64_t>(hi) << 32) | lo);
+  }
 
   SGL_DEVICE void load() {
+    const float* base = uniform_s();
+    vec4 = (reinterpret_cast<uintptr_t>(base) & 15u) == 0u;
+    int t = tid;
+    asm volatile("" : "+v"(t));
+    if (vec4) {
+      const float4* base4 = reinterpret_cast<const float4*>(base);
+      const int n4 = n >> 2;
 #pragma unroll
-    for (int j = 0; j < kPer; ++j) {
-      const int i = j * kThreads + tid;
-      key[j] = i < n ? ordered_key(s[i]) : 0u;
+      for (int j = 0; j < kVecPer; ++j) {
+        const int i4 = j * kThreads + t;
+        if (i4 < n4) {
+          const float4 v = base4[i4];
+          key[4 * j + 0] = ordered_key(v.x);
+          key[4 * j + 1] = ordered_key(v.y);
+          key[4 * j + 2] = ordered_key(v.z);
+          key[4 * j + 3] = ordered_key(v.w);
+        } else if (i4 == n4) {
+          const int i = i4 << 2;
+          key[4 * j + 0] = (i + 0 < n) ? ordered_key(base[i + 0]) : 0u;
+          key[4 * j + 1] = (i + 1 < n) ? ordered_key(base[i + 1]) : 0u;
+          key[4 * j + 2] = (i + 2 < n) ? ordered_key(base[i + 2]) : 0u;
+          key[4 * j + 3] = 0u;
+        } else {
+          key[4 * j + 0] = 0u;
+          key[4 * j + 1] = 0u;
+          key[4 * j + 2] = 0u;
+          key[4 * j + 3] = 0u;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kPer; ++j) {
+        const int i = j * kThreads + t;
+        key[j] = i < n ? ordered_key(base[i]) : 0u;
+      }
     }
   }
 
   template <class F>
   SGL_DEVICE void for_each(F&& f) {
+    int t = tid;
+    asm volatile("" : "+v"(t));
+    if (vec4) {
+      const int n4 = n >> 2;
 #pragma unroll
-    for (int j = 0; j < kPer; ++j) {
-      const int i = j * kThreads + tid;
-      if (i < n) f(key[j], i);
+      for (int j = 0; j < kVecPer; ++j) {
+        const int i4 = j * kThreads + t;
+        const int i = i4 << 2;
+        if (i4 < n4) {
+          f(key[4 * j + 0], i + 0);
+          f(key[4 * j + 1], i + 1);
+          f(key[4 * j + 2], i + 2);
+          f(key[4 * j + 3], i + 3);
+        } else if (i4 == n4) {
+          if (i + 0 < n) f(key[4 * j + 0], i + 0);
+          if (i + 1 < n) f(key[4 * j + 1], i + 1);
+          if (i + 2 < n) f(key[4 * j + 2], i + 2);
+        }
+      }
+      if (n > kPer * kThreads) {
+        const float* base = uniform_s();
+        const float4* base4 = reinterpret_cast<const float4*>(base);
+        for (int i4 = kVecPer * kThreads + t; i4 < n4; i4 += kThreads) {
+          const float4 v = base4[i4];
+          const int i = i4 << 2;
+          f(ordered_key(v.x), i + 0);
+          f(ordered_key(v.y), i + 1);
+          f(ordered_key(v.z), i + 2);
+          f(ordered_key(v.w), i + 3);
+        }
+        const int tail = (n4 << 2) + t;
+        if (tail < n) f(ordered_key(base[tail]), tail);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kPer; ++j) {
+        const int i = j * kThreads + t;
+        if (i < n) f(key[j], i);
+      }
+      if (n > kPer * kThreads) {
+        const float* base = uniform_s();
+        for (int i = kPer * kThreads + t; i < n; i += kThreads)
+          f(ordered_key(base[i]), i);
+      }
     }
-    for (int i = kPer * kThreads + tid; i < n; i += kThreads)
-      f(ordered_key(s[i]), i);
   }
 };
 
@@ -621,8 +732,17 @@ __global__ __launch_bounds__(kThreads, 2) void dcp_ll_local_chunk_kernel(
   const int nch = local_chunk_count<kPer>(len, min_chunks, max_chunks);
   if (c >= nch) return;
 
-  const int begin = c * kChunk;
-  const int end = (c == nch - 1) ? len : begin + kChunk;
+  // Partition [0, len) evenly across nch chunks on 64-float (256 B) boundaries
+  // so every chunk stays coalesced, 16-byte aligned for float4 loads, and balanced.
+  int begin, end;
+  if (nch <= 1) {
+    begin = 0;
+    end = len;
+  } else {
+    const int chunk = (((len + nch - 1) / nch) + 63) & ~63;
+    begin = min(c * chunk, len);
+    end = (c == nch - 1) ? len : min(begin + chunk, len);
+  }
   uint32_t* ok = chunk_keys + (row * max_chunks + c) * kCandK;
   int32_t* op = chunk_pos + (row * max_chunks + c) * kCandK;
 
@@ -1021,7 +1141,7 @@ inline int max_resident_ctas(int dev_id) {
   return cap;
 }
 
-template <int kWorld, int kPer, bool kStop>
+template <int kWorld, int kSinglePer, int kChunkPer, bool kStop>
 struct DcpLLTopKKernel {
   static void run_chunked(
       int64_t comm,
@@ -1054,7 +1174,7 @@ struct DcpLLTopKKernel {
     RuntimeCheck(chunk_pos.size(0) == rows && chunk_pos.size(1) == max_chunks && chunk_pos.size(2) == CandTraits<kWorld>::kCandK, "chunk_pos shape");
 
     LaunchKernel(dim3(static_cast<uint32_t>(rows), static_cast<uint32_t>(max_chunks)), kThreads, logits.device())(
-        dcp_ll_local_chunk_kernel<kWorld, kPer>,
+        dcp_ll_local_chunk_kernel<kWorld, kChunkPer>,
         static_cast<const float*>(logits.data_ptr()),
         logits.stride(0),
         static_cast<const int32_t*>(local_lens.data_ptr()),
@@ -1092,9 +1212,9 @@ struct DcpLLTopKKernel {
     p.rank = communicator->rank_;
 
     const DLDevice dev = logits.device();
-    const int64_t grid_ctas = std::min<int64_t>(rows, max_resident_ctas<kWorld, kPer, true, kStop>(dev.device_id));
+    const int64_t grid_ctas = std::min<int64_t>(rows, max_resident_ctas<kWorld, kChunkPer, true, kStop>(dev.device_id));
     LaunchKernel(static_cast<uint32_t>(grid_ctas), kThreads, dev)(
-        dcp_ll_topk_kernel<kWorld, kPer, true, kStop>, p);
+        dcp_ll_topk_kernel<kWorld, kChunkPer, true, kStop>, p);
   }
 
   static void run_single(
@@ -1148,9 +1268,9 @@ struct DcpLLTopKKernel {
     p.rank = communicator->rank_;
 
     const DLDevice dev = logits.device();
-    const int64_t grid_ctas = std::min<int64_t>(rows, max_resident_ctas<kWorld, kPer, false, kStop>(dev.device_id));
+    const int64_t grid_ctas = std::min<int64_t>(rows, max_resident_ctas<kWorld, kSinglePer, false, kStop>(dev.device_id));
     LaunchKernel(static_cast<uint32_t>(grid_ctas), kThreads, dev)(
-        dcp_ll_topk_kernel<kWorld, kPer, false, kStop>, p);
+        dcp_ll_topk_kernel<kWorld, kSinglePer, false, kStop>, p);
   }
 };
 

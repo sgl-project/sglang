@@ -1,9 +1,11 @@
-"""Sparse MLA decode on gfx950 over fp8_ds_mla KV, one query per row (a DCP rank's partial).
+"""Sparse MLA decode on gfx950 over fp8_ds_mla or BF16 KV, one query per row (a DCP rank's partial).
 
 Same contract as `triton_sparse_mla_decode_splitk` with `return_lse=True` and `topk_length`.
-Q's NoPE is quantized to MXFP8 directly in registers in the kernel prologue (no separate
-Triton quant kernel or HBM temp buffers), and V is read directly from FP8 KV rows in LDS
-via gfx950 ds_read_b64_tr_b8 (41.25 KiB LDS, bpsm = 2..3, XCD L2 swizzled).
+For fp8_ds_mla KV (656 B/row), Q's NoPE is quantized to MXFP8 directly in registers in the
+kernel prologue and V is read directly from FP8 KV rows in LDS via gfx950 ds_read_b64_tr_b8
+(41.25 KiB LDS, bpsm = 2..3, XCD L2 swizzled). For BF16 KV (1152 B/row: 512 NoPE + 64 RoPE),
+both QK and PV use native BF16 MFMA with gfx950 ds_read_b64_tr_b16 (73.25 KiB LDS, bpsm = 2,
+zero FP8 dequant, 0 spills).
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-D_V, D_ROPE, ROW_BYTES, TILE = 512, 64, 656, 32
+D_V, D_ROPE, ROW_BYTES, ROW_BYTES_BF16, TILE = 512, 64, 656, 1152, 32
 
 _CFLAGS = [
     "-O3",
@@ -39,9 +41,27 @@ def _jit_module() -> Module:
 
 
 def supports_sparse_mla_decode_gfx950(
-    q_nope: torch.Tensor, kv: torch.Tensor, d_v: int
+    q_nope: torch.Tensor,
+    kv: torch.Tensor,
+    d_v: int,
+    *,
+    allow_bf16: bool = True,
 ) -> bool:
     heads = q_nope.shape[1]
+    row_bytes = kv.shape[-1] * kv.element_size()
+    kv_ok = (
+        kv.ndim >= 2
+        and kv.stride(-1) == 1
+        and kv.stride(0) * kv.element_size() == row_bytes
+        and (
+            row_bytes == ROW_BYTES
+            or (
+                allow_bf16
+                and kv.dtype == torch.bfloat16
+                and row_bytes == ROW_BYTES_BF16
+            )
+        )
+    )
     return (
         d_v == D_V
         and heads > 0
@@ -51,7 +71,7 @@ def supports_sparse_mla_decode_gfx950(
         and q_nope.stride(-1) == 1
         and q_nope.stride(0) % 8 == 0
         and q_nope.stride(1) % 8 == 0
-        and kv.shape[-1] * kv.element_size() == ROW_BYTES
+        and kv_ok
         and kv.shape[0] < (1 << 31)
     )
 
@@ -160,14 +180,18 @@ def sparse_mla_decode_gfx950(
     prequant_q: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     warps: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sparse MLA decode of one query per row over fp8_ds_mla KV rows.
+    """Sparse MLA decode of one query per row over fp8_ds_mla or BF16 KV rows.
 
     q_nope [R, H, 512] / q_rope [R, H, 64] bf16 (16-B aligned row / head strides, unit last dim),
-    kv [N, 1, 656] fp8_ds_mla rows, indices [R, 1, topk] int32 slots of which row r reads its
-    first topk_length[r]. Returns ([1, R, H, 512] bf16, [R, H] fp32 natural-log LSE, -inf for
-    rows with no key)."""
+    kv [N, 1, 656] fp8_ds_mla or [N, 1, 576] bf16 rows, indices [R, 1, topk] int32 slots of which
+    row r reads its first topk_length[r]. Returns ([1, R, H, 512] bf16, [R, H] fp32 natural-log LSE,
+    -inf for rows with no key)."""
     del prequant_q  # Q quantization is fused in registers inside the kernel prologue.
     R, H, _ = q_nope.shape
+    row_bytes = kv.shape[-1] * kv.element_size()
+    assert row_bytes in (ROW_BYTES, ROW_BYTES_BF16), (
+        f"kv row width must be {ROW_BYTES} B (fp8_ds_mla) or {ROW_BYTES_BF16} B (bf16), got {row_bytes} B"
+    )
     idx = indices.reshape(R, -1)
     assert idx.is_contiguous() and idx.dtype == torch.int32
     assert topk_length.dtype == torch.int32 and topk_length.numel() >= R
@@ -193,7 +217,7 @@ def sparse_mla_decode_gfx950(
     _jit_module().run(
         q_nope,
         q_rope,
-        kv.view(torch.uint8).reshape(-1, ROW_BYTES),
+        kv.view(torch.uint8).reshape(-1, row_bytes),
         idx,
         topk_length,
         o_acc,

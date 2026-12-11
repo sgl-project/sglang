@@ -1,12 +1,21 @@
 // DSA sparse MLA prefill on gfx950 for fp8_ds_mla KV rows (656 B: 512 fp8 e4m3 NoPE,
-// 4 fp32 per-128 scales, 64 bf16 RoPE), H <= 16 heads, BF16 MFMA with FP32 accumulation.
+// 4 fp32 per-128 scales, 64 bf16 RoPE), H <= 16 heads.
+//
+// Default path (kUseFp8=true): fused register-only BF16 -> MXFP8 Q quantization in the prologue +
+// native gfx950 v_mfma_scale_f32_16x16x128_f8f6f4 for QK (2x MFMA throughput, zero QK dequant),
+// BF16 MFMA for RoPE, and software-pipelined ds_read_b64_tr_b8 FP8-V PV with exact fp32 group
+// scales. Set SGLANG_ROCM_SPARSE_MLA_PREFILL_FP8=0 for the BF16 QK fallback path.
 //
 // One CTA per query token, 4 waves. Wave w owns NoPE scale group w (dims [128w, 128w+128)):
 // it computes that group's QK partial and that group's 128 output dims, so no wave repeats
 // another's dot or fp8 convert. The 4 QK partials of a 32-key tile are summed through LDS.
 // QK runs as S^T = K Q^T and PV as O^T = V^T P^T so that every lane owns one head
 // (lane % 16): softmax stats, P and the output accumulator never change lanes.
-// fp8 converts are exact (unit scale); group scales go onto the QK partial and onto P.
+//
+// LDS KV tiles pad +128 B between keys 0..15 and keys 16..31 (global KV stride stays 656 B) so
+// ds_read_b128 (QK/RoPE) and ds_read_b64_tr_b8 (PV) are 1-way bank-conflict-free on gfx950
+// 64-bank LDS while keeping total LDS at 50.7 KiB (bpsm = 3). In prefill (!kSplit), a CTA-uniform
+// 64-tile validity bitmask skips all-(-1) causal padding tiles before issuing DMA or MFMA.
 //
 // kSplit (decode / verify batches too small to fill the GPU one row per CTA): grid.y CTAs share
 // a row, each over a contiguous range of its key tiles, and leave the unnormalized output, the
@@ -31,17 +40,20 @@ typedef __bf16 bf16x8 __attribute__((ext_vector_type(8)));
 typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
 typedef float floatx4 __attribute__((ext_vector_type(4)));
 typedef int intx2 __attribute__((ext_vector_type(2)));
+typedef int i32x4 __attribute__((ext_vector_type(4)));
+typedef int i32x8 __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(3))) intx2 lds_intx2;
 typedef unsigned uintx2 __attribute__((ext_vector_type(2)));
 
 constexpr int kDv = 512;
-constexpr int kRow = 656;
+constexpr int kRow = 656;       // Global KV row stride in bytes (unchanged)
+constexpr int kHalfPad = 128;   // LDS pad between keys 0..15 and 16..31 -> 1-way conflict-free on gfx950 64-bank LDS
 constexpr int kScaleOff = 512;
 constexpr int kRopeOff = 528;
 constexpr int kKeys = 32;  // keys per tile
 constexpr int kWaves = 4;
 constexpr int kThreads = 64 * kWaves;
-constexpr int kTileBytes = kKeys * kRow;
+constexpr int kLdsTileBytes = kKeys * kRow + kHalfPad;  // 21,120 B per stage
 constexpr int kRowChunks = kRow / 16;  // 41 16-B chunks per row
 constexpr int kRowsPerWave = kKeys / kWaves;
 constexpr int kStages = 2;  // KV tiles in flight
@@ -73,6 +85,63 @@ struct Params {
   int dcp_num_slots;             // total slots per rank in gathered buffer
 };
 
+SGL_DEVICE float bf16_lo(uint32_t w) {
+  return __uint_as_float(w << 16);
+}
+SGL_DEVICE float bf16_hi(uint32_t w) {
+  return __uint_as_float(w & 0xFFFF0000u);
+}
+SGL_DEVICE float clamp_fp8(float v) {
+  return fminf(fmaxf(v, -448.0f), 448.0f);
+}
+// Smallest power of two >= v, biased by +127 (UE8M0 in [1, 254]).
+SGL_DEVICE uint32_t e8m0_ceil(float v) {
+  const uint32_t b = __float_as_uint(v);
+  int e = static_cast<int>((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0 ? 1 : 0);
+  e = e < 1 ? 1 : (e > 254 ? 254 : e);
+  return static_cast<uint32_t>(e);
+}
+SGL_DEVICE float rcp_pow2_e8m0(uint32_t code) {
+  return code <= 253u ? __uint_as_float((254u - code) << 23) : 0x1p-127f;
+}
+// Quantize 32 contiguous bf16 channels held by one lane into 32 OCP E4M3FN bytes + UE8M0 scale.
+SGL_DEVICE void quant32_bf16_to_mxfp8(
+    const i32x4& x0,
+    const i32x4& x1,
+    const i32x4& x2,
+    const i32x4& x3,
+    i32x8& out_fp8,
+    uint32_t& out_code) {
+  const uint32_t w[16] = {
+      static_cast<uint32_t>(x0[0]), static_cast<uint32_t>(x0[1]),
+      static_cast<uint32_t>(x0[2]), static_cast<uint32_t>(x0[3]),
+      static_cast<uint32_t>(x1[0]), static_cast<uint32_t>(x1[1]),
+      static_cast<uint32_t>(x1[2]), static_cast<uint32_t>(x1[3]),
+      static_cast<uint32_t>(x2[0]), static_cast<uint32_t>(x2[1]),
+      static_cast<uint32_t>(x2[2]), static_cast<uint32_t>(x2[3]),
+      static_cast<uint32_t>(x3[0]), static_cast<uint32_t>(x3[1]),
+      static_cast<uint32_t>(x3[2]), static_cast<uint32_t>(x3[3]),
+  };
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    amax = fmaxf(amax, fmaxf(fabsf(bf16_lo(w[i])), fabsf(bf16_hi(w[i]))));
+  }
+  const uint32_t code = e8m0_ceil(fmaxf(amax, 1e-30f) * (1.0f / 448.0f));
+  out_code = code;
+  const float inv = rcp_pow2_e8m0(code);
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    const float a = clamp_fp8(bf16_lo(w[2 * q]) * inv);
+    const float b = clamp_fp8(bf16_hi(w[2 * q]) * inv);
+    const float c = clamp_fp8(bf16_lo(w[2 * q + 1]) * inv);
+    const float d = clamp_fp8(bf16_hi(w[2 * q + 1]) * inv);
+    int pk = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    pk = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, pk, true);
+    out_fp8[q] = pk;
+  }
+}
+
 SGL_DEVICE bf16x8 cvt_fp8x8(intx2 v) {
   const bf16x2 a = __builtin_amdgcn_cvt_scalef32_pk_bf16_fp8(v[0], 1.0f, false);
   const bf16x2 b = __builtin_amdgcn_cvt_scalef32_pk_bf16_fp8(v[0], 1.0f, true);
@@ -90,6 +159,11 @@ SGL_DEVICE void lds_barrier() {
 
 SGL_DEVICE floatx4 mfma(bf16x8 a, bf16x8 b, floatx4 c) {
   return __builtin_amdgcn_mfma_f32_16x16x32_bf16(a, b, c, 0, 0, 0);
+}
+
+SGL_DEVICE floatx4 mfma_fp8_scale(i32x8 a, i32x8 b, floatx4 c, uint32_t sa, uint32_t sb) {
+  return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(
+      a, b, c, 0, 0, 0, static_cast<int>(sa), 0, static_cast<int>(sb));
 }
 
 constexpr int kBufferConfig = 0x00020000;  // gfx950 raw buffer descriptor word 3
@@ -116,11 +190,12 @@ SGL_DEVICE float xsum16(float x) {
 
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
 // LDS DMA (lanes 0..40 move one 16-B chunk each), addressed from wave-uniform indices.
-template <bool kSplit, bool kFusedCombine = false, bool kDcpRemap = false, bool kFast32 = false>
+template <bool kSplit, bool kFusedCombine = false, bool kDcpRemap = false, bool kFast32 = false, bool kUseFp8 = true>
 __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const Params p) {
-  __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
+  __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kLdsTileBytes];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];  // 0 or -inf per key
   __shared__ floatx4 s_red[kWaves][2][64];
+  __shared__ uint64_t s_tile_valid[kWaves];
 
   // Blocks go round-robin over the 8 XCDs; give each XCD a contiguous token range so that
   // neighbouring tokens, whose top-k sets overlap, share that XCD's L2.
@@ -149,18 +224,52 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
   const int dcp_kv_start = kDcpRemap ? __builtin_amdgcn_readfirstlane(p.dcp_kv_start[t]) : 0;
   const int dcp_slot_base = kDcpRemap ? __builtin_amdgcn_readfirstlane(p.dcp_slot_base[t]) : 0;
 
-  // Q^T as the QK B operand: col = head n, k = dims (g * 8 + j) of each 32-dim step.
+  // Q^T as the QK B operand: col = head n.
+  // kUseFp8=true: register-only BF16 -> MXFP8 quant + ds_bpermute for 16x16x128 FP8 MFMA.
+  // kUseFp8=false: BF16 Q^T for 16x16x32 BF16 MFMA fallback.
   const bf16x8 zero8 = {};
   const bool head_ok = n < p.H;
-  bf16x8 qn[4];
+  bf16x8 qn_bf16[4];
+  i32x8 qn_fp8 = {};
+  uint32_t scale_q = 127u;
   bf16x8 qr = zero8;
   const int rks = w & 1;   // this wave's RoPE k-step
   const int rnb = w >> 1;  // ... and key half
   {
-    const __bf16* qp = p.q_nope + t * p.sqn_t + n * p.sqn_h + w * 128 + g * 8;
+    if constexpr (kUseFp8) {
+      const i32x4 z4 = {0, 0, 0, 0};
+      const __bf16* qnp = p.q_nope + t * p.sqn_t + n * p.sqn_h + w * 128 + g * 32;
+      i32x4 x0 = z4, x1 = z4, x2 = z4, x3 = z4;
+      if (head_ok) {
+        const i32x4* src = reinterpret_cast<const i32x4*>(qnp);
+        x0 = src[0];
+        x1 = src[1];
+        x2 = src[2];
+        x3 = src[3];
+      }
+      i32x8 q_raw;
+      quant32_bf16_to_mxfp8(x0, x1, x2, x3, q_raw, scale_q);
+      // gfx950 mfma_scale_f32_16x16x128_f8f6f4 maps lane (n, g)'s data to
+      // v[0..3] = K[g*16..g*16+15], v[4..7] = K[64+g*16..64+g*16+15], while
+      // lane (n, g)'s scale applies to MXFP8 block g = K[g*32..g*32+31].
+      const int src0 = (((g >> 1) << 4) | n) << 2;
+      const int src1 = (((2 + (g >> 1)) << 4) | n) << 2;
+      const bool take_hi = (g & 1) != 0;
 #pragma unroll
-    for (int ks = 0; ks < 4; ++ks)
-      qn[ks] = head_ok ? *reinterpret_cast<const bf16x8*>(qp + ks * 32) : zero8;
+      for (int i = 0; i < 4; ++i) {
+        const int lo0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[i]);
+        const int hi0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[4 + i]);
+        qn_fp8[i] = take_hi ? hi0 : lo0;
+        const int lo1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[i]);
+        const int hi1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[4 + i]);
+        qn_fp8[4 + i] = take_hi ? hi1 : lo1;
+      }
+    } else {
+      const __bf16* qp = p.q_nope + t * p.sqn_t + n * p.sqn_h + w * 128 + g * 8;
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks)
+        qn_bf16[ks] = head_ok ? *reinterpret_cast<const bf16x8*>(qp + ks * 32) : zero8;
+    }
     if (head_ok) qr = *reinterpret_cast<const bf16x8*>(p.q_rope + t * p.sqr_t + n * p.sqr_h + rks * 32 + g * 8);
   }
 
@@ -172,6 +281,7 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
   const __amdgpu_buffer_rsrc_t rsrc_none =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, 0, kBufferConfig);
   const uint32_t lds_kv0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&s_kv[0][0]));
+  const uint32_t wave_half_pad = (w >= 2) ? static_cast<uint32_t>(kHalfPad) : 0u;
   const uint32_t voff_lane = static_cast<uint32_t>(l * 16);
 
   // Online softmax state for head n (identical in all 4 waves), log2 domain.
@@ -188,33 +298,46 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
   // the keys this lane holds in the QK C layout.
   const int v_j = n >> 1;
   const int v_key = v_j < 4 ? g * 4 + v_j : 16 + g * 4 + (v_j - 4);
-  const int v_off = v_key * kRow + w * 128 + (n & 1) * 8;
+  const int v_off = v_key * kRow + (v_key >= 16 ? kHalfPad : 0) + w * 128 + (n & 1) * 8;
 
   auto compute_tile = [&](int stage) {
     const uint8_t* kvs = s_kv[stage];
 
     // ---- QK partial over this wave's 128 NoPE dims: S^T[key, head] ----
     floatx4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0};
-    {
+    if constexpr (kUseFp8) {
+      // Native MXFP8 16x16x128 scaled MFMA: K uses unit hardware scale (127 = 2^0) and applies
+      // exact fp32 group scales sc0/sc1 below (bit-exact for power-of-two AND exact for arbitrary fp32).
+      const uint8_t* r0 = kvs + n * kRow + w * 128 + g * 16;
+      const uint8_t* r1 = r0 + 16 * kRow + kHalfPad;
+      const i32x4 a0 = *reinterpret_cast<const i32x4*>(r0);
+      const i32x4 a1 = *reinterpret_cast<const i32x4*>(r0 + 64);
+      const i32x4 b0 = *reinterpret_cast<const i32x4*>(r1);
+      const i32x4 b1 = *reinterpret_cast<const i32x4*>(r1 + 64);
+      const i32x8 kv0 = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7);
+      const i32x8 kv1 = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7);
+      c0 = mfma_fp8_scale(kv0, qn_fp8, c0, 127u, scale_q);
+      c1 = mfma_fp8_scale(kv1, qn_fp8, c1, 127u, scale_q);
+    } else {
       const uint8_t* r0 = kvs + n * kRow + w * 128 + g * 8;
-      const uint8_t* r1 = r0 + 16 * kRow;
+      const uint8_t* r1 = r0 + 16 * kRow + kHalfPad;
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
-        c0 = mfma(cvt_fp8x8(*reinterpret_cast<const intx2*>(r0 + ks * 32)), qn[ks], c0);
-        c1 = mfma(cvt_fp8x8(*reinterpret_cast<const intx2*>(r1 + ks * 32)), qn[ks], c1);
+        c0 = mfma(cvt_fp8x8(*reinterpret_cast<const intx2*>(r0 + ks * 32)), qn_bf16[ks], c0);
+        c1 = mfma(cvt_fp8x8(*reinterpret_cast<const intx2*>(r1 + ks * 32)), qn_bf16[ks], c1);
       }
     }
     float sc0[4], sc1[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       sc0[i] = *reinterpret_cast<const float*>(kvs + (g * 4 + i) * kRow + kScaleOff + 4 * w);
-      sc1[i] = *reinterpret_cast<const float*>(kvs + (16 + g * 4 + i) * kRow + kScaleOff + 4 * w);
+      sc1[i] = *reinterpret_cast<const float*>(kvs + (16 + g * 4 + i) * kRow + kHalfPad + kScaleOff + 4 * w);
       c0[i] *= sc0[i];
       c1[i] *= sc1[i];
     }
     {
-      const bf16x8 kr =
-          *reinterpret_cast<const bf16x8*>(kvs + (rnb * 16 + n) * kRow + kRopeOff + (rks * 32 + g * 8) * 2);
+      const bf16x8 kr = *reinterpret_cast<const bf16x8*>(
+          kvs + (rnb * 16 + n) * kRow + (rnb ? kHalfPad : 0) + kRopeOff + (rks * 32 + g * 8) * 2);
       if (rnb == 0)
         c0 = mfma(kr, qr, c0);
       else
@@ -266,21 +389,28 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
     }
     l_i += psum;
 
-    // ---- PV over this wave's 128 output dims: O^T[dim, head] ----
+    // ---- PV over this wave's 128 output dims: O^T[dim, head], software-pipelined ds_read_b64_tr_b8 ----
+    __builtin_amdgcn_sched_barrier(0);
+    intx2 v_cur = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off));
 #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
-      const intx2 v = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + nb * 16));
-      acc[nb] = mfma(cvt_fp8x8(v), pb, acc[nb]);
+      intx2 v_nxt;
+      if (nb + 1 < 8) {
+        v_nxt = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + (nb + 1) * 16));
+      }
+      acc[nb] = mfma(cvt_fp8x8(v_cur), pb, acc[nb]);
+      if (nb + 1 < 8) v_cur = v_nxt;
     }
   };
 
   if constexpr (!kSplit) {
     // Prefill path: preload 64-tile chunks (512 indices/wave = 8 VGPRs/lane) with vectorized
-    // dcp_remap applied once before the inner loop, eliminating global index loads and stray
-    // compiler-inserted vmcnt(0) stalls inside the main loop.
+    // dcp_remap and a CTA-uniform 64-tile validity bitmask that skips all-(-1) causal tiles
+    // cleanly before launching DMA or MFMA.
     const int sub_t_lane = l >> 3;
     const int row_w_lane = l & 7;
-    auto preload_chunk = [&](int tile_base, int idx_buf[8]) {
+    auto preload_chunk = [&](int tile_base, int idx_buf[8]) -> uint64_t {
+      uint64_t my_valid = 0ull;
 #pragma unroll
       for (int b = 0; b < 8; ++b) {
         const int k = (tile_base + b * 8 + sub_t_lane) * kKeys + kRowsPerWave * w + row_w_lane;
@@ -294,7 +424,15 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
           }
         }
         idx_buf[b] = v;
+        const uint64_t vmask = __builtin_amdgcn_ballot_w64(v >= 0);
+        uint32_t m8 = 0u;
+#pragma unroll
+        for (int st = 0; st < 8; ++st) {
+          if ((vmask >> (st * 8)) & 0xFFull) m8 |= (1u << st);
+        }
+        my_valid |= (static_cast<uint64_t>(m8) << (b * 8));
       }
+      return my_valid;
     };
     auto issue_tile_ids = [&](int stage, int reg_b, int sub_t) {
       if (sub_t_lane == sub_t) {
@@ -302,7 +440,7 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
       }
       if (l < kRowChunks) {
         const uint32_t stage_base = __builtin_amdgcn_readfirstlane(
-            lds_kv0 + static_cast<uint32_t>(stage * kTileBytes + kRowsPerWave * w * kRow));
+            lds_kv0 + static_cast<uint32_t>(stage * kLdsTileBytes + kRowsPerWave * w * kRow) + wave_half_pad);
 #pragma unroll
         for (int r = 0; r < kRowsPerWave; ++r) {
           const int id = __builtin_amdgcn_readlane(reg_b, sub_t * 8 + r);
@@ -335,36 +473,55 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
     for (int tile_base = 0; tile_base < ntiles; tile_base += 64) {
       const int chunk_tiles = min(64, ntiles - tile_base);
       int idx_buf[8];
-      preload_chunk(tile_base, idx_buf);
-      if (tile_base > 0) lds_barrier();
-      issue_tile_ids(0, idx_buf[0], 0);
-      const int n_batches = (chunk_tiles + 7) >> 3;
-      for (int b = 0; b < n_batches; ++b) {
-        const int reg_cur = idx_buf[b];
-        const int reg_nxt = (b + 1 < n_batches) ? idx_buf[b + 1] : -1;
-        const int st_end = min(8, chunk_tiles - b * 8);
+      const uint64_t my_valid = preload_chunk(tile_base, idx_buf);
+      if (l == 0) s_tile_valid[w] = my_valid;
+      lds_barrier();
+      uint64_t active = s_tile_valid[0] | s_tile_valid[1] | s_tile_valid[2] | s_tile_valid[3];
+      if (chunk_tiles < 64) active &= ((1ull << chunk_tiles) - 1ull);
+      const uint32_t act_lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(active));
+      const uint32_t act_hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(active >> 32));
+      active = (static_cast<uint64_t>(act_hi) << 32) | static_cast<uint64_t>(act_lo);
+      if (active == 0ull) {
+        lds_barrier();
+        continue;
+      }
+      auto get_idx_reg = [&](int b) -> int {
+        const int a0 = (b & 1) ? idx_buf[1] : idx_buf[0];
+        const int a1 = (b & 1) ? idx_buf[3] : idx_buf[2];
+        const int a2 = (b & 1) ? idx_buf[5] : idx_buf[4];
+        const int a3 = (b & 1) ? idx_buf[7] : idx_buf[6];
+        const int b0 = (b & 2) ? a1 : a0;
+        const int b1 = (b & 2) ? a3 : a2;
+        return (b & 4) ? b1 : b0;
+      };
+      const int t0 = __builtin_ctzll(active);
+      active &= active - 1ull;
+      issue_tile_ids(0, get_idx_reg(t0 >> 3), t0 & 7);
 #pragma unroll 1
-        for (int st = 0; st < st_end; st += 2) {
-          // Even sub-tile (stage 0)
-          asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-          lds_barrier();
-          const bool has1 = (st + 1 < st_end) || (b + 1 < n_batches);
-          const int r1 = (st + 1 < st_end) ? reg_cur : reg_nxt;
-          const int s1 = (st + 1 < st_end) ? (st + 1) : 0;
-          if (has1) issue_tile_ids(1, r1, s1);
-          compute_tile(0);
-
-          if (st + 1 < st_end) {
-            // Odd sub-tile (stage 1)
-            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-            lds_barrier();
-            const bool has2 = (st + 2 < st_end) || (b + 1 < n_batches);
-            const int r2 = (st + 2 < st_end) ? reg_cur : reg_nxt;
-            const int s2 = (st + 2 < st_end) ? (st + 2) : 0;
-            if (has2) issue_tile_ids(0, r2, s2);
-            compute_tile(1);
-          }
+      while (true) {
+        // Stage 0
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        lds_barrier();
+        const bool has1 = (active != 0ull);
+        if (has1) {
+          const int t1 = __builtin_ctzll(active);
+          active &= active - 1ull;
+          issue_tile_ids(1, get_idx_reg(t1 >> 3), t1 & 7);
         }
+        compute_tile(0);
+        if (!has1) break;
+
+        // Stage 1
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        lds_barrier();
+        const bool has2 = (active != 0ull);
+        if (has2) {
+          const int t2 = __builtin_ctzll(active);
+          active &= active - 1ull;
+          issue_tile_ids(0, get_idx_reg(t2 >> 3), t2 & 7);
+        }
+        compute_tile(1);
+        if (!has2) break;
       }
     }
   } else {
@@ -379,7 +536,7 @@ __global__ __launch_bounds__(kThreads, 3) void sparse_mla_prefill_kernel(const P
       if (l < kRowsPerWave) s_mask[stage][kRowsPerWave * w + l] = vidx >= 0 ? 0.0f : -INFINITY;
       if (l < kRowChunks) {
         const uint32_t stage_base = __builtin_amdgcn_readfirstlane(
-            lds_kv0 + static_cast<uint32_t>(stage * kTileBytes + kRowsPerWave * w * kRow));
+            lds_kv0 + static_cast<uint32_t>(stage * kLdsTileBytes + kRowsPerWave * w * kRow) + wave_half_pad);
 #pragma unroll
         for (int r = 0; r < kRowsPerWave; ++r) {
           int id = __builtin_amdgcn_readlane(vidx, r);
@@ -544,7 +701,7 @@ __global__ __launch_bounds__(128) void sparse_mla_split_combine_kernel(const Par
     p.lse[static_cast<int64_t>(t) * p.H + n] = l > 0.0f ? (m + log2f(l)) * 0.6931471805599453f : -INFINITY;
 }
 
-template <bool kDcpRemap = false, bool kFast32 = false>
+template <bool kDcpRemap = false, bool kFast32 = false, bool kUseFp8 = true>
 inline bool fused_combine_resident_ok(int dev_id, int64_t total_blocks) {
   int ncu = 0;
   int bpsm = 0;
@@ -553,13 +710,52 @@ inline bool fused_combine_resident_ok(int dev_id, int64_t total_blocks) {
   }
   if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
           &bpsm,
-          reinterpret_cast<const void*>(sparse_mla_prefill_kernel<true, true, kDcpRemap, kFast32>),
+          reinterpret_cast<const void*>(sparse_mla_prefill_kernel<true, true, kDcpRemap, kFast32, kUseFp8>),
           kThreads,
           0) != hipSuccess ||
       bpsm <= 0) {
     return false;
   }
   return total_blocks <= static_cast<int64_t>(ncu) * static_cast<int64_t>(bpsm);
+}
+
+template <bool kSplit, bool kFusedCombine, bool kDcpRemap>
+inline void launch_prefill_dispatch(dim3 grid, DLDevice dev, const Params& p, bool fast32, bool use_fp8) {
+  using namespace host;
+  if (use_fp8) {
+    if (fast32) {
+      LaunchKernel(grid, kThreads, dev)(sparse_mla_prefill_kernel<kSplit, kFusedCombine, kDcpRemap, true, true>, p);
+    } else {
+      LaunchKernel(grid, kThreads, dev)(sparse_mla_prefill_kernel<kSplit, kFusedCombine, kDcpRemap, false, true>, p);
+    }
+  } else {
+    if (fast32) {
+      LaunchKernel(grid, kThreads, dev)(sparse_mla_prefill_kernel<kSplit, kFusedCombine, kDcpRemap, true, false>, p);
+    } else {
+      LaunchKernel(grid, kThreads, dev)(sparse_mla_prefill_kernel<kSplit, kFusedCombine, kDcpRemap, false, false>, p);
+    }
+  }
+}
+
+template <bool kDcpRemap>
+inline void launch_split_fused_dispatch(
+    int64_t T, int64_t H, int64_t splits, DLDevice dev, const Params& p, bool fast32, bool use_fp8) {
+  using namespace host;
+  if (splits == 1) {
+    launch_prefill_dispatch<false, false, kDcpRemap>(dim3(static_cast<uint32_t>(T)), dev, p, fast32, use_fp8);
+    return;
+  }
+  const bool ok = use_fp8 ? (fast32 ? fused_combine_resident_ok<kDcpRemap, true, true>(dev.device_id, T * splits)
+                                    : fused_combine_resident_ok<kDcpRemap, false, true>(dev.device_id, T * splits))
+                          : (fast32 ? fused_combine_resident_ok<kDcpRemap, true, false>(dev.device_id, T * splits)
+                                    : fused_combine_resident_ok<kDcpRemap, false, false>(dev.device_id, T * splits));
+  const dim3 grid(static_cast<uint32_t>(T), static_cast<uint32_t>(splits));
+  if (ok) {
+    launch_prefill_dispatch<true, true, kDcpRemap>(grid, dev, p, fast32, use_fp8);
+  } else {
+    launch_prefill_dispatch<true, false, kDcpRemap>(grid, dev, p, fast32, use_fp8);
+    LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
+  }
 }
 
 }  // namespace sparse_mla_prefill_gfx950
@@ -573,7 +769,8 @@ struct SparseMlaPrefillGfx950Kernel {
       const tvm::ffi::TensorView out,      // [T, H, 512] bf16
       const tvm::ffi::TensorView lse,      // [T, H] fp32, natural log
       const double sm_scale,
-      const int64_t store_lse) {
+      const int64_t store_lse,
+      const int64_t use_fp8) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -607,13 +804,8 @@ struct SparseMlaPrefillGfx950Kernel {
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
     p.store_lse = static_cast<int>(store_lse);
-    if (p.kv_rows <= k::kMaxFast32Rows) {
-      LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
-          k::sparse_mla_prefill_kernel<false, false, false, true>, p);
-    } else {
-      LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
-          k::sparse_mla_prefill_kernel<false, false, false, false>, p);
-    }
+    k::launch_prefill_dispatch<false, false, false>(
+        dim3(static_cast<uint32_t>(T)), q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8 != 0);
   }
 
   // The same attention with each row's key tiles split over `splits` CTAs, then combined
@@ -629,7 +821,8 @@ struct SparseMlaPrefillGfx950Kernel {
       const tvm::ffi::TensorView part_ml,
       const double sm_scale,
       const int64_t store_lse,
-      const int64_t splits) {
+      const int64_t splits,
+      const int64_t use_fp8) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -670,13 +863,12 @@ struct SparseMlaPrefillGfx950Kernel {
     p.part_m = static_cast<float*>(part_ml.data_ptr());
     p.part_l = p.part_m + T * splits * H;
     const DLDevice dev = q_nope.device();
-    if (p.kv_rows <= k::kMaxFast32Rows) {
-      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-          k::sparse_mla_prefill_kernel<true, false, false, true>, p);
-    } else {
-      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-          k::sparse_mla_prefill_kernel<true, false, false, false>, p);
-    }
+    k::launch_prefill_dispatch<true, false, false>(
+        dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)),
+        dev,
+        p,
+        p.kv_rows <= k::kMaxFast32Rows,
+        use_fp8 != 0);
     LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
         k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
   }
@@ -695,7 +887,8 @@ struct SparseMlaPrefillGfx950Kernel {
       const tvm::ffi::TensorView barrier,
       const double sm_scale,
       const int64_t store_lse,
-      const int64_t splits) {
+      const int64_t splits,
+      const int64_t use_fp8) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -731,45 +924,14 @@ struct SparseMlaPrefillGfx950Kernel {
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
     p.store_lse = static_cast<int>(store_lse);
-    const DLDevice dev = q_nope.device();
-    const bool fast32 = p.kv_rows <= k::kMaxFast32Rows;
-    if (splits == 1) {
-      if (fast32) {
-        LaunchKernel(static_cast<uint32_t>(T), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<false, false, false, true>, p);
-      } else {
-        LaunchKernel(static_cast<uint32_t>(T), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<false, false, false, false>, p);
-      }
-      return;
-    }
     const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
     p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
     p.part_acc = static_cast<float*>(part_acc.data_ptr());
     p.part_m = static_cast<float*>(part_ml.data_ptr());
     p.part_l = p.part_m + T * splits * H;
     p.barrier = static_cast<int32_t*>(barrier.data_ptr());
-    if (fast32) {
-      if (k::fused_combine_resident_ok<false, true>(dev.device_id, T * splits)) {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, true, false, true>, p);
-      } else {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, false, false, true>, p);
-        LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
-            k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
-      }
-    } else {
-      if (k::fused_combine_resident_ok<false, false>(dev.device_id, T * splits)) {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, true, false, false>, p);
-      } else {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, false, false, false>, p);
-        LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
-            k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
-      }
-    }
+    k::launch_split_fused_dispatch<false>(
+        T, H, splits, q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8 != 0);
   }
 
   static void run_dcp_remap(
@@ -785,7 +947,8 @@ struct SparseMlaPrefillGfx950Kernel {
       const int64_t store_lse,
       const int64_t dcp_mask,
       const int64_t dcp_shift,
-      const int64_t dcp_num_slots) {
+      const int64_t dcp_num_slots,
+      const int64_t use_fp8) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -827,13 +990,8 @@ struct SparseMlaPrefillGfx950Kernel {
     p.dcp_mask = static_cast<int>(dcp_mask);
     p.dcp_shift = static_cast<int>(dcp_shift);
     p.dcp_num_slots = static_cast<int>(dcp_num_slots);
-    if (p.kv_rows <= k::kMaxFast32Rows) {
-      LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
-          k::sparse_mla_prefill_kernel<false, false, true, true>, p);
-    } else {
-      LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
-          k::sparse_mla_prefill_kernel<false, false, true, false>, p);
-    }
+    k::launch_prefill_dispatch<false, false, true>(
+        dim3(static_cast<uint32_t>(T)), q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8 != 0);
   }
 
   static void run_split_dcp_remap(
@@ -852,7 +1010,8 @@ struct SparseMlaPrefillGfx950Kernel {
       const int64_t splits,
       const int64_t dcp_mask,
       const int64_t dcp_shift,
-      const int64_t dcp_num_slots) {
+      const int64_t dcp_num_slots,
+      const int64_t use_fp8) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -902,13 +1061,12 @@ struct SparseMlaPrefillGfx950Kernel {
     p.dcp_shift = static_cast<int>(dcp_shift);
     p.dcp_num_slots = static_cast<int>(dcp_num_slots);
     const DLDevice dev = q_nope.device();
-    if (p.kv_rows <= k::kMaxFast32Rows) {
-      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-          k::sparse_mla_prefill_kernel<true, false, true, true>, p);
-    } else {
-      LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-          k::sparse_mla_prefill_kernel<true, false, true, false>, p);
-    }
+    k::launch_prefill_dispatch<true, false, true>(
+        dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)),
+        dev,
+        p,
+        p.kv_rows <= k::kMaxFast32Rows,
+        use_fp8 != 0);
     LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
         k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
   }
@@ -930,7 +1088,8 @@ struct SparseMlaPrefillGfx950Kernel {
       const int64_t splits,
       const int64_t dcp_mask,
       const int64_t dcp_shift,
-      const int64_t dcp_num_slots) {
+      const int64_t dcp_num_slots,
+      const int64_t use_fp8) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -975,45 +1134,14 @@ struct SparseMlaPrefillGfx950Kernel {
     p.dcp_mask = static_cast<int>(dcp_mask);
     p.dcp_shift = static_cast<int>(dcp_shift);
     p.dcp_num_slots = static_cast<int>(dcp_num_slots);
-    const DLDevice dev = q_nope.device();
-    const bool fast32 = p.kv_rows <= k::kMaxFast32Rows;
-    if (splits == 1) {
-      if (fast32) {
-        LaunchKernel(static_cast<uint32_t>(T), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<false, false, true, true>, p);
-      } else {
-        LaunchKernel(static_cast<uint32_t>(T), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<false, false, true, false>, p);
-      }
-      return;
-    }
     const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
     p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
     p.part_acc = static_cast<float*>(part_acc.data_ptr());
     p.part_m = static_cast<float*>(part_ml.data_ptr());
     p.part_l = p.part_m + T * splits * H;
     p.barrier = static_cast<int32_t*>(barrier.data_ptr());
-    if (fast32) {
-      if (k::fused_combine_resident_ok<true, true>(dev.device_id, T * splits)) {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, true, true, true>, p);
-      } else {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, false, true, true>, p);
-        LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
-            k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
-      }
-    } else {
-      if (k::fused_combine_resident_ok<true, false>(dev.device_id, T * splits)) {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, true, true, false>, p);
-      } else {
-        LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-            k::sparse_mla_prefill_kernel<true, false, true, false>, p);
-        LaunchKernel(static_cast<uint32_t>(T * H), 128, dev)(
-            k::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
-      }
-    }
+    k::launch_split_fused_dispatch<true>(
+        T, H, splits, q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8 != 0);
   }
 };
 

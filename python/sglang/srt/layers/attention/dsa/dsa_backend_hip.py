@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -22,6 +23,10 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _is_gfx95 = is_gfx95_supported()
+
+
+def _use_bf16_sparse_mla_decode_hip() -> bool:
+    return os.environ.get("SGLANG_ROCM_SPARSE_MLA_DECODE_BF16_HIP", "1") != "0"
 
 
 def sharded_index_k_ctx_lens(
@@ -61,10 +66,17 @@ def forward_triton_dcp_partial(
         topk_length = torch.nn.functional.pad(topk_length, (0, pad))
     # Each rank holds about 1/N of the global top-k; bound rows by their share.
     expected_topk = -(-page_table_1.shape[-1] // backend.attn_dcp_size)
-    # gfx950: the MXFP8 opus port instead of Triton split-K for fp8_ds_mla decode
+    # gfx950: native HIP sparse MLA decode for fp8_ds_mla (656 B) and BF16 (1152 B) KV
     prequant_q = layer.__dict__.pop("_prequant_dcp_q", None)
-    if _is_gfx95 and supports_sparse_mla_decode_gfx950(
-        q_nope, kv_cache, layer.v_head_dim
+    if (
+        _is_gfx95
+        and q_rope.dtype == torch.bfloat16
+        and supports_sparse_mla_decode_gfx950(
+            q_nope,
+            kv_cache,
+            layer.v_head_dim,
+            allow_bf16=_use_bf16_sparse_mla_decode_hip(),
+        )
     ):
         if prequant_q is not None and (
             prequant_q[0].shape[0] != q_nope.shape[0]

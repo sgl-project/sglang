@@ -2827,12 +2827,24 @@ class KimiK3DeltaAttention(nn.Module):
                     return qkv, beta, forget_gate, g_proj_states
 
                 qkv, g_proj_states = _qkvg_forward(self, hidden_states)
-                bfa = gemm(hidden_states, w)
-                forget_gate = (
-                    bfa[..., :n_fa]
-                    if defer_f_b
-                    else gemm(bfa[..., :n_fa], self._bfa_f_b_w)
-                )
+                if _is_gfx95 and hidden_states.shape[0] > 512:
+                    from sglang.srt.layers.quantization.unquant_hip import (
+                        a16w16_linear,
+                    )
+
+                    bfa = a16w16_linear(hidden_states, w)
+                    forget_gate = (
+                        bfa[..., :n_fa]
+                        if defer_f_b
+                        else a16w16_linear(bfa[..., :n_fa], self._bfa_f_b_w)
+                    )
+                else:
+                    bfa = gemm(hidden_states, w)
+                    forget_gate = (
+                        bfa[..., :n_fa]
+                        if defer_f_b
+                        else gemm(bfa[..., :n_fa], self._bfa_f_b_w)
+                    )
                 beta = bfa[..., n_fa : n_fa + n_b]
             else:
                 qkv, g_proj_states = _qkvg_forward(self, hidden_states)
@@ -2877,17 +2889,31 @@ class KimiK3DeltaAttention(nn.Module):
         beta = beta.unsqueeze(0)
 
         # Fused KDA handoff (attempt-and-verify): offer the output-norm gate
-        # so covered decode and target-verify kernels can fold gated RMSNorm
-        # into the recurrence kernel. If the backend leaves the stash
-        # unconsumed (env off or shape not covered), apply o_norm here as
+        # so covered decode, target-verify, and gfx950 extend kernels can fold
+        # gated RMSNorm into the recurrence kernel. If the backend leaves the
+        # stash unconsumed (env off or shape not covered), apply o_norm here as
         # before.
-        fused_onorm = (self._kda_fused_decode_ready or defer_f_b) and (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
+        fused_onorm_extend = (
+            _is_gfx95
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and self.o_norm.activation == "sigmoid"
+            and self.o_norm.bias is None
+            and self.o_norm.weight is not None
         )
+        fused_onorm = (
+            (self._kda_fused_decode_ready or defer_f_b)
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ) or fused_onorm_extend
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
+            if fused_onorm_extend:
+                self.attn._k3_onorm_weight = self.o_norm.weight
+                self.attn._k3_onorm_eps = float(self.o_norm.eps)
         if defer_f_b:
             self.attn._k3_deferred_f_b = True
 
@@ -2900,6 +2926,8 @@ class KimiK3DeltaAttention(nn.Module):
 
         if fused_onorm:
             self.attn._k3_onorm_gate = None
+            if fused_onorm_extend:
+                self.attn._k3_onorm_weight = None
             fused_onorm = self.attn._k3_onorm_consumed
         if defer_f_b:
             self.attn._k3_deferred_f_b = False

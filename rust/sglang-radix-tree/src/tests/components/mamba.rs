@@ -1044,6 +1044,180 @@ fn state_cost_rechecks_a_state_whose_ancestor_left_during_the_walk() {
     assert!(resumes_at(&mut tc, &child));
 }
 
+fn state_cost_host_core(state_cost: Option<(f64, f64)>) -> UnifiedTreeCore<Vec<i64>> {
+    UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 1,
+            mamba_cache_chunk_size: Some(256),
+            enable_hicache: true,
+            eviction_policy: if state_cost.is_some() {
+                "state_cost".to_string()
+            } else {
+                "lru".to_string()
+            },
+            state_cost,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    )
+}
+
+fn insert_host_mamba_node(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    parent: NodeId,
+    key: Vec<i64>,
+    full_base: i64,
+    mamba_slot: i64,
+) -> NodeId {
+    let len = key.len();
+    let full_vals: Vec<i64> = (0..len as i64).map(|i| full_base + i).collect();
+    let hashes: Vec<String> = (0..len).map(|i| format!("h_{full_base}_{i}")).collect();
+    let node_id = tc
+        .insert_host(parent, None, key, Tensor::from_slice(&full_vals), hashes)
+        .expect("live parent")
+        .inserted_host_node
+        .expect("new host node");
+    let idx = tc.arena.resolve(node_id).expect("live host node");
+    set_mamba_host(tc, idx, mamba_slot);
+    tc.host_lru_list_mut(MAMBA).insert_mru(idx);
+    node_id
+}
+
+#[test]
+fn state_cost_host_eviction_evicts_shallow_leaf_before_older_deep_leaf() {
+    let mut tc = state_cost_host_core(Some((1.0, 0.0)));
+    let root = tc.arena.node(tc.arena.root()).id;
+    let deep = insert_host_mamba_node(&mut tc, root, vec![100, 101, 102, 103, 104, 105, 106], 100, 1);
+    let shallow = insert_host_mamba_node(&mut tc, root, vec![1], 200, 2);
+    let medium = insert_host_mamba_node(&mut tc, root, vec![2, 3, 4], 300, 3);
+
+    let result = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(result.tracker[&MAMBA], 1);
+    assert!(result.host_frees[&MAMBA][0].equal(&Tensor::from_slice(&[2i64])));
+    // Shallow newer leaf evicted; older deep leaf and medium leaf survive.
+    assert!(tc.arena.resolve(shallow).is_err());
+    assert!(tc.arena.resolve(deep).is_ok());
+    assert!(tc.arena.resolve(medium).is_ok());
+    tc.sanity_check(&[], &[]);
+
+    // Plain LRU mode stays unchanged and evicts the oldest (deep) leaf first.
+    let mut lru_tc = state_cost_host_core(None);
+    let lru_root = lru_tc.arena.node(lru_tc.arena.root()).id;
+    let lru_deep =
+        insert_host_mamba_node(&mut lru_tc, lru_root, vec![100, 101, 102, 103, 104, 105, 106], 100, 1);
+    let lru_shallow = insert_host_mamba_node(&mut lru_tc, lru_root, vec![1], 200, 2);
+    let lru_res = lru_tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(lru_res.tracker[&MAMBA], 1);
+    assert!(lru_res.host_frees[&MAMBA][0].equal(&Tensor::from_slice(&[1i64])));
+    assert!(lru_tc.arena.resolve(lru_deep).is_err());
+    assert!(lru_tc.arena.resolve(lru_shallow).is_ok());
+    lru_tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn state_cost_host_eviction_counts_gap_to_nearest_shallower_host_state() {
+    let mut tc = state_cost_host_core(Some((1.0, 0.0)));
+    let root = tc.arena.node(tc.arena.root()).id;
+    // parent has gain 3; child adds only 1 token above parent -> gain 1; lone has gain 2.
+    let parent = insert_host_mamba_node(&mut tc, root, vec![1, 2, 3], 100, 1);
+    let child = insert_host_mamba_node(&mut tc, parent, vec![4], 200, 2);
+    let lone = insert_host_mamba_node(&mut tc, root, vec![100, 101], 300, 3);
+
+    let result = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(result.tracker[&MAMBA], 1);
+    assert!(result.host_frees[&MAMBA][0].equal(&Tensor::from_slice(&[2i64])));
+    assert!(tc.arena.resolve(child).is_err());
+    assert!(tc.arena.resolve(parent).is_ok());
+    assert!(tc.arena.resolve(lone).is_ok());
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn state_cost_host_eviction_rechecks_child_when_host_ancestor_evicts() {
+    let mut tc = state_cost_host_core(Some((1.0, 0.0)));
+    let root = tc.arena.node(tc.arena.root()).id;
+    // parent: gain 2; child: initial gain 3 (depth 5, fallback 2); lone: gain 4.
+    // Evicting parent tombstones its host state and raises child's gain to 5 > lone's 4,
+    // so the 2nd eviction must take lone rather than child.
+    let parent = insert_host_mamba_node(&mut tc, root, vec![1, 2], 100, 1);
+    let child = insert_host_mamba_node(&mut tc, parent, vec![3, 4, 5], 200, 2);
+    let lone = insert_host_mamba_node(&mut tc, root, vec![100, 101, 102, 103], 300, 3);
+
+    let result = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 2);
+    assert_eq!(result.tracker[&MAMBA], 2);
+    let parent_idx = tc.arena.resolve(parent).expect("parent still holds child");
+    assert!(!tc.arena.has_host_value(parent_idx, MAMBA));
+    assert!(tc.arena.resolve(lone).is_err());
+    let child_idx = tc.arena.resolve(child).expect("child preserved after recheck");
+    assert!(tc.arena.has_host_value(child_idx, MAMBA));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn state_cost_host_eviction_does_not_disturb_active_device_walk() {
+    let mut tc = state_cost_host_core(Some((1.0, 0.0)));
+    // Device states: deep (len 6) and shallow (len 2).
+    let dev_deep = vec![10, 11, 12, 13, 14, 15];
+    let dev_shallow = vec![20, 21];
+    tc.insert(&insert_params_mamba(&dev_deep, &[10, 11, 12, 13, 14, 15], Some(10)));
+    tc.insert(&insert_params_mamba(&dev_shallow, &[20, 21], Some(11)));
+    // Host-only states: deep (len 7) and shallow (len 1).
+    let root = tc.arena.node(tc.arena.root()).id;
+    let host_deep =
+        insert_host_mamba_node(&mut tc, root, vec![50, 51, 52, 53, 54, 55, 56], 500, 20);
+    let host_shallow = insert_host_mamba_node(&mut tc, root, vec![60], 600, 21);
+
+    // Open a device state_cost walk, then trigger host eviction mid-walk (write-back pattern).
+    tc.evict_device_start(MAMBA, /* request_cnt = */ 1);
+    let host_res = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(host_res.tracker[&MAMBA], 1);
+    assert!(tc.arena.resolve(host_shallow).is_err());
+    assert!(tc.arena.resolve(host_deep).is_ok());
+
+    // Resume the device walk and confirm its heap stayed intact and picks dev_shallow.
+    let mut tracker = HashMap::from([(MAMBA, 0)]);
+    let (mut device_frees, mut host_frees) = (HashMap::new(), HashMap::new());
+    let (leaf, step) = tc.evict_device_next_node(MAMBA, &tracker);
+    accumulate_step(step, &mut tracker, &mut device_frees, &mut host_frees);
+    let leaf = leaf.expect("device shallow leaf should still be in device cost heap");
+    let (_, step) = tc.evict_device_leaf(leaf, false).unwrap();
+    accumulate_step(step, &mut tracker, &mut device_frees, &mut host_frees);
+    tc.evict_device_end(MAMBA);
+
+    assert!(resumes_at(&mut tc, &dev_deep));
+    assert!(!resumes_at(&mut tc, &dev_shallow));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn state_cost_host_eviction_ages_stale_deep_states_via_watermark() {
+    let mut tc = state_cost_host_core(Some((1.0, 0.0)));
+    let root = tc.arena.node(tc.arena.root()).id;
+    // Deep stale leaf inserted at watermark 0 -> priority = 0 + 5 = 5.
+    let stale_deep = insert_host_mamba_node(&mut tc, root, vec![10, 11, 12, 13, 14], 100, 1);
+    // Medium leaf inserted at watermark 0 -> priority = 0 + 4 = 4.
+    let medium = insert_host_mamba_node(&mut tc, root, vec![20, 21, 22, 23], 200, 2);
+
+    // First eviction takes medium (4 < 5) and advances watermark to 4.
+    let res1 = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(res1.tracker[&MAMBA], 1);
+    assert!(tc.arena.resolve(medium).is_err());
+    assert!(tc.arena.resolve(stale_deep).is_ok());
+
+    // Now a fresh shorter leaf (len 2) arrives at watermark 4 -> priority = 4 + 2 = 6 > 5!
+    let fresh_short = insert_host_mamba_node(&mut tc, root, vec![30, 31], 300, 3);
+    // Wait: insert_host_mamba_node bypasses commit_host_only_checkpoint, so stamp it as
+    // a newly matched/cached host checkpoint at the current watermark.
+    let fresh_idx = tc.arena.resolve(fresh_short).unwrap();
+    tc.arena.node_mut(fresh_idx).cost_stamp = tc.mamba_cost_watermark;
+
+    let res2 = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(res2.tracker[&MAMBA], 1);
+    assert!(tc.arena.resolve(stale_deep).is_err());
+    assert!(tc.arena.resolve(fresh_short).is_ok());
+    tc.sanity_check(&[], &[]);
+}
+
 #[test]
 fn device_walk_advances_one_allocator_mutation_per_call() {
     let mut tc = mamba_core(/* page_size = */ 1);

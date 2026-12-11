@@ -610,6 +610,9 @@ def _install_forward(
         return built.forward(Plan(key=key), *args, **kwargs)
 
     model.forward = forward
+    # Expose the live monokernel bundle for in-place hot-reload (/reload_monokernel).
+    model._monokernel_built = built
+    model._monokernel_spec = spec
     # attention backends ask is_metadata_unread before building per-step metadata
     model._monokernel_unread_metadata = (served, spec.unread_metadata)
 

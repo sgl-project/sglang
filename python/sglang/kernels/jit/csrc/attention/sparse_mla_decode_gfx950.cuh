@@ -1,5 +1,6 @@
-// Native gfx950 (CDNA4) sparse MLA decode over Kimi-K3.1's fp8_ds_mla KV rows
-// (656 B/token: 512 fp8 e4m3fn NoPE, 4 fp32 power-of-two scales per 128 dims, 64 bf16 RoPE).
+// Native gfx950 (CDNA4) sparse MLA decode over:
+//   - fp8_ds_mla KV rows (656 B/token: 512 fp8 e4m3fn NoPE, 4 fp32 scales, 64 bf16 RoPE), and
+//   - BF16 MLA KV rows (1152 B/token: 512 bf16 NoPE + 64 bf16 RoPE, e.g. DFlash2 draft).
 //
 // Key design choices vs the 1,872-line opus/aiter port:
 //   1. Fused register-only BF16 -> MXFP8 Q quantization in the prologue: each lane (n, g)
@@ -29,6 +30,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang::sparse_mla_decode_gfx950 {
 
@@ -40,17 +42,22 @@ typedef int intx2 __attribute__((ext_vector_type(2)));
 typedef int i32x4 __attribute__((ext_vector_type(4)));
 typedef int i32x8 __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(3))) intx2 lds_intx2;
+typedef __attribute__((address_space(3))) bf16x4 lds_bf16x4;
 typedef unsigned uintx2 __attribute__((ext_vector_type(2)));
 
 constexpr int kDv = 512;
 constexpr int kDro = 64;
 constexpr int kRow = 656;
-constexpr int kNsRow = 528;       // 512 B fp8 NoPE + 16 B fp32 scales
-constexpr int kRopeRow = 128;     // 64 bf16 RoPE
+constexpr int kRowBf16 = 1152;             // 512 bf16 NoPE (1024 B) + 64 bf16 RoPE (128 B)
+constexpr int kRopeOffBf16 = 1024;
+constexpr int kStrideBf16 = 1168;          // +16 B LDS pad: bank-conflict-optimal for QK & PV
+constexpr int kNsRow = 528;                // 512 B fp8 NoPE + 16 B fp32 scales
+constexpr int kRopeRow = 128;              // 64 bf16 RoPE
 constexpr int kScaleOff = 512;
 constexpr int kRopeOff = 528;
 constexpr int kKeys = 32;
 constexpr int kTileBytes = kKeys * kRow;
+constexpr int kTileBytesBf16 = kKeys * kStrideBf16;
 constexpr int kNsTileBytes = kKeys * kNsRow;
 constexpr int kRopeTileBytes = kKeys * kRopeRow;
 constexpr int kRowChunks = kRow / 16;      // 41 16-B chunks per KV row
@@ -186,14 +193,15 @@ SGL_DEVICE float xsum16(float x) {
   return __uint_as_float(r[0]) + __uint_as_float(r[1]);
 }
 
-template <int kWarps, int kMinBlocks, bool kSplitRope = false>
+template <int kWarps, int kMinBlocks, bool kSplitRope = false, bool kKvBf16 = false>
 __global__ __launch_bounds__(64 * kWarps, kMinBlocks)
 void sparse_mla_decode_kernel(const Params p) {
-  // Unified mode: s_kv[2][32 * 656] (42.2 KiB, 1 barrier/tile, bpsm=2..3).
-  // Split-RoPE mode: s_ns[2][32 * 528] + s_rope[1][32 * 128] (37.25 KiB <= 40 KiB),
-  // unlocking bpsm=4 (1,024 CTAs/wave = 341 rows/wave at H=96) for kWarps=2.
-  constexpr int kStride = kSplitRope ? kNsRow : kRow;
-  constexpr int kMainBytes = kSplitRope ? kNsTileBytes : kTileBytes;
+  static_assert(!(kKvBf16 && kSplitRope), "Split-RoPE applies to fp8_ds_mla only");
+  // FP8 unified mode: s_kv[2][32 * 656] (42.2 KiB, 1 barrier/tile, bpsm=2..3).
+  // FP8 split-RoPE mode: s_ns[2][32 * 528] + s_rope[1][32 * 128] (37.25 KiB <= 40 KiB, bpsm=4).
+  // BF16 mode: s_kv[2][32 * 1168] (73.25 KiB <= 80 KiB, bpsm=2; +16 B stride pad for bank-conflict-free QK & PV).
+  constexpr int kStride = kKvBf16 ? kStrideBf16 : (kSplitRope ? kNsRow : kRow);
+  constexpr int kMainBytes = kKvBf16 ? kTileBytesBf16 : (kSplitRope ? kNsTileBytes : kTileBytes);
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kMainBytes];
   __shared__ __attribute__((aligned(16))) uint8_t s_rope[kSplitRope ? kRopeTileBytes : 16];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];
@@ -228,44 +236,53 @@ void sparse_mla_decode_kernel(const Params p) {
   const int ntiles = ceil_div(valid_kv_len, kKeys);
   const int32_t* idx_row = p.indices + static_cast<int64_t>(row) * p.topk + kv_begin;
 
-  // Prologue: fused strided Q load + register-only MXFP8 quantization.
-  i32x8 qn[4];
+  // Prologue: strided Q load (native BF16 for kKvBf16, fused MXFP8 quant for fp8_ds_mla).
+  std::conditional_t<kKvBf16, bf16x8, i32x8> qn[kKvBf16 ? 16 : 4];
   uint32_t scale_q = 0;
   bf16x8 qr[2];
   const i32x4 z4 = {0, 0, 0, 0};
   const bf16x8 z8 = {};
   {
-    const __bf16* qnp =
-        p.q_nope + static_cast<int64_t>(row) * p.sqn_r + static_cast<int64_t>(head) * p.sqn_h + g * 32;
+    if constexpr (kKvBf16) {
+      const __bf16* qnp =
+          p.q_nope + static_cast<int64_t>(row) * p.sqn_r + static_cast<int64_t>(head) * p.sqn_h + g * 8;
 #pragma unroll
-    for (int ek = 0; ek < 4; ++ek) {
-      i32x4 x0 = z4, x1 = z4, x2 = z4, x3 = z4;
-      if (head_ok) {
-        const i32x4* src = reinterpret_cast<const i32x4*>(qnp + ek * 128);
-        x0 = src[0];
-        x1 = src[1];
-        x2 = src[2];
-        x3 = src[3];
+      for (int ek = 0; ek < 16; ++ek) {
+        qn[ek] = head_ok ? *reinterpret_cast<const bf16x8*>(qnp + ek * 32) : z8;
       }
-      uint32_t code;
-      i32x8 q_raw;
-      quant32_bf16_to_mxfp8(x0, x1, x2, x3, q_raw, code);
-      scale_q |= (code << (ek * 8));
-      // gfx950 mfma_scale_f32_16x16x128_f8f6f4 maps lane (n, g)'s data to
-      // v[0..3] = K[g*16..g*16+15], v[4..7] = K[64+g*16..64+g*16+15], while
-      // lane (n, g)'s scale applies to MXFP8 block g = K[g*32..g*32+31].
-      // Permute the quantized 32-element block across the 4 lane-groups g=0..3.
-      const int src0 = (((g >> 1) << 4) | n) << 2;
-      const int src1 = (((2 + (g >> 1)) << 4) | n) << 2;
-      const bool take_hi = (g & 1) != 0;
+    } else {
+      const __bf16* qnp =
+          p.q_nope + static_cast<int64_t>(row) * p.sqn_r + static_cast<int64_t>(head) * p.sqn_h + g * 32;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int lo0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[i]);
-        const int hi0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[4 + i]);
-        qn[ek][i] = take_hi ? hi0 : lo0;
-        const int lo1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[i]);
-        const int hi1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[4 + i]);
-        qn[ek][4 + i] = take_hi ? hi1 : lo1;
+      for (int ek = 0; ek < 4; ++ek) {
+        i32x4 x0 = z4, x1 = z4, x2 = z4, x3 = z4;
+        if (head_ok) {
+          const i32x4* src = reinterpret_cast<const i32x4*>(qnp + ek * 128);
+          x0 = src[0];
+          x1 = src[1];
+          x2 = src[2];
+          x3 = src[3];
+        }
+        uint32_t code;
+        i32x8 q_raw;
+        quant32_bf16_to_mxfp8(x0, x1, x2, x3, q_raw, code);
+        scale_q |= (code << (ek * 8));
+        // gfx950 mfma_scale_f32_16x16x128_f8f6f4 maps lane (n, g)'s data to
+        // v[0..3] = K[g*16..g*16+15], v[4..7] = K[64+g*16..64+g*16+15], while
+        // lane (n, g)'s scale applies to MXFP8 block g = K[g*32..g*32+31].
+        // Permute the quantized 32-element block across the 4 lane-groups g=0..3.
+        const int src0 = (((g >> 1) << 4) | n) << 2;
+        const int src1 = (((2 + (g >> 1)) << 4) | n) << 2;
+        const bool take_hi = (g & 1) != 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int lo0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[i]);
+          const int hi0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[4 + i]);
+          qn[ek][i] = take_hi ? hi0 : lo0;
+          const int lo1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[i]);
+          const int hi1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[4 + i]);
+          qn[ek][4 + i] = take_hi ? hi1 : lo1;
+        }
       }
     }
     const __bf16* qrp =
@@ -290,15 +307,50 @@ void sparse_mla_decode_kernel(const Params p) {
       const int k = j * kKeys + (l & 31);
       return idx_row[min(k, valid_kv_len - 1)];
     };
+    const uint32_t lds_kv_base = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>((__attribute__((address_space(3))) const void*)&s_kv[0][0]));
+    const int voff_dma = l * 16;
     auto issue_one = [&](int stage, int r, int vidx) {
       const int id = __builtin_amdgcn_readlane(vidx, r);
       const bool ok = static_cast<uint32_t>(id) < static_cast<uint32_t>(p.kv_rows);
       const int64_t safe_id = ok ? static_cast<int64_t>(id) : 0;
-      const uint32_t rec = ok ? static_cast<uint32_t>(kStride) : 0u;
-      auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][r * kStride];
+      if constexpr (kKvBf16) {
+        const uint32_t rec = ok ? static_cast<uint32_t>(kRopeOffBf16) : 0u;
+        const uint32_t dst = __builtin_amdgcn_readfirstlane(
+            lds_kv_base + static_cast<uint32_t>(stage * kTileBytesBf16 + r * kStrideBf16));
+        const __amdgpu_buffer_rsrc_t rsrc_row = __builtin_amdgcn_make_buffer_rsrc(
+            const_cast<uint8_t*>(p.kv + safe_id * kRowBf16), 0, rec, kBufferConfig);
+        // Inline asm prevents LLVM SIInsertWaitcnts from inserting a spurious s_waitcnt vmcnt(1)
+        // before tile j's QK ds_read_b128 (which otherwise serializes tile j+1's DMAs).
+        asm volatile(
+            "s_mov_b32 m0, %1\n\t"
+            "s_nop 0\n\t"
+            "buffer_load_dwordx4 %0, %2, 0 offen lds"
+            :: "v"(voff_dma), "s"(dst), "s"(rsrc_row)
+            : "memory");
+      } else {
+        const uint32_t rec = ok ? static_cast<uint32_t>(kStride) : 0u;
+        auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][r * kStride];
+        const __amdgpu_buffer_rsrc_t rsrc_row = __builtin_amdgcn_make_buffer_rsrc(
+            const_cast<uint8_t*>(p.kv + safe_id * kRow), 0, rec, kBufferConfig);
+        __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_row, dst, 16, l * 16, 0, 0, 0);
+      }
+    };
+    auto issue_one_bf16_rope = [&](int stage, int r, int vidx) {
+      const int id = __builtin_amdgcn_readlane(vidx, r);
+      const bool ok = static_cast<uint32_t>(id) < static_cast<uint32_t>(p.kv_rows);
+      const int64_t safe_id = ok ? static_cast<int64_t>(id) : 0;
+      const uint32_t rec = ok ? static_cast<uint32_t>(kRopeRow) : 0u;
+      const uint32_t dst = __builtin_amdgcn_readfirstlane(
+          lds_kv_base + static_cast<uint32_t>(stage * kTileBytesBf16 + r * kStrideBf16 + kRopeOffBf16));
       const __amdgpu_buffer_rsrc_t rsrc_row = __builtin_amdgcn_make_buffer_rsrc(
-          const_cast<uint8_t*>(p.kv + safe_id * kRow), 0, rec, kBufferConfig);
-      __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_row, dst, 16, l * 16, 0, 0, 0);
+          const_cast<uint8_t*>(p.kv + safe_id * kRowBf16 + kRopeOffBf16), 0, rec, kBufferConfig);
+      asm volatile(
+          "s_mov_b32 m0, %1\n\t"
+          "s_nop 0\n\t"
+          "buffer_load_dwordx4 %0, %2, 0 offen lds"
+          :: "v"(voff_dma), "s"(dst), "s"(rsrc_row)
+          : "memory");
     };
     auto issue_one_rope = [&](int r, int vidx) {
       const int id = __builtin_amdgcn_readlane(vidx, r);
@@ -315,9 +367,9 @@ void sparse_mla_decode_kernel(const Params p) {
       int vidx = (k < valid_kv_len) ? vidx_raw : -1;
       asm volatile("" : "+v"(vidx));
       if (w == 0 && l < kKeys) s_mask[stage][l] = vidx >= 0 ? 0.0f : -INFINITY;
-      constexpr int kMainChunks = kSplitRope ? kNsChunks : kRowChunks;
-      if (l < kMainChunks) {
-        constexpr int kFullIters = kKeys / kWarps;
+      constexpr int kFullIters = kKeys / kWarps;
+      if constexpr (kKvBf16) {
+        // Pass 1: 1024 B NoPE across all 64 lanes (16 B/lane, 0 EXEC masks).
 #pragma unroll
         for (int it = 0; it < kFullIters; ++it) {
           issue_one(stage, it * kWarps + w, vidx);
@@ -325,6 +377,29 @@ void sparse_mla_decode_kernel(const Params p) {
         if constexpr (kKeys % kWarps != 0) {
           const int r = kFullIters * kWarps + w;
           if (r < kKeys) issue_one(stage, r, vidx);
+        }
+        // Pass 2: 128 B RoPE across lanes 0..7 (single EXEC mask).
+        if (l < kRopeChunks) {
+#pragma unroll
+          for (int it = 0; it < kFullIters; ++it) {
+            issue_one_bf16_rope(stage, it * kWarps + w, vidx);
+          }
+          if constexpr (kKeys % kWarps != 0) {
+            const int r = kFullIters * kWarps + w;
+            if (r < kKeys) issue_one_bf16_rope(stage, r, vidx);
+          }
+        }
+      } else {
+        constexpr int kMainChunks = kSplitRope ? kNsChunks : kRowChunks;
+        if (l < kMainChunks) {
+#pragma unroll
+          for (int it = 0; it < kFullIters; ++it) {
+            issue_one(stage, it * kWarps + w, vidx);
+          }
+          if constexpr (kKeys % kWarps != 0) {
+            const int r = kFullIters * kWarps + w;
+            if (r < kKeys) issue_one(stage, r, vidx);
+          }
         }
       }
     };
@@ -349,7 +424,8 @@ void sparse_mla_decode_kernel(const Params p) {
 
     const int v_j = n >> 1;
     const int v_key = v_j < 4 ? g * 4 + v_j : 16 + g * 4 + (v_j - 4);
-    const int v_off = v_key * kStride + (n & 1) * 8;
+    const int v_off = kKvBf16 ? ((l >> 2) * kStrideBf16 + (l & 3) * 8)
+                              : (v_key * kStride + (n & 1) * 8);
 
     const int vidx0 = load_raw_idx(0);
     issue_kv(0, vidx0, 0);
@@ -370,53 +446,75 @@ void sparse_mla_decode_kernel(const Params p) {
       }
 
       const uint8_t* kvs = s_kv[stage];
-      const uint4 s4_0 = *reinterpret_cast<const uint4*>(kvs + n * kStride + kScaleOff);
-      const uint4 s4_1 = *reinterpret_cast<const uint4*>(kvs + (16 + n) * kStride + kScaleOff);
-      const uint32_t sk0 = ((s4_0.x >> 23) & 0xFFu) | (((s4_0.y >> 23) & 0xFFu) << 8) |
-                           (((s4_0.z >> 23) & 0xFFu) << 16) | (((s4_0.w >> 23) & 0xFFu) << 24);
-      const uint32_t sk1 = ((s4_1.x >> 23) & 0xFFu) | (((s4_1.y >> 23) & 0xFFu) << 8) |
-                           (((s4_1.z >> 23) & 0xFFu) << 16) | (((s4_1.w >> 23) & 0xFFu) << 24);
-
       floatx4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0};
-      const uint8_t* kp0 = kvs + n * kStride + g * 16;
-      const uint8_t* kp1 = kp0 + 16 * kStride;
+
+      if constexpr (kKvBf16) {
+        const uint8_t* kp0 = kvs + n * kStrideBf16 + g * 16;
+        const uint8_t* kp1 = kp0 + 16 * kStrideBf16;
+#pragma unroll
+        for (int ek = 0; ek < 16; ++ek) {
+          const bf16x8 k0 = *reinterpret_cast<const bf16x8*>(kp0 + ek * 64);
+          const bf16x8 k1 = *reinterpret_cast<const bf16x8*>(kp1 + ek * 64);
+          c0 = mfma_bf16(k0, qn[ek], c0);
+          c1 = mfma_bf16(k1, qn[ek], c1);
+        }
+        const uint8_t* krp0 = kvs + n * kStrideBf16 + kRopeOffBf16 + g * 16;
+        const uint8_t* krp1 = krp0 + 16 * kStrideBf16;
+#pragma unroll
+        for (int ekr = 0; ekr < 2; ++ekr) {
+          const bf16x8 kr0 = *reinterpret_cast<const bf16x8*>(krp0 + ekr * 64);
+          const bf16x8 kr1 = *reinterpret_cast<const bf16x8*>(krp1 + ekr * 64);
+          c0 = mfma_bf16(kr0, qr[ekr], c0);
+          c1 = mfma_bf16(kr1, qr[ekr], c1);
+        }
+      } else {
+        const uint4 s4_0 = *reinterpret_cast<const uint4*>(kvs + n * kStride + kScaleOff);
+        const uint4 s4_1 = *reinterpret_cast<const uint4*>(kvs + (16 + n) * kStride + kScaleOff);
+        const uint32_t sk0 = ((s4_0.x >> 23) & 0xFFu) | (((s4_0.y >> 23) & 0xFFu) << 8) |
+                             (((s4_0.z >> 23) & 0xFFu) << 16) | (((s4_0.w >> 23) & 0xFFu) << 24);
+        const uint32_t sk1 = ((s4_1.x >> 23) & 0xFFu) | (((s4_1.y >> 23) & 0xFFu) << 8) |
+                             (((s4_1.z >> 23) & 0xFFu) << 16) | (((s4_1.w >> 23) & 0xFFu) << 24);
+
+        const uint8_t* kp0 = kvs + n * kStride + g * 16;
+        const uint8_t* kp1 = kp0 + 16 * kStride;
 #define QK_STEP(EK)                                                                  \
-      {                                                                              \
-        const i32x4 a0 = *reinterpret_cast<const i32x4*>(kp0 + (EK) * 128);          \
-        const i32x4 a1 = *reinterpret_cast<const i32x4*>(kp0 + (EK) * 128 + 64);     \
-        const i32x8 kv0 = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7);   \
-        const i32x4 b0 = *reinterpret_cast<const i32x4*>(kp1 + (EK) * 128);          \
-        const i32x4 b1 = *reinterpret_cast<const i32x4*>(kp1 + (EK) * 128 + 64);     \
-        const i32x8 kv1 = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7);   \
-        c0 = mfma_fp8_scale<EK>(kv0, qn[EK], c0, sk0, scale_q);                      \
-        c1 = mfma_fp8_scale<EK>(kv1, qn[EK], c1, sk1, scale_q);                      \
-      }
-      QK_STEP(0);
-      __builtin_amdgcn_sched_barrier(0);
-      QK_STEP(1);
-      __builtin_amdgcn_sched_barrier(0);
-      QK_STEP(2);
-      __builtin_amdgcn_sched_barrier(0);
-      QK_STEP(3);
-      __builtin_amdgcn_sched_barrier(0);
+        {                                                                            \
+          const i32x4 a0 = *reinterpret_cast<const i32x4*>(kp0 + (EK) * 128);        \
+          const i32x4 a1 = *reinterpret_cast<const i32x4*>(kp0 + (EK) * 128 + 64);   \
+          const i32x8 kv0 = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7); \
+          const i32x4 b0 = *reinterpret_cast<const i32x4*>(kp1 + (EK) * 128);        \
+          const i32x4 b1 = *reinterpret_cast<const i32x4*>(kp1 + (EK) * 128 + 64);   \
+          const i32x8 kv1 = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7); \
+          c0 = mfma_fp8_scale<EK>(kv0, qn[EK], c0, sk0, scale_q);                    \
+          c1 = mfma_fp8_scale<EK>(kv1, qn[EK], c1, sk1, scale_q);                    \
+        }
+        QK_STEP(0);
+        __builtin_amdgcn_sched_barrier(0);
+        QK_STEP(1);
+        __builtin_amdgcn_sched_barrier(0);
+        QK_STEP(2);
+        __builtin_amdgcn_sched_barrier(0);
+        QK_STEP(3);
+        __builtin_amdgcn_sched_barrier(0);
 #undef QK_STEP
 
-      const uint8_t* krp0 = kSplitRope ? (s_rope + n * kRopeRow + g * 16)
-                                       : (kvs + n * kRow + kRopeOff + g * 16);
-      const uint8_t* krp1 = krp0 + 16 * (kSplitRope ? kRopeRow : kRow);
+        const uint8_t* krp0 = kSplitRope ? (s_rope + n * kRopeRow + g * 16)
+                                         : (kvs + n * kRow + kRopeOff + g * 16);
+        const uint8_t* krp1 = krp0 + 16 * (kSplitRope ? kRopeRow : kRow);
 #pragma unroll
-      for (int ekr = 0; ekr < 2; ++ekr) {
-        const bf16x8 kr0 = *reinterpret_cast<const bf16x8*>(krp0 + ekr * 64);
-        const bf16x8 kr1 = *reinterpret_cast<const bf16x8*>(krp1 + ekr * 64);
-        c0 = mfma_bf16(kr0, qr[ekr], c0);
-        c1 = mfma_bf16(kr1, qr[ekr], c1);
-      }
+        for (int ekr = 0; ekr < 2; ++ekr) {
+          const bf16x8 kr0 = *reinterpret_cast<const bf16x8*>(krp0 + ekr * 64);
+          const bf16x8 kr1 = *reinterpret_cast<const bf16x8*>(krp1 + ekr * 64);
+          c0 = mfma_bf16(kr0, qr[ekr], c0);
+          c1 = mfma_bf16(kr1, qr[ekr], c1);
+        }
 
-      if constexpr (kSplitRope) {
-        if (j + 1 < ntiles) {
-          lds_barrier();
-          issue_rope(vidx_cur_next, j + 1);
-          vidx_next = load_raw_idx(j + 2);
+        if constexpr (kSplitRope) {
+          if (j + 1 < ntiles) {
+            lds_barrier();
+            issue_rope(vidx_cur_next, j + 1);
+            vidx_next = load_raw_idx(j + 2);
+          }
         }
       }
 
@@ -453,27 +551,58 @@ void sparse_mla_decode_kernel(const Params p) {
       }
       l_i += psum;
 
-      // PV over all 4 128-dim scale groups directly from FP8 s_kv[stage] via ds_read_b64_tr_b8.
-#pragma unroll
-      for (int dg = 0; dg < 4; ++dg) {
+      if constexpr (kKvBf16) {
+        // Direct BF16 PV via gfx950 ds_read_b64_tr_b16 (zero dequant, zero scales).
+        const bf16x8 pb = {
+            static_cast<__bf16>(p0[0]), static_cast<__bf16>(p0[1]),
+            static_cast<__bf16>(p0[2]), static_cast<__bf16>(p0[3]),
+            static_cast<__bf16>(p1[0]), static_cast<__bf16>(p1[1]),
+            static_cast<__bf16>(p1[2]), static_cast<__bf16>(p1[3]),
+        };
         __builtin_amdgcn_sched_barrier(0);
-        bf16x8 pb;
+        bf16x4 v0_cur = __builtin_amdgcn_ds_read_tr16_b64_v4bf16((lds_bf16x4*)(kvs + v_off));
+        bf16x4 v1_cur = __builtin_amdgcn_ds_read_tr16_b64_v4bf16((lds_bf16x4*)(kvs + v_off + 16 * kStrideBf16));
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float s0 = *reinterpret_cast<const float*>(kvs + (g * 4 + i) * kStride + kScaleOff + 4 * dg);
-          const float s1 = *reinterpret_cast<const float*>(kvs + (16 + g * 4 + i) * kStride + kScaleOff + 4 * dg);
-          pb[i] = static_cast<__bf16>(p0[i] * s0);
-          pb[4 + i] = static_cast<__bf16>(p1[i] * s1);
-        }
-        intx2 v_cur = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + dg * 128));
-#pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
-          intx2 v_nxt;
-          if (nb + 1 < 8) {
-            v_nxt = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + dg * 128 + (nb + 1) * 16));
+        for (int nb = 0; nb < 32; ++nb) {
+          bf16x4 v0_nxt, v1_nxt;
+          if (nb + 1 < 32) {
+            const int next_off = v_off + (nb + 1) * 32;
+            v0_nxt = __builtin_amdgcn_ds_read_tr16_b64_v4bf16((lds_bf16x4*)(kvs + next_off));
+            v1_nxt = __builtin_amdgcn_ds_read_tr16_b64_v4bf16((lds_bf16x4*)(kvs + next_off + 16 * kStrideBf16));
           }
-          acc[dg * 8 + nb] = mfma_bf16(cvt_fp8x8(v_cur), pb, acc[dg * 8 + nb]);
-          if (nb + 1 < 8) v_cur = v_nxt;
+          const bf16x8 v_tile = {
+              v0_cur[0], v0_cur[1], v0_cur[2], v0_cur[3],
+              v1_cur[0], v1_cur[1], v1_cur[2], v1_cur[3],
+          };
+          acc[nb] = mfma_bf16(v_tile, pb, acc[nb]);
+          if (nb + 1 < 32) {
+            v0_cur = v0_nxt;
+            v1_cur = v1_nxt;
+          }
+        }
+      } else {
+        // PV over all 4 128-dim scale groups directly from FP8 s_kv[stage] via ds_read_b64_tr_b8.
+#pragma unroll
+        for (int dg = 0; dg < 4; ++dg) {
+          __builtin_amdgcn_sched_barrier(0);
+          bf16x8 pb;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float s0 = *reinterpret_cast<const float*>(kvs + (g * 4 + i) * kStride + kScaleOff + 4 * dg);
+            const float s1 = *reinterpret_cast<const float*>(kvs + (16 + g * 4 + i) * kStride + kScaleOff + 4 * dg);
+            pb[i] = static_cast<__bf16>(p0[i] * s0);
+            pb[4 + i] = static_cast<__bf16>(p1[i] * s1);
+          }
+          intx2 v_cur = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + dg * 128));
+#pragma unroll
+          for (int nb = 0; nb < 8; ++nb) {
+            intx2 v_nxt;
+            if (nb + 1 < 8) {
+              v_nxt = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + dg * 128 + (nb + 1) * 16));
+            }
+            acc[dg * 8 + nb] = mfma_bf16(cvt_fp8x8(v_cur), pb, acc[dg * 8 + nb]);
+            if (nb + 1 < 8) v_cur = v_nxt;
+          }
         }
       }
     }
@@ -557,7 +686,7 @@ __global__ __launch_bounds__(128) void sparse_mla_decode_merge_kernel(
 
 #else
 
-template <int kWarps, int kMinBlocks, bool kSplitRope = false>
+template <int kWarps, int kMinBlocks, bool kSplitRope = false, bool kKvBf16 = false>
 __global__ void sparse_mla_decode_kernel(const Params) {}
 
 __global__ void sparse_mla_decode_merge_kernel(
@@ -596,9 +725,12 @@ struct SparseMlaDecodeGfx950Kernel {
         q_rope.ndim() == 3 && q_rope.size(0) == R && q_rope.size(1) == H && q_rope.size(2) == kDro &&
             q_rope.stride(2) == 1 && (q_rope.stride(0) % 8 == 0) && (q_rope.stride(1) % 8 == 0),
         "q_rope must be [R, H, 64] bf16 with unit last stride and 16-B aligned row/head strides");
+    const int64_t row_bytes = kv.size(1);
     RuntimeCheck(
-        kv.ndim() == 2 && kv.size(1) == kRow && kv.stride(1) == 1 && kv.stride(0) == kRow,
-        "kv must be [N, 656] uint8");
+        kv.ndim() == 2 && (row_bytes == kRow || row_bytes == kRowBf16) &&
+            kv.stride(1) == 1 && kv.stride(0) == row_bytes,
+        "kv must be [N, 656] (fp8_ds_mla) or [N, 1152] (bf16) uint8");
+    const bool kv_bf16 = (row_bytes == kRowBf16);
     RuntimeCheck(kv.size(0) < (int64_t{1} << 31), "kv row count must fit int32");
     RuntimeCheck(
         indices.ndim() == 2 && indices.size(0) == R && indices.stride(1) == 1 &&
@@ -623,7 +755,17 @@ struct SparseMlaDecodeGfx950Kernel {
 
     int warps = static_cast<int>(warps_req);
     if (warps <= 0) {
-      if (H == 96) {
+      if (kv_bf16) {
+        if (H == 96) {
+          warps = R <= 128 ? 3 : 6;
+        } else if (H % 48 == 0) {
+          warps = 3;
+        } else if (H % 64 == 0 || H <= 32) {
+          warps = 4;
+        } else {
+          warps = 2;
+        }
+      } else if (H == 96) {
         if (R <= 128) {
           warps = 3;
         } else if (R <= 256) {
@@ -664,30 +806,50 @@ struct SparseMlaDecodeGfx950Kernel {
     p.num_splits = static_cast<int>(num_splits);
     p.qk_scale = static_cast<float>(sm_scale * kLog2E);
 
-    auto launch = [&](auto w_tag, auto b_tag, auto sr_tag) {
+    auto launch = [&](auto w_tag, auto b_tag, auto sr_tag, auto bf16_tag) {
       constexpr int kW = decltype(w_tag)::value;
       constexpr int kB = decltype(b_tag)::value;
       constexpr bool kSR = decltype(sr_tag)::value;
+      constexpr bool kBf16 = decltype(bf16_tag)::value;
       const int hb = ceil_div(p.H, 16 * kW);
       const uint32_t grid = static_cast<uint32_t>(p.R * hb * p.num_splits);
-      LaunchKernel(grid, 64 * kW, q_nope.device())(sparse_mla_decode_kernel<kW, kB, kSR>, p);
+      LaunchKernel(grid, 64 * kW, q_nope.device())(sparse_mla_decode_kernel<kW, kB, kSR, kBf16>, p);
     };
 
-    switch (warps) {
-      case 2:
-        launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::bool_constant<true>{});
-        break;
-      case 3:
-        launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::bool_constant<false>{});
-        break;
-      case 4:
-        launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::bool_constant<false>{});
-        break;
-      case 6:
-        launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 1>{}, std::bool_constant<false>{});
-        break;
-      default:
-        RuntimeCheck(false, "warps must be 0 (auto) or one of 2, 3, 4, 6");
+    if (kv_bf16) {
+      switch (warps) {
+        case 2:
+          launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, std::bool_constant<false>{}, std::bool_constant<true>{});
+          break;
+        case 3:
+          launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::bool_constant<false>{}, std::bool_constant<true>{});
+          break;
+        case 4:
+          launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::bool_constant<false>{}, std::bool_constant<true>{});
+          break;
+        case 6:
+          launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 1>{}, std::bool_constant<false>{}, std::bool_constant<true>{});
+          break;
+        default:
+          RuntimeCheck(false, "warps must be 0 (auto) or one of 2, 3, 4, 6");
+      }
+    } else {
+      switch (warps) {
+        case 2:
+          launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::bool_constant<true>{}, std::bool_constant<false>{});
+          break;
+        case 3:
+          launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::bool_constant<false>{}, std::bool_constant<false>{});
+          break;
+        case 4:
+          launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::bool_constant<false>{}, std::bool_constant<false>{});
+          break;
+        case 6:
+          launch(std::integral_constant<int, 6>{}, std::integral_constant<int, 1>{}, std::bool_constant<false>{}, std::bool_constant<false>{});
+          break;
+        default:
+          RuntimeCheck(false, "warps must be 0 (auto) or one of 2, 3, 4, 6");
+      }
     }
 
     if (num_splits > 1) {

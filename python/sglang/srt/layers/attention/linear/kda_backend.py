@@ -1241,6 +1241,25 @@ class KDAAttnBackend(MambaAttnBackendBase):
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )
+        if (
+            block_table is None
+            and split_size == 0
+            and is_gfx95_supported()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
+
+            hip_out = kda_gfx950_prefill.causal_conv1d_prefill(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                conv_states,
+                cache_indices,
+                forward_batch.extend_prefix_lens > 0,
+                self.forward_metadata.query_start_loc,
+            )
+            if hip_out is not None:
+                return hip_out.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
@@ -1398,6 +1417,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
+        onorm_gate = getattr(layer, "_k3_onorm_gate", None)
+        onorm_weight = getattr(layer, "_k3_onorm_weight", None)
+        onorm_eps = getattr(layer, "_k3_onorm_eps", 1e-5)
+        onorm_consumed = None
+        if not compiling and onorm_gate is not None and onorm_weight is not None:
+            if logical_num_tokens < onorm_gate.shape[0]:
+                onorm_gate = onorm_gate[:logical_num_tokens]
+            onorm_gate = onorm_gate.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+            onorm_consumed = [False]
+        else:
+            onorm_gate = None
+            onorm_weight = None
+
         core_attn_out = self.kernel_dispatcher.extend(
             q=q,
             k=k,
@@ -1435,7 +1467,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ),
             state_checkpoint_indices=self.forward_metadata.state_checkpoint_indices,
             track_ssm_h_batch_src=self.forward_metadata.track_ssm_h_batch_src,
+            onorm_gate=onorm_gate,
+            onorm_weight=onorm_weight,
+            onorm_eps=onorm_eps,
+            onorm_consumed_out=onorm_consumed,
         )
+        if onorm_consumed is not None and onorm_consumed[0]:
+            layer._k3_onorm_consumed = True
         if track_ssm:
             # Snapshot the SSM state at the last track-aligned chunk boundary
             # from the kernel's per-chunk states (h) / final states into the

@@ -1395,9 +1395,7 @@ def build_speculative_verify_target_probs(
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
     need_top_p = sampling_info.facts.need_top_p
-    expanded_temperature = torch.repeat_interleave(
-        sampling_info.temperatures, draft_token_num, dim=0
-    )
+    expanded_temperature: Optional[torch.Tensor] = None
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:
@@ -1417,6 +1415,9 @@ def build_speculative_verify_target_probs(
 
         # Sparse exact path for joint top-k/top-p filtering, then scatter to dense.
         if 0 < max_top_k < vocab_size:
+            expanded_temperature = torch.repeat_interleave(
+                sampling_info.temperatures, draft_token_num, dim=0
+            )
             # A positive temperature keeps the order of the logits, so select on
             # the raw logits and scale only the selected values.
             topk_logits, topk_indices = radix_topk(next_token_logits, max_top_k)
@@ -1452,12 +1453,33 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
-        if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+        fused_probs = None
+        if need_top_p and next_token_logits.is_cuda:
+            from sglang.kernels.ops.sampling.top_p_renorm_hip import (
+                softmax_temp_top_p_renorm_hip,
             )
+
+            fused_probs = softmax_temp_top_p_renorm_hip(
+                next_token_logits,
+                sampling_info.temperatures,
+                sampling_info.top_ps,
+                rows_per_request=draft_token_num,
+            )
+        if fused_probs is not None:
+            target_probs = fused_probs
+        else:
+            if expanded_temperature is None:
+                expanded_temperature = torch.repeat_interleave(
+                    sampling_info.temperatures, draft_token_num, dim=0
+                )
+            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+            if need_top_p:
+                target_probs = _dflash_top_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ps, draft_token_num, dim=0
+                    ),
+                )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
                 target_probs,

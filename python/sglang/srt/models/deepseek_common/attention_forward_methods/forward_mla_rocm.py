@@ -544,6 +544,10 @@ def _front_kv_store_ok(attn, forward_batch) -> bool:
     )
 
 
+def _overlap_dsa_topk_ag_enabled() -> bool:
+    return get_bool_env_var("SGLANG_ROCM_K3_OVERLAP_DSA_TOPK_AG", "true")
+
+
 def _dcp_kv_prefetch_setup(attn, forward_batch, num_q_tokens: int, q_dtype: torch.dtype):
     """If eager extend will run dsa_backend_hip.dcp_gather_kv_cache_raw, return
     (backend, metadata, kv_cache, side_stream) so prepare can store MLA KV early
@@ -809,6 +813,7 @@ class DeepseekMLARocmForwardMixin:
         q_lora = None
         topk_indices = None
         q_nope_out_pre = None
+        _topk_ag_slot: list = []
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -1031,6 +1036,11 @@ class DeepseekMLARocmForwardMixin:
                             self.indexer.__dict__["_on_post_index_gather"] = (
                                 _launch_dcp_kv_prefetch
                             )
+                            if _overlap_dsa_topk_ag_enabled():
+                                self.indexer.__dict__["_async_dcp_topk_ag_ctx"] = (
+                                    _pf_stream,
+                                    _topk_ag_slot,
+                                )
                             try:
                                 topk_indices = self.indexer(
                                     x=hidden_states,
@@ -1041,14 +1051,26 @@ class DeepseekMLARocmForwardMixin:
                                 )
                             finally:
                                 self.indexer.__dict__.pop("_on_post_index_gather", None)
+                                self.indexer.__dict__.pop(
+                                    "_async_dcp_topk_ag_ctx", None
+                                )
                         else:
                             topk_indices = maybe_capture_indexer_topk(
                                 self.layer_id, prev_topk_indices
                             )
                     # If the indexer took a non-filter path (e.g. short context),
                     # still launch the KV gather now to overlap q_b_proj + bmm.
-                    _launch_dcp_kv_prefetch()
-                    q = self.q_b_proj_forward(q)
+                    try:
+                        _launch_dcp_kv_prefetch()
+                        q = self.q_b_proj_forward(q)
+                    except BaseException:
+                        if _topk_ag_slot:
+                            _, _topk_dst_keepalive, _ag_stream = _topk_ag_slot.pop()
+                            torch.cuda.current_stream(_ag_stream.device).wait_stream(
+                                _ag_stream
+                            )
+                            del _topk_dst_keepalive
+                        raise
                 else:
                     if merged_qb_w is not None:
                         qb_rows = self.q_b_proj_qrep_weight.shape[0]
@@ -1151,112 +1173,129 @@ class DeepseekMLARocmForwardMixin:
             k_nope = latent_cache[..., : self.kv_lora_rank]
             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
 
-        q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+        try:
+            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
 
-        # The fused kernel wins at decode-sized batches (decode, target verify,
-        # draft extend); prefill shapes run faster as the two separate launches.
-        # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
-        pre_qn = pre.get("q_nope_out") if pre is not None else None
-        fuse_bmm_rope_cache = (
-            pre_qn is None
-            and not q_replicate_active
-            and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
-            and _can_fuse_bmm_rope_cat_and_cache(self)
-        )
-
-        pack_q8_for_asm = (
-            q_replicate_active
-            and not is_in_tc_piecewise_cuda_graph()
-            and self._dcp_asm_mla_eligible(q_nope)
-        )
-        if pre_qn is not None:
-            # the plugin's q_nope @ w_kc, already token-major
-            q_nope_out = pre_qn
-        elif q_nope_out_pre is not None:
-            # overlapped on alt_stream while the indexer ran
-            q_nope_out = q_nope_out_pre
-        elif q_replicate_active and not is_in_tc_piecewise_cuda_graph():
-            # Write token-major directly; a head-major result would need a full
-            # [T, H, kv_lora_rank] transpose copy before attention.
-            q_nope_out = q_nope.new_empty(
-                q_nope.shape[0], q_nope.shape[1], self.kv_lora_rank
+            # The fused kernel wins at decode-sized batches (decode, target verify,
+            # draft extend); prefill shapes run faster as the two separate launches.
+            # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
+            pre_qn = pre.get("q_nope_out") if pre is not None else None
+            fuse_bmm_rope_cache = (
+                pre_qn is None
+                and not q_replicate_active
+                and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+                and _can_fuse_bmm_rope_cat_and_cache(self)
             )
-            torch.bmm(
-                q_nope.transpose(0, 1),
-                self.w_kc_qrep,
-                out=q_nope_out.transpose(0, 1),
-            )
-        elif q_replicate_active:
-            q_nope_out = (
-                torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
-                .transpose(0, 1)
-                .contiguous()
-            )
-        else:
-            _kvb_q = None
-            if _SGLANG_EXPERIMENTAL_LORA_OPTI:
-                # Fork the kv_b q-correction A-step onto the LoRA side stream to overlap the bmm.
-                from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
-                    kv_b_lora_q_prepare,
-                )
 
-                _kvb_q = kv_b_lora_q_prepare(self, q_nope)
-
-            if self.use_deep_gemm_bmm:
-                (
-                    q_nope_val,
-                    q_nope_scale,
-                    masked_m,
-                    expected_m,
-                    aligned_m,
-                ) = per_token_group_quant_mla_deep_gemm_masked_fp8(
-                    q_nope.transpose(0, 1)
-                )
+            pack_q8_for_asm = (
+                q_replicate_active
+                and not is_in_tc_piecewise_cuda_graph()
+                and self._dcp_asm_mla_eligible(q_nope)
+            )
+            if pre_qn is not None:
+                # the plugin's q_nope @ w_kc, already token-major
+                q_nope_out = pre_qn
+            elif q_nope_out_pre is not None:
+                # overlapped on alt_stream while the indexer ran
+                q_nope_out = q_nope_out_pre
+            elif q_replicate_active and not is_in_tc_piecewise_cuda_graph():
+                # Write token-major directly; a head-major result would need a full
+                # [T, H, kv_lora_rank] transpose copy before attention.
                 q_nope_out = q_nope.new_empty(
-                    (self.num_local_heads, aligned_m, self.kv_lora_rank)
+                    q_nope.shape[0], q_nope.shape[1], self.kv_lora_rank
                 )
-                deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
-                    (q_nope_val, q_nope_scale),
-                    (self.w_kc, self.w_scale_k),
-                    q_nope_out,
-                    masked_m,
-                    expected_m,
+                torch.bmm(
+                    q_nope.transpose(0, 1),
+                    self.w_kc_qrep,
+                    out=q_nope_out.transpose(0, 1),
                 )
-                q_nope_out = q_nope_out[:, :expected_m, :]
-            elif fuse_bmm_rope_cache:
-                # The absorb is the first half of the kernel core will run, and
-                # that kernel wants q_nope un-absorbed. Nothing to do here.
-                q_nope_out = None
+            elif q_replicate_active:
+                q_nope_out = (
+                    torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
+                    .transpose(0, 1)
+                    .contiguous()
+                )
             else:
-                q_nope_out = rocm_absorb_q_bmm(
-                    self, q_nope, is_capture_mode=get_is_capture_mode()
-                )
-
-            if q_nope_out is not None:
-                q_nope_out = q_nope_out.transpose(0, 1)
+                _kvb_q = None
                 if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+                    # Fork the kv_b q-correction A-step onto the LoRA side stream to overlap the bmm.
                     from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
-                        kv_b_lora_q_apply,
+                        kv_b_lora_q_prepare,
                     )
 
-                    q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
-                elif is_kv_b_lora_active(self):
-                    q_nope_out = apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
+                    _kvb_q = kv_b_lora_q_prepare(self, q_nope)
 
-        if pack_q8_for_asm:
-            # The fp8 asm attention reads one [T, H, kv_lora_rank + rope] row;
-            # the KV write is done here, so core skips it.
-            q8 = _dcp_fused_rope_cat_and_cache(
-                self, q_nope_out, q_pe, k_nope, k_pe, positions, forward_batch
-            )
-            q_nope_out, q_pe = q8.split(
-                [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-            )
-        elif self._applies_rope_in_prepare(forward_batch):
-            if not try_triton_rotary_embedding_module_hip(
-                self.rotary_emb, positions, q_pe, k_pe
-            ):
-                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+                if self.use_deep_gemm_bmm:
+                    (
+                        q_nope_val,
+                        q_nope_scale,
+                        masked_m,
+                        expected_m,
+                        aligned_m,
+                    ) = per_token_group_quant_mla_deep_gemm_masked_fp8(
+                        q_nope.transpose(0, 1)
+                    )
+                    q_nope_out = q_nope.new_empty(
+                        (self.num_local_heads, aligned_m, self.kv_lora_rank)
+                    )
+                    deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+                        (q_nope_val, q_nope_scale),
+                        (self.w_kc, self.w_scale_k),
+                        q_nope_out,
+                        masked_m,
+                        expected_m,
+                    )
+                    q_nope_out = q_nope_out[:, :expected_m, :]
+                elif fuse_bmm_rope_cache:
+                    # The absorb is the first half of the kernel core will run, and
+                    # that kernel wants q_nope un-absorbed. Nothing to do here.
+                    q_nope_out = None
+                else:
+                    q_nope_out = rocm_absorb_q_bmm(
+                        self, q_nope, is_capture_mode=get_is_capture_mode()
+                    )
+
+                if q_nope_out is not None:
+                    q_nope_out = q_nope_out.transpose(0, 1)
+                    if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+                        from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
+                            kv_b_lora_q_apply,
+                        )
+
+                        q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
+                    elif is_kv_b_lora_active(self):
+                        q_nope_out = apply_kv_b_lora_q_correction(
+                            self, q_nope, q_nope_out
+                        )
+
+            if pack_q8_for_asm:
+                # The fp8 asm attention reads one [T, H, kv_lora_rank + rope] row;
+                # the KV write is done here, so core skips it.
+                q8 = _dcp_fused_rope_cat_and_cache(
+                    self, q_nope_out, q_pe, k_nope, k_pe, positions, forward_batch
+                )
+                q_nope_out, q_pe = q8.split(
+                    [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+                )
+            elif self._applies_rope_in_prepare(forward_batch):
+                if not try_triton_rotary_embedding_module_hip(
+                    self.rotary_emb, positions, q_pe, k_pe
+                ):
+                    q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+        except BaseException:
+            if _topk_ag_slot:
+                _, _topk_dst_keepalive, _ag_stream = _topk_ag_slot.pop()
+                torch.cuda.current_stream(_ag_stream.device).wait_stream(_ag_stream)
+                del _topk_dst_keepalive
+            raise
+
+        # Join any async DCP topk all-gather (+ cyclic unshuffle) launched on
+        # the high-priority side stream before returning topk_indices or
+        # issuing any downstream dcp_group collective.
+        if _topk_ag_slot:
+            ev_ag_done, _topk_dst_keepalive, _ag_stream = _topk_ag_slot.pop()
+            torch.cuda.current_stream(q_pe.device).wait_event(ev_ag_done)
+            del _topk_dst_keepalive
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
         if self.dcp_size > 1:

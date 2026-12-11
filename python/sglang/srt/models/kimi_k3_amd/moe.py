@@ -7,6 +7,7 @@ disabled.
 
 from __future__ import annotations
 
+import os
 from functools import cache, cached_property
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -83,9 +84,14 @@ class NextAttnRead(msgspec.Struct, frozen=True):
 
 @cache
 def _hip_moe_side_stream(device: torch.device) -> torch.cuda.Stream:
-    # One per device, shared by every MoE layer: layers run in order, and each
-    # joins the side stream back before its tail.
-    return torch.cuda.Stream(device=device)
+    # One per device, shared by every eager MoE/attention overlap site: layers
+    # run in order, and each joins the side stream back before its consumer.
+    # Default normal priority (0) avoids ROCm KFD high-priority queue preemption
+    # resets and is faster across 16k/24k prefill and decode bursts now that
+    # gateup_a4w4 runs at 4 waves/SIMD; override via
+    # SGLANG_ROCM_K3_SIDE_STREAM_PRIORITY=-1 if needed.
+    prio = int(os.environ.get("SGLANG_ROCM_K3_SIDE_STREAM_PRIORITY", "0"))
+    return torch.cuda.Stream(device=device, priority=prio)
 
 
 def _run_on_side_stream(
@@ -378,6 +384,7 @@ class KimiK3MoEHip:
         num_tokens: int,
         prefix_sum: torch.Tensor,
         wait_shared_stream: Optional[torch.cuda.Stream] = None,
+        lat_rs_events: Optional[list[tuple[int, int, torch.cuda.Event]]] = None,
     ) -> torch.Tensor:
         """The latent norm, up-projection and shared + residual add on this
         rank's rows of the complete latent and shared sums, then the all-gather
@@ -398,7 +405,33 @@ class KimiK3MoEHip:
             prefix = torch.cat(
                 [prefix, prefix.new_zeros(rows - prefix.shape[0], hidden_size)]
             )
-        out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
+        if lat_rs_events:
+            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+            from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
+
+            main = torch.cuda.current_stream(latent.device)
+            out = shared.new_empty(rows, hidden_size)
+            up = moe.routed_expert_up_proj
+            up_w = getattr(up, "weight", None)
+            direct_up = (
+                isinstance(up.quant_method, UnquantizedLinearMethod)
+                and getattr(up, "bias", None) is None
+                and up_w is not None
+                and type(up_w.data) is torch.Tensor
+                and not getattr(up_w, "is_shuffled", False)
+                and up_w.dtype == torch.bfloat16
+                and up_w.is_contiguous()
+            )
+            for sc, ec, ev_c in lat_rs_events:
+                main.wait_event(ev_c)
+                normed_c = moe._latent_norm(latent[sc:ec])
+                if direct_up:
+                    _k3_bf16_gemm(normed_c, up_w, out=out[sc:ec])
+                else:
+                    out_c, _ = up(normed_c)
+                    out[sc:ec].copy_(out_c)
+        else:
+            out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
         if wait_shared_stream is not None:
             torch.cuda.current_stream(latent.device).wait_stream(wait_shared_stream)
         stream_rows = _add3(out, shared, prefix)
@@ -464,6 +497,230 @@ class KimiK3MoEHip:
         self._prefill_shared_dn_w = dn_t_all.t().contiguous()
         del dn_t_all
 
+    def _shared_chunk_bounds(
+        self, rows: int
+    ) -> Optional[list[tuple[int, int]]]:
+        """Chunk bounds for non-replicated shared experts on eager batches.
+
+        When SGLANG_ROCM_K3_RS_64MB_CAP is enabled (default), caps each chunk at
+        <= 512 rows/rank (56 MiB <= 64 MiB at TP8 H=7168 bf16, M=4096 GEMM tile)
+        so every RS(shared) stays inside RCCL's <= 64 MiB ddaReduceScatterIpc path.
+        """
+        if rows < 512:
+            return None
+        from sglang.srt.utils.common import get_bool_env_var
+
+        if (
+            get_bool_env_var("SGLANG_ROCM_K3_RS_64MB_CAP", "false")
+            and rows > 1536
+            and rows < _TWO_CHUNK_MOE_MIN_ROWS
+        ):
+            from sglang.srt.models.kimi_k3_amd.row_shard_o_proj import (
+                _row_chunk_bounds,
+            )
+
+            max_r = int(
+                os.environ.get("SGLANG_ROCM_K3_SHARED_RS_MAX_ROWS_PER_RANK", "512")
+            )
+            if max_r > 0:
+                return _row_chunk_bounds(rows, 3, max_rows_per_rank=max_r)
+        if rows < _TWO_CHUNK_MOE_MIN_ROWS:
+            # 1-chunk MoE (e.g. 16k/24k): 35%/35%/30% split sizes sh2 to
+            # cover RS(latent) while keeping RS(ch2) hidden under
+            # routed_expert_norm + up_proj in _row_tail.
+            c0 = ((rows * 7 // 20 + 63) // 64) * 64
+            c1 = ((rows * 14 // 20 + 63) // 64) * 64
+        else:
+            c0 = ((rows // 3 + 63) // 64) * 64
+            c1 = ((2 * rows // 3 + 63) // 64) * 64
+        if 0 < c0 < c1 < rows:
+            return [(0, c0), (c0, c1), (c1, rows)]
+        return None
+
+    def shard_front_chunked(
+        self,
+        rs,
+        num_tokens: int,
+        normed: torch.Tensor,
+        read_chunk: Callable[[int, int], None],
+    ) -> bool:
+        """Chunked counterpart of ``shard_front`` driven by an in-flight
+        ``ChunkedReduceScatter`` from ``row_shard_o_proj``.
+
+        Waits per chunk on ``(ev_rs0, ev_rs1, ev_rs2)`` so AttnRes + front GEMM
+        + topk + MXFP4 quant + pack for chunk c overlap o_proj's RS chunks
+        c+1.. on the high-priority side stream, and enqueues AG(normed_0) as
+        soon as ``normed[:c0]`` is ready so side_stream transitions out of
+        RS(last) with zero gap. Returns False (before touching ``rs``) when the
+        batch is not eligible for the A4W4 row-sharded front.
+        """
+        moe = self.moe
+        min_tokens = self._a8w4_moe_min_tokens
+        if (
+            not self._row_front_on
+            or normed.dtype != torch.bfloat16
+            or min_tokens is None
+            or not min_tokens <= num_tokens <= self._a8w4_moe_max_tokens
+        ):
+            return False
+
+        import triton
+        from sglang.kernels.ops.moe.k3_a8w4_gfx950 import quant_mxfp4
+        from sglang.kernels.ops.moe.k3_prefill_pack_hip import _pack_mxfp8_topk_kernel
+        from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
+
+        tp_group = get_parallel().tp_group
+        side_stream = rs.side_stream
+        main = torch.cuda.current_stream(normed.device)
+        rows, hidden_size = normed.shape
+        replicated_shared = self._prefill_shared_gu_w is not None
+        bounds = None if replicated_shared else self._shared_chunk_bounds(rows)
+        front_w = moe._front_w[moe._front_sizes[0] :]
+
+        normed_all_0: Optional[torch.Tensor] = None
+        ev_ag0: Optional[torch.cuda.Event] = None
+        ag0_launched = False
+        if bounds is not None:
+            c0 = bounds[0][1]
+            normed_all_0 = normed.new_empty(moe.tp_size * c0, hidden_size)
+
+        packed: Optional[torch.Tensor] = None
+        h_lat = h_scale = top_k = 0
+        try:
+            for idx, (a, b, ev_rs) in enumerate(rs.chunks):
+                main.wait_event(ev_rs)
+                rs.partials[idx] = None
+                read_chunk(a, b)
+                if bounds is not None and not ag0_launched and b >= bounds[0][1]:
+                    ev_n0 = torch.cuda.Event()
+                    ev_n0.record(main)
+                    with torch.cuda.stream(side_stream):
+                        side_stream.wait_event(ev_n0)
+                        tp_group.all_gather_into_tensor(
+                            normed_all_0, normed[: bounds[0][1]]
+                        )
+                        ev_ag0 = torch.cuda.Event()
+                        ev_ag0.record(side_stream)
+                    ag0_launched = True
+                n_slice = normed[a:b]
+                fused_c = _k3_bf16_gemm(n_slice, front_w, out_dtype=torch.float32)
+                router_logits_c, routed_input_c = torch.split(
+                    fused_c, moe._front_sizes[1:], dim=-1
+                )
+                topk_c = moe.topk(n_slice, router_logits_c)
+                top_k = topk_c.topk_ids.shape[1]
+                a_c, a_scale_c = quant_mxfp4(routed_input_c.to(normed.dtype))
+                h_lat, h_scale = a_c.shape[1], a_scale_c.shape[1]
+                if packed is None:
+                    assert (h_lat + h_scale) % 4 == 0
+                    raw_bytes = h_lat + h_scale + 8 * top_k
+                    pack_width = ((raw_bytes + 15) // 16) * 16
+                    packed = a_c.new_empty((rows, pack_width), dtype=torch.uint8)
+                packed_slice = packed[a:b]
+                packed_i32 = packed_slice.view(torch.int32)
+                packed_f32 = packed_slice.view(torch.float32)
+                _pack_mxfp8_topk_kernel[(b - a,)](
+                    a_c,
+                    a_scale_c,
+                    topk_c.topk_ids,
+                    topk_c.topk_weights,
+                    packed_slice,
+                    packed_i32,
+                    packed_f32,
+                    a_c.stride(0),
+                    a_scale_c.stride(0),
+                    topk_c.topk_ids.stride(0),
+                    topk_c.topk_weights.stride(0),
+                    packed_slice.stride(0),
+                    packed_i32.stride(0),
+                    packed_f32.stride(0),
+                    H_LAT=h_lat,
+                    H_SCALE=h_scale,
+                    TOP_K=top_k,
+                    BLOCK_A=1024,
+                    BLOCK_S=triton.next_power_of_2(h_scale),
+                    BLOCK_K=triton.next_power_of_2(top_k),
+                    num_warps=4,
+                )
+                del (
+                    fused_c,
+                    router_logits_c,
+                    routed_input_c,
+                    topk_c,
+                    a_c,
+                    a_scale_c,
+                    packed_slice,
+                    packed_i32,
+                    packed_f32,
+                )
+        except BaseException:
+            main.wait_stream(side_stream)
+            rs.partials.clear()
+            raise
+        rs.partials.clear()
+        assert packed is not None
+
+        # Allocate side-stream destination buffers on main before recording
+        # ev_front_done so no prior main kernel can alias them.
+        normed_all: Optional[torch.Tensor] = None
+        normed_ready: Optional[torch.cuda.Event] = None
+        normed_all_1: Optional[torch.Tensor] = None
+        ev_ag1: Optional[torch.cuda.Event] = None
+        if not replicated_shared and bounds is None:
+            normed_all = normed.new_empty(moe.tp_size * rows, hidden_size)
+        elif bounds is not None:
+            b1_s, b1_e = bounds[1]
+            normed_all_1 = normed.new_empty(moe.tp_size * (b1_e - b1_s), hidden_size)
+        packed_all = packed.new_empty(moe.tp_size * rows, packed.shape[1])
+
+        ev_front_done = torch.cuda.Event()
+        ev_front_done.record(main)
+        with torch.cuda.stream(side_stream):
+            side_stream.wait_event(ev_front_done)
+            if normed_all is not None:
+                tp_group.all_gather_into_tensor(normed_all, normed)
+                normed_ready = torch.cuda.Event()
+                normed_ready.record(side_stream)
+            tp_group.all_gather_into_tensor(
+                packed_all.view(torch.bfloat16), packed.view(torch.bfloat16)
+            )
+            packed_ready = torch.cuda.Event()
+            packed_ready.record(side_stream)
+            if bounds is not None:
+                b1_s, b1_e = bounds[1]
+                tp_group.all_gather_into_tensor(normed_all_1, normed[b1_s:b1_e])
+                ev_ag1 = torch.cuda.Event()
+                ev_ag1.record(side_stream)
+
+        shared_act: Optional[torch.Tensor] = None
+        if replicated_shared:
+            shared_gate_up = _k3_bf16_gemm(
+                normed, self._prefill_shared_gu_w, out_dtype=torch.float32
+            )
+            shared_act = moe.shared_experts.act_fn(shared_gate_up)
+
+        shared_chunks = (
+            (bounds, normed_all_0, ev_ag0, normed_all_1, ev_ag1)
+            if bounds is not None
+            else None
+        )
+        self.row_front_out = (
+            packed,
+            packed_all,
+            packed_ready,
+            normed,
+            normed,
+            normed_all,
+            normed_ready,
+            shared_chunks,
+            shared_act,
+            num_tokens,
+            h_lat,
+            h_scale,
+            top_k,
+        )
+        return True
+
     def shard_front(self, normed: torch.Tensor, num_tokens: int) -> bool:
         """The row-sharded batch's front on this rank's padded rows of the
         normed FFN input: router top-k and latent from the merged front weight.
@@ -499,29 +756,21 @@ class KimiK3MoEHip:
         shared_chunks: Optional[tuple] = None
         if not replicated_shared:
             normed_c = normed.contiguous()
-            if side_stream is not None and rows >= 512:
-                if rows < _TWO_CHUNK_MOE_MIN_ROWS:
-                    # 1-chunk MoE (e.g. 16k): 45%/40%/15% split sizes RS(ch2) to fit
-                    # completely under routed_expert_norm + up_proj in _row_tail.
-                    c0 = ((rows * 9 // 20 + 63) // 64) * 64
-                    c1 = ((rows * 17 // 20 + 63) // 64) * 64
-                else:
-                    c0 = ((rows // 3 + 63) // 64) * 64
-                    c1 = ((2 * rows // 3 + 63) // 64) * 64
-                if 0 < c0 < c1 < rows:
-                    bounds = ((0, c0), (c0, c1), (c1, rows))
-                    normed_all_0 = normed.new_empty(
-                        moe.tp_size * c0, normed.shape[1]
-                    )
-                    _run_on_side_stream(
-                        side_stream,
-                        lambda: tp_group.all_gather_into_tensor(
-                            normed_all_0, normed_c[:c0]
-                        ),
-                    )
-                    ev_ag0 = torch.cuda.Event()
-                    ev_ag0.record(side_stream)
-                    shared_chunks = (bounds, normed_all_0, ev_ag0)
+            bounds = None if side_stream is None else self._shared_chunk_bounds(rows)
+            if bounds is not None:
+                c0 = bounds[0][1]
+                normed_all_0 = normed.new_empty(
+                    moe.tp_size * c0, normed.shape[1]
+                )
+                _run_on_side_stream(
+                    side_stream,
+                    lambda: tp_group.all_gather_into_tensor(
+                        normed_all_0, normed_c[:c0]
+                    ),
+                )
+                ev_ag0 = torch.cuda.Event()
+                ev_ag0.record(side_stream)
+                shared_chunks = (bounds, normed_all_0, ev_ag0)
             if shared_chunks is None:
                 # the TP-sharded shared experts read every row; gathered under the front GEMM
                 normed_all = normed.new_empty(moe.tp_size * rows, normed.shape[1])
@@ -644,7 +893,10 @@ class KimiK3MoEHip:
         if shared_act is None:
             if shared_chunks is not None:
                 bounds, normed_all_0, ev_ag0, normed_all_1, ev_ag1 = shared_chunks
-                (b0_s, b0_e), (b1_s, b1_e), (b2_s, b2_e) = bounds
+                n_sh = len(bounds)
+                b0_s, b0_e = bounds[0]
+                b1_s, b1_e = bounds[1]
+                b2_s, b2_e = bounds[2]
                 shared = normed.new_empty(rows, hidden_size)
                 # Chunk 0: compute while side_stream finishes AG(packed) + AG(chunk 1).
                 main.wait_event(ev_ag0)
@@ -673,7 +925,7 @@ class KimiK3MoEHip:
                     ev_ag2.record(side_stream)
 
                 if use_2chunk:
-                    # 2-chunk MoE (e.g. 32k prefill): run k3_a4w4_moe(A) immediately after
+                    # 2-chunk MoE (e.g. >32k prefill): run k3_a4w4_moe(A) immediately after
                     # chunk 0 (hiding AG(ch1)+RS(ch0)+AG(ch2)), then compute ch1+ch2 under
                     # RS(latent_A), then k3_a4w4_moe(B) hides RS(ch1)+RS(ch2).
                     defer_chunks_12 = (
@@ -688,27 +940,50 @@ class KimiK3MoEHip:
                     )
                     shared_rows_keepalive = (sr0,)
                 else:
-                    # 1-chunk MoE (e.g. 16k prefill): compute chunk 1 now, then defer
-                    # chunk 2 behind k3_a4w4_moe so chunk 2 hides RS(latent) and RS(chunk 2)
-                    # hides routed_expert_norm + up_proj in _row_tail.
-                    main.wait_event(ev_ag1)
-                    gu1 = _k3_bf16_gemm(
-                        normed_all_1,
-                        moe.shared_experts.gate_up_proj.weight,
-                        out_dtype=torch.float32,
-                    )
-                    sr1 = _k3_bf16_gemm(
-                        moe.shared_experts.act_fn(gu1),
-                        moe.shared_experts.down_proj.weight,
-                    )
-                    del gu1, normed_all_1
-                    ev_sh1 = torch.cuda.Event()
-                    ev_sh1.record(main)
-                    with torch.cuda.stream(side_stream):
-                        side_stream.wait_event(ev_sh1)
-                        tp_group.reduce_scatter_tensor(shared[b1_s:b1_e], sr1)
-                    defer_chunk2 = (normed_all_2, ev_ag2, b2_s, b2_e)
-                    shared_rows_keepalive = (sr0, sr1)
+                    # 1-chunk MoE (16k/24k/32k): compute chunks 1..n_sh-2 now, pipelining
+                    # AG(k+1) behind chunk k's RS, and defer the final chunk n_sh-1
+                    # behind k3_a4w4_moe so it overlaps RS(latent_0) and RS(shared_last)
+                    # hides under routed_expert_norm + up_proj in _row_tail.
+                    keepalive = [sr0]
+                    cur_normed, cur_ev = normed_all_1, ev_ag1
+                    nxt_normed, nxt_ev = normed_all_2, ev_ag2
+                    for k in range(1, n_sh - 1):
+                        bk_s, bk_e = bounds[k]
+                        main.wait_event(cur_ev)
+                        gu_k = _k3_bf16_gemm(
+                            cur_normed,
+                            moe.shared_experts.gate_up_proj.weight,
+                            out_dtype=torch.float32,
+                        )
+                        sr_k = _k3_bf16_gemm(
+                            moe.shared_experts.act_fn(gu_k),
+                            moe.shared_experts.down_proj.weight,
+                        )
+                        del gu_k, cur_normed
+                        ev_sh_k = torch.cuda.Event()
+                        ev_sh_k.record(main)
+                        after_normed = None
+                        after_ev = None
+                        if k + 2 < n_sh:
+                            bn_s, bn_e = bounds[k + 2]
+                            after_normed = normed.new_empty(
+                                moe.tp_size * (bn_e - bn_s), hidden_size
+                            )
+                        with torch.cuda.stream(side_stream):
+                            side_stream.wait_event(ev_sh_k)
+                            tp_group.reduce_scatter_tensor(shared[bk_s:bk_e], sr_k)
+                            if after_normed is not None:
+                                tp_group.all_gather_into_tensor(
+                                    after_normed, _normed_c_keepalive[bn_s:bn_e]
+                                )
+                                after_ev = torch.cuda.Event()
+                                after_ev.record(side_stream)
+                        keepalive.append(sr_k)
+                        cur_normed, cur_ev = nxt_normed, nxt_ev
+                        nxt_normed, nxt_ev = after_normed, after_ev
+                    bl_s, bl_e = bounds[-1]
+                    defer_chunk2 = (cur_normed, cur_ev, bl_s, bl_e)
+                    shared_rows_keepalive = tuple(keepalive)
             else:
                 if normed_ready is not None:
                     main.wait_event(normed_ready)
@@ -734,6 +1009,8 @@ class KimiK3MoEHip:
         del _packed_keepalive
 
         if not use_2chunk:
+            from sglang.srt.utils.common import get_bool_env_var
+
             a_mx, topk_ids, topk_weights = unpack_mxfp8_topk_1chunk(
                 packed_all, num_tokens, h_lat, h_scale, top_k
             )
@@ -742,23 +1019,57 @@ class KimiK3MoEHip:
             latent_shape = normed.new_empty(1, 1).expand(
                 num_tokens, moe.moe_hidden_size
             )
+            # Pipelined RS(latent) chunks overlapped with up_proj on side_stream.
+            _lat_raw = os.environ.get(
+                "SGLANG_ROCM_K3_LATENT_RS_MAX_ROWS_PER_RANK", ""
+            ).strip()
+            if side_stream is None:
+                lat_chunk_rows = 0
+            elif _lat_raw:
+                lat_chunk_rows = max(0, int(_lat_raw))
+            elif get_bool_env_var("SGLANG_ROCM_K3_RS_64MB_CAP", "false"):
+                lat_chunk_rows = 1024
+            else:
+                lat_chunk_rows = 0
+            use_chunked_lat_rs = lat_chunk_rows > 0 and rows > lat_chunk_rows
             self._run_a8w4(
                 latent_shape,
                 topk_ids,
                 topk_weights,
-                latent_rows[:num_tokens],
+                latent_rows if use_chunked_lat_rs else latent_rows[:num_tokens],
                 a_mx=a_mx,
+                rs_chunk_rows=lat_chunk_rows if use_chunked_lat_rs else 0,
+                rs_world_size=moe.tp_size if use_chunked_lat_rs else 1,
             )
-            if latent_rows.shape[0] > num_tokens:
+            if not use_chunked_lat_rs and latent_rows.shape[0] > num_tokens:
                 latent_rows[num_tokens:].zero_()
             latent = latent_rows.new_empty(rows, moe.moe_hidden_size)
-            _run_on_side_stream(
-                side_stream,
-                lambda: tp_group.reduce_scatter_tensor(latent, latent_rows),
-            )
+            lat_rs_events: Optional[list[tuple[int, int, torch.cuda.Event]]] = None
+            if use_chunked_lat_rs:
+                ev_moe_done = torch.cuda.Event()
+                ev_moe_done.record(main)
+                lat_rs_events = []
+                with torch.cuda.stream(side_stream):
+                    side_stream.wait_event(ev_moe_done)
+                    for sc in range(0, rows, lat_chunk_rows):
+                        ec = min(sc + lat_chunk_rows, rows)
+                        tp_group.reduce_scatter_tensor(
+                            latent[sc:ec],
+                            latent_rows[moe.tp_size * sc : moe.tp_size * ec],
+                        )
+                        ev_c = torch.cuda.Event()
+                        ev_c.record(side_stream)
+                        lat_rs_events.append((sc, ec, ev_c))
+            else:
+                _run_on_side_stream(
+                    side_stream,
+                    lambda: tp_group.reduce_scatter_tensor(latent, latent_rows),
+                )
             if defer_chunk2 is not None:
-                ev_rs_lat = torch.cuda.Event()
-                ev_rs_lat.record(side_stream)
+                ev_rs_lat = None
+                if lat_rs_events is None:
+                    ev_rs_lat = torch.cuda.Event()
+                    ev_rs_lat.record(side_stream)
                 normed_all_2, ev_ag2, b2_s, b2_e = defer_chunk2
                 main.wait_event(ev_ag2)
                 del _normed_c_keepalive
@@ -778,17 +1089,36 @@ class KimiK3MoEHip:
                     side_stream.wait_event(ev_sh2)
                     tp_group.reduce_scatter_tensor(shared[b2_s:b2_e], sr2)
                 shared_rows_keepalive = shared_rows_keepalive + (sr2,)
-                # Wait only for RS(latent) so routed_expert_norm + up_proj overlap RS(chunk 2).
-                main.wait_event(ev_rs_lat)
-                del latent_rows
+                if ev_rs_lat is not None:
+                    # Wait only for RS(latent) so routed_expert_norm + up_proj overlap RS(chunk 2).
+                    main.wait_event(ev_rs_lat)
+                    del latent_rows
                 out = self._row_tail(
-                    latent, shared, num_tokens, prefix_sum, wait_shared_stream=side_stream
+                    latent,
+                    shared,
+                    num_tokens,
+                    prefix_sum,
+                    wait_shared_stream=side_stream,
+                    lat_rs_events=lat_rs_events,
                 )
+                if lat_rs_events is not None:
+                    del latent_rows
                 del shared_rows, shared_rows_keepalive
                 return out
             if shared_act is not None:
                 # Hide latent reduce-scatter under replicated shared down_proj.
                 shared = _k3_bf16_gemm(shared_act, self._prefill_shared_dn_w)
+            if lat_rs_events is not None:
+                out = self._row_tail(
+                    latent,
+                    shared,
+                    num_tokens,
+                    prefix_sum,
+                    wait_shared_stream=side_stream,
+                    lat_rs_events=lat_rs_events,
+                )
+                del latent_rows, shared_rows, shared_rows_keepalive
+                return out
             if side_stream is not None:
                 main.wait_stream(side_stream)
             del latent_rows, shared_rows, shared_rows_keepalive
@@ -1050,6 +1380,8 @@ class KimiK3MoEHip:
         topk_weights: torch.Tensor,
         latent: torch.Tensor,
         a_mx: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        rs_chunk_rows: int = 0,
+        rs_world_size: int = 1,
     ) -> None:
         """The gfx950 A4W4 grouped GEMMs (on AITER's A8W4 GU-interleaved weights)
         into latent; a_mx is routed_input already through quant_mxfp4."""
@@ -1068,6 +1400,8 @@ class KimiK3MoEHip:
             linear_beta=experts.moe_runner_config.gemm1_clamp_limit,
             out=latent,
             a_mx=a_mx,
+            rs_chunk_rows=rs_chunk_rows,
+            rs_world_size=rs_world_size,
         )
 
 
@@ -1128,6 +1462,7 @@ def row_shard_bank_hooks_hip(layer) -> dict:
     from sglang.srt.models.kimi_k3_amd.row_shard_o_proj import (
         is_row_shard_o_proj,
         take_o_proj_row_shard,
+        take_o_proj_row_shard_async,
     )
 
     layer._row_shards = row_shards = ffn_row_shards_hip(layer)
@@ -1135,9 +1470,13 @@ def row_shard_bank_hooks_hip(layer) -> dict:
         return {}
     o_proj = layer.self_attn.o_proj
     attn_rows = None
+    attn_rows_async = None
     if is_row_shard_o_proj(o_proj):
         o_proj.row_shards = row_shards
         attn_rows = lambda num_tokens, o=o_proj: take_o_proj_row_shard(o, num_tokens)
+        attn_rows_async = lambda num_tokens, o=o_proj: take_o_proj_row_shard_async(
+            o, num_tokens
+        )
     elif _row_sharded_switch_on() and _o_proj_takes_output(o_proj):
         pad_o_proj_rows(
             o_proj, tp_size=get_parallel().attn_tp_size, row_shards=row_shards
@@ -1147,6 +1486,8 @@ def row_shard_bank_hooks_hip(layer) -> dict:
             row_shards,
             shard_front=layer.mlp._hip.shard_front,
             attn_rows=attn_rows,
+            attn_rows_async=attn_rows_async,
+            shard_front_chunked=layer.mlp._hip.shard_front_chunked,
         )
     )
 
@@ -1191,8 +1532,13 @@ def link_row_sharded_stream_hip(model) -> None:
 def link_hip_paths(model) -> None:
     """A KimiK3LinearModel's links between its layers' ROCm paths, once every
     layer is built."""
+    from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+        link_pipelined_gather_inproj_hip,
+    )
+
     link_column_tails_hip(model)
     link_row_sharded_stream_hip(model)
+    link_pipelined_gather_inproj_hip(model)
 
 
 # A collective over the TP group on its first call: the model makes it at

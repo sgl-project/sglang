@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,6 +15,10 @@ if TYPE_CHECKING:
 
 _ROW_BYTES = 656
 _SPLIT_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _use_fp8() -> int:
+    return 0 if os.environ.get("SGLANG_ROCM_SPARSE_MLA_PREFILL_FP8", "1") == "0" else 1
 
 
 def _get_split_scratch(
@@ -106,6 +111,7 @@ def sparse_mla_prefill_gfx950(
     kv_rows = kv.view(torch.uint8).reshape(kv.shape[0], _ROW_BYTES)
     out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
     lse = torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
+    use_fp8 = _use_fp8()
     if dcp_remap is not None:
         dcp_kv_start, dcp_slot_base, dcp_mask, dcp_shift, dcp_num_slots = dcp_remap
         _jit_module().run_dcp_remap(
@@ -122,10 +128,19 @@ def sparse_mla_prefill_gfx950(
             int(dcp_mask),
             int(dcp_shift),
             int(dcp_num_slots),
+            use_fp8,
         )
     else:
         _jit_module().run(
-            q_nope, q_rope, kv_rows, idx, out, lse, float(sm_scale), int(return_lse)
+            q_nope,
+            q_rope,
+            kv_rows,
+            idx,
+            out,
+            lse,
+            float(sm_scale),
+            int(return_lse),
+            use_fp8,
         )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
@@ -172,6 +187,7 @@ def sparse_mla_split_gfx950(
         if seq <= 8 and 2 <= splits <= 32 and (splits & (splits - 1)) == 0
         else None
     )
+    use_fp8 = _use_fp8()
     if scratch is not None:
         part_acc, part_ml, barrier = scratch
         if dcp_remap is not None:
@@ -194,6 +210,7 @@ def sparse_mla_split_gfx950(
                 int(dcp_mask),
                 int(dcp_shift),
                 int(dcp_num_slots),
+                use_fp8,
             )
         else:
             _jit_module().run_split_fused(
@@ -209,6 +226,7 @@ def sparse_mla_split_gfx950(
                 float(sm_scale),
                 int(return_lse),
                 splits,
+                use_fp8,
             )
     else:
         part_acc = torch.empty(
@@ -236,6 +254,7 @@ def sparse_mla_split_gfx950(
                 int(dcp_mask),
                 int(dcp_shift),
                 int(dcp_num_slots),
+                use_fp8,
             )
         else:
             _jit_module().run_split(
@@ -250,5 +269,6 @@ def sparse_mla_split_gfx950(
                 float(sm_scale),
                 int(return_lse),
                 splits,
+                use_fp8,
             )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)

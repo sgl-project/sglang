@@ -1228,3 +1228,100 @@ def chain_speculative_sampling_triton(
         BLOCK_REDUCE=block_reduce,
         num_warps=num_warps,
     )
+
+
+def can_use_sparse_q_verify(
+    *,
+    num_slots: int,
+    q_ids: torch.Tensor,
+    q_vals: torch.Tensor,
+) -> bool:
+    """Whether the sparse-q HIP speculative sampler can run without dense draft_probs."""
+    from sglang.kernels.ops.speculative.sparse_reject_sampling_hip import (
+        SPARSE_Q_MAX_K,
+        _MAX_SLOTS,
+        _load,
+    )
+
+    return (
+        q_ids.is_cuda
+        and q_vals.is_cuda
+        and q_ids.ndim == 3
+        and q_vals.ndim == 3
+        and q_ids.shape == q_vals.shape
+        and 1 <= num_slots <= _MAX_SLOTS
+        and q_ids.shape[-1] <= SPARSE_Q_MAX_K
+        and _load()
+    )
+
+
+def chain_speculative_sampling_sparse_q(
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    retrive_index,
+    retrive_next_token,
+    retrive_next_sibling,
+    uniform_samples,
+    uniform_samples_for_final_sampling,
+    target_probs,
+    q_ids,
+    q_vals,
+    threshold_single,
+    threshold_acc,
+    deterministic,
+    *,
+    block_verification: bool = False,
+):
+    """Speculative sampling (block or chain) directly from sparse draft ``(q_ids, q_vals)``.
+
+    Avoids allocating or scanning a dense ``[B, gamma, V]`` ``draft_probs`` buffer on
+    supported HIP devices, falling back cleanly to dense scatter + Triton otherwise.
+    """
+    from sglang.kernels.ops.speculative.sparse_reject_sampling_hip import (
+        chain_speculative_sampling_sparse_q_hip,
+    )
+
+    if chain_speculative_sampling_sparse_q_hip(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        retrive_index,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        q_ids,
+        q_vals,
+        block_verification=block_verification,
+    ):
+        return
+
+    # Dense fallback for non-HIP platforms, non-fp32 target_probs, or K > SPARSE_Q_MAX_K.
+    batch_size, num_slots = candidates.shape
+    vocab_size = target_probs.shape[-1]
+    draft_probs = torch.zeros(
+        (batch_size, num_slots - 1, vocab_size),
+        dtype=torch.float32,
+        device=target_probs.device,
+    )
+    if num_slots > 1 and q_ids.shape[-1] > 0:
+        draft_probs.scatter_(-1, q_ids.to(torch.int64), q_vals.float())
+    chain_speculative_sampling_triton(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        retrive_index,
+        retrive_next_token,
+        retrive_next_sibling,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_probs,
+        threshold_single,
+        threshold_acc,
+        deterministic,
+        block_verification=block_verification,
+    )

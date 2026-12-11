@@ -99,6 +99,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.state_capturer.indexer_topk import (
+    get_global_indexer_capturer,
     maybe_capture_indexer_topk,
 )
 from sglang.srt.utils import (
@@ -2495,17 +2496,48 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             del logits_chunk
             start = end
 
-        if prefetch_slot is not None and prefetch_slot[2] is not None:
-            torch.cuda.current_stream(device).wait_event(prefetch_slot[2])
-            prefetch_slot[2] = None
-        if split:
-            dcp_all_gather_rows_(topk_dst, row_per, row_slot)
-            if cyclic_split:
-                dcp_cyclic_unshuffle_topk_hip(
-                    topk_dst, topk_result[:q_offset], dcp_size, row_per
-                )
-            elif topk_dst is not topk_result:
-                topk_result[:q_offset] = topk_dst[:q_offset]
+        async_ag_ctx = self.__dict__.pop("_async_dcp_topk_ag_ctx", None)
+        can_async_ag = (
+            async_ag_ctx is not None
+            and split
+            and (tp_split is None or not tp_split.gather)
+            and not envs.SGLANG_DSA_TOPK_BROADCAST.get()
+            and get_global_indexer_capturer() is None
+        )
+        if can_async_ag:
+            ag_stream, ag_slot = async_ag_ctx
+            main_s = torch.cuda.current_stream(device)
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(main_s)
+            with torch.cuda.stream(ag_stream):
+                ag_stream.wait_event(ev_ready)
+                # Ensure any prefetched DCP KV gather finishes before the topk
+                # DCP all-gather so two dcp_group collectives never overlap.
+                if prefetch_slot is not None and prefetch_slot[2] is not None:
+                    ag_stream.wait_event(prefetch_slot[2])
+                dcp_all_gather_rows_(topk_dst, row_per, row_slot)
+                if cyclic_split:
+                    dcp_cyclic_unshuffle_topk_hip(
+                        topk_dst, topk_result[:q_offset], dcp_size, row_per
+                    )
+                elif topk_dst is not topk_result:
+                    topk_result[:q_offset].copy_(topk_dst[:q_offset])
+                ev_ag_done = torch.cuda.Event()
+                ev_ag_done.record(ag_stream)
+            # Keep topk_dst alive until main waits on ev_ag_done.
+            ag_slot.append((ev_ag_done, topk_dst, ag_stream))
+        else:
+            if prefetch_slot is not None and prefetch_slot[2] is not None:
+                torch.cuda.current_stream(device).wait_event(prefetch_slot[2])
+                prefetch_slot[2] = None
+            if split:
+                dcp_all_gather_rows_(topk_dst, row_per, row_slot)
+                if cyclic_split:
+                    dcp_cyclic_unshuffle_topk_hip(
+                        topk_dst, topk_result[:q_offset], dcp_size, row_per
+                    )
+                elif topk_dst is not topk_result:
+                    topk_result[:q_offset] = topk_dst[:q_offset]
         if tp_split is not None and tp_split.gather and _use_aiter_gfx95:
             dsa_indexer_hip.tp_split_gather_topk(
                 tp_split, gather_buf, topk_result[:q_offset]

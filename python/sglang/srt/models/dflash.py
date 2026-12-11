@@ -39,6 +39,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     register_gfx950_unquantized_gemm_shapes,
 )
+from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import bind_or_assign, set_weight_attrs
@@ -1319,7 +1320,7 @@ class DFlashDraftModel(nn.Module):
         if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
         else:
-            y = F.linear(target_hidden, shard)
+            y = a16w16_linear(target_hidden, shard)
         return parallel.tp_group.all_gather(y, dim=-1)
 
     @torch.no_grad()

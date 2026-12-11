@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.sampling.top_p_renorm_hip import top_p_renorm_probs_hip
+
 _BLOCK_SIZE = 1024
 
 
@@ -239,6 +241,11 @@ def top_p_renorm_probs_triton(
             (batch_size,), float(top_p), device=probs.device, dtype=torch.float32
         )
 
+    top_ps = top_ps.contiguous()
+    hip_out = top_p_renorm_probs_hip(probs_fp32, top_ps)
+    if hip_out is not None:
+        return hip_out
+
     out = torch.empty_like(probs_fp32)
     num_chunks = triton.next_power_of_2(triton.cdiv(vocab_size, _TOP_P_CHUNK))
     device = probs.device
@@ -253,7 +260,6 @@ def top_p_renorm_probs_triton(
     bounds = torch.empty(
         (_TOP_P_PASSES + 1, batch_size, 2), dtype=torch.int32, device=device
     )
-    top_ps = top_ps.contiguous()
     num_tiles = triton.cdiv(vocab_size, _TOP_P_CHUNK)
     grid = (batch_size, num_tiles)
     for pass_id in range(_TOP_P_PASSES + 1):
