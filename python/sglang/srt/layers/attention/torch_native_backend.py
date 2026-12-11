@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
 
 class TorchNativeAttnBackend(AttentionBackend):
+    supports_alibi_slopes: bool = True
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__()
         self.forward_metadata = None
@@ -47,6 +49,32 @@ class TorchNativeAttnBackend(AttentionBackend):
         k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
         return (k_pos <= q_pos) & (k_pos >= q_pos - sliding_window_size)
 
+    @staticmethod
+    def _make_alibi_attn_mask(
+        *,
+        slopes: torch.Tensor,
+        q_len: int,
+        kv_len: int,
+        causal: bool,
+        sliding_window_size: Optional[int],
+        dtype: torch.dtype,
+        device: torch.device,
+        query_offset: int = 0,
+    ) -> torch.Tensor:
+        q_pos = torch.arange(
+            query_offset, query_offset + q_len, device=device
+        ).unsqueeze(1)
+        k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
+        bias = slopes.to(device=device, dtype=torch.float32).view(-1, 1, 1) * (
+            k_pos - q_pos
+        ).to(torch.float32).unsqueeze(0)
+        if sliding_window_size is not None and sliding_window_size > -1:
+            mask = (k_pos <= q_pos) & (k_pos >= q_pos - sliding_window_size)
+            bias = bias.masked_fill(~mask.unsqueeze(0), float("-inf"))
+        elif causal:
+            bias = bias.masked_fill((k_pos > q_pos).unsqueeze(0), float("-inf"))
+        return bias.unsqueeze(0).to(dtype)
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
@@ -73,6 +101,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        slopes: Optional[torch.Tensor] = None,
     ):
         """Run the extend forward by using torch native sdpa op.
 
@@ -145,7 +174,18 @@ class TorchNativeAttnBackend(AttentionBackend):
 
             attn_mask = None
             is_causal = causal
-            if sliding_window_size is not None and sliding_window_size > -1:
+            if slopes is not None:
+                attn_mask = self._make_alibi_attn_mask(
+                    slopes=slopes,
+                    q_len=seq_len_kv,
+                    kv_len=seq_len_kv,
+                    causal=causal,
+                    sliding_window_size=sliding_window_size,
+                    dtype=per_req_query.dtype,
+                    device=per_req_query.device,
+                )
+                is_causal = False
+            elif sliding_window_size is not None and sliding_window_size > -1:
                 attn_mask = self._make_sliding_window_mask(
                     q_len=seq_len_kv,
                     kv_len=seq_len_kv,
@@ -186,6 +226,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        slopes: Optional[torch.Tensor] = None,
     ):
         """Run the decode forward by using torch native sdpa op.
 
@@ -246,7 +287,19 @@ class TorchNativeAttnBackend(AttentionBackend):
 
             attn_mask = None
             is_causal = causal
-            if sliding_window_size is not None and sliding_window_size > -1:
+            if slopes is not None:
+                attn_mask = self._make_alibi_attn_mask(
+                    slopes=slopes,
+                    q_len=seq_len_q,
+                    kv_len=seq_len_kv,
+                    causal=causal,
+                    sliding_window_size=sliding_window_size,
+                    dtype=per_req_query.dtype,
+                    device=per_req_query.device,
+                    query_offset=seq_len_kv - seq_len_q,
+                )
+                is_causal = False
+            elif sliding_window_size is not None and sliding_window_size > -1:
                 attn_mask = self._make_sliding_window_mask(
                     q_len=seq_len_q,
                     kv_len=seq_len_kv,
@@ -282,6 +335,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         layer: RadixAttention,
         forward_batch: ForwardBatch,
         save_kv_cache=True,
+        slopes: Optional[torch.Tensor] = None,
     ):
         if layer.qk_head_dim != layer.v_head_dim:
             o = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
@@ -338,6 +392,7 @@ class TorchNativeAttnBackend(AttentionBackend):
                 and layer.sliding_window_size > -1
                 else None
             ),
+            slopes=slopes,
         )
         return o
 
@@ -349,6 +404,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         layer: RadixAttention,
         forward_batch: ForwardBatch,
         save_kv_cache=True,
+        slopes: Optional[torch.Tensor] = None,
     ):
         # During torch.compile, there is a bug in rotary_emb that causes the
         # output value to have a 3D tensor shape. This reshapes the output correctly.
@@ -407,6 +463,7 @@ class TorchNativeAttnBackend(AttentionBackend):
                 and layer.sliding_window_size > -1
                 else None
             ),
+            slopes=slopes,
         )
 
         return o

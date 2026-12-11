@@ -130,6 +130,8 @@ class AttentionBackend(ABC):
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
     supports_dcp_target_verify: bool = False
+    # Whether this backend accepts and applies per-head ALiBi ``slopes``.
+    supports_alibi_slopes: bool = False
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.
     folds_encoder_swa_replay: bool = False
