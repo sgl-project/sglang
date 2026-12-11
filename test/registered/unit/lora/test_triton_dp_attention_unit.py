@@ -210,6 +210,7 @@ def test_dp_cuda_graph_global_routing_does_not_require_logprob_metadata(
         True,
         0,
         None,
+        logprob_chunk_size=2048,
     )
 
     assert global_batch_info is graph_batch_info

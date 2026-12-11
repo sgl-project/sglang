@@ -7,14 +7,19 @@ the scheduler asserts on. Next-token token-ids logprobs of mixed batches
 must also copy to the CPU like the eager path.
 """
 
+import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
 )
+from sglang.srt.lora.backend.lmhead_mixing import LoRABackendLmHeadMixing
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
@@ -142,6 +147,55 @@ class TestLogprobChunkStitching(CustomTestCase):
 
     def test_token_ids_logprobs_stitching(self):
         self._sweep(with_token_ids=True)
+
+
+class TestDefaultLogprobChunkSize(CustomTestCase):
+    """The default chunk keeps a chunk's full-vocabulary fp32 scratch within a fixed
+    budget, so one long echo+logprobs request cannot OOM a large-vocabulary server."""
+
+    # Three fp32 [rows, vocab] matrices, the count the borrow check plans for.
+    BUDGET_BYTES = 1 << 30
+
+    def setUp(self):
+        # The default is what a server gets with the variable unset.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        envs.SGLANG_LOGPROB_CHUNK_SIZE.clear()
+
+    def test_default_chunk_bounds_large_vocab_scratch(self):
+        for vocab in (128256, 151936, 248320, 262144):
+            rows = InputLogprobProcessor(vocab_size=vocab).logprobs_chunk_size
+            self.assertLessEqual(rows * vocab * 4 * 3, self.BUDGET_BYTES, vocab)
+            self.assertEqual(rows % 64, 0, vocab)
+
+    def test_small_vocab_keeps_full_chunk(self):
+        proc = InputLogprobProcessor(vocab_size=32000)
+        self.assertEqual(proc.logprobs_chunk_size, 2048)
+
+    def test_explicit_chunk_size_wins(self):
+        with envs.SGLANG_LOGPROB_CHUNK_SIZE.override(4096):
+            proc = InputLogprobProcessor(vocab_size=248320)
+            self.assertEqual(proc.logprobs_chunk_size, 4096)
+
+    def test_lora_lm_head_passes_split_where_processor_does(self):
+        # A pass whose rows differ from the processor chunk fails the lm_head
+        # LoRA token-count check at the first chunked prefill. The processor's
+        # vocabulary need not be the HF config's, so it is read off the model.
+        from sglang.srt.lora.lora_manager import _logits_processor_chunk_size
+
+        processor = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(processor)
+        processor.input_logprob_processor = InputLogprobProcessor(vocab_size=248320)
+        rows = processor.input_logprob_processor.logprobs_chunk_size
+        model = torch.nn.ModuleDict({"logits_processor": processor})
+        lora = LoRABackendLmHeadMixing()
+        lora.init_lm_head_config()
+        lora.lm_head_logprob_chunk_size = _logits_processor_chunk_size(model)
+        passes = lora._get_lm_head_pass_segments(
+            weight_indices=[0, 1], pruned_lens=[rows + 7, rows]
+        )
+        self.assertEqual([sum(lens) for _, lens in passes], [rows, rows, 7])
 
 
 if __name__ == "__main__":

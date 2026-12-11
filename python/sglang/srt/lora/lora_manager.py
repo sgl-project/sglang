@@ -24,6 +24,7 @@ import torch
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import AutoConfig
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -65,6 +66,17 @@ from sglang.srt.utils import get_available_gpu_memory
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
 logger = logging.getLogger(__name__)
+
+
+def _logits_processor_chunk_size(model: torch.nn.Module) -> Optional[int]:
+    # Read the processors, not the HF config: a model may size its logits by another
+    # vocabulary (vision tokens, a language sub-config). None unless exactly one size.
+    sizes = {
+        module.input_logprob_processor.logprobs_chunk_size
+        for module in model.modules()
+        if isinstance(module, LogitsProcessor)
+    }
+    return sizes.pop() if len(sizes) == 1 else None
 
 
 class LoRAManager:
@@ -138,6 +150,9 @@ class LoRAManager:
             max_loras_per_batch=max_loras_per_batch,
             device=self.device,
             server_args=server_args,
+        )
+        self.lora_backend.lm_head_logprob_chunk_size = _logits_processor_chunk_size(
+            self.base_model
         )
         if self.attn_dp_enabled and not self.lora_backend.supports_dp_attention:
             raise ValueError(

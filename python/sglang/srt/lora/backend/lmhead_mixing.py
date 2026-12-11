@@ -1,6 +1,7 @@
 from typing import List, Optional, Tuple
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.logprob_processor import resolve_logprob_chunk_size
 from sglang.srt.lora.utils import LoRABatchInfo, build_lm_head_pass_segments
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -15,6 +16,14 @@ class LoRABackendLmHeadMixing:
         # Current pass index.  When set, apply_lora uses
         # lm_head_pass_batch_infos[idx] instead of lm_head_batch_info.
         self._lm_head_pass_idx = None
+        # Rows per input-logprob chunk of the model's logits processor, copied by
+        # LoRAManager so the lm_head passes split rows where the processor does.
+        self.lm_head_logprob_chunk_size: Optional[int] = None
+
+    def _logprob_chunk_size(self) -> int:
+        if self.lm_head_logprob_chunk_size is not None:
+            return self.lm_head_logprob_chunk_size
+        return resolve_logprob_chunk_size(vocab_size=None)
 
     def _get_lm_head_pass_segments(
         self,
@@ -32,7 +41,7 @@ class LoRABackendLmHeadMixing:
         Returns None if logprobs chunking is disabled or the pruned token
         count does not exceed the logprobs chunk size.
         """
-        logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+        logprobs_chunk_size = self._logprob_chunk_size()
         enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
         pruned_total = sum(pruned_lens)
 
