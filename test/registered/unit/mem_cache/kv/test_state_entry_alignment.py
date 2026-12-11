@@ -22,14 +22,16 @@ from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.runtime_context import reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of, setup_allocator_context
+from sglang.test.unified_allocator_fixtures import (
+    arena_of,
+    draft_part,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -126,14 +128,15 @@ class TestStateEntryAlignment(CustomTestCase):
             (torch.float32, torch.bfloat16),
         ):
             with self.subTest(target=target_dtype, draft=draft_dtype):
-                draft = DraftStateRegion(
-                    lane_num=3,
-                    state=DraftStateGeometry(
+                draft = draft_part(
+                    StateGeometry(
                         conv_state_shapes=((1, 3),),
                         conv_dtype=torch.bfloat16,
                         temporal_state_shape=(3,),
                         temporal_dtype=draft_dtype,
                     ),
+                    lanes=3,
+                    host="mamba",
                 )
                 spec = MambaSubPoolSpec(
                     name="mamba",
@@ -146,7 +149,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     extra_parts=(
                         TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
                     ),
-                    draft_region=draft,
+                    draft_part=draft,
                 )
                 full = replay_plan().owner().spec
                 arena = arena_of(
@@ -154,9 +157,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     sub_pool_specs=[full, spec],
                     device="cpu",
                     enable_memory_saver=False,
-                    fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"mamba": [3]}, regions={"mamba": draft}
-                    ),
+                    fused_draft=FusedDraftPlacement.from_parts({"mamba": draft}),
                 )
                 target_conv, target = spec.views(arena)
                 draft_conv, drafted = spec.draft_views(arena)
@@ -279,14 +280,15 @@ class TestStateEntryAlignment(CustomTestCase):
             (torch.bfloat16, torch.float32),
             (torch.float32, torch.bfloat16),
         ):
-            draft = DraftStateRegion(
-                lane_num=3,
-                state=DraftStateGeometry(
+            draft = draft_part(
+                StateGeometry(
                     conv_state_shapes=((1, 3),),
                     conv_dtype=torch.bfloat16,
                     temporal_state_shape=(3,),
                     temporal_dtype=draft_dtype,
                 ),
+                lanes=3,
+                host="mamba",
             )
             common = dict(
                 name="mamba",
@@ -311,7 +313,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     MambaSubPoolSpec(
                         **common,
                         extra_parts=(cursor,),
-                        draft_region=draft,
+                        draft_part=draft,
                         address_granule=granule,
                     ),
                 ),
@@ -322,7 +324,7 @@ class TestStateEntryAlignment(CustomTestCase):
                         **{
                             **common,
                             "extra_parts": spec.extra_parts,
-                            "draft_region": spec.draft_region,
+                            "draft_part": spec.draft_part,
                         }
                     )
                     self.assertLess(unaligned.entry_bytes(), granule)
@@ -330,7 +332,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     arena = backing(spec.entry_bytes(), 4)
                     _, target = spec.views(arena)
                     on_granule(target, arena.raw)
-                    if spec.draft_region is not None:
+                    if spec.draft_part is not None:
                         _, drafted = spec.draft_views(arena)
                         on_granule(drafted, arena.raw)
                         self.assertGreater(drafted.data_ptr(), target.data_ptr())

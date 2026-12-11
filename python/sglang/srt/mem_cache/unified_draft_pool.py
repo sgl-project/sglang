@@ -11,7 +11,7 @@ from typing import Any, List, Mapping, Optional, Tuple
 import msgspec
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.decl import StateGeometry, WindowLifetime
+from sglang.srt.mem_cache.kv.decl import MLAGeometry, StateGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
 from sglang.srt.mem_cache.kv.layout.state import DraftStateView, MambaSubPoolSpec
@@ -21,7 +21,6 @@ from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
-    MLADraftRegion,
     draft_state_layer_ids,
     draft_swa_layer_ids,
 )
@@ -170,7 +169,7 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         f"{ {host: list(lanes) for host, lanes in lanes_by_host.items()} }"
     )
     if hosts == (ctx.owner,) and not isinstance(
-        ctx.placement.region(ctx.owner), MLADraftRegion
+        ctx.placement.parts[ctx.owner].geometry, MLAGeometry
     ):
         pool = DraftMHAView(
             arena=ctx.arena,
@@ -209,7 +208,7 @@ def routed_draft_pool(
         layer_ids = sorted(layer_lanes)
         view_type = (
             DraftMLAView
-            if isinstance(plan.sub_pool(host).spec.draft_region, MLADraftRegion)
+            if isinstance(plan.sub_pool(host).spec.draft_part.geometry, MLAGeometry)
             else DraftMHAView
         )
         view = view_type(

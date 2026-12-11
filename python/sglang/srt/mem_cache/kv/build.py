@@ -269,9 +269,11 @@ def build_kv_storage(
     window = plan.primary_window()
     state = plan.of_lifetime(StateLifetime)
     for s in plan.sub_pools:
-        expected = None if plan.fused_draft is None else plan.fused_draft.region(s.name)
-        assert s.spec.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.spec.draft_region} does not "
+        expected = (
+            None if plan.fused_draft is None else plan.fused_draft.parts.get(s.name)
+        )
+        assert s.spec.draft_part is expected, (
+            f"sub-pool {s.name!r}: draft_part {s.spec.draft_part} does not "
             f"match the fused draft placement's {expected}"
         )
     arena = KVArena(

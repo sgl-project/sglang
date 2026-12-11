@@ -26,6 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
@@ -33,6 +34,8 @@ from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv.decl import (
     FullLifetime,
     MHAGeometry,
+    MLAGeometry,
+    StateGeometry,
     StateLifetime,
     WindowLayers,
     WindowLifetime,
@@ -40,17 +43,16 @@ from sglang.srt.mem_cache.kv.decl import (
     shared_lifetime,
     target_lifetimes,
 )
+from sglang.srt.mem_cache.kv.layout.state import draft_state_entry_layout
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
     LAYER_WINDOW,
-    DenseDraftRegion,
     DraftKVGeometry,
     DraftKVProfile,
     DraftLayerSet,
     DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftDecision,
     FusedDraftPlacement,
     PlacementContext,
@@ -58,6 +60,7 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     draft_kv_profile,
     place_fused_draft,
 )
+from sglang.srt.mem_cache.layout.token_major import draft_rows, draft_rows_bytes
 from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -145,9 +148,11 @@ class TestPlaceFusedDraft(CustomTestCase):
         self.assertIsNotNone(placement, decision.declined)
         self.assertIsNone(decision.note)
         self.assertEqual(placement.hosts(), ("window_128",))
-        self.assertIsNone(placement.region("full"))
-        self.assertEqual(placement.region("window_128").lane_num, 3)
-        self.assertEqual(placement.region("window_128").head_num, _WINDOW.head_num)
+        self.assertNotIn("full", placement.parts)
+        self.assertEqual(placement.parts["window_128"].lane_num, 3)
+        self.assertEqual(
+            placement.parts["window_128"].geometry.head_num, _WINDOW.head_num
+        )
         for r in range(3):
             self.assertEqual(placement.lanes_for(r, "window_128"), range(r, r + 1))
             self.assertEqual(placement.lanes_for(r, "full"), range(0))
@@ -161,8 +166,8 @@ class TestPlaceFusedDraft(CustomTestCase):
         )
         placement = decision.placement
         self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 2)
-        self.assertEqual(placement.region("window_64").lane_num, 1)
+        self.assertEqual(placement.parts["full"].lane_num, 2)
+        self.assertEqual(placement.parts["window_64"].lane_num, 1)
         self.assertEqual(placement.lanes_for(0, "full"), range(0, 1))
         self.assertEqual(placement.lanes_for(1, "window_64"), range(0, 1))
         self.assertEqual(placement.lanes_for(1, "full"), range(0))
@@ -212,9 +217,9 @@ class TestPlaceFusedDraft(CustomTestCase):
             )
             placement = decision.placement
             self.assertIsNotNone(placement, decision.declined)
-            self.assertIsNone(placement.region("full"))
+            self.assertNotIn("full", placement.parts)
             self.assertEqual(placement.parts[name].lifetime.window, window)
-            self.assertEqual(placement.region(name).lane_num, 2)
+            self.assertEqual(placement.parts[name].lane_num, 2)
             self.assertEqual(placement.lanes_for(1, name), range(1, 2))
 
     def test_distinct_lifetimes_keep_different_geometries(self):
@@ -225,8 +230,8 @@ class TestPlaceFusedDraft(CustomTestCase):
         self.assertIsNotNone(decision.placement, decision.declined)
         self.assertEqual(decision.placement.hosts(), ("full", "window_256"))
         self.assertNotEqual(
-            decision.placement.region("full").head_num,
-            decision.placement.region("window_256").head_num,
+            decision.placement.parts["full"].geometry.head_num,
+            decision.placement.parts["window_256"].geometry.head_num,
         )
 
     def test_per_depth_head_needs_one_runner_per_depth(self):
@@ -243,11 +248,17 @@ class TestPlaceFusedDraft(CustomTestCase):
         placement = decision.placement
         self.assertIsNotNone(placement, decision.declined)
         self.assertEqual(placement.hosts(), ("full", "mamba"))
-        self.assertEqual(placement.region("mamba").lane_num, 3)
-        self.assertEqual(placement.region("mamba").state, _STATE)
+        self.assertEqual(placement.parts["mamba"].lane_num, 3)
+        self.assertEqual(
+            placement.parts["mamba"].geometry,
+            StateGeometry(**msgspec.structs.asdict(_STATE)),
+        )
         # Three lanes have 96 bytes of conv payload; temporal rows begin at
         # the next 64-byte boundary, followed by three 256-byte state rows.
-        self.assertEqual(placement.region("mamba").entry_bytes(), 128 + 3 * 256)
+        self.assertEqual(
+            draft_state_entry_layout(placement.parts["mamba"]).entry_bytes,
+            128 + 3 * 256,
+        )
         for r in range(3):
             self.assertEqual(placement.lanes_for(r, "mamba"), range(r, r + 1))
         # A replicated head carries every state layer per runner.
@@ -256,7 +267,7 @@ class TestPlaceFusedDraft(CustomTestCase):
             num_runners=2,
             host_names=_HOSTS_TRI,
         ).placement
-        self.assertEqual(placement.region("mamba").lane_num, 4)
+        self.assertEqual(placement.parts["mamba"].lane_num, 4)
         self.assertEqual(placement.lanes_for(1, "mamba"), range(2, 4))
 
     def test_recurrent_draft_requires_a_target_checkpoint_policy(self):
@@ -268,21 +279,21 @@ class TestPlaceFusedDraft(CustomTestCase):
             kcc.KVCacheConfigurator._fused_draft_for_pool_factory(None, decision)
 
     def test_short_rows_reserve_padding_between_parts(self):
-        region = _place(_profile(head_dim=5, v_head_dim=5)).placement.region("full")
-        self.assertEqual(region.entry_bytes(), 96)
-        k, v = region.parts(64)
+        part = _place(_profile(head_dim=5, v_head_dim=5)).placement.parts["full"]
+        self.assertEqual(draft_rows_bytes(part), 96)
+        k, v = draft_rows(part, 64)
         self.assertEqual((k.row_bytes(), v.row_bytes()), (40, 40))
         self.assertEqual((k.offset_bytes, v.offset_bytes), (64, 112))
 
     def test_asymmetric_rows_fuse_with_their_v_width(self):
         placement = _place(_profile(head_dim=64, v_head_dim=32)).placement
         self.assertIsNotNone(placement)
-        self.assertEqual(placement.region("full").resolved_v_head_dim(), 32)
-        self.assertEqual(placement.region("full").entry_bytes(), 4 * (64 + 32) * 2)
+        self.assertEqual(placement.parts["full"].geometry.v_head_dim, 32)
+        self.assertEqual(draft_rows_bytes(placement.parts["full"]), 4 * (64 + 32) * 2)
 
     def test_short_v_rows_have_their_own_padding(self):
-        region = _place(_profile(head_dim=64, v_head_dim=5)).placement.region("full")
-        self.assertEqual(region.entry_bytes(), 512 + 48)
+        part = _place(_profile(head_dim=64, v_head_dim=5)).placement.parts["full"]
+        self.assertEqual(draft_rows_bytes(part), 512 + 48)
 
 
 def _config(**overrides):
@@ -364,7 +375,10 @@ class TestLifetimeSharing(CustomTestCase):
         # sub-pool does not have, as a hand-built placement could name it.
         unknown = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_64": [1], "window_32": [1]},
-            regions={**placement.regions, "window_32": placement.region("full")},
+            geometries={
+                **{h: p.geometry for h, p in placement.parts.items()},
+                "window_32": placement.parts["full"].geometry,
+            },
             lifetimes={"window_32": WindowLifetime(window=16)},
         )
         with self.assertRaisesRegex(ValueError, "window_32"):
@@ -376,7 +390,6 @@ class TestDraftKVProfile(CustomTestCase):
         """A routed window uses the draft's MLA row layout, just like FULL."""
         from sglang.srt.mem_cache.layout.fused_draft import (
             DraftMLAGeometry,
-            MLADraftRegion,
         )
 
         config = _config(
@@ -390,7 +403,7 @@ class TestDraftKVProfile(CustomTestCase):
         placement = _place(profile, target_window=16).placement
         for kind, host in ((LAYER_FULL, "full"), (LAYER_WINDOW, "window_128")):
             self.assertIsInstance(profile.kinds[kind].geometry, DraftMLAGeometry)
-            self.assertIsInstance(placement.region(host), MLADraftRegion)
+            self.assertIsInstance(placement.parts[host].geometry, MLAGeometry)
 
     def test_window_layers_require_a_retention_length(self):
         for window in (None, 0, -1):
@@ -451,19 +464,21 @@ class TestDraftKVProfile(CustomTestCase):
 
 
 class TestFusedDraftPlacement(CustomTestCase):
-    def test_runner_ranges_must_tile_the_region(self):
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=8, store_dtype=_DTYPE
+    def test_runner_ranges_must_tile_the_part(self):
+        geometry = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
         )
+        two_lanes = FusedDraftPlacement.from_counts(
+            counts={"full": [2]}, geometries={"full": geometry}
+        ).parts
         with self.assertRaises(AssertionError):
             FusedDraftPlacement(
-                runners=(RunnerLanes(ranges={"full": (0, 1)}),),
-                regions={"full": region},
+                runners=(RunnerLanes(ranges={"full": (0, 1)}),), parts=two_lanes
             )
         with self.assertRaises(AssertionError):
             FusedDraftPlacement(runners=(RunnerLanes(ranges={"full": (0, 1)}),))
         with self.assertRaises(AssertionError):
-            FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
+            FusedDraftPlacement.from_counts(counts={"full": [1]}, geometries={})
 
 
 def _fused_plan(cfg, placement, host):
@@ -489,7 +504,7 @@ class TestMambaHostPricing(CustomTestCase):
     layers, as the pool slices them; the whole model's list would also count
     other pipeline ranks'."""
 
-    def test_a_mamba_region_prices_this_runners_state_layers(self):
+    def test_a_mamba_part_prices_this_runners_state_layers(self):
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
         self.enterContext(published_topology(role="tokenizer", device="cpu"))
         cfg.sliding_window_size = None
@@ -516,23 +531,20 @@ class TestMambaHostPricing(CustomTestCase):
                 is_kda=False,
             ),
         )
-        state = DraftStateRegion(
-            lane_num=1,
-            state=DraftStateGeometry(
-                conv_state_shapes=((2, 2),),
-                conv_dtype=_DTYPE,
-                temporal_state_shape=(2, 2),
-                temporal_dtype=_DTYPE,
-            ),
+        state = StateGeometry(
+            conv_state_shapes=((2, 2),),
+            conv_dtype=_DTYPE,
+            temporal_state_shape=(2, 2),
+            temporal_dtype=_DTYPE,
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"mamba": [1]}, regions={"mamba": state}
+            counts={"mamba": [1]}, geometries={"mamba": state}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             spec, entry_bytes = _fused_plan(cfg, placement, "mamba")
         self.assertEqual(spec.layer_num, 2)
-        self.assertEqual(placement.region("mamba"), state)
-        self.assertIs(spec.draft_region, placement.region("mamba"))
+        self.assertEqual(placement.parts["mamba"].geometry, state)
+        self.assertIs(spec.draft_part, placement.parts["mamba"])
         self.assertEqual(entry_bytes, spec.entry_bytes())
 
 
@@ -582,27 +594,27 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         )
 
     def test_the_fused_price_reads_the_same_geometry(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": region}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             spec, entry_bytes = _fused_plan(self._configurator(), placement, "full")
         self.assertEqual(
             (spec.layer_num, spec.head_dim, spec.v_head_dim), (2, 192, 128)
         )
-        self.assertIs(spec.draft_region, placement.region("full"))
+        self.assertIs(spec.draft_part, placement.parts["full"])
         self.assertEqual(entry_bytes, spec.entry_bytes())
 
     def test_the_swa_fused_price_reads_this_runners_window_layers(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"window_128": [1]},
-            regions={"window_128": region},
+            geometries={"window_128": region},
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             spec, entry_bytes = _fused_plan(
@@ -612,7 +624,7 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             (spec.layer_num, spec.head_num, spec.head_dim, spec.v_head_dim),
             (2, 8, 192, 128),
         )
-        self.assertIs(spec.draft_region, placement.region("window_128"))
+        self.assertIs(spec.draft_part, placement.parts["window_128"])
         self.assertEqual(entry_bytes, spec.entry_bytes())
 
 
@@ -942,7 +954,7 @@ class TestFusedDraftDecision(CustomTestCase):
         )
         self.assertIsNotNone(placement)
         (host,) = placement.hosts()
-        self.assertEqual(placement.region(host).resolved_kv_dtype(), torch.bfloat16)
+        self.assertEqual(placement.parts[host].geometry.kv_cache_dtype, torch.bfloat16)
 
     def test_pd_admits_only_a_draft_in_the_target_window_sub_pools(self):
         for mode in ("prefill", "decode"):
@@ -1057,7 +1069,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     algorithm=algorithm, tp_size=4, draft_parallel_layout=layout
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
-                self.assertEqual(decision.placement.region("full").head_num, 2)
+                self.assertEqual(decision.placement.parts["full"].geometry.head_num, 2)
 
     def test_cp_draft_placement_keeps_dp_isolated(self):
         for algorithm, cp, dp, heads in (
@@ -1075,20 +1087,22 @@ class TestFusedDraftDecision(CustomTestCase):
                     attn_dp_size=dp,
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
-                self.assertEqual(decision.placement.region("full").head_num, heads)
+                self.assertEqual(
+                    decision.placement.parts["full"].geometry.head_num, heads
+                )
 
     def test_a_draft_kv_dtype_unlike_the_host_fuses_in_its_own_dtype(self):
         """A fused region has typed views of its own, so an explicit draft
         dtype other than the host's fuses, with the region priced and viewed
         in the draft's dtype; one that matches the host's fuses as before."""
         placed = self._decide(draft_kv_dtype="auto")
-        self.assertEqual(placed.placement.region("full").resolved_kv_dtype(), _DTYPE)
+        self.assertEqual(placed.placement.parts["full"].geometry.kv_cache_dtype, _DTYPE)
         for algorithm in ("EAGLE", "DFLASH"):
             with self.subTest(algorithm=algorithm):
                 other = self._decide(algorithm=algorithm, draft_kv_dtype="fp8_e4m3")
                 self.assertIsNotNone(other.placement, other.declined)
                 self.assertEqual(
-                    other.placement.region("full").resolved_kv_dtype(),
+                    other.placement.parts["full"].geometry.kv_cache_dtype,
                     torch.float8_e4m3fn,
                 )
                 same = self._decide(
@@ -1098,7 +1112,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     kv_cache_dtype_flag="fp8_e4m3",
                 )
                 self.assertEqual(
-                    same.placement.region("full").resolved_kv_dtype(),
+                    same.placement.parts["full"].geometry.kv_cache_dtype,
                     torch.float8_e4m3fn,
                 )
 
@@ -1131,7 +1145,7 @@ class TestFusedDraftDecision(CustomTestCase):
                         else fp8_region
                     )
                     self.assertEqual(
-                        decision.placement.region("full").resolved_kv_dtype(),
+                        decision.placement.parts["full"].geometry.kv_cache_dtype,
                         expected,
                     )
 
@@ -1178,7 +1192,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 )
                 self.assertEqual(resolved, region)
                 self.assertEqual(
-                    decision.placement.region("full").resolved_kv_dtype(), region
+                    decision.placement.parts["full"].geometry.kv_cache_dtype, region
                 )
                 self.assertEqual(len(reads), int((draft_flag or flag) == "auto"))
 
@@ -1204,7 +1218,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     dcp_size=width, draft_mla=True, draft_backend="cutedsl_mla"
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
-                self.assertEqual(decision.placement.region("full").token_replicas, 1)
+                self.assertEqual(decision.placement.parts["full"].token_replicas, 1)
 
     def test_dsa_draft_placement_preserves_platform_execution_policy(self):
         """DSA NextN stays replicated on CUDA and sharded on ROCm."""
@@ -1225,7 +1239,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     draft_backend="cutedsl_mla",
                 )
                 self.assertEqual(
-                    decision.placement.region("full").token_replicas, replicas
+                    decision.placement.parts["full"].token_replicas, replicas
                 )
 
     def test_npu_mla_draft_preserves_global_slot_layout(self):
@@ -1234,7 +1248,7 @@ class TestFusedDraftDecision(CustomTestCase):
             decision = self._decide(
                 dcp_size=4, draft_mla=True, draft_backend="cutedsl_mla"
             )
-        self.assertEqual(decision.placement.region("full").token_replicas, 4)
+        self.assertEqual(decision.placement.parts["full"].token_replicas, 4)
 
     def test_private_mla_pool_pages_match_its_execution(self):
         """A sharded MLA draft must not multiply its physical page size by DCP."""
@@ -1262,7 +1276,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 algorithm=algorithm, dcp_size=2, draft_backend="flashinfer"
             )
             self.assertIsNotNone(decision.placement, decision.declined)
-            self.assertEqual(decision.placement.region("full").token_replicas, 2)
+            self.assertEqual(decision.placement.parts["full"].token_replicas, 2)
 
     def test_sharded_triton_draft_is_rejected_before_pool_build(self):
         """A translated draft cannot use Triton's raw sharded KV read/write indices."""
@@ -1295,7 +1309,7 @@ class TestFusedDraftDecision(CustomTestCase):
             algorithm="DSPARK", draft_backend="triton", dcp_size=2, is_hip=True
         )
         self.assertIsNotNone(decision.placement, decision.declined)
-        self.assertEqual(decision.placement.region("full").token_replicas, 2)
+        self.assertEqual(decision.placement.parts["full"].token_replicas, 2)
         decision = self._decide(draft_backend="triton", dcp_size=1)
         self.assertIsNotNone(decision.placement, decision.declined)
 

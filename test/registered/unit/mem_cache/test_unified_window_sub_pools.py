@@ -134,7 +134,7 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                 self.assertIsInstance(placement.parts[host].lifetime, WindowLifetime)
                 plan = plan_kv_storage(decls, page_size=4, fused_draft=placement)
                 carriers = [
-                    s.name for s in plan.sub_pools if s.spec.draft_region is not None
+                    s.name for s in plan.sub_pools if s.spec.draft_part is not None
                 ]
                 self.assertEqual(carriers, [host])
                 self.assertEqual(

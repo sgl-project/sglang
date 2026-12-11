@@ -542,7 +542,7 @@ def _composite_spec(
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
 ) -> CompositeSubPoolSpec:
-    if fused_draft is not None and fused_draft.region(name) is not None:
+    if fused_draft is not None and name in fused_draft.parts:
         raise ValueError(
             f"a fused draft cannot ride in composite sub-pool {name!r} yet"
         )
@@ -566,7 +566,7 @@ def _spec_for(
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
 ) -> SubPoolSpec:
-    draft_region = None if fused_draft is None else fused_draft.region(name)
+    draft_part = None if fused_draft is None else fused_draft.parts.get(name)
     if isinstance(geometry, MLAGeometry) and geometry.row_format is not None:
         raise ValueError(
             f"sub-pool {name!r}: latent rows stored as {geometry.row_format.name!r} "
@@ -583,7 +583,7 @@ def _spec_for(
             kv_cache_dtype=geometry.kv_cache_dtype,
             is_mxfp8=geometry.is_mxfp8,
             grow_direction=grow_direction,
-            draft_region=draft_region,
+            draft_part=draft_part,
         )
     if isinstance(geometry, MLAGeometry):
         return MLASubPoolSpec(
@@ -593,10 +593,10 @@ def _spec_for(
             qk_rope_head_dim=geometry.qk_rope_head_dim,
             store_dtype=store_dtype_for(geometry.kv_cache_dtype),
             grow_direction=grow_direction,
-            draft_region=draft_region,
+            draft_part=draft_part,
         )
     if isinstance(geometry, RequestGeometry):
-        assert fused_draft is None or fused_draft.region(name) is None, (
+        assert fused_draft is None or name not in fused_draft.parts, (
             "a fused draft rides in no request entry"
         )
         return RequestSubPoolSpec(
@@ -617,7 +617,7 @@ def _spec_for(
         extra_parts=geometry.extra_parts,
         replay=geometry.replay,
         grow_direction=grow_direction,
-        draft_region=draft_region,
+        draft_part=draft_part,
     )
 
 
@@ -648,10 +648,10 @@ def plan_kv_storage(
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
             groups[key] = [(part.geometry, [])]
             names_by_key[key] = name
-        unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
+        unknown = sorted(set(fused_draft.parts) - set(names_by_key.values()))
         if unknown:
             raise ValueError(
-                f"fused draft regions {unknown} name no sub-pool of the plan "
+                f"fused draft parts {unknown} name no sub-pool of the plan "
                 f"{sorted(names_by_key.values())}"
             )
     chain = sorted(groups, key=lambda key: (*_chain_key(key), names_by_key[key]))

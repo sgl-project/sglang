@@ -881,7 +881,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 head_dim=8,
                 store_dtype=torch.bfloat16,
                 grow_direction=direction,
-                draft_region=placement.region(name),
+                draft_part=placement.parts.get(name),
             )
             for name, direction in (("full", "up"), ("swa", "down"))
         ]

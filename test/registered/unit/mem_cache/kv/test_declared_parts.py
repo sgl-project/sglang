@@ -182,7 +182,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.hicache_storage import HiCacheFile
         from sglang.srt.mem_cache.kv.decl import MLAGeometry
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.mla_host_dedup import mla_host_dedup_eligible
@@ -206,9 +205,12 @@ class TestDeclaredParts(CustomTestCase):
             page_size=4,
             fused_draft=FusedDraftPlacement.from_counts(
                 counts={"full": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                geometries={
+                    "full": MHAGeometry(
+                        head_num=1,
+                        head_dim=8,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 },
             ),
@@ -300,7 +302,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -315,12 +316,12 @@ class TestDeclaredParts(CustomTestCase):
             ):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=1,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=8,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=8,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
                     lifetimes={"draft_swa": WindowLifetime(window=draft_window)},
@@ -418,7 +419,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
@@ -439,12 +439,12 @@ class TestDeclaredParts(CustomTestCase):
                 ):
                     placement = FusedDraftPlacement.from_counts(
                         counts={"draft_swa": [1, 1]},
-                        regions={
-                            "draft_swa": DenseDraftRegion(
-                                lane_num=2,
+                        geometries={
+                            "draft_swa": MHAGeometry(
                                 head_num=1,
                                 head_dim=8,
-                                store_dtype=torch.bfloat16,
+                                v_head_dim=8,
+                                kv_cache_dtype=torch.bfloat16,
                             )
                         },
                         lifetimes={"draft_swa": WindowLifetime(window=draft_window)},
@@ -525,7 +525,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -539,12 +538,12 @@ class TestDeclaredParts(CustomTestCase):
             ):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1, 1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=2,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=8,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=8,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
                     lifetimes={"draft_swa": WindowLifetime(window=8)},
@@ -1057,7 +1056,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1066,9 +1064,9 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=256)},
@@ -1196,7 +1194,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1205,9 +1202,9 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=32)},
@@ -1789,19 +1786,18 @@ class TestDeclaredParts(CustomTestCase):
     def test_request_cleanup_releases_independently_retained_windows(self):
         """Returning owner ids must not strand a longer window's physical pages."""
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
         for window in (8, 32):
             placement = FusedDraftPlacement.from_counts(
                 counts={"draft_swa": [1]},
-                regions={
-                    "draft_swa": DenseDraftRegion(
-                        lane_num=1,
+                geometries={
+                    "draft_swa": MHAGeometry(
                         head_num=1,
                         head_dim=8,
-                        store_dtype=torch.bfloat16,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 },
                 lifetimes={"draft_swa": WindowLifetime(window=window)},
@@ -1848,7 +1844,6 @@ class TestDeclaredParts(CustomTestCase):
         """A small host-restored window must not be expanded to the full prefix."""
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -1859,13 +1854,12 @@ class TestDeclaredParts(CustomTestCase):
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
+            geometries={
+                "draft_swa": MHAGeometry(
                     head_num=1,
                     head_dim=16,
                     v_head_dim=16,
-                    store_dtype=torch.bfloat16,
+                    kv_cache_dtype=torch.bfloat16,
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=32)},
@@ -1966,7 +1960,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1976,12 +1969,12 @@ class TestDeclaredParts(CustomTestCase):
             with self.subTest(lazy=lazy, draft_dim=draft_dim):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=1,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=draft_dim,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=draft_dim,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
                     lifetimes={"draft_swa": WindowLifetime(window=160)},
@@ -2134,19 +2127,18 @@ class TestDeclaredParts(CustomTestCase):
 
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
+            geometries={
+                "draft_swa": MHAGeometry(
                     head_num=1,
                     head_dim=64,
-                    store_dtype=torch.bfloat16,
+                    v_head_dim=64,
+                    kv_cache_dtype=torch.bfloat16,
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=8)},
@@ -2267,18 +2259,17 @@ class TestDeclaredParts(CustomTestCase):
     def test_auxiliary_restore_reserves_prefill_and_pending_demand(self):
         from sglang.srt.mem_cache.base_prefix_cache import EvictResult
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
+            geometries={
+                "draft_swa": MHAGeometry(
                     head_num=1,
                     head_dim=32,
-                    store_dtype=torch.bfloat16,
+                    v_head_dim=32,
+                    kv_cache_dtype=torch.bfloat16,
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=32)},
@@ -2385,7 +2376,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2393,12 +2383,9 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
-                    head_num=1,
-                    head_dim=8,
-                    store_dtype=torch.bfloat16,
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=32)},
@@ -2544,19 +2531,18 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.mem_cache.unified_cache.components import ComponentType
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={"draft_swa": region},
+            geometries={"draft_swa": region},
             lifetimes={"draft_swa": WindowLifetime(window=4)},
         )
         storage, _, _ = _build(
@@ -2715,22 +2701,17 @@ class TestDeclaredParts(CustomTestCase):
     def test_memory_only_draft_state_cannot_advertise_prefix_checkpoints(self):
         """Storage can represent state without claiming an execution checkpoint policy."""
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DraftStateGeometry,
-            DraftStateRegion,
             FusedDraftPlacement,
         )
 
         placement = FusedDraftPlacement.from_counts(
             counts={"mamba": [1]},
-            regions={
-                "mamba": DraftStateRegion(
-                    lane_num=1,
-                    state=DraftStateGeometry(
-                        conv_state_shapes=((1, 3),),
-                        conv_dtype=torch.bfloat16,
-                        temporal_state_shape=(3,),
-                        temporal_dtype=torch.float32,
-                    ),
+            geometries={
+                "mamba": StateGeometry(
+                    conv_state_shapes=((1, 3),),
+                    conv_dtype=torch.bfloat16,
+                    temporal_state_shape=(3,),
+                    temporal_dtype=torch.float32,
                 )
             },
             lifetimes={"mamba": StateLifetime()},
@@ -2772,7 +2753,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2780,9 +2760,9 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=32)},
@@ -2827,16 +2807,18 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_each_window_prices_its_own_minimum_retention(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
         for window in (8, 32):
             placement = FusedDraftPlacement.from_counts(
                 counts={"draft_swa": [1]},
-                regions={
-                    "draft_swa": DenseDraftRegion(
-                        lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                geometries={
+                    "draft_swa": MHAGeometry(
+                        head_num=1,
+                        head_dim=8,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 },
                 lifetimes={"draft_swa": WindowLifetime(window=window)},
@@ -2865,20 +2847,23 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_storage_namespace_distinguishes_draft_weights_and_layout(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
-        )
         tags = []
         for source, width in (("draft-a", 8), ("draft-b", 8), ("draft-a", 16)):
-            # A wider region is another placement: its declared part widens too.
+            # A wider draft part is another layout.
             candidate = msgspec.structs.replace(
                 FusedDraftPlacement.from_counts(
                     counts={"full": [1]},
-                    regions={"full": msgspec.structs.replace(region, head_dim=width)},
+                    geometries={
+                        "full": MHAGeometry(
+                            head_num=1,
+                            head_dim=width,
+                            v_head_dim=width,
+                            kv_cache_dtype=torch.bfloat16,
+                        )
+                    },
                 ),
                 source=(source, "revision"),
             )
@@ -2897,16 +2882,15 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=3, v_head_dim=5, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.bfloat16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_16": [1]},
-            regions={"full": region, "window_16": region},
+            geometries={"full": region, "window_16": region},
             # The target's window sub-pool hosts as a window.
         )
         storage, _, _ = _build(fused_draft=placement)
@@ -3114,7 +3098,9 @@ class TestDeclaredParts(CustomTestCase):
             layer_lanes={0: 0, 1: 1},
             page_size=4,
         )
-        self.assertEqual(len(plan.owner().spec.draft_region.parts(0)), 1)
+        from sglang.srt.mem_cache.layout.token_major import draft_rows
+
+        self.assertEqual(len(draft_rows(plan.owner().spec.draft_part, 0)), 1)
         for layer in (0, 1):
             data = torch.arange(64, dtype=torch.bfloat16).reshape(8, 1, 8) + layer
             view.set_kv_buffer(
@@ -3135,7 +3121,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
         from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
@@ -3148,16 +3133,15 @@ class TestDeclaredParts(CustomTestCase):
                 ):
                     placement = FusedDraftPlacement.from_counts(
                         counts={"full": [1]},
-                        regions={
-                            "full": DenseDraftRegion(
-                                lane_num=1,
+                        geometries={
+                            "full": MHAGeometry(
                                 head_num=1,
                                 head_dim=3,
                                 v_head_dim=5,
-                                store_dtype=torch.bfloat16,
-                                token_replicas=factor,
+                                kv_cache_dtype=torch.bfloat16,
                             )
                         },
+                        token_replicas={"full": factor},
                     )
                     plan = plan_kv_storage(
                         kv_layer_decls(
@@ -3261,16 +3245,15 @@ class TestDeclaredParts(CustomTestCase):
     def test_host_roundtrip_preserves_every_fused_part(self):
         from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=3, v_head_dim=5, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.bfloat16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [2], "draft_swa": [2]},
-            regions={"full": region, "draft_swa": region},
+            geometries={"full": region, "draft_swa": region},
             lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, plan, _ = _build(fused_draft=placement)
@@ -3372,7 +3355,6 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_dcp_window_policy_separates_logical_and_host_capacities(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
@@ -3387,16 +3369,16 @@ class TestDeclaredParts(CustomTestCase):
                             if shape == "window"
                             else FusedDraftPlacement.from_counts(
                                 counts={"draft_swa": [1]},
-                                regions={
-                                    "draft_swa": DenseDraftRegion(
-                                        lane_num=1,
+                                geometries={
+                                    "draft_swa": MHAGeometry(
                                         head_num=1,
                                         head_dim=8,
-                                        store_dtype=torch.bfloat16,
-                                        token_replicas=factor,
+                                        v_head_dim=8,
+                                        kv_cache_dtype=torch.bfloat16,
                                     )
                                 },
                                 lifetimes={"draft_swa": WindowLifetime(window=32)},
+                                token_replicas={"draft_swa": factor},
                             )
                         )
                         storage, _, sized = _build(
@@ -3517,38 +3499,29 @@ class TestDeclaredParts(CustomTestCase):
                 return result
 
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftStateGeometry,
-            DraftStateRegion,
             FusedDraftPlacement,
         )
 
         for with_state in (False, True):
             with self.subTest(state=with_state):
-                regions = {
-                    "full": DenseDraftRegion(
-                        lane_num=2,
+                geometries = {
+                    "full": MHAGeometry(
                         head_num=1,
                         head_dim=3,
                         v_head_dim=5,
-                        store_dtype=torch.bfloat16,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 }
                 if with_state:
-                    regions["mamba"] = DraftStateRegion(
-                        lane_num=1,
-                        state=DraftStateGeometry(
-                            conv_state_shapes=((1, 3),),
-                            conv_dtype=torch.bfloat16,
-                            temporal_state_shape=(3,),
-                            temporal_dtype=torch.float32,
-                        ),
+                    geometries["mamba"] = StateGeometry(
+                        conv_state_shapes=((1, 3),),
+                        conv_dtype=torch.bfloat16,
+                        temporal_state_shape=(3,),
+                        temporal_dtype=torch.float32,
                     )
                 placement = FusedDraftPlacement.from_counts(
-                    counts={
-                        name: [region.lane_num] for name, region in regions.items()
-                    },
-                    regions=regions,
+                    counts={"full": [2], "mamba": [1]} if with_state else {"full": [2]},
+                    geometries=geometries,
                 )
                 storage, _, _ = _build(
                     state=with_state,
