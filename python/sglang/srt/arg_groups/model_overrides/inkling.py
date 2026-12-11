@@ -5,8 +5,12 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    apply_platform_attention_fallback,
     is_attention_backend_not_set,
+    is_out_of_tree_platform,
     model_config_of,
+    oot_triton_attention_fallback,
+    resolve_platform_attention_overrides,
     resolving_view,
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
@@ -147,7 +151,29 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # supported default when the user left every attention-backend flag unset
     # (mirrors the MiniMax-M3 SM100 fa4-default above); an explicit
     # --attention-backend / --prefill/decode-attention-backend still wins.
-    if is_attention_backend_not_set(cfg):
+    if is_out_of_tree_platform():
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend is None
+            or cfg.decode_attention_backend is None
+        ):
+            platform_overrides = resolve_platform_attention_overrides(
+                server_args,
+                hf_config,
+                has_sliding_window=True,
+                is_hybrid_linear=True,
+            )
+            resolved = apply_platform_attention_fallback(
+                cfg,
+                platform_overrides,
+                lambda: oot_triton_attention_fallback("Inkling attention backend"),
+            )
+            if resolved:
+                overrides.update(resolved)
+                logger.info(
+                    "Use %s as the attention backend for Inkling.",
+                    resolved.get("attention_backend", resolved),
+                )
+    elif is_attention_backend_not_set(cfg):
         # Inkling2 attention asserts fa4, which SM120 runs on its FA4 forward host.
         if (
             get_platform().is_sm90

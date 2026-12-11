@@ -613,7 +613,17 @@ field defaults to the conservative answer.
     <tr>
       <td><code>get_default_attention_backend()</code></td>
       <td><code>raise NotImplementedError</code></td>
-      <td>Default attention backend name</td>
+      <td>Fallback default attention backend name used when <code>resolve_attention_backend()</code> is not overridden</td>
+    </tr>
+    <tr>
+      <td><code>resolve_attention_backend(request)</code></td>
+      <td><code>None</code> (in-tree) / <code>get_default_attention_backend()</code> (OOT, non-diffusion)</td>
+      <td>Return the default attention backend for an <code>AttentionBackendRequest</code> (<code>model_arch</code>, <code>attention_arch</code>, <code>phase</code>, <code>has_sliding_window</code>, <code>has_attention_sinks</code>, <code>is_mla</code>, <code>is_dsa</code>, <code>is_dsv4</code>, <code>is_hybrid_linear</code>, <code>is_diffusion</code>, <code>head_dim</code>, <code>v_head_dim</code>, <code>swa_head_dim</code>, <code>swa_v_head_dim</code>, <code>kv_cache_dtype</code>, <code>is_speculative</code>, <code>is_deterministic</code>), or <code>None</code> to defer to SGLang&#39;s built-in selection (or per-phase resolution on OOT, keeping any single resolved phase and honoring an explicit user backend on the other phase).</td>
+    </tr>
+    <tr>
+      <td><code>supports_attention_backend(backend, request)</code></td>
+      <td><code>None</code> (in-tree) / <code>True</code> if <code>backend == resolve_attention_backend(request)</code> (falling back to <code>phase=&quot;both&quot;</code>), else <code>None</code> (OOT)</td>
+      <td>Tri-state verdict for model-specific and deterministic attention checks (GPT-OSS, Llama4, Gemma4, EXAONE4): return <code>True</code> to admit a registered platform backend, <code>False</code> to reject a backend even if built-in allowlists accept it, or <code>None</code> to defer to SGLang&#39;s built-in allowlist.</td>
     </tr>
     <tr>
       <td><code>get_graph_runner_cls()</code></td>
@@ -669,6 +679,35 @@ field defaults to the conservative answer.
 </table>
 
 SGLang custom ops (e.g. the <code>inplace_all_reduce</code> collective) register their implementation under the <code>PrivateUse1</code> dispatch key on an out-of-tree platform, the key torch reserves for out-of-tree backends.
+
+#### Context-aware attention backend selection
+
+To route different model families (MHA, MLA, DSA, DeepSeek-V4, sliding-window, or attention-sink models) to different registered attention backends without patching model override hooks, register each backend factory with `@register_attention_backend(name)` (and call `add_attention_backend_choices([...])` from your general plugin if users select it via `--attention-backend`), then override `resolve_attention_backend(request)` and optionally `supports_attention_backend(backend, request)`:
+
+```python
+from sglang.srt.platforms.interface import AttentionBackendRequest, SRTPlatform
+
+class MySRTPlatform(SRTPlatform, MyDeviceMixin):
+    def resolve_attention_backend(
+        self, request: AttentionBackendRequest
+    ) -> str | None:
+        if request.is_diffusion:
+            return None  # defer block-diffusion models to built-in selection
+        if request.is_dsa:
+            return "my_dsa"
+        if request.is_mla:
+            return "my_mla"
+        return "my_mha"
+
+    def supports_attention_backend(
+        self, backend: str, request: AttentionBackendRequest
+    ) -> bool | None:
+        if backend in ("my_mha", "my_mha_fast", "my_mla", "my_dsa"):
+            return True
+        return None  # defer other backends to built-in checks
+```
+
+Out-of-tree platforms that only override `get_default_attention_backend()` keep working unchanged: `resolve_attention_backend()` falls back to `get_default_attention_backend()` for non-diffusion models (and returns `None` for diffusion models), and `supports_attention_backend()` admits that resolved backend automatically.
 
 Register a linear-attention backend with
 `register_oot_linear_attention_backend(backend_class_name, factory, platform_key)` from

@@ -5,6 +5,11 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    active_platform_device_name,
+    apply_platform_attention_fallback,
+    is_out_of_tree_platform,
+    oot_triton_attention_fallback,
+    resolve_platform_attention_overrides,
     resolving_view,
 )
 from sglang.srt.runtime_context import get_platform
@@ -20,7 +25,27 @@ def _llama4_overrides(server_args: Any, hf_config: Any) -> dict:
         return {}
     overrides: Dict[str, Any] = {}
     # Auto-select attention backend for Llama4 if not specified
-    if cfg.attention_backend is None:
+    if is_out_of_tree_platform():
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend is None
+            or cfg.decode_attention_backend is None
+        ):
+            platform_overrides = resolve_platform_attention_overrides(
+                server_args, hf_config
+            )
+            resolved = apply_platform_attention_fallback(
+                cfg,
+                platform_overrides,
+                lambda: oot_triton_attention_fallback("Llama4 attention backend"),
+            )
+            if resolved:
+                overrides.update(resolved)
+                logger.warning(
+                    "Use %s as attention backend on %s for Llama4 model",
+                    resolved.get("attention_backend", resolved),
+                    active_platform_device_name(),
+                )
+    elif cfg.attention_backend is None:
         if get_platform().is_sm100:
             backend, platform = "trtllm_mha", "sm100"
         elif get_platform().is_sm90:

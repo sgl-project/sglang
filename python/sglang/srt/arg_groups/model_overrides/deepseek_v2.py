@@ -5,9 +5,15 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    apply_platform_attention_fallback,
+    build_attention_backend_request,
+    format_unsupported_attention_backend_error,
     is_attention_backend_not_set,
+    is_attention_backend_supported,
+    is_out_of_tree_platform,
     reject_dp_size_under_context_parallel,
     require_static_dspark_ragged_verify,
+    resolve_platform_attention_overrides,
     resolving_view,
     use_mla_backend,
 )
@@ -29,9 +35,9 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
     require_static_dspark_ragged_verify(cfg, "DSA DCP with DSPARK")
-    # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
+    # NPU and OOT platforms own their DSA DCP attention path; these split backends are CUDA/ROCm.
     overrides = {}
-    if not platform.is_npu:
+    if not platform.is_npu and not is_out_of_tree_platform():
         backend = "triton" if platform.is_hip else "trtllm"
         overrides.update(
             {
@@ -45,7 +51,35 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     return overrides
 
 
-def _dsa_only_attention_overrides(cfg: Any) -> dict:
+def _dsa_only_attention_overrides(
+    cfg: Any, server_args: Any = None, hf_config: Any = None
+) -> dict:
+    if is_out_of_tree_platform():
+        target = server_args if server_args is not None else cfg
+        for name, phase in (
+            ("attention_backend", "both"),
+            ("prefill_attention_backend", "prefill"),
+            ("decode_attention_backend", "decode"),
+        ):
+            backend = getattr(cfg, name)
+            if backend is not None:
+                req = build_attention_backend_request(
+                    target, hf_config, phase=phase, is_mla=True, is_dsa=True
+                )
+                if not is_attention_backend_supported(backend, req, ("dsa", "nsa")):
+                    raise ValueError(
+                        format_unsupported_attention_backend_error(
+                            f"DSA-only model ({name})",
+                            ("dsa", "nsa"),
+                            request=req,
+                            attention_backend=backend,
+                            builtin_message=(
+                                "This model's NoPE, SSMax or KV-sharing attention is implemented only "
+                                f"by the dsa attention backend; got {{{name!r}: {backend!r}}}."
+                            ),
+                        )
+                    )
+        return {}
     unsupported = {
         name: backend
         for name in (
@@ -159,14 +193,35 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
 
     if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
         if not dsa_supports_dense_attention(hf_config):
-            overrides.update(_dsa_only_attention_overrides(cfg))
+            overrides.update(_dsa_only_attention_overrides(cfg, server_args, hf_config))
         if not is_kimi_k31(hf_config):
             overrides.update(_dsa_dcp_overrides(cfg))
         # Set attention backend for DeepSeek
-        if is_attention_backend_not_set(cfg):
+        if is_out_of_tree_platform():
+            if cfg.attention_backend is None and (
+                cfg.prefill_attention_backend is None
+                or cfg.decode_attention_backend is None
+            ):
+                platform_overrides = resolve_platform_attention_overrides(
+                    server_args, hf_config, is_mla=True, is_dsa=True
+                )
+                resolved = apply_platform_attention_fallback(
+                    cfg, platform_overrides, "dsa"
+                )
+                if resolved:
+                    overrides.update(resolved)
+                    logger.info(
+                        "Use %s attention backend for DeepSeek with DSA.",
+                        resolved.get("attention_backend", resolved),
+                    )
+        elif is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = "dsa"
             logger.info("Use dsa attention backend for DeepSeek with DSA.")
-        if not get_platform().is_npu and not get_platform().is_xpu:  # CUDA or ROCm GPU
+        if (
+            not get_platform().is_npu
+            and not get_platform().is_xpu
+            and not is_out_of_tree_platform()
+        ):  # CUDA or ROCm GPU
             if cfg.enable_prefill_cp:
                 logger.warning(
                     "Context parallel feature is still under experiment. It has only been verified on Hopper platform."

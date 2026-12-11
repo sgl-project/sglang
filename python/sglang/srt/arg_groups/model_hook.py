@@ -10,14 +10,21 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    build_attention_backend_request,
     decode_state_free_radix_of,
+    format_unsupported_attention_backend_error,
+    is_attention_backend_supported,
+    is_out_of_tree_platform,
     mamba_extra_buffer_of,
     model_config_of,
     resolved_view,
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backends
+from sglang.srt.arg_groups.model_overrides.gemma4 import (
+    GEMMA4_BUILTIN_ATTENTION_BACKENDS,
+    gemma4_attention_backends,
+)
 from sglang.srt.arg_groups.overrides import (
     _DEEPSEEK_FAMILY_ARCHS,
     _deepseek_moe_quant_resolution,
@@ -369,7 +376,9 @@ def handle_model_specific_adjustments(server_args: Any):
             _validate_dsa_tbo_index_sharing(server_args, hf_config)
 
             if (
-                not get_platform().is_npu and not get_platform().is_xpu
+                not get_platform().is_npu
+                and not get_platform().is_xpu
+                and not is_out_of_tree_platform()
             ):  # CUDA or ROCm GPU
                 if cfg.enable_prefill_cp:
                     from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -603,13 +612,38 @@ def handle_model_specific_adjustments(server_args: Any):
             prefill_attn_backend, decode_attn_backend = attention_backends_of(
                 resolved_view(server_args)
             )
-            assert (
-                prefill_attn_backend in supported_backends
-                and decode_attn_backend in supported_backends
-            ), (
-                f"GptOssForCausalLM requires one of {supported_backends} attention backend, but got the following backends\n"
-                f"- Prefill: {prefill_attn_backend}\n"
-                f"- Decode: {decode_attn_backend}\n"
+            prefill_req = build_attention_backend_request(
+                server_args,
+                hf_config,
+                model_config=model_config,
+                phase="prefill",
+                has_sliding_window=True,
+                has_attention_sinks=True,
+            )
+            decode_req = build_attention_backend_request(
+                server_args,
+                hf_config,
+                model_config=model_config,
+                phase="decode",
+                has_sliding_window=True,
+                has_attention_sinks=True,
+            )
+            assert is_attention_backend_supported(
+                prefill_attn_backend, prefill_req, supported_backends
+            ) and is_attention_backend_supported(
+                decode_attn_backend, decode_req, supported_backends
+            ), format_unsupported_attention_backend_error(
+                "GptOssForCausalLM",
+                supported_backends,
+                prefill_req=prefill_req,
+                decode_req=decode_req,
+                prefill_backend=prefill_attn_backend,
+                decode_backend=decode_attn_backend,
+                builtin_message=(
+                    f"GptOssForCausalLM requires one of {supported_backends} attention backend, but got the following backends\n"
+                    f"- Prefill: {prefill_attn_backend}\n"
+                    f"- Decode: {decode_attn_backend}\n"
+                ),
             )
 
     elif model_arch in ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM"):
@@ -647,17 +681,66 @@ def handle_model_specific_adjustments(server_args: Any):
         model_arch in ("Llama4ForConditionalGeneration", "Llama4ForCausalLM")
         and cfg.device != "cpu"
     ):
-        attention_backend = resolved_view(server_args).attention_backend
-        assert attention_backend in {
+        llama4_allowed = {
             "fa3",
             "aiter",
             "triton",
             "ascend",
             "trtllm_mha",
             "intel_xpu",
-        }, (
-            f"fa3, aiter, triton, ascend, trtllm_mha or intel_xpu is required for Llama4 model but got {attention_backend}"
-        )
+        }
+        view = resolved_view(server_args)
+        if is_out_of_tree_platform():
+            prefill_backend, decode_backend = attention_backends_of(view)
+            prefill_req = build_attention_backend_request(
+                server_args,
+                hf_config,
+                model_config=model_config,
+                phase="prefill",
+            )
+            decode_req = build_attention_backend_request(
+                server_args,
+                hf_config,
+                model_config=model_config,
+                phase="decode",
+            )
+            assert is_attention_backend_supported(
+                prefill_backend, prefill_req, llama4_allowed
+            ) and is_attention_backend_supported(
+                decode_backend, decode_req, llama4_allowed
+            ), format_unsupported_attention_backend_error(
+                "Llama4",
+                ("fa3", "aiter", "triton", "ascend", "trtllm_mha", "intel_xpu"),
+                prefill_req=prefill_req,
+                decode_req=decode_req,
+                prefill_backend=prefill_backend,
+                decode_backend=decode_backend,
+                builtin_message=(
+                    f"fa3, aiter, triton, ascend, trtllm_mha or intel_xpu is required for Llama4 model "
+                    f"but got prefill={prefill_backend}, decode={decode_backend}"
+                ),
+            )
+        else:
+            attention_backend = view.attention_backend
+            llama4_req = build_attention_backend_request(
+                server_args,
+                hf_config,
+                model_config=model_config,
+                phase="both",
+            )
+            assert is_attention_backend_supported(
+                attention_backend,
+                llama4_req,
+                llama4_allowed,
+            ), format_unsupported_attention_backend_error(
+                "Llama4",
+                ("fa3", "aiter", "triton", "ascend", "trtllm_mha", "intel_xpu"),
+                request=llama4_req,
+                attention_backend=attention_backend,
+                builtin_message=(
+                    f"fa3, aiter, triton, ascend, trtllm_mha or intel_xpu is required for Llama4 model but got {attention_backend}"
+                ),
+            )
     elif model_arch in (
         "Gemma4ForConditionalGeneration",
         "Gemma4ForCausalLM",
@@ -666,12 +749,36 @@ def handle_model_specific_adjustments(server_args: Any):
         prefill_backend, decode_backend = attention_backends_of(
             resolved_view(server_args)
         )
-        accepted_backends = gemma4_attention_backends()
-        assert (
-            prefill_backend in accepted_backends and decode_backend in accepted_backends
-        ), (
-            f"Gemma4 only supports attention backends in {accepted_backends}, "
-            f"got prefill={prefill_backend}, decode={decode_backend}"
+        prefill_req = build_attention_backend_request(
+            server_args,
+            hf_config,
+            model_config=model_config,
+            phase="prefill",
+            has_sliding_window=True,
+        )
+        decode_req = build_attention_backend_request(
+            server_args,
+            hf_config,
+            model_config=model_config,
+            phase="decode",
+            has_sliding_window=True,
+        )
+        assert is_attention_backend_supported(
+            prefill_backend, prefill_req, GEMMA4_BUILTIN_ATTENTION_BACKENDS
+        ) and is_attention_backend_supported(
+            decode_backend, decode_req, GEMMA4_BUILTIN_ATTENTION_BACKENDS
+        ), format_unsupported_attention_backend_error(
+            "Gemma4",
+            GEMMA4_BUILTIN_ATTENTION_BACKENDS,
+            prefill_req=prefill_req,
+            decode_req=decode_req,
+            prefill_backend=prefill_backend,
+            decode_backend=decode_backend,
+            builtin_message=(
+                f"Gemma4 only supports attention backends in "
+                f"{gemma4_attention_backends(server_args=server_args, hf_config=hf_config, model_config=model_config)}, "
+                f"got prefill={prefill_backend}, decode={decode_backend}"
+            ),
         )
     elif model_arch in [
         "Exaone4ForCausalLM",
@@ -683,10 +790,59 @@ def handle_model_specific_adjustments(server_args: Any):
             # (arg_groups/model_overrides/exaone.py).
             # https://docs.sglang.ai/advanced_features/attention_backend.html
             accepted_backends = ["fa3", "triton", "trtllm_mha", "intel_xpu"]
-            attention_backend = resolved_view(server_args).attention_backend
-            assert attention_backend in accepted_backends, (
-                f"One of the attention backends in {accepted_backends} is required for {model_arch}, but got {attention_backend}"
-            )
+            view = resolved_view(server_args)
+            if is_out_of_tree_platform():
+                prefill_backend, decode_backend = attention_backends_of(view)
+                prefill_req = build_attention_backend_request(
+                    server_args,
+                    hf_config,
+                    model_config=model_config,
+                    phase="prefill",
+                    has_sliding_window=True,
+                )
+                decode_req = build_attention_backend_request(
+                    server_args,
+                    hf_config,
+                    model_config=model_config,
+                    phase="decode",
+                    has_sliding_window=True,
+                )
+                assert is_attention_backend_supported(
+                    prefill_backend, prefill_req, accepted_backends
+                ) and is_attention_backend_supported(
+                    decode_backend, decode_req, accepted_backends
+                ), format_unsupported_attention_backend_error(
+                    model_arch,
+                    accepted_backends,
+                    prefill_req=prefill_req,
+                    decode_req=decode_req,
+                    prefill_backend=prefill_backend,
+                    decode_backend=decode_backend,
+                    builtin_message=(
+                        f"One of the attention backends in {accepted_backends} is required for {model_arch}, "
+                        f"but got prefill={prefill_backend}, decode={decode_backend}"
+                    ),
+                )
+            else:
+                attention_backend = view.attention_backend
+                exaone_req = build_attention_backend_request(
+                    server_args,
+                    hf_config,
+                    model_config=model_config,
+                    phase="both",
+                    has_sliding_window=True,
+                )
+                assert is_attention_backend_supported(
+                    attention_backend, exaone_req, accepted_backends
+                ), format_unsupported_attention_backend_error(
+                    model_arch,
+                    accepted_backends,
+                    request=exaone_req,
+                    attention_backend=attention_backend,
+                    builtin_message=(
+                        f"One of the attention backends in {accepted_backends} is required for {model_arch}, but got {attention_backend}"
+                    ),
+                )
     elif model_arch in ["Olmo2ForCausalLM"]:
         # The attention backend selection moved to the override registry
         # (arg_groups/model_overrides/olmo2.py).
@@ -694,12 +850,29 @@ def handle_model_specific_adjustments(server_args: Any):
         # Flashinfer appears to degrade performance when sliding window attention
         # is used for the Olmo2 architecture. Olmo2 does not use sliding window attention
         # but Olmo3 does.
-        attention_backend = resolved_view(server_args).attention_backend
-        assert attention_backend != "flashinfer", (
-            "FlashInfer backend can significantly degrade the performance of Olmo3 models."
-        )
+        view = resolved_view(server_args)
+        if is_out_of_tree_platform():
+            prefill_backend, decode_backend = attention_backends_of(view)
+            assert "flashinfer" not in (prefill_backend, decode_backend), (
+                "FlashInfer backend can significantly degrade the performance of Olmo3 models."
+            )
+            resolved_label = (
+                prefill_backend
+                if prefill_backend == decode_backend
+                else f"prefill={prefill_backend}, decode={decode_backend}"
+            )
+            logger.info(
+                f"Using {resolved_label} as attention backend for {model_arch}."
+            )
+        else:
+            attention_backend = view.attention_backend
+            assert attention_backend != "flashinfer", (
+                "FlashInfer backend can significantly degrade the performance of Olmo3 models."
+            )
 
-        logger.info(f"Using {attention_backend} as attention backend for {model_arch}.")
+            logger.info(
+                f"Using {attention_backend} as attention backend for {model_arch}."
+            )
     elif model_arch in ["Lfm2ForCausalLM", "Lfm2MoeForCausalLM"]:
         assert resolved_view(server_args).attention_backend != "triton", (
             f"{model_arch} does not support triton attention backend, "

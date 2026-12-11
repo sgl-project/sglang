@@ -5,8 +5,12 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    apply_platform_attention_fallback,
+    attention_backends_of,
+    is_out_of_tree_platform,
     model_config_of,
     register_dspark_dp_a2a_backends,
+    resolve_platform_attention_overrides,
     resolving_view,
 )
 from sglang.srt.environ import envs
@@ -31,7 +35,24 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
 
     model_arch = hf_config.architectures[0]
-    overrides: Dict[str, Any] = {"attention_backend": "dsv4"}
+    overrides: Dict[str, Any] = {}
+    if is_out_of_tree_platform():
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend is None
+            or cfg.decode_attention_backend is None
+        ):
+            platform_overrides = resolve_platform_attention_overrides(
+                server_args,
+                hf_config,
+                is_mla=True,
+                is_dsv4=True,
+                has_sliding_window=True,
+            )
+            overrides.update(
+                apply_platform_attention_fallback(cfg, platform_overrides, "dsv4")
+            )
+    else:
+        overrides["attention_backend"] = "dsv4"
 
     # MXFP8 serves this checkpoint's 32-wide ue8m0 blocks on SM100/SM103;
     # explicit backend choices, including Triton, take precedence.
@@ -71,9 +92,19 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         page_size = 128
         overrides["prefill_attention_backend"] = "dsv4"
         overrides["decode_attention_backend"] = "dsv4"
-    overrides["page_size"] = page_size
+    if cfg.page_size is None or not is_out_of_tree_platform():
+        overrides["page_size"] = page_size
+    resolved_page_size = overrides.get("page_size", cfg.page_size)
+    prefill_backend, decode_backend = attention_backends_of(cfg)
+    prefill_backend = overrides.get("prefill_attention_backend", prefill_backend)
+    decode_backend = overrides.get("decode_attention_backend", decode_backend)
+    resolved_backend = overrides.get("attention_backend") or (
+        prefill_backend
+        if prefill_backend == decode_backend
+        else f"prefill={prefill_backend}, decode={decode_backend}"
+    )
     logger.info(
-        f"Use dsv4 attention backend for {model_arch}, setting page_size to {page_size}."
+        f"Use {resolved_backend} attention backend for {model_arch}, setting page_size to {resolved_page_size}."
     )
 
     if cfg.moe_runner_backend == "auto":
