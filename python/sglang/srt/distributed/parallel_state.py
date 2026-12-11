@@ -1425,7 +1425,8 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
+        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4
+        # and partition-pair TP4/TP6/TP8.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
         # The communicator's should_custom_ag owns shape/layout validation
         # (for AITER: 16B alignment, weak-contiguous, supported topology, and

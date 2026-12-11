@@ -948,8 +948,8 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the JIT custom all-reduce (<code>CustomAllReduceV2</code>). Default on CUDA and on single-node AMD gfx1250 SPX groups of 2 or 4 ranks, where it replaces the AITER all-reduce and also takes precedence over <code>SGLANG_USE_AITER_AR=0</code>; opt-in (<code>1</code>) on other AMD GPUs and gfx1250 layouts. When unset, deterministic inference and DP attention keep the AITER or 1-stage all-reduce. Set to <code>0</code> to turn it off (AITER on AMD).</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`true` (CUDA, gfx1250 SPX TP2/TP4)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the JIT custom all-reduce (<code>CustomAllReduceV2</code>). Default on CUDA, on single-node AMD gfx1250 SPX groups of 2 or 4 ranks and on gfx1250 partition-mode groups made of partition pairs (ranks 2g, 2g + 1 on accelerator g) with 4, 6 or 8 ranks on one node or 12 or 16 ranks across nodes in one fabric clique, where it replaces the AITER all-reduce (RCCL across nodes) and also takes precedence over <code>SGLANG_USE_AITER_AR=0</code>; opt-in (<code>1</code>) on other AMD GPUs and gfx1250 layouts. When unset, deterministic inference and DP attention keep the AITER or 1-stage all-reduce. Set to <code>0</code> to turn it off (AITER on AMD).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`true` (CUDA, gfx1250 SPX TP2/TP4, gfx1250 partition-pair TP4/TP6/TP8/TP12/TP16)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_PP_LAYER_PARTITION`</td>
@@ -1996,7 +1996,7 @@ SGLang supports various environment variables that can be used to configure its 
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_AITER_AG</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4. Set to <code>false</code> to send all-gathers to RCCL.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8. Set to <code>false</code> to send all-gathers to RCCL.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>
