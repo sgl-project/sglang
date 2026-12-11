@@ -135,7 +135,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_enabled,
     ulysses_prepared,
 )
-from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
@@ -224,9 +224,11 @@ def _make_fused_o_proj_workspace(hidden: int) -> None:
     )
 
 
-# The decode gathers' workspace holds 16 requests of an 8-token verify block of FP32 vocab-shard logits; wider batches
-# take the default gathers. Arbitrary; it costs about twice that per rank (input + scratch).
+# The decode gathers' workspace holds 16 requests of an 8-token verify block of FP32 vocab-shard logits, and a prefill
+# chunk of the DFlash context fc's BF16 column slices (up to _DECODE_GATHER_MAX_FC_BYTES); wider batches take the
+# default gathers. It costs about twice that per rank (input + scratch).
 _DECODE_GATHER_MAX_ROWS = 128
+_DECODE_GATHER_MAX_FC_BYTES = 64 << 20
 
 
 # gfx950 only: gfx1250 has its own split-K head configs (_gfx1250_lmhead_applies).
@@ -2854,8 +2856,17 @@ class MuseSparkTextForCausalLM(nn.Module):
     @torch.no_grad()
     def post_load_weights(self) -> None:
         _make_fused_o_proj_workspace(int(self.config.hidden_size))
+        chunk = get_schedule().chunked_prefill_size or 0
+        fc_bytes = (
+            chunk * int(self.config.hidden_size) // get_parallel().tp_size * 2
+            if chunk > 0
+            else 0
+        )
         decode_gathers.make_workspace(
-            _DECODE_GATHER_MAX_ROWS * int(self.lm_head.weight.shape[0]) * 4
+            max(
+                _DECODE_GATHER_MAX_ROWS * int(self.lm_head.weight.shape[0]) * 4,
+                min(fc_bytes, _DECODE_GATHER_MAX_FC_BYTES),
+            )
         )
         decoder = self.model.language_model
         decoder.peer_embed = muse_spark_peer_embedding.make(decoder.embed_tokens)

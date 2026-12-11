@@ -1,6 +1,7 @@
 """The TP group's TLX workspace for the Muse Spark decode-step gathers on gfx950 (``SGLANG_USE_TLX_DECODE_GATHERS``): the
-FP32 vocab-shard logits before the final softcap, and the DFlash context fc's column slices. Both pull from the
-workspace's symmetric input (``kernels/ops/communication/tlx.py``), so a caller stages its local block there first.
+FP32 vocab-shard logits before the final softcap, and the DFlash context fc's column slices (decode steps, and the
+prefill chunks the workspace is sized for). Both pull from the workspace's symmetric input
+(``kernels/ops/communication/tlx.py``), so a caller stages its local block there first.
 
 Calls are collective and ordered on one stream; the workspace is separate from the sequence-parallel prefill one, so
 the two never race on the input buffer or the barrier counters.

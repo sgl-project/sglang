@@ -1,5 +1,6 @@
 """8-rank check of the TLX column all-gather (communication.tlx.all_gather_columns, gfx950): bitwise vs torch all_gather +
-cat(dim=-1) for BF16 [T, 1024] (the DFlash context fc slices) and FP32 [T, 25256], then timing at 8 rows (CUDA graph)
+cat(dim=-1) for BF16 [T, 1024] (the DFlash context fc slices, decode and prefill widths) and FP32 [T, 25256], then
+timing at 8 and 16384 rows (CUDA graph)
 vs TLX pull + permute copy and vs RCCL all_gather_into_tensor + permute copy.
 Needs 8 gfx950 GPUs: python test/manual/kernels/test_tlx_all_gather_columns.py"""
 
@@ -45,7 +46,7 @@ def run(rank, port):
         all_gather_columns_supported,
     )
 
-    ws = tlx_comm.make_workspace(8 << 20, dist.group.WORLD)
+    ws = tlx_comm.make_workspace(32 << 20, dist.group.WORLD)
     dev = torch.device("cuda", rank)
     ok = True
     for T, C, dt in (
@@ -55,6 +56,10 @@ def run(rank, port):
         (128, 1024, torch.bfloat16),
         (8, 25256, torch.float32),
         (3, 8, torch.bfloat16),
+        # From 1 MiB per peer block: the one-peer-per-program kernel (prefill fc slices of a 16K-token chunk).
+        (513, 1024, torch.bfloat16),
+        (100, 25256, torch.float32),
+        (16384, 1024, torch.bfloat16),
     ):
         g = torch.Generator(device=dev).manual_seed(rank * 7 + T)
         local = torch.randn(T, C, device=dev, generator=g).to(dt)
@@ -93,6 +98,21 @@ def run(rank, port):
             f"8x1024 bf16: columns {t1:.1f} us, TLX pull + permute {t2:.1f} us, RCCL + permute {t3:.1f} us",
             flush=True,
         )
+    T = 16384
+    x = ws.input(T, C, dtype=torch.bfloat16)
+    x.normal_()
+    out = torch.empty(T, W * C, device=dev, dtype=torch.bfloat16)
+    rm = torch.empty(W * T, C, device=dev, dtype=torch.bfloat16)
+    local = torch.randn(T, C, device=dev).bfloat16()
+    t1 = bench(lambda: all_gather_columns(x, ws, out))
+    t3 = bench(
+        lambda: (
+            dist.all_gather_into_tensor(rm, local),
+            out.view(T, W, C).copy_(rm.view(W, T, C).transpose(0, 1)),
+        )
+    )
+    if rank == 0:
+        print(f"16384x1024 bf16: columns {t1:.1f} us, RCCL + permute {t3:.1f} us", flush=True)
     f = torch.tensor([int(ok)], device=dev)
     dist.all_reduce(f, op=dist.ReduceOp.MIN)
     if rank == 0:
