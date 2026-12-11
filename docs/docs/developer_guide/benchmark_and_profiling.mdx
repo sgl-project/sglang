@@ -68,6 +68,12 @@ Use `bench_serving` by default unless there are specific needs.
   python3 -m sglang.benchmark.offline_throughput --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --num-prompts 10
   ```
 
+  Use `--is-embedding` to benchmark text embeddings through `Engine.encode()`. The report includes batch duration, completed requests per second and input tokens per second. Input token counts come from the model responses and include special tokens.
+
+  ```bash Command
+  python3 -m sglang.benchmark.offline_throughput --model-path BAAI/bge-small-en-v1.5 --is-embedding --dataset-name random --random-input-len 128 --num-prompts 64
+  ```
+
 **`bench_one_batch`** is the lowest-level tool. It directly instantiates a `ModelRunner` and calls `extend()` / `decode()` on a fixed static batch, bypassing the scheduler entirely. The prefill and decode phases are run separately, making profiling easier but rendering the metrics unrealistic. Because there is no dynamic batching, it may run out of memory for batch sizes that a real server can handle (a real server chunks prefill into smaller batches). This is best suited for profiling individual kernel performance.
 
   ```bash Command
