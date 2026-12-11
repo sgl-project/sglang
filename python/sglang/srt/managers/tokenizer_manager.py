@@ -5174,6 +5174,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> None:
         if not obj.lora_path:
+            # Only the registry may set lora_id: it takes the reference that unload waits for.
+            if obj.lora_id is not None:
+                raise ValueError(
+                    "lora_id is set by the server; select an adapter with lora_path."
+                )
             return
 
         if not self.enable_lora:

@@ -116,9 +116,8 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
     ),
     "lora_id": (
         RustServer.IGNORED_BY_DESIGN,
-        "Set at admission from `lora_path`; without one, a client's id only "
-        "namespaces Python's prefix cache. Python applies an adapter by id only "
-        "under --enable-lora, refused at startup.",
+        "Set at admission from `lora_path`. Known difference: Python 400s a "
+        "client's id sent without `lora_path`; Rust drops it.",
     ),
     "max_dynamic_patch": (
         RustServer.IGNORED_BY_DESIGN,

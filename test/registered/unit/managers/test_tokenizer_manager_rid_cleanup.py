@@ -2604,6 +2604,32 @@ class TestSingleTokenizerPendingAbort(CustomTestCase):
 
 
 class TestLoRARequestLifecycle(CustomTestCase):
+    def test_client_lora_id_without_lora_path_is_refused(self):
+        """A client lora_id skips the registry: a list or an unloaded id kills the scheduler."""
+        cases = (
+            (GenerateReqInput, "prompt", "unloaded-id", True),
+            (GenerateReqInput, "prompt", ["adapter"], True),
+            (GenerateReqInput, "prompt", ["adapter"], False),
+            (GenerateReqInput, ["first", "second"], ["adapter", "adapter"], True),
+            (EmbeddingReqInput, "prompt", "adapter", True),
+        )
+        for request_type, text, lora_id, enable_lora in cases:
+            with self.subTest(
+                request_type=request_type.__name__,
+                lora_id=lora_id,
+                enable_lora=enable_lora,
+            ):
+                tm = _make_tm_for_generate(self, enable_lora=True)
+                tm.enable_lora = enable_lora
+                obj = request_type(text=text, lora_id=lora_id)
+
+                async def drive():
+                    await tm.generate_request(obj).__anext__()
+
+                with self.assertRaisesRegex(ValueError, "lora_id is set by the server"):
+                    asyncio.run(drive())
+                self.assertFalse(tm.rid_to_state)
+
     def test_abort_waiter_preserves_reused_rid(self):
         """An old abort must neither erase a new request nor release its reference."""
 
