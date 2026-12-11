@@ -26,10 +26,10 @@ from typing import Callable, Dict, Hashable, Optional
 
 import msgspec
 import torch
-from torch.profiler import record_function
 
 from sglang.kernels.ops.memory.virtual_slot import bind_inplace, translate_token_ids
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.nvtx_utils import profile_range
 
 
 class IdSpaceKind(str, enum.Enum):
@@ -128,7 +128,7 @@ class UnitIds:
 
     def bind(self, virtual_ids: torch.Tensor, physical_ids: torch.Tensor) -> None:
         """Pair unit-granular virtual ids with physical ids."""
-        with record_function("UnitIds.bind"):
+        with profile_range("UnitIds.bind"):
             bind_inplace(
                 virtual_ids,
                 physical_ids,
@@ -160,7 +160,7 @@ class UnitIds:
         int64 out; a consumer whose kernel ABI wants int32 narrows where it
         fills that buffer.
         """
-        with record_function("UnitIds.translate"):
+        with profile_range("UnitIds.translate"):
             return self._translate(virtual_tokens, dcp_size=1, out=out)
 
     def translate_write(
@@ -178,7 +178,7 @@ class UnitIds:
         """
         parallel = get_parallel()
         dcp_size = parallel.attn_dcp_size if self.shards_under_dcp else 1
-        with record_function("UnitIds.translate_write"):
+        with profile_range("UnitIds.translate_write"):
             return self._translate(
                 widened_loc,
                 dcp_size=dcp_size,
