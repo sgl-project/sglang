@@ -352,7 +352,7 @@ static bool try_sparse_mla_q8kv8_kvsplit(
     parts *= 2;
   if (parts == 1) return false;
   const size_t stats = (size_t)params.s_q * parts * H;
-  DeviceScratch scratch(stats * (512 + 2) * sizeof(float), device, stream);
+  DeviceScratch scratch(stats * (512 + 2) * sizeof(float), device);
   auto partial = params;
   partial.kvsplit_count = parts;
   partial.kvsplit_out = static_cast<float*>(scratch.ptr());

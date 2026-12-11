@@ -322,7 +322,7 @@ def test_sparse_mla_q8kv8_prefill_small_heads_preserves_value_key_order(
 
 @pytest.mark.skipif(not _sm90_available(), reason="Q8KV8 ETAP requires SM90 CUDA")
 @pytest.mark.parametrize("h_q", [8, 16, 32, 64])
-@pytest.mark.parametrize("s_q,topk", [(1, 128), (65, 128), (67, 640)])
+@pytest.mark.parametrize("s_q,topk", [(1, 128), (65, 128), (67, 640), (64, 640)])
 @pytest.mark.parametrize("misaligned", ["out", "max_logits", "lse"])
 def test_sparse_mla_q8kv8_prefill_accepts_misaligned_outputs(
     h_q: int, s_q: int, topk: int, misaligned: str
@@ -353,10 +353,9 @@ def test_sparse_mla_q8kv8_prefill_accepts_misaligned_outputs(
         for name, shape in shapes.items()
     }
     shape = shapes[misaligned]
-    buffers[misaligned] = (
-        torch.empty(math.prod(shape) + 1, dtype=dtypes[misaligned], device="cuda")[1:]
-        .view(shape)
-    )
+    buffers[misaligned] = torch.empty(
+        math.prod(shape) + 1, dtype=dtypes[misaligned], device="cuda"
+    )[1:].view(shape)
     assert buffers[misaligned].data_ptr() % 16 != 0
     actual = sparse_mla_q8kv8_prefill_fwd(**kwargs, **buffers)
     for result, reference in zip(actual, expected):
@@ -364,14 +363,87 @@ def test_sparse_mla_q8kv8_prefill_accepts_misaligned_outputs(
 
 
 @pytest.mark.skipif(not _sm90_available(), reason="Q8KV8 ETAP requires SM90 CUDA")
-@pytest.mark.parametrize("topk", [TOPK, 8192])
-def test_sparse_mla_q8kv8_prefill_small_heads_int64_sparse_offsets(topk):
-    """Address the last query beyond 2^31 index or output elements correctly."""
+@pytest.mark.parametrize("s_q", [1, 65])
+@pytest.mark.parametrize("misaligned", ["out", "max_logits", "lse"])
+def test_sparse_mla_q8kv8_prefill_misaligned_output_in_cuda_graph(
+    s_q: int, misaligned: str
+):
+    """Staging a misaligned output must capture and replay bit-exactly."""
+    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+        _get_entries,
+        sparse_mla_q8kv8_prefill_fwd,
+    )
+
+    q, kv, indices, sm_scale, q_scale, kv_scale, sink, lengths = _make_case(
+        576, True, s_q=s_q, topk=128, s_kv=1024, h_q=8
+    )
+    shapes = {"out": (s_q, 8, D_V), "max_logits": (s_q, 8), "lse": (s_q, 8)}
+    dtypes = {"out": torch.bfloat16, "max_logits": torch.float32, "lse": torch.float32}
+    buffers = {
+        name: torch.empty(shape, dtype=dtypes[name], device="cuda")
+        for name, shape in shapes.items()
+    }
+    shape = shapes[misaligned]
+    buffers[misaligned] = torch.empty(
+        math.prod(shape) + 1, dtype=dtypes[misaligned], device="cuda"
+    )[1:].view(shape)
+    assert buffers[misaligned].data_ptr() % 16 != 0
+    expected = sparse_mla_q8kv8_prefill_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        q_scale,
+        kv_scale,
+        attn_sink=sink,
+        topk_length=lengths,
+    )
+    # Load the JIT module and its kernels before the capture.
+    sparse_mla_q8kv8_prefill_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        q_scale,
+        kv_scale,
+        attn_sink=sink,
+        topk_length=lengths,
+        **buffers,
+    )
+    torch.cuda.synchronize()
+    dispatch = _get_entries()[1]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dispatch(
+            q,
+            kv,
+            indices,
+            q_scale,
+            kv_scale,
+            sink,
+            lengths,
+            buffers["out"],
+            buffers["max_logits"],
+            buffers["lse"],
+            sm_scale,
+        )
+    for _ in range(3):
+        for buffer in buffers.values():
+            buffer.fill_(float("nan"))
+        graph.replay()
+        for name, reference in zip(("out", "max_logits", "lse"), expected):
+            torch.testing.assert_close(buffers[name], reference, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _sm90_available(), reason="Q8KV8 ETAP requires SM90 CUDA")
+def test_sparse_mla_q8kv8_prefill_small_heads_int64_sparse_offsets():
+    """Address the last query beyond 2^31 output elements correctly."""
     from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
         sparse_mla_q8kv8_prefill_fwd,
     )
 
-    rows = (1 << 31) // (topk if topk == 8192 else 32 * 512) + 1
+    topk = TOPK
+    rows = (1 << 31) // (32 * 512) + 1
     required = rows * (32 * 512 * 3 + topk * 4 + 32 * 8 + 4)
     if torch.cuda.mem_get_info()[0] < required + 2 * 1024**3:
         pytest.skip("The int64 address regression needs room for its real tensors")

@@ -1473,8 +1473,10 @@ class DeepseekV4AttnBackend(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires d_v=512, "
                     f"got {self.head_dim_v}."
                 )
-        self._q8kv8_qpad_buf = None
-        self._q8kv8_attn_sink_pad = None
+        # Keyed by padded head count: full prefill graphs captured for
+        # different token buckets can keep different head layouts alive.
+        self._q8kv8_qpad_bufs: dict[int, torch.Tensor] = {}
+        self._q8kv8_attn_sink_pads: dict[int, torch.Tensor] = {}
         self._q8kv8_identity_scale = None
         self.topk = get_spec().speculative_eagle_topk or 0
         assert self.topk in [0, 1], "MTP Topk > 1 not supported for DeepSeek V4"
@@ -4862,11 +4864,13 @@ class DeepseekV4AttnBackend(
         num_tokens, num_heads, head_dim = q.shape
         padded_heads = q8kv8_padded_num_heads(num_heads)
 
-        qpad = getattr(self, "_q8kv8_qpad_buf", None)
+        qpad_bufs: dict[int, torch.Tensor] = getattr(self, "_q8kv8_qpad_bufs", None)
+        if qpad_bufs is None:
+            qpad_bufs = self._q8kv8_qpad_bufs = {}
+        qpad = qpad_bufs.get(padded_heads)
         if (
             qpad is None
             or qpad.shape[0] < num_tokens
-            or qpad.shape[1] != padded_heads
             or qpad.shape[2] != head_dim
             or qpad.device != q.device
         ):
@@ -4875,7 +4879,7 @@ class DeepseekV4AttnBackend(
                 dtype=fp8_dtype,
                 device=q.device,
             )
-            self._q8kv8_qpad_buf = qpad
+            qpad_bufs[padded_heads] = qpad
 
         qpad = qpad[:num_tokens]
 
@@ -4885,14 +4889,15 @@ class DeepseekV4AttnBackend(
             out=qpad,
         )
 
-        sink_pad = getattr(self, "_q8kv8_attn_sink_pad", None)
-        if (
-            sink_pad is None
-            or sink_pad.shape != (padded_heads,)
-            or sink_pad.device != q.device
-        ):
+        sink_pads: dict[int, torch.Tensor] = getattr(
+            self, "_q8kv8_attn_sink_pads", None
+        )
+        if sink_pads is None:
+            sink_pads = self._q8kv8_attn_sink_pads = {}
+        sink_pad = sink_pads.get(padded_heads)
+        if sink_pad is None or sink_pad.device != q.device:
             sink_pad = torch.zeros(padded_heads, dtype=torch.float32, device=q.device)
-            self._q8kv8_attn_sink_pad = sink_pad
+            sink_pads[padded_heads] = sink_pad
 
         sink_pad[:num_heads].copy_(attn_sink.reshape(-1)[:num_heads])
         if padded_heads > num_heads:

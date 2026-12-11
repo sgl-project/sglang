@@ -29,10 +29,11 @@ limitations under the License.
 #include "kvsplit.cuh"
 #include "scratch.h"
 #include <array>
-#include <initializer_list>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace sglang {
@@ -63,7 +64,7 @@ struct OutputStaging {
       m_caller[index] = output.data_ptr();
       m_bytes[index] = static_cast<size_t>(output.numel()) * host::dtype_bytes(output.dtype());
       if (!is_aligned(m_caller[index])) {
-        m_scratch[index].emplace(m_bytes[index], device, stream);
+        m_scratch[index].emplace(m_bytes[index], device);
       }
       ++index;
     }
@@ -77,8 +78,9 @@ struct OutputStaging {
   void copy_back() const {
     for (int index = 0; index < 3; ++index) {
       if (m_scratch[index]) {
-        CHECK_CUDA(::cudaMemcpyAsync(
-            m_caller[index], m_scratch[index]->ptr(), m_bytes[index], ::cudaMemcpyDeviceToDevice, m_stream));
+        CHECK_CUDA(
+            ::cudaMemcpyAsync(
+                m_caller[index], m_scratch[index]->ptr(), m_bytes[index], ::cudaMemcpyDeviceToDevice, m_stream));
       }
     }
   }
@@ -226,7 +228,7 @@ run(TensorView q,
   const int64_t head_dim = d_qk.unwrap();
   const int64_t topk = indices.size(2);
   const int64_t num_kv = kv.size(0);
-  CHECK_HOST(num_heads == 8 || num_heads == 16 || num_heads == 32 || num_heads % kHeadBlock == 0)
+  CHECK_HOST(num_heads > 0 && (num_heads == 8 || num_heads == 16 || num_heads == 32 || num_heads % kHeadBlock == 0))
       << "h_q must be 8, 16, 32 or a multiple of 64, got " << num_heads;
   CHECK_HOST(head_dim == 512 || head_dim == 576) << "d_qk must be 512 or 576, got " << head_dim;
   CHECK_HOST(topk > 0 && topk % kTopkBlock == 0) << "topk must be a positive multiple of 128, got " << topk;

@@ -66,7 +66,9 @@ def prefill_graph_scope(
     min_replay_num_tokens: int | None = None,
 ):
     reset_token = _current.set(
-        _PrefillGraphState(full_graph, raw_num_tokens, zero_padded_tail, min_replay_num_tokens)
+        _PrefillGraphState(
+            full_graph, raw_num_tokens, zero_padded_tail, min_replay_num_tokens
+        )
     )
     try:
         yield

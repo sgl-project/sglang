@@ -1105,15 +1105,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def _min_replay_num_tokens(self, num_tokens: int) -> Optional[int]:
         """Real tokens a breakable replay of this bucket can carry.
 
-        Mirrors the padding rule in ``can_replay_locally``: the attention of a
-        breakable graph runs eagerly on that count, so layers captured into
-        the graph must pick a layout valid for every count up to it.
+        The attention of a breakable graph runs eagerly on the real token
+        count, so layers captured into the graph must pick a layout valid for
+        every count the bucket can replay. Under DP attention a rank can hold
+        a single real token in a shared bucket. Otherwise the count follows
+        the padding rule in ``can_replay_locally``.
         """
         if self._is_full_backend:
             return None
-        if num_tokens <= self.capture_num_tokens[0]:
+        smaller_buckets = [n for n in self.capture_num_tokens if n < num_tokens]
+        if self.num_dp_ranks > 1 or not smaller_buckets:
             return 1
-        return _ceil_div(num_tokens, _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR)
+        return max(
+            smaller_buckets[-1] + 1,
+            _ceil_div(num_tokens, _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR),
+        )
 
     def _run_dummy_forward(self, num_tokens: int) -> None:
         """Build a dummy ForwardBatch at this shape, init attn metadata,
