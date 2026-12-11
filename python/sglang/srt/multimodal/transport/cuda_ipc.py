@@ -28,6 +28,8 @@ DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY = (
 BORROW_CUDA_IPC_FEATURE_KEY = "_sglang_borrow_cuda_ipc_feature"
 CUDA_IPC_FEATURE_COPY_EVENT_KEY = "_sglang_cuda_ipc_feature_copy_event"
 RETAINED_CUDA_IPC_FEATURE_PROXY_KEY = "_sglang_retained_cuda_ipc_feature_proxy"
+# Attention-TP rank that encoded a deferred item; it encodes the item again if needed.
+DP_ENCODER_RANK_KEY = "_sglang_dp_encoder_rank"
 
 
 def get_mm_feature_pool_size_per_worker(

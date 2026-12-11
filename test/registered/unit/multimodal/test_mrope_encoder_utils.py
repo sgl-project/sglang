@@ -6,9 +6,12 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalInputs,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.multimodal.mm_utils import (
-    DP_ENCODER_RANK_KEY,
     _pad_mrope_vision_embeddings_for_tp_gather,
     run_dp_sharded_mrope_vision_model,
     run_dp_sharded_vision_model_on_items,
@@ -16,6 +19,7 @@ from sglang.srt.multimodal.mm_utils import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -85,11 +89,14 @@ class TestMropeVisionEncoderPadding(CustomTestCase):
 class _DeferredFeature(CudaIpcTensorTransportProxy):
     """A GPU feature left in the transport pool until its encoder rank takes it."""
 
-    def __init__(self):
+    def __init__(self, release_error=None):
         self.releases = 0
+        self.release_error = release_error
 
     def release_without_reconstruction(self, consumer_count=1):
         self.releases += 1
+        if self.release_error is not None:
+            raise self.release_error
 
 
 class _Rope3dVisionTower:
@@ -112,10 +119,12 @@ class _RankGroup:
         self.broadcast_src.append(src)
 
 
-def _item(patches, *, deferred=True):
+def _item(patches, *, deferred=True, feature=None):
+    if feature is None:
+        feature = _DeferredFeature() if deferred else torch.zeros(patches, 1)
     return MultimodalDataItem(
         modality=Modality.IMAGE,
-        feature=_DeferredFeature() if deferred else torch.zeros(patches, 1),
+        feature=feature,
         model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: deferred},
     )
 
@@ -184,6 +193,41 @@ class TestDeferredItemsKeepTheirEncoderRank(CustomTestCase):
         self.assertEqual(self.loaded[-1], [on_rank_1])
         self.assertEqual(self.group.broadcast_src, [1])
         self.assertTrue(torch.equal(embeddings, torch.ones(16, 1)))
+
+    def test_pool_full_fallback_stays_free_for_load_balancing(self):
+        """A deferred item whose feature fell back to an ordinary tensor (the pool
+        was full) holds no lease, so it must not be pinned to a rank."""
+        fallback = _item(16, feature=torch.zeros(16, 1))
+        self._encode([fallback], [[1, 4, 4]])
+        self.assertNotIn(DP_ENCODER_RANK_KEY, fallback.model_specific_data)
+
+    def test_failed_release_leaves_the_proxy_for_request_cleanup(self):
+        """If releasing another rank's item fails, the item must keep its proxy so
+        that request cleanup can release it."""
+        proxy = _DeferredFeature(release_error=RuntimeError("pool handle closed"))
+        elsewhere = _item(16, feature=proxy)
+        with self.assertLogs("sglang.srt.multimodal.mm_utils", level="WARNING"):
+            self._encode([elsewhere, _item(16)], [[1, 4, 4]] * 2)
+        self.assertEqual(proxy.releases, 1)
+        self.assertIs(elsewhere.feature, proxy)
+        self.assertEqual(elsewhere.model_specific_data[DP_ENCODER_RANK_KEY], 0)
+
+
+class TestDpEncoderRankIsNotTakenFromInput(CustomTestCase):
+    def test_scheduler_intake_drops_a_pin_from_the_input(self):
+        """Only the encoder pins items; a pin that arrives with the request (for
+        example in processor output) is dropped before any encode reads it."""
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=1,
+            pad_value=1,
+            feature=torch.zeros(4, 1),
+            model_specific_data={DP_ENCODER_RANK_KEY: 7},
+        )
+        mm_inputs = MultimodalInputs.from_processor_output(
+            MultimodalProcessorOutput(input_ids=[1], mm_items=[item])
+        )
+        self.assertNotIn(DP_ENCODER_RANK_KEY, mm_inputs.mm_items[0].model_specific_data)
 
 
 if __name__ == "__main__":

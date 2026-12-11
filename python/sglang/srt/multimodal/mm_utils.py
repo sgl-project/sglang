@@ -30,6 +30,7 @@ LLaVA-Onevision : https://arxiv.org/pdf/2408.03326
 
 import ast
 import itertools
+import logging
 import math
 import re
 from typing import Callable, Literal, Optional, Sequence
@@ -41,10 +42,13 @@ from PIL import Image
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import flatten_nested_list
+
+logger = logging.getLogger(__name__)
 
 
 def ensure_numpy(x):
@@ -579,7 +583,7 @@ def run_dp_sharded_mrope_vision_model(
     pixel_values_device: Optional[torch.device] = None,
     pixel_values_dtype: Optional[torch.dtype] = None,
     pass_grid_thw_list: bool = False,
-    pinned_ranks: Optional[Sequence[Optional[int]]] = None,
+    lb_assignment: Optional[tuple[list[int], list[int], list[int]]] = None,
 ):
     """Run a vision model with data parallelism (DP) sharding.
     The function will shard the input image tensor on the
@@ -601,8 +605,8 @@ def run_dp_sharded_mrope_vision_model(
                    the spatial merge area instead of t * h * w divided by it.
         pass_grid_thw_list: Forward the existing host grid list to the vision
             model so graph-aware towers do not materialize it from a CUDA tensor.
-        pinned_ranks: Per image, the attention-TP rank that must encode it, or
-            None to let load balancing place it.
+        lb_assignment: A ``get_dp_encoder_lb_assignment`` result to run instead
+            of balancing the images here.
     Returns:
         torch.Tensor: Output image embeddings
 
@@ -675,9 +679,9 @@ def run_dp_sharded_mrope_vision_model(
     # image_to_tp_rank = [0, 2, 1, 3]
     # gpu_sample_counts = [1, 3]
     # grouped_pixel_values_len = [1000, 350]
-    image_to_tp_rank, gpu_sample_counts, _ = get_dp_encoder_lb_assignment(
-        patches_per_image, tp_size, pinned_ranks
-    )
+    if lb_assignment is None:
+        lb_assignment = get_dp_encoder_lb_assignment(patches_per_image, tp_size)
+    image_to_tp_rank, gpu_sample_counts, _ = lb_assignment
 
     # cu_gpu_sample_counts = [0, 1, 4]
     cum_gpu_sample_counts = [0, *itertools.accumulate(gpu_sample_counts)]
@@ -846,10 +850,6 @@ def run_dp_sharded_mrope_vision_model(
     return out_embeddings
 
 
-# Attention-TP rank that encoded a deferred item; it encodes the item again if needed.
-DP_ENCODER_RANK_KEY = "_sglang_dp_encoder_rank"
-
-
 def run_dp_sharded_vision_model_on_items(
     items: Sequence,
     vision_model: torch.nn.Module,
@@ -863,43 +863,70 @@ def run_dp_sharded_vision_model_on_items(
     go there too, so every other rank releases its transport lease right away
     instead of when the request finishes.
     """
-    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
-    embeddings = run_dp_sharded_mrope_vision_model(
-        vision_model, None, grid_thw_list, pinned_ranks=pinned_ranks, **kwargs
-    )
-    _keep_deferred_items_on_their_encoder_rank(items, grid_thw_list, pinned_ranks)
-    return embeddings
-
-
-def _keep_deferred_items_on_their_encoder_rank(
-    items: Sequence, grid_thw_list: list, pinned_ranks: Sequence[Optional[int]]
-) -> None:
     parallel = get_parallel()
-    if parallel.attn_tp_size == 1:
-        return
-    shuffled, counts, _ = get_dp_encoder_lb_assignment(
+    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
+    # Decided before encoding, while every rank still holds the same proxies.
+    to_pin = [
+        rank is None and _defers_feature_reconstruction(item)
+        for item, rank in zip(items, pinned_ranks)
+    ]
+    if parallel.attn_tp_size == 1 or not any(
+        pin or rank is not None for pin, rank in zip(to_pin, pinned_ranks)
+    ):
+        return run_dp_sharded_mrope_vision_model(
+            vision_model, None, grid_thw_list, **kwargs
+        )
+    lb_assignment = get_dp_encoder_lb_assignment(
         [math.prod(grid) for grid in grid_thw_list],
         parallel.attn_tp_size,
         pinned_ranks,
     )
-    item_ranks = [0] * len(items)
+    embeddings = run_dp_sharded_mrope_vision_model(
+        vision_model, None, grid_thw_list, lb_assignment=lb_assignment, **kwargs
+    )
+    _pin_items_to_their_encoder_rank(
+        items, to_pin, lb_assignment, local_rank=parallel.attn_tp_rank
+    )
+    return embeddings
+
+
+def _defers_feature_reconstruction(item) -> bool:
+    # A pool-full fallback keeps the processor's marker but arrives as a tensor.
+    return item.model_specific_data.get(
+        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
+    ) and isinstance(item.feature, CudaIpcTensorTransportProxy)
+
+
+def _pin_items_to_their_encoder_rank(
+    items: Sequence,
+    to_pin: Sequence[bool],
+    lb_assignment: tuple[list[int], list[int], list[int]],
+    *,
+    local_rank: int,
+) -> None:
+    shuffled, counts, _ = lb_assignment
     start = 0
     for rank, count in enumerate(counts):
         for index in shuffled[start : start + count]:
-            item_ranks[index] = rank
+            if not to_pin[index]:
+                continue
+            items[index].model_specific_data[DP_ENCODER_RANK_KEY] = rank
+            if rank != local_rank:
+                _release_feature_lease(items[index])
         start += count
-    for item, rank in zip(items, item_ranks):
-        # The marker is set by the processor, so every rank pins the same items.
-        if not item.model_specific_data.get(
-            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
-        ):
-            continue
-        item.model_specific_data[DP_ENCODER_RANK_KEY] = rank
-        if rank != parallel.attn_tp_rank and isinstance(
-            item.feature, CudaIpcTensorTransportProxy
-        ):
-            item.release_transport_proxies()
-            item.feature = None
+
+
+def _release_feature_lease(item) -> None:
+    try:
+        item.feature.release_without_reconstruction()
+    except Exception:
+        # Request cleanup releases the proxy again; the pin keeps it off this rank.
+        logger.warning(
+            "Failed to release a multimodal feature encoded on another rank",
+            exc_info=True,
+        )
+        return
+    item.feature = None
 
 
 def run_dp_presharded_mrope_vision_model(
