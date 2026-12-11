@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 import pickle
 import time
+import zlib
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -28,6 +30,17 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 
 logger = logging.getLogger(__name__)
+# Handoff target by each rank's binding resource, max(committed, kv usage x cap)
+# in request units, not committed alone (SGLANG_D_LATEBIND_DOMINANT=1).
+def _latebind_dominant_enabled() -> bool:
+    return os.environ.get("SGLANG_D_LATEBIND_DOMINANT", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+def _decide_sample_n() -> int:
+    return int(os.environ.get("SGLANG_D_REQ_TIMELINE", "0") or "0")
 
 # Gathered row: (committed, kv_usage_permille, handoff_target_since_last_sync).
 NUM_LOAD_COLUMNS = 3
@@ -116,6 +129,49 @@ def choose_handoff_target(
     return target
 
 
+def choose_handoff_target_dominant(
+    rows: Sequence[Sequence[int]],
+    self_rank: int,
+    threshold: int,
+    cap: int,
+    req_kv_frac: float = 0.0,
+) -> Optional[int]:
+    """choose_handoff_target with each rank scored by its binding resource in
+    request units, max(committed, kv_permille / 1000 * cap) (both columns are
+    already in the gathered row), so with KV light it is exactly the count rule.
+    Margin `threshold`; the move must also leave the target, after taking this
+    request (+1 committed, +req_kv_frac of the pool), below the source."""
+    if threshold < 1 or cap < 1 or not (0 <= self_rank < len(rows)):
+        return None
+    committed = [int(row[0]) for row in rows]
+    kv = [int(row[1]) / 1000.0 for row in rows]
+    for row in rows:
+        if 0 <= int(row[2]) < len(rows):
+            committed[int(row[2])] += 1
+    active = [r for r in range(len(rows)) if int(rows[r][0]) < INACTIVE_LOAD_ROW[0]]
+    if self_rank not in active or len(active) < 2:
+        return None
+    score = {r: max(committed[r], kv[r] * cap) for r in active}
+    margin = threshold
+    floor = min(score.values())
+    sources = sorted(
+        (r for r in active if score[r] >= floor + margin),
+        key=lambda r: (-score[r], r),
+    )
+    if self_rank not in sources:
+        return None
+    targets = sorted(active, key=lambda r: (score[r], r))
+    i = sources.index(self_rank)
+    if i >= len(targets):
+        return None
+    target = targets[i]
+    if target == self_rank or score[self_rank] < score[target] + margin:
+        return None
+    if max(committed[target] + 1, (kv[target] + req_kv_frac) * cap) >= score[self_rank]:
+        return None
+    return target
+
+
 @dataclass
 class LateBindingHandoff:
     """Source -> target: the original tokenized request plus the old endpoint."""
@@ -172,8 +228,10 @@ class DecodeLateBinding:
         kv_manager=None,
         context: Optional[zmq.Context] = None,
         ack_timeout: float = 10.0,
+        get_limits: Optional[Callable[[], Tuple[int, int]]] = None,
     ):
         self.dp_rank = dp_rank
+        self.get_limits = get_limits
         self.num_dp_ranks = num_dp_ranks
         self.threshold = threshold
         self.ack_timeout = ack_timeout
@@ -255,7 +313,36 @@ class DecodeLateBinding:
             return None  # at most one handoff attempt per gathered snapshot
         if len(self.rows) != self.num_dp_ranks:
             return None
-        target = choose_handoff_target(self.rows, self.dp_rank, self.threshold)
+        cap, pool = (
+            self.get_limits()
+            if (_latebind_dominant_enabled() and self.get_limits is not None)
+            else (0, 0)
+        )
+        frac = len(decode_req.req.origin_input_ids) / pool if pool > 0 else 0.0
+        dominant = cap > 0 and pool > 0
+        if dominant:
+            target = choose_handoff_target_dominant(
+                self.rows, self.dp_rank, self.threshold, cap, frac
+            )
+        else:
+            target = choose_handoff_target(self.rows, self.dp_rank, self.threshold)
+        rid = decode_req.req.rid
+        sample_n = _decide_sample_n()
+        if target is not None or (
+            sample_n and zlib.crc32(rid.encode()) % sample_n == 0
+        ):
+            logger.info(
+                "LATEBIND_DECIDE rid=%s dp=%d rule=%s rows=%s cap=%d pool=%d req_kv_frac=%.5f threshold=%d target=%s",
+                rid,
+                self.dp_rank,
+                "dominant" if dominant else "count",
+                list(self.rows),
+                cap,
+                pool,
+                frac,
+                self.threshold,
+                target,
+            )
         if target is not None:
             self._decided_version = self._rows_version
         return target

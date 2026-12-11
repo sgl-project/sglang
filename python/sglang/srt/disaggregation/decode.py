@@ -24,6 +24,7 @@ import contextlib
 import copy
 import hashlib
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -634,6 +635,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             local_ip=self.kv_manager.local_ip,
             kv_manager=self.kv_manager,
             ack_timeout=get_disagg().disaggregation_decode_late_binding_ack_timeout,
+            get_limits=lambda: (
+                self.scheduler.max_running_requests,
+                self.scheduler.max_total_num_tokens,
+            ),
         )
         late_binding.on_timeout = self._late_binding_timeout_abort
         from sglang.srt.managers.io_struct import AbortReq
@@ -3946,10 +3951,13 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
-        defer_prealloc = (
+        k3_pddec_overlap = os.environ.get("SGLANG_EP32_K3_PDDEC_OVERLAP", "0") == "1"
+        defer_prealloc = k3_pddec_overlap or (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
         )
+        if k3_pddec_overlap:
+            logger.info("Wave2A K3 PDDEC overlap active: defer_prealloc=True")
 
         def pop_and_process():
             tmp_batch, tmp_result = self.result_queue.popleft()
@@ -4109,8 +4117,13 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            (
+                os.environ.get("SGLANG_EP32_K3_PDDEC_OVERLAP", "0") == "1"
+                or (
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+                    and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+                )
+            )
             and self.enable_overlap
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse

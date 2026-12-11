@@ -47,6 +47,15 @@ def fused_qkv_a_rmsnorm(
     if partials is None and src.dtype != torch.bfloat16:
         return None
     _log_once(partials is not None)
+    from sglang.srt.models.deepseek_common.attention_forward_methods.k2_dep16_mla import (
+        try_dep16_standalone_norm_kvstore,
+    )
+
+    _k2_res = try_dep16_standalone_norm_kvstore(
+        attn, src, forward_batch, forward_batch.positions
+    )
+    if _k2_res is not None:
+        return _k2_res
     latent, q, k_nope = mla_qkv_a_rmsnorm(
         src,
         q_weight=attn.q_a_layernorm.weight,

@@ -133,7 +133,7 @@ class DSAMetadataManagementMixin:
         fused_kernel_succeeded = False
 
         # Use fused CUDA kernel for all copy operations
-        if not _is_hip:
+        if not _is_hip and metadata.page_table_1 is not None and precomputed.page_indices is not None:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_cuda,
@@ -216,17 +216,19 @@ class DSAMetadataManagementMixin:
             # Mode-specific copy logic
             if forward_mode.is_decode_or_idle():
                 # Decode mode
-                metadata.page_table_1[:, : precomputed.max_len].copy_(
-                    precomputed.page_indices
-                )
+                if metadata.page_table_1 is not None and precomputed.page_indices is not None:
+                    metadata.page_table_1[:, : precomputed.max_len].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
                 # seqlens_expanded is same as cache_seqlens (already copied)
 
             elif forward_mode.is_target_verify():
                 # Target verify mode
-                metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
-                    precomputed.page_indices
-                )
+                if metadata.page_table_1 is not None and precomputed.page_indices is not None:
+                    metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_seqlens_expanded.copy_(precomputed.seqlens_expanded)
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
 

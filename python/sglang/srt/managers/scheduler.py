@@ -5939,6 +5939,9 @@ class Scheduler(
 
         # reset token ratio
         self.new_token_ratio_tracker.reset()
+        _decode_gc_policy = getattr(self, "_decode_sched_gc_policy", None)
+        if _decode_gc_policy is not None:
+            _decode_gc_policy.maybe_guard_collect()
 
         # Fully-idle publish, post-flush so the gauge reflects compacted KV.
         # Forced (immediate) so the busy->idle transition is never delayed.
@@ -6889,6 +6892,134 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+_DECODE_SCHED_GC_OFF_THRESHOLD2 = 10**9
+
+
+def _decode_sched_rss_kb() -> int:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return -1
+
+
+class _DecodeSchedGcPolicy:
+    """Env-gated p7b GC policy for sglang::scheduler (SGLANG_DECODE_SCHED_GC_POLICY=p7b)."""
+
+    ENV = "SGLANG_DECODE_SCHED_GC_POLICY"
+    RSS_CAP_GIB = "SGLANG_DECODE_SCHED_GC_RSS_GIB"
+    RSS_CHECK_SECS = "SGLANG_DECODE_SCHED_GC_RSS_CHECK_SECS"
+    MODES = ("p7b",)
+    OFF_THRESHOLD2 = _DECODE_SCHED_GC_OFF_THRESHOLD2
+
+    def __init__(
+        self,
+        mode: str,
+        rss_cap_gib: float = 0.0,
+        rss_check_secs: float = 5.0,
+        rss_fn=None,
+    ):
+        self.mode = mode
+        self.rss_cap_gib = rss_cap_gib
+        self.rss_cap_kb = int(rss_cap_gib * 1024 * 1024) if rss_cap_gib > 0 else 0
+        self.rss_check_secs = rss_check_secs
+        self.pid = os.getpid()
+        self.guard_n = 0
+        self._rss = rss_fn if rss_fn is not None else _decode_sched_rss_kb
+        self._next_check_t = time.monotonic() + rss_check_secs
+
+    def maybe_guard_collect(self) -> Optional[dict]:
+        """Idle-only RSS safety guard (no-op when SGLANG_DECODE_SCHED_GC_RSS_GIB <= 0)."""
+        if self.rss_cap_kb <= 0:
+            return None
+        now_t = time.monotonic()
+        if now_t < self._next_check_t:
+            return None
+        self._next_check_t = now_t + self.rss_check_secs
+        rss_before = self._rss()
+        if rss_before <= self.rss_cap_kb:
+            return None
+        import gc as _sched_gc
+
+        self.guard_n += 1
+        t0 = time.perf_counter()
+        collected = _sched_gc.collect()
+        ms = (time.perf_counter() - t0) * 1e3
+        rss_after = self._rss()
+        row = {
+            "n": self.guard_n,
+            "rss_kb_before": rss_before,
+            "rss_kb_after": rss_after,
+            "rss_cap_gib": self.rss_cap_gib,
+            "collect_ms": round(ms, 1),
+            "collected": collected,
+            "thresholds": _sched_gc.get_threshold(),
+        }
+        logger.info(
+            "Decode Scheduler GC RSS guard #%d: rss_kb_before=%d, rss_kb_after=%d, "
+            "rss_cap_gib=%g, collect_ms=%.1f, collected=%d, thresholds=%s",
+            row["n"],
+            row["rss_kb_before"],
+            row["rss_kb_after"],
+            row["rss_cap_gib"],
+            row["collect_ms"],
+            row["collected"],
+            row["thresholds"],
+        )
+        return row
+
+
+def _apply_decode_sched_gc_policy(
+    scheduler: Optional["Scheduler"] = None,
+    environ=None,
+) -> Optional[_DecodeSchedGcPolicy]:
+    """Activate SGLANG_DECODE_SCHED_GC_POLICY=p7b on this scheduler process (OFF by default)."""
+    env = os.environ if environ is None else environ
+    mode = env.get(_DecodeSchedGcPolicy.ENV, "").strip()
+    if mode in ("", "0"):
+        return None
+    if mode not in _DecodeSchedGcPolicy.MODES:
+        raise ValueError(
+            f"{_DecodeSchedGcPolicy.ENV} must be one of {_DecodeSchedGcPolicy.MODES} "
+            f"(or unset / '' / '0'), got {mode!r}"
+        )
+    rss_cap_gib = float(env.get(_DecodeSchedGcPolicy.RSS_CAP_GIB, "0") or "0")
+    rss_check_secs = float(env.get(_DecodeSchedGcPolicy.RSS_CHECK_SECS, "5") or "5")
+    if rss_cap_gib < 0 or rss_check_secs <= 0:
+        raise ValueError(
+            f"{_DecodeSchedGcPolicy.RSS_CAP_GIB} >= 0 and "
+            f"{_DecodeSchedGcPolicy.RSS_CHECK_SECS} > 0 required, "
+            f"got {rss_cap_gib} / {rss_check_secs}"
+        )
+    import gc as _sched_gc
+
+    t0, t1, t2 = _sched_gc.get_threshold()
+    _sched_gc.set_threshold(t0, t1, _DecodeSchedGcPolicy.OFF_THRESHOLD2)
+    policy = _DecodeSchedGcPolicy(
+        mode=mode,
+        rss_cap_gib=rss_cap_gib,
+        rss_check_secs=rss_check_secs,
+    )
+    if scheduler is not None:
+        scheduler._decode_sched_gc_policy = policy
+    rss_now = policy._rss()
+    logger.info(
+        "Decode Scheduler GC policy active: %s "
+        "(pid=%d, thresholds=%s->%s, rss_cap_gib=%g, rss_check_secs=%g, rss_kb=%d)",
+        mode,
+        policy.pid,
+        (t0, t1, t2),
+        _sched_gc.get_threshold(),
+        rss_cap_gib,
+        rss_check_secs,
+        rss_now,
+    )
+    return policy
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -6952,6 +7083,9 @@ def run_scheduler_process(
         )
 
         arm_lazy_load_guard()
+
+        # Optional env-gated p7b GC policy (SGLANG_DECODE_SCHED_GC_POLICY=p7b; default OFF).
+        _apply_decode_sched_gc_policy(scheduler)
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
