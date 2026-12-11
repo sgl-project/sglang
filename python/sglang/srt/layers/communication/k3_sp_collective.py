@@ -198,7 +198,7 @@ def requires_symmetric_rs(
 ) -> bool:
     """Whether standalone or fused RS reads o_proj through its NVLS alias."""
     state = _init_state()
-    if state is None:
+    if state is None or not state.buffers[_O_PROJ].fits(num_tokens):
         return False
     from sglang.kernels.ops.communication import sp_collective
 
@@ -438,6 +438,8 @@ def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
             tuning=dispatch.tuning,
         )
     if dispatch.strategy == "direct":
+        if not state.buffers[_ALL_GATHER].fits(global_tokens):
+            return None
         output = _symm_buffer(
             state, _ALL_GATHER, global_tokens, tensor.shape[1], tensor.dtype
         )
@@ -489,7 +491,11 @@ def attn_res_all_gather(
         global_tokens,
         prefix.device,
     )
-    if dispatch is None or dispatch.strategy != "fused_direct":
+    if (
+        dispatch is None
+        or dispatch.strategy != "fused_direct"
+        or not state.buffers[_ATTN_RES_AG].fits(global_tokens)
+    ):
         return None
     output = _symm_buffer(
         state, _ATTN_RES_AG, global_tokens, prefix.shape[1], prefix.dtype
