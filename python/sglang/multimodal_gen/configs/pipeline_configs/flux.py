@@ -1,4 +1,6 @@
+import json
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
@@ -920,6 +922,47 @@ class Flux2KleinBasePipelineConfig(Flux2KleinPipelineConfig):
                 txt_seq_lens,
             )
         }
+
+
+_FLUX1_SCHNELL_HF_IDS = frozenset(
+    {"black-forest-labs/flux.1-schnell", "unsloth/flux.1-schnell"}
+)
+_FLUX1_SCHNELL_CACHE_DIRS = frozenset(
+    f"models--{hf_id.replace('/', '--')}" for hf_id in _FLUX1_SCHNELL_HF_IDS
+)
+
+
+def _transformer_config_disables_guidance(model_path: str) -> bool:
+    """Whether the checkpoint's own transformer config sets guidance_embeds to false,
+    as FLUX.1-schnell's does; a missing, unreadable or malformed config does not."""
+    try:
+        with open(os.path.join(model_path, "transformer", "config.json")) as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and config.get("guidance_embeds") is False
+
+
+def is_flux1_schnell_checkpoint(model_path: str) -> bool:
+    """A Hub id in any case, or a local directory named as the repo id or its cache
+    triple whose own transformer config disables guidance embeddings.
+
+    The name is normalized; the config is read from the path as given, so a symlink
+    followed by ``..`` reads the checkpoint the loader reads."""
+    path = os.path.expanduser(model_path)
+    lowered = os.path.normpath(model_path.replace("\\", "/")).lower()
+    if not os.path.exists(path):
+        return lowered in _FLUX1_SCHNELL_HF_IDS
+    parts = lowered.split("/")
+    named = any(
+        lowered == hf_id or lowered.endswith("/" + hf_id)
+        for hf_id in _FLUX1_SCHNELL_HF_IDS
+    ) or (
+        len(parts) >= 3
+        and parts[-2] == "snapshots"
+        and parts[-3] in _FLUX1_SCHNELL_CACHE_DIRS
+    )
+    return named and _transformer_config_disables_guidance(path)
 
 
 def register():

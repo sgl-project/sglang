@@ -2,10 +2,17 @@
 """Model routing in the registry, without Hub access."""
 
 import json
+import logging
+import os
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.configs.pipeline_configs.flux import FluxPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     TurboWanT2V1_3B480PConfig,
     Wan2_2_I2V_A14B_Config,
@@ -218,3 +225,379 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
     discovered = model_registry._discover_and_register_models.__wrapped__()
     assert discovered == {"Model": ("dits", "example", "Model")}
     assert aliases == {"external.Model": "Model"}
+
+
+SCHNELL_IDS = [
+    "black-forest-labs/FLUX.1-schnell",
+    "unsloth/FLUX.1-schnell",
+    # a Hub repo id is case-insensitive
+    "black-forest-labs/flux.1-schnell",
+    "UNSLOTH/FLUX.1-Schnell",
+]
+SCHNELL_REPOS = ("black-forest-labs/FLUX.1-schnell", "unsloth/FLUX.1-schnell")
+REVISION = "9f2c1a7b4e6d"
+
+
+def _flux_checkpoint(root, name: str, *, guidance_embeds: bool) -> str:
+    """A published FluxPipeline directory whose transformer config carries the
+    checkpoint's own guidance_embeds value: FLUX.1-dev true, FLUX.1-schnell false."""
+    path = _checkpoint_dir(root, name=name, index_class="FluxPipeline")
+    (Path(path) / "transformer" / "config.json").write_text(
+        json.dumps({"guidance_embeds": guidance_embeds})
+    )
+    return path
+
+
+SANA_VIDEO_MODEL_INDEX = {
+    "_class_name": "SanaVideoPipeline",
+    "_diffusers_version": "0.36.0.dev0",
+    "scheduler": ["diffusers", "DPMSolverMultistepScheduler"],
+    "text_encoder": ["transformers", "Gemma2Model"],
+    "tokenizer": ["transformers", "GemmaTokenizerFast"],
+    "transformer": ["diffusers", "SanaVideoTransformer3DModel"],
+    "vae": ["diffusers", "AutoencoderKLWan"],
+}
+
+
+def _sana_video_checkpoint(root, name: str) -> str:
+    """Efficient-Large-Model/SANA-Video_2B_480p_diffusers at db5f398b: its published
+    model_index.json class and a transformer config whose guidance_embeds is also false."""
+    path = Path(root) / name
+    path.mkdir(parents=True)
+    (path / "model_index.json").write_text(json.dumps(SANA_VIDEO_MODEL_INDEX))
+    for component in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+        (path / component).mkdir()
+    (path / "transformer" / "config.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "SanaVideoTransformer3DModel",
+                "_diffusers_version": "0.36.0.dev0",
+                "guidance_embeds": False,
+            }
+        )
+    )
+    return str(path)
+
+
+@pytest.fixture
+def flux_resolution(monkeypatch):
+    """Resolve without the Hub: a directory through the real local reader, an id through its class."""
+
+    def _model_index(model_path: str, revision: str | None = None) -> dict:
+        if os.path.isdir(model_path):
+            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+                verify_model_config_and_directory,
+            )
+
+            return verify_model_config_and_directory(model_path)
+        return {"_class_name": "FluxPipeline"}
+
+    monkeypatch.setattr(registry, "maybe_download_model_index", _model_index)
+
+
+def _params(model_path: str, **kwargs):
+    return registry.get_model_info(model_path, **kwargs).sampling_param_cls()
+
+
+def _steps(model_path: str, **kwargs) -> int:
+    return _params(model_path, **kwargs).num_inference_steps
+
+
+def _server_args() -> SimpleNamespace:
+    return SimpleNamespace(
+        pipeline_class_name=None,
+        backend=None,
+        model_id=None,
+        pipeline_config=FluxPipelineConfig(),
+        output_path=None,
+        comfyui_mode=False,
+    )
+
+
+@pytest.mark.usefixtures("flux_resolution")
+@pytest.mark.parametrize("model_path", SCHNELL_IDS)
+def test_flux1_schnell_ids_take_the_card_recipe(model_path: str) -> None:
+    """A whole schnell id, in any case and spelling, is the 4-step recipe."""
+    params = _params(model_path)
+    resolved = (
+        type(params).__name__,
+        params.num_inference_steps,
+        params.guidance_scale,
+    )
+    assert resolved == ("FluxSchnellSamplingParams", 4, 0.0)
+
+
+@pytest.mark.parametrize("repo", SCHNELL_REPOS)
+@pytest.mark.parametrize("guidance_embeds, expected", [(False, 4), (True, 50)])
+@pytest.mark.parametrize("layout", ["relative", "absolute", "cache", "manual-export"])
+def test_a_local_flux1_directory_is_identified_by_its_transformer_config(
+    tmp_path, monkeypatch, repo, guidance_embeds, expected, layout
+) -> None:
+    """A local directory takes the recipe only when its name says schnell and its own
+    transformer config says guidance_embeds is false; dev contents keep 50 everywhere."""
+    cache = "models--" + repo.replace("/", "--")
+    if layout == "relative":
+        monkeypatch.chdir(tmp_path)
+        path = repo
+    elif layout == "absolute":
+        path = str(tmp_path / repo)
+    else:
+        revision = "manual-export" if layout == "manual-export" else REVISION
+        path = str(tmp_path / cache / "snapshots" / revision)
+    _flux_checkpoint(tmp_path, path, guidance_embeds=guidance_embeds)
+    assert _steps(path) == expected
+
+
+def test_a_de_distilled_schnell_keeps_devs_recipe_under_its_own_name(tmp_path) -> None:
+    """OpenFLUX.1 has schnell's guidance_embeds false but not its name."""
+    path = _flux_checkpoint(tmp_path, "ostris/OpenFLUX.1", guidance_embeds=False)
+    assert _steps(path) == 50
+
+
+def test_a_schnell_basename_without_the_repo_id_keeps_fifty(tmp_path) -> None:
+    """The name rule is the repo id, not the checkpoint's basename."""
+    path = _flux_checkpoint(tmp_path, "FLUX.1-schnell", guidance_embeds=False)
+    assert _steps(path) == 50
+
+
+@pytest.mark.parametrize("config", [None, "{not json", "[]", "{}"])
+def test_a_schnell_named_directory_without_a_schnell_config_keeps_fifty(
+    tmp_path, monkeypatch, config
+) -> None:
+    """A transformer config that does not say guidance_embeds is false is not schnell's."""
+    monkeypatch.chdir(tmp_path)
+    path = _checkpoint_dir(
+        tmp_path, name="black-forest-labs/FLUX.1-schnell", index_class="FluxPipeline"
+    )
+    if config is not None:
+        (Path(path) / "transformer" / "config.json").write_text(config)
+    assert _steps("black-forest-labs/FLUX.1-schnell") == 50
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "sana-video-exports/black-forest-labs/FLUX.1-schnell",
+        f"sana-video-exports/models--black-forest-labs--FLUX.1-schnell/snapshots/{REVISION}",
+    ],
+)
+def test_a_sana_video_export_under_the_schnell_name_keeps_bases_config(
+    tmp_path, name
+) -> None:
+    """SANA-Video's model_index.json names SanaVideoPipeline and its transformer config
+    also says guidance_embeds false, but the export is not schnell."""
+    path = _sana_video_checkpoint(tmp_path, name)
+    info = registry._get_config_info(path)
+    assert (
+        info.sampling_param_cls.__name__,
+        info.pipeline_config_cls.__name__,
+    ) == ("SanaVideoSamplingParams", "SanaVideoPipelineConfig")
+
+
+@pytest.mark.parametrize(
+    "target_embeds, collapsed_embeds, expected",
+    [(True, False, 50), (False, True, 4)],
+)
+def test_a_symlink_and_dotdot_read_the_target_checkpoint(
+    tmp_path, monkeypatch, target_embeds, collapsed_embeds, expected
+) -> None:
+    """The config is read from the path as given; normalizing ``..`` away would read
+    the other tree, not the checkpoint the loader opens."""
+    _flux_checkpoint(
+        tmp_path / "exports/dev",
+        "black-forest-labs/FLUX.1-schnell",
+        guidance_embeds=target_embeds,
+    )
+    _flux_checkpoint(
+        tmp_path / "models",
+        "black-forest-labs/FLUX.1-schnell",
+        guidance_embeds=collapsed_embeds,
+    )
+    (tmp_path / "exports/dev/checkpoints").mkdir(parents=True)
+    (tmp_path / "models/link").symlink_to(tmp_path / "exports/dev/checkpoints")
+    monkeypatch.chdir(tmp_path / "models")
+    assert _steps("link/../black-forest-labs/FLUX.1-schnell") == expected
+
+
+def test_a_registered_models_cache_directory_keeps_its_model(tmp_path) -> None:
+    """A schnell-named path inside FLUX.1-dev's cache directory stays FLUX.1-dev's."""
+    path = _flux_checkpoint(
+        tmp_path,
+        "models--black-forest-labs--FLUX.1-dev/"
+        "models--black-forest-labs--FLUX.1-schnell/snapshots/1234",
+        guidance_embeds=False,
+    )
+    assert _steps(path) == 50
+
+
+@pytest.mark.usefixtures("flux_resolution")
+def test_the_default_launch_resolves_the_schnell_recipe(tmp_path, monkeypatch) -> None:
+    """The serve CLI keeps the Hub id, and the cache snapshot it resolves to, on the
+    4-step recipe; only the Hub download is stubbed."""
+    import argparse
+
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+    from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
+        add_resolved_pipeline_config_cli_args,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+        resolve_sampling_params_cls,
+    )
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
+
+    snapshot = _flux_checkpoint(
+        tmp_path,
+        f"models--black-forest-labs--FLUX.1-schnell/snapshots/{REVISION}",
+        guidance_embeds=False,
+    )
+    monkeypatch.setattr(
+        hf_diffusers_utils, "snapshot_download", lambda **kwargs: snapshot
+    )
+
+    def launch(model_path: str):
+        argv = ["--model-path", model_path]
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        add_resolved_pipeline_config_cli_args(parser, argv=argv)
+        parsed, unknown = parser.parse_known_args(argv)
+        args = ServerArgs.from_cli_args(
+            parsed, unknown, default_args={"warmup_mode": "server"}, argv=argv
+        )
+        return args, resolve_sampling_params_cls(args)
+
+    # The suite runs on a CPU torch build on a machine whose NVML still sees a GPU,
+    # so the launch is pinned to the CPU platform, as on a CPU-only host.
+    with ExitStack() as cpu_platform:
+        for name in ("is_cpu", "is_cuda", "is_mps", "is_rocm"):
+            cpu_platform.enter_context(
+                patch(
+                    f"sglang.multimodal_gen.runtime.platforms.current_platform.{name}",
+                    return_value=name == "is_cpu",
+                )
+            )
+        args, sampling_cls = launch("black-forest-labs/FLUX.1-schnell")
+        assert args.model_path == "black-forest-labs/FLUX.1-schnell"
+        assert sampling_cls.__name__ == "FluxSchnellSamplingParams"
+        request = SamplingParams.from_user_sampling_params_args(args.model_path, args)
+        assert request.num_inference_steps == 4
+
+        resolved = hf_diffusers_utils.maybe_download_model(
+            "black-forest-labs/FLUX.1-schnell", force_diffusers_model=True
+        )
+        assert resolved == snapshot
+        _, snapshot_cls = launch(resolved)
+        assert snapshot_cls.__name__ == "FluxSchnellSamplingParams"
+
+
+def _local_repo_dir(tmp_path, spelling: str, index: dict | None) -> str:
+    """A directory on disk whose name is the repo id; ``index`` None makes it an LLM checkpoint."""
+    path = tmp_path / spelling
+    path.mkdir(parents=True)
+    if index is None:
+        (path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    else:
+        (path / "transformer").mkdir()
+        (path / "vae").mkdir()
+        (path / "model_index.json").write_text(json.dumps(index))
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        None,
+        {"_class_name": "FluxPipeline", "_diffusers_version": "0.40.0.dev0"},
+    ],
+)
+def test_a_local_directory_named_like_the_id_is_routed_by_its_own_contents(
+    tmp_path, monkeypatch, index
+) -> None:
+    """An LLM directory stays an LLM; a diffusers download is routed as diffusion."""
+    from sglang.cli import utils as cli_utils
+
+    _local_repo_dir(tmp_path, "black-forest-labs/FLUX.1-schnell", index)
+    monkeypatch.chdir(tmp_path)
+    if index is None:
+
+        def no_hub_lookup(**kwargs):
+            raise OSError("no Hub lookup in this test")
+
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", no_hub_lookup)
+        assert not cli_utils.get_is_diffusion_model("black-forest-labs/FLUX.1-schnell")
+    else:
+        assert cli_utils.get_is_diffusion_model("black-forest-labs/FLUX.1-schnell")
+
+
+@pytest.mark.usefixtures("flux_resolution")
+def test_a_schnell_model_id_does_not_force_the_recipe_on_another_checkpoint(
+    tmp_path, caplog
+) -> None:
+    """--model-id is not a registered id, so the local checkpoint keeps its own recipe."""
+    path = _flux_checkpoint(tmp_path, "FLUX.1-dev-local-copy", guidance_embeds=True)
+    with caplog.at_level(logging.WARNING, logger="sglang.multimodal_gen.registry"):
+        assert _steps(path, model_id="black-forest-labs/FLUX.1-schnell") == 50
+    assert "did not match any registered model" in caplog.text
+
+
+@pytest.mark.usefixtures("flux_resolution")
+def test_flux1_schnell_request_steps_override_the_default() -> None:
+    """A request that omits the step count gets 4; one that sends it keeps its own value."""
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+
+    server_args = _server_args()
+    omitted = SamplingParams.from_user_sampling_params_args(
+        "unsloth/FLUX.1-schnell", server_args
+    )
+    explicit = SamplingParams.from_user_sampling_params_args(
+        "unsloth/FLUX.1-schnell", server_args, num_inference_steps=12
+    )
+    assert (omitted.num_inference_steps, explicit.num_inference_steps) == (4, 12)
+
+
+@pytest.mark.usefixtures("flux_resolution")
+def test_a_negative_prompt_only_request_keeps_cfg_with_an_explicit_scale() -> None:
+    """The 0.0 default turns CFG off for a negative-prompt-only request; an explicit scale keeps it."""
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+
+    server_args = _server_args()
+
+    def uses_cfg(model_path: str, **kwargs) -> bool:
+        params = SamplingParams.from_user_sampling_params_args(
+            model_path, server_args, **kwargs
+        )
+        return params.should_use_classifier_free_guidance()
+
+    assert uses_cfg("black-forest-labs/FLUX.1-dev", negative_prompt="blurry")
+    assert not uses_cfg("unsloth/FLUX.1-schnell", negative_prompt="blurry")
+    assert uses_cfg(
+        "unsloth/FLUX.1-schnell", negative_prompt="blurry", true_cfg_scale=3.5
+    )
+    assert uses_cfg(
+        "unsloth/FLUX.1-schnell", negative_prompt="blurry", guidance_scale=3.5
+    )
+    assert not uses_cfg("unsloth/FLUX.1-schnell")
+
+
+@pytest.mark.usefixtures("flux_resolution")
+@pytest.mark.parametrize(
+    "field, value, expected",
+    [
+        ("num_inference_steps", 12, 4),
+        ("guidance_scale", 5.0, 0.0),
+        ("negative_prompt", "blurry", None),
+    ],
+)
+def test_flux1_schnell_protected_fields_keep_their_defaults(
+    field, value, expected
+) -> None:
+    """A request that asks not to override protected fields keeps the class default."""
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+
+    params = SamplingParams.from_user_sampling_params_args(
+        "unsloth/FLUX.1-schnell",
+        _server_args(),
+        no_override_protected_fields=True,
+        **{field: value},
+    )
+    assert getattr(params, field) == expected
