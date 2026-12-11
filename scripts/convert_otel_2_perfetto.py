@@ -287,7 +287,7 @@ def __convert_to_perfetto_events(span):
         for event in span["events"]:
             attributes_dict = {
                 attr.get("key"): next(iter(attr.get("value", {}).values()), None)
-                for attr in event["attributes"]
+                for attr in (event.get("attributes") or ())
             }
             perfetto_event = {
                 "ph": "i",
