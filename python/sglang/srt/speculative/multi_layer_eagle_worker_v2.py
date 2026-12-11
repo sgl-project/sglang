@@ -576,6 +576,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     def draft_extend(self):
         pass
 
+    def _draft_step_capture_mode(
+        self, step: int, mode: CaptureHiddenMode
+    ) -> CaptureHiddenMode:
+        if self.chain_mtp_hidden_states and step == self.speculative_num_steps - 1:
+            return CaptureHiddenMode.NULL
+        return mode
+
     def _apply_deferred_mamba_init_to_draft_pools(self, forward_batch) -> None:
         if (
             self.draft_runner.model_config.hf_config.architectures[0]
@@ -692,7 +699,12 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             ].token_to_kv_pool
             # DP/MLP-sync padding mutates ForwardBatch fields in place. Keep
             # those per-runner mutations from leaking into the next MTP step.
-            step_forward_batch = replace(forward_batch)
+            step_forward_batch = replace(
+                forward_batch,
+                capture_hidden_mode=self._draft_step_capture_mode(
+                    step, draft_capture_hidden_mode
+                ),
+            )
             output: ModelRunnerOutput = self.draft_runner_list[step].forward(
                 step_forward_batch
             )
@@ -996,6 +1008,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_runner_list[step].attn_backend.init_forward_metadata(
                         forward_batch
                     )
+                forward_batch.capture_hidden_mode = self._draft_step_capture_mode(
+                    step, forward_batch.capture_hidden_mode
+                )
                 draft_logits_output = self.draft_runner_list[step].forward(
                     forward_batch
                 )

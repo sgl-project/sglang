@@ -25,7 +25,6 @@ from sglang.srt.models.step5 import (
     _required_shards,
     final_norm_with_pre_norm,
 )
-from sglang.srt.runtime_context import get_spec
 
 _MTP_OWN_WEIGHTS = {
     "enorm.weight": "enorm.weight",
@@ -97,7 +96,6 @@ class Step5MTP(nn.Module):
             prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(config)
-        self.feeds_next_depth = draft_model_idx < get_spec().speculative_num_steps - 1
         self._checkpoint_loaded = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -139,8 +137,7 @@ class Step5MTP(nn.Module):
             hidden_states,
             forward_batch,
             self.norm,
-            keep_pre_norm=self.feeds_next_depth
-            and forward_batch.return_hidden_states_before_norm,
+            keep_pre_norm=forward_batch.return_hidden_states_before_norm,
         )
         return self.logits_processor(
             input_ids,

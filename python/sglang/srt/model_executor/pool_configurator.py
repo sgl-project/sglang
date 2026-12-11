@@ -1101,6 +1101,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     None,
                 )
                 if mtp_local_layer_ids is not None:
+                    draft_layers = min(
+                        draft_layers, get_spec().speculative_num_steps or draft_layers
+                    )
                     local_layer_ids = set(mtp_local_layer_ids)
                     self._draft_swa_full_layers_num = sum(
                         layer_id in local_layer_ids for layer_id in range(draft_layers)

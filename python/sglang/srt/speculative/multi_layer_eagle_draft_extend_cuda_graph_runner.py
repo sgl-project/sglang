@@ -321,10 +321,13 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         if self.prune_draft_extend_logits:
             spec_info.select_index = buffers.select_index[:bs]
 
-        capture_mode = (
-            CaptureHiddenMode.NULL
-            if self.model_runner.spec_algorithm.is_standalone()
-            else CaptureHiddenMode.FULL
+        capture_mode = self.eagle_worker._draft_step_capture_mode(
+            self.step,
+            (
+                CaptureHiddenMode.NULL
+                if self.model_runner.spec_algorithm.is_standalone()
+                else CaptureHiddenMode.FULL
+            ),
         )
 
         # Forward batch
