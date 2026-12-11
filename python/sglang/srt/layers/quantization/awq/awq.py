@@ -362,6 +362,25 @@ class AWQXPUConfig(AWQConfig):
                 quant_config=self,
             ):
                 return UnquantizedFusedMoEMethod()
+            experts = [
+                f"{prefix}.{expert}.{proj}"
+                for expert in range(getattr(layer, "num_experts", None) or 1)
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            ]
+            if any(
+                _names_module(entry, name)
+                for entry in self.modules_to_not_convert
+                for name in experts
+            ):
+                raise NotImplementedError(
+                    f"AWQ MoE layer '{prefix}' leaves only some experts unquantized "
+                    "(modules_to_not_convert), which is not supported on XPU."
+                )
+            if self.group_size <= 0:
+                raise NotImplementedError(
+                    f"AWQ MoE with group_size={self.group_size} is not supported "
+                    "on XPU."
+                )
             moe_config = {
                 **self.full_config,
                 "bits": self.weight_bits,

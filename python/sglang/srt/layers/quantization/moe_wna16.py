@@ -469,7 +469,7 @@ class MoeWNA16Method(FusedMoEMethodBase):
             tensor = tensor.view(torch.uint8)
             shifter = torch.tensor([0, 4], dtype=torch.uint8, device=tensor.device)
             tensor = (tensor[:, :, None] >> shifter) & 0xF
-            tensor = tensor + offset
+            tensor = (tensor + offset) & 0xF
             tensor = tensor[:, :, 0] + tensor[:, :, 1] * 16
             return tensor
 
@@ -533,11 +533,12 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 tensor = loaded_weight.view(
                     layer.moe_tp_size, -1, loaded_weight.size(1)
                 )[moe_tp_rank]
+                rows = shard_size * layer.quant_config.weight_bits // 8
                 for local_expert_id in _local_expert_ids(layer, expert_id):
                     if shard_id == "w1":
-                        param.data[local_expert_id, : shard_size // 2] = tensor
+                        param.data[local_expert_id, :rows] = tensor
                     else:
-                        param.data[local_expert_id, shard_size // 2 :] = tensor
+                        param.data[local_expert_id, rows:] = tensor
             elif "w2_qzeros" in weight_name:
                 tensor = loaded_weight.view(
                     loaded_weight.size(0), layer.moe_tp_size, -1

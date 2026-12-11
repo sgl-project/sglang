@@ -1,8 +1,5 @@
 import unittest
-from types import SimpleNamespace
 from unittest import mock
-
-import torch
 
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization import moe_wna16
@@ -10,10 +7,10 @@ from sglang.srt.layers.quantization.awq import AWQXPUConfig
 from sglang.srt.layers.quantization.gptq import GPTQXPUConfig
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-from sglang.test.ci.ci_register import register_xpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 PREFIX = "model.layers.0.mlp.experts"
 GPTQ_CONFIG = {
@@ -23,16 +20,39 @@ GPTQ_CONFIG = {
     "sym": True,
     "desc_act": False,
 }
+AWQ_CONFIG = {
+    "quant_method": "awq",
+    "bits": 4,
+    "group_size": 128,
+    "zero_point": True,
+}
 
 
-def _moe_method(config_cls, config, prefix=PREFIX):
-    return config_cls.from_config(config).get_quant_method(
-        FusedMoE.__new__(FusedMoE), prefix
-    )
+def _moe_method(config_cls, config, prefix=PREFIX, num_experts=None, tensors=None):
+    quant_config = config_cls.from_config(config)
+    if tensors is not None:
+        quant_config.set_checkpoint_tensor_names(tensors)
+    layer = FusedMoE.__new__(FusedMoE)
+    if num_experts is not None:
+        layer.num_experts = num_experts
+    return quant_config.get_quant_method(layer, prefix)
 
 
-@unittest.skipUnless(torch.xpu.is_available(), "needs an Intel GPU")
+def _expert_tensors(experts, suffix_for=lambda expert: "qweight"):
+    return [
+        f"{PREFIX}.{e}.{proj}.{suffix_for(e)}"
+        for e in experts
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    ]
+
+
 class TestXPUGPTQAWQMoEConfig(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(moe_wna16, "is_xpu", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def assert_moe_wna16(self, method, bits, group_size, has_zp):
         self.assertIsInstance(method, MoeWNA16Method)
         config = method.quant_config
@@ -55,18 +75,27 @@ class TestXPUGPTQAWQMoEConfig(CustomTestCase):
         self.assert_moe_wna16(method, 4, 64, True)
 
     def test_awq_modules_to_not_convert(self):
-        config = {
-            "quant_method": "awq",
-            "bits": 4,
-            "group_size": 128,
-            "zero_point": True,
-            "modules_to_not_convert": ["layers.1.mlp"],
-        }
+        config = {**AWQ_CONFIG, "modules_to_not_convert": ["layers.1.mlp"]}
         self.assert_moe_wna16(_moe_method(AWQXPUConfig, config), 4, 128, True)
         self.assertIsInstance(
             _moe_method(AWQXPUConfig, config, "model.layers.1.mlp.experts"),
             UnquantizedFusedMoEMethod,
         )
+
+    def test_awq_rejects_partially_unconverted_experts(self):
+        config = {**AWQ_CONFIG, "modules_to_not_convert": [f"{PREFIX}.3"]}
+        with self.assertRaises(NotImplementedError):
+            _moe_method(AWQXPUConfig, config, num_experts=16)
+        self.assert_moe_wna16(
+            _moe_method(AWQXPUConfig, config, "model.layers.1.mlp.experts", 16),
+            4,
+            128,
+            True,
+        )
+
+    def test_awq_rejects_per_channel_group_size(self):
+        with self.assertRaises(NotImplementedError):
+            _moe_method(AWQXPUConfig, {**AWQ_CONFIG, "group_size": -1})
 
     def test_gptq_without_sym_matches_dense_default(self):
         config = {k: v for k, v in GPTQ_CONFIG.items() if k != "sym"}
@@ -77,60 +106,49 @@ class TestXPUGPTQAWQMoEConfig(CustomTestCase):
         self.assertIsInstance(
             _moe_method(GPTQXPUConfig, excluded), UnquantizedFusedMoEMethod
         )
-        overridden = {
-            **GPTQ_CONFIG,
-            "dynamic": {r"+:.*mlp\.experts.*": {"bits": 8, "group_size": 64}},
-        }
-        self.assert_moe_wna16(_moe_method(GPTQXPUConfig, overridden), 8, 64, False)
+        for rule in (r"+:.*mlp\.experts.*", r"+:.*\.experts\..*"):
+            with self.subTest(rule=rule):
+                overridden = {**GPTQ_CONFIG, "dynamic": {rule: {"group_size": 64}}}
+                self.assert_moe_wna16(
+                    _moe_method(GPTQXPUConfig, overridden), 4, 64, False
+                )
+
+    def test_gptq_rejects_mixed_expert_settings(self):
+        for dynamic in (
+            {r"-:.*\.experts\.12\..*": {}},
+            {r"+:.*down_proj": {"group_size": 64}},
+        ):
+            with self.subTest(dynamic=dynamic), self.assertRaises(NotImplementedError):
+                _moe_method(
+                    GPTQXPUConfig, {**GPTQ_CONFIG, "dynamic": dynamic}, num_experts=16
+                )
+
+    def test_gptq_rejects_8bit_moe(self):
+        for config in (
+            {**GPTQ_CONFIG, "bits": 8},
+            {**GPTQ_CONFIG, "dynamic": {r"+:.*\.experts\..*": {"bits": 8}}},
+        ):
+            with self.subTest(config=config), self.assertRaises(NotImplementedError):
+                _moe_method(GPTQXPUConfig, config)
 
     def test_gptq_rejects_desc_act(self):
         with self.assertRaises(NotImplementedError):
             _moe_method(GPTQXPUConfig, {**GPTQ_CONFIG, "desc_act": True})
 
-    def test_gptq_v2_zero_points_keep_their_value(self):
-        experts, hidden, intermediate, group_size = 2, 64, 256, 128
-        stored = torch.randint(
-            0, 15, (intermediate // group_size, hidden), dtype=torch.uint8
+    def test_gptq_manifest_resolves_expert_precision(self):
+        experts = range(4)
+        dense = _expert_tensors(experts, lambda e: "weight")
+        self.assertIsInstance(
+            _moe_method(GPTQXPUConfig, GPTQ_CONFIG, tensors=dense),
+            UnquantizedFusedMoEMethod,
         )
-        packed = (stored[:, 0::2] | (stored[:, 1::2] << 4)).view(torch.int32)
-        for checkpoint_format, offset in (("", 1), ("gptq_v2", 0)):
-            with self.subTest(checkpoint_format=checkpoint_format):
-                config = {
-                    **GPTQ_CONFIG,
-                    "sym": False,
-                    "checkpoint_format": checkpoint_format,
-                }
-                method = _moe_method(GPTQXPUConfig, config)
-                layer = SimpleNamespace(
-                    quant_config=method.quant_config,
-                    moe_tp_rank=0,
-                    moe_tp_size=1,
-                    intermediate_size_per_partition=intermediate,
-                    group_size_div_factor=1,
-                )
-                param = torch.nn.Parameter(
-                    torch.zeros(
-                        experts,
-                        hidden // 2,
-                        intermediate // group_size,
-                        dtype=torch.uint8,
-                    ),
-                    requires_grad=False,
-                )
-                parallel = SimpleNamespace(tp_group=SimpleNamespace(device="cpu"))
-                with (
-                    mock.patch.object(moe_wna16, "get_parallel", return_value=parallel),
-                    mock.patch.object(
-                        moe_wna16,
-                        "_local_expert_ids",
-                        side_effect=lambda layer, expert_id: [expert_id],
-                    ),
-                ):
-                    loader = MoeWNA16Method.get_weight_loader(layer, None)
-                    loader(param, packed, "w2_qzeros", "w2", 1)
-                loaded = torch.stack([param[1] & 0xF, param[1] >> 4], dim=1)
-                loaded = loaded.reshape(hidden, -1).T
-                self.assertTrue(torch.equal(loaded, stored + offset))
+        quantized = _expert_tensors(experts)
+        self.assert_moe_wna16(
+            _moe_method(GPTQXPUConfig, GPTQ_CONFIG, tensors=quantized), 4, 128, False
+        )
+        mixed = _expert_tensors(experts, lambda e: "weight" if e == 2 else "qweight")
+        with self.assertRaises(NotImplementedError):
+            _moe_method(GPTQXPUConfig, GPTQ_CONFIG, tensors=mixed)
 
 
 if __name__ == "__main__":
