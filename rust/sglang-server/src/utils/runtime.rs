@@ -509,6 +509,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
+        let preserved_stop_token_ids = sglang_processor::preserved_stop_token_ids(
+            cfg.server_args.tool_call_parser.as_deref(),
+            tokenizer
+                .as_deref()
+                .map(|t| t as &dyn sglang_processor::TextTokenizer),
+        );
         let backend = detokenizer_backend;
         // Each shard owns its receiver outright (one consumer per shard), so the
         // owned `detok_rx` Vec is moved out element-by-element via the iterator.
@@ -521,6 +527,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 backend.clone(),
                 abort_tx.clone(),
             )
+            .with_preserved_stop_token_ids(preserved_stop_token_ids.clone())
         });
     }
 
