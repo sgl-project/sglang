@@ -66,6 +66,7 @@ from transformers import (
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.multimodal_processor import get_mm_processor
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
@@ -508,6 +509,10 @@ class TestQwenTokenizedMedia(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         publish(server_args, role="test")
+        # a visible pre-sm80 GPU keeps fp32 pixels, so pin the branch without one
+        no_cuda = patch.object(base_processor, "is_cuda", return_value=False)
+        no_cuda.start()
+        self.addCleanup(no_cuda.stop)
         register_token_space_models()
         native = get_mm_processor(
             config,
