@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 
-from sglang.srt.layers.communication.kda_dwdp.layout import UnitLayout
+from sglang.srt.layers.communication.dense_dwdp.layout import UnitLayout
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmReservation,
     align_up,
@@ -97,7 +97,7 @@ class ShardStore:
         self.shard = view(local.base)
         n = dist.get_world_size(group)
         t0 = time.perf_counter()
-        logger.info("KDA DWDP: mapping %d peer shards", n - 1)
+        logger.info("Dense DWDP: mapping %d peer shards", n - 1)
         use_fabric, peer_handles = exchange_shareable_handles(
             [handle], group, group_rank, n
         )
@@ -123,7 +123,7 @@ class ShardStore:
                     os.close(fd)
         dist.barrier(group=group)  # every peer mapped before anyone pulls
         logger.info(
-            "KDA DWDP: peer shard mappings via %s done in %.2f s",
+            "Dense DWDP: peer shard mappings via %s done in %.2f s",
             "FABRIC" if use_fabric else "POSIX fd",
             time.perf_counter() - t0,
         )
