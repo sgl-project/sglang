@@ -8,6 +8,7 @@ was released starts a fresh pool. FULL prefill recapture has not run on a GPU.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 
 import torch
@@ -49,6 +50,25 @@ def validate_prefill_backend(runner) -> str:
     return backend
 
 
+@contextlib.contextmanager
+def _collected_unfrozen():
+    """Collect the released runners, then capture with the heap unfrozen.
+
+    A released runner and its backend reference each other, and the scheduler's
+    heap is frozen, so gc.collect() alone would leave them, and the memory they
+    hold, to the collection that ends the next capture. Unfrozen, the collection
+    that starts each capture also frees what building the new runner released.
+    """
+    frozen = gc.get_freeze_count() > 0
+    gc.unfreeze()
+    try:
+        gc.collect()
+        yield
+    finally:
+        if frozen:
+            gc.freeze()
+
+
 def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
     """Recapture using upstream APIs; caller owns TP consensus, the checks of
     validate_prefill_backend() and rollback.
@@ -81,10 +101,12 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
     # Avoid keeping the old runner's static tensors alive across GC.
     del old_prefill
     torch.cuda.synchronize()
-    gc.collect()
 
-    runner.init_prefill_cuda_graph()
-    if active_prefill_backend(runner) != expected_backend:
-        raise RuntimeError(f"prefill graph was not restored as {expected_backend!r}")
-    runner.recapture_decode_cuda_graph()
-    torch.cuda.synchronize()
+    with _collected_unfrozen():
+        runner.init_prefill_cuda_graph()
+        if active_prefill_backend(runner) != expected_backend:
+            raise RuntimeError(
+                f"prefill graph was not restored as {expected_backend!r}"
+            )
+        runner.recapture_decode_cuda_graph()
+        torch.cuda.synchronize()

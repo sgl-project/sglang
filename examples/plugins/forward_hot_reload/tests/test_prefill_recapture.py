@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import sys
 import types
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,13 +24,17 @@ class Backend:
         self.events.append("cleanup-prefill")
 
 
+class PrefillGraph(types.SimpleNamespace):
+    """A prefill graph runner a test can hold a weak reference to."""
+
+
 class Runner:
     def __init__(self, name="full"):
         self.events = []
         self.eager_runner = object()
         self.decode_cuda_graph_runner = object()
         self.layer_model = types.SimpleNamespace(forward=lambda: "inner")
-        self.prefill_cuda_graph_runner = types.SimpleNamespace(
+        self.prefill_cuda_graph_runner = PrefillGraph(
             prefill_backend_name=name,
             layer_model=self.layer_model,
             backend=Backend(self.events),
@@ -42,7 +49,7 @@ class Runner:
             error = self.init_error
             self.init_error = None
             raise error
-        self.prefill_cuda_graph_runner = types.SimpleNamespace(
+        self.prefill_cuda_graph_runner = PrefillGraph(
             prefill_backend_name=self.name,
             layer_model=self.layer_model,
             backend=Backend(self.events),
@@ -65,13 +72,33 @@ def setup_stubs(events):
     return {setup.__name__: setup}
 
 
-def _recapture(runner, backend):
+def _recapture(runner, backend, *, collect=False):
     with (
         patch.dict(sys.modules, setup_stubs(runner.events)),
         patch("torch.cuda.synchronize"),
-        patch("sglang_forward_hot_reload.prefill_recapture.gc.collect"),
+        (
+            contextlib.nullcontext()
+            if collect
+            else patch("sglang_forward_hot_reload.prefill_recapture.gc.collect")
+        ),
     ):
         p.recapture_prefill_and_decode(runner, expected_backend=backend)
+
+
+@contextlib.contextmanager
+def _heap(*, frozen):
+    """Yield how many objects a collection alone leaves frozen: CPython 3.12
+    moves the immortal objects it meets to the permanent generation."""
+    gc.unfreeze()
+    gc.collect()
+    left_by_collect = gc.get_freeze_count()
+    gc.unfreeze()
+    if frozen:
+        gc.freeze()
+    try:
+        yield left_by_collect
+    finally:
+        gc.unfreeze()
 
 
 def test_backend_detection_and_rejection():
@@ -93,6 +120,39 @@ def test_recapture_releases_both_phases_before_capturing_prefill_first():
         "init-prefill",
         "recapture-decode",
     ]
+
+
+def test_a_released_runner_in_a_frozen_cycle_is_collected_before_the_capture():
+    """A released runner the frozen heap kept until the next capture had ended
+    held memory that capture could not reuse."""
+    runner = Runner("breakable")
+    old = runner.prefill_cuda_graph_runner
+    old.backend.runner = old  # a runner and its backend reference each other
+    released = weakref.ref(old)
+    del old
+    collected_first = []
+    capture = runner.init_prefill_cuda_graph
+
+    def init_prefill_cuda_graph():
+        collected_first.append(released() is None)
+        capture()
+
+    runner.init_prefill_cuda_graph = init_prefill_cuda_graph
+    with _heap(frozen=True) as left_by_collect:
+        _recapture(runner, "breakable", collect=True)
+        frozen_again = gc.get_freeze_count() > left_by_collect
+    assert collected_first == [True]
+    assert frozen_again
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_a_failed_capture_leaves_the_heap_frozen_as_it_was(frozen):
+    runner = Runner("breakable")
+    runner.init_error = RuntimeError("GPU graph capture failed")
+    with _heap(frozen=frozen) as left_by_collect:
+        with pytest.raises(RuntimeError, match="GPU graph capture failed"):
+            _recapture(runner, "breakable", collect=True)
+        assert (gc.get_freeze_count() > left_by_collect) == frozen
 
 
 def test_refused_under_registered_custom_allreduce():
