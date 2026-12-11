@@ -4,7 +4,7 @@ import contextlib
 import logging
 import os
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 
 import torch
 from huggingface_hub import snapshot_download
@@ -730,7 +730,93 @@ def generate_simulated_accept_index_device(
     return sim_accept_index
 
 
-def load_token_map(token_map_path: str) -> List[int]:
+_TOKEN_MAP_INT_DTYPES = tuple(
+    dt
+    for name in ("uint8", "int8", "int16", "int32", "int64", "uint16", "uint32")
+    if (dt := getattr(torch, name, None)) is not None
+)
+
+
+def _normalize_and_validate_token_map(
+    hot_token_id: Any,
+    *,
+    vocab_size: Optional[int] = None,
+    min_size: int = 1,
+    source: Optional[str] = None,
+) -> torch.Tensor:
+    if min_size < 1:
+        raise ValueError(f"min_size must be >= 1, got {min_size!r}.")
+    if vocab_size is not None and vocab_size < 1:
+        raise ValueError(f"vocab_size must be >= 1, got {vocab_size!r}.")
+
+    prefix = f"Speculative token map ({source})" if source else "Speculative token map"
+
+    if isinstance(hot_token_id, torch.Tensor):
+        if hot_token_id.is_meta or hot_token_id.layout != torch.strided:
+            raise ValueError(f"{prefix} must be a materialized strided tensor.")
+        if hot_token_id.dtype not in _TOKEN_MAP_INT_DTYPES:
+            raise ValueError(
+                f"{prefix} tensor must have an integer dtype, got {hot_token_id.dtype}."
+            )
+        if hot_token_id.ndim != 1:
+            raise ValueError(
+                f"{prefix} must be 1-D, got shape {tuple(hot_token_id.shape)}."
+            )
+        if hot_token_id.numel() == 0:
+            raise ValueError(f"{prefix} must not be empty.")
+        token_ids = (
+            hot_token_id.detach()
+            .to(device="cpu", dtype=torch.int64, copy=True)
+            .contiguous()
+        )
+    elif isinstance(hot_token_id, (list, tuple)):
+        if len(hot_token_id) == 0:
+            raise ValueError(f"{prefix} must not be empty.")
+        if not all(
+            isinstance(x, int) and not isinstance(x, bool) for x in hot_token_id
+        ):
+            raise ValueError(f"{prefix} elements must be integers.")
+        try:
+            token_ids = torch.tensor(hot_token_id, dtype=torch.int64, device="cpu")
+        except (OverflowError, RuntimeError, ValueError) as e:
+            raise ValueError(f"{prefix} contains out-of-range integer ids.") from e
+    else:
+        raise ValueError(
+            f"{prefix} must be a 1-D integer tensor or list/tuple of ints, "
+            f"got {type(hot_token_id).__name__}."
+        )
+
+    if token_ids.numel() < min_size:
+        raise ValueError(
+            f"{prefix} has {token_ids.numel()} token ids, "
+            f"fewer than required min_size={min_size}."
+        )
+    min_id = int(token_ids.min())
+    if min_id < 0:
+        raise ValueError(f"{prefix} ids must be non-negative, got min={min_id}.")
+    if vocab_size is not None:
+        max_id = int(token_ids.max())
+        if max_id >= vocab_size:
+            raise ValueError(
+                f"{prefix} contains token id {max_id} >= vocab_size={vocab_size}."
+            )
+    if torch.unique(token_ids).numel() != token_ids.numel():
+        raise ValueError(f"{prefix} must not contain duplicate token ids.")
+    return token_ids
+
+
+def load_token_map(
+    token_map_path: str,
+    *,
+    vocab_size: Optional[int] = None,
+    min_size: int = 1,
+) -> torch.Tensor:
+    """Load and validate a reduced draft vocabulary map onto CPU as 1-D int64.
+
+    Accepts a `.pt` checkpoint storing a strided 1-D integer ``torch.Tensor`` or
+    a Python ``list``/``tuple`` of unique non-negative ``int`` token IDs,
+    preserving element order.
+    """
     if not os.path.exists(token_map_path):
         repo_id = os.path.dirname(token_map_path)
         file_name = os.path.basename(token_map_path)
@@ -756,8 +842,13 @@ def load_token_map(token_map_path: str) -> List[int]:
             )
 
         token_map_path = os.path.join(cache_dir, file_name)
-    hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    hot_token_id = torch.load(token_map_path, map_location="cpu", weights_only=True)
+    return _normalize_and_validate_token_map(
+        hot_token_id,
+        vocab_size=vocab_size,
+        min_size=min_size,
+        source=token_map_path,
+    )
 
 
 @contextmanager

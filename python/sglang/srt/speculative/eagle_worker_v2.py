@@ -404,7 +404,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
             self.hot_token_id = None
         elif get_spec().speculative_token_map is not None:
-            self.hot_token_id = load_token_map(get_spec().speculative_token_map)
+            target_vocab_size = getattr(
+                self.target_worker.model_config,
+                "token_id_vocab_size",
+                self.target_worker.model_config.vocab_size,
+            )
+            self.hot_token_id = load_token_map(
+                get_spec().speculative_token_map,
+                vocab_size=target_vocab_size,
+                min_size=max(1, self.topk),
+            )
         else:
             self.hot_token_id = None
 
@@ -445,9 +454,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         else:
             if self.hot_token_id is not None and head is not None:
+                max_token_id = int(self.hot_token_id.max())
+                if max_token_id >= head.shape[0]:
+                    raise ValueError(
+                        f"Speculative token map max id {max_token_id} is out of "
+                        f"bounds for target lm_head with {head.shape[0]} rows."
+                    )
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
                 head.data = head.data[self.hot_token_id]
+            elif self.hot_token_id is not None:
+                self.hot_token_id = self.hot_token_id.to(
+                    embed.device if embed is not None else self.device
+                )
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
