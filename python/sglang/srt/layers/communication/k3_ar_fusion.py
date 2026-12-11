@@ -1,6 +1,6 @@
 """K3 MNNVL fused all-reduce dispatch.
 
-Auto-enabled on SM100/SM103 when the TP symmetric workspace has multicast; ``SGLANG_K3_AR_FUSION`` overrides in either direction (0 = off,
+Auto-enabled on SM100/SM103/SM107 when the TP symmetric workspace has multicast; ``SGLANG_K3_AR_FUSION`` overrides in either direction (0 = off,
 1 = attempt anywhere and warn when unavailable).
 
 Glue between the model and the ``nvlink_comm`` all-reduce and the
@@ -104,11 +104,11 @@ def _get_state() -> Optional[_State]:
         if not envs.SGLANG_K3_AR_FUSION.get():
             return None
     else:
-        # Auto-probe: only SM100/SM103, and not under --enable-symm-mem or EP
+        # Auto-probe: only SM100/SM103/SM107, and not under --enable-symm-mem or EP
         # a2a (their allocator contexts misroute the buffers the pull needs).
         from sglang.srt.utils.device import get_device_sm
 
-        if get_device_sm() not in (100, 103):
+        if get_device_sm() not in (100, 103, 107):
             return None
         symm_mem = ctx.get_exec().comm.enable_symm_mem
         a2a_backend = ctx.get_exec().moe.moe_a2a_backend
