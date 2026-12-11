@@ -8,7 +8,14 @@ import torch
 from numpy.testing import assert_array_equal
 
 from sglang.srt.disaggregation import prefill as pf
+from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+)
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.alloc.id_space import UnitIds
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm as SA
@@ -31,17 +38,24 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             self.assertTrue(torch.equal(getattr(d.disagg_cpu, k), getattr(d, k).cpu()))
         ew = "sglang.srt.speculative.eagle_worker_v2"
         self.assertFalse(object.__new__(EAGLEWorkerV2)._async_copy_disagg_draft_to_cpu)
-        for mode, spec, pp_size, pinned, want in (
-            ("prefill", SA.EAGLE, 1, True, 1),
-            ("decode", SA.EAGLE, 1, True, 0),
-            ("prefill", SA.STANDALONE, 1, True, 0),
-            ("prefill", SA.EAGLE, 2, True, 0),
-            ("prefill", SA.EAGLE, 1, False, 0),
+        r1, r2 = object(), object()
+        for mode, spec, pp_size, pinned, pool, is_npu, reqs, chunked, want in (
+            ("prefill", SA.EAGLE, 1, True, None, False, [r1], None, 1),
+            ("decode", SA.EAGLE, 1, True, None, False, [r1], None, 0),
+            ("prefill", SA.STANDALONE, 1, True, None, False, [r1], None, 0),
+            ("prefill", SA.EAGLE, 2, True, None, False, [r1], None, 0),
+            ("prefill", SA.EAGLE, 1, False, None, False, [r1], None, 0),
+            ("prefill", SA.EAGLE, 1, True, "INTRA_NODE_NVLINK", False, [r1], None, 0),
+            ("prefill", SA.EAGLE, 1, True, None, True, [r1], None, 0),
+            ("prefill", SA.EAGLE, 1, True, None, False, [r1], r1, 0),
+            ("prefill", SA.EAGLE, 1, True, None, False, [r1, r2], r2, 1),
         ):
             w, stub = Mock(speculative_algorithm=spec, device=_DEV), Mock()
             w._draft_worker = w.draft_worker
             w.draft_worker._draft_extend_for_prefill.return_value = stub
             with (
+                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override(pool),
+                patch(f"{ew}._is_npu", is_npu),
                 patch(f"{ew}.get_disagg", return_value=NS(disaggregation_mode=mode)),
                 patch(f"{ew}.get_parallel", return_value=NS(pp_size=pp_size)),
                 patch(f"{ew}.is_pin_memory_available", return_value=pinned),
@@ -51,8 +65,166 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 w._async_copy_disagg_draft_to_cpu = (
                     EAGLEWorkerV2._should_async_copy_disagg_draft_to_cpu(w)
                 )
-                EAGLEWorkerV2._forward_prefill_batch(w, NS(seq_lens=None))
+                EAGLEWorkerV2._forward_prefill_batch(
+                    w, NS(seq_lens=None, reqs=reqs, chunked_req=chunked)
+                )
             self.assertEqual(stub.copy_disagg_to_cpu.call_count, want)
+
+    def test_process_batch_result_skips_chunked_only_and_keeps_device_metadata(self):
+        def _make_scheduler(metadata_device: str):
+            sched = pf.SchedulerDisaggregationPrefillMixin()
+            sched.spec_algorithm = SA.EAGLE
+            sched.chunked_req = None
+            sched.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+            sched.batch_result_processor = NS(
+                snapshot_auxiliary_output_starts=Mock(return_value=[]),
+                move_logprobs_to_cpu=Mock(),
+                consume_auxiliary_output=Mock(),
+                _maybe_collect_customized_info=Mock(),
+            )
+            sched.checkpoint_disagg_prefill = Mock()
+            sched.send_kv = Mock()
+            sched.output_streamer = Mock()
+            sched.metrics_reporter = NS(report_prefill_stats=Mock())
+            sched.maybe_send_health_check_signal = Mock()
+            sched.disagg_metadata_buffers = NS(
+                output_topk_p=torch.empty((1, 4), device=metadata_device)
+            )
+            return sched
+
+        def _make_req():
+            return NS(
+                rid="r0",
+                discard_output_reason=None,
+                finished_reason=None,
+                finished=lambda: False,
+                to_finish=None,
+                pending_bootstrap=True,
+                return_sampling_mask=False,
+                return_logprob=False,
+                grammar=None,
+                output_ids=[],
+                inflight_steps=2,
+                disagg_kv_sender=Mock(),
+                time_stats=NS(
+                    set_prefill_finished_time=Mock(),
+                    set_prefill_transfer_queue_entry_time=Mock(),
+                    set_last_chunked_prefill_finish_time=Mock(),
+                ),
+            )
+
+        # 1. Chunked-only batch: skips fallback .to("cpu") completely.
+        sched = _make_scheduler("cpu")
+        chunked_req = _make_req()
+        sched.chunked_req = chunked_req
+        no_d2h = Mock()
+        no_d2h.to.side_effect = AssertionError("unexpected D2H on chunked-only batch")
+        draft = NS(
+            hidden_states=no_d2h,
+            topk_p=no_d2h,
+            topk_index=no_d2h,
+            dsa_topk_indices=no_d2h,
+            disagg_cpu=None,
+        )
+        batch = NS(
+            reqs=[chunked_req],
+            chunked_req=chunked_req,
+            spec_info=draft,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            is_prefill_only=False,
+        )
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([11]), next_draft_input=draft
+        )
+        with (
+            get_context().override_server_args(),
+            patch(f"{pf.__name__}.move"),
+        ):
+            sched.process_batch_result_disagg_prefill(batch, result)
+        no_d2h.to.assert_not_called()
+
+        # 2. Device-resident metadata buffers (e.g. INTRA_NODE_NVLINK): keep device rows.
+        dev = "cuda" if torch.cuda.is_available() else "meta"
+        sched = _make_scheduler(dev)
+        req = _make_req()
+        dev_draft = EagleDraftInput(
+            hidden_states=torch.empty((1, 4), device=dev),
+            topk_p=torch.empty((1, 2), device=dev),
+            topk_index=torch.empty((1, 2), dtype=torch.int64, device=dev),
+            dsa_topk_indices=torch.empty((1, 3), dtype=torch.int32, device=dev),
+        )
+        dev_draft.disagg_cpu = EagleDraftInput(
+            hidden_states=torch.zeros((1, 4)),
+            topk_p=torch.zeros((1, 2)),
+            topk_index=torch.zeros((1, 2), dtype=torch.int64),
+            dsa_topk_indices=torch.zeros((1, 3), dtype=torch.int32),
+        )
+        batch = NS(
+            reqs=[req],
+            chunked_req=None,
+            spec_info=dev_draft,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            is_prefill_only=False,
+        )
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([11]), next_draft_input=dev_draft
+        )
+        with (
+            get_context().override_server_args(),
+            patch(f"{pf.__name__}.move"),
+        ):
+            sched.process_batch_result_disagg_prefill(batch, result)
+        for attr in (
+            "output_topk_p",
+            "output_topk_index",
+            "hidden_states_tensor",
+            "output_dsa_topk_indices",
+        ):
+            self.assertEqual(getattr(req, attr).device.type, dev)
+
+        # 3. Host metadata buffers: prefer disagg_cpu mirror on CPU.
+        sched = _make_scheduler("cpu")
+        req = _make_req()
+        cpu_draft = EagleDraftInput(
+            hidden_states=torch.zeros((1, 4)),
+            topk_p=torch.zeros((1, 2)),
+            topk_index=torch.zeros((1, 2), dtype=torch.int64),
+            dsa_topk_indices=torch.zeros((1, 3), dtype=torch.int32),
+        )
+        cpu_draft.disagg_cpu = EagleDraftInput(
+            hidden_states=torch.ones((1, 4)),
+            topk_p=torch.full((1, 2), 0.5),
+            topk_index=torch.full((1, 2), 7, dtype=torch.int64),
+            dsa_topk_indices=torch.full((1, 3), 9, dtype=torch.int32),
+        )
+        batch = NS(
+            reqs=[req],
+            chunked_req=None,
+            spec_info=cpu_draft,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            is_prefill_only=False,
+        )
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([11]), next_draft_input=cpu_draft
+        )
+        with (
+            get_context().override_server_args(),
+            patch(f"{pf.__name__}.move"),
+        ):
+            sched.process_batch_result_disagg_prefill(batch, result)
+        self.assertTrue(torch.equal(req.hidden_states_tensor, torch.ones(4)))
+        self.assertTrue(torch.equal(req.output_topk_p, torch.full((2,), 0.5)))
+        self.assertTrue(
+            torch.equal(req.output_topk_index, torch.full((2,), 7, dtype=torch.int64))
+        )
+        self.assertTrue(
+            torch.equal(
+                req.output_dsa_topk_indices, torch.full((3,), 9, dtype=torch.int32)
+            )
+        )
 
     def test_send_kv_dsa_and_mamba(self):
         st = pf.StateType

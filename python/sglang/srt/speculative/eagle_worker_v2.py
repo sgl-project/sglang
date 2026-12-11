@@ -1662,6 +1662,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and self.speculative_algorithm.is_eagle()
             and get_parallel().pp_size == 1
             and is_pin_memory_available(self.device)
+            and not _is_npu
+            and envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() != "INTRA_NODE_NVLINK"
         )
 
     @property
@@ -1924,7 +1926,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
-            if self._async_copy_disagg_draft_to_cpu:
+            if self._async_copy_disagg_draft_to_cpu and any(
+                req is not batch.chunked_req for req in batch.reqs
+            ):
                 batch_output.next_draft_input.copy_disagg_to_cpu()
             return batch_output
 
