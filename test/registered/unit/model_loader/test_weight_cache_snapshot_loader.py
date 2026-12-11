@@ -26,7 +26,7 @@ from sglang.srt.weight_cache import (
     validator,
 )
 from sglang.srt.weight_cache.config import build_load_spec
-from sglang.srt.weight_cache.coordinator import Ballot, decode_ballots
+from sglang.srt.weight_cache.coordinator import RankMessage, decode_payloads
 from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
 from sglang.srt.weight_cache.schema import (
     SNAPSHOT_REVISION,
@@ -34,11 +34,11 @@ from sglang.srt.weight_cache.schema import (
     StorageMeta,
 )
 from sglang.srt.weight_cache.snapshot_loader import (
-    LoadResultBallot,
-    LookupBallot,
+    LoadResult,
+    LookupResult,
     PreLoadAgree,
-    PublishPrepareBallot,
-    VersionBallot,
+    PublishPlan,
+    SelectedVersion,
 )
 from sglang.srt.weight_cache.transport import WeightTransport
 from sglang.srt.weight_cache.utils import resolve_load_group, shares_weights
@@ -240,23 +240,23 @@ def _manifest(*, tp_rank=0, version="v1", storages=None, spec_digest=None):
     )
 
 
-def _vote_failing_at(failing_call=None, peer_payload=None, *, peer_payload_at=None):
-    """Two ranks; raises on an error ballot, or for a peer at ``failing_call``.
-    The peer votes ``peer_payload`` at vote ``peer_payload_at`` (every vote if None)."""
+def _sync_failing_at(failing_call=None, peer_payload=None, *, peer_payload_at=None):
+    """Two ranks; raises on an error message, or for a peer at ``failing_call``.
+    The peer sends ``peer_payload`` at sync ``peer_payload_at`` (every sync if None)."""
     calls = []
 
-    def vote(*, group, ballot):
-        calls.append(ballot)
-        if ballot.error is not None:
-            raise RuntimeError(ballot.error)
+    def sync_ranks(*, group, message):
+        calls.append(message)
+        if message.error is not None:
+            raise RuntimeError(message.error)
         if len(calls) == failing_call:
-            raise RuntimeError(f"rank 1 failed at vote {failing_call}")
+            raise RuntimeError(f"rank 1 failed at sync {failing_call}")
         if peer_payload is None or peer_payload_at not in (None, len(calls)):
-            return [ballot, ballot]
-        return [ballot, Ballot(payload=peer_payload)]
+            return [message, message]
+        return [message, RankMessage(payload=peer_payload)]
 
-    vote.calls = calls
-    return vote
+    sync_ranks.calls = calls
+    return sync_ranks
 
 
 def _imported_names(module) -> set:
@@ -301,7 +301,7 @@ class TestSnapshotLoader(CustomTestCase):
                 b"tables",
             ),
             "attest": lambda *, model, storages, constructed, spec: b"attestation",
-            "vote": _vote_failing_at(),
+            "sync_ranks": _sync_failing_at(),
             **fakes,
         }
         with (
@@ -322,7 +322,7 @@ class TestSnapshotLoader(CustomTestCase):
                 get_model_loader=mock.Mock(
                     side_effect=lambda cfg, _: loader_mod.DefaultModelLoader(cfg)
                 ),
-                vote=parts["vote"],
+                sync_ranks=parts["sync_ranks"],
             ),
             mock.patch.object(
                 loader_mod.DefaultModelLoader, "load_weights", _load_tiny_weights
@@ -334,10 +334,10 @@ class TestSnapshotLoader(CustomTestCase):
         if model_config is None:
             model_config = _model_config()
         source.publish_transport = transport
-        # Owner failure cases count publish votes independently of load_model.
+        # Owner failure cases count publish syncs independently of load_model.
         with (
             _topology(tp_rank=group.rank_in_group),
-            mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+            mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
         ):
             model = source.load_model(model_config=model_config, device_config=_CPU)
         manifest = source.publish_snapshot()
@@ -452,7 +452,7 @@ class TestSnapshotLoader(CustomTestCase):
         owner._announce = mock.Mock(side_effect=AssertionError("must not announce"))
         with (
             _topology(),
-            mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+            mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
             mock.patch.object(
                 load_diff,
                 "install",
@@ -482,18 +482,18 @@ class TestSnapshotLoader(CustomTestCase):
             owner.publish_snapshot()
 
     def test_every_rank_mints_the_version_from_all_attestations(self):
-        def ballot(attestation_hash, nonce=b""):
-            payload = PublishPrepareBallot(
+        def message(attestation_hash, nonce=b""):
+            payload = PublishPlan(
                 shares_memory=True,
                 attestation_sha256=bytes([attestation_hash]) * 32,
                 nonce=nonce,
             )
-            return Ballot(payload=msgspec.msgpack.encode(payload))
+            return RankMessage(payload=msgspec.msgpack.encode(payload))
 
-        gathered = [ballot(0, bytes(16)), ballot(1)]
-        changed = [ballot(0, bytes(16)), ballot(2)]
+        gathered = [message(0, bytes(16)), message(1)]
+        changed = [message(0, bytes(16)), message(2)]
         versions = []
-        for rank, attestation, ballots in (
+        for rank, attestation, messages in (
             (0, b"a0", gathered),
             (1, b"a1", gathered),
             (0, b"a0", changed),
@@ -502,7 +502,7 @@ class TestSnapshotLoader(CustomTestCase):
             source = _Source(_load_config(group=group), owner=True)
             with self._owner_parts(
                 attest=lambda **kwargs: attestation,
-                vote=lambda *, group, ballot: ballots,
+                sync_ranks=lambda *, group, message: messages,
             ):
                 _, manifest = self._publish(source, _MemoryTransport(), group=group)
             self.assertEqual(manifest.spec_digest, _spec_digest(rank))
@@ -526,9 +526,9 @@ class TestSnapshotLoader(CustomTestCase):
             return {"buf": torch.zeros(4, dtype=torch.uint8)}, b"tables"
 
         peer = msgspec.msgpack.encode(
-            PublishPrepareBallot(shares_memory=True, attestation_sha256=bytes(32))
+            PublishPlan(shares_memory=True, attestation_sha256=bytes(32))
         )
-        with self._owner_parts(export=private, vote=_vote_failing_at(None, peer)):
+        with self._owner_parts(export=private, sync_ranks=_sync_failing_at(None, peer)):
             self._publish(source, _MemoryTransport())
         self.assertEqual(seen, [True])
         self.assertTrue(shares_weights(source))
@@ -566,7 +566,7 @@ class TestSnapshotLoader(CustomTestCase):
                     reader.load_model(model_config=_model_config(), device_config=_CPU)
                 self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.SNAPSHOT)
 
-    def test_a_one_rank_load_finds_its_marker_however_it_votes(self):
+    def test_a_one_rank_load_finds_its_marker_however_it_syncs(self):
         world_of_one = SimpleNamespace(rank_in_group=0, world_size=1)
         for owner_group, reader_group in ((world_of_one, None), (None, world_of_one)):
             with self.subTest(owner=owner_group, reader=reader_group):
@@ -612,42 +612,47 @@ class TestSnapshotLoader(CustomTestCase):
                 False,
             ),
             "peer fails to prepare": (
-                dict(vote=_vote_failing_at(1)),
-                "vote 1",
+                dict(sync_ranks=_sync_failing_at(1)),
+                "sync 1",
                 1,
                 True,
             ),
-            "peer fails to stage": (dict(vote=_vote_failing_at(2)), "vote 2", 2, True),
-            "commit fails": (dict(vote=_vote_failing_at(3)), "vote 3", 3, True),
+            "peer fails to stage": (
+                dict(sync_ranks=_sync_failing_at(2)),
+                "sync 2",
+                2,
+                True,
+            ),
+            "commit fails": (dict(sync_ranks=_sync_failing_at(3)), "sync 3", 3, True),
         }
-        for name, (fakes, message, votes, transport_created) in cases.items():
+        for name, (fakes, message, syncs, transport_created) in cases.items():
             with self.subTest(name):
                 source, transport = (
                     _Source(_load_config(), owner=True),
                     _MemoryTransport(),
                 )
-                fakes.setdefault("vote", _vote_failing_at())
+                fakes.setdefault("sync_ranks", _sync_failing_at())
                 with self._owner_parts(**fakes):
                     with self.assertRaisesRegex(RuntimeError, message):
                         self._publish(source, transport)
-                # Every rank votes, even one that failed, so no peer waits it out.
-                self.assertEqual(len(fakes["vote"].calls), votes)
+                # Every rank syncs, even one that failed, so no peer waits it out.
+                self.assertEqual(len(fakes["sync_ranks"].calls), syncs)
                 self.assertEqual(transport.closed, transport_created)
                 self.assertFalse(source.commits)
                 self.assertFalse(source.staged)
 
-    def test_owner_exposes_the_snapshot_only_after_the_stage_vote(self):
+    def test_owner_exposes_the_snapshot_only_after_the_stage_sync(self):
         source = _Source(_load_config(), owner=True)
         transport = _MemoryTransport()
         public = []
         staged = []
 
-        def vote(*, group, ballot):
+        def sync_ranks(*, group, message):
             public.append(bool(source.commits))
             staged.append(bool(source.staged))
-            return [ballot]
+            return [message]
 
-        with self._owner_parts(vote=vote):
+        with self._owner_parts(sync_ranks=sync_ranks):
             _, manifest = self._publish(source, transport)
         self.assertEqual(staged, [False, True, True])
         self.assertEqual(public, [False, False, True])
@@ -658,9 +663,9 @@ class TestSnapshotLoader(CustomTestCase):
             _load_config(fallback_load_format=LoadFormat.PRESHARDED), owner=True
         )
         model_config = _model_config()
-        vote = _vote_failing_at()
+        sync = _sync_failing_at()
         with (
-            self._owner_parts(vote=vote),
+            self._owner_parts(sync_ranks=sync),
             _topology(),
             mock.patch.object(
                 snapshot_loader, "get_model_loader", loader_mod.get_model_loader
@@ -673,17 +678,17 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertTrue(model.post_processed)
             with self.assertRaisesRegex(RuntimeError, "PreshardedModelLoader"):
                 source.publish_snapshot()
-        self.assertIsNotNone(vote.calls[-1].error)
+        self.assertIsNotNone(sync.calls[-1].error)
         self.assertFalse(source.staged)
         self.assertFalse(source.commits)
 
     def test_owner_does_not_publish_a_modelopt_load(self):
         source = _Source(_load_config(), owner=True)
         model_config = _model_config(modelopt_quant="fp8")
-        vote = _vote_failing_at()
+        sync = _sync_failing_at()
         modelopt_model = _TinyModel(model_config.hf_config)
         with (
-            self._owner_parts(vote=vote),
+            self._owner_parts(sync_ranks=sync),
             _topology(),
             mock.patch.object(
                 loader_mod.DefaultModelLoader,
@@ -701,7 +706,7 @@ class TestSnapshotLoader(CustomTestCase):
             load_modelopt.assert_called_once_with(model_config)
             with self.assertRaisesRegex(RuntimeError, "ModelOpt"):
                 source.publish_snapshot()
-        self.assertIsNotNone(vote.calls[-1].error)
+        self.assertIsNotNone(sync.calls[-1].error)
         self.assertFalse(source.staged)
         self.assertFalse(source.commits)
 
@@ -751,7 +756,7 @@ class TestSnapshotLoader(CustomTestCase):
         fetch_error=None,
         install_error=None,
         validate_error=None,
-        failing_vote=None,
+        failing_sync=None,
         zero_copy=False,
         peer_maps=False,
         attestation_error=None,
@@ -776,12 +781,10 @@ class TestSnapshotLoader(CustomTestCase):
             for name, meta in manifest.storages.items()
         }
         self.source = _Source(_load_config(), found=(manifest, self.transport))
-        self.vote = _vote_failing_at(
-            failing_vote,
-            msgspec.msgpack.encode(LoadResultBallot(maps_shared=True))
-            if peer_maps
-            else None,
-            peer_payload_at=4,  # the load result vote
+        self.sync = _sync_failing_at(
+            failing_sync,
+            msgspec.msgpack.encode(LoadResult(maps_shared=True)) if peer_maps else None,
+            peer_payload_at=4,  # the load result sync
         )
         model_config = _model_config()
 
@@ -790,7 +793,7 @@ class TestSnapshotLoader(CustomTestCase):
             if dry_run:
                 # Every rank agreed on the version and the lookup before any
                 # builds a skeleton, whose constructor may run collectives.
-                self.assertEqual(len(self.vote.calls), 2)
+                self.assertEqual(len(self.sync.calls), 2)
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(storages["proj"].is_meta)
                 self.assertEqual(
@@ -800,7 +803,7 @@ class TestSnapshotLoader(CustomTestCase):
                 if check_install_error is not None:
                     raise check_install_error
                 return skeleton
-            self.assertEqual(len(self.vote.calls), 3)  # version, lookup, skeleton
+            self.assertEqual(len(self.sync.calls), 3)  # version, lookup, skeleton
             self.assertFalse(storages["proj"].is_meta)
             skeleton.proj.weight = nn.Parameter(
                 storages["proj"].view(torch.float32).reshape(2, 2)
@@ -822,7 +825,7 @@ class TestSnapshotLoader(CustomTestCase):
 
         with (
             _topology(),
-            mock.patch.object(snapshot_loader, "vote", self.vote),
+            mock.patch.object(snapshot_loader, "sync_ranks", self.sync),
             mock.patch.multiple(
                 validator,
                 record_construction=lambda m: ("check", m.proj.weight.is_meta),
@@ -840,7 +843,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertIs(model, self.prepared_skeleton)
         self.assertFalse(model.post_processed)
         self.assertFalse(model.proj.quant_method.processed)
-        self.assertEqual(len(self.vote.calls), 4)  # version, lookup, skeleton, load
+        self.assertEqual(len(self.sync.calls), 4)  # version, lookup, skeleton, load
         self.source.close()
         self.assertFalse(self.transport.closed)
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
@@ -914,8 +917,8 @@ class TestSnapshotLoader(CustomTestCase):
         orig_discard = rb_source._discard
         rb_source._discard = lambda **kw: (order.append("discard"), orig_discard(**kw))
         with (
-            self._owner_parts(vote=_vote_failing_at(3)),
-            self.assertRaisesRegex(RuntimeError, "vote 3"),
+            self._owner_parts(sync_ranks=_sync_failing_at(3)),
+            self.assertRaisesRegex(RuntimeError, "sync 3"),
         ):
             self._publish(rb_source, rb_transport)
         self.assertEqual(order, ["discard", "drain", "close"])
@@ -934,8 +937,8 @@ class TestSnapshotLoader(CustomTestCase):
         )
         retained_before = len(snapshot_loader._RETAINED_PUBLISHED_TRANSPORTS)
         with (
-            self._owner_parts(vote=_vote_failing_at(3)),
-            self.assertRaisesRegex(RuntimeError, "vote 3"),
+            self._owner_parts(sync_ranks=_sync_failing_at(3)),
+            self.assertRaisesRegex(RuntimeError, "sync 3"),
         ):
             self._publish(stuck_source, stuck_transport)
         self.assertEqual(stuck_order, ["discard", "drain"])
@@ -955,8 +958,8 @@ class TestSnapshotLoader(CustomTestCase):
         err_source._discard = mock.Mock(side_effect=OSError("revoke failed"))
         retained_before = len(snapshot_loader._RETAINED_PUBLISHED_TRANSPORTS)
         with (
-            self._owner_parts(vote=_vote_failing_at(3)),
-            self.assertRaisesRegex(RuntimeError, "vote 3"),
+            self._owner_parts(sync_ranks=_sync_failing_at(3)),
+            self.assertRaisesRegex(RuntimeError, "sync 3"),
         ):
             self._publish(err_source, err_transport)
         err_transport.drain.assert_not_called()
@@ -965,7 +968,7 @@ class TestSnapshotLoader(CustomTestCase):
             len(snapshot_loader._RETAINED_PUBLISHED_TRANSPORTS), retained_before + 1
         )
 
-        # Fail-once copy-only close() retains self._transport so _vote_or_close
+        # Fail-once copy-only close() retains self._transport so _sync
         # retries close() cleanly instead of leaking the session open.
         close_attempts = [0]
 
@@ -983,10 +986,10 @@ class TestSnapshotLoader(CustomTestCase):
             )
             self.transport.published = {"proj": torch.zeros(16, dtype=torch.uint8)}
             self.source = _Source(_load_config(), found=(manifest, self.transport))
-            self.vote = _vote_failing_at()
+            self.sync = _sync_failing_at()
             with (
                 _topology(),
-                mock.patch.object(snapshot_loader, "vote", self.vote),
+                mock.patch.object(snapshot_loader, "sync_ranks", self.sync),
                 mock.patch.multiple(
                     validator,
                     record_construction=lambda m: ("check", m.proj.weight.is_meta),
@@ -1019,15 +1022,15 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(shares_weights(self.source), shared)
         self.assertFalse(shares_weights(None))
 
-    def test_an_unknown_ballot_payload_stops_the_load_and_its_publication(self):
+    def test_an_unknown_payload_stops_the_load_and_its_publication(self):
         source = _Source(_load_config(), owner=True)
         with (
             self._owner_parts(),
             _topology(),
             mock.patch.object(
                 snapshot_loader,
-                "vote",
-                _vote_failing_at(None, b"\xc1", peer_payload_at=2),
+                "sync_ranks",
+                _sync_failing_at(None, b"\xc1", peer_payload_at=2),
             ),
         ):
             with self.assertRaises(msgspec.DecodeError):
@@ -1037,7 +1040,7 @@ class TestSnapshotLoader(CustomTestCase):
                 source.publish_snapshot()
         self.assertFalse(source.commits)
 
-    def test_decode_ballots_enforces_typed_msgspec_structs(self):
+    def test_decode_payloads_enforces_typed_msgspec_structs(self):
         for bad in (
             {"maps_shared": 1},  # int is not bool in strict mode
             {"maps_shared": True, "extra": 0},  # unknown field
@@ -1045,28 +1048,28 @@ class TestSnapshotLoader(CustomTestCase):
             [True],  # wrong container
         ):
             with self.subTest(bad=bad), self.assertRaises(msgspec.ValidationError):
-                decode_ballots(
-                    [Ballot(payload=msgspec.msgpack.encode(bad))], LoadResultBallot
+                decode_payloads(
+                    [RankMessage(payload=msgspec.msgpack.encode(bad))], LoadResult
                 )
-        good = Ballot(
-            payload=msgspec.msgpack.encode(LoadResultBallot(maps_shared=False))
+        good = RankMessage(
+            payload=msgspec.msgpack.encode(LoadResult(maps_shared=False))
         )
         self.assertEqual(
-            decode_ballots([good], LoadResultBallot),
-            [LoadResultBallot(maps_shared=False)],
+            decode_payloads([good], LoadResult),
+            [LoadResult(maps_shared=False)],
         )
 
-    def test_a_publish_ballot_needs_a_full_hash_and_the_leaders_nonce(self):
+    def test_a_publish_plan_needs_a_full_hash_and_the_leaders_nonce(self):
         for name, payload in (
             (
                 "short hash",
-                PublishPrepareBallot(
+                PublishPlan(
                     shares_memory=True, attestation_sha256=b"h", nonce=bytes(16)
                 ),
             ),
             (
                 "no leader nonce",
-                PublishPrepareBallot(
+                PublishPlan(
                     shares_memory=True, attestation_sha256=bytes(32), nonce=b""
                 ),
             ),
@@ -1074,19 +1077,17 @@ class TestSnapshotLoader(CustomTestCase):
             with self.subTest(name):
                 source = _Source(_load_config(), owner=True)
                 peer = msgspec.msgpack.encode(
-                    PublishPrepareBallot(
-                        shares_memory=False, attestation_sha256=bytes(32)
-                    )
+                    PublishPlan(shares_memory=False, attestation_sha256=bytes(32))
                 )
-                vote = _vote_failing_at(None, peer)
+                sync = _sync_failing_at(None, peer)
 
-                def leader_ballots(*, group, ballot, vote=vote, payload=payload):
-                    ballots = vote(group=group, ballot=ballot)
-                    if len(vote.calls) == 1:  # the first publish vote
-                        return [Ballot(payload=msgspec.msgpack.encode(payload))]
-                    return ballots
+                def leader_messages(*, group, message, sync=sync, payload=payload):
+                    messages = sync(group=group, message=message)
+                    if len(sync.calls) == 1:  # the first publish sync
+                        return [RankMessage(payload=msgspec.msgpack.encode(payload))]
+                    return messages
 
-                with self._owner_parts(vote=leader_ballots):
+                with self._owner_parts(sync_ranks=leader_messages):
                     with self.assertRaisesRegex(RuntimeError, "malformed version"):
                         self._publish(source, _MemoryTransport())
                 self.assertFalse(source.commits)
@@ -1104,20 +1105,20 @@ class TestSnapshotLoader(CustomTestCase):
             self._read(attestation_error=ValueError("attestation format 9"))
         build.assert_not_called()  # stopped before the skeleton was built
         self.assertEqual(self.transport.fetches, 0)
-        # Attestation format is rejected BEFORE the lookup vote so no peer rank
+        # Attestation format is rejected BEFORE the lookup sync so no peer rank
         # can enter _build_skeleton() and deadlock in a constructor collective.
-        self.assertEqual(len(self.vote.calls), 2)
-        self.assertIn("attestation format 9", self.vote.calls[1].error)
+        self.assertEqual(len(self.sync.calls), 2)
+        self.assertIn("attestation format 9", self.sync.calls[1].error)
 
-    def test_reader_check_install_failure_votes_before_fetch(self):
-        for failures, error, votes in (
+    def test_reader_check_install_failure_syncs_before_fetch(self):
+        for failures, error, syncs in (
             ({"check_install_error": ValueError("bad manifest")}, "bad manifest", 3),
-            ({"failing_vote": 2}, "vote 2", 2),
+            ({"failing_sync": 2}, "sync 2", 2),
         ):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(**failures)
-                self.assertEqual(len(self.vote.calls), votes)
+                self.assertEqual(len(self.sync.calls), syncs)
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(self.transport.closed)
 
@@ -1136,24 +1137,24 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "allocate accelerator memory"),
         ):
             self._read()
-        self.assertEqual(len(self.vote.calls), 3)  # version, lookup, skeleton
+        self.assertEqual(len(self.sync.calls), 3)  # version, lookup, skeleton
         self.assertEqual(self.transport.fetches, 0)
         self.assertTrue(self.transport.closed)
 
-    def test_reader_load_failure_votes_and_keeps_bound_storage(self):
+    def test_reader_load_failure_syncs_and_keeps_bound_storage(self):
         for failures, error, mapped in (
             ({"fetch_error": RuntimeError("fetch")}, "fetch", False),
             ({"install_error": RuntimeError("install")}, "install", True),
             ({"validate_error": RuntimeError("validate")}, "validate", True),
-            ({"failing_vote": 4}, "vote 4", True),
+            ({"failing_sync": 4}, "sync 4", True),
         ):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(zero_copy=True, **failures)
                 # version, lookup, skeleton, load
-                self.assertEqual(len(self.vote.calls), 4)
-                if failures.get("failing_vote") is None:
-                    self.assertIn(error, self.vote.calls[-1].error)
+                self.assertEqual(len(self.sync.calls), 4)
+                if failures.get("failing_sync") is None:
+                    self.assertIn(error, self.sync.calls[-1].error)
                 self.source.close()
                 self.assertEqual(self.transport.closed, not mapped)
                 if mapped:
@@ -1164,30 +1165,30 @@ class TestSnapshotLoader(CustomTestCase):
     def test_reader_rejects_another_ranks_manifest_before_fetch(self):
         transport = _MemoryTransport()
         source = _Source(_load_config(), found=(_manifest(tp_rank=1), transport))
-        vote = _vote_failing_at()
+        sync = _sync_failing_at()
         with (
             _topology(tp_rank=0),
-            mock.patch.object(snapshot_loader, "vote", vote),
+            mock.patch.object(snapshot_loader, "sync_ranks", sync),
             self.assertRaisesRegex(RuntimeError, "published for LoadSpec"),
         ):
             source.load_model(model_config=_model_config(), device_config=_CPU)
-        self.assertIsNone(vote.calls[0].error)  # the version vote
-        self.assertIn("published for LoadSpec", vote.calls[1].error)
+        self.assertIsNone(sync.calls[0].error)  # the version sync
+        self.assertIn("published for LoadSpec", sync.calls[1].error)
         self.assertEqual(transport.fetches, 0)
         self.assertTrue(transport.closed)
 
-    def test_pre_load_vote_agrees_on_group_spec_role_and_eligibility(self):
-        ballots = []
+    def test_pre_load_sync_agrees_on_group_spec_role_and_eligibility(self):
+        messages = []
 
-        def vote(*, group, ballot):
-            ballots.append(ballot)
-            if ballot.error is not None:
-                raise RuntimeError(ballot.error)
-            return [ballot, ballot]
+        def sync_ranks(*, group, message):
+            messages.append(message)
+            if message.error is not None:
+                raise RuntimeError(message.error)
+            return [message, message]
 
         failing = _Source(_load_config())
         failing._read_marker = mock.Mock(side_effect=OSError("daemon refused"))
-        with self._owner_parts(vote=vote):
+        with self._owner_parts(sync_ranks=sync_ranks):
             for loader, rank, size in (
                 (_Source(_load_config()), 0, 2),
                 (_Source(_load_config()), 1, 2),
@@ -1197,12 +1198,12 @@ class TestSnapshotLoader(CustomTestCase):
                     loader.load_model(model_config=_model_config(), device_config=_CPU)
             with _topology(0, 2), self.assertRaisesRegex(RuntimeError, "refused"):
                 failing.load_model(model_config=_model_config(), device_config=_CPU)
-        # Each miss runs 2 votes (pre-load + result); the failing load stops at vote 1.
-        pre_load_ballots = [ballots[0], ballots[2], ballots[4], ballots[6]]
-        self.assertEqual(pre_load_ballots[0].agree, pre_load_ballots[1].agree)
-        self.assertNotEqual(pre_load_ballots[2].agree, pre_load_ballots[0].agree)
-        self.assertIn("daemon refused", pre_load_ballots[3].error)
-        agreed = msgspec.msgpack.decode(pre_load_ballots[0].agree, type=PreLoadAgree)
+        # Each miss runs 2 syncs (pre-load + result); the failing load stops at sync 1.
+        pre_load_messages = [messages[0], messages[2], messages[4], messages[6]]
+        self.assertEqual(pre_load_messages[0].agree, pre_load_messages[1].agree)
+        self.assertNotEqual(pre_load_messages[2].agree, pre_load_messages[0].agree)
+        self.assertIn("daemon refused", pre_load_messages[3].error)
+        agreed = msgspec.msgpack.decode(pre_load_messages[0].agree, type=PreLoadAgree)
         self.assertEqual(
             agreed,
             PreLoadAgree(
@@ -1214,16 +1215,16 @@ class TestSnapshotLoader(CustomTestCase):
         )
         # The version rides in the typed payload, None on a miss.
         self.assertEqual(
-            decode_ballots(pre_load_ballots[:1], VersionBallot),
-            [VersionBallot(version=None)],
+            decode_payloads(pre_load_messages[:1], SelectedVersion),
+            [SelectedVersion(version=None)],
         )
 
         # Reader vs owner and eligible vs raw-only must disagree on agree.
-        role_ballots = []
+        role_messages = []
         with (
             self._owner_parts(
-                vote=lambda *, group, ballot: (
-                    role_ballots.append(ballot) or [ballot, ballot]
+                sync_ranks=lambda *, group, message: (
+                    role_messages.append(message) or [message, message]
                 )
             ),
             _topology(tp_rank=0),
@@ -1238,9 +1239,15 @@ class TestSnapshotLoader(CustomTestCase):
                 _Source(_load_config(), owner=False).load_model(
                     model_config=_model_config(), device_config=_CPU
                 )
-        # First ballot of each of the 3 loads (2 votes per miss load).
+        # First message of each of the 3 loads (2 syncs per miss load).
         self.assertEqual(
-            len({role_ballots[0].agree, role_ballots[2].agree, role_ballots[4].agree}),
+            len(
+                {
+                    role_messages[0].agree,
+                    role_messages[2].agree,
+                    role_messages[4].agree,
+                }
+            ),
             3,
         )
 
@@ -1250,32 +1257,34 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             _topology(tp_rank=0),
             mock.patch.object(validator, "check_format"),
-            mock.patch.object(snapshot_loader, "vote", vote := _vote_failing_at(2)),
+            mock.patch.object(
+                snapshot_loader, "sync_ranks", sync := _sync_failing_at(2)
+            ),
         ):
             with self.assertRaises(RuntimeError):
                 rejected.load_model(model_config=_model_config(), device_config=_CPU)
-        self.assertIsNone(vote.calls[1].error)  # rejected by a peer, not locally
+        self.assertIsNone(sync.calls[1].error)  # rejected by a peer, not locally
         self.assertTrue(transport.closed)
 
     def _load_as_rank_1(self, source, *, leader_version="v1", peer_lookup=None):
         """load_model on rank 1, the leader (rank 0) having read ``leader_version``."""
         calls = []
 
-        def vote(*, group, ballot):
-            calls.append(ballot)
-            if ballot.error is not None:
-                raise RuntimeError(ballot.error)
+        def sync_ranks(*, group, message):
+            calls.append(message)
+            if message.error is not None:
+                raise RuntimeError(message.error)
             if len(calls) == 1:
-                leader = msgspec.msgpack.encode(VersionBallot(version=leader_version))
-                return [Ballot(agree=ballot.agree, payload=leader), ballot]
+                leader = msgspec.msgpack.encode(SelectedVersion(version=leader_version))
+                return [RankMessage(agree=message.agree, payload=leader), message]
             if len(calls) == 2 and peer_lookup is not None:
-                return [Ballot(agree=ballot.agree, payload=peer_lookup), ballot]
-            return [ballot, ballot]
+                return [RankMessage(agree=message.agree, payload=peer_lookup), message]
+            return [message, message]
 
         group = SimpleNamespace(rank_in_group=1, world_size=2)
         source.load_config = _load_config(group=group)
         with (
-            self._owner_parts(vote=vote),
+            self._owner_parts(sync_ranks=sync_ranks),
             _topology(tp_rank=1),
             mock.patch.object(
                 load_diff,
@@ -1309,8 +1318,8 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(len(calls), 4)  # version, lookup, skeleton, load
         self.assertEqual(calls[1].agree, b"v1")
         self.assertEqual(
-            decode_ballots(calls[1:2], LookupBallot),
-            [LookupBallot(found=True, extra=b"")],
+            decode_payloads(calls[1:2], LookupResult),
+            [LookupResult(found=True, extra=b"")],
         )
 
     def test_a_version_gone_before_every_rank_found_it_loads_raw(self):
@@ -1321,7 +1330,7 @@ class TestSnapshotLoader(CustomTestCase):
             (
                 "a peer misses",
                 None,
-                msgspec.msgpack.encode(LookupBallot(found=False)),
+                msgspec.msgpack.encode(LookupResult(found=False)),
             ),
         ):
             with self.subTest(name):
@@ -1332,7 +1341,7 @@ class TestSnapshotLoader(CustomTestCase):
                 model, calls = self._load_as_rank_1(source, peer_lookup=peer)
                 self.assertIs(source.origin, snapshot_loader.WeightsOrigin.RAW)
                 self.assertTrue(model.post_processed)
-                # version, lookup (falls back), load result — no skeleton vote.
+                # version, lookup (falls back), load result — no skeleton sync.
                 self.assertEqual(len(calls), 3)
                 self.assertEqual(transport.closed, bool(staged))
 
@@ -1343,7 +1352,7 @@ class TestSnapshotLoader(CustomTestCase):
             _load_config(), staged={(tag, "v1"): (_manifest(tp_rank=1), transport)}
         )
         source._lookup_agree_extra = lambda *, spec, manifest: b"vmm_fd"
-        peer = msgspec.msgpack.encode(LookupBallot(found=True, extra=b"torch_ipc"))
+        peer = msgspec.msgpack.encode(LookupResult(found=True, extra=b"torch_ipc"))
         with self.assertRaisesRegex(RuntimeError, "different source details"):
             self._load_as_rank_1(source, peer_lookup=peer)
         self.assertTrue(transport.closed)
@@ -1431,19 +1440,19 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertNotEqual(shuffled, row_major)
         self.assertEqual(row_major, deterministic)
 
-    def test_load_model_votes_on_build_failure_before_lookup(self):
+    def test_load_model_syncs_on_build_failure_before_lookup(self):
         source = _Source(_load_config(), checkpoint_id="")
-        vote = _vote_failing_at()
+        sync = _sync_failing_at()
         with (
             _topology(),
             mock.patch.object(source, "_find") as find,
-            mock.patch.object(snapshot_loader, "vote", vote),
+            mock.patch.object(snapshot_loader, "sync_ranks", sync),
             self.assertRaisesRegex(RuntimeError, "checkpoint"),
         ):
             source.load_model(model_config=_model_config(), device_config=_CPU)
         find.assert_not_called()
-        self.assertEqual(len(vote.calls), 1)
-        self.assertIn("checkpoint", vote.calls[0].error)
+        self.assertEqual(len(sync.calls), 1)
+        self.assertIn("checkpoint", sync.calls[0].error)
 
     def test_only_parameter_storages_are_shared(self):
         def export(*, model, constructed, spec):
@@ -1560,11 +1569,11 @@ class TestSnapshotLoader(CustomTestCase):
             ):
                 require(loader, model_cfg)
 
-    def test_a_settings_error_reaches_the_vote(self):
-        vote = _vote_failing_at()
+    def test_a_settings_error_reaches_the_sync(self):
+        sync = _sync_failing_at()
         with (
             _topology(),
-            mock.patch.object(snapshot_loader, "vote", vote),
+            mock.patch.object(snapshot_loader, "sync_ranks", sync),
             mock.patch.object(
                 snapshot_loader,
                 "snapshot_support",
@@ -1575,7 +1584,7 @@ class TestSnapshotLoader(CustomTestCase):
                 _Source(_load_config()).load_model(
                     model_config=_model_config(), device_config=_CPU
                 )
-        self.assertEqual(len(vote.calls), 1)  # it voted, so no peer waits
+        self.assertEqual(len(sync.calls), 1)  # it synced, so no peer waits
 
     def test_a_refused_load_asks_the_source_before_going_raw(self):
         source = _Source(_load_config())
@@ -1585,7 +1594,7 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             _topology(),
             get_context().override_server_args(elastic_ep_backend="mooncake"),
-            mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+            mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
         ):
             with self.assertRaisesRegex(RuntimeError, "holds this GPU"):
                 source.load_model(model_config=_model_config(), device_config=_CPU)
@@ -1616,9 +1625,15 @@ class TestSnapshotLoader(CustomTestCase):
         source._find = mock.Mock(
             side_effect=[snapshot_loader.Pending(1.0), (manifest, transport)]
         )
-        with mock.patch.object(snapshot_loader.time, "sleep") as sleep:
+        with (
+            mock.patch.object(snapshot_loader.time, "sleep") as sleep,
+            mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
+            mock.patch.object(validator, "check_format"),
+        ):
             self.assertIs(
-                source._find_version(spec=_spec(), device_config=_CPU, version="v1"),
+                source._lookup_manifest(
+                    spec=_spec(), version="v1", device_config=_CPU, group=None
+                ),
                 manifest,
             )
         sleep.assert_called_once_with(1.0)
@@ -1647,9 +1662,12 @@ class TestSnapshotLoader(CustomTestCase):
                 "sleep",
                 side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds),
             ) as sleep,
+            mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
             self.assertRaisesRegex(RuntimeError, "did not publish within 12 s"),
         ):
-            source._find_version(spec=_spec(), device_config=_CPU, version="v1")
+            source._lookup_manifest(
+                spec=_spec(), version="v1", device_config=_CPU, group=None
+            )
         # It uses the time left, and never sleeps past the deadline.
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [5.0, 5.0, 2.0])
 
@@ -1660,15 +1678,15 @@ class TestSnapshotLoader(CustomTestCase):
                 source = _Source(_load_config())
                 source._read_marker = mock.Mock(return_value="v1")
                 setattr(source, failing, mock.Mock(side_effect=oom))
-                vote = _vote_failing_at()
+                sync = _sync_failing_at()
                 with (
                     _topology(),
-                    mock.patch.object(snapshot_loader, "vote", vote),
+                    mock.patch.object(snapshot_loader, "sync_ranks", sync),
                     self.assertRaisesRegex(RuntimeError, "out of memory"),
                 ):
                     source.load_model(model_config=_model_config(), device_config=_CPU)
-                self.assertEqual(len(vote.calls), at + 1)
-                self.assertIn("out of memory", vote.calls[at].error)
+                self.assertEqual(len(sync.calls), at + 1)
+                self.assertIn("out of memory", sync.calls[at].error)
                 self.assertIsNone(source.origin)
 
     def test_load_diff_and_validator_share_only_the_schema(self):

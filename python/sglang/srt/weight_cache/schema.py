@@ -133,7 +133,7 @@ class StorageMeta(msgspec.Struct, frozen=True, kw_only=True):
 class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     """What an owner published for one rank; each part reads only its own fields."""
 
-    # Minted by the owners' publish vote; equal on every rank of one publish. It
+    # Minted by the owners' publish sync; equal on every rank of one publish. It
     # tells two publishes of the same weights apart and names no format.
     version: str
     # LoadSpec.digest() of the rank it was published for; a reader checks it.

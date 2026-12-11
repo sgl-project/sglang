@@ -41,7 +41,7 @@ def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
 
 
 def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
-    """The ranks that vote on one load, from ``LoadConfig.load_group``.
+    """The ranks that synchronize on one load, from ``LoadConfig.load_group``.
 
     SnapshotLoader resolves this inside load_model() and reuses the same group
     for publish_snapshot().
