@@ -1895,19 +1895,32 @@ class CommonKVManager(BaseKVManager):
 
     def _check_prefill_canary_labels(self, info: PrefillServerInfo) -> None:
         """Refuse a prefill whose KV canary labels cannot reach this server's
-        rows: a rank's labels fingerprint its own heads, a stage's its own
-        layers. The prefill stage this rank pairs with must register the same
-        label entries as this server, by state type and wire key; a prefill or
-        stage without a state wire registers none."""
+        rows: a stage's labels cover its own layers, and across attention TP
+        sizes a decode rank takes one prefill rank's labels for rows another
+        rank wrote. The prefill stage this rank pairs with must register the
+        same label entries as this server, by state type and wire key; a
+        prefill or stage without a state wire registers none."""
+        from sglang.srt.kv_canary.pd_labels import labels_alike_on_every_rank
+
         decode_labels = canary_label_entries(state_wire(self.kv_args))
         if not decode_labels:
             return
-        if info.attn_tp_size != self.attn_tp_size or info.pp_size != self.pp_size:
+        if info.pp_size != self.pp_size:
             raise IncompatiblePrefillError(
-                "PD with --kv-canary needs the same attention TP and PP sizes on "
-                f"both servers: prefill attn_tp_size={info.attn_tp_size}, "
-                f"pp_size={info.pp_size}; decode attn_tp_size={self.attn_tp_size}, "
-                f"pp_size={self.pp_size}."
+                "PD with --kv-canary needs the same PP size on both servers: "
+                f"prefill pp_size={info.pp_size}, decode pp_size={self.pp_size}."
+            )
+        replicated_rows = self.is_mla_backend or self.is_hybrid_mla_backend
+        if info.attn_tp_size != self.attn_tp_size and not all(
+            labels_alike_on_every_rank(key, replicated_rows=replicated_rows)
+            for _, key in decode_labels
+        ):
+            raise IncompatiblePrefillError(
+                "PD with --kv-canary across attention TP sizes (prefill "
+                f"attn_tp_size={info.attn_tp_size}, decode attn_tp_size="
+                f"{self.attn_tp_size}) needs labels every rank writes alike, and "
+                "an MHA rank fingerprints only its own heads: run both servers "
+                "with --kv-canary-real-data none."
             )
         prefill_labels = canary_label_entries(
             _paired_stage_wire(info, pp_rank=self.pp_rank)

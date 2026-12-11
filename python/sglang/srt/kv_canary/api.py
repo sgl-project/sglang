@@ -14,7 +14,11 @@ from sglang.srt.kv_canary.gate import (
     refuse_unsupported_at_install,
     role_switch_refusal,
 )
-from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
+from sglang.srt.kv_canary.pd_labels import (
+    label_state_entries,
+    label_wire_key,
+    with_draft_labels,
+)
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
@@ -121,15 +125,21 @@ def install_canary(
     )
     bands = storage.bands()
     allocator = model_runner.token_to_kv_pool_allocator
-    # A draft's labels never travel: the gate refuses speculative decoding under PD.
-    if storage.carriage().pd and not model_runner.is_draft_worker:
-        kv_storage_of(model_runner.req_to_token_pool, allocator).bind_label_entries(
-            label_state_entries(
-                bands,
-                page_size=model_runner.page_size,
-                wire_key=label_wire_key(config),
-            )
+    if storage.carriage().pd:
+        entries = label_state_entries(
+            bands, page_size=model_runner.page_size, wire_key=label_wire_key(config)
         )
+        pd_storage = kv_storage_of(model_runner.req_to_token_pool, allocator)
+        if not model_runner.is_draft_worker:
+            pd_storage.bind_label_entries(entries)
+        elif get_disagg().disaggregation_mode != "null":
+            # Under PD a draft's labels join its target's entries: it shares the
+            # target's request table and allocator, and the target installs
+            # first. Elsewhere they never travel, so a draft window band (a
+            # MiMo-V2 MTP step's) is not refused.
+            pd_storage.bind_label_entries(
+                with_draft_labels(pd_storage.label_entries(), entries)
+            )
     swa_allocator = allocator if allocator.has_window_pool else None
     launch_capacities = CanaryLaunchCapacities.from_args(
         req_to_token_pool_size=model_runner.req_to_token_pool.size,

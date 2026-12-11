@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Tuple
 
+import msgspec
+
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.kv_canary.config import CanaryConfig
@@ -40,6 +42,15 @@ def label_wire_key(config: CanaryConfig) -> str:
     return f"{_LABEL_FORMAT}.{mode}.{halves}"
 
 
+def labels_alike_on_every_rank(wire_key: str, *, replicated_rows: bool) -> bool:
+    """Whether every attention-TP rank writes the same label rows under
+    ``wire_key``. The identity fields are the same on every rank; a fingerprint
+    covers the rank's own rows, which only replicated rows (MLA latent rows)
+    share."""
+    mode = wire_key.removeprefix(f"{_LABEL_FORMAT}.").split(".")[0]
+    return replicated_rows or mode == RealKvHashMode.NONE.name.lower()
+
+
 def label_state_entries(
     groups: Tuple[CanaryBand, ...], *, page_size: int, wire_key: str
 ) -> Tuple[LabelStateEntry, ...]:
@@ -51,6 +62,40 @@ def label_state_entries(
             wire_key=wire_key,
         )
         for group in groups
+    )
+
+
+def with_draft_labels(
+    target: Tuple[LabelStateEntry, ...], draft: Tuple[LabelStateEntry, ...]
+) -> Tuple[LabelStateEntry, ...]:
+    """``target``'s entries with a draft's label rows after the target's in the
+    same component, as a draft's KV rides after the target's KV: the draft's
+    rows are indexed by the target's token ids."""
+    draft_regions = {entry.state_type: entry.region for entry in draft}
+    if set(draft_regions) - {StateType.KV_CANARY}:
+        raise ValueError(
+            "kv-canary: a draft's window labels do not travel over PD; run the "
+            "draft on a full-attention pool, or without --kv-canary"
+        )
+    return tuple(
+        (
+            msgspec.structs.replace(
+                entry,
+                region=_concat_regions(entry.region, draft_regions[entry.state_type]),
+            )
+            if entry.state_type in draft_regions
+            else entry
+        )
+        for entry in target
+    )
+
+
+def _concat_regions(first: Region, second: Region) -> Region:
+    return msgspec.structs.replace(
+        first,
+        ptrs=first.ptrs + second.ptrs,
+        lens=first.lens + second.lens,
+        item_lens=first.item_lens + second.item_lens,
     )
 
 

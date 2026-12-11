@@ -149,10 +149,13 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+        # Across attention TP sizes the decode pairs only labels every rank
+        # writes alike (`_check_prefill_canary_labels`).
+        *KV_CANARY_STATE_TYPES,
     }
 )
 # One region per entry even on an MHA backend, never split into K and V halves.
-_FLAT_STATE_TYPES = _REPLICATED_STATE_TYPES | KV_CANARY_STATE_TYPES
+_FLAT_STATE_TYPES = _REPLICATED_STATE_TYPES
 
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",

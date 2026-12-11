@@ -571,17 +571,23 @@ class TestStateEntryAgreement(CustomTestCase):
     def test_canary_labels_need_a_prefill_that_registers_them(self):
         """A dense prefill without labels registers no state entries and sends
         no state wire, which the entry check accepts; a decode checking labels
-        refuses it, and a prefill on another attention TP or PP size, whose
-        labels fingerprint other heads and layers."""
+        refuses it, and a prefill on another PP size, whose labels cover other
+        layers. Across attention TP sizes a decode rank takes one prefill rank's
+        labels, so only labels every rank writes alike pair: identity only, or
+        a fingerprint of MLA latent rows, which every rank holds whole."""
+        partial = "kv_canary.v2.partial.k"
+        identity = "kv_canary.v2.none"
 
-        def decode(state_types):
+        def decode(state_types, *, key=partial, mla=False):
             return SimpleNamespace(
                 attn_tp_size=1,
                 pp_size=1,
                 pp_rank=0,
+                is_mla_backend=mla,
+                is_hybrid_mla_backend=False,
                 kv_args=SimpleNamespace(
                     state_types=state_types,
-                    state_wire_keys=["fmt"] * len(state_types),
+                    state_wire_keys=[key] * len(state_types),
                     state_window_tails=[None] * len(state_types),
                 ),
             )
@@ -595,17 +601,22 @@ class TestStateEntryAgreement(CustomTestCase):
             kv_cache_dtype="auto",
             follow_bootstrap_room=True,
         )
-        with_labels = dataclasses.replace(stateless, state_wire=[["kv_canary", "fmt"]])
+        with_labels = dataclasses.replace(
+            stateless, state_wire=[["kv_canary", partial]]
+        )
+        other_tp = dataclasses.replace(with_labels, attn_tp_size=2)
         check = CommonKVManager._check_prefill_canary_labels
         with _refused(self, "registers no canary labels"):
             check(decode(["kv_canary"]), stateless)
-        for field in ("attn_tp_size", "pp_size"):
-            with self.subTest(field=field):
-                with _refused(self, "same attention TP and PP"):
-                    check(
-                        decode(["kv_canary"]),
-                        dataclasses.replace(with_labels, **{field: 2}),
-                    )
+        with _refused(self, "same PP size"):
+            check(decode(["kv_canary"]), dataclasses.replace(with_labels, pp_size=2))
+        with _refused(self, "--kv-canary-real-data none"):
+            check(decode(["kv_canary"]), other_tp)
+        check(
+            decode(["kv_canary"], key=identity),
+            dataclasses.replace(other_tp, state_wire=[["kv_canary", identity]]),
+        )
+        check(decode(["kv_canary"], mla=True), other_tp)
         check(decode(["kv_canary"]), with_labels)
         check(decode([]), stateless)
 
@@ -618,6 +629,8 @@ class TestStateEntryAgreement(CustomTestCase):
             attn_tp_size=1,
             pp_size=2,
             pp_rank=1,
+            is_mla_backend=False,
+            is_hybrid_mla_backend=False,
             kv_args=SimpleNamespace(
                 state_types=["swa", "kv_canary"],
                 state_wire_keys=[None, "fmt.partial"],
