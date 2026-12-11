@@ -901,6 +901,29 @@ mod tests {
         }
     }
 
+    /// `tool_strict_level` reaches the processor's settings; an engine that
+    /// predates it leaves the level unknown, which keeps forced tool calls on
+    /// the engine.
+    #[tokio::test]
+    async fn fetch_reads_tool_strict_level() {
+        for (level, want) in [
+            (json!(2), Some(2)),
+            (json!(0), Some(0)),
+            (Value::Null, None),
+        ] {
+            let mut body = json!({"incremental_streaming_output": false});
+            if !level.is_null() {
+                body["tool_strict_level"] = level;
+            }
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(
+                info.openai.expect("openai settings").tool_strict_level,
+                want
+            );
+        }
+    }
+
     /// An engine that predates the field keeps every request on prefill and decode.
     #[tokio::test]
     async fn fetch_reads_prefill_answers_alone() {

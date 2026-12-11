@@ -35,7 +35,7 @@ use self::models::{
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
     deepseek_v4_continued_message, deepseek_v4_parse_start, deepseek_v4_special_tokens,
-    deepseek_v4_task, pydantic_bool,
+    deepseek_v4_task,
 };
 pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};

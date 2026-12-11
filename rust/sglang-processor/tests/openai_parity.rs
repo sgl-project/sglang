@@ -102,7 +102,10 @@ fn fixtures_match_sglang() {
         let model = fixture["model"].as_str().unwrap();
         let checkpoint = resolve_model_file(model, fixture["revision"].as_str(), "tokenizer.json")
             .map(|path| Checkpoint::load(&path));
-        let settings: OpenAiSettings = serde_json::from_value(fixture["settings"].clone()).unwrap();
+        let mut settings: OpenAiSettings =
+            serde_json::from_value(fixture["settings"].clone()).unwrap();
+        // The generator runs SGLang at the default `SGLANG_TOOL_STRICT_LEVEL`.
+        settings.tool_strict_level.get_or_insert(0);
         let mut chat_model: ChatModel =
             serde_json::from_value(fixture["chat_model"].clone()).unwrap();
         if let Some(checkpoint) = &checkpoint {
@@ -206,7 +209,7 @@ fn check_case(
             let reply = match case["request"]["stream"] == true || status != 200 {
                 true => generate_result(engine["body"].clone())
                     .err()
-                    .map(Responder::rejected),
+                    .map(|error| responder.rejected(error)),
                 false => {
                     let output = match engine["body"].clone() {
                         Value::Array(items) => items,
@@ -316,15 +319,17 @@ fn event_json(event: &str) -> Value {
     serde_json::from_str(data).unwrap_or_else(|_| json!(data))
 }
 
-/// `created` is the wall clock at response time, and tool call ids are random.
+/// `created` is the wall clock at response time, as are the leading 8 hex
+/// digits of a Kimi-K3 response id; tool call ids are random.
 fn without_created(value: Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| match k.as_str() {
-                    "created" => (k, json!(0)),
-                    "id" if v.as_str().is_some_and(|id| id.starts_with("call_")) => {
-                        (k, json!("call_"))
+                .map(|(k, v)| match (k.as_str(), v.as_str()) {
+                    ("created", _) => (k, json!(0)),
+                    ("id", Some(id)) if id.starts_with("call_") => (k, json!("call_")),
+                    ("id", Some(id)) if id.starts_with("chatcmpl-") && id.len() == 33 => {
+                        (k, json!(format!("chatcmpl-00000000{}", &id[17..])))
                     }
                     _ => (k, without_created(v)),
                 })
