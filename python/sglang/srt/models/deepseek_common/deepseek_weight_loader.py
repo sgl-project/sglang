@@ -14,6 +14,8 @@
 
 import concurrent.futures
 import logging
+import math
+import os
 import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -72,6 +74,36 @@ if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
 logger = logging.getLogger(__name__)
+
+
+def _mla_latent_scale(self_attn) -> float:
+    """TensorRT-LLM's MLA latent scale (tekit 356f5bfeb..1a3798dfa, _mla_latent_scales): a power of two that brings the
+    cached NoPE latent (kv_a_layernorm output) to RMS ~ target; kv_a_layernorm x s and kv_b_proj / s keep the model output
+    unchanged. SGLANG_MLA_LATENT_SCALE = off (default here) | auto (DSA + NVFP4 KV) | a positive target RMS (any quantized KV)."""
+    mode = os.environ.get("SGLANG_MLA_LATENT_SCALE", "off")
+    if mode == "off":
+        return 1.0
+    kv_dtype = str(getattr(self_attn, "kv_cache_dtype", "auto"))
+    if mode == "auto":
+        try:
+            from sglang.srt.mem_cache.dsa_trtrow_d import d576_enabled
+        except ImportError:  # trees without the D576 record pool
+            d576_enabled = lambda: False  # noqa: E731
+        target = 1.0
+        scaled = getattr(self_attn, "use_dsa", False) and ("fp4" in kv_dtype or d576_enabled())
+    else:
+        try:
+            target = float(mode)
+        except ValueError:
+            target = math.nan
+        if not (target > 0 and math.isfinite(target)):
+            raise ValueError(f"SGLANG_MLA_LATENT_SCALE must be 'auto', 'off' or a positive number, got {mode!r}")
+        scaled = kv_dtype not in ("auto", "bfloat16", "float16", "float32")
+    norm, proj = getattr(self_attn, "kv_a_layernorm", None), getattr(self_attn.kv_b_proj, "weight", None)
+    if not scaled or norm is None or proj is None or proj.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return 1.0
+    rms = norm.weight.float().pow(2).mean().sqrt().item()
+    return 2.0 ** round(math.log2(target / rms)) if rms > 0 else 1.0
 
 _EXPERT_INPUT_SCALE_RE = re.compile(r"(?:^|\.)experts\.\d+\.w[123]\.input_scale$")
 
@@ -671,6 +703,7 @@ class DeepseekV2WeightLoaderMixin:
                         if self.model.start_layer <= layer_id < self.model.end_layer:
                             layer_ids.add(layer_id)
 
+        latent_scales = {}
         for layer_id in layer_ids:
             self_attn = (
                 self.model.layers[layer_id].self_attn
@@ -680,6 +713,15 @@ class DeepseekV2WeightLoaderMixin:
 
             if not hasattr(self_attn, "kv_b_proj"):
                 continue
+
+            # Once per module (post_load_weights can rerun on reload): scale before w_kc / w_vc are derived below.
+            if not hasattr(self_attn, "mla_latent_scale"):
+                self_attn.mla_latent_scale = _mla_latent_scale(self_attn)
+                if self_attn.mla_latent_scale != 1.0:
+                    with torch.no_grad():
+                        self_attn.kv_a_layernorm.weight.mul_(self_attn.mla_latent_scale)
+                        self_attn.kv_b_proj.weight.div_(self_attn.mla_latent_scale)
+                    latent_scales[layer_id] = self_attn.mla_latent_scale
 
             if hasattr(self_attn.kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
@@ -880,6 +922,12 @@ class DeepseekV2WeightLoaderMixin:
                 )
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc.contiguous())
                 self_attn.use_deep_gemm_bmm = True
+        if latent_scales:
+            logger.info(
+                "MLA latent scales applied (kv_a_layernorm x s, kv_b_proj / s)%s: %s",
+                " [nextn]" if is_nextn else "",
+                ", ".join(f"{k}:{v:g}" for k, v in sorted(latent_scales.items())),
+            )
 
     @classmethod
     def generate_weight_name_filter(cls, logical_experts_map: Dict[int, List[int]]):

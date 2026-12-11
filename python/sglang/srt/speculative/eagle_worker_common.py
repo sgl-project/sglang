@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 from importlib import import_module
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
@@ -48,6 +50,24 @@ from sglang.srt.utils.device import is_npu
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+logger = logging.getLogger(__name__)
+# SGLANG_SPEC_SKIP_UNREAD_TREE_MASK=1: skip the FULL_MASK tree-mask prefix fill
+# (bs * context_len * 8 B per step) when the target backend never reads the mask.
+_SKIP_UNREAD_TREE_MASK = os.environ.get("SGLANG_SPEC_SKIP_UNREAD_TREE_MASK", "0") == "1"
+# Tree-mask prefix fills skipped so far (SPEC_EAGER_COUNTERS).
+TREE_MASK_STATS = {"skipped": 0, "logged": False}
+
+
+def _tree_mask_unread(target_worker: TpModelWorker) -> bool:
+    """The DSA target backend reads no custom_mask; the watermark is the one other
+    reader of the verify tree mask."""
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+    model_runner = target_worker.model_runner
+    return (
+        type(model_runner.attn_backend) is DeepseekSparseAttnBackend
+        and model_runner.watermark_state is None
+    )
 
 
 _provider_spec = import_module("sglang.kernels.plugin_kernels.nvidia.spec")
@@ -619,6 +639,12 @@ def build_eagle_verify_input(
     verify_mask = target_attn_backend.verify_mask
     if verify_mask is None:
         tree_mask_buf, mask_mode, fill_mask = None, tree_mask_mode, True
+        if _SKIP_UNREAD_TREE_MASK and _tree_mask_unread(target_worker):
+            fill_mask = False
+            TREE_MASK_STATS["skipped"] += 1
+            if not TREE_MASK_STATS["logged"]:
+                TREE_MASK_STATS["logged"] = True
+                logger.info("SPEC_SKIP_UNREAD_TREE_MASK engaged")
     else:
         mask_mode, fill_mask = verify_mask.mode, verify_mask.is_read
         tree_mask_buf = verify_mask.buffer if verify_mask.fits(bs) else None

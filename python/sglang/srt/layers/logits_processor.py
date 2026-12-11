@@ -628,6 +628,8 @@ class LogitsProcessor(nn.Module):
         # (group name, rows, partials width) -> all-reduce method or None.
         self._argmax_exchange_methods: Dict[Tuple[str, int, int], Optional[str]] = {}
         self._argmax_exchange_logged: Set[str] = set()
+        # The draft-head row gather of _get_argmax_partials_dp, made on first use.
+        self._draft_head_gather = None
 
         self.return_full_logits = return_full_logits
         self.enable_mis = get_exec().features.enable_mis
@@ -1560,12 +1562,15 @@ class LogitsProcessor(nn.Module):
             )
 
         # Rank-major rows: rank r's rows land at [r * num_rows, (r + 1) * num_rows).
-        gathered = torch.empty(
-            (tp_size * num_rows, hidden_states.shape[1]),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        group.all_gather_into_tensor(gathered, hidden_states.contiguous())
+        if envs.SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD_PUSH_GATHER.get():
+            gathered = self._gather_draft_head_rows(group, hidden_states.contiguous())
+        else:
+            gathered = torch.empty(
+                (tp_size * num_rows, hidden_states.shape[1]),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            group.all_gather_into_tensor(gathered, hidden_states.contiguous())
         shard = lm_head.weight[tp_rank * local_width : (tp_rank + 1) * local_width]
         # The plain branch of _compute_lm_head, on this rank's vocab rows.
         logits = torch.matmul(gathered.to(shard.dtype), shard.T)
@@ -1580,6 +1585,38 @@ class LogitsProcessor(nn.Module):
         )
         partials = group.all_reduce(partials)
         return partials[tp_rank * num_rows : (tp_rank + 1) * num_rows]
+
+    def _gather_draft_head_rows(self, group, local: torch.Tensor) -> torch.Tensor:
+        """Every TP rank's rows, rank-major: [tp_size * rows, hidden]."""
+        if envs.SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD_PUSH_GATHER.get():
+            from sglang.srt.distributed.device_communicators.vocab_gather import (
+                NVLinkVocabGather,
+                make_vocab_gather,
+            )
+
+            if self._draft_head_gather is None:
+                self._draft_head_gather = make_vocab_gather(
+                    group, local_width=local.shape[1], dtype=local.dtype, symm_rows=0
+                )
+            gather = self._draft_head_gather
+            if (
+                isinstance(gather, NVLinkVocabGather)
+                and local.nbytes <= gather.slot_bytes
+            ):
+                how = f"NVLink one-shot push ({gather.slot_bytes >> 10} KB slot)"
+            else:
+                how = "NCCL (no NVLink push plane, or rows past its slot)"
+            self._log_argmax_exchange_once(
+                group=group, outcome=f"gathers the draft-head rows by {how}"
+            )
+            return gather.gather_stacked(local)
+        gathered = torch.empty(
+            (group.world_size * local.shape[0], local.shape[1]),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        group.all_gather_into_tensor(gathered, local)
+        return gathered
 
     def _log_argmax_exchange_once(
         self, *, group, outcome: str, shape: Optional[Tuple[int, int]] = None

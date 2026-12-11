@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.utils import is_float4_e2m1fn_x2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -139,7 +140,29 @@ def _mha_host_inputs(pool, info, drafts=()):
 
 
 def _mla_host_pool_cls(kv_pool: Any, mtp_draft_device_pools: tuple[Any, ...]):
+    from sglang.srt.environ import envs
+
     if get_memory().hicache_host_kv_dtype != "nvfp4":
+        if envs.SGLANG_DSA_P_RECORDS.get():
+            # 352 B nvfp4.fp8rope records on the device: raw 352 B host rows, own L3 key tag.
+            from sglang.srt.mem_cache.pool_host.nvfp4_host import (
+                MLATokenToKVPoolDeviceRecordHost,
+            )
+
+            return MLATokenToKVPoolDeviceRecordHost
+        if is_float4_e2m1fn_x2(kv_pool.dtype):
+            # Device NVFP4 rows (--kv-cache-dtype nvfp4) stay as they are on the host.
+            import os
+
+            from sglang.srt.mem_cache.pool_host.nvfp4_host import (
+                MLATokenToKVPoolDeviceNVFP4FullRowHost,
+                MLATokenToKVPoolDeviceNVFP4Host,
+            )
+
+            if os.environ.get("SGLANG_NVFP4_HOST_FULL_ROW", "0") == "1":
+                # lead 11-24: host / L3 keep the full device row (no residual drop)
+                return MLATokenToKVPoolDeviceNVFP4FullRowHost
+            return MLATokenToKVPoolDeviceNVFP4Host
         return MLATokenToKVPoolHost
     import torch
 

@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
@@ -148,6 +149,39 @@ _is_xpu = is_xpu()
 logger = logging.getLogger(__name__)
 
 
+# The eager-window knobs; with any on, SPEC_EAGER_COUNTERS is logged every
+# EAGER_COUNTERS_EVERY decode rounds.
+_EAGER_KNOBS_ON = any(
+    os.environ.get(name, "0") == "1"
+    for name in (
+        "SGLANG_SPEC_META_SIDE_STREAM",
+        "SGLANG_SPEC_DRAFT_PROBS_REUSE",
+        "SGLANG_SPEC_SKIP_UNREAD_TREE_MASK",
+        "SGLANG_OPT_SPEC_RELAY_IN_PLACE",
+    )
+)
+EAGER_COUNTERS_EVERY = 200
+
+
+def _log_eager_counters(rounds: int) -> None:
+    from sglang.srt.layers.attention.dsa_backend import side_metadata_counters
+    from sglang.srt.managers.overlap_utils import RELAY_STATS
+    from sglang.srt.speculative.eagle_utils import DRAFT_PROBS_STATS
+    from sglang.srt.speculative.eagle_worker_common import TREE_MASK_STATS
+
+    logger.info(
+        "SPEC_EAGER_COUNTERS rounds=%d %s draft_probs_rezero=%d mask_fill_skipped=%d "
+        "relay_deferred=%d relay_taken=%d relay_flushed=%d",
+        rounds,
+        side_metadata_counters(),
+        DRAFT_PROBS_STATS["rezero"],
+        TREE_MASK_STATS["skipped"],
+        RELAY_STATS["deferred"],
+        RELAY_STATS["taken"],
+        RELAY_STATS["flushed"],
+    )
+
+
 def _select_spec_graph_runner_cls(
     *,
     builtin_runner_cls: Callable[[], Optional[type]],
@@ -253,6 +287,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+        # SGLANG_SPEC_META_SIDE_STREAM: a metadata stage is pending on a backend,
+        # staged from these (seq_lens, req_pool_indices) tensors.
+        self._side_metadata_staged = False
+        self._side_metadata_inputs = None
 
         self.target_embed_and_head_shared = False
         self._maybe_share_embed_before_pool_sizing()
@@ -770,6 +808,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and draft_input.dsa_topk_indices is None
         ):
             can_run_decode_cuda_graph = False
+        self._stage_side_metadata(batch)
         self.draft_runtime.begin_draft_round(
             runner=self.cuda_graph_runner,
             batch=batch,
@@ -839,6 +878,77 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Returned rather than stashed on self so the caller owns lifetime.
             return verify_input, parent_list, top_scores_index
         return verify_input
+
+    def _side_metadata_backends(self) -> tuple:
+        """(target backend, draft-extend backend) as (backend, stage method) pairs;
+        a backend without the method is left out."""
+        out = []
+        for backend in (
+            self.target_worker.model_runner.attn_backend,
+            self.draft_extend_attn_backend,
+        ):
+            stage = getattr(backend, "stage_side_metadata", None)
+            if stage is not None:
+                out.append((backend, stage))
+        return tuple(out)
+
+    def _stage_side_metadata(self, batch: ScheduleBatch) -> None:
+        """SGLANG_SPEC_META_SIDE_STREAM: the iteration's verify metadata reads
+        (seq_lens, req_pool_indices, req_to_token) and the draft extend's reads
+        seq_lens + num_draft_tokens; all are final here, before the draft graph.
+        Record that point so both builds can run beside the draft graph."""
+        from sglang.srt.layers.attention.dsa_backend import (
+            META_SIDE_STREAM,
+            SideMetadataStage,
+            note_side_metadata_fallback,
+        )
+
+        if not META_SIDE_STREAM or batch.forward_mode.is_idle():
+            return
+        if (
+            not batch.seq_lens.is_cuda
+            or batch.hisparse_coordinator is not None
+            or get_parallel().pp_size > 1
+        ):
+            note_side_metadata_fallback("not_staged", "cpu seq_lens, hisparse or PP > 1")
+            return
+        event = torch.cuda.Event()
+        event.record()
+        self._side_metadata_staged = True
+        self._side_metadata_inputs = (batch.seq_lens, batch.req_pool_indices)
+        offsets = {
+            ForwardMode.TARGET_VERIFY: 0,
+            ForwardMode.DRAFT_EXTEND_V2: self.speculative_num_draft_tokens,
+        }
+        for backend, stage in self._side_metadata_backends():
+            mode = (
+                ForwardMode.TARGET_VERIFY
+                if backend is self.target_worker.model_runner.attn_backend
+                else ForwardMode.DRAFT_EXTEND_V2
+            )
+            stage(
+                SideMetadataStage(
+                    event=event,
+                    seq_lens=batch.seq_lens,
+                    req_pool_indices=batch.req_pool_indices,
+                    seq_lens_offset=offsets[mode],
+                    forward_mode=mode,
+                )
+            )
+
+    def clear_side_metadata(self) -> None:
+        """Drop a stage its forward did not take (e.g. an eager verify)."""
+        if not self._side_metadata_staged:
+            return
+        from sglang.srt.layers.attention.dsa_backend import note_side_metadata_fallback
+
+        self._side_metadata_staged = False
+        self._side_metadata_inputs = None
+        for backend, stage in self._side_metadata_backends():
+            pending = backend._side_meta_stage
+            if pending is not None:
+                note_side_metadata_fallback("not_taken", pending.forward_mode.name)
+            stage(None)
 
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
@@ -1268,6 +1378,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         iteration_ids: Optional[IterationIds] = None,
     ):
         self.draft_runtime.note_draft_extend()
+        if self._side_metadata_staged and (
+            self._side_metadata_inputs[0] is not batch.seq_lens
+            or self._side_metadata_inputs[1] is not batch.req_pool_indices
+        ):
+            # The batch changed since draft(): its stage no longer matches.
+            from sglang.srt.layers.attention.dsa_backend import (
+                note_side_metadata_fallback,
+            )
+
+            note_side_metadata_fallback("batch_changed")
+            self.clear_side_metadata()
         # Cast to int64 before entering plan stream to avoid cross-stream
         # synchronization issues with .to() inside the plan stream context.
         if batch_result.prepared_draft_extend_inputs is not None:
@@ -1502,6 +1623,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.device = get_device().device
         self._target_worker = target_worker
         self.page_size = get_schedule().page_size
+        # Decode rounds seen, for the periodic SPEC_EAGER_COUNTERS line.
+        self._eager_rounds = 0
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
@@ -1658,6 +1781,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
+            if _EAGER_KNOBS_ON:
+                self._eager_rounds += 1
+                if self._eager_rounds % EAGER_COUNTERS_EVERY == 0:
+                    _log_eager_counters(self._eager_rounds)
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -1718,6 +1845,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     self.draft_worker._draft_extend_for_decode(
                         batch, batch_output, iteration_ids=verify_input.iteration_ids
                     )
+            self.draft_worker.clear_side_metadata()
             if self._post_verify_graphs is not None:
                 # The mamba state commit may still run on a side stream.
                 self._post_verify_graphs.join()

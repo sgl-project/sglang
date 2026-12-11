@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -533,6 +535,229 @@ def _install_sm107_kernel_options(sm107_variant: str | None) -> None:
     )
 
 
+_fc1_kblock_wait_logged = False
+
+
+def _install_sm107_fc1_kblock_wait(sm107_variant: str | None) -> str | None:
+    """SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT: FC2 waits per K tile for its FC1
+    tiles (bitwise equal); every EP rank must make the same choice. Returns the installed mode."""
+    if not envs.SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT.get():
+        return None
+
+    import flashinfer
+
+    from sglang.srt.utils import print_info_once, print_warning_once
+
+    if (
+        sm107_variant != "inference"
+        or flashinfer.__version__ != _SM107_KERNEL_OPTIONS_FLASHINFER_VERSION
+    ):
+        print_warning_once(
+            "SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT is ignored: it "
+            "patches the SM107 inference kernel of FlashInfer "
+            f"{_SM107_KERNEL_OPTIONS_FLASHINFER_VERSION}, found the "
+            f"{sm107_variant or 'default'} kernel on FlashInfer {flashinfer.__version__}."
+        )
+        return None
+
+    from sglang.srt.layers.moe.flashinfer_megamoe_sm107_opts import (
+        install_sm107_megamoe_fc1_kblock_wait,
+    )
+
+    acquire_v8 = envs.SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT_ACQUIRE_V8.get()
+    install_sm107_megamoe_fc1_kblock_wait(acquire_v8=acquire_v8)
+    global _fc1_kblock_wait_logged
+    if not _fc1_kblock_wait_logged:
+        # Engagement gate line: printed once per process after the patched methods are installed.
+        logger.info(f"MEGAMOE_D3B engaged mode={'acquire_v8' if acquire_v8 else 'fence'}")
+        _fc1_kblock_wait_logged = True
+    print_info_once(
+        "FlashInfer MegaMOE SM107 kernel options: fc1_kblock_wait=True"
+        f"{', acquire_v8=True' if acquire_v8 else ''} (FlashInfer {flashinfer.__version__})."
+    )
+    return "acquire_v8" if acquire_v8 else "fence"
+
+
+# The SM107 dispatch options need one router data CTA: at most this many routes per rank.
+_SM107_DISPATCH_OPTIONS_MAX_ROUTES_PER_RANK = 16384
+
+
+def _sm107_dispatch_options_unsupported_reason(
+    sm107_variant: str | None, top_k: int, flashinfer_version: str
+) -> str | None:
+    if (
+        sm107_variant != "inference"
+        or flashinfer_version != _SM107_KERNEL_OPTIONS_FLASHINFER_VERSION
+    ):
+        return (
+            f"they patch the SM107 inference kernel of FlashInfer "
+            f"{_SM107_KERNEL_OPTIONS_FLASHINFER_VERSION}, found the "
+            f"{sm107_variant or 'default'} kernel on FlashInfer {flashinfer_version}"
+        )
+    routes = _resolve_max_tokens_per_rank() * top_k
+    if routes > _SM107_DISPATCH_OPTIONS_MAX_ROUTES_PER_RANK:
+        return (
+            f"{routes} routes per rank exceed the one-data-CTA router's "
+            f"{_SM107_DISPATCH_OPTIONS_MAX_ROUTES_PER_RANK}"
+        )
+    if resolve_flashinfer_megamoe_combine_dtype() != "bf16":
+        return "they need the BF16 combine"
+    knobs = _resolve_sm107_knobs()
+    if isinstance(knobs, str):
+        return f"they need a fixed token-back mode, found knobs {knobs!r}"
+    if knobs is not None and knobs.get("token_back_mode", "epi_warps") != "epi_warps":
+        return (
+            f"they need token_back_mode 'epi_warps', found {knobs['token_back_mode']!r}"
+        )
+    return None
+
+
+def _install_sm107_dispatch_options(sm107_variant: str | None, top_k: int) -> None:
+    requested = [
+        name
+        for name, env in (
+            (
+                "tagged_dispatch",
+                envs.SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_TAGGED_DISPATCH,
+            ),
+            (
+                "per_cta_push_layout",
+                envs.SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_PER_CTA_PUSH_LAYOUT,
+            ),
+        )
+        if env.get()
+    ]
+    if not requested:
+        return
+
+    import flashinfer
+
+    from sglang.srt.utils import print_info_once, print_warning_once
+
+    reason = _sm107_dispatch_options_unsupported_reason(
+        sm107_variant, top_k, flashinfer.__version__
+    )
+    if reason is not None:
+        for name in requested:
+            print_warning_once(
+                f"SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_{name.upper()} is ignored: "
+                f"{reason}."
+            )
+        return
+
+    from sglang.srt.layers.moe.flashinfer_megamoe_sm107_dispatch import (
+        install_sm107_megamoe_per_cta_push_layout,
+        install_sm107_megamoe_tagged_dispatch,
+    )
+
+    installers = {
+        "tagged_dispatch": install_sm107_megamoe_tagged_dispatch,
+        "per_cta_push_layout": install_sm107_megamoe_per_cta_push_layout,
+    }
+    # After the single tail barrier option: the tagged dispatch wraps that tail.
+    for name in requested:
+        installers[name]()
+    print_info_once(
+        "FlashInfer MegaMOE SM107 dispatch options: "
+        + ", ".join(f"{name}=True" for name in requested)
+        + f" (FlashInfer {flashinfer.__version__})."
+    )
+
+
+def _install_fused_route_stage(sm107_variant: str | None) -> None:
+    if not envs.SGLANG_OPT_FLASHINFER_MEGAMOE_FUSED_ROUTE_QUANT.get():
+        return
+
+    import flashinfer
+
+    from sglang.srt.utils import print_info_once, print_warning_once
+
+    # The router reproduces this release's NVFP4 stager and writes its SM107 workspace.
+    if (
+        sm107_variant != "inference"
+        or flashinfer.__version__ != _SM107_KERNEL_OPTIONS_FLASHINFER_VERSION
+    ):
+        print_warning_once(
+            "SGLANG_OPT_FLASHINFER_MEGAMOE_FUSED_ROUTE_QUANT is ignored: it stages the "
+            "SM107 inference kernel's inputs as FlashInfer "
+            f"{_SM107_KERNEL_OPTIONS_FLASHINFER_VERSION} does, found the "
+            f"{sm107_variant or 'default'} kernel on FlashInfer {flashinfer.__version__}."
+        )
+        return
+
+    from sglang.srt.layers.moe.flashinfer_megamoe_route_stage import (
+        install_fused_route_stage,
+    )
+
+    install_fused_route_stage()
+    print_info_once(
+        "FlashInfer MegaMOE: the router stages the SM107 NVFP4 inputs and routes "
+        f"in its own launch (FlashInfer {flashinfer.__version__})."
+    )
+
+
+class FlashInferMegaMoeInputStage(msgspec.Struct, frozen=True):
+    workspace: Any
+    x_q: torch.Tensor  # [capacity, hidden // 2] uint8 view of the NVFP4 rows
+    x_sf: torch.Tensor  # [capacity, hidden // 16] uint8 view of the E4M3 scales
+    topk_idx: torch.Tensor  # [capacity, top_k] int32
+    topk_weights: torch.Tensor  # [capacity, top_k] fp32
+    norm_const: float
+    scale_multiplier: float
+
+
+def flashinfer_megamoe_input_stage(
+    layer: FusedMoE, x: torch.Tensor
+) -> FlashInferMegaMoeInputStage | None:
+    """The SM107 workspace views a router may stage ``layer``'s next forward on ``x``
+    into, as FlashInfer's fused NVFP4 stager would, or None where that stager would
+    not run (SGLANG_OPT_FLASHINFER_MEGAMOE_FUSED_ROUTE_QUANT)."""
+    from sglang.srt.layers.moe.flashinfer_megamoe_route_stage import (
+        fused_route_stage_installed,
+    )
+
+    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
+    if (
+        mega is None
+        or not fused_route_stage_installed()
+        or layer._flashinfer_megamoe_sm107_variant != "inference"
+        or not mega._mega_config.quantize_input
+    ):
+        return None
+    # The workspace and backend MoEEpMegaLayer._prepare_inputs resolves (FlashInfer 0.7.3).
+    handle = mega._default_workspace_handle
+    workspace = mega._workspace if handle is None else handle._backend_workspace
+    if workspace is None:
+        return None
+    kernel = mega._kernel if handle is None else handle._kernel
+    num_tokens, hidden = x.shape
+    # stage_mega_moe_inputs' conditions for its fused stager; otherwise it quantizes in torch.
+    if not (
+        os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+        and 0 < num_tokens <= workspace.x.shape[0]
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and hidden % 64 == 0
+        and workspace.x.shape[1] * 2 == hidden
+        and workspace.x_sf.shape[1] == hidden // 16
+        and workspace.topk_idx.dtype == torch.int32
+        and workspace.topk_idx.shape[1] == layer.top_k
+    ):
+        return None
+    input_norm_const = kernel._kernel_config.input_norm_const
+    return FlashInferMegaMoeInputStage(
+        workspace=workspace,
+        x_q=workspace.x.view(torch.uint8),
+        x_sf=workspace.x_sf.view(torch.uint8),
+        topk_idx=workspace.topk_idx,
+        topk_weights=workspace.topk_weights,
+        norm_const=input_norm_const,
+        # The stager's scale_multiplier, rounded to fp32 at launch as there.
+        scale_multiplier=input_norm_const / 6.0,
+    )
+
+
 def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
     mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
     if mega is not None:
@@ -540,6 +765,13 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
 
     # Before the layer's first forward, which compiles the kernel.
     _install_sm107_kernel_options(layer._flashinfer_megamoe_sm107_variant)
+    layer._flashinfer_megamoe_fc1_kblock_wait = _install_sm107_fc1_kblock_wait(
+        layer._flashinfer_megamoe_sm107_variant
+    )
+    _install_sm107_dispatch_options(
+        layer._flashinfer_megamoe_sm107_variant, layer.top_k
+    )
+    _install_fused_route_stage(layer._flashinfer_megamoe_sm107_variant)
     activation_kwargs = _nvfp4_megamoe_activation_kwargs(layer.moe_runner_config)
     if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
         from flashinfer.moe_ep import Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig

@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
+
+if envs.SGLANG_DSA_TOPK_OVERFLOW_PREFIX.get() or envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get():
+    from .topk_activation import load_native
+
+    load_native()  # P-only source; both experiment arms load the same frozen DSO.
 from sglang.srt.runtime_context import get_exec, get_spec
 
 if TYPE_CHECKING:
@@ -52,6 +57,30 @@ class DSATopKBackend(Enum):
     def should_use_topk_v2(self) -> bool:
         return self.is_sgl_kernel() and envs.SGLANG_OPT_USE_TOPK_V2.get()
 
+    def hcb_port_handles(
+        self,
+        logits: torch.Tensor,
+        topk: int,
+        topk_transform_method: TopkTransformMethod,
+        row_starts: Optional[torch.Tensor],
+        batch_idx_list,
+        force_unfused_topk: bool = False,
+    ) -> bool:
+        """True when topk_transform sends this call to the hcb prefill port (single source of the condition)."""
+        if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk or not self.is_sgl_kernel():
+            return False
+        from sglang.srt.layers.attention.dsa.hcb_prefill_port import enabled
+
+        return (
+            topk_transform_method == TopkTransformMethod.PAGED
+            and enabled()
+            and topk == 2048
+            and row_starts is not None
+            and logits.is_cuda
+            and logits.dtype == torch.float32
+            and isinstance(batch_idx_list, torch.Tensor)
+        )
+
     def topk_func(
         self,
         score: torch.Tensor,
@@ -62,6 +91,13 @@ class DSATopKBackend(Enum):
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
+            if row_starts is not None and topk == 2048 and score.dtype == torch.float32:
+                from sglang.srt.layers.attention.dsa.hcb_prefill_port import fi_positions
+
+                pos = fi_positions(score, lengths, row_starts,
+                                   lambda: fast_topk_v2(score, lengths, topk, row_starts=row_starts))
+                if pos is not None:
+                    return pos
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
         if self.is_torch():
             return _topk_unfused(
@@ -103,6 +139,7 @@ class DSATopKBackend(Enum):
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
         packed_extend_topk: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -195,12 +232,53 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
+                from sglang.srt.layers.attention.dsa.hcb_prefill_port import enabled, topk_paged
+
+                if (enabled() and topk == 2048 and row_starts is not None
+                        and logits.is_cuda and logits.dtype == torch.float32
+                        and isinstance(batch_idx_list, torch.Tensor)):
+                    if out is not None:
+                        return topk_paged(logits, lengths, attn_metadata.page_table_1,
+                                          cu_seqlens_q_topk, row_starts, batch_idx_list, out=out)
+                    return topk_paged(logits, lengths, attn_metadata.page_table_1,
+                                      cu_seqlens_q_topk, row_starts, batch_idx_list)
                 page_table_size_1 = (
                     attn_metadata.page_table_1[batch_idx_list]
                     if batch_idx_list is not None
                     else attn_metadata.page_table_1
                 )
-                return fast_topk_transform_fused(
+                # The experiment changes only legacy PAGED prefill selection.
+                # Keep page-table expansion and every earlier topk_v2 dispatch intact.
+                if (
+                    envs.SGLANG_DSA_TOPK_OVERFLOW_PREFIX.get()
+                    and cu_seqlens_q_topk is not None
+                    and not packed_extend_topk
+                    and (
+                        batch_idx_list is None
+                        or isinstance(batch_idx_list, torch.Tensor)
+                    )
+                    and topk == 2048
+                    and not (
+                        row_starts is None
+                        and cu_seqlens_q_topk.shape[0] - 1 == logits.shape[0]
+                    )
+                ):
+                    from sgl_kernel import fast_topk_transform_fused_overflow_prefix
+
+                    result = fast_topk_transform_fused_overflow_prefix(
+                        score=logits,
+                        lengths=lengths,
+                        page_table_size_1=page_table_size_1,
+                        cu_seqlens_q=cu_seqlens_q_topk,
+                        topk=topk,
+                        row_starts=row_starts,
+                    )
+                    if envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get():
+                        from .topk_activation import note_dispatch
+
+                        note_dispatch('candidate', logits)
+                    return result
+                result = fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
                     page_table_size_1=page_table_size_1,
@@ -208,6 +286,11 @@ class DSATopKBackend(Enum):
                     topk=topk,
                     row_starts=row_starts,
                 )
+                if envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get():
+                    from .topk_activation import note_dispatch
+
+                    note_dispatch('legacy', logits)
+                return result
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
                     raise RuntimeError(

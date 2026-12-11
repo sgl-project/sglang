@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import contextmanager
 from functools import partial
 from importlib import import_module
@@ -9,6 +10,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
@@ -81,6 +84,60 @@ _ShardedLogitsView = getattr(_provider_spec, "ShardedLogitsView", None)
 _VocabShardView = getattr(_provider_spec, "VocabShardView", None)
 
 logger = logging.getLogger(__name__)
+
+# SGLANG_SPEC_DRAFT_PROBS_REUSE=1: the target-only tree sampler gets a persistent
+# all-zero draft_probs instead of a fresh zeros_like (a 69 MB memset at bs 14 x 8 x
+# 154880 fp32); the entries the kernel writes are zeroed again after it.
+_DRAFT_PROBS_REUSE = os.environ.get("SGLANG_SPEC_DRAFT_PROBS_REUSE", "0") == "1"
+_zero_draft_probs: dict = {}
+# Re-zero launches so far (SPEC_EAGER_COUNTERS).
+DRAFT_PROBS_STATS = {"rezero": 0, "logged": False}
+
+
+def _reused_zero_draft_probs(target_probs: torch.Tensor) -> torch.Tensor:
+    """An all-zero tensor shaped like ``target_probs``: a prefix of a flat buffer
+    kept per (device, dtype, stream), grown when a larger batch arrives."""
+    key = (
+        target_probs.device,
+        target_probs.dtype,
+        torch.cuda.current_stream(target_probs.device).cuda_stream,
+    )
+    numel = target_probs.numel()
+    buf = _zero_draft_probs.get(key)
+    if buf is None or buf.numel() < numel:
+        if not DRAFT_PROBS_STATS["logged"]:
+            DRAFT_PROBS_STATS["logged"] = True
+            logger.info("SPEC_DRAFT_PROBS_REUSE engaged (%s)", tuple(target_probs.shape))
+        buf = torch.zeros(numel, dtype=target_probs.dtype, device=target_probs.device)
+        _zero_draft_probs[key] = buf
+    return buf[:numel].view(target_probs.shape)
+
+
+@triton.jit
+def _rezero_draft_probs_kernel(draft_probs, candidates, vocab, N: tl.constexpr, BLOCK: tl.constexpr):
+    b = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < N * N
+    row = b * N + offs // N
+    tok = tl.load(candidates + b * N + offs % N, mask=mask, other=0)
+    zero = tl.zeros([BLOCK], dtype=draft_probs.dtype.element_ty)
+    tl.store(draft_probs + row.to(tl.int64) * vocab + tok, zero, mask=mask)
+
+
+def _rezero_draft_probs(draft_probs: torch.Tensor, candidates: torch.Tensor) -> None:
+    """Undo TreeSpeculativeSamplingTargetOnly's writes: on a rejection it copies the
+    target prob to draft_probs[b, parent row, token of the rejected child]. Parent
+    rows and children of request b lie in b's rows and candidates, so zeroing
+    every (row, candidate token) pair of each request covers every write."""
+    bs, n, vocab = draft_probs.shape
+    DRAFT_PROBS_STATS["rezero"] += 1
+    _rezero_draft_probs_kernel[(bs,)](
+        draft_probs,
+        candidates.contiguous(),
+        vocab,
+        N=n,
+        BLOCK=triton.next_power_of_2(n * n),
+    )
 
 
 def _fused_accept_enabled() -> bool:
@@ -1140,11 +1197,18 @@ def eagle_sample(
             _verify_top_p_renorm_prob if top_p_renorm_prob is not None else None,
         )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-        draft_probs = (
-            verify_input.draft_probs
-            if use_rejection_sampling
-            else torch.zeros_like(target_probs)
+        reuse_draft_probs = (
+            _DRAFT_PROBS_REUSE
+            and not use_rejection_sampling
+            and target_probs.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
         )
+        if use_rejection_sampling:
+            draft_probs = verify_input.draft_probs
+        elif reuse_draft_probs:
+            draft_probs = _reused_zero_draft_probs(target_probs)
+        else:
+            draft_probs = torch.zeros_like(target_probs)
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
         if use_rejection_sampling and (
@@ -1180,6 +1244,8 @@ def eagle_sample(
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
         )
+        if reuse_draft_probs:
+            _rezero_draft_probs(draft_probs, candidates)
         del (
             target_probs,
             draft_probs,

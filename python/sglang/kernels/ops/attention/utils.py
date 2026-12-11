@@ -8,6 +8,51 @@ _is_cuda = is_cuda()
 if _is_cuda:
     from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
 
+import os as _os
+
+import triton
+import triton.language as tl
+
+# SGLANG_ROPEQUANT_IMPL = flashinfer (default) | triton | shadow
+# triton: Triton rewrite of flashinfer.rope.mla_rope_quantize_fp8 (interleave RoPE, nope 512, rope 64), bitwise-equal FP8 output, ~1.8x faster
+# shadow: serve flashinfer, compare the Triton result on the same inputs (torch.equal on the FP8 bytes), log mismatches and every 200th call
+_ROPEQUANT_STATS = {"calls": 0, "bad": 0}
+
+@triton.jit
+def _mla_rq_kernel(nope, rope, cache, pos, o_nope, o_rope,
+        s_n_t, s_n_h, s_r_t, s_r_h, s_on_t, s_on_h, s_or_t, s_or_h, H, scale,
+        HB: tl.constexpr, NOPE: tl.constexpr, ROPE: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1) * HB + tl.arange(0, HB)
+    hm = h < H
+    d = tl.arange(0, NOPE)
+    xn = tl.load(nope + t * s_n_t + h[:, None] * s_n_h + d[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
+    tl.store(o_nope + t * s_on_t + h[:, None] * s_on_h + d[None, :], (xn * scale).to(tl.float8e4nv), mask=hm[:, None])
+    p = tl.arange(0, ROPE // 2)
+    j = tl.arange(0, 2)
+    x = tl.load(rope + t * s_r_t + h[:, None, None] * s_r_h + p[None, :, None] * 2 + j[None, None, :], mask=hm[:, None, None], other=0.0).to(tl.float32)
+    x0, x1 = tl.split(x)
+    pp = tl.load(pos + t).to(tl.int64)
+    c = tl.load(cache + pp * ROPE + p)[None, :]
+    s = tl.load(cache + pp * ROPE + ROPE // 2 + p)[None, :]
+    # fma(x, cos, y*sin): matches the flashinfer kernel's nvcc contraction bit for bit (tested against variants without it)
+    o0 = tl.fma(x0, c, (-x1) * s); o1 = tl.fma(x1, c, x0 * s)
+    o = tl.reshape(tl.join(o0 * scale, o1 * scale), [HB, ROPE])
+    r = tl.arange(0, ROPE)
+    tl.store(o_rope + t * s_or_t + h[:, None] * s_or_h + r[None, :], o.to(tl.float8e4nv), mask=hm[:, None])
+
+def _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cache, pos, q_out, k_nope_out, k_rope_out, HB=32, nw=4):
+    T, H = q_nope.shape[0], q_nope.shape[1]
+    qn_o, qr_o = q_out[..., :512], q_out[..., 512:]
+    _mla_rq_kernel[(T, triton.cdiv(H, HB))](q_nope, q_rope, cache, pos, qn_o, qr_o,
+        q_nope.stride(0), q_nope.stride(1), q_rope.stride(0), q_rope.stride(1), qn_o.stride(0), qn_o.stride(1), qr_o.stride(0), qr_o.stride(1), H, 1.0,
+        HB=HB, NOPE=512, ROPE=64, num_warps=nw)
+    _mla_rq_kernel[(T, 1)](k_nope, k_rope, cache, pos, k_nope_out, k_rope_out,
+        k_nope.stride(0), 0, k_rope.stride(0), 0, k_nope_out.stride(0), 0, k_rope_out.stride(0), 0, 1, 1.0,
+        HB=1, NOPE=512, ROPE=64, num_warps=1)
+
+
+
 
 # When num_kv_heads=1, we have tensors with degenerate strides,
 # For example, as below, where we have stride[-3] == stride[-2]:
@@ -93,30 +138,64 @@ def mla_quantize_and_rope_for_fp8(
     k_rope_out = k_rope.new_empty(k_rope.shape, dtype=attn_dtype)
     k_nope_out = k_nope.new_empty(k_nope.shape, dtype=attn_dtype)
 
-    # Apply RoPE and quantize all components in a single fused kernel call
-    # This kernel handles:
-    # 1. RoPE application to q_rope and k_rope using cos_sin_cache and positions
-    # 2. Quantization of all components to FP8 format
-    # 3. Output placement into pre-allocated tensors
-    flashinfer.rope.mla_rope_quantize_fp8(
-        q_rope=q_rope,
-        k_rope=k_rope,
-        q_nope=q_nope,
-        k_nope=k_nope,
-        cos_sin_cache=cos_sin_cache,
-        pos_ids=pos_ids,
-        is_neox=is_neox,
-        quantize_dtype=attn_dtype,
-        # Output tensor slicing: q_out contains [nope_part, rope_part]
-        q_rope_out=q_out[..., kv_lora_rank:],  # RoPE part goes to end
-        k_rope_out=k_rope_out,
-        q_nope_out=q_out[..., :kv_lora_rank],  # Nope part goes to beginning
-        k_nope_out=k_nope_out,
-        # Quantization scales (set to 1.0 for no additional scaling)
-        quant_scale_q=1.0,
-        quant_scale_kv=1.0,
-        enable_pdl=is_arch_support_pdl(),
+    def _flashinfer_call(q_o, kn_o, kr_o):
+        flashinfer.rope.mla_rope_quantize_fp8(
+            q_rope=q_rope,
+            k_rope=k_rope,
+            q_nope=q_nope,
+            k_nope=k_nope,
+            cos_sin_cache=cos_sin_cache,
+            pos_ids=pos_ids,
+            is_neox=is_neox,
+            quantize_dtype=attn_dtype,
+            q_rope_out=q_o[..., kv_lora_rank:],
+            k_rope_out=kr_o,
+            q_nope_out=q_o[..., :kv_lora_rank],
+            k_nope_out=kn_o,
+            quant_scale_q=1.0,
+            quant_scale_kv=1.0,
+            enable_pdl=is_arch_support_pdl(),
+        )
+
+    impl = _os.environ.get("SGLANG_ROPEQUANT_IMPL", "flashinfer")
+    triton_ok = (
+        impl != "flashinfer"
+        and not is_neox
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and q_nope.dim() == 3
+        and q_rope.dim() == 3
+        and cos_sin_cache.dtype == torch.float32
+        and cos_sin_cache.is_contiguous()
+        and cos_sin_cache.shape[-1] == 64
+        and q_nope.stride(-1) == 1
+        and q_rope.stride(-1) == 1
+        and k_nope.dim() == 2
+        and k_rope.dim() == 2
+        and k_nope.stride(-1) == 1
+        and k_rope.stride(-1) == 1
+        and not torch.cuda.is_current_stream_capturing()
     )
+    if not triton_ok:
+        _flashinfer_call(q_out, k_nope_out, k_rope_out)
+    elif impl == "triton":
+        _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cos_sin_cache, pos_ids, q_out, k_nope_out, k_rope_out)
+    else:
+        _flashinfer_call(q_out, k_nope_out, k_rope_out)
+        q2, kn2, kr2 = torch.empty_like(q_out), torch.empty_like(k_nope_out), torch.empty_like(k_rope_out)
+        _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cos_sin_cache, pos_ids, q2, kn2, kr2)
+        ok = all(
+            torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            for a, b in ((q_out, q2), (k_nope_out, kn2), (k_rope_out, kr2))
+        )
+        _ROPEQUANT_STATS["calls"] += 1
+        _ROPEQUANT_STATS["bad"] += 0 if ok else 1
+        if not ok or _ROPEQUANT_STATS["calls"] % 200 == 1:
+            print(
+                f"[rope_quant shadow] tokens={q_nope.shape[0]} equal={ok} "
+                f"calls={_ROPEQUANT_STATS['calls']} bad={_ROPEQUANT_STATS['bad']}",
+                flush=True,
+            )
 
     return q_out, k_nope_out, k_rope_out
 
