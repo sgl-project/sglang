@@ -930,8 +930,8 @@ class AnthropicServing:
             converted_tools = []
             for tool in anthropic_request.tools:
                 if is_server_tool(tool):
-                    # Anthropic server-side tools (web_search_*, computer_*,
-                    # bash_*, text_editor_*) have no client-side input_schema
+                    # Anthropic built-in tools (web_search_*, bash_*, memory_*,
+                    # tool_search_tool_*, ...) have no client-side input_schema
                     # because Anthropic provides the implementation. We can't
                     # forward them to the OpenAI tools array (which requires a
                     # schema), so skip with a visible log.

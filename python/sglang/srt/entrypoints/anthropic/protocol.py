@@ -6,6 +6,7 @@ and ``ContentBlockDelta`` are discriminated unions over the ``type`` field,
 so each variant carries only the fields it actually uses.
 """
 
+import re
 import uuid
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -248,6 +249,23 @@ class AnthropicTextEditorTool(BaseModel):
     defer_loading: Optional[bool] = None
 
 
+class AnthropicBuiltinTool(BaseModel):
+    """Any other Anthropic built-in tool, such as ``memory_*``, ``web_fetch_*``,
+    ``code_execution_*``, ``tool_search_tool_*`` or ``*_toolset_*``.
+
+    Only the fields the server reads are modeled; toolsets carry no ``name``.
+    """
+
+    type: str
+    name: Optional[str] = None
+    defer_loading: Optional[bool] = None
+
+
+# Anthropic built-in tool types are a name plus a date, e.g. memory_20250818.
+_BUILTIN_TOOL_TYPE = re.compile(r"[a-z][a-z0-9_]*_\d{8}")
+_UNDATED_BUILTIN_TOOL_TYPES = ("tool_search_tool_bm25", "tool_search_tool_regex")
+
+
 def _tool_discriminator(v) -> str:
     """Pick the right tool variant from a dict or model instance.
 
@@ -264,11 +282,14 @@ def _tool_discriminator(v) -> str:
     if t.startswith("web_search_"):
         return "web_search"
     if t.startswith("computer_"):
-        return "computer"
+        if not t.startswith("computer_toolset_"):
+            return "computer"
     if t.startswith("bash_"):
         return "bash"
     if t.startswith("text_editor_"):
         return "text_editor"
+    if _BUILTIN_TOOL_TYPE.fullmatch(t) or t in _UNDATED_BUILTIN_TOOL_TYPES:
+        return "builtin"
     return "custom"
 
 
@@ -279,6 +300,7 @@ AnthropicTool = Annotated[
         Annotated[AnthropicComputerTool, Tag("computer")],
         Annotated[AnthropicBashTool, Tag("bash")],
         Annotated[AnthropicTextEditorTool, Tag("text_editor")],
+        Annotated[AnthropicBuiltinTool, Tag("builtin")],
     ],
     Discriminator(_tool_discriminator),
 ]
@@ -293,6 +315,7 @@ def is_server_tool(tool) -> bool:
             AnthropicComputerTool,
             AnthropicBashTool,
             AnthropicTextEditorTool,
+            AnthropicBuiltinTool,
         ),
     )
 
