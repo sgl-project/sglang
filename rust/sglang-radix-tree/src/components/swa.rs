@@ -1011,18 +1011,16 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 break 'step None;
             }
             cursor = self.skip_branch_tails_(tree_core, cursor);
-            while let Some(c) = cursor {
-                let c_id = tree_core.arena.node(c).id;
-                if !tree_core
-                    .component_state(SWA)
-                    .evict_device_declined
-                    .contains(&c_id)
-                {
-                    break;
+            let declined = &tree_core.component_state(SWA).evict_device_declined;
+            if !declined.is_empty() {
+                while let Some(c) = cursor {
+                    if !declined.contains(&tree_core.arena.node(c).id) {
+                        break;
+                    }
+                    cursor = tree_core
+                        .device_lru_list(SWA)
+                        .get_prev_no_lock(c, &tree_core.arena);
                 }
-                cursor = tree_core
-                    .device_lru_list(SWA)
-                    .get_prev_no_lock(c, &tree_core.arena);
             }
             let Some(x) = cursor else {
                 break 'step None;

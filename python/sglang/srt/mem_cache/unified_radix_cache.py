@@ -1431,6 +1431,7 @@ class UnifiedRadixCache(BasePrefixCache):
         takes another entry."""
         pending: list[NodeId] = []
         pending_tokens = 0
+        declined_at_full_tokens: Optional[int] = None
         # Nodes whose device slots the queued copies read.
         copied: set[NodeId] = set()
 
@@ -1458,7 +1459,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 tracker[ct] -= pending_tokens
                 if node_id is None:
                     if not made_progress:
-                        break
+                        if (
+                            declined_at_full_tokens is None
+                            or tracker[ct] >= walk_quota
+                            or tracker[BASE_COMPONENT_TYPE] == declined_at_full_tokens
+                        ):
+                            break
+                        # A later leaf eviction may have made host space reclaimable.
+                        self.tree_core.evict_device_end(ct)
+                        self.tree_core.evict_device_start(ct, walk_quota)
+                        declined_at_full_tokens = None
+                        continue
                 elif (
                     pending
                     and self.tree_core.is_backuped(node_id)
@@ -1507,6 +1518,11 @@ class UnifiedRadixCache(BasePrefixCache):
                                 node_id,
                             )
                         else:
+                            if (
+                                declined_at_full_tokens is None
+                                and ct in self.window_slots()
+                            ):
+                                declined_at_full_tokens = tracker[BASE_COMPONENT_TYPE]
                             logger.warning(
                                 "write_back: backup failed under host memory "
                                 "pressure but subtree drop declined (node "

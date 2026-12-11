@@ -867,7 +867,7 @@ class SWAComponent(TreeComponent):
         self._evict_device_request_cnt = request_cnt
         self._evict_device_spares_tails = True
         self._evict_device_offered = None
-        self._evict_device_declined = set()
+        self._evict_device_declined.clear()
         if self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_begin()
         self._evict_device_cursor = None
@@ -987,7 +987,7 @@ class SWAComponent(TreeComponent):
             lru.cursor_end()
         self._evict_device_cursor = None
         self._evict_device_offered = None
-        self._evict_device_declined = set()
+        self._evict_device_declined.clear()
         self._evict_device_collapse_leaves = True
         for node in self._evict_device_pending_recheck:
             self._recheck_spared_now(node)

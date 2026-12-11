@@ -591,6 +591,41 @@ class _WriteBackBatchingSuite:
         self.assertEqual(match.host_hit_length, 2 * PAGE)
         cache.sanity_check()
 
+    def test_a_swa_walk_retries_a_leaf_whose_backup_failed_after_a_demote(self):
+        """Demoting a backed leaf makes host room for an earlier declined backup."""
+        window = 4 * PAGE
+        cache, allocator, kv_host, swa_host = hybrid_write_back_cache(
+            self.tree_core_backend,
+            device_tokens=16 * PAGE,
+            swa_device_tokens=16 * PAGE,
+            host_tokens=16 * PAGE,
+            swa_host_tokens=16 * PAGE,
+            sliding_window=window,
+        )
+        short = list(range(PAGE))
+        backed = list(range(100, 100 + window))
+        insert_hybrid_seq(cache, allocator, short)
+        short_leaf = match_seq(cache, short).last_device_node
+        insert_hybrid_seq(cache, allocator, backed)
+        backed_leaf = match_seq(cache, backed).last_device_node
+        cache._execute_and_commit_kv_backup(
+            BackupKV(node_ids=[backed_leaf]), write_back=True
+        )
+        cache.writing_check(write_back=True)
+        self.assertIsNotNone(kv_host.alloc(kv_host.available_size()))
+        self.assertIsNotNone(swa_host.alloc(swa_host.available_size()))
+
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        with mock.patch.object(
+            cache, "_drop_subtree_no_host", return_value=False
+        ) as drop:
+            result = cache.evict(EvictParams(window_num_tokens={name: window + PAGE}))
+
+        self.assertEqual(result.window_num_tokens_evicted[name], window + PAGE)
+        drop.assert_called_once_with(short_leaf, mock.ANY)
+        self.assertTrue(cache.is_backuped(short_leaf))
+        cache.sanity_check()
+
     def test_steady_churn_keeps_host_and_device_accounting(self):
         cache, allocator, host_pool = self._fill_host_with_one_batch()
         for batch in range(1, 6):
