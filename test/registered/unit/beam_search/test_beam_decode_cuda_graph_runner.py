@@ -15,10 +15,13 @@
 
 import itertools
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import torch
 
+from sglang.srt.beam_search import forward_inputs
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
     FixedWidthGraphConfig,
@@ -75,6 +78,22 @@ def _metadata(prompt_lens, decode_lens, width=2) -> BeamAttentionMetadata:
 
 
 class TestBeamGraphInputs(CustomTestCase):
+    def test_vocab_shard_selection_requires_standard_tp_head(self):
+        runner = SimpleNamespace(device="cuda", lora_manager=None, model_config=None)
+        parallel = SimpleNamespace(tp_size=4, lm_head_vp_size=1)
+        with (
+            forward_inputs.envs.SGLANG_ENABLE_BEAM_DECODE_GRAPH.override(True),
+            forward_inputs.envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(
+                False
+            ),
+            patch.object(forward_inputs, "get_parallel", return_value=parallel),
+            patch.object(forward_inputs, "is_cuda", return_value=True),
+            patch.object(forward_inputs, "get_beam_trie_config", return_value=None),
+        ):
+            self.assertTrue(forward_inputs.beam_vocab_shards_enabled(runner))
+            parallel.lm_head_vp_size = 2
+            self.assertFalse(forward_inputs.beam_vocab_shards_enabled(runner))
+
     def test_vocab_shard_graph_only_replays_its_own_output_format(self):
         graph = BeamGraphInputs(
             trie_levels_input=None,

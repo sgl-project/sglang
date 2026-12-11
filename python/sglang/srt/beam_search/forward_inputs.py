@@ -56,6 +56,8 @@ def beam_vocab_shards_enabled(model_runner: ModelRunner) -> bool:
     return (
         envs.SGLANG_ENABLE_BEAM_DECODE_GRAPH.get()
         and get_parallel().tp_size > 1
+        # Candidate exchange uses the TP group, not a separate LM-head group.
+        and get_parallel().lm_head_vp_size == 1
         and model_runner.device == "cuda"
         and is_cuda()
         and model_runner.lora_manager is None
