@@ -123,9 +123,12 @@ class Parallel(msgspec.Struct):
     dwdp_size: A[
         int,
         Arg(
-            help="DWDP (Distributed Weight Data Parallelism) group size. "
-            "When > 1, MoE prefill uses weight prefetch instead of token all-to-all. "
-            "Must equal tp_size. Only supported with --disaggregation-mode null or prefill.",
+            help="MoE DWDP (Distributed Weight Data Parallelism) group size: shards "
+            "the routed experts. When > 1, MoE prefill keeps tokens on-rank and "
+            "prefetches peer expert weights over NVLink instead of a token "
+            "all-to-all. Must equal tp_size. Only supported with "
+            "--disaggregation-mode null or prefill. For the dense (non-expert) "
+            "weights, see --dense-dwdp-size.",
         ),
     ] = 1
     dcp_comm_backend: A[
@@ -259,14 +262,17 @@ class Parallel(msgspec.Struct):
     ] = False
     dense_dwdp_size: A[
         Optional[int],
-        "DWDP for Kimi-K3 KDA projection and shared-expert weights on PD prefill "
-        "workers (--disaggregation-mode prefill) under attention DP: each group of "
-        "this many attention-DP ranks holding the same attention-TP slice keeps 1/N "
-        "of every KDA layer's [q,k,v,g] in-projection and o_proj (and of the shared "
-        "experts when they would be replicated), and gathers a layer's full weights "
-        "over NVLink just before it runs. Must divide the attention-DP size. Saves "
-        "~(1 - 1/N) of those weights per rank (about 53 GB for K3 at attention TP 1, "
-        "N=8) for one layer-weight gather per sharded layer per forward.",
+        "Dense DWDP for Kimi-K3 on PD prefill workers (--disaggregation-mode "
+        "prefill) under attention DP. Unlike --dwdp-size, which shards the routed "
+        "experts in place of the token all-to-all, this shards the dense weights "
+        "every attention-DP rank would otherwise replicate: the KDA and MLA "
+        "projections, plus the shared experts and latent-MoE projections when they "
+        "would be replicated. Each group of this many attention-DP ranks holding "
+        "the same attention-TP slice keeps 1/N of every sharded layer's weights and "
+        "gathers a layer's full weights over NVLink just before it runs. Must "
+        "divide the attention-DP size. Saves ~(1 - 1/N) of those weights per rank "
+        "(about 53 GB for K3 at attention TP 1, N=8) for one layer-weight gather "
+        "per sharded layer per forward.",
     ] = None
     enable_layernorm_sp: A[
         bool,
