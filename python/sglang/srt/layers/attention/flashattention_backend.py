@@ -2982,11 +2982,11 @@ class FlashAttentionBackend(AttentionBackend):
                 )
 
                 # Default: single-token self-attention
-                # Use precomputed scheduler_metadata when available and applicable.
-                # scheduler_metadata is only valid for non-SWA, non-cascade decode.
+                # The precomputed FA3 metadata assumes causal, full-context attention.
                 sched_meta = None
                 if (
                     metadata.scheduler_metadata is not None
+                    and causal
                     and not is_swa_layer
                     and not use_cascade_attn
                     and not pa_swa_active

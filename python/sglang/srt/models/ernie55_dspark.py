@@ -36,6 +36,11 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
+    bind_low_latency_mhc,
+    has_low_latency_gemm_plan,
+)
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
 from sglang.srt.layers.layernorm import RMSNorm, exact_rms_norm
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -53,6 +58,7 @@ from sglang.srt.models.deepseek_v4_dspark import (
     _resolve_dspark_pool,
     build_dspark_v4_confidence_head,
 )
+from sglang.srt.models.deepseek_v4_mhc import AttnOutput
 from sglang.srt.models.dspark import gather_and_crop_vocab, project_through_lm_head
 from sglang.srt.models.ernie55 import (
     Ernie5_5DecoderLayer,
@@ -95,15 +101,26 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
         return self._gated_q_norm_rope(self.q_norm(q), positions, q_out)
 
     def forward(
-        self, x: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        x_quant=None,
+        defer_all_reduce: bool = False,
+    ) -> torch.Tensor | AttnOutput:
         """The HCA attention's signature, so ``Ernie5_5DecoderLayer`` drives it."""
         # Idle ranks have no draft KV rows but still join the MoE collectives.
         if forward_batch.forward_mode.is_idle():
-            return torch.zeros_like(x)
+            zero = torch.zeros_like(x)
+            return AttnOutput(zero) if defer_all_reduce else zero
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
-        kv = self.kv_proj_only(x)
+        x_kv = (
+            x_quant
+            if x_quant is not None and has_low_latency_gemm_plan(self.wkv)
+            else x
+        )
+        kv = self.kv_proj_only(x_kv)
         self._store_block_kv(
             kv=kv,
             positions=positions,
@@ -115,7 +132,12 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
         if self.n_local_heads < _PAD_NUM_HEADS:
             q_padded = x.new_empty(x.shape[0], _PAD_NUM_HEADS, self.head_dim)
             q_out = q_padded[:, : self.n_local_heads]
-        q = self._compute_q(x, positions, q_out=q_out)
+        x_q = (
+            x_quant
+            if x_quant is not None and has_low_latency_gemm_plan(self.wq_a)
+            else x
+        )
+        q = self._compute_q(x_q, positions, q_out=q_out)
         o = attn_backend.forward(
             q=q if q_padded is None else q_padded,
             k=kv,
@@ -144,8 +166,8 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
         o = fused_sigmoid_mul(
             o.reshape(o.shape[0], -1), self._take_gate(), round_sigmoid=True
         )
-        out, _ = self.wo_b(o)
-        return out
+        out, _ = self.wo_b(o, skip_all_reduce=defer_all_reduce)
+        return AttnOutput(out) if defer_all_reduce else out
 
 
 class Ernie5_5DSparkStage(Ernie5_5DecoderLayer):
@@ -229,6 +251,11 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
                 )
                 for stage_id in range(self.num_stages)
             ]
+        )
+        self.mhc_chain = (
+            bind_low_latency_mhc(self.stages, range(self.num_stages), draft=True)
+            if megakernel_enabled()
+            else None
         )
         self.hc_head = Ernie5_5HcHead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -345,7 +372,11 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
             x = input_embeds
         # The draft stages are not the target's layers the recorder counts.
         with get_global_expert_distribution_recorder().disable_this_region():
-            for stage in self.stages:
+            stages = self.stages
+            if self.mhc_chain is not None:
+                x = self.mhc_chain.forward(positions, x, forward_batch, None)
+                stages = ()
+            for stage in stages:
                 x = stage(positions, x, forward_batch, None)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
