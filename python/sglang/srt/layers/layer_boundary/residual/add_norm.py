@@ -39,6 +39,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
     is_cuda,
@@ -56,17 +57,20 @@ _is_sm100_supported = _is_cuda and get_platform().is_sm100
 _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+# The GPT-OSS FP8 dense path (hidden 2880) needs the HIP per-token norm-quant on gfx1250: the Triton
+# group quant pads the row to a power of two and needs group_size to divide it.
+_hip_per_token_norm_quant = not _is_gfx1250_supported or envs.SGLANG_GFX1250_GPT_OSS_DENSE_FP8.get()
 
 
 if _use_aiter:
+    from aiter.ops.rmsnorm import add_rmsnorm_quant as _aiter_add_rmsnorm_quant
+    from aiter.ops.rmsnorm import rmsnorm_quant as _aiter_rmsnorm_quant
+
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype as _aiter_fp8_dtype
     from sglang.srt.layers.layer_boundary.residual import add_norm_hip as _hip
 
     if _is_gfx1250_supported:
         from aiter.ops.triton.fused_fp8_quant import fused_rms_fp8_group_quant
-    else:
-        from aiter.ops.rmsnorm import add_rmsnorm_quant as _aiter_add_rmsnorm_quant
-        from aiter.ops.rmsnorm import rmsnorm_quant as _aiter_rmsnorm_quant
 
     if _is_gfx95_supported:
         from aiter.ops.triton.fused_fp8_quant import fused_rms_fp8_group_quant
@@ -94,7 +98,7 @@ def _fused_rmsnorm_fp8_per_token_quant(
         If residual is None:  (out_fp8, scale)
         If residual provided: ((out_fp8, scale), residual_out)
     """
-    if _is_gfx1250_supported:
+    if not _hip_per_token_norm_quant:
         # per-token quant == group quant with group_size == hidden size, giving
         # an (M, 1) scale.
         N = hidden_states.shape[-1]

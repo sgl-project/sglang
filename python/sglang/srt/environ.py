@@ -1164,6 +1164,12 @@ class Envs:
     # is a diagnostic switch, not a supported off-ramp -- to actually stop
     # serving FP8, drop --quantization fp8.
     SGLANG_DISABLE_GFX1250_FP8_GEMM = EnvBool(False)
+    # gfx1250 GPT-OSS: quantize the BF16 qkv_proj / o_proj weights to FP8 per output channel at load and
+    # run them with per-token FP8 activations (gfx1250_dense_fp8.py). Off by default: changes numerics.
+    SGLANG_GFX1250_GPT_OSS_DENSE_FP8 = EnvBool(False)
+    # With SGLANG_GFX1250_GPT_OSS_DENSE_FP8, also o_proj. Off by default: its BF16 attention output needs a standalone
+    # per-token quant, which costs more than the FP8 GEMM saves at small decode batches.
+    SGLANG_GFX1250_GPT_OSS_DENSE_FP8_O_PROJ = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
     SGLANG_DISABLE_GFX115_KERNELS = EnvBool(False)
