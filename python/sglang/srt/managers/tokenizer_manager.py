@@ -256,6 +256,7 @@ from sglang.srt.utils import (
     get_or_create_event_loop,
     kill_process_tree,
     print_warning_once,
+    write_stderr_signal_safe,
 )
 from sglang.srt.utils.aio_rwlock import RWLock
 from sglang.srt.utils.common import TypeBasedDispatcher
@@ -5502,15 +5503,22 @@ class SignalHandler:
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):
-        logger.error(
+        write_stderr_signal_safe(
             f"SIGQUIT received. {signum=}, {frame=}. It usually means one child failed."
         )
-        # Stop subprocess watchdog before killing processes to prevent false-positive
-        # crash detection during normal shutdown
-        if self.tokenizer_manager._subprocess_watchdog is not None:
-            self.tokenizer_manager._subprocess_watchdog.stop()
-        self.tokenizer_manager.dump_requests_before_crash()
-        kill_process_tree(os.getpid())
+        try:
+            # Stop subprocess watchdog before killing processes to prevent
+            # false-positive crash detection during normal shutdown
+            if self.tokenizer_manager._subprocess_watchdog is not None:
+                self.tokenizer_manager._subprocess_watchdog.stop()
+            self.tokenizer_manager.dump_requests_before_crash()
+        except Exception as exc:
+            # Crash dumping still logs through the normal logger. If that
+            # re-enters stderr, report it here but never skip the process-tree
+            # kill below.
+            write_stderr_signal_safe(f"SIGQUIT cleanup failed: {exc!r}")
+        finally:
+            kill_process_tree(os.getpid())
 
 
 # Note: request abort handling logic
