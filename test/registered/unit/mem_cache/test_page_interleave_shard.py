@@ -1994,6 +1994,11 @@ class TestShardedStorageAttach(CustomTestCase):
                     hicache_storage_layer_partition=1,
                 ),
             ),
+            unittest.mock.patch.object(
+                cache_controller_module,
+                "get_serving",
+                return_value=SimpleNamespace(file_storage_path=None),
+            ),
         ):
             controller.attach_storage_backend(
                 storage_backend=storage_backend,
