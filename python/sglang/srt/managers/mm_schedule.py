@@ -19,7 +19,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
 
@@ -800,9 +800,28 @@ def _frame_group_item(
         },
     )
     group.set_identity(
-        structured_digest(("video_frame_group", item.cache_key, first_patch))
+        structured_digest(
+            ("video_frame_group", item.cache_key, first_patch, num_patches)
+        )
     )
     return group
+
+
+def _frame_group_pack_items(
+    item: MultimodalDataItem, pack: range, per_group: int
+) -> List[MultimodalDataItem]:
+    """A pack as one shorter video per encoder shard, so each shard's tower takes
+    the whole-video path of main, on fewer frames."""
+    t = _video_grid(item)[0]
+    shards = get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
+    shards = min(shards, len(pack))
+    bounds = [pack.start + len(pack) * k // shards for k in range(shards + 1)]
+    return [
+        _frame_group_item(
+            item, first * per_group, min(stop * per_group, t) - first * per_group
+        )
+        for first, stop in zip(bounds, bounds[1:])
+    ]
 
 
 def _frame_group_packs(
@@ -833,19 +852,15 @@ def _frame_group_packs(
 
 def _encode_frame_group_pack(
     data_embedding_func: DataEmbeddingFunc,
-    pack: List[MultimodalDataItem],
+    pack_items: List[MultimodalDataItem],
     device: torch.device,
-) -> List[torch.Tensor]:
-    _move_items_to_device(pack, device, data_embedding_func)
-    pack_embedding = data_embedding_func(pack)
-    if isinstance(pack_embedding, list):
-        assert len(pack_embedding) == len(pack), (len(pack_embedding), len(pack))
-        return [e.reshape(-1, e.shape[-1]) for e in pack_embedding]
-    pack_embedding = pack_embedding.reshape(-1, pack_embedding.shape[-1])
-    token_counts = [
-        sum(end - start + 1 for start, end in group.offsets) for group in pack
-    ]
-    return list(torch.split(pack_embedding, token_counts, dim=0))
+) -> torch.Tensor:
+    _move_items_to_device(pack_items, device, data_embedding_func)
+    embedding = data_embedding_func(pack_items)
+    if isinstance(embedding, list):
+        assert len(embedding) == len(pack_items), (len(embedding), len(pack_items))
+        embedding = torch.cat([e.reshape(-1, e.shape[-1]) for e in embedding])
+    return embedding.reshape(-1, embedding.shape[-1])
 
 
 def _encode_frame_groups(
@@ -859,15 +874,21 @@ def _encode_frame_groups(
     num_groups = -(-t // per_group)
     encoded: Dict[int, torch.Tensor] = {}
     for pack in _frame_group_packs(groups, num_groups, per_group * h * w):
-        pack_items = [
-            _frame_group_item(item, g * per_group, min(per_group, t - g * per_group))
+        rows = _encode_frame_group_pack(
+            data_embedding_func,
+            _frame_group_pack_items(item, pack, per_group),
+            device,
+        )
+        group_tokens = [
+            sum(
+                end - start + 1
+                for start, end in item.offsets[g * per_group : (g + 1) * per_group]
+            )
             for g in pack
         ]
-        for group, rows in zip(
-            pack, _encode_frame_group_pack(data_embedding_func, pack_items, device)
-        ):
+        for group, group_rows in zip(pack, torch.split(rows, group_tokens, dim=0)):
             if group in groups:
-                encoded.setdefault(group, rows)
+                encoded.setdefault(group, group_rows)
     return encoded
 
 
