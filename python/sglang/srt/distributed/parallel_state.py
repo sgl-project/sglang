@@ -3620,6 +3620,14 @@ def abort_distributed_environment() -> None:
     ``destroy_process_group`` is collective and blocks when a peer is gone,
     which on a shutdown path is the common case.
     """
+    # Unlinking the TP owner's name leaves the existing readers' mappings valid.
+    tp_group = _TP
+    if tp_group is not None and tp_group.mq_broadcaster is not None:
+        try:
+            tp_group.mq_broadcaster.close_shared_memory()
+        except Exception:
+            logger.warning("TP shared-memory broadcast close failed", exc_info=True)
+
     if not torch.distributed.is_initialized():
         return
     abort = getattr(torch.distributed.distributed_c10d, "_abort_process_group", None)

@@ -140,11 +140,20 @@ class ShmRingBuffer:
             ),
         )
 
+    def close(self) -> None:
+        shm = getattr(self, "shared_memory", None)
+        if shm is None:
+            return
+        shm.close()
+        if self.is_creator:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+        del self.shared_memory
+
     def __del__(self):
-        if hasattr(self, "shared_memory"):
-            self.shared_memory.close()
-            if self.is_creator:
-                self.shared_memory.unlink()
+        self.close()
 
     @contextmanager
     def get_data(self, current_idx: int):
@@ -267,6 +276,12 @@ class MessageQueue:
         )
 
         logger.debug("Message queue communication handle: %s", self.handle)
+
+    def close_shared_memory(self) -> None:
+        """Release this process's ring buffer attachment without waiting for peers."""
+        buffer = self.handle.buffer
+        if buffer is not None and (self._is_writer or not buffer.is_creator):
+            buffer.close()
 
     def export_handle(self) -> Handle:
         return self.handle
