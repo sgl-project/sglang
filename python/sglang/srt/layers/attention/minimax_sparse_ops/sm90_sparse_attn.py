@@ -42,7 +42,7 @@ def _first_failure(conditions: list[tuple[str, bool]]) -> str:
 
 def resolve_sm90_sparse_attn(
     *,
-    enable_prefill: bool,
+    deterministic: bool,
     is_hip: bool,
     device_capability: Tuple[Optional[int], Optional[int]],
     model_dtype: torch.dtype,
@@ -85,7 +85,9 @@ def resolve_sm90_sparse_attn(
         ("no_hisparse", not hisparse),
     ]
     prefill = common + [
-        ("enabled", enable_prefill),
+        # The kernel and the softmax's split over a tile's blocks depend on the batch,
+        # so a request's bf16 output can change with the requests beside it.
+        ("not_deterministic_mode", not deterministic),
         ("no_msa_prefill", not use_msa),
     ]
     prefill_reason = _first_failure(prefill)
