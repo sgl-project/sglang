@@ -105,6 +105,7 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_hip = is_hip()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
 if _use_aiter_lm_head:
@@ -1600,7 +1601,11 @@ class LogitsProcessor(nn.Module):
             and bool(self.final_logit_softcapping)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            # ROCm: the softcap pass casts a half-precision shard, bitwise as before
+            and (
+                logits.dtype == torch.float32
+                or (_is_hip and logits.dtype in (torch.bfloat16, torch.float16))
+            )
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(

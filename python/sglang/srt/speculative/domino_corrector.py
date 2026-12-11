@@ -15,10 +15,13 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
     resolve_greedy_rows_by_slot,
 )
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+
+_is_hip = is_hip()
 
 
 def _rope_tables(positions: torch.Tensor, head_dim: int, dtype: torch.dtype):
@@ -512,6 +515,29 @@ class CorrectorContext:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
     ) -> torch.Tensor:
+        # the kernel's ring is DFlashDraftKVRing.locs' unpaged one, with a one-row
+        # sink; it reads commit_lens unit-stride and positions as one flat view
+        if (
+            _is_hip
+            and positions.is_cuda
+            and not self.ring.paged
+            and positions.is_contiguous()
+            and commit_lens.is_contiguous()
+        ):
+            from sglang.kernels.ops.speculative.dflash_ring_locs import (
+                dflash_ring_block_locs,
+            )
+
+            # bitwise the ops below, which are fourteen launches on ROCm
+            return dflash_ring_block_locs(
+                req_pool_indices,
+                positions.view(-1),
+                block_size=positions.shape[1],
+                rows_per_req=self.ring.rows_per_req,
+                dcp_size=self.ring.dcp_size,
+                commit_lens=commit_lens,
+                span=self.ring.span,
+            )
         steps = torch.arange(positions.shape[1], device=positions.device)
         # A block may be longer than the window. Only its last committed window
         # has unique ring addresses and will be visible to the next proposal.
@@ -519,6 +545,20 @@ class CorrectorContext:
         keep = (steps < end) & (steps >= end - self.ring.span)
         locs = self.ring.locs(req_pool_indices[:, None], positions)
         return torch.where(keep, locs, 0).flatten()
+
+    def warm_verify_locs(self, max_bs: int, block_size: int) -> None:
+        """Compile the one-launch verify_locs for every batch size before serving."""
+        if not _is_hip:
+            return
+        device = self.kv.device
+        req_pool_indices = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        positions = torch.zeros(max_bs, block_size, dtype=torch.int64, device=device)
+        for lens_dtype in (torch.int32, torch.int64):
+            commit_lens = torch.ones(max_bs, dtype=lens_dtype, device=device)
+            for bs in range(1, max_bs + 1):
+                self.verify_locs(
+                    req_pool_indices[:bs], positions[:bs], commit_lens[:bs]
+                )
 
     def write(self, locs: torch.Tensor, context_kv: torch.Tensor) -> None:
         self.kv[locs] = context_kv
