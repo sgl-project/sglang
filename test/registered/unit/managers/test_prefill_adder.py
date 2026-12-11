@@ -502,10 +502,21 @@ class TestPrefillAdder(CustomTestCase):
             # (chunk budget left, alignment, expected extend_len; None waits)
             (3192, 1024, 3072),
             (700, 1024, None),
-            (3192, None, 3192),
+            # No alignment: the cut is the budget (a page multiple, so the
+            # page-floored and the exact chunk fill agree).
+            (3200, None, 3200),
         ]
-        for budget, grid, expected in cases:
-            with self.subTest(budget=budget, grid=grid):
+        for (budget, grid, expected), exact_fill in itertools.product(
+            cases, (False, True)
+        ):
+            with (
+                self.subTest(budget=budget, grid=grid, exact_fill=exact_fill),
+                patch.object(
+                    prefill_admission,
+                    "_use_exact_chunk_fill",
+                    return_value=exact_fill,
+                ),
+            ):
                 adder = self.create_adder(
                     self.create_running_batch(),
                     page_size=64,
