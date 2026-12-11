@@ -106,10 +106,12 @@ Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a
 --hicache-host-memory-mode cache \
 --hicache-storage-backend file \
 --hicache-storage-key-scheme unified \
---hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH"}'
+--hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH","max_size":0,"min_free_space":0}'
 ```
 
-KV-sharded File storage requires the `unified` key scheme, which selects the `page_unified` host layout and kernel I/O. Leave `max_size` and `min_free_space` disabled in both the extra config and environment on every worker sharing these files.
+KV-sharded File storage requires the `unified` key scheme, which selects the `page_unified` host layout and kernel I/O. A sharded File worker refuses to attach if its effective `max_size` or `min_free_space` is positive. The explicit zeros in the example override inherited `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` and `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE` values.
+
+Keep both limits disabled on unsharded workers that share the same unified keys. An unsharded worker can attach with eviction enabled and remove shared chunks while scanning existing files at startup.
 
 Unified keys identify layer and head chunks by their position in the model, so a page's new owner can read the same files. Sharded and unsharded workers using unified keys can share those files when their model identity, page size, KV dtype, and layer and head chunk boundaries match.
 
@@ -224,7 +226,12 @@ python3 -m sglang.launch_server \
 
 ### Deployment with Local Filesystem Backends
 
-`file` is the minimal reference backend: unbounded, staged, serial file I/O.
+`file` uses staged, serial file I/O and is unbounded by default. Set `max_size`
+or `min_free_space` to enable LRU eviction. For `file`, the extra config takes
+precedence over `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` and
+`SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE`.
+Configure these limits for `fast_file` through its extra config.
+
 For a local NVMe or filesystem tier use `fast_file`. It keeps the same on-disk
 page format and adds direct host-buffer I/O for page-first layouts, parallel
 reads, atomic page publication, and background LRU eviction:
@@ -248,13 +255,35 @@ deployments. The root resolves exactly like the `file` backend's:
 `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR`, then the `file_storage_path`
 extra-config key (`--file-storage-path`), then `/tmp/hicache`; the namespace
 directory keeps its pages apart from `file` pages in the same root.
-`max_size` bounds one namespace as tracked by one process (MLA ranks share a
-namespace and rank 0 owns eviction); `min_free_space` is a floor for the whole
-filesystem. Both are optional. Eviction state and the optional
-`enable_metadata_cache` are process-local, and a completed write means close
-plus rename rather than `fsync`. The module docstring of
-`sglang/srt/mem_cache/storage/fast_file/fast_file_store.py` lists every
-extra-config key.
+
+For both backends, `max_size` caps the bytes each backend instance tracks for
+the files it owns. In `fast_file`, tensor-parallel rank 0 owns eviction when
+MLA ranks share a namespace. Independent instances keep separate eviction state
+even when they write to the same directory.
+
+`min_free_space` uses available space on the filesystem that holds the storage
+root to decide whether to admit a write. Each instance makes this decision
+independently, so concurrent writers can use the same available space. Use a
+filesystem quota if you need one capacity limit across writers. If filesystem
+statistics are unavailable, `file` proceeds without the floor check. With the
+floor enabled, `fast_file` rejects attachment if it cannot read these statistics
+and refuses writes if the statistics become unavailable later.
+
+`fast_file` keeps the optional `enable_metadata_cache` process-local. A completed
+write closes the file and renames it without calling `fsync`. The module
+docstring of `sglang/srt/mem_cache/storage/fast_file/fast_file_store.py` lists
+every extra-config key.
+
+On a shared filesystem, client-side metadata caching can delay visibility of
+pages removed by another client. FastFile checks the destination file size
+before writing and skips a write when the existing file has the expected size.
+A stale filesystem lookup can therefore skip a rewrite even when FastFile's
+`enable_metadata_cache` is off.
+
+When diagnosing delayed visibility on Linux NFS, check the mount's
+directory-entry and attribute caching. `lookupcache=none` revalidates directory
+entries, and `actimeo=0` disables attribute caching. More frequent revalidation
+can increase metadata requests. See the [Linux NFS mount options](https://man7.org/linux/man-pages/man5/nfs.5.html).
 
 ### Deployment with HF3FS
 
