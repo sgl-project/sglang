@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -47,6 +47,71 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             ]
         )
         subprocess.run([sys.executable, "-c", code], check=True)
+
+    def test_prefill_layers_share_one_plan_and_one_block_layout(self):
+        """One prefill plans its SM90 batch once for all layers, and builds the generic
+        block layout once, only if some layer takes the generic path."""
+        ops = "sglang.kernels.ops.attention.minimax_sparse.common.utils"
+        layers = "sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse"
+        lens = torch.tensor([3, 5], dtype=torch.int32)
+        for generic_layers, layouts in (((), 0), ((1, 2), 1)):
+            backend = object.__new__(MiniMaxBF16SparseAttnBackend)
+            vars(backend).update(
+                _linear_verify=False,
+                disable_value_layer_ids={0, 1, 2},
+                _prefill_seqblock_meta=None,
+                _max_seqlen_q=5,
+                _max_seqlen_k=5,
+                fp8_attn_gemm=False,
+                req_to_token=None,
+                block_size_q=1,
+                block_size_k=128,
+                topk_blocks=16,
+                init_blocks=0,
+                local_blocks=1,
+                score_type="max",
+                use_msa=False,
+                page_size=128,
+                _loc_mapping=None,
+                _sm90_prefill_workspace=MagicMock(),
+            )
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_seq_lens=lens,
+                extend_seq_lens_cpu=lens.tolist(),
+                seq_lens=lens,
+                seq_lens_cpu=lens,
+                extend_prefix_lens=torch.zeros_like(lens),
+                req_pool_indices=torch.arange(2),
+            )
+            q = torch.zeros(8, 8, 128)
+
+            def prefill(*args, **kwargs):
+                if layer.layer_id in generic_layers:
+                    kwargs["seqblocks_fn"]()
+                return None, q
+
+            with (
+                patch.object(
+                    MiniMaxBF16SparseAttnBackend,
+                    "_should_skip_extend_kv_store",
+                    return_value=True,
+                ),
+                patch.object(
+                    MiniMaxBF16SparseAttnBackend,
+                    "_get_layer_caches",
+                    return_value=(None,) * 4,
+                ),
+                patch(f"{layers}.minimax_sparse_prefill", side_effect=prefill),
+                patch(f"{ops}.get_cu_seqblocks", return_value=(None,) * 6) as layout,
+            ):
+                for layer_id in range(3):
+                    layer = MagicMock(layer_id=layer_id)
+                    backend.forward_extend(
+                        q, None, None, layer, batch, idx_q=q, idx_k=None, idx_v=None
+                    )
+            backend._sm90_prefill_workspace.plan.assert_called_once()
+            self.assertEqual(layout.call_count, layouts)
 
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from typing import TYPE_CHECKING, Optional
@@ -25,6 +26,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_platform,
     get_schedule,
@@ -211,7 +213,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         total_idx_heads = self._sparse_cfg["sparse_num_index_heads"]
         index_k_pool = self.kv_pool.index_k_pool
         return resolve_sm90_sparse_attn(
-            enable_prefill=envs.SGLANG_OPT_USE_MINIMAX_SM90_SPARSE_PREFILL.get(),
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
             is_hip=self.is_hip,
             device_capability=device_capability,
             model_dtype=runner.model_config.dtype,
@@ -326,6 +328,38 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             prefix_lens = torch.zeros_like(seq_lens)
         return cu_seqlens, seq_lens, prefix_lens
 
+    def _build_prefill_meta(self, forward_batch: ForwardBatch) -> tuple:
+        """What every sparse layer of one prefill shares: the host plan of the SM90
+        kernels, and the generic kernels' block layout, built on first use."""
+        from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+            get_cu_seqblocks,
+        )
+
+        cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(forward_batch)
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        # Bound now: a later metadata init changes the backend's max lengths.
+        max_seqlen_q = self._max_seqlen_q
+
+        @functools.cache
+        def seqblocks():
+            return get_cu_seqblocks(
+                cu_seqlens,
+                max_seqlen_q,
+                self.block_size_q,
+                self.block_size_k,
+                extend_lens,
+            )[:3]
+
+        plan = None
+        if self._sm90_prefill_workspace is not None and extend_lens is not None:
+            plan = self._sm90_prefill_workspace.plan(
+                num_tokens=int(sum(extend_lens)),
+                batch=len(extend_lens),
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=self._max_seqlen_k,
+            )
+        return forward_batch, cu_seqlens, seq_lens, prefix_lens, seqblocks, plan
+
     def _should_skip_extend_kv_store(
         self, forward_batch: ForwardBatch, layer_id: int, save_kv_cache: bool
     ) -> bool:
@@ -401,37 +435,9 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         cached = self._prefill_seqblock_meta
         if cached is None or cached[0] is not forward_batch:
-            cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(forward_batch)
-            from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
-                get_cu_seqblocks,
-            )
-
-            cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = get_cu_seqblocks(
-                cu_seqlens,
-                self._max_seqlen_q,
-                self.block_size_q,
-                self.block_size_k,
-                forward_batch.extend_seq_lens_cpu,
-            )
-            cached = (
-                forward_batch,
-                cu_seqlens,
-                seq_lens,
-                prefix_lens,
-                cu_seqblocks_q,
-                max_seqblock_q,
-                all_seqblock_q,
-            )
+            cached = self._build_prefill_meta(forward_batch)
             self._prefill_seqblock_meta = cached
-        (
-            _,
-            cu_seqlens,
-            seq_lens,
-            prefix_lens,
-            cu_seqblocks_q,
-            max_seqblock_q,
-            all_seqblock_q,
-        ) = cached
+        _, cu_seqlens, seq_lens, prefix_lens, seqblocks_fn, sm90_plan = cached
 
         # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
         if forward_batch.extend_seq_lens_cpu is not None:
@@ -483,9 +489,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             use_msa=self.use_msa,
             seqlens_cpu=forward_batch.extend_seq_lens_cpu,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
-            cu_seqblocks_q=cu_seqblocks_q,
-            max_seqblock_q=max_seqblock_q,
-            all_seqblock_q=all_seqblock_q,
+            seqblocks_fn=seqblocks_fn,
             q_scale=layer.q_scale_float,
             k_scale=layer.k_scale_float,
             v_scale=layer.v_scale_float,
@@ -498,8 +502,10 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             loc_mapping=self._loc_mapping,
             # A quantized O cannot take the DP padding rows appended below.
             out_quant=(out_quant if actual_num_tokens == original_num_tokens else ""),
-            sm90_union_prefill=self._sm90_gate.prefill,
-            sm90_prefill_workspace=self._sm90_prefill_workspace,
+            sm90_prefill_plan=sm90_plan,
+            sm90_prefill_scratch=(
+                self._sm90_prefill_workspace.scratch if sm90_plan is not None else None
+            ),
         )
         if want_topk:
             idx_o, o, reduced_topk_idx = result
