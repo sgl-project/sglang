@@ -1485,6 +1485,9 @@ class Envs:
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
     # f_a_proj, g_a_proj (together; b_proj rides along).
     SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
+    # GLM MLA decode/verify on SM107: W_UK folded into q_b_proj at load, one MXFP8 GEMM [heads x (kv_lora_rank + rope),
+    # q_lora_rank] gives q_lat directly instead of the q_b GEMM + W_UK BMM.
+    SGLANG_OPT_MLA_FOLD_UK_Q_B = EnvBool(False)
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
