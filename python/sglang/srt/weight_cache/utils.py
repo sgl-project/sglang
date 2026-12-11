@@ -59,7 +59,7 @@ def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
     return load_group
 
 
-class PreflightDeviceGuard(TorchFunctionMode):
+class MetaDeviceGuard(TorchFunctionMode):
     """Reject explicit accelerator placement that overrides the meta default."""
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
@@ -77,6 +77,6 @@ class PreflightDeviceGuard(TorchFunctionMode):
             or (device is not None and torch.device(device).type not in ("cpu", "meta"))
         ):
             raise RuntimeError(
-                "Snapshot preflight attempted to allocate accelerator memory"
+                "Meta-device initialization attempted to allocate accelerator memory"
             )
         return func(*args, **kwargs)

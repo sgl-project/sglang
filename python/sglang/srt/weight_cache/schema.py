@@ -141,10 +141,10 @@ class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     # Filled by load-diff, moved by the transport, digested by the validator.
     storages: dict[str, StorageMeta]
     # Tensors, changed values and the expert map; only load-diff decodes it. It
-    # names its own format, which load_diff.preflight checks before any fetch.
+    # names its own format, which load_diff.check_install verifies before any fetch.
     load_diff: bytes
     # The owner's raw load as the validator described it; only the validator reads it.
-    # It names its own format, which validator.preflight checks before any fetch.
+    # It names its own format, which validator.check_format verifies before any fetch.
     attestation: bytes
     # Where the bytes are; only the transport reads it.
     source: dict[str, Any]

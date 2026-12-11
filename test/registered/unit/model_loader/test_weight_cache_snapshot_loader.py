@@ -309,13 +309,13 @@ class TestSnapshotLoader(CustomTestCase):
                 load_diff,
                 record_construction=lambda m: ("diff", id(m), m.post_processed),
                 export=parts["export"],
-                preflight=lambda **kwargs: None,
+                check_install=lambda **kwargs: None,
             ),
             mock.patch.multiple(
                 validator,
                 record_construction=lambda m: ("check", id(m), m.post_processed),
                 attest=parts["attest"],
-                preflight=lambda **kwargs: None,
+                check_format=lambda **kwargs: None,
             ),
             mock.patch.multiple(
                 snapshot_loader,
@@ -462,7 +462,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             mock.patch.multiple(
                 validator,
-                preflight=lambda **kw: None,
+                check_format=lambda **kw: None,
                 record_construction=lambda m: None,
                 validate=lambda **kw: None,
             ),
@@ -747,7 +747,7 @@ class TestSnapshotLoader(CustomTestCase):
     def _read(
         self,
         *,
-        preflight_error=None,
+        check_install_error=None,
         fetch_error=None,
         install_error=None,
         validate_error=None,
@@ -796,11 +796,11 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(
                     storages["proj"].nbytes, manifest.storages["proj"].nbytes
                 )
-                self.preflight_skeleton = skeleton
-                if preflight_error is not None:
-                    raise preflight_error
+                self.prepared_skeleton = skeleton
+                if check_install_error is not None:
+                    raise check_install_error
                 return skeleton
-            self.assertEqual(len(self.vote.calls), 3)  # version, lookup, preflight
+            self.assertEqual(len(self.vote.calls), 3)  # version, lookup, skeleton
             self.assertFalse(storages["proj"].is_meta)
             skeleton.proj.weight = nn.Parameter(
                 storages["proj"].view(torch.float32).reshape(2, 2)
@@ -827,7 +827,7 @@ class TestSnapshotLoader(CustomTestCase):
                 validator,
                 record_construction=lambda m: ("check", m.proj.weight.is_meta),
                 validate=validate,
-                preflight=check_format,
+                check_format=check_format,
             ),
             mock.patch.object(load_diff, "install", install),
         ):
@@ -837,10 +837,10 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_reader_installs_without_post_processing(self):
         model = self._read(zero_copy=True)
-        self.assertIs(model, self.preflight_skeleton)
+        self.assertIs(model, self.prepared_skeleton)
         self.assertFalse(model.post_processed)
         self.assertFalse(model.proj.quant_method.processed)
-        self.assertEqual(len(self.vote.calls), 4)  # version, lookup, preflight, load
+        self.assertEqual(len(self.vote.calls), 4)  # version, lookup, skeleton, load
         self.source.close()
         self.assertFalse(self.transport.closed)
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
@@ -991,7 +991,7 @@ class TestSnapshotLoader(CustomTestCase):
                     validator,
                     record_construction=lambda m: ("check", m.proj.weight.is_meta),
                     validate=lambda **kw: None,
-                    preflight=lambda **kw: None,
+                    check_format=lambda **kw: None,
                 ),
                 mock.patch.object(
                     load_diff,
@@ -1109,9 +1109,9 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(len(self.vote.calls), 2)
         self.assertIn("attestation format 9", self.vote.calls[1].error)
 
-    def test_reader_preflight_failure_votes_before_fetch(self):
+    def test_reader_check_install_failure_votes_before_fetch(self):
         for failures, error, votes in (
-            ({"preflight_error": ValueError("bad manifest")}, "bad manifest", 3),
+            ({"check_install_error": ValueError("bad manifest")}, "bad manifest", 3),
             ({"failing_vote": 2}, "vote 2", 2),
         ):
             with self.subTest(failures=failures):
@@ -1121,7 +1121,7 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(self.transport.closed)
 
-    def test_reader_preflight_rejects_explicit_cuda_allocation(self):
+    def test_reader_skeleton_init_rejects_explicit_cuda_allocation(self):
         class ModelWithCudaAllocation(_TinyModel):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
@@ -1136,7 +1136,7 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "allocate accelerator memory"),
         ):
             self._read()
-        self.assertEqual(len(self.vote.calls), 3)  # version, lookup, preflight
+        self.assertEqual(len(self.vote.calls), 3)  # version, lookup, skeleton
         self.assertEqual(self.transport.fetches, 0)
         self.assertTrue(self.transport.closed)
 
@@ -1150,7 +1150,7 @@ class TestSnapshotLoader(CustomTestCase):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(zero_copy=True, **failures)
-                # version, lookup, preflight, load
+                # version, lookup, skeleton, load
                 self.assertEqual(len(self.vote.calls), 4)
                 if failures.get("failing_vote") is None:
                     self.assertIn(error, self.vote.calls[-1].error)
@@ -1249,7 +1249,7 @@ class TestSnapshotLoader(CustomTestCase):
         rejected = _Source(_load_config(), found=(_manifest(), transport))
         with (
             _topology(tp_rank=0),
-            mock.patch.object(validator, "preflight"),
+            mock.patch.object(validator, "check_format"),
             mock.patch.object(snapshot_loader, "vote", vote := _vote_failing_at(2)),
         ):
             with self.assertRaises(RuntimeError):
@@ -1306,7 +1306,7 @@ class TestSnapshotLoader(CustomTestCase):
         _, calls = self._load_as_rank_1(source)
         self.assertIs(source.origin, snapshot_loader.WeightsOrigin.SNAPSHOT)
         source._read_marker.assert_not_called()  # only the leader reads it
-        self.assertEqual(len(calls), 4)  # version, lookup, preflight, load
+        self.assertEqual(len(calls), 4)  # version, lookup, skeleton, load
         self.assertEqual(calls[1].agree, b"v1")
         self.assertEqual(
             decode_ballots(calls[1:2], LookupBallot),
@@ -1332,7 +1332,7 @@ class TestSnapshotLoader(CustomTestCase):
                 model, calls = self._load_as_rank_1(source, peer_lookup=peer)
                 self.assertIs(source.origin, snapshot_loader.WeightsOrigin.RAW)
                 self.assertTrue(model.post_processed)
-                # version, lookup (falls back), load result — no preflight vote.
+                # version, lookup (falls back), load result — no skeleton vote.
                 self.assertEqual(len(calls), 3)
                 self.assertEqual(transport.closed, bool(staged))
 

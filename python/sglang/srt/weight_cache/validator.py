@@ -31,7 +31,7 @@ def attest(
     raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")
 
 
-def preflight(*, attestation: bytes) -> None:
+def check_format(*, attestation: bytes) -> None:
     """Reader, before any fetch: raise unless this validator reads the format that
     ``attestation`` names."""
     raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")

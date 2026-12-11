@@ -31,12 +31,12 @@ def export(
     no storage: for each such tensor, its dtype, shape, device kind and every
     place that holds it. Install allocates one zeroed tensor per reader for it and binds it
     to all those places, so they still alias each other and no other reader.
-    Export and preflight refuse a field they cannot describe that way.
+    Export and check_install refuse a field they cannot describe that way.
     """
     raise NotImplementedError("load-diff lands with sgl-project/sglang#50943 D1")
 
 
-def preflight(
+def check_install(
     *, skeleton: nn.Module, manifest: SnapshotManifest, spec: LoadSpec
 ) -> None:
     """Check whether this manifest installs on the skeleton without moving bytes.

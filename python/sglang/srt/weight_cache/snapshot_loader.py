@@ -44,7 +44,7 @@ from sglang.srt.weight_cache.config import (
 from sglang.srt.weight_cache.coordinator import Ballot, decode_ballots, vote
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import WeightTransport
-from sglang.srt.weight_cache.utils import PreflightDeviceGuard, resolve_load_group
+from sglang.srt.weight_cache.utils import MetaDeviceGuard, resolve_load_group
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -389,7 +389,7 @@ class SnapshotLoader(BaseModelLoader):
                 # Validate the attestation format BEFORE the lookup vote so an
                 # unknown/corrupt format stops every rank together before any rank
                 # enters _build_skeleton() (which may run constructor collectives).
-                validator.preflight(attestation=manifest.attestation)
+                validator.check_format(attestation=manifest.attestation)
                 extra = self._lookup_agree_extra(spec=spec, manifest=manifest)
                 if type(extra) is not bytes:
                     raise TypeError(
@@ -489,7 +489,7 @@ class SnapshotLoader(BaseModelLoader):
         assert spec is not None
         return spec, raw_only, leader_version
 
-    def _preflight_version(
+    def _prepare_skeleton(
         self,
         *,
         model_config: ModelConfig,
@@ -497,8 +497,8 @@ class SnapshotLoader(BaseModelLoader):
         spec: LoadSpec,
         group: Optional[GroupCoordinator],
     ) -> tuple[nn.Module, Any]:
-        """Build the meta skeleton, preflight ``manifest``, and run Vote 3
-        before any rank fetches bytes."""
+        """Build the meta skeleton, verify ``manifest`` is installable, record
+        the skeleton baseline, and run Vote 3 before any rank fetches bytes."""
         # Every rank agrees on the lookup before any rank builds the reader's
         # skeleton: a model's constructor may run collectives, which a rank that
         # missed would never join.
@@ -506,11 +506,12 @@ class SnapshotLoader(BaseModelLoader):
         constructed: Any = None
         error: Optional[str] = None
         try:
-            skeleton, constructed = self._preflight(
-                model_config=model_config, manifest=manifest, spec=spec
-            )
+            with MetaDeviceGuard():
+                skeleton = self._build_skeleton(model_config)
+                load_diff.check_install(skeleton=skeleton, manifest=manifest, spec=spec)
+                constructed = validator.record_construction(skeleton)
         except Exception as e:
-            logger.exception("Snapshot preflight failed")
+            logger.exception("Snapshot skeleton preparation failed")
             error = repr(e)
         self._vote_or_close(group=group, ballot=Ballot(error=error))
         assert skeleton is not None
@@ -596,7 +597,7 @@ class SnapshotLoader(BaseModelLoader):
 
         1. spec = build_load_spec(...); the leader reads the marker -> version | None
         2. vote(agree=spec.digest(include_rank=False), payload=version)
-        3. hit:  find -> skeleton -> preflight -> fetch -> install -> validate
+        3. hit:  find -> skeleton -> check_install -> fetch -> install -> validate
            miss: fallback loader (owner: construct, record, load, export)
         4. vote(result)
         Sets origin, preloaded_weights_bytes, and has_shared_weights.
@@ -618,7 +619,7 @@ class SnapshotLoader(BaseModelLoader):
             else None
         )
         prepared = (
-            self._preflight_version(
+            self._prepare_skeleton(
                 model_config=model_config, manifest=manifest, spec=spec, group=group
             )
             if manifest is not None
@@ -799,19 +800,6 @@ class SnapshotLoader(BaseModelLoader):
             logger.exception(
                 "Could not close transport for rejected snapshot publication"
             )
-
-    def _preflight(
-        self,
-        *,
-        model_config: ModelConfig,
-        manifest: SnapshotManifest,
-        spec: LoadSpec,
-    ) -> tuple[nn.Module, Any]:
-        with PreflightDeviceGuard():
-            skeleton = self._build_skeleton(model_config)
-            load_diff.preflight(skeleton=skeleton, manifest=manifest, spec=spec)
-            constructed = validator.record_construction(skeleton)
-        return skeleton, constructed
 
     def _preloaded_weights_bytes(
         self,
