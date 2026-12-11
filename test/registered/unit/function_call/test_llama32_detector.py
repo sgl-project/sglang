@@ -185,6 +185,26 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(params["city"], "Tokyo")
         self.assertEqual(params["unit"], "celsius")
 
+    def _stream_args(self, text, chunk_size=3):
+        detector = Llama32Detector()
+        calls = []
+        for i in range(0, len(text), chunk_size):
+            calls.extend(
+                detector.parse_streaming_increment(
+                    text[i : i + chunk_size], self.tools
+                ).calls
+            )
+        self.assertEqual([c.name for c in calls if c.name], ["search"])
+        return json.loads("".join(c.parameters for c in calls if c.parameters))
+
+    def test_streaming_json_args_with_single_quotes(self):
+        """Single quotes inside a JSON string value must survive streaming unchanged."""
+        for query in ["config = {'lr': 0.01, 'epochs': 3}", "He said: 'see you'"]:
+            text = "<|python_tag|>" + json.dumps(
+                {"name": "search", "parameters": {"query": query}}
+            )
+            self.assertEqual(self._stream_args(text), {"query": query})
+
 
 if __name__ == "__main__":
     import unittest
