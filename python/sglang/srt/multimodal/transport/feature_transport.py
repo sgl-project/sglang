@@ -1,10 +1,13 @@
 """How preprocessed multimodal features reach the scheduler."""
 
-from typing import List
+import asyncio
+import functools
+import threading
+from typing import Iterable, List, Optional
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.transport.cuda_ipc import (
     MM_FEATURE_CACHE_SIZE,
     MM_ITEM_MEMORY_POOL_RECYCLE_INTERVAL,
@@ -12,6 +15,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     MmItemMemoryPool,
     get_mm_feature_pool_size_per_worker,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
@@ -25,7 +29,7 @@ def keeps_mm_features_on_device(mm_feature_transport: str) -> bool:
 class MultimodalFeatureTransport:
     """Prepares a processor's features for the scheduler: on CPU or in GPU memory.
 
-    `cuda_ipc` holds a CUDA IPC pool for the processor's lifetime.
+    `cuda_ipc` holds a CUDA IPC pool from its first use.
     """
 
     def __init__(
@@ -43,10 +47,35 @@ class MultimodalFeatureTransport:
         self.use_ipc_pool_handle_cache = (
             self.use_cuda_ipc and envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.get()
         )
-        self.cudaipc_mmfeature_pool = (
-            _create_cuda_ipc_pool(base_gpu_id)
-            if self.use_cuda_ipc and not skip_mm_pool
-            else None
+        # Allocated by get_cuda_ipc_pool, never here: KV sizing reserves the pool as
+        # memory that arrives after the scheduler has read the GPU's free memory.
+        self.cudaipc_mmfeature_pool: Optional[MmItemMemoryPool] = None
+        self._owns_cuda_ipc_pool = self.use_cuda_ipc and not skip_mm_pool
+        self._base_gpu_id = base_gpu_id
+        self._cuda_ipc_pool_lock = threading.Lock()
+        if self._owns_cuda_ipc_pool:
+            # The reservation covers the pool, not this process's CUDA context;
+            # the context is created here, where KV sizing sees it as used memory.
+            _create_cuda_context(base_gpu_id)
+
+    def get_cuda_ipc_pool(self) -> Optional[MmItemMemoryPool]:
+        """The CUDA IPC pool, allocated by the first call; None without one."""
+        if self.cudaipc_mmfeature_pool is None and self._owns_cuda_ipc_pool:
+            with self._cuda_ipc_pool_lock:
+                if self.cudaipc_mmfeature_pool is None:
+                    self.cudaipc_mmfeature_pool = _create_cuda_ipc_pool(
+                        self._base_gpu_id
+                    )
+        return self.cudaipc_mmfeature_pool
+
+    def device_feature_budget_bytes(self) -> int:
+        """Bytes of GPU features this worker's transport pool holds at once."""
+        if not self.keep_mm_features_on_device:
+            return 0
+        if self.use_cuda_ipc and self.cudaipc_mmfeature_pool is None:
+            return 0
+        return get_mm_feature_pool_size_per_worker(
+            MM_FEATURE_CACHE_SIZE, get_serving().tokenizer_worker_num
         )
 
     def precompute_hashes_before_cpu_transfer(
@@ -112,11 +141,58 @@ class MultimodalFeatureTransport:
         if not tensor.is_cuda:
             return tensor
 
-        proxy = self.cudaipc_mmfeature_pool.wrap_tensor(
+        proxy = self.get_cuda_ipc_pool().wrap_tensor(
             tensor,
             use_pool_handle_cache=self.use_ipc_pool_handle_cache,
         )
         return proxy if proxy is not None else tensor.cpu()
+
+
+def _create_cuda_context(base_gpu_id: int) -> None:
+    # zeros, not empty: the first kernel loads its image into the context,
+    # about 90 MiB that an allocation alone leaves for after KV sizing (H200).
+    torch.zeros(1, dtype=torch.uint8, device=f"cuda:{base_gpu_id}")
+
+
+async def move_cuda_ipc_features_to_host(
+    *,
+    mm_inputs_batch: Iterable[Optional[MultimodalProcessorOutput]],
+    pool: Optional[MmItemMemoryPool],
+) -> None:
+    """Replace each published feature with a host copy and return its lease."""
+    updates = [
+        (item, field, value)
+        for mm_inputs in mm_inputs_batch
+        if mm_inputs is not None
+        for item in mm_inputs.mm_items
+        for field, value in (
+            ("feature", item.feature),
+            ("precomputed_embeddings", item.precomputed_embeddings),
+        )
+        if isinstance(value, CudaIpcTensorTransportProxy)
+    ]
+    if updates:
+        # Only this job returns the leases; a cancelled caller must not drop it
+        # from the executor queue before a worker starts it.
+        future = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(_move_proxies_to_host, pool=pool, updates=updates)
+        )
+        await asyncio.shield(future)
+
+
+def _move_proxies_to_host(*, pool: MmItemMemoryPool, updates) -> None:
+    for index, (item, field, proxy) in enumerate(updates):
+        try:
+            setattr(item, field, pool.move_proxy_to_host(proxy))
+        except BaseException:
+            for _, _, pending in updates[index:]:
+                try:
+                    pool.cancel_proxy(pending)
+                except Exception:
+                    logger.warning(
+                        "Failed to return a CUDA IPC pool lease", exc_info=True
+                    )
+            raise
 
 
 def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
@@ -149,7 +225,7 @@ def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
 
 def move_feature_to_cpu(value):
     if isinstance(value, torch.Tensor):
-        return value.cpu()
+        return copy_to_host(value)
     if isinstance(value, list):
         return [move_feature_to_cpu(v) for v in value]
     if isinstance(value, tuple):
