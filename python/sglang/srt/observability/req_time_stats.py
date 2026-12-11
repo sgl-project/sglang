@@ -249,6 +249,12 @@ class RequestStage:
         metrics_is_observed=True,
     )
 
+    DECODE_QUICK_FINISH = RequestStageConfig(
+        "quick_finish",
+        level=1,
+        metrics_is_observed=True,
+    )
+
     # speculative decode
     SPEC_DRAFT = RequestStageConfig(
         "spec_draft",
@@ -1079,6 +1085,13 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_quick_finish_time(self, ts=None):
         ts = ts or time.perf_counter()
+        prebuilt_finish = self.decode_prebuilt_finish_time
+        if 0 < prebuilt_finish <= ts:
+            # fake_output ended at prebuilt_finish. Emit only the remaining
+            # interval, before set_completion_time aborts the trace context.
+            stage = RequestStage.DECODE_QUICK_FINISH
+            self.observe_per_stage_req_latency(stage, ts - prebuilt_finish)
+            self.trace_slice(stage, prebuilt_finish, ts)
         self.set_completion_time(ts)
         self.forward_entry_time = ts
 

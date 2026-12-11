@@ -332,5 +332,59 @@ class TestStorageAdmissionWait(CustomTestCase):
             self.assertIsNone(stats.storage_staging_wait_s)
 
 
+class TestQuickFinishStage(CustomTestCase):
+    def test_quick_finish_only_measures_the_tail_after_fake_output(self):
+        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+        stats.metrics_collector = mock.Mock()
+        stats.last_forward_entry_time = 1.0
+        stats.trace_ctx = mock.Mock(tracing_enable=True)
+
+        with mock.patch.object(stats, "trace_slice") as trace_slice:
+            events = mock.Mock()
+            events.attach_mock(trace_slice, "slice")
+            events.attach_mock(stats.trace_ctx.abort, "abort")
+            stats.set_decode_prebuilt_finish_time(ts=1.25)
+            stats.set_quick_finish_time(ts=1.375)
+
+        self.assertEqual(
+            stats.metrics_collector.observe_per_stage_req_latency.call_args_list,
+            [mock.call("fake_output", 0.25), mock.call("quick_finish", 0.125)],
+        )
+        self.assertEqual(
+            events.mock_calls,
+            [
+                mock.call.slice(rts.RequestStage.DECODE_FAKE_OUTPUT, 1.0, 1.25),
+                mock.call.slice(rts.RequestStage.DECODE_QUICK_FINISH, 1.25, 1.375),
+                mock.call.abort(),
+            ],
+        )
+        self.assertEqual(stats.completion_time, 1.375)
+        self.assertEqual(stats.forward_entry_time, 1.375)
+
+    def test_quick_finish_without_a_valid_prebuilt_timestamp(self):
+        for prebuilt_time in (0.0, 1.5):
+            with self.subTest(prebuilt_time=prebuilt_time):
+                stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+                stats.metrics_collector = mock.Mock()
+                stats.decode_prebuilt_finish_time = prebuilt_time
+
+                with mock.patch.object(stats, "trace_slice") as trace_slice:
+                    stats.set_quick_finish_time(ts=1.375)
+
+                stats.metrics_collector.observe_per_stage_req_latency.assert_not_called()
+                trace_slice.assert_not_called()
+                self.assertEqual(stats.completion_time, 1.375)
+
+    def test_quick_finish_with_telemetry_off(self):
+        stats = rts.SchedulerReqTimeStats()
+        self.assertFalse(stats.enable_metrics)
+        self.assertFalse(stats.trace_ctx.tracing_enable)
+        stats.last_forward_entry_time = 1.0
+        stats.set_decode_prebuilt_finish_time(ts=1.25)
+        stats.set_quick_finish_time(ts=1.375)
+        self.assertEqual(stats.completion_time, 1.375)
+        self.assertEqual(stats.forward_entry_time, 1.375)
+
+
 if __name__ == "__main__":
     unittest.main()
