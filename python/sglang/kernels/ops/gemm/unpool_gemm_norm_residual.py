@@ -127,11 +127,13 @@ def unpool_gemm_norm_residual_tlx(
     pre_eps: float,
     *,
     pre_bf16: bool = False,
+    stream_bf16: torch.Tensor | None = None,
 ):
     """``unpool_gemm_norm_residual`` on gfx950 TLX kernels: the vendored ``tlx.ops.mm`` for the unpooler GEMM, then
     ``tlx.ops.norm_residual_norm`` for the boundary, with the same BF16 rounding points (the FP32 sums run in
     another order). Faster than the split-K form on MI355X at every width the fused path serves (1-16 rows)
     except single rows, which the TLX GEMM rejects (see ``unpool_gemm_norm_residual_tlx_supported``).
+    ``stream_bf16``: optional BF16 view that also receives the new stream (the DFLASH aux capture).
     """
     from sglang.kernels.ops.gemm.tlx import linear
     from sglang.kernels.ops.layernorm.tlx import norm_residual_norm
@@ -147,4 +149,5 @@ def unpool_gemm_norm_residual_tlx(
         post_eps=post_eps,
         pre_eps=pre_eps,
         pre_norm_bf16=pre_bf16,
+        stream_bf16=stream_bf16,
     )

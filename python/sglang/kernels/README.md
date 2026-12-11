@@ -197,7 +197,7 @@ the header and the import edits listed here, and update its commit.
 | `gemm/tlx_mm_invariance.py` | `_invariance.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py` |
 | `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `87abb3f5a` | none |
 | `layernorm/tlx_rmsnorm.py` | `kernels/norm/gfx950.py` | `87abb3f5a` | `UnsupportedOp` from `jit/utils/tlx_runtime.py` |
-| `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | none |
+| `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | `norm_residual_norm` takes an optional `stream_bf16` view (any row stride) that also receives the new stream in BF16, for the DFLASH aux capture |
 | `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `87abb3f5a` | none |
 | `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
 | `communication/tlx_allreduce.py` | `kernels/allreduce/gfx950.py` | `cd4203881` | `DevicePtr`, `IpcBuffer` and the allocation flags from `communication/tlx_allreduce_ipc.py` |

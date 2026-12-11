@@ -69,6 +69,9 @@ def _tlx_kernel(
     GATE: tl.constexpr,
     GATE_PER_CHANNEL: tl.constexpr,
     PRE_NORM_BF16: tl.constexpr,
+    STREAM_BF16=None,
+    stream_bf16_stride=0,
+    HAS_STREAM_BF16: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     layout: tl.constexpr = tlx.layout(
@@ -101,6 +104,9 @@ def _tlx_kernel(
     new_stream = tlx.require_layout(new_stream, layout, pin=True)
     # A buffer access moves at most 128 bits: 8 BF16 or 4 FP32 elements.
     tlx.buffer_store(new_stream, NEW_STREAM + row * H, offs, contiguity=4)
+    if HAS_STREAM_BF16:
+        tlx.buffer_store(tlx.require_layout(new_stream.to(tl.bfloat16), layout, pin=True),
+                         STREAM_BF16 + row * stream_bf16_stride, offs, contiguity=8)
 
     pre_input = new_stream
     if PRE_NORM_BF16:
@@ -131,6 +137,9 @@ def _plain_kernel(
     GATE_PER_CHANNEL: tl.constexpr,
     PRE_NORM_BF16: tl.constexpr,
     ROW64: tl.constexpr,
+    STREAM_BF16=None,
+    stream_bf16_stride=0,
+    HAS_STREAM_BF16: tl.constexpr = False,
 ):
     # 32-bit offsets let the compiler use buffer loads and stores.
     row = tl.program_id(0).to(tl.int64) if ROW64 else tl.program_id(0)
@@ -153,7 +162,8 @@ def _plain_kernel(
     else:
         post_weight = 0.0
     _plain_row(branch, stream, alpha, beta, post_weight, pre_weight, row * H, OUTPUT, NEW_STREAM, ALPHA, BETA, post_eps,
-               pre_eps, H, POST_INPUT_SCALE, HAS_POST_WEIGHT, HAS_PRE_WEIGHT, GATE, GATE_PER_CHANNEL, PRE_NORM_BF16)
+               pre_eps, H, POST_INPUT_SCALE, HAS_POST_WEIGHT, HAS_PRE_WEIGHT, GATE, GATE_PER_CHANNEL, PRE_NORM_BF16,
+               STREAM_BF16=STREAM_BF16, stream_bf16_base=row * stream_bf16_stride, HAS_STREAM_BF16=HAS_STREAM_BF16)
 
 
 @triton.jit
@@ -178,6 +188,9 @@ def _persistent_kernel(
     PRE_NORM_BF16: tl.constexpr,
     ROW64: tl.constexpr,
     STREAMING: tl.constexpr,
+    STREAM_BF16=None,
+    stream_bf16_stride=0,
+    HAS_STREAM_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     programs = tl.num_programs(0)
@@ -203,14 +216,17 @@ def _persistent_kernel(
         stream = tl.load(STREAM + base + offs, cache_modifier=".cg" if STREAMING else "")
         _plain_row(branch, stream, alpha, beta, post_weight, pre_weight, base, OUTPUT, NEW_STREAM, ALPHA, BETA,
                    post_eps, pre_eps, H, POST_INPUT_SCALE, HAS_POST_WEIGHT, HAS_PRE_WEIGHT, GATE, GATE_PER_CHANNEL,
-                   PRE_NORM_BF16, ".cs" if STREAMING else "")
+                   PRE_NORM_BF16, ".cs" if STREAMING else "", STREAM_BF16=STREAM_BF16,
+                   stream_bf16_base=(row.to(tl.int64) if ROW64 else row) * stream_bf16_stride,
+                   HAS_STREAM_BF16=HAS_STREAM_BF16)
 
 
 @triton.jit
 def _plain_row(branch, stream, alpha, beta, post_weight, pre_weight, base, OUTPUT, NEW_STREAM, ALPHA, BETA, post_eps,
                pre_eps, H: tl.constexpr, POST_INPUT_SCALE: tl.constexpr, HAS_POST_WEIGHT: tl.constexpr,
                HAS_PRE_WEIGHT: tl.constexpr, GATE: tl.constexpr, GATE_PER_CHANNEL: tl.constexpr,
-               PRE_NORM_BF16: tl.constexpr, STORE_CACHE: tl.constexpr = ""):
+               PRE_NORM_BF16: tl.constexpr, STORE_CACHE: tl.constexpr = "", STREAM_BF16=None, stream_bf16_base=0,
+               HAS_STREAM_BF16: tl.constexpr = False):
     offs = tl.arange(0, H)
     mask = offs < H
     post_input = branch.to(tl.float32)
@@ -229,6 +245,8 @@ def _plain_row(branch, stream, alpha, beta, post_weight, pre_weight, base, OUTPU
     else:
         new_stream = stream + normed_branch
     tl.store(NEW_STREAM + base + offs, new_stream, mask=mask, cache_modifier=STORE_CACHE)
+    if HAS_STREAM_BF16:
+        tl.store(STREAM_BF16 + stream_bf16_base + offs, new_stream.to(tl.bfloat16), mask=mask, cache_modifier=STORE_CACHE)
 
     pre_input = new_stream
     if PRE_NORM_BF16:
@@ -241,8 +259,11 @@ def _plain_row(branch, stream, alpha, beta, post_weight, pre_weight, base, OUTPU
 
 
 def norm_residual_norm(stream, branch, post_weight, post_norm_input_scale, pre_weight, alpha, beta, post_eps, pre_eps,
-                       pre_norm_bf16, out, new_stream):
+                       pre_norm_bf16, out, new_stream, *, stream_bf16=None):
+    # stream_bf16 (local edit): optional [M, H] BF16 view, unit column stride, that also receives the new stream.
     M, H = branch.shape
+    if stream_bf16 is not None:
+        assert stream_bf16.dtype == torch.bfloat16 and stream_bf16.shape == (M, H) and stream_bf16.stride(1) == 1
     if out is None:
         out = torch.empty(M, H, device=branch.device, dtype=torch.bfloat16)
     if new_stream is None:
@@ -270,6 +291,8 @@ def norm_residual_norm(stream, branch, post_weight, post_norm_input_scale, pre_w
         GATE_PER_CHANNEL=alpha is not None and alpha.numel() == H,
         PRE_NORM_BF16=pre_norm_bf16,
     )
+    if stream_bf16 is not None:
+        flags.update(STREAM_BF16=stream_bf16, stream_bf16_stride=stream_bf16.stride(0), HAS_STREAM_BF16=True)
     num_cus = torch.cuda.get_device_properties(branch.device).multi_processor_count
     kind = pick_kernel(M, H, num_cus)
     if kind == "tlx":

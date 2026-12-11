@@ -49,14 +49,18 @@ class AuxHiddenStatePacker:
     ) -> AuxHiddenStatePacker:
         return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
 
-    def slot(self, like: torch.Tensor) -> torch.Tensor:
-        """Take the next capture's view of the packed buffer, shaped like ``like``,
-        for a producer that writes it in place."""
+    def slot(
+        self, like: torch.Tensor, dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        """Take the next capture's view of the packed buffer, shaped like ``like`` and of
+        ``dtype`` (default ``like.dtype``), for a producer that writes it in place."""
+        dtype = like.dtype if dtype is None else dtype
         if self._buffer is None:
             self._buffer = like.new_empty(
-                (*like.shape[:-1], int(like.shape[-1]) * self._num_captures)
+                (*like.shape[:-1], int(like.shape[-1]) * self._num_captures),
+                dtype=dtype,
             )
-        return self.slot_of(like.shape, like.dtype)
+        return self.slot_of(like.shape, dtype)
 
     def slot_of(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
         """``slot`` for a capture of ``shape`` and ``dtype``; needs the ``out``
@@ -74,8 +78,9 @@ class AuxHiddenStatePacker:
         self._idx += 1
         return self._buffer[..., start : start + self._feature_size]
 
-    def append(self, hidden: torch.Tensor) -> None:
-        self.slot(hidden).copy_(hidden)
+    def append(self, hidden: torch.Tensor, dtype: Optional[torch.dtype] = None) -> None:
+        """Copy ``hidden`` into the next slot, cast to ``dtype`` by the copy itself."""
+        self.slot(hidden, dtype).copy_(hidden)
 
     def extend(self, hiddens: Iterable[torch.Tensor]) -> None:
         for hidden in hiddens:

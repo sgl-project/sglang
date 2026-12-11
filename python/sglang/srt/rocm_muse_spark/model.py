@@ -1709,10 +1709,12 @@ class MuseSpark1xDecoderLayer(nn.Module):
         pre_norm_dtype: torch.dtype | None = None,
         sp: SPShape | None = None,
         attn_input_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        aux_out: torch.Tensor | None = None,
     ):
         """Under sequence parallelism (``sp``) ``stream`` / ``attn_input`` are this rank's
         token shard; attention and the experts still see every token. With ``ffn_boundary`` returns
-        (stream, next attention input, its FP8 copy or None)."""
+        (stream, next attention input, its FP8 copy or None), and ``aux_out`` (BF16, the DFLASH capture
+        slot) receives the new stream: written by the TLX boundary kernel itself, else copied."""
         attn_input = (
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
@@ -1793,6 +1795,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     ffn_boundary._post_norm.eps,
                     ffn_boundary._pre_norm.eps,
                     pre_bf16=pre_norm_dtype is torch.bfloat16,
+                    stream_bf16=aux_out,
                 )
                 return stream, next_attn_input, None
             next_attn_input, stream = unpool_gemm_norm_residual(
@@ -1811,6 +1814,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 pre_bf16=pre_norm_dtype is torch.bfloat16,
                 num_warps=16,
             )
+            _copy_aux(aux_out, stream)
             return stream, next_attn_input, None
         fold_unpool = self.is_moe_layer and fold_unpool_applies(
             ffn_boundary, sp, prefill_fp8
@@ -1861,6 +1865,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             next_attn_input, stream, _, fp8, scale = ffn_boundary.forward_fp8(
                 stream, ffn_output, branch_dtype=torch.bfloat16
             )
+            _copy_aux(aux_out, stream)
             return stream, next_attn_input, (fp8, scale)
         next_attn_input, stream, _ = ffn_boundary.forward(
             stream,
@@ -1868,6 +1873,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             branch_dtype=torch.bfloat16,
             pre_norm_dtype=pre_norm_dtype,
         )
+        _copy_aux(aux_out, stream)
         return stream, next_attn_input, None
 
     def self_attn_input_norm(self, stream: torch.Tensor) -> torch.Tensor:
@@ -2017,8 +2023,13 @@ class MuseSpark1xModel(nn.Module):
             hidden_states = self.embed_norm(hidden_states)
         stream = hidden_states.to(self.residual_dtype)
         # DFLASH draft context: the residual stream after each listed layer, read
-        # in operator dtype (bf16) like the CUDA model does.
-        aux_hidden_states: list[torch.Tensor] = []
+        # in operator dtype (bf16) like the CUDA model does. Unsharded, each capture is one converting copy into the
+        # packed buffer (the decode graph's own when it has one); sequence-parallel shards are gathered as a list.
+        aux_hidden_states: list[torch.Tensor] | AuxHiddenStatePacker = (
+            AuxHiddenStatePacker.for_batch(forward_batch, len(self.layers_to_capture))
+            if self.layers_to_capture and sp is None
+            else []
+        )
         if self._ffn_boundaries is not None and stream.shape[0] > 0:
             if sp is not None and input_embeds is not None:
                 stream = sp_shard(stream, sp)
@@ -2050,6 +2061,14 @@ class MuseSpark1xModel(nn.Module):
             )
             with tuned:
                 for i, layer in enumerate(self.layers):
+                    capture = i in self.layers_to_capture
+                    # The packed capture slot goes to the layer, whose boundary fills it.
+                    aux_out = (
+                        aux_hidden_states.slot(stream, torch.bfloat16)
+                        if capture
+                        and isinstance(aux_hidden_states, AuxHiddenStatePacker)
+                        else None
+                    )
                     stream, attn_input, attn_input_fp8 = layer(
                         positions,
                         stream,
@@ -2059,13 +2078,14 @@ class MuseSpark1xModel(nn.Module):
                         pre_norm_dtype=final_pre_norm_dtype if i == last else None,
                         sp=sp,
                         attn_input_fp8=attn_input_fp8,
+                        aux_out=aux_out,
                     )
-                    if i in self.layers_to_capture:
+                    if capture and aux_out is None:
                         if sp_pack is not None:
                             # the FP32 -> BF16 cast writes the packer's next slot in place
                             sp_pack.slot_of(stream.shape, torch.bfloat16).copy_(stream)
                         else:
-                            aux_hidden_states.append(stream.to(torch.bfloat16))
+                            _capture_aux(aux_hidden_states, stream)
             # == self.norm(norm_input).to(bf16) from the last boundary
             hidden_states = attn_input
             if sp is not None:
@@ -2092,12 +2112,28 @@ class MuseSpark1xModel(nn.Module):
             for i, layer in enumerate(self.layers):
                 stream = layer(positions, stream, forward_batch)
                 if i in self.layers_to_capture:
-                    aux_hidden_states.append(stream.to(torch.bfloat16))
+                    _capture_aux(aux_hidden_states, stream)
             norm_input = stream.to(torch.bfloat16)
             hidden_states = self.norm(norm_input).to(torch.bfloat16)
         if self.layers_to_capture:
+            if isinstance(aux_hidden_states, AuxHiddenStatePacker):
+                aux_hidden_states = aux_hidden_states.finalize()
             return hidden_states, aux_hidden_states
         return hidden_states
+
+
+def _copy_aux(aux_out: torch.Tensor | None, stream: torch.Tensor) -> None:
+    if aux_out is not None:
+        aux_out.copy_(stream)
+
+
+def _capture_aux(
+    aux: list[torch.Tensor] | AuxHiddenStatePacker, stream: torch.Tensor
+) -> None:
+    if isinstance(aux, AuxHiddenStatePacker):
+        aux.append(stream, dtype=torch.bfloat16)
+    else:
+        aux.append(stream.to(torch.bfloat16))
 
 
 class MuseSparkModel(nn.Module):
@@ -2312,6 +2348,10 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
+
+    def get_aux_hidden_states_width(self) -> int:
+        decoder = self.model.language_model
+        return len(decoder.layers_to_capture) * decoder.config.hidden_size
 
     def get_layers(self):
         return self.model.layers

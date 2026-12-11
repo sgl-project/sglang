@@ -39,8 +39,10 @@ def norm_residual_norm(
     post_eps: float,
     pre_eps: float,
     pre_norm_bf16: bool,
+    stream_bf16: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(output, new_stream)``; ``alpha``/``beta`` FP32 ``(H,)`` or ``(1,)``, both or neither."""
+    """``(output, new_stream)``; ``alpha``/``beta`` FP32 ``(H,)`` or ``(1,)``, both or neither. ``stream_bf16``: optional
+    ``[M, H]`` BF16 view (unit column stride) that also receives the new stream."""
     from sglang.kernels.ops.layernorm.tlx_norm_residual_norm import (
         norm_residual_norm as _norm_residual_norm,
     )
@@ -58,4 +60,5 @@ def norm_residual_norm(
         pre_norm_bf16,
         None,
         None,
+        stream_bf16=stream_bf16,
     )
