@@ -9,13 +9,17 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Declared routes neither imported app has: the dumper's (registered under
 # DUMPER_SERVER_PORT=reuse), the metrics mount (added at launch) and the Rust
-# server's routes under it, and the Rust server's relay.
+# server's routes under it, the Rust server's relay, and the
+# EncoderBootstrapServer routes (served on encoder_bootstrap_port).
 SERVED_ELSEWHERE = {
     "/dumper/{method}",
     "/metrics",
     "/metrics/",
     "/metrics/{path:path}",
     "/internal/peer",
+    "/list_encoder_urls",
+    "/register_encoder_url",
+    "/unregister_encoder_url",
 }
 
 # Routes only the diffusion server serves; its app needs the diffusion extra, so

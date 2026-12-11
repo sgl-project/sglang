@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from enum import IntEnum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 import aiohttp
 import numpy as np
@@ -54,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.auth import add_api_key_middleware
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -98,6 +100,61 @@ def _mark_keep_device_embedding(mm_inputs) -> None:
         item.keep_device_embedding = True
 
 
+_ALLOWED_ENCODER_URL_SCHEMES = frozenset({"http", "https", "grpc"})
+_MAX_ENCODER_URL_LEN = 2048
+
+
+def _normalize_and_validate_encoder_url(
+    url: object,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate and normalize an encoder URL for EncoderBootstrapServer.
+
+    Returns ``(normalized_url, None)`` if valid, or ``(None, error_message)``
+    if invalid.  Normalizes scheme case and strips trailing slashes so downstream
+    ``f"{url}/health"`` probes never produce ``//health`` 404s.
+    """
+    if not isinstance(url, str) or not url:
+        return None, "Missing or empty 'url' field"
+    if len(url) > _MAX_ENCODER_URL_LEN:
+        return (
+            None,
+            f"Invalid 'url' field: exceeds maximum length ({_MAX_ENCODER_URL_LEN})",
+        )
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        return (
+            None,
+            "Invalid 'url' field: must not contain whitespace or control characters",
+        )
+    if "?" in url or "#" in url or "\\" in url:
+        return (
+            None,
+            "Invalid 'url' field: query, fragment, and backslash are not allowed",
+        )
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None, "Invalid 'url' field: malformed URL"
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_ENCODER_URL_SCHEMES or not url.lower().startswith(
+        f"{scheme}://"
+    ):
+        return None, "Invalid 'url' field: scheme must be http, https, or grpc"
+    if parsed.username is not None or parsed.password is not None:
+        return None, "Invalid 'url' field: embedded credentials are not allowed"
+    if not parsed.hostname:
+        return None, "Invalid 'url' field: missing hostname"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "Invalid 'url' field: invalid port"
+    if port is not None and port == 0:
+        return None, "Invalid 'url' field: invalid port"
+    if parsed.path and ".." in parsed.path.split("/"):
+        return None, "Invalid 'url' field: path traversal is not allowed"
+    normalized = f"{scheme}{url[len(scheme) :]}".rstrip("/")
+    return normalized, None
+
+
 class EncoderBootstrapServer:
     """Lightweight bootstrap server for dynamic encoder discovery.
 
@@ -128,9 +185,13 @@ class EncoderBootstrapServer:
         health_check_interval: Optional[float] = None,
         health_check_timeout: Optional[float] = None,
         evicted_ttl: Optional[float] = None,
+        api_key: Optional[str] = None,
+        admin_api_key: Optional[str] = None,
     ):
         self.host = host
         self.port = port
+        self._api_key = api_key
+        self._admin_api_key = admin_api_key
         self._urls: List[str] = urls if urls is not None else []
         self._lock = threading.Lock()
         self._server: Optional[uvicorn.Server] = None  # set in _run_server
@@ -176,6 +237,9 @@ class EncoderBootstrapServer:
         self.app = FastAPI(
             lifespan=lifespan, openapi_url=None, **fastapi_telemetry_disabled_kwargs()
         )
+        add_api_key_middleware(
+            self.app, get_keys=lambda: (self._api_key, self._admin_api_key)
+        )
 
         @self.app.get("/health")
         async def _health() -> Response:
@@ -184,21 +248,19 @@ class EncoderBootstrapServer:
         @self.app.post("/register_encoder_url")
         async def _register(data: dict):
             url = data.get("url") if isinstance(data, dict) else None
-            if not url:
-                return ORJSONResponse(
-                    {"error": "Missing or empty 'url' field"}, status_code=400
-                )
-            self.register(url)
+            normalized_url, err = _normalize_and_validate_encoder_url(url)
+            if err is not None:
+                return ORJSONResponse({"error": err}, status_code=400)
+            self.register(normalized_url)
             return Response("OK")
 
         @self.app.delete("/unregister_encoder_url")
         async def _unregister(data: dict):
             url = data.get("url") if isinstance(data, dict) else None
-            if not url:
-                return ORJSONResponse(
-                    {"error": "Missing or empty 'url' field"}, status_code=400
-                )
-            self.unregister(url)
+            normalized_url, err = _normalize_and_validate_encoder_url(url)
+            if err is not None:
+                return ORJSONResponse({"error": err}, status_code=400)
+            self.unregister(normalized_url)
             return Response("OK")
 
         @self.app.get("/list_encoder_urls")
@@ -339,6 +401,18 @@ class EncoderBootstrapServer:
     # Lifecycle                                                          #
     # ------------------------------------------------------------------ #
     def _run_server(self):
+        if (
+            not self._api_key
+            and not self._admin_api_key
+            and self.host not in ("127.0.0.1", "localhost", "::1")
+        ):
+            logger.warning(
+                "EncoderBootstrapServer is listening on non-loopback host "
+                "%s:%s without --api-key or --admin-api-key; encoder "
+                "registration endpoints are unauthenticated.",
+                self.host,
+                self.port,
+            )
         config = uvicorn.Config(
             self.app,
             host=self.host,
