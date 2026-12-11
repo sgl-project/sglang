@@ -32,6 +32,7 @@ use tonic::server::{Grpc, NamedService, ServerStreamingService, UnaryService};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
+use tonic_types::{ErrorDetails, StatusExt};
 
 type Replies<T> = BoxStream<'static, Result<T, Status>>;
 type Handler =
@@ -758,6 +759,50 @@ async fn errors_arrive_as_grpc_status() {
     }
     codes.sort_by_key(|code| *code as i32);
     assert_eq!(codes, [Code::Internal, Code::Unavailable]);
+}
+
+#[tokio::test]
+async fn render_fingerprint_mismatch_preserves_grpc_details() {
+    let mut expected = Status::with_error_details(
+        Code::FailedPrecondition,
+        "Caller and worker render fingerprints differ",
+        ErrorDetails::with_error_info(
+            "RENDER_FINGERPRINT_MISMATCH",
+            "sglang.api.v1",
+            HashMap::new(),
+        ),
+    );
+    expected
+        .metadata_mut()
+        .insert("x-request-id", "fingerprint-test".parse().unwrap());
+    let worker_status = expected.clone();
+    let port = MockEngine::default()
+        .stream(
+            "Generate",
+            move |_: tonic::Request<proto::GenerateRequest>| {
+                stream::iter([Err::<proto::GenerateStreamItem, _>(worker_status.clone())]).boxed()
+            },
+        )
+        .start()
+        .await;
+    let mut client = serve_grpc(router_ctx(&[(
+        WorkerMode::Plain,
+        "http://127.0.0.1:1",
+        Some(port),
+    )]))
+    .await;
+    for streaming in [false, true] {
+        let status = collect(client.generate(generate(streaming)).await)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), expected.code());
+        assert_eq!(status.message(), expected.message());
+        assert_eq!(status.details(), expected.details());
+        assert_eq!(
+            status.metadata().get("x-request-id"),
+            expected.metadata().get("x-request-id")
+        );
+    }
 }
 
 #[tokio::test]

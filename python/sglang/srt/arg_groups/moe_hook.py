@@ -371,6 +371,46 @@ def validate_ascend_ops_config(view: Any) -> dict:
     return {}
 
 
+def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
+    """SM120 runs FP4-expert checkpoints on FlashInfer's cake MegaMOE kernel."""
+    cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    if (
+        resolved_view(server_args).quantization in ("mxfp8", "modelopt_fp4")
+        or not model_config.is_fp4_experts
+    ):
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 supports only FP4-expert (MXFP4) "
+            "checkpoints such as DeepSeek-V4-Flash."
+        )
+    if cfg.tp_size < 2:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 requires an expert-parallel size of at "
+            "least 2."
+        )
+    if cfg.enable_eplb:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 does not support --enable-eplb; static "
+            "expert placement (--init-expert-location, "
+            "--ep-num-redundant-experts) is supported."
+        )
+    if cfg.speculative_algorithm and cfg.speculative_moe_runner_backend is None:
+        raise ValueError(
+            "Speculative decoding is not validated with FlashInfer MegaMOE on "
+            "SM120: the default draft MoE runner (flashinfer_trtllm) is "
+            "SM100-only. Set --speculative-moe-runner-backend explicitly."
+        )
+    try:
+        from flashinfer.moe_ep import (  # noqa: F401
+            Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
+        )
+    except ImportError as e:
+        raise ValueError(
+            "FlashInfer MegaMOE on SM120 requires a FlashInfer build with the "
+            "sm120_mxfp4_mxfp8_bf16_cake backend (flashinfer-ai/flashinfer#6346)."
+        ) from e
+
+
 def handle_a2a_moe(server_args: Any):
     # The backend overrides and the ep_size=tp_size adjustments moved to
     # the resolution pipeline (arg_groups/overrides.py:
@@ -431,10 +471,22 @@ def handle_a2a_moe(server_args: Any):
         assert resolved_view(server_args).moe_runner_backend == "flashinfer_megamoe", (
             "FlashInfer MegaMOE a2a backend requires --moe-runner-backend flashinfer_megamoe"
         )
-        if not is_sm100_supported():
+        if get_platform().device_sm == 120:
+            validate_flashinfer_megamoe_sm120(server_args)
+            # The cake kernel joins the EP group's ncclComm through NCCL's
+            # Device API, which needs cuMem-backed NCCL buffers.
+            os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
+            if cfg.disaggregation_mode != "prefill":
+                logger.info(
+                    "FlashInfer MegaMOE on SM120 targets prefill; decode batches "
+                    "of a few requests per rank run slower than "
+                    "--moe-runner-backend flashinfer_mxfp4. Consider it for the "
+                    "prefill server of a PD-disaggregated deployment."
+                )
+        elif not is_sm100_supported():
             raise ValueError(
                 "FlashInfer MegaMOE currently requires an SM100-family "
-                "CUDA device for all supported quantization formats."
+                "CUDA device, or an SM120 device with an FP4-expert checkpoint."
             )
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None
@@ -714,7 +766,7 @@ def handle_a2a_moe(server_args: Any):
 
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
-    """Reject an explicit or inherited DeepEP v2 draft backend."""
+    """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
     view = resolved_view(server_args)
     draft_backend = view.speculative_moe_a2a_backend
     if draft_backend is None and view.speculative_algorithm:
@@ -724,6 +776,22 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
         if not algorithm.is_ngram():
             draft_backend = view.moe_a2a_backend
     if draft_backend == "deepep_v2":
+        arch = model_config_of(server_args).hf_config.architectures
+        if view.speculative_algorithm == "DSPARK" and arch == ["ErgoForCausalLM"]:
+            from sglang.srt.hf_transformers import get_config
+
+            d = get_config(
+                view.speculative_draft_model_path,
+                trust_remote_code=view.trust_remote_code,
+                revision=view.speculative_draft_model_revision,
+            )
+            ef = ("num_experts", "num_local_experts", "n_routed_experts")
+            if (
+                getattr(d, "architectures", None) == ["DSparkDraftModel"]
+                and getattr(d, "model_type", None) == "qwen3"
+                and not any(getattr(d, f, 0) for f in ef)
+            ):
+                return
         raise ValueError(
             "DeepEP v2 MoE is not validated as a speculative draft backend. "
             "Select another --speculative-moe-a2a-backend."
