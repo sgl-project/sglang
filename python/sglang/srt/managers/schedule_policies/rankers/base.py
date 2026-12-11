@@ -41,12 +41,15 @@ MatchPlan = Union[NoMatch, QueueMatch, HeadWindowMatch]
 
 def prefill_work(tree_cache: BasePrefixCache, r: Req) -> int:
     """The prompt and output tokens of ``r`` not yet cached on device or staged
-    from storage, at least 1."""
+    from storage, at least 1; an SWA recompute hit costs one replay instead."""
     cached = max(
         r.num_matched_prefix_tokens,
         tree_cache.staged_storage_prefix_end(r.cache_request_handle),
     )
-    return max(1, len(r.origin_input_ids) + len(r.output_ids) - cached)
+    work = len(r.origin_input_ids) + len(r.output_ids) - cached
+    if r.swa_recompute_hit_length:
+        work += tree_cache.swa_recompute_len - r.swa_recompute_hit_length
+    return max(1, work)
 
 
 class BaseRanker:
