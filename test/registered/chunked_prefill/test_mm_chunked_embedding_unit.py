@@ -534,17 +534,100 @@ def test_video_the_cache_can_hold_is_encoded_whole_once():
     assert encoder.call_rows == [GROUPS * GROUP_ROWS]
 
 
-def test_video_within_the_threshold_keeps_the_whole_video_call():
-    mm_schedule.init_mm_embedding_cache(1 << 30)
+def test_video_at_the_threshold_keeps_the_whole_video_call():
+    mm_schedule.init_mm_embedding_cache(0)
     encoder = _FrameGroupEncoder()
     video = _make_video()
+    prefix_len, extend_len = VIDEO_CHUNKS[0]
     with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(
         GROUPS * GROUP_TOKENS
     ):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder.get_video_feature,
+            [video],
+            [0, 1],
+            [prefix_len],
+            [extend_len],
+            [VIDEO_OFFSETS],
+            torch.zeros(extend_len, dtype=torch.long),
+        )
+
+    assert torch.equal(chunk, _expected_chunk(video, prefix_len, extend_len))
+    assert encoder.call_rows == [GROUPS * GROUP_ROWS]
+
+
+# A two-group video after the long one; one frame group past the threshold of 8 tokens.
+SHORT_OFFSETS = [(VIDEO_LEN + 2, VIDEO_LEN + 5), (VIDEO_LEN + 8, VIDEO_LEN + 11)]
+TWO_VIDEO_LEN = VIDEO_LEN + 12
+
+
+def test_a_short_video_beside_a_long_one_does_not_stop_its_split(monkeypatch):
+    """The long video is split even when the request also holds a video that is not,
+    and each chunk builds only the frame groups it touches."""
+    mm_schedule.init_mm_embedding_cache(0)
+    encoder = _FrameGroupEncoder()
+    video = _make_video()
+    short = MultimodalDataItem(
+        modality=Modality.VIDEO,
+        hash=4343,
+        feature=torch.randn(2 * GROUP_ROWS, HIDDEN),
+        offsets=list(SHORT_OFFSETS),
+        model_specific_data={"video_grid_thw": torch.tensor([[2, 4, 4]])},
+    )
+    tokens = torch.cat(
+        [item.feature.reshape(-1, 4, HIDDEN).sum(dim=1) for item in (video, short)]
+    )
+    positions = [
+        pos
+        for start, end in VIDEO_OFFSETS + SHORT_OFFSETS
+        for pos in range(start, end + 1)
+    ]
+    built = []
+    digest = mm_schedule.structured_digest
+    monkeypatch.setattr(
+        mm_schedule, "structured_digest", lambda key: built.append(key) or digest(key)
+    )
+    chunks = [(p, min(8, TWO_VIDEO_LEN - p)) for p in range(0, TWO_VIDEO_LEN, 8)]
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        for prefix_len, extend_len in chunks:
+            chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+                encoder.get_video_feature,
+                [video, short],
+                [0, 2],
+                [prefix_len],
+                [extend_len],
+                [VIDEO_OFFSETS + SHORT_OFFSETS],
+                torch.zeros(extend_len, dtype=torch.long),
+            )
+            rows = [
+                i
+                for i, pos in enumerate(positions)
+                if prefix_len <= pos < prefix_len + extend_len
+            ]
+            expected = tokens[rows] if rows else None
+            _assert_chunks_equal([chunk], [expected])
+
+    # A chunk of 8 tokens touches at most three frame groups, or the short video.
+    assert max(encoder.call_rows) <= 3 * GROUP_ROWS
+    assert len(built) <= GROUPS + len(chunks) - 1
+
+
+def test_long_video_groups_do_not_evict_other_cache_entries():
+    """Groups are read by the next chunk at most; admitting each one would push the
+    cached images out, one group at a time, for every long video."""
+    group_bytes = GROUP_TOKENS * HIDDEN * 4
+    mm_schedule.init_mm_embedding_cache(2 * group_bytes)
+    image_embedding = torch.zeros(GROUP_TOKENS, HIDDEN)
+    assert mm_schedule.embedding_cache.set(
+        b"image", mm_schedule.EmbeddingResult(embedding=image_embedding)
+    )
+    encoder = _FrameGroupEncoder()
+    video = _make_video()
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
         outs = _run_video_chunks(encoder, video)
 
     _assert_chunks_equal(outs, [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS])
-    assert encoder.call_rows == [GROUPS * GROUP_ROWS]
+    assert mm_schedule.embedding_cache.get_single(b"image") is not None
 
 
 def test_encoder_calls_stay_within_the_patch_cap():
@@ -647,12 +730,12 @@ def test_split_and_packs_do_not_depend_on_whether_a_feature_is_materialized():
             ),
         ):
             split = mm_schedule._split_long_videos(
-                _FrameGroupEncoder().get_video_feature, [video]
+                _FrameGroupEncoder().get_video_feature, [video], 0, VIDEO_LEN
             )
             mm_schedule._encode_items_in_packs(
                 encode, images, [GROUP_TOKENS] * len(images), torch.device("cpu")
             )
-        assert len(split) == 1 and split[0] is video
+        assert split is None
         plans.append(calls)
 
     assert plans == [[2, 2], [2, 2]]
@@ -679,7 +762,7 @@ def test_uneven_frame_group_spans_keep_the_whole_video():
     video = _make_video()
     start, end = video.offsets[-1]
     video.offsets[-1] = (start, end + 1)
-    assert mm_schedule._video_frame_groups(video) is None
+    assert mm_schedule._video_frame_groups(video, 0, VIDEO_LEN) is None
 
 
 if __name__ == "__main__":
