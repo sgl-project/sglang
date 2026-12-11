@@ -14,13 +14,14 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
-def _normalize_sparse_stats_view(
-    stat: torch.Tensor, *, is_packed_fp8: bool
-) -> torch.Tensor:
+def _normalize_sparse_stats_view(stat: torch.Tensor) -> torch.Tensor:
     if stat.dtype != torch.float32:
         stat = stat.float()
-    # kv_quant_sparse_flash_attention returns [1, T, H]; sparse_flash_attention returns [H, T, 1].
-    return stat.permute(1, 2, 0) if is_packed_fp8 else stat.permute(1, 0, 2)
+    # Both sparse_flash_attention and kv_quant_sparse_flash_attention return
+    # [kv_heads, T, group] ([1, T, H] for MLA); legacy callers may pass [H, T, 1].
+    # Permuting (1, 0, 2) and reshaping to [T, H, 1] matches the non-raw path and
+    # stays zero-copy for both [1, T, H] and [H, T, 1].
+    return stat.permute(1, 0, 2).reshape(stat.shape[1], -1, 1)
 
 
 def forward_dcp_sparse_attention(
@@ -109,11 +110,10 @@ def forward_dcp_sparse_attention(
             **kwargs,
         )
     if return_raw_lse_stats:
-        is_packed_fp8 = fp8_attention is not None
         return (
             attn_out,
-            _normalize_sparse_stats_view(softmax_max, is_packed_fp8=is_packed_fp8),
-            _normalize_sparse_stats_view(softmax_sum, is_packed_fp8=is_packed_fp8),
+            _normalize_sparse_stats_view(softmax_max),
+            _normalize_sparse_stats_view(softmax_sum),
         )
     lse = softmax_max.float() + torch.log(softmax_sum.float())
     return attn_out, lse.permute(1, 0, 2).reshape(lse.shape[1], -1)

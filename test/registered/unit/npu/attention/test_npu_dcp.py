@@ -460,6 +460,38 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         self.assertEqual(sum_view.data_ptr(), raw_sum_ht1.data_ptr())
         torch.testing.assert_close(max_view, raw_max_ht1.permute(1, 0, 2))
 
+        # Real sgl_sparse_flash_attention returns [kv_heads=1, T, H] for MLA,
+        # including single-token decode (T=1, H=32) and square shapes (T=H).
+        q_t1 = torch.ones(1, 32, 8, dtype=torch.bfloat16)
+        rope_t1 = torch.zeros(1, 32, 4, dtype=torch.bfloat16)
+        topk_t1 = torch.tensor([[[0, 1]]], dtype=torch.int32)
+        meta_t1 = self._metadata(rows=1)
+        raw_max_1_1_32 = torch.arange(32, dtype=torch.float32).view(1, 1, 32)
+        raw_sum_1_1_32 = torch.full((1, 1, 32), 2.5, dtype=torch.float32)
+
+        def fake_unquant_1th(**kwargs):
+            return kwargs["query"].clone(), raw_max_1_1_32, raw_sum_1_1_32
+
+        with patch.object(_dsa_dcp, "sparse_flash_attention", fake_unquant_1th):
+            _, max_1_32, sum_1_32 = forward_dcp_sparse_attention(
+                q_nope=q_t1,
+                q_rope=rope_t1,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                topk_indices=topk_t1,
+                actual_seq_lengths_query=torch.tensor([1], dtype=torch.int32),
+                forward_metadata=meta_t1,
+                forward_batch=batch,
+                speculative_num_draft_tokens=None,
+                scaling=0.25,
+                return_raw_lse_stats=True,
+            )
+        self.assertEqual(max_1_32.shape, (1, 32, 1))
+        self.assertEqual(sum_1_32.shape, (1, 32, 1))
+        self.assertEqual(max_1_32.data_ptr(), raw_max_1_1_32.data_ptr())
+        self.assertEqual(sum_1_32.data_ptr(), raw_sum_1_1_32.data_ptr())
+        torch.testing.assert_close(max_1_32, raw_max_1_1_32.permute(1, 2, 0))
+
         raw_max_1th = torch.arange(4, dtype=torch.float32).view(1, 2, 2)
         raw_sum_1th = torch.full((1, 2, 2), 3.0, dtype=torch.float32)
         mock_fp8 = MagicMock(return_value=(q.clone(), raw_max_1th, raw_sum_1th))
