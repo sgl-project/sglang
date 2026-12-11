@@ -926,7 +926,8 @@ class MambaPool:
                     for conv_shape in conv_state_shape
                 ]
 
-                if _is_npu:
+                # Mamba2 NPU kernels use channels-first (channels, window) layout.
+                if _is_npu and not cache_params.is_mamba2_ssd:
                     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
                         _init_npu_conv_state,
                     )

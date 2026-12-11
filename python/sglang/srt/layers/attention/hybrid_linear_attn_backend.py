@@ -564,7 +564,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_ssm_end_locs = None
         track_ssm_recompute_dst = None
 
-        if isinstance(self, Mamba2AttnBackend):
+        if isinstance(self, Mamba2AttnBackendMixin):
             # `h` is one chunk grid over the whole flattened batch, so the wanted
             # state is in it only when query_start_loc[i] is chunk-aligned.
             query_start_loc = torch.zeros_like(extend_seq_lens)
@@ -619,7 +619,7 @@ class MambaAttnBackendBase(AttentionBackend):
         ).to(self.device, non_blocking=True)
 
     def _init_track_ssm_indices_from_cpu(self, mamba_cache_indices, forward_batch):
-        is_mamba2 = isinstance(self, Mamba2AttnBackend)
+        is_mamba2 = isinstance(self, Mamba2AttnBackendMixin)
         plan = build_prefill_track_plan(
             forward_batch.mamba_prefill_track_mask_cpu,
             forward_batch.mamba_track_seqlens_cpu,
@@ -1250,7 +1250,11 @@ class MambaAttnBackendBase(AttentionBackend):
                 ]
 
 
-class Mamba2AttnBackend(MambaAttnBackendBase):
+class Mamba2AttnBackendMixin:
+    pass
+
+
+class Mamba2AttnBackend(MambaAttnBackendBase, Mamba2AttnBackendMixin):
     """Attention backend wrapper for Mamba2Mixer kernels."""
 
     needs_cpu_seq_lens: bool = False

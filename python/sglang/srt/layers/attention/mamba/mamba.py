@@ -1,5 +1,6 @@
 import logging
-from typing import Callable, List, Optional, Tuple
+import os
+from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -52,6 +53,13 @@ if is_cuda() or is_hip():
     )
 elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_fn as causal_conv1d_fn_triton,
+    )
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_update as causal_conv1d_update_triton,
+    )
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -75,14 +83,16 @@ logger = logging.getLogger(__name__)
 
 
 def mamba_v2_sharded_weight_loader(
-    shard_spec: List[Tuple[int, int, float]],
+    shard_spec: List[Tuple[int, int, Union[bool, int]]],
     tp_size: int,
     tp_rank: int,
 ) -> LoaderFunction:
     """Create a weight loader for mamba v2. This ensures that the projections
     are correctly sharded so that they can be split into x, B, C. It also
     ensures that all the groups corresponding to a head shard is placed
-    together with it.
+    together with it. Each spec entry is (full_dim, extra, duplicate_groups)
+    where duplicate_groups is a bool (True replicates the group across all
+    TP ranks) or an int replication factor (TP ranks per original group).
     """
 
     def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -126,9 +136,15 @@ def mamba_v2_sharded_weight_loader(
             # - compute the rank into the loaded shard.
             # - if there is replication, different TP shards will
             #   take from the same rank.
-            # NOTE: currently we only support duplication
-            # in the case where num_groups == 1
-            rank = 0 if duplicate_groups else tp_rank
+            # - duplicate_groups as bool keeps the legacy semantics
+            #   (True replicates across all TP ranks); as int it is
+            #   the number of TP ranks sharing each original group.
+            rep_factor = (
+                (tp_size if duplicate_groups else 1)
+                if isinstance(duplicate_groups, bool)
+                else int(duplicate_groups)
+            )
+            rank = tp_rank // rep_factor
 
             # - leftmost boundary index into loaded weight.
             loaded_skip = rank * shard_size
@@ -240,9 +256,8 @@ class MambaMixer2(torch.nn.Module):
             "Tensor parallel world size must divide num heads."
         )
 
-        assert (n_groups % self.tp_size) == 0 or n_groups == 1, (
-            "If tensor parallel world size does not divide num_groups, "
-            "then num_groups must equal 1."
+        assert (n_groups % self.tp_size) == 0 or (self.tp_size % n_groups) == 0, (
+            "Tensor parallel world size must either divide or be a multiple of num_groups."
         )
 
         assert (
@@ -298,8 +313,8 @@ class MambaMixer2(torch.nn.Module):
                 parallel_group=parallel_group,
             )
         else:
-            # This is the n_groups == 1 case,
-            # where we need to duplicate groups if TP>1.
+            # This is the n_groups < tp_size case,
+            # where we need to duplicate groups across TP ranks.
 
             self.conv1d = ColumnParallelLinear(
                 input_size=conv_kernel_size,
@@ -328,7 +343,7 @@ class MambaMixer2(torch.nn.Module):
             group_shard_settings = (
                 self.groups_ssm_state_size,  # expected model size
                 (self.n_groups - n_groups) * self.ssm_state_size,  # extra dims assigned
-                n_groups == 1,  # if there was only one group
+                self.tp_size // n_groups,  # replication factor per original group
             )
             intermediate_settings = (intermediate_size, 0, False)
             head_settings = (self.num_heads, 0, False)
@@ -337,21 +352,22 @@ class MambaMixer2(torch.nn.Module):
             #   which set_weight_attrs will raise if we do not
             #   delete before trying to override it
             # - ditto for the other two weights below
-            delattr(self.conv1d.bias, "weight_loader")
-            set_weight_attrs(
-                self.conv1d.bias,
-                {
-                    "weight_loader": mamba_v2_sharded_weight_loader(
-                        [
-                            intermediate_settings,
-                            group_shard_settings,
-                            group_shard_settings,
-                        ],
-                        self.tp_size,
-                        self.tp_rank,
-                    )
-                },
-            )
+            if use_conv_bias and self.conv1d.bias is not None:
+                delattr(self.conv1d.bias, "weight_loader")
+                set_weight_attrs(
+                    self.conv1d.bias,
+                    {
+                        "weight_loader": mamba_v2_sharded_weight_loader(
+                            [
+                                intermediate_settings,
+                                group_shard_settings,
+                                group_shard_settings,
+                            ],
+                            self.tp_size,
+                            self.tp_rank,
+                        )
+                    },
+                )
 
             delattr(self.conv1d.weight, "weight_loader")
             set_weight_attrs(
@@ -382,6 +398,25 @@ class MambaMixer2(torch.nn.Module):
                                 group_shard_settings,
                                 group_shard_settings,
                                 head_settings,  # for dt
+                            ],
+                            self.tp_size,
+                            self.tp_rank,
+                        )
+                    },
+                )
+
+            if use_bias and getattr(self.in_proj, "bias", None) is not None:
+                delattr(self.in_proj.bias, "weight_loader")
+                set_weight_attrs(
+                    self.in_proj.bias,
+                    {
+                        "weight_loader": mamba_v2_sharded_weight_loader(
+                            [
+                                intermediate_settings,
+                                intermediate_settings,
+                                group_shard_settings,
+                                group_shard_settings,
+                                head_settings,
                             ],
                             self.tp_size,
                             self.tp_rank,
@@ -442,6 +477,49 @@ class MambaMixer2(torch.nn.Module):
 
         self.prefix = prefix
 
+        self._cached_conv_w_key = None
+        self._cached_conv_w = None
+        self._cached_decode_ssm_key = None
+        self._cached_decode_ssm_views = None
+
+    def _get_conv_weights_view(self):
+        weight = self.conv1d.weight
+        if os.environ.get("SGLANG_NPU_HOIST_MAMBA_VIEWS", "1") != "1":
+            return weight.view(weight.size(0), weight.size(2))
+        key = (weight.data_ptr(), weight._version)
+        if self._cached_conv_w_key != key:
+            self._cached_conv_w = weight.view(weight.size(0), weight.size(2))
+            self._cached_conv_w_key = key
+        return self._cached_conv_w
+
+    def _get_decode_ssm_views(self):
+        if os.environ.get("SGLANG_NPU_HOIST_MAMBA_VIEWS", "1") != "1":
+            return (
+                self.A[:, None, ...][:, :, None]
+                .expand(-1, self.head_dim, self.ssm_state_size)
+                .to(dtype=torch.float32),
+                self.dt_bias[:, None, ...].expand(-1, self.head_dim),
+                self.D[:, None, ...].expand(-1, self.head_dim),
+            )
+        key = (
+            self.A.data_ptr(),
+            self.A._version,
+            self.dt_bias.data_ptr(),
+            self.dt_bias._version,
+            self.D.data_ptr(),
+            self.D._version,
+        )
+        if self._cached_decode_ssm_key != key:
+            self._cached_decode_ssm_views = (
+                self.A[:, None, ...][:, :, None]
+                .expand(-1, self.head_dim, self.ssm_state_size)
+                .to(dtype=torch.float32),
+                self.dt_bias[:, None, ...].expand(-1, self.head_dim),
+                self.D[:, None, ...].expand(-1, self.head_dim),
+            )
+            self._cached_decode_ssm_key = key
+        return self._cached_decode_ssm_views
+
     def forward(
         self,
         *,
@@ -486,9 +564,7 @@ class MambaMixer2(torch.nn.Module):
             ],
             dim=-1,
         )
-        conv_weights = self.conv1d.weight.view(
-            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-        )
+        conv_weights = self._get_conv_weights_view()
 
         # - get hidden_states, B and C after depthwise convolution.
         split_hidden_states_B_C_fn = lambda hidden_states_B_C: torch.split(
@@ -706,14 +782,8 @@ class MambaMixer2(torch.nn.Module):
 
             # 3. State Space Model sequence transformation
             n_groups = local_num_groups
-            A_d = (
-                self.A[:, None, ...][:, :, None]
-                .expand(-1, self.head_dim, self.ssm_state_size)
-                .to(dtype=torch.float32)
-            )
+            A_d, dt_bias, D_d = self._get_decode_ssm_views()
             dt_d = dt_d[:, :, None].expand(-1, -1, self.head_dim)
-            dt_bias = self.dt_bias[:, None, ...].expand(-1, self.head_dim)
-            D_d = self.D[:, None, ...].expand(-1, self.head_dim)
             B_d = B_d.view(-1, n_groups, B_d.shape[1] // n_groups)
             C_d = C_d.view(-1, n_groups, C_d.shape[1] // n_groups)
             hidden_states_d = hidden_states_d.view(-1, local_num_heads, self.head_dim)
@@ -806,11 +876,14 @@ def mamba2_A_by_layer(model: nn.Module, layer_ids: List[int]) -> List[torch.Tens
     key = tuple(layer_ids)
     params = cache.get(key)
     if params is None:
-        by_id = {
-            m.layer_id: m.mixer.A
-            for m in model.modules()
-            if isinstance(getattr(m, "mixer", None), MambaMixer2)
-        }
+        by_id = {}
+        for m in model.modules():
+            # Falcon-H1 names the mixer submodule `mamba`, not `mixer`.
+            mixer = getattr(m, "mixer", None)
+            if not isinstance(mixer, MambaMixer2):
+                mixer = getattr(m, "mamba", None)
+            if isinstance(mixer, MambaMixer2):
+                by_id[m.layer_id] = mixer.A
         params = [by_id[i] for i in layer_ids]
         cache[key] = params
     return params

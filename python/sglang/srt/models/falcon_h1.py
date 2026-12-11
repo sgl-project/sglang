@@ -8,7 +8,7 @@ from sglang.srt.configs.falcon_h1 import FalconH1Config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
-    Mamba2AttnBackend,
+    Mamba2AttnBackendMixin,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.dp_attention import (
@@ -337,7 +337,7 @@ class FalconH1HybridAttentionDecoderLayer(nn.Module):
 
             attn_backend = get_attn_backend()
             assert isinstance(attn_backend, HybridLinearAttnBackend)
-            assert isinstance(attn_backend.linear_attn_backend, Mamba2AttnBackend)
+            assert isinstance(attn_backend.linear_attn_backend, Mamba2AttnBackendMixin)
             # Mamba block
             mamba_hidden_states = torch.empty_like(hidden_states)
             attn_backend.linear_attn_backend.forward(
@@ -492,8 +492,8 @@ class FalconH1ForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        torch.get_device_module().empty_cache()
+        torch.get_device_module().synchronize()
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False

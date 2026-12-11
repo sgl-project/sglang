@@ -102,6 +102,14 @@ def _mamba_chunk_scan_combined_fwd(
         z = z.contiguous()
     if D is not None and D.stride(-1) != 1:
         D = D.contiguous()
+    # Ascend MTE faults on unaligned row strides (e.g. transposed conv1d output).
+    if x.device.type == "npu":
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if not B.is_contiguous():
+            B = B.contiguous()
+        if not C.is_contiguous():
+            C = C.contiguous()
     if initial_states is not None:
         if cu_seqlens is None:
             assert initial_states.shape == (batch, nheads, headdim, dstate)

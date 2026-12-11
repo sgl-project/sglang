@@ -134,6 +134,8 @@ def track_mamba_state_if_needed_kernel(
 _TRACK_BLOCK_SIZE = 8192
 _TRACK_CHUNK_BYTES = 32768
 _TRACK_PROGRAMS_PER_SM = 4
+# Ascend 910B3 AICore/vector units overload at 8 warps; cap NPU launches at 4.
+_NPU_NUM_WARPS = 4
 
 
 @functools.lru_cache(maxsize=None)
@@ -185,7 +187,7 @@ def _launch_track_mamba_states(
         max(16, triton.next_power_of_2(batch_size)),
         _TRACK_BLOCK_SIZE,
         check_freed_slots,
-        num_warps=8,
+        num_warps=_NPU_NUM_WARPS if conv_states.device.type == "npu" else 8,
     )
 
 

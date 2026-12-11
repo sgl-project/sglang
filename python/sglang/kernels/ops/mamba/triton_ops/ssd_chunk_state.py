@@ -763,6 +763,14 @@ def chunk_state_varlen(
     _, ngroups, dstate = B.shape
     batch = cu_seqlens.shape[0] - 1
     cu_seqlens = cu_seqlens.contiguous()
+    # Ascend MTE faults on unaligned row strides (e.g. transposed conv1d output).
+    if x.device.type == "npu":
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if not B.is_contiguous():
+            B = B.contiguous()
+        if initial_states is not None and not initial_states.is_contiguous():
+            initial_states = initial_states.contiguous()
     assert nheads % ngroups == 0
     assert B.shape == (total_seqlen, ngroups, dstate)
     assert dt.shape == (nheads, nchunks, chunk_size)
