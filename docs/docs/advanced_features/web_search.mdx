@@ -85,6 +85,39 @@ print(response.output_text)
 
 Use `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* when you only want page fetching without web search.
 
+## Anthropic Messages API (`/v1/messages`)
+
+Pass Anthropic server tools (`web_search_20250305` and/or `web_fetch_20250910`) in `tools`. SGLang executes search and fetch calls server-side across turns in both JSON and SSE streaming modes, emitting `server_tool_use`, `web_search_tool_result`, and `web_fetch_tool_result` content blocks.
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://127.0.0.1:30000", api_key="None")
+
+message = client.messages.create(
+    model="Qwen/Qwen3-8B",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Look up the latest SGLang release."}],
+    tools=[
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 5,
+            "allowed_domains": ["github.com", "lmsys.org"],
+        },
+        {
+            "type": "web_fetch_20250910",
+            "name": "web_fetch",
+            "max_uses": 5,
+        },
+    ],
+)
+
+for block in message.content:
+    if block.type == "text":
+        print(block.text)
+```
+
 ## Configuration
 
 | Environment variable / flag | Default | Description |
@@ -99,6 +132,6 @@ Use `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* when you on
 
 - Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`), `n > 1`, or Responses `background=True` mode.
 - Non-GPT-OSS models require `--tool-call-parser` to be set on the server.
-- Streaming on `/v1/responses` buffers each generation turn before emitting SSE events.
-- Prior `web_search_call` items are omitted when replaying via `previous_response_id`.
+- Streaming on `/v1/responses` and `/v1/messages` buffers each generation turn before emitting SSE events.
+- Prior `web_search_call` / `server_tool_use` result blocks are omitted on conversation replay.
 - Configuring an external `--tool-server` disables built-in web search on non-GPT-OSS models.

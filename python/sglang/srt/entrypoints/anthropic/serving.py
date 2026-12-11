@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
-
 from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicContentBlock,
     AnthropicCountTokensRequest,
@@ -29,6 +28,8 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicMessagesResponse,
     AnthropicStreamEvent,
     AnthropicUsage,
+    AnthropicWebFetchTool,
+    AnthropicWebSearchTool,
     ContentBlockDeltaEvent,
     ContentBlockStartEvent,
     ContentBlockStopEvent,
@@ -39,6 +40,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     MessageDeltaEvent,
     MessageStartEvent,
     MessageStopEvent,
+    ServerToolUseBlock,
     SignatureDelta,
     TextBlock,
     TextDelta,
@@ -47,6 +49,8 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     ToolDefinition,
     ToolReferenceBlock,
     ToolUseBlock,
+    WebFetchToolResultBlock,
+    WebSearchToolResultBlock,
     is_server_tool,
 )
 from sglang.srt.entrypoints.openai.protocol import (
@@ -58,6 +62,15 @@ from sglang.srt.entrypoints.openai.protocol import (
     Tool,
     ToolChoice,
     ToolChoiceFuncName,
+)
+from sglang.srt.entrypoints.search.web_tools import (
+    DEFAULT_MAX_FETCH_CHARS,
+    WebToolBudget,
+    WebToolConfig,
+    append_web_tool_turn,
+    build_builtin_chat_tools,
+    execute_web_tool_calls,
+    split_web_tool_calls,
 )
 from sglang.srt.observability.req_time_stats import monotonic_time
 
@@ -431,6 +444,140 @@ class AnthropicServing:
         self.openai_serving_chat = openai_serving_chat
         self._merge_inline_system = not openai_serving_chat.supports_inline_system
 
+    def _extract_web_tool_config(
+        self, anthropic_request: AnthropicMessagesRequest
+    ) -> WebToolConfig | None:
+        if not anthropic_request.tools:
+            return None
+        if self.openai_serving_chat.web_search_backend is None:
+            return None
+
+        enable_search = False
+        enable_fetch = False
+        explicit_fetch = False
+        search_allowed: list[str] = []
+        search_blocked: list[str] = []
+        fetch_allowed: list[str] = []
+        fetch_blocked: list[str] = []
+        location: dict[str, Any] | None = None
+        max_search_uses: int | None = None
+        max_fetch_uses: int | None = None
+        max_fetch_chars = DEFAULT_MAX_FETCH_CHARS
+        existing_names: set[str] = set()
+
+        def _extend_unique(target: list[str], values: list[str] | None) -> None:
+            for d in values or []:
+                if d not in target:
+                    target.append(d)
+
+        for tool in anthropic_request.tools:
+            if isinstance(tool, AnthropicWebSearchTool):
+                enable_search = True
+                enable_fetch = True
+                _extend_unique(search_allowed, tool.allowed_domains)
+                _extend_unique(search_blocked, tool.blocked_domains)
+                if tool.user_location is not None and location is None:
+                    location = tool.user_location
+                if tool.max_uses is not None:
+                    max_search_uses = (
+                        tool.max_uses
+                        if max_search_uses is None
+                        else min(max_search_uses, tool.max_uses)
+                    )
+            elif isinstance(tool, AnthropicWebFetchTool):
+                enable_fetch = True
+                explicit_fetch = True
+                _extend_unique(fetch_allowed, tool.allowed_domains)
+                _extend_unique(fetch_blocked, tool.blocked_domains)
+                if tool.max_uses is not None:
+                    max_fetch_uses = (
+                        tool.max_uses
+                        if max_fetch_uses is None
+                        else min(max_fetch_uses, tool.max_uses)
+                    )
+                if tool.max_content_tokens is not None and tool.max_content_tokens > 0:
+                    max_fetch_chars = min(max_fetch_chars, tool.max_content_tokens * 4)
+            elif not is_server_tool(tool):
+                existing_names.add(tool.name)
+
+        if not (enable_search or enable_fetch):
+            return None
+        err = self.openai_serving_chat._validate_native_web_search(
+            endpoint="web_search"
+        )
+        if err is not None:
+            raise ValueError(err)
+
+        # If web_fetch was enabled implicitly via web_search, inherit search's
+        # domain policy; when declared explicitly, keep its policy independent.
+        effective_fetch_allowed = fetch_allowed if explicit_fetch else search_allowed
+        effective_fetch_blocked = fetch_blocked if explicit_fetch else search_blocked
+
+        search_name, fetch_name = WebToolConfig.pick_non_colliding_names(existing_names)
+        return WebToolConfig(
+            enable_search=enable_search,
+            enable_fetch=enable_fetch,
+            search_tool_name=search_name,
+            fetch_tool_name=fetch_name,
+            search_allowed_domains=search_allowed or None,
+            search_blocked_domains=search_blocked or None,
+            fetch_allowed_domains=effective_fetch_allowed or None,
+            fetch_blocked_domains=effective_fetch_blocked or None,
+            location=location,
+            max_search_uses=max_search_uses,
+            max_fetch_uses=max_fetch_uses,
+            max_fetch_chars=max_fetch_chars,
+        )
+
+    @staticmethod
+    def _anthropic_web_result_block(ex):
+        if ex.kind == "search":
+            if ex.error:
+                return WebSearchToolResultBlock(
+                    tool_use_id=ex.call_id,
+                    content={
+                        "type": "web_search_tool_result_error",
+                        "error_code": ex.error_code or "unavailable",
+                    },
+                )
+            items = [
+                {
+                    "type": "web_search_result",
+                    "url": r.get("url") or "",
+                    "title": r.get("title") or "",
+                    "page_age": r.get("published_at"),
+                    "snippet": r.get("snippet") or (r.get("highlights") or [""])[0],
+                }
+                for r in ex.results
+            ]
+            return WebSearchToolResultBlock(tool_use_id=ex.call_id, content=items)
+
+        if ex.error:
+            return WebFetchToolResultBlock(
+                tool_use_id=ex.call_id,
+                content={
+                    "type": "web_fetch_tool_result_error",
+                    "error_code": ex.error_code or "url_not_accessible",
+                },
+            )
+        page = ex.results[0] if ex.results else {}
+        return WebFetchToolResultBlock(
+            tool_use_id=ex.call_id,
+            content={
+                "type": "web_fetch_result",
+                "url": page.get("final_url") or page.get("url") or ex.url or "",
+                "content": {
+                    "type": "document",
+                    "title": page.get("title") or "",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/plain",
+                        "data": page.get("text") or ex.formatted_output,
+                    },
+                },
+            },
+        )
+
     async def handle_messages(
         self,
         request: AnthropicMessagesRequest,
@@ -438,7 +585,10 @@ class AnthropicServing:
     ) -> Union[JSONResponse, StreamingResponse]:
         """Main entry point for /v1/messages endpoint."""
         try:
-            chat_request = self._convert_to_chat_completion_request(request)
+            web_tool_config = self._extract_web_tool_config(request)
+            chat_request = self._convert_to_chat_completion_request(
+                request, web_tool_config=web_tool_config
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -449,13 +599,25 @@ class AnthropicServing:
                 message=str(e),
             )
 
+        if web_tool_config is not None:
+            if request.stream:
+                return await self._handle_streaming_with_web_search(
+                    chat_request, request, raw_request, web_tool_config=web_tool_config
+                )
+            return await self._handle_non_streaming_with_web_search(
+                chat_request, request, raw_request, web_tool_config=web_tool_config
+            )
+
         if request.stream:
             return await self._handle_streaming(chat_request, request, raw_request)
         else:
             return await self._handle_non_streaming(chat_request, request, raw_request)
 
     def _convert_to_chat_completion_request(
-        self, anthropic_request: AnthropicMessagesRequest
+        self,
+        anthropic_request: AnthropicMessagesRequest,
+        *,
+        web_tool_config=None,
     ) -> ChatCompletionRequest:
         """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
         anthropic_request = _declare_inline_tools(
@@ -746,6 +908,13 @@ class AnthropicServing:
                             content_parts.append({"type": "text", "text": rh})
                     continue
 
+                if block.type in (
+                    "server_tool_use",
+                    "web_search_tool_result",
+                    "web_fetch_tool_result",
+                ):
+                    continue
+
                 # ``is not None`` (not truthy) so an empty-string text block
                 # still produces a placeholder text part — without it, an
                 # assistant turn whose only content is "" vanishes and
@@ -930,6 +1099,10 @@ class AnthropicServing:
             converted_tools = []
             for tool in anthropic_request.tools:
                 if is_server_tool(tool):
+                    if web_tool_config is not None and isinstance(
+                        tool, (AnthropicWebSearchTool, AnthropicWebFetchTool)
+                    ):
+                        continue
                     # Anthropic server-side tools (web_search_*, computer_*,
                     # bash_*, text_editor_*) have no client-side input_schema
                     # because Anthropic provides the implementation. We can't
@@ -958,6 +1131,9 @@ class AnthropicServing:
                         function=function,
                     )
                 )
+
+            if web_tool_config is not None:
+                converted_tools.extend(build_builtin_chat_tools(web_tool_config))
 
             if converted_tools:
                 chat_request.tools = converted_tools
@@ -1124,6 +1300,439 @@ class AnthropicServing:
         # Convert to Anthropic response
         anthropic_response = self._convert_response(response)
         return JSONResponse(content=anthropic_response.model_dump(exclude_none=True))
+
+    async def _iter_web_search_turns(
+        self,
+        chat_request: ChatCompletionRequest,
+        raw_request: Request,
+        *,
+        web_tool_config: WebToolConfig,
+        received_time: float,
+    ) -> AsyncGenerator[tuple[Any, list, list, bool], None]:
+        """Yield ``(response_or_err, executions, client_calls, is_final)`` per turn."""
+        backend = self.openai_serving_chat.web_search_backend
+        user_tools = [
+            t
+            for t in (chat_request.tools or [])
+            if not web_tool_config.kind_for_name(t.function.name)
+        ]
+        builtin_tools = build_builtin_chat_tools(web_tool_config)
+        working_messages = list(chat_request.messages)
+        budget = WebToolBudget()
+        remaining_tokens = chat_request.max_completion_tokens
+
+        for turn in range(web_tool_config.max_turns + 1):
+            allow_builtins = turn < web_tool_config.max_turns and not budget.exhausted(
+                web_tool_config
+            )
+            turn_tools = user_tools + (builtin_tools if allow_builtins else [])
+            turn_tool_choice = (
+                chat_request.tool_choice
+                if turn == 0 and allow_builtins
+                else ("auto" if turn_tools else "none")
+            )
+            turn_updates: dict[str, Any] = {
+                "messages": working_messages,
+                "tools": turn_tools or None,
+                "tool_choice": turn_tool_choice,
+                "stream": False,
+            }
+            if remaining_tokens is not None:
+                turn_updates["max_completion_tokens"] = remaining_tokens
+                turn_updates["max_tokens"] = None
+            turn_req = chat_request.model_copy(update=turn_updates)
+            adapted_request, processed_request = (
+                self.openai_serving_chat._convert_to_internal_request(
+                    turn_req, raw_request
+                )
+            )
+            adapted_request.received_time = received_time
+            response = await self.openai_serving_chat._chat_completion_response(
+                adapted_request, processed_request, raw_request
+            )
+            if not isinstance(response, ChatCompletionResponse):
+                yield response, [], [], True
+                return
+
+            if remaining_tokens is not None and response.usage is not None:
+                remaining_tokens -= response.usage.completion_tokens or 0
+
+            if not response.choices:
+                yield response, [], [], True
+                return
+
+            choice = response.choices[0]
+            tool_calls = list(choice.message.tool_calls or [])
+            builtin_calls, client_calls = split_web_tool_calls(
+                web_tool_config, tool_calls
+            )
+            if (
+                not builtin_calls
+                or not allow_builtins
+                or client_calls
+                or (remaining_tokens is not None and remaining_tokens <= 0)
+            ):
+                yield response, [], client_calls, True
+                return
+
+            call_specs = [
+                (tc.id, tc.function.name or "", tc.function.arguments or "{}")
+                for tc in builtin_calls
+            ]
+            executions = await execute_web_tool_calls(
+                backend, call_specs, web_tool_config, budget=budget
+            )
+            yield response, executions, [], False
+
+            append_web_tool_turn(
+                working_messages,
+                content=choice.message.content,
+                reasoning_content=choice.message.reasoning_content,
+                builtin_calls=call_specs,
+                executions=executions,
+            )
+
+    async def _handle_non_streaming_with_web_search(
+        self,
+        chat_request: ChatCompletionRequest,
+        anthropic_request: AnthropicMessagesRequest,
+        raw_request: Request,
+        *,
+        web_tool_config: WebToolConfig,
+    ) -> JSONResponse:
+        received_time = monotonic_time()
+        error_msg = self.openai_serving_chat._validate_request(chat_request)
+        if error_msg:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=error_msg,
+            )
+
+        content_blocks: list[AnthropicContentBlock] = []
+        total_input_tokens = 0
+        total_output_tokens = 0
+        total_cache_read = 0
+        stop_reason = "end_turn"
+        model_name = anthropic_request.model
+
+        try:
+            async for (
+                response,
+                executions,
+                client_calls,
+                is_final,
+            ) in self._iter_web_search_turns(
+                chat_request,
+                raw_request,
+                web_tool_config=web_tool_config,
+                received_time=received_time,
+            ):
+                if not isinstance(response, ChatCompletionResponse):
+                    return self._convert_openai_error_response(response)
+
+                model_name = response.model
+                if response.usage is not None:
+                    u = _anthropic_usage_from_openai(
+                        response.usage, include_input=True, include_output=True
+                    )
+                    total_input_tokens += u.input_tokens or 0
+                    total_output_tokens += u.output_tokens or 0
+                    total_cache_read += u.cache_read_input_tokens or 0
+
+                if not response.choices:
+                    break
+                choice = response.choices[0]
+                if choice.message.reasoning_content:
+                    content_blocks.append(
+                        ThinkingBlock(thinking=choice.message.reasoning_content)
+                    )
+                if choice.message.content:
+                    content_blocks.append(TextBlock(text=choice.message.content))
+
+                for ex in executions:
+                    public_name = "web_search" if ex.kind == "search" else "web_fetch"
+                    content_blocks.append(
+                        ServerToolUseBlock(
+                            id=ex.call_id, name=public_name, input=ex.arguments
+                        )
+                    )
+                    content_blocks.append(self._anthropic_web_result_block(ex))
+
+                if is_final:
+                    for tc in client_calls:
+                        try:
+                            tool_input = json.loads(tc.function.arguments)
+                        except (json.JSONDecodeError, TypeError):
+                            tool_input = {}
+                        content_blocks.append(
+                            ToolUseBlock(
+                                id=tc.id, name=tc.function.name, input=tool_input
+                            )
+                        )
+                    stop_reason = (
+                        "tool_use"
+                        if client_calls
+                        else STOP_REASON_MAP.get(
+                            choice.finish_reason or "stop", "end_turn"
+                        )
+                    )
+                    break
+        except asyncio.CancelledError:
+            raise
+        except ValueError as e:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=str(e),
+            )
+        except Exception as e:
+            logger.exception("Error processing Anthropic web search request: %s", e)
+            return self._error_response(
+                status_code=500,
+                error_type="api_error",
+                message="Internal server error",
+                exception_name=type(e).__name__,
+            )
+
+        if not content_blocks:
+            content_blocks.append(TextBlock(text=""))
+
+        usage = AnthropicUsage(
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+            cache_read_input_tokens=total_cache_read or None,
+        )
+        anthropic_response = AnthropicMessagesResponse(
+            id=f"msg_{uuid.uuid4().hex}",
+            content=content_blocks,
+            model=model_name,
+            stop_reason=stop_reason,
+            usage=usage,
+        )
+        return JSONResponse(content=anthropic_response.model_dump(exclude_none=True))
+
+    async def _handle_streaming_with_web_search(
+        self,
+        chat_request: ChatCompletionRequest,
+        anthropic_request: AnthropicMessagesRequest,
+        raw_request: Request,
+        *,
+        web_tool_config: WebToolConfig,
+    ) -> Union[StreamingResponse, JSONResponse]:
+        received_time = monotonic_time()
+        error_msg = self.openai_serving_chat._validate_request(chat_request)
+        if error_msg:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=error_msg,
+            )
+
+        async def _stream() -> AsyncGenerator[str, None]:
+            def _emit(event: AnthropicStreamEvent) -> str:
+                return _wrap_sse_event(
+                    event.model_dump_json(exclude_none=True), event.type
+                )
+
+            msg_id = f"msg_{uuid.uuid4().hex}"
+            block_index = 0
+            total_input_tokens = 0
+            total_output_tokens = 0
+            total_cache_read = 0
+            stop_reason = "end_turn"
+            started = False
+
+            try:
+                async for (
+                    response,
+                    executions,
+                    client_calls,
+                    is_final,
+                ) in self._iter_web_search_turns(
+                    chat_request,
+                    raw_request,
+                    web_tool_config=web_tool_config,
+                    received_time=received_time,
+                ):
+                    if not isinstance(response, ChatCompletionResponse):
+                        err_resp = self._convert_openai_error_response(response)
+                        err_msg = "Upstream generation error"
+                        try:
+                            err_body = json.loads(err_resp.body)
+                            err_msg = (
+                                err_body.get("error", {}).get("message") or err_msg
+                            )
+                        except Exception:
+                            pass
+                        if not started:
+                            started = True
+                            yield _emit(
+                                MessageStartEvent(
+                                    message=AnthropicMessagesResponse(
+                                        id=msg_id,
+                                        content=[],
+                                        model=anthropic_request.model,
+                                        usage=AnthropicUsage(
+                                            input_tokens=0, output_tokens=0
+                                        ),
+                                    )
+                                )
+                            )
+                        yield _emit(
+                            ErrorEvent(
+                                error=AnthropicError(type="api_error", message=err_msg)
+                            )
+                        )
+                        yield _emit(MessageStopEvent())
+                        return
+
+                    if response.usage is not None:
+                        u = _anthropic_usage_from_openai(
+                            response.usage, include_input=True, include_output=True
+                        )
+                        total_input_tokens += u.input_tokens or 0
+                        total_output_tokens += u.output_tokens or 0
+                        total_cache_read += u.cache_read_input_tokens or 0
+
+                    if not started:
+                        started = True
+                        yield _emit(
+                            MessageStartEvent(
+                                message=AnthropicMessagesResponse(
+                                    id=msg_id,
+                                    content=[],
+                                    model=response.model,
+                                    usage=AnthropicUsage(
+                                        input_tokens=total_input_tokens,
+                                        output_tokens=0,
+                                        cache_read_input_tokens=total_cache_read
+                                        or None,
+                                    ),
+                                )
+                            )
+                        )
+
+                    if not response.choices:
+                        break
+                    choice = response.choices[0]
+
+                    if choice.message.reasoning_content:
+                        yield _emit(
+                            ContentBlockStartEvent(
+                                index=block_index,
+                                content_block=ThinkingBlock(thinking=""),
+                            )
+                        )
+                        yield _emit(
+                            ContentBlockDeltaEvent(
+                                index=block_index,
+                                delta=ThinkingDelta(
+                                    thinking=choice.message.reasoning_content
+                                ),
+                            )
+                        )
+                        yield _emit(ContentBlockStopEvent(index=block_index))
+                        block_index += 1
+
+                    if choice.message.content:
+                        yield _emit(
+                            ContentBlockStartEvent(
+                                index=block_index,
+                                content_block=TextBlock(text=""),
+                            )
+                        )
+                        yield _emit(
+                            ContentBlockDeltaEvent(
+                                index=block_index,
+                                delta=TextDelta(text=choice.message.content),
+                            )
+                        )
+                        yield _emit(ContentBlockStopEvent(index=block_index))
+                        block_index += 1
+
+                    for ex in executions:
+                        public_name = (
+                            "web_search" if ex.kind == "search" else "web_fetch"
+                        )
+                        yield _emit(
+                            ContentBlockStartEvent(
+                                index=block_index,
+                                content_block=ServerToolUseBlock(
+                                    id=ex.call_id, name=public_name, input={}
+                                ),
+                            )
+                        )
+                        yield _emit(
+                            ContentBlockDeltaEvent(
+                                index=block_index,
+                                delta=InputJsonDelta(
+                                    partial_json=json.dumps(ex.arguments)
+                                ),
+                            )
+                        )
+                        yield _emit(ContentBlockStopEvent(index=block_index))
+                        block_index += 1
+
+                        yield _emit(
+                            ContentBlockStartEvent(
+                                index=block_index,
+                                content_block=self._anthropic_web_result_block(ex),
+                            )
+                        )
+                        yield _emit(ContentBlockStopEvent(index=block_index))
+                        block_index += 1
+
+                    if is_final:
+                        for tc in client_calls:
+                            yield _emit(
+                                ContentBlockStartEvent(
+                                    index=block_index,
+                                    content_block=ToolUseBlock(
+                                        id=tc.id, name=tc.function.name, input={}
+                                    ),
+                                )
+                            )
+                            if tc.function.arguments:
+                                yield _emit(
+                                    ContentBlockDeltaEvent(
+                                        index=block_index,
+                                        delta=InputJsonDelta(
+                                            partial_json=tc.function.arguments
+                                        ),
+                                    )
+                                )
+                            yield _emit(ContentBlockStopEvent(index=block_index))
+                            block_index += 1
+
+                        stop_reason = (
+                            "tool_use"
+                            if client_calls
+                            else STOP_REASON_MAP.get(
+                                choice.finish_reason or "stop", "end_turn"
+                            )
+                        )
+                        break
+
+                yield _emit(
+                    MessageDeltaEvent(
+                        delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
+                        usage=AnthropicUsage(
+                            input_tokens=total_input_tokens,
+                            output_tokens=total_output_tokens,
+                            cache_read_input_tokens=total_cache_read or None,
+                        ),
+                    )
+                )
+                yield _emit(MessageStopEvent())
+            except Exception as e:
+                logger.exception("Error streaming Anthropic web search request: %s", e)
+                yield _emit(
+                    ErrorEvent(error=AnthropicError(type="api_error", message=str(e)))
+                )
+                yield _emit(MessageStopEvent())
+
+        return StreamingResponse(_stream(), media_type="text/event-stream")
 
     async def _handle_streaming(
         self,
