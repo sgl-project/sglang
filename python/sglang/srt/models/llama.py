@@ -51,6 +51,11 @@ from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorO
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    can_run_silu_fp4_quant_fusion,
+    maybe_enable_silu_fp4_quant_fusion,
+    silu_and_mul_fp4_quant,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -65,11 +70,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     kv_cache_scales_loader,
     maybe_remap_kv_scale_name,
-)
-from sglang.srt.models.utils import (
-    can_run_silu_fp4_quant_fusion,
-    maybe_enable_silu_fp4_quant_fusion,
-    silu_and_mul_fp4_quant,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -313,6 +313,8 @@ class LlamaAttention(nn.Module):
 
 
 class LlamaDecoderLayer(nn.Module):
+    attention_cls = LlamaAttention
+
     def __init__(
         self,
         config: LlamaConfig,
@@ -347,7 +349,7 @@ class LlamaDecoderLayer(nn.Module):
         attention_bias = getattr(config, "attention_bias", False) or getattr(
             config, "bias", False
         )
-        self.self_attn = LlamaAttention(
+        self.self_attn = self.attention_cls(
             config=config,
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -425,6 +427,8 @@ class LlamaDecoderLayer(nn.Module):
 
 
 class LlamaModel(nn.Module):
+    decoder_layer_cls = LlamaDecoderLayer
+
     def __init__(
         self,
         config: LlamaConfig,
@@ -454,7 +458,7 @@ class LlamaModel(nn.Module):
         )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: LlamaDecoderLayer(
+            lambda idx, prefix: self.decoder_layer_cls(
                 config=config,
                 quant_config=quant_config,
                 layer_id=idx,
@@ -462,7 +466,7 @@ class LlamaModel(nn.Module):
                 prefix=prefix,
             ),
             prefix="model.layers",
-            stage_facts=lambda idx: LlamaDecoderLayer.stage_facts(config, idx),
+            stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
         )
 
         if self.pp_group.is_last_rank:
@@ -542,6 +546,9 @@ class LlamaModel(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
+    # Startup weight-loading overlap; a subclass does not inherit it.
+    supports_startup_weight_overlap = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -654,19 +661,6 @@ class LlamaForCausalLM(nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
-    def get_module_name_from_weight_name(self, name):
-        for param_name, weight_name, shard_id, num_shard in self.stacked_params_mapping:
-            if weight_name in name:
-                return (
-                    name.replace(weight_name, param_name)[: -len(".weight")],
-                    num_shard,
-                )
-        return name[: -len(".weight")], 1
-
-    def get_num_params(self):
-        params_dict = dict(self.named_parameters())
-        return len(params_dict)
-
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         from sglang.srt.environ import envs
 
@@ -748,7 +742,7 @@ class LlamaForCausalLM(nn.Module):
                     logger.warning(f"Parameter {name} not found in params_dict")
 
     def _load_weights_v2(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-        """AutoWeightsLoader path with RemapRegistry for FP8 suffix normalization."""
+        """AutoWeightsLoader path with the registered weight remap for FP8 suffix normalization."""
         from sglang.srt.model_loader.auto_loader import (
             AutoWeightsLoader,
             filter_pp_weights,

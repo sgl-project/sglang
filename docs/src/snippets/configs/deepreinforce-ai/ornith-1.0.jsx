@@ -9,7 +9,7 @@ export const config = {
 
   supportedHardware: ["h100", "h200", "xeon"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
   runModes: (s) => s.hw === "xeon" ? ["python"] : ["python", "docker"],
 
@@ -76,7 +76,6 @@ export const config = {
   // not baked into the cells. Both ids are registered in the SGLang parser
   // registries and match the model's Qwen3.5 chat template.
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     parsers: {
       items: [
         { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser qwen3" },
@@ -227,6 +226,21 @@ export const config = {
         "--disable-overlap-schedule",
         "--tp 6",
         "--mem-fraction-static 0.85",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "397b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path deepreinforce-ai/Ornith-1.0-397B",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
+        "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

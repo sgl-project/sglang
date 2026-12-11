@@ -124,6 +124,8 @@ class StandardDispatcher(BaseDispatcher):
             backend is not None and backend.is_flashinfer_cutlass()
         )
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
+        # Decided once for the layer this dispatcher is built for.
+        self.fp4_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
         self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
         if (
             self.moe_ep_size > 1
@@ -184,7 +186,7 @@ class StandardDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> StandardDispatchOutput:
 
-        needs_dp_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
+        needs_dp_allgather = self.fp4_allgather
         use_fp4_payload = (
             needs_dp_allgather
             and self.enable_flashinfer_cutlass_moe
@@ -301,7 +303,7 @@ class StandardDispatcher(BaseDispatcher):
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
         (hidden_states,) = combine_input
-        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+        if self.fp4_allgather:
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),
                 hidden_states,
