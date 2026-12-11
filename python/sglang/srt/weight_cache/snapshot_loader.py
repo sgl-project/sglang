@@ -228,9 +228,7 @@ def pre_load_check(
     _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error, agree=agree))
     if manifest is not None and isinstance(loader, SnapshotLoader):
         try:
-            loader._preflight(
-                model_config=model_config, manifest=manifest, spec=spec
-            )
+            loader._preflight(model_config=model_config, manifest=manifest, spec=spec)
         except Exception as e:
             error = repr(e)
         _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error))
@@ -616,7 +614,9 @@ class SnapshotLoader(BaseModelLoader):
             if committed_tag is not None:
                 # All ranks hide the version before draining readers or removing data.
                 try:
-                    retracted = self._retract(tag=committed_tag, version=manifest.version)
+                    retracted = self._retract(
+                        tag=committed_tag, version=manifest.version
+                    )
                 except BaseException as exc:
                     _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
                     if not isinstance(exc, Exception):
@@ -680,12 +680,7 @@ class SnapshotLoader(BaseModelLoader):
         manifest, transport = self._manifest, self._transport
         spec = self._prepared_spec
         prepared, self._prepared_snapshot = self._prepared_snapshot, None
-        if (
-            manifest is None
-            or transport is None
-            or prepared is None
-            or spec is None
-        ):
+        if manifest is None or transport is None or prepared is None or spec is None:
             raise RuntimeError("A snapshot load requires a fresh pre_load_check")
         skeleton, constructed = prepared
         storages = transport.fetch(manifest=manifest, device=device_config.device)

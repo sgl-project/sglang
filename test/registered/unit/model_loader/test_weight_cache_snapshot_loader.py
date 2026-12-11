@@ -730,9 +730,7 @@ class TestSnapshotLoader(CustomTestCase):
             with self.subTest(failure=failure):
                 with self.assertRaises(RuntimeError):
                     self._read(zero_copy=False, **failure)
-                self.assertEqual(
-                    len(snapshot_loader._LOADED_SNAPSHOT_MAPPINGS), before
-                )
+                self.assertEqual(len(snapshot_loader._LOADED_SNAPSHOT_MAPPINGS), before)
                 self.assertTrue(self.transport.closed)
 
     def test_zero_copy_owner_shares_and_rollback_drains_after_retract(self):
@@ -823,13 +821,13 @@ class TestSnapshotLoader(CustomTestCase):
                 mock.patch.object(
                     load_diff,
                     "install",
-                    lambda *, skeleton, manifest, storages, spec, dry_run=False: skeleton,
+                    lambda *, skeleton, manifest, storages, spec, dry_run=False: (
+                        skeleton
+                    ),
                 ),
             ):
                 _pre_load(self.source, _model_config())
-                self.source.load_model(
-                    model_config=_model_config(), device_config=_CPU
-                )
+                self.source.load_model(model_config=_model_config(), device_config=_CPU)
         self.assertEqual(close_attempts[0], 2)
         self.assertTrue(self.transport.closed)
 
@@ -1049,7 +1047,9 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             _topology(tp_rank=0),
             mock.patch.object(
-                snapshot_loader, "vote", side_effect=lambda *, group, ballot: role_ballots.append(ballot)
+                snapshot_loader,
+                "vote",
+                side_effect=lambda *, group, ballot: role_ballots.append(ballot),
             ),
         ):
             for ldr in (
