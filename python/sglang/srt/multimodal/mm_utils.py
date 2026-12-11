@@ -673,10 +673,10 @@ def run_dp_sharded_mrope_vision_model(
     # image_to_tp_rank = [0, 2, 1, 3]
     # gpu_sample_counts = [1, 3]
     # grouped_pixel_values_len = [1000, 350]
+    patches_per_image = None
     if lb_assignment is None:
-        lb_assignment = get_dp_encoder_lb_assignment(
-            [math.prod(grid_thw) for grid_thw in grid_thw_list], tp_size
-        )
+        patches_per_image = [math.prod(grid) for grid in grid_thw_list]
+        lb_assignment = get_dp_encoder_lb_assignment(patches_per_image, tp_size)
     image_to_tp_rank, gpu_sample_counts, _ = lb_assignment
 
     # cu_gpu_sample_counts = [0, 1, 4]
@@ -694,10 +694,9 @@ def run_dp_sharded_mrope_vision_model(
             pixel_values_local = load_local_pixel_values(image_idxs_local)
         else:
             assert pixel_values is not None
-            cum_patches_per_image = [
-                0,
-                *itertools.accumulate(math.prod(grid) for grid in grid_thw_list),
-            ]
+            if patches_per_image is None:
+                patches_per_image = [math.prod(grid) for grid in grid_thw_list]
+            cum_patches_per_image = [0, *itertools.accumulate(patches_per_image)]
             pixel_values_local = torch.cat(
                 [
                     pixel_values[
