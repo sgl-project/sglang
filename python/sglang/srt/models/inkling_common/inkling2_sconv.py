@@ -8,8 +8,8 @@ from sglang.kernels.ops.mamba.inkling2_sconv import (
     routed_sconv_epilogue,
     short_convolution,
 )
+from sglang.kernels.ops.mamba.inkling_sconv_triton import update_sconv_cache
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.models.inkling_common.kernels.sconv import update_sconv_cache
 from sglang.srt.models.inkling_common.sconv import (
     SconvType,
 )
@@ -114,6 +114,7 @@ class ShortConvolution(InklingShortConvolution):
             track_mask=forward_batch.mamba_track_mask if decode else None,
             track_indices=meta.track_cache_indices if decode else None,
             window=self._intermediate_window() if verify else None,
+            window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
         )
         if extend:
             update_sconv_cache(
@@ -143,5 +144,6 @@ class ShortConvolution(InklingShortConvolution):
             track_mask=None if verify else forward_batch.mamba_track_mask,
             track_indices=None if verify else meta.track_cache_indices,
             window=self._intermediate_window() if verify else None,
+            window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
             round_bf16=routed.rows.dtype == torch.float32,
         )
