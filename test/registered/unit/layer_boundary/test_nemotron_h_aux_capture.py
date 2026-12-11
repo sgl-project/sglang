@@ -1,5 +1,7 @@
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 from torch import nn
@@ -48,6 +50,7 @@ def _build(pattern, tp, capture):
     instance.start_layer, instance.end_layer = 0, len(pattern)
     instance.norm_f = _Norm()
     instance.layers_to_capture = set(range(len(pattern) + 1)) if capture else set()
+    instance.aux_hidden_state_consumer = None
     layers = []
     with layer_stack():
         for i, kind in enumerate(pattern):
@@ -84,17 +87,12 @@ class TestNemotronAuxCapture(CustomTestCase):
                 with self.subTest(pattern=pattern, dp_enabled=dp_enabled, tp=tp):
                     self._check(pattern, dp_enabled, tp)
 
-    def _check(self, pattern, dp_enabled, tp):
+    @contextmanager
+    def _parallel_context(self, dp_enabled, tp):
         def reduce_in_place(x):
             return x.mul_(tp)
 
         group = SimpleNamespace(all_reduce=reduce_in_place)
-        batch = SimpleNamespace(
-            input_ids=torch.zeros(2, dtype=torch.long),
-            forward_mode=ForwardMode.DECODE,
-            global_num_token_non_padded_cpu=2,
-        )
-        inputs = torch.tensor([[0.3, -0.5, 0.7, 1.1], [-0.4, 0.9, 0.2, -0.6]])
         with (
             get_context().override_server_args(tp_size=tp),
             get_flags().dp.override(enabled=dp_enabled),
@@ -122,6 +120,16 @@ class TestNemotronAuxCapture(CustomTestCase):
             patch_communicator("flashinfer_ar_fusion_applies", return_value=False),
             patch_communicator("aiter_ar_fusion_applies", return_value=False),
         ):
+            yield
+
+    def _check(self, pattern, dp_enabled, tp):
+        batch = SimpleNamespace(
+            input_ids=torch.zeros(2, dtype=torch.long),
+            forward_mode=ForwardMode.DECODE,
+            global_num_token_non_padded_cpu=2,
+        )
+        inputs = torch.tensor([[0.3, -0.5, 0.7, 1.1], [-0.4, 0.9, 0.2, -0.6]])
+        with self._parallel_context(dp_enabled, tp):
             baseline = _build(pattern, tp, False)(
                 batch.input_ids, torch.arange(2), batch, inputs_embeds=inputs.clone()
             )
@@ -135,6 +143,44 @@ class TestNemotronAuxCapture(CustomTestCase):
             expected.append(value + _rms(value) * (0.5 if kind in "M*" else 0.25))
         for i in (*range(1, len(expected)), 0):
             torch.testing.assert_close(snapshots[i], expected[i], msg=f"Boundary {i}")
+
+    def test_batched_prefill_probe_shares_draft_boundary(self):
+        inputs = torch.arange(20, dtype=torch.float32).reshape(5, 4) - 8
+        batch = SimpleNamespace(
+            input_ids=torch.arange(5),
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            extend_seq_lens=torch.tensor([2, 3]),
+            global_num_token_non_padded_cpu=5,
+            attn_cp_metadata=None,
+        )
+        scores = {}
+
+        def capture(layer_id, hidden):
+            prompt_ends = batch.extend_seq_lens.cumsum(0) - 1
+            scores[layer_id] = hidden[prompt_ends, 0]
+
+        probe = SimpleNamespace(capture_layers={1}, capture=capture, finish=Mock())
+        with self._parallel_context(dp_enabled=False, tp=1):
+            wrapper = model.NemotronHForCausalLM.__new__(model.NemotronHForCausalLM)
+            nn.Module.__init__(wrapper)
+            wrapper.model = _build("M-", 1, False)
+            wrapper.pp_group = wrapper.model.pp_group
+            positions = torch.tensor([0, 1, 0, 1, 2])
+            baseline = wrapper.model(
+                batch.input_ids, positions, batch, inputs_embeds=inputs.clone()
+            )
+            wrapper.set_dflash_layers_to_capture([0])
+            wrapper.set_aux_hidden_state_consumer(probe)
+            output, (draft,) = wrapper.model(
+                batch.input_ids, positions, batch, inputs_embeds=inputs.clone()
+            )
+
+        layer_input = inputs + 0.5 * _rms(inputs)
+        torch.testing.assert_close(output, baseline)
+        torch.testing.assert_close(draft, layer_input)
+        torch.testing.assert_close(scores[1], layer_input[[1, 4], 0])
+        probe.finish.assert_called_once_with(5)
 
 
 if __name__ == "__main__":

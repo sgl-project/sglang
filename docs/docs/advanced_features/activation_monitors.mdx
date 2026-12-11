@@ -68,6 +68,15 @@ A linear checkpoint contains `config.json` and its safetensors weights. Example
 }
 ```
 
+The safetensors file holds, for each tap's layer, `layers.<layer_id>.weight`
+shaped `[outputs, hidden]` and, with `per_tap_standardization`,
+`layers.<layer_id>.mean` and `layers.<layer_id>.scale` shaped `[hidden]`, plus an
+optional `bias` shaped `[outputs]`, all FP32. The score is
+`((hidden - mean) * scale) @ weight.T + bias`, computed in FP32 with the mean
+subtracted before the projection. For a probe trained as
+`dot((hidden - mu) / sd, w) + b`, store `mean = mu` and `scale = 1 / sd`; fold a
+temperature into `weight` and `bias`.
+
 For a pointwise GELU MLP, use
 `sglang.srt.activation_monitors.mlp:create_mlp_monitor` with this checkpoint format:
 
