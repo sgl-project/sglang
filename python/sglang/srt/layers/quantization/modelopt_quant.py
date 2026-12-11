@@ -3285,6 +3285,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         layer.w2_weight_scale, (0, intermediate_size_pad // 16)
                     ),
                 )
+                # The padded copies are larger than the blocks they replace, so
+                # the caching allocator cannot reuse those blocks for the next
+                # layer's padded copies. Without a release the reserved pool grows
+                # by the whole MoE weight footprint while weights are processed.
+                torch.cuda.empty_cache()
 
             # Process w2 weights
             w2_blockscale_swizzled = swizzle_blockscale(layer.w2_weight_scale)
