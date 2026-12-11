@@ -2,7 +2,7 @@
 
 A host (L2) reload after the device pool overflows, four unrelated prefixes
 round-tripped together, and the offload/reload/L3-restore round trip on every
-io-backend/layout not in test_hicache_xpu_storage.py, which runs per PR and
+io-backend/layout not in test_hicache_xpu_storage_nixl.py, which runs per PR and
 reuses the server and scenario mixins defined here. Each restored continuation must match the
 golden greedy one over COMPARE_TOKENS, with load_back_tokens_total or
 prefetched_tokens_total rising so the pass cannot come from a higher tier.

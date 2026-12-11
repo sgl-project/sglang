@@ -231,7 +231,12 @@ RUN export PKG_CONFIG_PATH=${ABSEIL_PREFIX}/lib/pkgconfig:${UCX_INSTALL_DIR}/lib
     pip install --no-cache-dir --no-deps build/src/bindings/python/nixl-meta/nixl-*-py3-none-any.whl && \
     xargs -r pip uninstall -y < /tmp/nixl-build-only.txt && \
     cd / && rm -rf /tmp/nixl /tmp/nixl-build-only.txt
-RUN python -c "import nixl; nixl.nixl_agent('agent1')"
+# The HiCache L3 tests start POSIX with the Linux AIO queue (Docker's seccomp blocks
+# io_uring); the plugin loads without libaio, so start the backend to fail the build instead.
+RUN python -c "from nixl._api import nixl_agent, nixl_agent_config; \
+a = nixl_agent('agent1', nixl_agent_config(backends=[])); \
+assert 'POSIX' in a.get_plugin_list(), a.get_plugin_list(); \
+a.create_backend('POSIX', {'use_aio': 'true'})"
 
 # The PD tests launch sgl-router between the prefill and decode servers, built
 # from the same clone as the sglang install above.

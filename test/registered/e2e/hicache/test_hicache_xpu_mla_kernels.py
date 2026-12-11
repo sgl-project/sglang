@@ -4,7 +4,7 @@ kernel/page_first loads with transfer_kv_per_layer_mla_pf_lf and backs up with
 transfer_kv_all_layer_mla_lf_pf (pool_host/mla.py). That holds on XPU because
 MLATokenToKVPoolHost gates can_use_jit on (_is_cuda or _is_hip), so the
 jit_transfer_hicache_*_mla branch never fires here. kernel/page_first runs per PR
-in test_hicache_xpu_storage.py; this nightly file runs kernel/layer_first
+in test_hicache_xpu_storage_mooncake_mla.py; this nightly file runs kernel/layer_first
 (transfer_kv_per_layer_mla / transfer_kv_all_layer_mla).
 """
 
