@@ -1,5 +1,6 @@
-"""Use the deployment TP layout while running a single scheduler replica."""
+"""Use the deployment intra-stage TP/EP layout while preserving native PP stages."""
 
+import sys
 from contextlib import contextmanager
 from copy import copy
 from inspect import signature
@@ -11,22 +12,67 @@ from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.utils import get_logger
 
 
+def get_pp_rank_and_size() -> tuple[int, int]:
+    """Return the active (pp_rank, pp_size) from SGLang's parallel context."""
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        return int(parallel.pp_rank), int(parallel.pp_size)
+    except Exception:
+        return 0, 1
+
+
+def is_pp_rank_zero() -> bool:
+    """Return True for single-stage runs or the first pipeline stage."""
+    pp_rank, _ = get_pp_rank_and_size()
+    return pp_rank == 0
+
+
+def repair_tensor_metadata_module() -> None:
+    """Repair ``TensorMetadata.__module__`` when import hooks shift namedtuple frames."""
+    mod_name = "sglang.srt.distributed.parallel_state"
+    mod = sys.modules.get(mod_name)
+    tensor_metadata = getattr(mod, "TensorMetadata", None)
+    if (
+        tensor_metadata is not None
+        and getattr(tensor_metadata, "__module__", None) != mod_name
+    ):
+        tensor_metadata.__module__ = mod_name
+
+
 class C_CPUGroupCoordinatorHook(BaseHook):
     HOOK_CLASS_NAME = "GroupCoordinator"
     HOOK_MODULE_NAME = "sglang.srt.distributed.parallel_state"
+    REQUIRED = False
 
     @classmethod
     def hook(cls, target):
+        repair_tensor_metadata_module()
+        if getattr(target, "_sim_cpu_group_patched", False):
+            return
         original = target.__init__
         parameters = signature(original)
+        gpu_only_flags = [
+            name
+            for name in (
+                "use_pynccl",
+                "use_mscclpp",
+                "use_custom_allreduce",
+                "use_quick_allreduce",
+                "use_torch_symm_mem_all_reduce",
+            )
+            if name in parameters.parameters
+        ]
 
         def init(self, *args, **kwargs):
             call = parameters.bind(self, *args, **kwargs)
-            if call.arguments["torch_distributed_backend"] == "gloo":
-                call.arguments.update(use_pynccl=False, use_custom_allreduce=False)
+            if call.arguments.get("torch_distributed_backend") == "gloo":
+                call.arguments.update({flag: False for flag in gpu_only_flags})
             return original(*call.args, **call.kwargs)
 
         target.__init__ = init
+        target._sim_cpu_group_patched = True
 
 
 if TYPE_CHECKING:
@@ -39,7 +85,6 @@ def _check_parallelism(fields: dict[str, Any]) -> None:
     unsupported = [
         f"--{name.replace('_', '-')}={fields[name]}"
         for name in (
-            "pp_size",
             "attn_cp_size",
             "dcp_size",
             "moe_dp_size",
@@ -47,8 +92,13 @@ def _check_parallelism(fields: dict[str, Any]) -> None:
         )
         if fields[name] != 1
     ]
-    if fields["nnodes"] != 1 and fields["attn_dp_size"] <= 1:
-        unsupported.append(f"--nnodes={fields['nnodes']} requires Attention DP")
+    nnodes = fields.get("nnodes", 1)
+    pp_size = fields.get("pp_size", 1)
+    attn_dp_size = fields.get("attn_dp_size", 1)
+    if nnodes != 1 and attn_dp_size <= 1 and (pp_size <= 1 or pp_size % nnodes != 0):
+        unsupported.append(
+            f"--nnodes={nnodes} requires Attention DP or PP with pp_size % nnodes == 0"
+        )
     if fields["enable_prefill_cp"]:
         unsupported.append("--enable-prefill-cp")
     if unsupported:
@@ -85,17 +135,21 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
         "chunked_prefill_size",
         "page_size",
         "ple_offload_embedding",
+        "disable_overlap_schedule",
     ):
-        override_kwargs[field_name] = resolved_server_args[field_name]
+        if field_name in resolved_server_args:
+            override_kwargs[field_name] = resolved_server_args[field_name]
     override_server_args = type(server_args)(**override_kwargs)
     deployment_parallel = Parallel(
         **{name: resolved_server_args[name] for name in Parallel.__struct_fields__}
     )
     override_server_args._simulator_parallel = deployment_parallel
     logger.info(
-        "Simulating deployment TP=%d EP=%d with one scheduler process",
+        "Simulating deployment TP=%d EP=%d PP=%d with %d scheduler process(es)",
         deployment_parallel.tp_size,
         deployment_parallel.ep_size,
+        deployment_parallel.pp_size,
+        deployment_parallel.pp_size,
     )
     return override_server_args
 
