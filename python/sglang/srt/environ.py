@@ -974,6 +974,7 @@ class Envs:
     # marked secret so they are never exported.
     SGLANG_WEB_SEARCH_PROVIDER = EnvStr(None)
     SGLANG_WEB_SEARCH_NUM_RESULTS = EnvInt(10)
+    SGLANG_WEB_SEARCH_MAX_CALLS = EnvInt(8)
     EPOCHAL_API_KEY = EnvStr(None, secret=True)
     SGLANG_EPOCHAL_BASE_URL = EnvStr("https://api.epochal.com")
     EXA_API_KEY = EnvStr(None, secret=True)

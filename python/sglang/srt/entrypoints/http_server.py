@@ -442,6 +442,11 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
+    if tool_server is not None:
+        fast_api_app.state.openai_serving_chat.web_search_backend = (
+            tool_server.get_web_search_backend()
+        )
+
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (
             OpenAIServingResponses,

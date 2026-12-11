@@ -992,6 +992,17 @@ class DocSplitOptions(BaseModel):
     max_page_tokens: Optional[int] = Field(default=None, ge=1)
 
 
+class WebSearchOptions(BaseModel):
+    """OpenAI Chat Completions ``web_search_options`` configuration."""
+
+    model_config = ConfigDict(extra="allow")
+
+    search_context_size: Optional[Literal["low", "medium", "high"]] = None
+    user_location: Optional[Dict[str, Any]] = None
+    allowed_domains: Optional[List[str]] = None
+    blocked_domains: Optional[List[str]] = None
+
+
 class ChatCompletionRequest(PDRoutingFields):
     _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
@@ -1041,6 +1052,7 @@ class ChatCompletionRequest(PDRoutingFields):
     temperature: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
     top_p: Optional[float] = None
     user: Optional[str] = None
+    web_search_options: Optional[WebSearchOptions] = None
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
     # Set by /v1/responses when the request has namespace tools: the chat template
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
@@ -1194,7 +1206,11 @@ class ChatCompletionRequest(PDRoutingFields):
                 and messages[index]["role"].lower() in ("root", "system", "developer")
                 for index in message_tools_indices
             )
-            if values.get("tools") is None and not has_message_level_tools:
+            if (
+                values.get("tools") is None
+                and values.get("web_search_options") is None
+                and not has_message_level_tools
+            ):
                 values["tool_choice"] = "none"
             else:
                 values["tool_choice"] = "auto"
@@ -1465,12 +1481,15 @@ class ChatMessage(BaseModel):
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+    annotations: Optional[List[Dict[str, Any]]] = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
         if self.tool_calls is None:
             data.pop("tool_calls", None)
+        if self.annotations is None:
+            data.pop("annotations", None)
         return data
 
 
