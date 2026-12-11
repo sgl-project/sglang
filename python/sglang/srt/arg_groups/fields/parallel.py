@@ -123,9 +123,9 @@ class Parallel(msgspec.Struct):
     dwdp_size: A[
         int,
         Arg(
-            help="DWDP (Distributed Weight Data Parallelism) group size. "
-            "When > 1, MoE prefill uses weight prefetch instead of token all-to-all. "
-            "Must equal tp_size. Only supported with --disaggregation-mode null or prefill.",
+            help="DWDP group size for the MoE (sparse) weights: each rank keeps its "
+            "tokens and prefetches peer experts over NVLink instead of a token "
+            "all-to-all. Must equal tp_size; PD prefill or non-PD only.",
         ),
     ] = 1
     dcp_comm_backend: A[
@@ -226,6 +226,15 @@ class Parallel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    lm_head_vp_size: A[
+        int,
+        "Split the LM head's vocabulary across groups of this many consecutive "
+        "GPUs, so each GPU holds and computes only its slice. Currently "
+        "DeepSeek-V4 only. Must divide the TP size, and must divide or be a "
+        "multiple of TP size / attention DP size, the GPUs of one attention "
+        "replica. A multiple makes each group span several replicas, which then "
+        "exchange hidden states. Default 1 (off).",
+    ] = 1
     enable_attn_tp_input_scattered: A[
         bool,
         Arg(
@@ -248,16 +257,12 @@ class Parallel(msgspec.Struct):
         bool,
         "Shard dense MLP weights across the attention TP group under DP attention.",
     ] = False
-    kda_dwdp_size: A[
+    dense_dwdp_size: A[
         Optional[int],
-        "DWDP for Kimi-K3 KDA projection and shared-expert weights on PD prefill "
-        "workers (--disaggregation-mode prefill) under attention DP: each group of "
-        "this many attention-DP ranks holding the same attention-TP slice keeps 1/N "
-        "of every KDA layer's [q,k,v,g] in-projection and o_proj (and of the shared "
-        "experts when they would be replicated), and gathers a layer's full weights "
-        "over NVLink just before it runs. Must divide the attention-DP size. Saves "
-        "~(1 - 1/N) of those weights per rank (about 53 GB for K3 at attention TP 1, "
-        "N=8) for one layer-weight gather per sharded layer per forward.",
+        "DWDP group size for the dense weights (attention projections, shared "
+        "experts): each rank keeps 1/N and gathers a layer over NVLink before it "
+        "runs. Kimi-K3 PD prefill with attention DP only; must divide the "
+        "attention-DP size.",
     ] = None
     enable_layernorm_sp: A[
         bool,
@@ -460,3 +465,4 @@ class Parallel(msgspec.Struct):
     attn_cp_group = Derived(doc="The attention context-parallel group.")
     shared_experts_tp_group = Derived(doc=("The shared-expert tensor-parallel group."))
     dcp_group = Derived(doc="The decode context-parallel group.")
+    lm_head_vp_group = Derived(doc="The vocab-parallel LM head group.")

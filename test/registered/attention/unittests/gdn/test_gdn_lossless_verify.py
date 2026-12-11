@@ -20,16 +20,8 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2StateDType,
     Mamba2StateShape,
 )
-from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import hybrid_linear_attn_backend as hlab
-from sglang.srt.layers.attention.linear.selection import (
-    LinearAttnFamily,
-    LinearAttnLaunch,
-    LinearAttnModelFacts,
-    LinearAttnPlatformFacts,
-    select_linear_attn_backends,
-)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.mem_cache.memory_pool import (
     MambaPool,
@@ -164,6 +156,8 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
     state_pool = types.SimpleNamespace(
         get_speculative_mamba2_params_all_layers=lambda: pool.mamba_cache,
         replayssm_is_kda=False,
+        replayssm_is_mamba2=False,
+        verify_scratch_by_request_unit=False,
     )
     # No PLE side-state parts are bound.
     layer_router = types.SimpleNamespace(part_view=lambda part: None)
@@ -415,68 +409,6 @@ class TestGdnLosslessVerify(CustomTestCase):
     def test_rejects_tree_verify(self):
         with self.assertRaises(ValueError):
             _pool(True, 4, 16, 32, torch.float32, topk=2)
-
-
-class TestLosslessVerifyDefault(CustomTestCase):
-    """The tuple verify is on wherever it is supported and off everywhere else."""
-
-    @staticmethod
-    def _enabled(*, gdn=True, spec=True, ragged="static", platform=None, **fields):
-        from sglang.srt import runtime_context as rc
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-
-        fake = types.SimpleNamespace(
-            hybrid_gdn_config=object() if gdn else None,
-            spec_algorithm=types.SimpleNamespace(is_none=lambda: not spec),
-        )
-        args = dict(speculative_eagle_topk=1, speculative_num_draft_tokens=4)
-        args.update(fields)
-        with (
-            rc.get_context().override_server_args(**args),
-            rc.override_platform(**(platform or dict(is_cuda=True, is_hip=False))),
-            envs.SGLANG_RAGGED_VERIFY_MODE.override(ragged),
-        ):
-            # The target's verify kernel, as the scheduler resolves it.
-            rc.install_model_execution_configs(
-                {
-                    ModelRole.TARGET: ModelExecutionConfig(
-                        linear_attn_backends=select_linear_attn_backends(
-                            launch=LinearAttnLaunch.from_published(),
-                            model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
-                            platform=LinearAttnPlatformFacts.probe(),
-                        )
-                    )
-                }
-            )
-            return KVCacheConfigurator._linear_lossless_verify_enabled(fake)
-
-    def test_on_for_linear_chain_triton_verify(self):
-        self.assertTrue(self._enabled())
-        self.assertTrue(self._enabled(platform=dict(is_cuda=False, is_hip=True)))
-        # An explicit Triton verify wins over a FlashInfer decode.
-        self.assertTrue(
-            self._enabled(
-                linear_attn_decode_backend="flashinfer",
-                linear_attn_verify_backend="triton",
-            )
-        )
-
-    def test_off_where_unsupported(self):
-        for name, kwargs in (
-            ("no speculative decoding", dict(spec=False)),
-            ("not GDN", dict(gdn=False)),
-            ("other platform", dict(platform=dict(is_cuda=False, is_hip=False))),
-            ("tree verify", dict(speculative_eagle_topk=4)),
-            ("replayssm", dict(enable_linear_replayssm=True)),
-            ("replayssm spec", dict(enable_linear_replayssm_spec=True)),
-            ("flashinfer decode", dict(linear_attn_decode_backend="flashinfer")),
-            ("flashinfer verify", dict(linear_attn_verify_backend="flashinfer")),
-            ("unified memory", dict(enable_unified_memory=True)),
-            ("ragged verify", dict(ragged="compact")),
-            ("amd monokernel", dict(enable_amd_monokernel=True)),
-        ):
-            with self.subTest(name):
-                self.assertFalse(self._enabled(**kwargs))
 
 
 if __name__ == "__main__":

@@ -17,7 +17,6 @@ from sglang.srt.mem_cache.kv.decl import (
     INDEX_K_PART,
     KV_PART,
     STATE_PART,
-    DerivedPartDecl,
     FullLifetime,
     IndexKeyGeometry,
     KVLayerDecl,
@@ -33,7 +32,7 @@ from sglang.srt.mem_cache.kv.decl import (
     TensorPartDecl,
     WindowLifetime,
     primary_window,
-    window_sub_pool_name,
+    sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, _store_dtype_for
 from sglang.srt.mem_cache.kv.layout.composite import (
@@ -55,14 +54,6 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
     MLADraftRegion,
 )
-
-# The draft placement and the id spaces name sub-pools by these; windows are
-# named by `window_sub_pool_name`.
-_SUB_POOL_NAMES: Dict[Type, str] = {
-    FullLifetime: "full",
-    StateLifetime: "mamba",
-    RequestLifetime: "request",
-}
 
 
 class SubPoolExternal(msgspec.Struct, frozen=True, kw_only=True):
@@ -231,7 +222,6 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     sub_pools: Tuple[PlannedSubPool, ...]
     fused_draft: Optional[FusedDraftPlacement] = None
     scratch: Tuple[ScratchDecl, ...] = ()
-    derived_parts: Tuple[DerivedPartDecl, ...] = ()
 
     def storage_format_tag(self) -> Optional[str]:
         """Separate persisted payloads by their layout and producer identity."""
@@ -388,20 +378,6 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             for s in self.sub_pools
             if s.external.wire is not None
         ]
-        groups = {}
-        for declared in self.derived_parts:
-            if declared.wire is not None:
-                key = (declared.sub_pool, declared.wire)
-                groups.setdefault(
-                    key,
-                    WireEntry(
-                        sub_pool=declared.sub_pool,
-                        part=declared.wire,
-                        state_type=declared.wire,
-                        key=self.sub_pool(declared.sub_pool).external.wire_key,
-                    ),
-                )
-        entries.extend(groups.values())
         unknown = [e.state_type for e in entries if e.state_type not in _WIRE_ORDER]
         if unknown:
             raise ValueError(f"PD transfers have no state type for {unknown}")
@@ -421,12 +397,6 @@ def _chain_key(key: Tuple[KVLifetime, int]) -> tuple:
     lifetime, unit = key
     rank, window = lifetime.retention()
     return (rank, -window, unit)
-
-
-def _sub_pool_name(lifetime: KVLifetime) -> str:
-    if isinstance(lifetime, WindowLifetime):
-        return window_sub_pool_name(lifetime.window)
-    return _SUB_POOL_NAMES[type(lifetime)]
 
 
 # Per (lifetime, unit) group: each geometry its layers declare, in order of
@@ -461,7 +431,7 @@ def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]
         for geometry, layers in entries:
             if not isinstance(geometry, StateGeometry) or not geometry.request_parts:
                 continue
-            name = _sub_pool_name(lifetime)
+            name = sub_pool_name(lifetime)
             parts.extend(
                 msgspec.structs.replace(part, name=f"{name}.{part.name}")
                 for part in geometry.request_parts
@@ -470,13 +440,6 @@ def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]
     if not parts:
         return None
     return RequestGeometry(parts=tuple(parts)), sorted(layer_ids)
-
-
-def sub_pool_names(decls: Sequence[KVLayerDecl]) -> Tuple[str, ...]:
-    """The sub-pools a plan of these declarations holds, owner first: what the
-    fused-draft placement needs before the plan exists."""
-    keys = _group_parts(decls, page_size=1)
-    return tuple(_sub_pool_name(lt) for lt, _ in sorted(keys, key=_chain_key))[::-1]
 
 
 def _needs_unit_layout(geometry: PartGeometry) -> bool:
@@ -665,14 +628,13 @@ def plan_kv_storage(
     page_size: int,
     fused_draft: Optional[FusedDraftPlacement] = None,
     speculative_num_draft_tokens: Optional[int] = None,
-    derived_parts: Sequence[DerivedPartDecl] = (),
 ) -> KVStoragePlan:
     """The unified-buffer plan for these declarations."""
     assert page_size >= 1, f"page_size must be >= 1, got {page_size}"
     groups = _group_parts(decls, page_size)
     if not any(isinstance(lt, FullLifetime) for lt, _ in groups):
         raise ValueError("unified storage needs a FULL virtual-id owner")
-    names_by_key = {key: _sub_pool_name(key[0]) for key in groups}
+    names_by_key = {key: sub_pool_name(key[0]) for key in groups}
     if fused_draft is not None:
         for name, band in fused_draft.new_bands.items():
             region = fused_draft.region(name)
@@ -709,6 +671,12 @@ def plan_kv_storage(
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
             groups[key] = [(geometry, [])]
             names_by_key[key] = name
+        unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
+        if unknown:
+            raise ValueError(
+                f"fused draft regions {unknown} name no sub-pool of the plan "
+                f"{sorted(names_by_key.values())}"
+            )
     chain = sorted(groups, key=lambda key: (*_chain_key(key), names_by_key[key]))
 
     sub_pools = []
@@ -807,27 +775,9 @@ def plan_kv_storage(
                         )
                     )
                 )
-    names = {s.name for s in sub_pools}
-    for derived in derived_parts:
-        if derived.sub_pool not in names:
-            raise ValueError(
-                f"derived part {derived.part.name!r} has no owning sub-pool"
-            )
-    wire_owners = {}
-    for declared in derived_parts:
-        if declared.wire is None:
-            continue
-        if declared.wire not in _WIRE_ORDER:
-            raise ValueError(f"unknown transfer wire name {declared.wire!r}")
-        owner = ("page", declared.sub_pool)
-        if wire_owners.setdefault(declared.wire, owner) != owner:
-            raise ValueError(
-                f"wire component {declared.wire!r} mixes allocation domains"
-            )
     return KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
         scratch=tuple(scratch),
-        derived_parts=tuple(derived_parts),
     )

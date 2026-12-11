@@ -1,4 +1,5 @@
 import unittest
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -6,7 +7,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.base.conn import BaseKVManager, StateType
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -15,6 +16,7 @@ from sglang.srt.disaggregation.decode import (
     _PendingPublish,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
+    DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
@@ -26,7 +28,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_disagg, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -51,26 +53,150 @@ class TestDecodeQueueCleanup(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def test_a_request_stops_waiting_when_prefill_info_never_arrives(self):
+    def test_each_request_stops_waiting_on_its_own_15th_try(self):
+        """A dead prefill fails a waiting request on that request's 15th try, a
+        second apart; one that arrives during the outage keeps its own 15."""
+        addr = "127.0.0.1:11500"
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._max_ensure_retries = 1
-        queue._ensure_retry_interval = 0
-        queue._ensure_retry_count = {"127.0.0.1:11500": 0}
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 1.0
         queue._ensure_last_attempt_time = {}
         queue.kv_manager = MagicMock()
         queue.kv_manager.try_ensure_parallel_info.return_value = False
+        queue.kv_manager.has_parallel_info.return_value = False
+        clock = SimpleNamespace(now=0.0)
 
-        waiting = SimpleNamespace(
+        def waiting(rid):
+            return DecodeRequest(
+                req=SimpleNamespace(rid=rid),
+                kv_receiver=MagicMock(),
+                awaiting_prefill_dp_rank=True,
+            )
+
+        def poll_at(second, *reqs):
+            clock.now = float(second)
+            self.assertEqual(queue._ensure_prefill_info({addr: list(reqs)}), {})
+
+        early, late = waiting("early"), waiting("late")
+        with patch(
+            "sglang.srt.disaggregation.decode.time",
+            SimpleNamespace(monotonic=lambda: clock.now),
+        ):
+            for second in range(10):
+                poll_at(second, early)
+            for second in range(10, 14):
+                poll_at(second, early, late)
+            early.kv_receiver.abort.assert_not_called()
+            poll_at(14, early, late)
+            early.kv_receiver.abort.assert_called_once()
+            self.assertFalse(early.awaiting_prefill_dp_rank)
+            # Still throttled for the request that waits on.
+            self.assertIn(addr, queue._ensure_last_attempt_time)
+            for second in range(15, 24):
+                poll_at(second, late)
+            late.kv_receiver.abort.assert_not_called()
+            poll_at(24, late)
+        late.kv_receiver.abort.assert_called_once()
+        self.assertFalse(late.awaiting_prefill_dp_rank)
+        # The last waiter left: the address keeps no state.
+        self.assertEqual(queue._ensure_last_attempt_time, {})
+
+    def test_a_landed_background_lookup_is_taken_on_the_next_pass(self):
+        """A backend whose lookup runs in the background says when it lands;
+        the queue then asks at once instead of after the retry interval."""
+
+        class BackgroundLookup:
+            landed = False
+
+            def try_ensure_parallel_info(self, bootstrap_addr):
+                return self.landed
+
+            def has_parallel_info(self, bootstrap_addr):
+                return self.landed
+
+        addr = "127.0.0.1:11500"
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 3600
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = BackgroundLookup()
+        waiting = DecodeRequest(
             req=SimpleNamespace(rid="waiting"),
             kv_receiver=MagicMock(),
             awaiting_prefill_dp_rank=True,
         )
 
-        ready = queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
+        self.assertEqual(queue._ensure_prefill_info({addr: [waiting]}), {})
+        self.assertEqual(queue._ensure_prefill_info({addr: [waiting]}), {})
+        # Not landed: the interval still holds the second try back.
+        self.assertEqual(waiting.prefill_info_attempts, 1)
+        queue._ensure_last_attempt_time[addr] -= queue._ensure_retry_interval
+        self.assertEqual(queue._ensure_prefill_info({addr: [waiting]}), {})
+        self.assertEqual(waiting.prefill_info_attempts, 2)
+        queue.kv_manager.landed = True
+        self.assertEqual(
+            queue._ensure_prefill_info({addr: [waiting]}), {addr: [waiting]}
+        )
+        self.assertEqual(queue._ensure_last_attempt_time, {})
 
-        self.assertEqual(ready, {})
-        waiting.kv_receiver.abort.assert_called_once()
-        self.assertFalse(waiting.awaiting_prefill_dp_rank)
+    def test_a_request_after_others_left_gets_all_its_attempts(self):
+        """Attempts count per request: a request that arrives after earlier ones
+        to the address failed 14 times and left, under the same rid, is not
+        aborted while the recovered prefill's lookup lands."""
+        addr = "127.0.0.1:11500"
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 0
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = MagicMock()
+        queue.kv_manager.has_parallel_info.return_value = False
+
+        def waiting():
+            return DecodeRequest(
+                req=SimpleNamespace(rid="r"),
+                kv_receiver=MagicMock(),
+                awaiting_prefill_dp_rank=True,
+            )
+
+        gone = waiting()
+        queue.kv_manager.try_ensure_parallel_info.return_value = False
+        for _ in range(14):
+            queue._ensure_prefill_info({addr: [gone]})
+        gone.kv_receiver.abort.assert_not_called()
+
+        later = waiting()
+        # The prefill is back: the first poll starts its lookup, the next finds it.
+        queue.kv_manager.try_ensure_parallel_info.side_effect = [False, True]
+        self.assertEqual(queue._ensure_prefill_info({addr: [later]}), {})
+        self.assertEqual(queue._ensure_prefill_info({addr: [later]}), {addr: [later]})
+        later.kv_receiver.abort.assert_not_called()
+
+    def test_a_waiting_lookup_is_tried_once_per_interval(self):
+        """A backend whose call waits (Mooncake, NIXL) has no background
+        lookup to report, so the queue keeps asking once per retry interval."""
+
+        class WaitingLookup(BaseKVManager):
+            tries = 0
+
+            def __init__(self):
+                pass
+
+            def register_to_bootstrap(self):
+                pass
+
+            def try_ensure_parallel_info(self, bootstrap_addr):
+                self.tries += 1
+                return False
+
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 3600
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = WaitingLookup()
+        waiting = DecodeRequest(req=SimpleNamespace(rid="waiting"), kv_receiver=None)
+        for _ in range(3):
+            queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
+        self.assertEqual(queue.kv_manager.tries, 1)
 
 
 class TestHeldDestinationPublication(CustomTestCase):
@@ -276,89 +402,96 @@ class _HoldingStorage:
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
 
 
+def _patch_decode_queue_env(test: unittest.TestCase) -> None:
+    """Publish a dummy server config, stub the CUDA stream calls, and route
+    kv_storage_of to ``test.storage``, which a test may replace."""
+    reset_context()
+    test.addCleanup(reset_context)
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    for target in ("stream", "current_stream", "Event"):
+        patcher = patch(f"sglang.srt.disaggregation.decode.torch.cuda.{target}")
+        patcher.start()
+        test.addCleanup(patcher.stop)
+    test.storage = _HoldingStorage()
+    patcher = patch(
+        "sglang.srt.disaggregation.decode.kv_storage_of",
+        side_effect=lambda *_: test.storage,
+    )
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+def _deferring_queue(decode_reqs):
+    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+    queue.pp_size = 1
+    queue.gloo_group = object()
+    queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
+    queue.retracted_queue = []
+    queue.num_reserved_decode_tokens = 0
+    queue._num_published_destinations = 0
+    queue._defer_publish = True
+    queue._pending_publish = []
+    queue._publish_stream = MagicMock()
+    queue._resolve_pending_reqs = MagicMock()
+    queue._update_handshake_waiters = MagicMock()
+    queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
+    queue._uses_swa_reservation = MagicMock(return_value=False)
+    queue._allocatable_token_budgets = MagicMock(return_value=1000)
+    queue._prealloc_reservation_fits = MagicMock(return_value=True)
+    queue.req_to_token_pool = MagicMock()
+    queue.req_to_token_pool.available_size.return_value = 4
+    queue.req_to_token_pool.holds_state_slots = False
+    queue.req_to_token_pool.req_to_token = torch.arange(32).reshape(4, 8)
+
+    def pre_alloc(req, *args):
+        req.kv.req_pool_idx = 1
+        return queue.req_to_token_pool.req_to_token[1, : len(req.origin_input_ids)]
+
+    queue._pre_alloc = MagicMock(side_effect=pre_alloc)
+    queue.draft_kv_ring = None
+    queue.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
+    queue.token_to_kv_pool_allocator = SimpleNamespace(
+        page_size=1,
+        state=None,
+        translate_kv_indices_for_transfer=lambda indices: indices,
+        window_pool_names=lambda: (),
+        request_allocators={},
+    )
+    queue.kv_manager = SimpleNamespace(
+        kv_args=SimpleNamespace(state_types=[], state_sub_pools=[])
+    )
+    queue.transfer_queue = SimpleNamespace(
+        queue=decode_queue(ListKind.PD_RECEIVING),
+        enable_staging=False,
+        enable_deferred_kv_release=False,
+    )
+    queue.tree_cache = MagicMock()
+    queue.scheduler = MagicMock(
+        enable_priority_scheduling=False,
+        enable_hisparse=False,
+        enable_lora=False,
+        enable_decode_hicache=False,
+    )
+    queue.scheduler.running_batch.reqs = []
+    return queue
+
+
+def _decode_req(receiver):
+    req = FakeReq(
+        rid="deferred",
+        origin_input_ids=[1] * 5,
+        output_ids=[],
+        kv=ReqKvInfo(),
+        finished_reason=None,
+        sampling_params=SimpleNamespace(max_new_tokens=4),
+        time_stats=MagicMock(),
+    )
+    return DecodeRequest(req=req, kv_receiver=receiver, waiting_for_input=True)
+
+
 class TestDeferredDestinationPublish(CustomTestCase):
     def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        for target in ("stream", "current_stream", "Event"):
-            patcher = patch(f"sglang.srt.disaggregation.decode.torch.cuda.{target}")
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.storage = _HoldingStorage()
-        patcher = patch(
-            "sglang.srt.disaggregation.decode.kv_storage_of",
-            side_effect=lambda *_: self.storage,
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _deferring_queue(self, decode_reqs):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.pp_size = 1
-        queue.gloo_group = object()
-        queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
-        queue.retracted_queue = []
-        queue.num_reserved_decode_tokens = 0
-        queue._num_published_destinations = 0
-        queue._defer_publish = True
-        queue._pending_publish = []
-        queue._publish_stream = MagicMock()
-        queue._resolve_pending_reqs = MagicMock()
-        queue._update_handshake_waiters = MagicMock()
-        queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
-        queue._uses_swa_reservation = MagicMock(return_value=False)
-        queue._allocatable_token_budgets = MagicMock(return_value=1000)
-        queue._prealloc_reservation_fits = MagicMock(return_value=True)
-        queue.req_to_token_pool = MagicMock()
-        queue.req_to_token_pool.available_size.return_value = 4
-        queue.req_to_token_pool.holds_state_slots = False
-        queue.req_to_token_pool.req_to_token = torch.arange(32).reshape(4, 8)
-
-        def pre_alloc(req, *args):
-            req.kv.req_pool_idx = 1
-            return queue.req_to_token_pool.req_to_token[1, : len(req.origin_input_ids)]
-
-        queue._pre_alloc = MagicMock(side_effect=pre_alloc)
-        queue.draft_kv_ring = None
-        queue.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
-        queue.token_to_kv_pool_allocator = SimpleNamespace(
-            page_size=1,
-            state=None,
-            translate_kv_indices_for_transfer=lambda indices: indices,
-            window_pool_names=lambda: (),
-            request_allocators={},
-        )
-        queue.kv_manager = SimpleNamespace(
-            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[])
-        )
-        queue.transfer_queue = SimpleNamespace(
-            queue=decode_queue(ListKind.PD_RECEIVING),
-            enable_staging=False,
-            enable_deferred_kv_release=False,
-        )
-        queue.tree_cache = MagicMock()
-        queue.scheduler = MagicMock(
-            enable_priority_scheduling=False,
-            enable_hisparse=False,
-            enable_lora=False,
-            enable_decode_hicache=False,
-        )
-        queue.scheduler.running_batch.reqs = []
-        return queue
-
-    @staticmethod
-    def _decode_req(receiver):
-        req = FakeReq(
-            rid="deferred",
-            origin_input_ids=[1] * 5,
-            output_ids=[],
-            kv=ReqKvInfo(),
-            finished_reason=None,
-            sampling_params=SimpleNamespace(max_new_tokens=4),
-            time_stats=MagicMock(),
-        )
-        return DecodeRequest(req=req, kv_receiver=receiver, waiting_for_input=True)
+        _patch_decode_queue_env(self)
 
     @staticmethod
     def _pending(decode_req):
@@ -377,8 +510,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
         # a deferred request must own one before joining the queue, and the
         # publish must send that slot instead of taking a second one.
         receiver = _PollingReceiver()
-        decode_req = self._decode_req(receiver)
-        queue = self._deferring_queue([decode_req])
+        decode_req = _decode_req(receiver)
+        queue = _deferring_queue([decode_req])
 
         self.assertEqual(
             queue.move_preallocated(queue.transfer_queue.queue), ([decode_req], [])
@@ -416,8 +549,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
         the destination ids on the schedule stream, so the publish reads them
         back after that stream instead of after the allocation alone."""
         receiver = _PollingReceiver()
-        decode_req = self._decode_req(receiver)
-        queue = self._deferring_queue([decode_req])
+        decode_req = _decode_req(receiver)
+        queue = _deferring_queue([decode_req])
         # A relief that could not keep the held rows moved pages in between.
         self.storage = _HoldingStorage(epochs=(0, 1))
         self.assertEqual(
@@ -440,8 +573,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
         the inline publish records an event on the forward stream and holds the
         send for the transfer queue."""
         receiver = _PollingReceiver()
-        decode_req = self._decode_req(receiver)
-        queue = self._deferring_queue([decode_req])
+        decode_req = _decode_req(receiver)
+        queue = _deferring_queue([decode_req])
         queue._defer_publish = False
         recorded = []
         ready = SimpleNamespace(record=lambda stream: recorded.append(stream))
@@ -468,9 +601,9 @@ class TestDeferredDestinationPublish(CustomTestCase):
         for master, staging in ((False, True), (True, False), (True, True)):
             receiver = _PollingReceiver()
             receiver.require_staging = True
-            entry = self._decode_req(receiver)
+            entry = _decode_req(receiver)
             entry.req.bootstrap_room, entry.req.bootstrap_host = 17, "127.0.0.1"
-            queue = self._deferring_queue([entry])
+            queue = _deferring_queue([entry])
             queue._defer_publish = False
             forward_done, readback_done = MagicMock(), MagicMock()
             forward_done.query.return_value = readback_done.query.return_value = False
@@ -552,8 +685,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
         """REGRESSION: the inline publish holds its rows, not records them as
         the peer's, until the send, which re-reads their ids after a page move."""
         receiver = _PollingReceiver()
-        decode_req = self._decode_req(receiver)
-        queue = self._deferring_queue([decode_req])
+        decode_req = _decode_req(receiver)
+        queue = _deferring_queue([decode_req])
         queue._defer_publish = False
         ready = MagicMock()
         ready.query.return_value = True
@@ -593,9 +726,9 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
     def test_recompute_waits_for_held_metadata_to_be_sent(self):
         receiver = _PollingReceiver()
-        decode_req = self._decode_req(receiver)
+        decode_req = _decode_req(receiver)
         decode_req.is_rebootstrap = True
-        queue = self._deferring_queue([decode_req])
+        queue = _deferring_queue([decode_req])
         queue._defer_publish = False
         ready = MagicMock()
         ready.query.return_value = False
@@ -627,7 +760,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
         keeps no pool-wide move gate: the deferral holds the request's receive
         rows in place, which a relief keeps whenever it can, until the publish
         has recorded the rows' transfer."""
-        queue = self._deferring_queue([self._decode_req(_PollingReceiver())])
+        queue = _deferring_queue([_decode_req(_PollingReceiver())])
 
         queue.move_preallocated(queue.transfer_queue.queue)
 
@@ -646,9 +779,9 @@ class TestDeferredDestinationPublish(CustomTestCase):
     def test_released_receiver_keeps_the_publish_reduction_aligned(self):
         """A pending request the transfer queue released keeps its slot in the
         all-reduced polls, polls as failed and is not published."""
-        released = self._decode_req(None)
-        live = self._decode_req(_PollingReceiver())
-        queue = self._deferring_queue([])
+        released = _decode_req(None)
+        live = _decode_req(_PollingReceiver())
+        queue = _deferring_queue([])
         queue._pending_publish = [self._pending(released), self._pending(live)]
         queue._publish_destination = MagicMock()
 
@@ -668,6 +801,218 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertFalse(live.awaiting_publish)
         # Both holds end: the released one unpublished, the live one published.
         self.assertEqual(self.storage.ended, ["deferred", "deferred"])
+
+
+class TestDecodePreallocReclaim(CustomTestCase):
+    """Admission credits evictable radix pages; each path must free them
+    before _pre_alloc takes a request slot."""
+
+    def setUp(self):
+        _patch_decode_queue_env(self)
+
+    def test_new_request_reclaims_evictable_pages_before_taking_a_slot(self):
+        """A decode radix cache credits evictable pages to a full-attention
+        admission; a reclaim shortfall must reject the request before _pre_alloc."""
+        receiver = _PollingReceiver()
+        receiver.abort = MagicMock()
+        decode_req = _decode_req(receiver)
+        decode_req.req.return_logprob = False
+        queue = _deferring_queue([decode_req])
+        queue.request_retirer = leaving_retirer()
+        queue.kv_manager.enable_deferred_decode_kv_release = False
+        queue._match_prefix_and_lock = MagicMock(
+            return_value=DecodePrefixMatch(
+                prefix_indices=torch.empty(0, dtype=torch.int64),
+                l2_host_hit_length=0,
+                l3_storage_hit_length=0,
+                last_device_node=None,
+            )
+        )
+        queue._reclaim_prealloc_capacity = MagicMock(
+            return_value="KV eviction insufficient: needed=8, available=4"
+        )
+        with (
+            get_disagg().override(disaggregation_decode_enable_radix_cache=True),
+            patch("sglang.srt.disaggregation.decode.prepare_abort") as abort,
+        ):
+            self.assertEqual(
+                queue.move_preallocated(queue.transfer_queue.queue),
+                ([], [decode_req]),
+            )
+
+        queue._reclaim_prealloc_capacity.assert_called_once()
+        queue._pre_alloc.assert_not_called()
+        self.assertEqual(
+            abort.call_args.kwargs["status_code"], HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        receiver.abort.assert_called_once()
+        self.assertTrue(receiver.clear_called)
+
+    def test_swa_prealloc_reclaims_the_full_side_too(self):
+        """A decode radix cache credits evictable full-attention pages to an SWA
+        admission too; reclaim must free them, not only the sliding window."""
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        full_layers = [0, 4]
+        kv_pool = SWAKVPool(
+            size=64,
+            size_swa=32,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[i for i in range(8) if i not in full_layers],
+            full_attention_layer_ids=full_layers,
+            device="cpu",
+        )
+        for full_tokens_freed, ready in ((16, True), (0, False)):
+            with self.subTest(full_tokens_freed=full_tokens_freed):
+                allocator = SWATokenToKVPoolAllocator(
+                    size=64,
+                    size_swa=32,
+                    page_size=1,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=kv_pool,
+                    need_sort=False,
+                )
+                # 16 full-attention tokens free, the window side untouched.
+                cached = allocator.full_attn_allocator.alloc(48)
+                tree_cache = MagicMock()
+                tree_cache.supports_prefix_sharing.return_value = True
+                tree_cache.evict_for_alloc.side_effect = lambda demand: (
+                    allocator.full_attn_allocator.free(cached[:full_tokens_freed])
+                    if demand.full_tokens
+                    else None
+                )
+                demand = KVDemand(
+                    full_tokens=32,
+                    window_tokens=dict.fromkeys(allocator.window_pool_names(), 16),
+                )
+
+                shortfall = allocator.reclaim_for_prealloc(tree_cache, demand)
+
+                tree_cache.evict_for_alloc.assert_called_once()
+                self.assertEqual(
+                    tree_cache.evict_for_alloc.call_args.args[0].full_tokens, 32
+                )
+                if ready:
+                    self.assertIsNone(shortfall)
+                else:
+                    self.assertIn("needed=32", shortfall)
+
+    def test_resume_reclaims_evictable_pages_before_taking_a_slot(self):
+        """A separate-pool budget credits evictable radix pages; resume must
+        free them before _pre_alloc, and keep the request queued if it cannot."""
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        for pages_freed_by_eviction, resumes in ((1, True), (0, False)):
+            with self.subTest(pages_freed_by_eviction=pages_freed_by_eviction):
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=64,
+                    page_size=16,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=SimpleNamespace(page_size=16),
+                    need_sort=False,
+                )
+                cached = allocator.alloc(48)
+                tree_cache = MagicMock()
+                tree_cache.supports_prefix_sharing.return_value = True
+                tree_cache.full_evictable_size.return_value = 48
+                tree_cache.evict_for_alloc.side_effect = lambda _demand: allocator.free(
+                    cached[: 16 * pages_freed_by_eviction]
+                )
+                # 31 prompt + 2 written outputs = 32 tokens, two pages; 16 are free.
+                req = FakeReq(
+                    rid="r",
+                    is_retracted=True,
+                    origin_input_ids=[0] * 31,
+                    output_ids=[1, 2],
+                    kv=SimpleNamespace(req_pool_idx=3),
+                )
+                queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+                queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+                move([req], queue.retracted_queue)
+                queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
+                queue.token_to_kv_pool_allocator = allocator
+                queue.tree_cache = tree_cache
+                queue.draft_kv_ring = None
+                queue.corrector_context = None
+                queue._uses_swa_reservation = MagicMock(return_value=False)
+                queue._allocatable_token_budgets = MagicMock(return_value=64)
+                queue._prealloc_required = MagicMock(return_value=(32, {}))
+                queue._pending_state_slots = MagicMock(return_value=0)
+                queue._prealloc_demand = MagicMock(
+                    side_effect=lambda _req, tokens, **_: KVDemand(full_tokens=tokens)
+                )
+                queue._pre_alloc = MagicMock(
+                    side_effect=lambda _req: self.assertGreaterEqual(
+                        allocator.available_size(), 32
+                    )
+                )
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
+                        return_value=True,
+                    ),
+                    patch("sglang.srt.disaggregation.decode.restore_kv_cache"),
+                    patch(
+                        "sglang.srt.disaggregation.decode.get_schedule",
+                        return_value=SimpleNamespace(launches_before_result=False),
+                    ),
+                ):
+                    resumed = queue.move_resumed(IndexedReqList(ListKind.WAITING))
+
+                tree_cache.evict_for_alloc.assert_called_once()
+                if resumes:
+                    self.assertEqual(resumed, [req])
+                    queue._pre_alloc.assert_called_once_with(req)
+                else:
+                    self.assertEqual(resumed, [])
+                    self.assertTrue(req.is_retracted)
+                    self.assertIn(req, list(queue.retracted_queue))
+                    queue._pre_alloc.assert_not_called()
+
+    def test_hisparse_reclaims_on_the_logical_pool_it_takes_from(self):
+        """A HiSparse decode preallocation takes logical rows only and its
+        budget prices only the logical pool; a full device pool must not
+        refuse it."""
+        from sglang.srt.mem_cache.allocator.hisparse import (
+            HiSparseTokenToKVPoolAllocator,
+        )
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        for logical_tokens_cached, ready in ((0, True), (48, False)):
+            with self.subTest(logical_tokens_cached=logical_tokens_cached):
+                # 64 logical tokens over a 32-token device pool, pages of 16.
+                allocator = HiSparseTokenToKVPoolAllocator(
+                    size=32,
+                    page_size=16,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=SimpleNamespace(
+                        page_size=16, register_mapping=lambda _mapping: None
+                    ),
+                    need_sort=False,
+                    host_to_device_ratio=2,
+                )
+                # Running requests hold the whole device pool.
+                self.assertIsNotNone(allocator.hisparse_attn_allocator.alloc(32))
+                if logical_tokens_cached:
+                    allocator.logical_attn_allocator.alloc(logical_tokens_cached)
+
+                shortfall = allocator.reclaim_for_prealloc(
+                    None, KVDemand(full_tokens=32)
+                )
+
+                if ready:
+                    self.assertIsNone(shortfall)
+                else:
+                    self.assertIn("needed=32", shortfall)
 
 
 class TestPublishedDestinationHandoff(CustomTestCase):

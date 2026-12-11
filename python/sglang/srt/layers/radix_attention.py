@@ -82,8 +82,16 @@ class RadixAttention(nn.Module):
         pack_gqa: Optional[bool] = None,
         window_anchor_at_start: bool = False,
         strided_lse: bool = False,
+        rotary_emb: Optional[nn.Module] = None,
+        allow_fused_kv_store: bool = True,
+        rope_output_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
+        self.set_rope(
+            rotary_emb,
+            allow_fused_kv_store=allow_fused_kv_store,
+            rope_output_dtype=rope_output_dtype,
+        )
         self.tp_q_head_num = num_heads
         self.tp_k_head_num = num_kv_heads
         self.tp_v_head_num = num_kv_heads
@@ -123,6 +131,23 @@ class RadixAttention(nn.Module):
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
 
+    def set_rope(
+        self,
+        rotary_emb: Optional[nn.Module],
+        *,
+        allow_fused_kv_store: bool = True,
+        rope_output_dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        """The RoPE forward() applies to q and k when given positions.
+
+        allow_fused_kv_store=False keeps the K/V store out of the RoPE kernel;
+        rope_output_dtype casts q and k after RoPE.
+        """
+        # Unregistered: the model owns the RoPE module and its state_dict entries.
+        object.__setattr__(self, "rotary_emb", rotary_emb)
+        self.allow_fused_kv_store = allow_fused_kv_store
+        self.rope_output_dtype = rope_output_dtype
+
     @property
     def graph_layer_id(self) -> int:
         # Shared KV cache does not make two decoder layers the same graph layer.
@@ -136,8 +161,35 @@ class RadixAttention(nn.Module):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
         key_value_num_tokens: Optional[int] = None,
+        positions: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if positions is not None:
+            # Deferred: the fused-store module imports quantization, which imports this one.
+            from sglang.srt.layers.attention.fused_set_kv_buffer import (
+                create_fused_set_kv_buffer_arg,
+                enable_fused_set_kv_buffer,
+            )
+
+            if (
+                self.allow_fused_kv_store
+                and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                and enable_fused_set_kv_buffer(forward_batch)
+            ):
+                q, k = self.rotary_emb(
+                    positions,
+                    q,
+                    k,
+                    fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
+                        v, self, forward_batch
+                    ),
+                )
+                save_kv_cache = False
+            else:
+                q, k = self.rotary_emb(positions, q, k)
+            if self.rope_output_dtype is not None:
+                q = q.to(self.rope_output_dtype)
+                k = k.to(self.rope_output_dtype)
         if k is not None:
             assert v is not None
             k = k.view(
