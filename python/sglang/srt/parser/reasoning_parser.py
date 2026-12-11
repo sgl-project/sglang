@@ -2330,6 +2330,8 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         self._saw_text_start = False
         self._saw_text_end = False
         self._in_action_mode = False
+        # Whether the stream start was checked for an echoed START_THINKING.
+        self._think_start_checked = False
 
     @classmethod
     def _strip_text_markers(cls, raw: str) -> str:
@@ -2412,6 +2414,14 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
         self._buffer += new_text
         buf = self._buffer
 
+        if not self._think_start_checked:
+            think_start_text = self.think_start_token + self.think_start_self_label
+            if think_start_text.startswith(buf):
+                return StreamingParseResult()
+            self._think_start_checked = True
+            if buf.startswith(think_start_text):
+                buf = self._buffer = buf[len(think_start_text) :]
+
         if not self._reasoning_done:
             # Look for any marker that ends reasoning: an explicit
             # END_THINKING, or an implicit transition via the start of the
@@ -2449,10 +2459,14 @@ class CohereCommand4Detector(BaseReasoningFormatDetector):
                 # the buffer for the post-thinking branch below to consume.
                 self._buffer = buf[first_pos:]
             self._reasoning_done = True
-            if reasoning_chunk:
-                return StreamingParseResult(reasoning_text=reasoning_chunk)
-            buf = self._buffer
+            # The answer may arrive in the same chunk as END_THINKING.
+            result = self._parse_after_reasoning(self._buffer)
+            result.reasoning_text = reasoning_chunk
+            return result
 
+        return self._parse_after_reasoning(buf)
+
+    def _parse_after_reasoning(self, buf: str) -> StreamingParseResult:
         # Reasoning is closed. Decide between text-stripping and
         # action-passthrough on first sight of a marker.
         if self._in_action_mode:

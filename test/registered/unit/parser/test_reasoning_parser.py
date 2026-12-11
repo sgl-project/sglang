@@ -1498,6 +1498,30 @@ class TestCohereCommand4DetectorFinish(CustomTestCase):
         self.assertEqual(end.normal_text, "the answer")
         self.assertEqual(end.reasoning_text, "")
 
+    def test_streaming_matches_detect_and_parse(self):
+        """Streaming must strip an echoed <|START_THINKING|> (even split across
+        chunks) and keep an answer or action block that arrives in the same
+        chunk as <|END_THINKING|>."""
+        for chunks in (
+            ["<|START_THINKING|>", "step 1", "<|END_THINKING|>"]
+            + ["<|START_TEXT|>", "final answer", "<|END_TEXT|>"],
+            ["<|START_TH", "INKING|>step 1<|END_THINKING|><|START_TEXT|>final"]
+            + [" answer<|END_TEXT|>"],
+            ["step 1<|END_THINKING|><|START_TEXT|>final answer<|END_TEXT|>"],
+            ["step 1<|END_THINKING|><|START_ACTION|>[]<|END_ACTION|>"],
+        ):
+            detector = CohereCommand4Detector()
+            reasoning = normal = ""
+            for chunk in chunks:
+                result = detector.parse_streaming_increment(chunk)
+                reasoning += result.reasoning_text
+                normal += result.normal_text
+            end = detector.finish()
+            expected = CohereCommand4Detector().detect_and_parse("".join(chunks))
+            self.assertEqual(reasoning + end.reasoning_text, expected.reasoning_text)
+            self.assertEqual(normal + end.normal_text, expected.normal_text)
+            self.assertEqual(expected.reasoning_text, "step 1")
+
 
 class TestGraniteThinkingDetector(CustomTestCase):
     def setUp(self):
