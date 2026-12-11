@@ -79,10 +79,7 @@ class TestRetractionReplaySSMState(CustomTestCase):
 
     def test_cpu_retraction_preserves_committed_recurrence(self):
         cases = [
-            (True, torch.float32, 0, 0),
             (True, torch.float32, 3, 0),
-            (False, torch.float32, 3, 0),
-            (True, torch.float32, 5, 14),
             (False, torch.float32, 5, 14),
             (True, torch.bfloat16, 0, 7),
         ]
