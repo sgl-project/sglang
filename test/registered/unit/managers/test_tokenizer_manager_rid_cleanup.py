@@ -125,6 +125,79 @@ class TestSamplingParamsTruncation(CustomTestCase):
                     )
                     self.assertEqual(shared, {"max_new_tokens": 20})
 
+    def test_truncated_cross_encoder_pair_keeps_one_type_id_per_token(self):
+        """Auto-truncating a rerank pair must cut token_type_ids with input_ids;
+        the model adds one type embedding per token."""
+        override = get_context().override_server_args(disaggregation_mode="null")
+        override.install()
+        self.addCleanup(override.restore)
+        manager = TokenizerManager.__new__(TokenizerManager)
+        manager.max_req_len = 100
+        manager.max_req_input_len = 94
+        manager.num_reserved_tokens = 0
+        manager._embedding_preserve_last_token_id = 2
+        manager.allow_auto_truncate = True
+        manager.validate_total_tokens = True
+        manager.is_generation = False
+        manager.tokenizer = object()
+        manager.mm_processor = None
+        manager.model_config = SimpleNamespace(
+            joint_head_config=None,
+            pointer_head=None,
+            hf_config=SimpleNamespace(
+                architectures=["XLMRobertaForSequenceClassification"]
+            ),
+        )
+        short = ([0] + [5] * 18 + [2], [0] * 10 + [1] * 10)
+        long = ([0] + [5] * 298 + [2], [0] * 10 + [1] * 290)
+        # The query alone is over the limit: the cut falls inside it.
+        long_query = ([0] + [5] * 298 + [2], [0] * 200 + [1] * 100)
+        # The cut lands exactly on the query's own separator.
+        cut_on_query_sep = (
+            [0] + [5] * 92 + [2] + [5] * 205 + [2],
+            [0] * 94 + [1] * 206,
+        )
+        pairs = (short, long, long_query, cut_on_query_sep)
+        req = EmbeddingReqInput(
+            text=[["a query", "a document"]] * len(pairs),
+            is_cross_encoder_request=True,
+        )
+        req.normalize_batch_and_arguments()
+
+        for batch_encode in (False, True):
+            with self.subTest(batch_encode=batch_encode):
+                # Copies: the truncation edits these lists in place.
+                ids = [list(pair[0]) for pair in pairs]
+                type_ids = [list(pair[1]) for pair in pairs]
+                manager._create_tokenized_object = Mock()
+                if batch_encode:
+                    manager._tokenize_texts = AsyncMock(
+                        return_value=(ids, type_ids, None)
+                    )
+                    asyncio.run(manager._batch_tokenize_and_process(len(pairs), req))
+                else:
+                    manager._tokenize_texts = AsyncMock(
+                        side_effect=[(i, t, None) for i, t in zip(ids, type_ids)]
+                    )
+                    for i in range(len(pairs)):
+                        asyncio.run(manager._tokenize_one_request(req[i]))
+
+                sent = [
+                    (call.args[2], call.args[5])
+                    for call in manager._create_tokenized_object.call_args_list
+                ]
+                self.assertEqual([len(ids) for ids, _ in sent], [20, 94, 94, 94])
+                self.assertEqual(
+                    [type_ids for _, type_ids in sent],
+                    # The last slot holds the trailing [SEP] and keeps its type 1.
+                    [
+                        short[1],
+                        [0] * 10 + [1] * 84,
+                        [0] * 93 + [1],
+                        [0] * 93 + [1],
+                    ],
+                )
+
     def test_truncated_prompt_keeps_its_reserved_tokens(self):
         """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
         override = get_context().override_server_args()
