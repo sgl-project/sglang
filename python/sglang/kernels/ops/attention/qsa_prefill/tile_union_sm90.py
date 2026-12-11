@@ -18,7 +18,7 @@ is a 64-row MMA tile. Tiles are numbered ragged (request b owns
   0. counter memset + _wide_kernel: counts tiles whose neighbouring rows share almost
      no blocks; with at least half the tiles like that (independent selections) the
      call is a per-row call: steps 1-3 exit at once and _row_kernel computes every row,
-     otherwise _row_kernel only redoes rows the union left non-finite (step 4).
+     otherwise _row_kernel only redoes rows the union flagged non-finite (step 4).
   1. _scatter_kernel: ORs every entry into its tile's row of the persistent all-zero
      bitmap [tiles, NB] (bit row * 4 + pos % 4 of word pos // 4).
   2. _compact_kernel: per tile, the ascending union of blocks + 32-bit membership
@@ -27,7 +27,9 @@ is a 64-row MMA tile. Tiles are numbered ragged (request b owns
      two tiles per SM, else _attn_kernel (split over the union walk + _merge_kernel
      when there are few tiles).
   4. _row_kernel after 3 (calls of SIDE_STREAM_MIN_ROWS rows also run it on a side stream,
-     overlapping 1-3, for a per-row call).
+     overlapping 1-3, for a per-row call). After a union call it reads one flag per row and
+     KV head, set by the union attention when it writes a non-finite output (a NaN / inf
+     V row reaches every row of its tile through p = 0 in P.V), and redoes those rows.
 Tiny extends over short contexts run _row_kernel alone.
 
 Scratch (``TileUnionScratch``) is caller-owned and fixed; ``tile_union_plan`` says
@@ -97,7 +99,7 @@ _DIRECT_CFGS = (
 
 
 class TileUnionScratch(msgspec.Struct, frozen=True):
-    """Fixed buffers of one device; ``bitmap`` and ``counter`` stay all-zero between calls."""
+    """Fixed buffers of one device; ``bitmap``, ``flags`` and ``counter`` stay all-zero between calls."""
 
     bitmap: torch.Tensor  # int32 [bitmap_words]: [tiles, NB] block bitmap
     uid: torch.Tensor  # int32 [union_words]: [tiles, UCAP] union block first tokens
@@ -106,6 +108,7 @@ class TileUnionScratch(msgspec.Struct, frozen=True):
     tinfo: torch.Tensor  # int32 [2 * max_tiles]: (request, first row) per tile
     order: torch.Tensor  # int32 [max_tiles]
     part: torch.Tensor  # fp32: split partials (acc, m, l) per (tile, KV head, split)
+    flags: torch.Tensor  # int32 [max_tokens * HKV]: non-finite (row, KV head) outputs
     counter: torch.Tensor  # int32 [1]: wide tiles of the current call
     side_stream: torch.cuda.Stream
     max_tokens: int
@@ -114,7 +117,7 @@ class TileUnionScratch(msgspec.Struct, frozen=True):
     num_sms: int
 
     def nbytes(self) -> int:
-        bufs = (self.bitmap, self.uid, self.umask, self.ucnt, self.tinfo, self.order, self.part, self.counter)  # fmt: skip
+        bufs = (self.bitmap, self.uid, self.umask, self.ucnt, self.tinfo, self.order, self.part, self.flags, self.counter)  # fmt: skip
         return sum(b.numel() * b.element_size() for b in bufs)
 
 
@@ -179,6 +182,7 @@ def tile_union_scratch(
         tinfo=torch.empty(2 * max_tiles, **i32),
         order=torch.empty(max_tiles, **i32),
         part=torch.empty(_part_numel(num_sms), dtype=torch.float32, device=device),
+        flags=torch.zeros(max_tokens * HKV, **i32),
         counter=torch.zeros(1, **i32),
         side_stream=torch.cuda.Stream(device=device),
         max_tokens=max_tokens,
@@ -482,8 +486,8 @@ def _direct(plan: TileUnionPlan, a: _CallArgs, ctx: Optional[_LaunchCtx]) -> Non
     bn, warps, stages = _direct_cfg(plan.num_tokens)
     _launch(
         tk._row_kernel, (plan.num_tokens, HKV), ctx,
-        a.q, a.k, a.v, a.o, a.idx, a.cu_q, a.cu_q, a.cu_k, a.kv_lens, a.r2t, a.r2t_stride, a.req_idx,
-        plan.num_requests, 0, a.scale,
+        a.q, a.k, a.v, a.o, a.idx, a.cu_q, a.cu_q, a.cu_q, a.cu_k, a.kv_lens, a.r2t, a.r2t_stride,
+        a.req_idx, plan.num_requests, 0, a.scale,
         G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=bn, SLOTS=plan.slots, MODE=0,
         num_warps=warps, num_stages=stages,
     )  # fmt: skip
@@ -514,8 +518,8 @@ def _union_call(
         TOPK=TOPK, CH=SCAT_CH, NCH=nch, G_=G, num_warps=4,
     )  # fmt: skip
     row_args = (
-        a.q, a.k, a.v, a.o, a.idx, s.counter, a.cu_q, a.cu_k, a.kv_lens, a.r2t, a.r2t_stride,
-        a.req_idx, n_req, n_tiles, a.scale,
+        a.q, a.k, a.v, a.o, a.idx, s.counter, s.flags, a.cu_q, a.cu_k, a.kv_lens, a.r2t,
+        a.r2t_stride, a.req_idx, n_req, n_tiles, a.scale,
     )  # fmt: skip
     row_kw = dict(
         G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=ROW_CFG["BLOCK_N"], SLOTS=plan.slots,
@@ -549,7 +553,7 @@ def _union_call(
         _cute_attention(plan, a, s)
     else:
         _triton_attention(plan, a, s, ctx)
-    if not use_side:  # a per-row call, or rows the union made non-finite
+    if not use_side:  # a per-row call, or rows the union flagged non-finite
         _launch(tk._row_kernel, (T, HKV), ctx, *row_args, **row_kw, MODE=2)
         return
     main.wait_stream(s.side_stream)
@@ -562,8 +566,8 @@ def _cute_attention(plan: TileUnionPlan, a: _CallArgs, s: TileUnionScratch) -> N
     if _COMPILE_ONLY[0]:
         return
     _CUTE[plan.slots](
-        a.q, a.k, a.v, a.o, s.uid, s.umask, s.ucnt, s.tinfo, s.order, a.cu_q, a.cu_k, a.kv_lens,
-        a.r2t.view(-1) if plan.slots else s.ucnt, a.req_idx, a.r2t_stride, plan.ucap,
+        a.q, a.k, a.v, a.o, s.flags, s.uid, s.umask, s.ucnt, s.tinfo, s.order, a.cu_q, a.cu_k,
+        a.kv_lens, a.r2t.view(-1) if plan.slots else s.ucnt, a.req_idx, a.r2t_stride, plan.ucap,
         plan.n_tiles, WIDE_BLOCKS, a.scale * LOG2E,
     )  # fmt: skip
 
@@ -576,7 +580,7 @@ def _triton_attention(
     _launch(
         tk._attn_kernel, (plan.n_tiles, HKV, plan.nsplit), ctx,
         a.q, a.k, a.v, a.o, s.uid, s.umask, s.ucnt, s.tinfo, a.cu_q, a.cu_k, a.kv_lens, a.r2t,
-        a.r2t_stride, a.req_idx, part, plan.n_tiles, plan.ucap, qk_scale, WIDE_BLOCKS,
+        a.r2t_stride, a.req_idx, part, s.flags, plan.n_tiles, plan.ucap, qk_scale, WIDE_BLOCKS,
         G_=G, H=GROUP, HD=D, NKV=HKV, BLOCK_N=ATTN_CFG["BLOCK_N"], SLOTS=plan.slots, OFF32=True,
         NUM_STAGES=ATTN_CFG["num_stages"], LAZY=8.0, NSPLIT=plan.nsplit, CLAMP=plan.clamp,
         num_warps=ATTN_CFG["num_warps"],
@@ -584,7 +588,7 @@ def _triton_attention(
     if plan.nsplit > 1:
         _launch(
             tk._merge_kernel, (plan.n_tiles, HKV), ctx,
-            a.o, s.part, s.ucnt, s.tinfo, a.cu_q, plan.n_tiles, qk_scale, WIDE_BLOCKS,
+            a.o, s.part, s.flags, s.ucnt, s.tinfo, a.cu_q, plan.n_tiles, qk_scale, WIDE_BLOCKS,
             G_=G, H=GROUP, HD=D, NKV=HKV, NSPLIT=plan.nsplit, num_warps=8,
         )  # fmt: skip
 

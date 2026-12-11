@@ -194,6 +194,7 @@ def test_non_finite_v_stays_in_the_rows_that_select_it(prefill, reqs, attn):
     o, ref = _run(prefill, b, plan), triton_prefill(b, SCALE)
     nan_rows = ref.isnan().flatten(1).any(1)
     assert nan_rows.sum() == 1 and torch.equal(o.isnan().flatten(1).any(1), nan_rows)
+    assert int(prefill.scratch.flags.count_nonzero()) == 0
     rows = torch.nonzero(~nan_rows).flatten()[-64:]
     err = (o[rows].float() - reference(b, rows, SCALE)).abs().max().item()
     err_triton = (ref[rows].float() - reference(b, rows, SCALE)).abs().max().item()
