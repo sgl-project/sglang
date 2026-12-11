@@ -234,20 +234,33 @@ class TestDifferAndPlanner(CustomTestCase):
             mix_old = (
                 "import triton, cute\n"
                 "@triton.jit\ndef hot(p): pass\n"
+                "def launch_hot(p): return hot(p)\n"
                 "@cute.kernel\ndef cold(p): pass\n"
             )
             mix_new = (
                 "import triton, cute\n"
                 "@triton.jit\ndef hot(p):\n    p = p\n"
+                "def launch_hot(p): return hot(p)\n"
                 "@cute.kernel\ndef cold(p): pass\n"
             )
 
             class _CuteAdapter(_FakeTritonAdapter):
                 family: str = "cute.kernel"
 
+            rank_mix = StageRecord(
+                pid=11,
+                role=ProcessRole.RANK,
+                coverage_complete=True,
+                functions={
+                    "srt/model_loader/loader.py::DefaultModelLoader.load_model": {
+                        Stage.WEIGHTS: ()
+                    },
+                    "kernels/mix.py::launch_hot": {Stage.FWD: ()},
+                },
+            )
             p_mix = plan(
                 changes=[FileChange(path="kernels/mix.py", old=mix_old, new=mix_new)],
-                records=[rank_rec],
+                records=[rank_mix],
                 source_tree=stree,
                 kernels=[_FakeTritonAdapter(), _CuteAdapter()],
                 backend_certified=True,

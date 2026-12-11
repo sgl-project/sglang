@@ -102,6 +102,10 @@ _PARENT_HTTP_PREFIXES: tuple[str, ...] = (
     "srt/ray/",
     "srt/server_args.py",
     "srt/arg_groups/",
+    "srt/sampling/sampling_params.py",
+    "srt/sampling/sampling_mask.py",
+    "srt/sampling/stop_regex.py",
+    "srt/models/unlimited_ocr_v2_support/",
     "launch_server.py",
 )
 
@@ -120,6 +124,8 @@ _DETOK_PREFIXES: tuple[str, ...] = (
 _WEIGHT_PRODUCER_PREFIXES: tuple[str, ...] = (
     "srt/model_loader/",
     "srt/weight_cache/",
+    "srt/lora/",
+    "kernels/ops/quantization/",
     "srt/layers/ple_host_table.py",
     "srt/layers/offloader.py",
     "srt/layers/moe/paged_experts/",
@@ -203,7 +209,11 @@ _WEIGHT_FUNC_KEYWORDS: tuple[str, ...] = (
     "_after_loading",
     "create_weights",
     "_prepare_weights",
+    "pack_weight",
+    "_compute_inv_freq",
     "params_mapping",
+    "shard_offset",
+    "expert_id",
     "unquantized_gemm_shapes",
 )
 
@@ -496,15 +506,21 @@ def _build_intra_file_reverse_callers(
         for caller_q, pfx, fn_node in defs:
             for n in ast.walk(fn_node):
                 if isinstance(n, ast.Call):
-                    if isinstance(n.func, ast.Name) and n.func.id in all_quals:
-                        rev[n.func.id].add(caller_q)
+                    callee_expr = (
+                        n.func.value if isinstance(n.func, ast.Subscript) else n.func
+                    )
+                    if (
+                        isinstance(callee_expr, ast.Name)
+                        and callee_expr.id in all_quals
+                    ):
+                        rev[callee_expr.id].add(caller_q)
                     elif (
-                        isinstance(n.func, ast.Attribute)
-                        and isinstance(n.func.value, ast.Name)
-                        and n.func.value.id in ("self", "cls")
+                        isinstance(callee_expr, ast.Attribute)
+                        and isinstance(callee_expr.value, ast.Name)
+                        and callee_expr.value.id in ("self", "cls")
                         and pfx
                     ):
-                        cand = f"{pfx}{n.func.attr}"
+                        cand = f"{pfx}{callee_expr.attr}"
                         if cand in all_quals:
                             rev[cand].add(caller_q)
     return rev
@@ -1118,11 +1134,17 @@ def plan(
                 level = _max_level(level, Level.WARM_RESTART)
             continue
 
+        # OpenAPI route docstrings in srt/entrypoints/ are live HTTP metadata!
+        if p.startswith("srt/entrypoints/") and (ch.old or "") != (ch.new or ""):
+            level = _max_level(level, Level.FULL_RESTART)
+            continue
+
         fdiff: FileDiff = diff_source(ch.old, ch.new)
 
-        # Pure comment / docstring / formatting no-op!
+        # Pure comment / docstring / formatting no-op (existing files only)!
         if (
-            not fdiff.changed
+            ch.old is not None
+            and not fdiff.changed
             and not fdiff.added
             and not fdiff.imports
             and not fdiff.kernel_functions
@@ -1130,26 +1152,24 @@ def plan(
         ):
             continue
 
-        # Check if newly added file has ZERO callers/importers outside newly_added_paths!
-        # Require usable tree index (`t_idx is not None`) and exclude `srt/models/` / `EntryClass`.
-        if (
-            ch.old is None
-            and ch.new is not None
-            and p not in loaded_any
-            and t_idx is not None
-            and not p.startswith("srt/models/")
-            and "EntryClass" not in ch.new
-        ):
-            mod_dot = _module_dotted(p)
-            importers = set(candidate_any_importers.get(mod_dot, ()))
-            if t_idx is not None:
-                importers |= t_idx.any_importers.get(mod_dot, set())
-            ext_imps = importers - newly_added_paths
-            if not ext_imps and not p.startswith(
-                _PARENT_HTTP_PREFIXES + _WEIGHT_PRODUCER_PREFIXES + ("srt/configs/",)
+        # Newly added .py file: NEVER SWAP_ONLY (`pkgutil` / dynamic registries may discover it).
+        # Minimum WARM_RESTART for worker-only modules; FULL_RESTART for parent HTTP packages;
+        # reload_weights=True for weight/quant/LoRA/config/EntryClass modules.
+        if ch.old is None and ch.new is not None:
+            if p.startswith(_PARENT_HTTP_PREFIXES):
+                level = _max_level(level, Level.FULL_RESTART)
+            else:
+                level = _max_level(level, Level.WARM_RESTART)
+            if (
+                p.startswith(_WEIGHT_PRODUCER_PREFIXES)
+                or p.startswith(_QUANT_PREFIX)
+                or p.startswith("srt/configs/")
+                or (p.startswith("srt/models/") and "EntryClass" in ch.new)
             ):
-                # Completely unwired new module(s) (#55234): publishing the file is SWAP_ONLY!
-                continue
+                reload_weights = True
+                level = _max_level(level, Level.WEIGHT)
+            refused_reasons.append(f"{p}::<file>: new_py_file")
+            continue
 
         # Analyze intra-file weight-loader, init/constructor, and reverse helper call closures
         w_old, init_old = _extract_file_weight_and_init_callees(ch.old)
@@ -1356,23 +1376,136 @@ def plan(
                 refused_reasons.extend(f"{p}::{r}" for r in fdiff.refused)
             continue
 
-        # Handle Python kernel definitions (@triton.jit, @cute.kernel, etc.)
+        # Handle Python kernel definitions (@triton.jit, @cute.kernel, etc.):
+        # Require a supported adapter AND actual observed forward/graph launcher evidence
+        # specifically linked to ``kqual`` (via intra-file callers or importing callers),
+        # and NO weight-production path, before permitting MODEL_FORWARD.
+        file_has_wt_obs = any(
+            fk.startswith(f"{p}::") and Stage.WEIGHTS in smap
+            for r in (*rank_recs, *wd_recs)
+            for fk, smap in r.functions.items()
+        )
         for kqual, kfam in fdiff.kernel_functions:
             fams = _matching_kernel_families(p, kernels, family=kfam)
-            if fams and t_idx is not None and bool(rank_recs):
+            is_wt_kern = (
+                touches_weight
+                or file_has_wt_obs
+                or p.startswith(_WEIGHT_PRODUCER_PREFIXES)
+                or p.startswith(_QUANT_PREFIX)
+                or _is_weight_fn_name(kqual)
+            )
+            if is_wt_kern:
+                reload_weights = True
+                level = _max_level(level, Level.WEIGHT)
+                refused_reasons.append(f"{p}::{kqual}: weight_producing_kernel")
+                continue
+            intra_launchers = _expand_intra_file_ancestors(kqual, intra_rev)
+            local_launcher_has_fwd_obs = any(
+                bool(
+                    _observed_stages(rank_recs, p, anc).keys()
+                    & {Stage.FWD, Stage.GRAPHS, Stage.BACKENDS}
+                )
+                for anc in intra_launchers
+            )
+            ext_callers = _transitive_ext_callers(kqual)
+            ext_callers.discard(p)
+            # Only count external forward observations on functions that actually reference
+            # ``kqual`` (or an intra-file ancestor of ``kqual``), never unrelated functions in that file!
+            target_syms = {a.rsplit(".", 1)[-1] for a in intra_launchers}
+            caller_has_fwd_obs = False
+            if t_idx is not None and ext_callers:
+                for c in ext_callers:
+                    obs_c_quals = [
+                        fk.split("::", 1)[1]
+                        for r in rank_recs
+                        for fk, smap in r.functions.items()
+                        if fk.startswith(f"{c}::")
+                        and bool(
+                            smap.keys() & {Stage.FWD, Stage.GRAPHS, Stage.BACKENDS}
+                        )
+                    ]
+                    if not obs_c_quals:
+                        continue
+                    c_fp = t_idx.root / c
+                    if not c_fp.is_file():
+                        continue
+                    # Resolve actual imported local aliases of `p` / `target_syms` inside `c`!
+                    c_src = c_fp.read_text(encoding="utf-8", errors="ignore")
+                    try:
+                        c_tree = ast.parse(c_src)
+                    except SyntaxError:
+                        continue
+                    c_rev = _build_intra_file_reverse_callers(c_src)
+                    p_mod = _module_dotted(p)
+                    p_leaf = p_mod.rsplit(".", 1)[-1]
+                    bound_fn_aliases: set[str] = set()
+                    bound_mod_aliases: set[str] = set()
+                    for imp_n in ast.walk(c_tree):
+                        if isinstance(imp_n, ast.ImportFrom):
+                            resolved = _resolve_relative_module(
+                                c, imp_n.module, imp_n.level
+                            )
+                            if resolved == p_mod:
+                                for al in imp_n.names:
+                                    if al.name == "*":
+                                        bound_fn_aliases |= target_syms
+                                    elif al.name in target_syms:
+                                        bound_fn_aliases.add(al.asname or al.name)
+                            elif resolved and p_mod.startswith(resolved + "."):
+                                for al in imp_n.names:
+                                    if al.name == p_leaf:
+                                        bound_mod_aliases.add(al.asname or al.name)
+                        elif isinstance(imp_n, ast.Import):
+                            for al in imp_n.names:
+                                if al.name == f"sglang.{p_mod}" or al.name == p_mod:
+                                    bound_mod_aliases.add(
+                                        al.asname or al.name.rsplit(".", 1)[-1]
+                                    )
+                    if not bound_fn_aliases and not bound_mod_aliases:
+                        continue
+                    c_defs: dict[str, ast.AST] = {}
+
+                    def _c_collect(stmts: list[ast.stmt], cpfx: str = "") -> None:
+                        for st_c in stmts:
+                            if isinstance(st_c, ast.ClassDef):
+                                _c_collect(st_c.body, f"{cpfx}{st_c.name}.")
+                            elif isinstance(
+                                st_c, (ast.FunctionDef, ast.AsyncFunctionDef)
+                            ):
+                                c_defs[f"{cpfx}{st_c.name}"] = st_c
+
+                    _c_collect(c_tree.body)
+                    direct_ref_fns = {
+                        cq
+                        for cq, cnode in c_defs.items()
+                        if any(
+                            (isinstance(nd, ast.Name) and nd.id in bound_fn_aliases)
+                            or (
+                                isinstance(nd, ast.Attribute)
+                                and isinstance(nd.value, ast.Name)
+                                and nd.value.id in bound_mod_aliases
+                                and nd.attr in target_syms
+                            )
+                            for nd in ast.walk(cnode)
+                        )
+                    }
+                    reaching_fns: set[str] = set()
+                    for dfn in direct_ref_fns:
+                        reaching_fns |= _expand_intra_file_ancestors(dfn, c_rev)
+                    if any(oq in reaching_fns for oq in obs_c_quals):
+                        caller_has_fwd_obs = True
+                        break
+            if (
+                fams
+                and t_idx is not None
+                and bool(rank_recs)
+                and (local_launcher_has_fwd_obs or caller_has_fwd_obs)
+            ):
                 kernel_paths_set.add(p)
                 for fm in fams:
                     kernel_families_set.add((p, fm))
                 invalidate_archive = True
                 rerun_set.add(Stage.GRAPHS)
-                # Check if this kernel is ALSO called from speculative/scheduler serving code (#42688)!
-                mod_dot_k = _module_dotted(p)
-                ext_callers = _callers_of_symbol(kqual, p) | set(
-                    candidate_any_importers.get(mod_dot_k, ())
-                )
-                if t_idx is not None:
-                    ext_callers |= t_idx.any_importers.get(mod_dot_k, set())
-                ext_callers.discard(p)
                 if any(
                     c.startswith(("srt/managers/", "srt/speculative/"))
                     for c in ext_callers
@@ -1380,9 +1513,12 @@ def plan(
                     reenter_loop = True
                 level = _max_level(level, Level.MODEL_FORWARD)
             else:
-                refused_reasons.append(
-                    f"{p}::{kqual}: uncertified_kernel_family ({kfam})"
+                reason_tag = (
+                    f"unobserved_kernel ({kfam})"
+                    if fams
+                    else f"uncertified_kernel_family ({kfam})"
                 )
+                refused_reasons.append(f"{p}::{kqual}: {reason_tag}")
                 level = _max_level(level, Level.WARM_RESTART)
 
         # Handle structural/syntax refusals
@@ -1465,30 +1601,18 @@ def plan(
                 )
                 continue
 
+            # Strict observed-only live-update gate (v2 Final Consensus):
+            # Never permit RUNTIME or MODEL_FORWARD by directory prefix when obs == {}!
+            # Cold/unobserved worker functions cleanly escalate to WARM_RESTART (or WEIGHT if producer).
             has_tree_and_rank = bool(rank_recs) and t_idx is not None
             has_fwd_obs = has_tree_and_rank and bool(
                 obs.keys() & {Stage.BACKENDS, Stage.GRAPHS, Stage.FWD}
             )
-            in_certified_fwd = has_tree_and_rank and (
-                p.startswith(_CERTIFIED_FORWARD_PREFIXES)
-                or (
-                    p in t_idx.forward_class_files
-                    and not p.startswith(
-                        (
-                            "srt/hardware_backend/",
-                            "srt/managers/",
-                            *_CERTIFIED_RUNTIME_PREFIXES,
-                        )
-                    )
-                )
-            )
-            in_certified_rt = has_tree_and_rank and p.startswith(
-                _CERTIFIED_RUNTIME_PREFIXES
-            )
+            has_serve_obs = has_tree_and_rank and (Stage.SERVE in obs)
 
             if touches_weight:
                 flvl = Level.WEIGHT
-            elif has_fwd_obs or in_certified_fwd:
+            elif has_fwd_obs:
                 flvl = Level.MODEL_FORWARD
                 invalidate_archive = True
                 if Stage.BACKENDS in obs:
@@ -1496,15 +1620,11 @@ def plan(
                 rerun_set.add(Stage.GRAPHS)
                 if has_sched_consumer:
                     reenter_loop = True
-            elif (
-                has_tree_and_rank
-                and (Stage.SERVE in obs or in_certified_rt)
-                and not has_fwd_obs
-            ):
+            elif has_serve_obs and not has_fwd_obs:
                 flvl = Level.RUNTIME
                 reenter_loop = True
             else:
-                # Fail-closed when source_tree / rank evidence is absent or subsystem is uncertified!
+                # Unobserved cold function (`obs == {}`) or missing rank evidence -> fail-closed WARM_RESTART!
                 flvl = Level.WARM_RESTART
 
             level = _max_level(level, flvl)

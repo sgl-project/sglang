@@ -559,6 +559,101 @@ def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
 
     walk_scope(ot.body, nt.body, "")
 
+    # 15-line conservative dict-cache writer guard: if a changed/added function or its
+    # intra-file callee writes to a module-level `= {}` dict (excluding `*REGISTRY`)
+    # or `self.*cache*` attribute, refuse in-place swap (-> WARM_RESTART).
+    def _dict_cache_writers(tree: ast.Module) -> set[str]:
+        mod_dicts: set[str] = set()
+        for st in tree.body:
+            if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                val = getattr(st, "value", None)
+                if isinstance(val, ast.Dict) and len(val.keys) == 0:
+                    tgts = st.targets if isinstance(st, ast.Assign) else [st.target]
+                    for t in tgts:
+                        if isinstance(t, ast.Name) and not t.id.endswith("REGISTRY"):
+                            mod_dicts.add(t.id)
+        writers: set[str] = set()
+        callees: dict[str, set[str]] = defaultdict(set)
+
+        def _scan(stmts: list[ast.stmt], pfx: str = "") -> None:
+            for s in stmts:
+                if isinstance(s, ast.ClassDef):
+                    _scan(s.body, f"{pfx}{s.name}.")
+                elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    q = f"{pfx}{s.name}"
+                    writes = False
+                    for n in ast.walk(s):
+                        if isinstance(n, ast.Subscript) and isinstance(
+                            n.ctx, (ast.Store, ast.Del)
+                        ):
+                            if (
+                                isinstance(n.value, ast.Name)
+                                and n.value.id in mod_dicts
+                            ):
+                                writes = True
+                            elif (
+                                isinstance(n.value, ast.Attribute)
+                                and isinstance(n.value.value, ast.Name)
+                                and n.value.value.id == "self"
+                                and "cache" in n.value.attr.lower()
+                            ):
+                                writes = True
+                        elif (
+                            isinstance(n, ast.Attribute)
+                            and isinstance(n.ctx, (ast.Store, ast.Del))
+                            and isinstance(n.value, ast.Name)
+                            and n.value.id == "self"
+                            and "cache" in n.attr.lower()
+                        ):
+                            writes = True
+                        elif isinstance(n, ast.Call) and isinstance(
+                            n.func, ast.Attribute
+                        ):
+                            callees[q].add(n.func.attr)
+                            if n.func.attr in ("setdefault", "update"):
+                                if (
+                                    isinstance(n.func.value, ast.Name)
+                                    and n.func.value.id in mod_dicts
+                                ):
+                                    writes = True
+                                elif (
+                                    isinstance(n.func.value, ast.Attribute)
+                                    and isinstance(n.func.value.value, ast.Name)
+                                    and n.func.value.value.id == "self"
+                                    and "cache" in n.func.value.attr.lower()
+                                ):
+                                    writes = True
+                        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                            callees[q].add(n.func.id)
+                    if writes:
+                        writers.add(q)
+
+        _scan(tree.body)
+        extra: set[str] = set()
+        for wq in writers:
+            extra |= callees.get(wq, set())
+        return writers | extra
+
+    if changed or added_raw:
+        cache_writers = _dict_cache_writers(ot) | _dict_cache_writers(nt)
+        if cache_writers:
+            kept_changed: list[str] = []
+            for q in changed:
+                if q in cache_writers or q.rsplit(".", 1)[-1] in cache_writers:
+                    refused.append(f"{q}: writes_dict_cache")
+                    refused_fns.append(q)
+                else:
+                    kept_changed.append(q)
+            changed = kept_changed
+            kept_added: list[str] = []
+            for h in added_raw:
+                if h in cache_writers or h.rsplit(".", 1)[-1] in cache_writers:
+                    refused.append(f"{h}: writes_dict_cache")
+                    refused_fns.append(h)
+                else:
+                    kept_added.append(h)
+            added_raw = kept_added
+
     # Resolve users of added private helpers and changed imports
     track_names = set(added_raw) | set(changed_imp_names)
     usage = _find_name_users(nt, track_names) if track_names else {}

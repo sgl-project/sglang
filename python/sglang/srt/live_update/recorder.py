@@ -18,6 +18,7 @@ path and arms it before the engine is imported.
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
 import contextlib
 import contextvars
 import enum
@@ -119,6 +120,94 @@ class StageRecord(msgspec.Struct, frozen=True, kw_only=True):
 _CAPTURE_STAGE_VAR: contextvars.ContextVar[Optional[Stage]] = contextvars.ContextVar(
     "_CAPTURE_STAGE_VAR", default=None
 )
+_THREAD_INHERITED_STAGES: contextvars.ContextVar[tuple[Stage, ...]] = (
+    contextvars.ContextVar("_THREAD_INHERITED_STAGES", default=())
+)
+_THREAD_HOOKS_INSTALLED = False
+
+
+def _install_thread_stage_propagation() -> None:
+    """Propagate active enclosing stages (e.g. ``Stage.WEIGHTS``) across ``threading.Thread``
+    creation and ``ThreadPoolExecutor.submit`` so worker pools inherit weight/capture stages."""
+    global _THREAD_HOOKS_INSTALLED
+    if _THREAD_HOOKS_INSTALLED:
+        return
+    _THREAD_HOOKS_INSTALLED = True
+
+    def _current_propagated_ctx() -> tuple[tuple[Stage, ...], Optional[Stage]]:
+        cap = _CAPTURE_STAGE_VAR.get()
+        st = _STATE
+        if st is None:
+            return ((), cap)
+        stack = st.thread_stack()
+        non_boot = [s for s in stack if s != Stage.BOOT]
+        if stack and stack[-1] == Stage.SERVE and getattr(st.tls, "fwd_depth", 0) > 0:
+            non_boot.append(Stage.FWD)
+        stages_out = tuple(non_boot) if non_boot else (stack[-1],)
+        return (stages_out, cap)
+
+    orig_thread_init = threading.Thread.__init__
+
+    def _wrapped_thread_init(self, *args, **kwargs):
+        inherited, cap = _current_propagated_ctx()
+        orig_thread_init(self, *args, **kwargs)
+        orig_target = getattr(self, "_target", None)
+        # Never wrap ThreadPoolExecutor's persistent `_worker` loop thread in a one-shot
+        # capture_scope; individual pool tasks get their own per-task scope via submit().
+        if (
+            (inherited or cap is not None)
+            and orig_target is not None
+            and getattr(orig_target, "__name__", "") != "_worker"
+        ):
+
+            def _staged_target(
+                *t_args, _fn=orig_target, _st=inherited, _cap=cap, **t_kw
+            ):
+                tok_s = _THREAD_INHERITED_STAGES.set(_st)
+                try:
+                    if _cap is not None:
+                        with capture_scope(_cap):
+                            return _fn(*t_args, **t_kw)
+                    return _fn(*t_args, **t_kw)
+                finally:
+                    _THREAD_INHERITED_STAGES.reset(tok_s)
+
+            self._target = _staged_target
+
+    threading.Thread.__init__ = _wrapped_thread_init  # type: ignore[method-assign]
+
+    orig_pool_submit = concurrent.futures.ThreadPoolExecutor.submit
+
+    def _wrapped_pool_submit(self, fn, /, *args, **kwargs):
+        inherited, cap = _current_propagated_ctx()
+        if not inherited and cap is None:
+            return orig_pool_submit(self, fn, *args, **kwargs)
+
+        def _staged_task(*t_args, _fn=fn, _st=inherited, _cap=cap, **t_kw):
+            st_obj = _STATE
+            prev_stack = (
+                getattr(st_obj.tls, "stack", None) if st_obj is not None else None
+            )
+            tok_s = _THREAD_INHERITED_STAGES.set(_st)
+            if st_obj is not None and _st:
+                st_obj.tls.stack = list(_st)
+            try:
+                if _cap is not None:
+                    with capture_scope(_cap):
+                        return _fn(*t_args, **t_kw)
+                return _fn(*t_args, **t_kw)
+            finally:
+                _THREAD_INHERITED_STAGES.reset(tok_s)
+                if st_obj is not None:
+                    if prev_stack is None:
+                        if hasattr(st_obj.tls, "stack"):
+                            delattr(st_obj.tls, "stack")
+                    else:
+                        st_obj.tls.stack = prev_stack
+
+        return orig_pool_submit(self, _staged_task, *args, **kwargs)
+
+    concurrent.futures.ThreadPoolExecutor.submit = _wrapped_pool_submit  # type: ignore[method-assign]
 
 
 class _RecorderState:
@@ -137,9 +226,10 @@ class _RecorderState:
         self.role: Optional[ProcessRole] = None
         self.rank = int(os.environ.get("SGLANG_LIVE_UPDATE_RANK", "0") or "0")
         self.generation = int(os.environ.get("SGLANG_LIVE_UPDATE_GEN", "0") or "0")
-        self.code_cache: dict[tuple[int, str, int, str], Any] = {}
-        self.pinned_codes: list[CodeType] = []
-        self.local_armed_codes: set[CodeType] = set()
+        self.code_cache_by_id: dict[int, tuple[CodeType, Any]] = {}
+        self.local_armed_code_ids: set[int] = set()
+        self.local_armed_codes: dict[int, CodeType] = {}
+        self.serving_started = False
         self.functions: dict[str, dict[Stage, tuple[str, ...]]] = {}
         self.registered: set[str] = set()
         self.code_as_data: set[str] = set()
@@ -150,13 +240,14 @@ class _RecorderState:
         self.graph_archive_digest = ""
 
     def classify_code(self, code: CodeType) -> Any:
+        cid = id(code)
+        entry = self.code_cache_by_id.get(cid)
+        if entry is not None and entry[0] is code:
+            return entry[1]
         fn = code.co_filename
-        ckey = (id(code), fn, code.co_firstlineno, code.co_qualname)
-        hit = self.code_cache.get(ckey)
-        if hit is not None:
-            return hit
         if not fn.startswith(self.pkg_root) or "/srt/live_update/" in fn:
-            self.code_cache[ckey] = False
+            # Never strongly retain external/transient code objects (e.g. per-request Jinja templates);
+            # returning mon.DISABLE stops CPython from invoking PY_START on them again with 0 memory retained!
             return False
         rel = fn[self.root_len :]
         self.loaded_files.add(rel)
@@ -174,14 +265,14 @@ class _RecorderState:
             st = Stage.WEIGHTS
         is_fwd = pair == FORWARD_MARKER
         val = (f"{rel}::{qn}", pair, st, is_fwd)
-        self.code_cache[ckey] = val
-        self.pinned_codes.append(code)
+        self.code_cache_by_id[cid] = (code, val)
         return val
 
     def thread_stack(self) -> list[Stage]:
         st = getattr(self.tls, "stack", None)
         if st is None:
-            st = [Stage.BOOT]
+            inherited = _THREAD_INHERITED_STAGES.get()
+            st = list(inherited) if inherited else [Stage.BOOT]
             self.tls.stack = st
             self.tls.fwd_depth = 0
         return st
@@ -274,11 +365,12 @@ class _RecorderState:
         os.makedirs(self.out_dir, exist_ok=True)
         rec = self.to_record()
         out_path = os.path.join(self.out_dir, f"record-{rec.pid}.json")
-        tmp_path = f"{out_path}.{os.getpid()}.tmp"
+        tmp_path = f"{out_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         data = msgspec.json.encode(rec)
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, out_path)
+        with self.lock:
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+            os.replace(tmp_path, out_path)
 
 
 _STATE: Optional[_RecorderState] = None
@@ -327,42 +419,65 @@ def _install_monitoring(state: _RecorderState) -> None:
                 state.role = ProcessRole.RANK
             elif pair == (WEIGHT_DAEMON, "WeightCacheDaemon.load"):
                 state.role = ProcessRole.WEIGHT_DAEMON
+            if marker_stage == Stage.SERVE:
+                state.serving_started = True
             state.stages_opened.add(marker_stage)
             stack.append(marker_stage)
             mon.restart_events()
             keep_local = True
 
-        if keep_local and code not in state.local_armed_codes:
-            state.local_armed_codes.add(code)
+        cid = id(code)
+        if keep_local and cid not in state.local_armed_code_ids:
+            state.local_armed_code_ids.add(cid)
+            state.local_armed_codes[cid] = code
             mon.set_local_events(tid, code, mon.events.PY_RETURN)
 
-        cap_stage: Optional[Stage] = _CAPTURE_STAGE_VAR.get()
+        cap_stage: Optional[Stage] = (
+            _CAPTURE_STAGE_VAR.get() if state.active_captures > 0 else None
+        )
         if not state.general_armed and cap_stage is None:
             # Unrelated task/thread running while general recording is disarmed!
             return None
-        if cap_stage is not None:
-            cur_stage = cap_stage
-        else:
-            cur_stage = stack[-1]
-            if cur_stage == Stage.SERVE and getattr(state.tls, "fwd_depth", 0) > 0:
-                cur_stage = Stage.FWD
 
         st_map = state.functions.get(key)
         if st_map is None:
             st_map = {}
             state.functions[key] = st_map
-        if cur_stage not in st_map:
-            st_map[cur_stage] = ()
+
+        if cap_stage is not None:
+            cur_stage = cap_stage
+            if cur_stage not in st_map:
+                st_map[cur_stage] = ()
+        else:
+            # Record effective innermost stage PLUS enclosing high-obligation stages
+            # (e.g. `WEIGHTS` wrapping `CONSTRUCT` for RoPE `cos_sin_cache`), never letting
+            # outer ambient `BOOT` contaminate nested runtime/startup stages!
+            cur_stage = stack[-1]
+            if cur_stage == Stage.SERVE and getattr(state.tls, "fwd_depth", 0) > 0:
+                cur_stage = Stage.FWD
+            if cur_stage not in st_map:
+                st_map[cur_stage] = ()
+            if len(stack) > 1:
+                for anc_st in stack[:-1]:
+                    if (
+                        anc_st in (Stage.WEIGHTS, Stage.GRAPHS, Stage.BACKENDS)
+                        and anc_st not in st_map
+                    ):
+                        st_map[anc_st] = ()
 
         if keep_local or state.active_captures > 0:
             return None
-        if cur_stage not in (Stage.SERVE, Stage.FWD):
-            return mon.DISABLE
-        if Stage.SERVE in st_map and Stage.FWD in st_map:
-            return mon.DISABLE
-        return None
+        # Once serving has started, an ordinary in-package code object may suppress PY_START
+        # only after BOTH `SERVE` and `FWD` have been observed (even if hit first from a fresh thread).
+        if state.serving_started or cur_stage in (Stage.SERVE, Stage.FWD):
+            if Stage.SERVE in st_map and Stage.FWD in st_map:
+                return mon.DISABLE
+            return None
+        return mon.DISABLE
 
     def _on_exit(code: CodeType, offset: int, retval_or_exc: Any) -> Any:
+        if id(code) not in state.local_armed_code_ids:
+            return None
         hit = state.classify_code(code)
         if hit is False:
             return None
@@ -381,18 +496,42 @@ def _install_monitoring(state: _RecorderState) -> None:
         return None
 
     mon.register_callback(tid, mon.events.PY_START, _on_start)
-    mon.register_callback(tid, mon.events.PY_RESUME, _on_start)
     mon.register_callback(tid, mon.events.PY_RETURN, _on_exit)
     mon.register_callback(tid, mon.events.PY_UNWIND, _on_exit)
-    mon.set_events(
-        tid, mon.events.PY_START | mon.events.PY_RESUME | mon.events.PY_UNWIND
-    )
+    mon.set_events(tid, mon.events.PY_START | mon.events.PY_UNWIND)
+
+
+def _evaluate_coverage_complete(state: _RecorderState) -> bool:
+    if state.armed_late:
+        return False
+    role = state.infer_role()
+    if role == ProcessRole.RANK:
+        return (
+            Stage.SERVE in state.stages_opened
+            and Stage.FWD in {st for m in state.functions.values() for st in m}
+            and all(s in state.stages_opened for s in _EXPECTED_RANK_STAGES)
+        )
+    return True
 
 
 def arm(out_dir: str) -> None:
-    """Start recording this process; its record is kept up to date in ``out_dir``."""
+    """Start (or resume) recording this process; its record is kept up to date in ``out_dir``."""
     global _STATE
-    if _STATE is not None and _STATE.general_armed:
+    _install_thread_stage_propagation()
+    if _STATE is not None:
+        if _STATE.general_armed:
+            return
+        # Re-arming the same process after an explicit benchmark disarm() preserves its record!
+        with _STATE.lock:
+            _STATE.general_armed = True
+            if _STATE.tool_id is None:
+                _install_monitoring(_STATE)
+            else:
+                mon = sys.monitoring
+                mon.set_events(
+                    _STATE.tool_id, mon.events.PY_START | mon.events.PY_UNWIND
+                )
+            sys.monitoring.restart_events()
         return
     pkg_root = os.environ.get("SGLANG_LIVE_UPDATE_PKG_ROOT") or _detect_pkg_root()
     already_loaded_engine = any(
@@ -408,35 +547,39 @@ def arm(out_dir: str) -> None:
     atexit.register(state.flush_to_disk)
 
 
+def finish_warmup() -> bool:
+    """Seal startup/warmup completeness while keeping ``sys.monitoring`` armed (Mode A default)."""
+    state = _STATE
+    if state is None:
+        return False
+    with state.lock:
+        if state.general_armed:
+            state.coverage_complete = _evaluate_coverage_complete(state)
+    state.flush_to_disk()
+    return state.coverage_complete
+
+
 def disarm() -> None:
-    """Tear down general ``sys.monitoring`` callbacks after warmup while keeping
-    the sealed ``StageRecord`` available to ``snapshot()`` and ``capture_scope()``."""
+    """Explicitly tear down general ``sys.monitoring`` callbacks (e.g. for pure throughput
+    benchmarking) while keeping the ``StageRecord`` available to ``snapshot()`` and ``capture_scope()``."""
     state = _STATE
     if state is None:
         return
     mon = sys.monitoring
     with state.lock:
-        if state.general_armed and not state.armed_late:
-            role = state.infer_role()
-            if role == ProcessRole.RANK:
-                has_all = (
-                    Stage.SERVE in state.stages_opened
-                    and Stage.FWD in {st for m in state.functions.values() for st in m}
-                    and all(s in state.stages_opened for s in _EXPECTED_RANK_STAGES)
-                )
-                state.coverage_complete = has_all
-            else:
-                state.coverage_complete = True
+        if state.general_armed and not state.coverage_complete:
+            state.coverage_complete = _evaluate_coverage_complete(state)
         state.general_armed = False
         if state.active_captures <= 0 and state.tool_id is not None:
             tid = state.tool_id
             mon.set_events(tid, 0)
-            for c in list(state.local_armed_codes):
+            for c in list(state.local_armed_codes.values()):
                 try:
                     mon.set_local_events(tid, c, 0)
                 except Exception:
                     pass
             state.local_armed_codes.clear()
+            state.local_armed_code_ids.clear()
             for ev in (
                 mon.events.PY_START,
                 mon.events.PY_RESUME,
@@ -466,11 +609,9 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
         if state.tool_id is None:
             _install_monitoring(state)
         else:
-            mon.set_events(
-                state.tool_id,
-                mon.events.PY_START | mon.events.PY_RESUME | mon.events.PY_UNWIND,
-            )
-            mon.restart_events()
+            mon.set_events(state.tool_id, mon.events.PY_START | mon.events.PY_UNWIND)
+        # Always restart events on capture entry (even after a prior disarm/reinstall!)
+        mon.restart_events()
     tok = _CAPTURE_STAGE_VAR.set(stage)
     try:
         yield
