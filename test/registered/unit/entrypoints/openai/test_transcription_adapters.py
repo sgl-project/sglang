@@ -9,6 +9,7 @@ Covers the pieces that are easy to regress and cheap to check on CPU:
   keep language auto-detection off and each implement ``build_sampling_params``
   (duration-scaled ``max_new_tokens`` above a per-model floor) and
   ``build_verbose_response`` (no segments, per-model default language).
+* Qwen3-ASR uses the official SDK's prompt format for a requested language.
 """
 
 import unittest
@@ -18,7 +19,9 @@ from sglang.srt.entrypoints.openai.transcription_adapters import (
     GlmAsrAdapter,
     GraniteSpeechAdapter,
     Qwen2AudioAdapter,
+    Qwen3ASRAdapter,
 )
+from sglang.srt.multimodal.processors.qwen3_asr import DEFAULT_ASR_PROMPT
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -78,6 +81,35 @@ class TestSpeechLMAdapterContract(CustomTestCase):
                     self._request(language="fr"), "bonjour", {}, None, None
                 )
                 self.assertIsNone(resp.language)
+
+
+class TestQwen3ASRRequestLanguage(CustomTestCase):
+    @staticmethod
+    def _prompt(language):
+        return Qwen3ASRAdapter().build_prompt(
+            TranscriptionRequest(language=language), tokenizer=None
+        )
+
+    def test_requested_language_is_prefilled(self):
+        for language, name in (
+            ("de", "German"),
+            ("yue", "Cantonese"),
+            ("fil", "Filipino"),
+        ):
+            with self.subTest(language=language):
+                self.assertEqual(
+                    self._prompt(language),
+                    f"{DEFAULT_ASR_PROMPT}language {name}<asr_text>",
+                )
+
+    def test_no_language_keeps_auto_detection(self):
+        for language in (None, ""):
+            with self.subTest(language=language):
+                self.assertEqual(self._prompt(language), "")
+
+    def test_unsupported_language_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self._prompt("uk")
 
 
 if __name__ == "__main__":
