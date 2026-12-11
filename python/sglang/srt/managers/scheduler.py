@@ -82,6 +82,7 @@ except ImportError:
     initialize_mamba_selective_state_update_backend = None
 import traceback
 
+from sglang.kernels.jit import warmup
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
@@ -1328,6 +1329,8 @@ class Scheduler(
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
+
+        warmup.join()
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
