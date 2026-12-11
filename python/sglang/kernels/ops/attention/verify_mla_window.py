@@ -190,9 +190,10 @@ class WindowedVerifyMLA(VerifyMLA):
         is_causal=True,
     ):
         rows = _combine_rows(bs)
+        att_out, att_lse = self._scratch(bs, num_splits)
         _verify_window_combine_stage2[(bs, self.h_q, triton.cdiv(self.l_pad, rows))](
-            self.att_out,
-            self.att_lse,
+            att_out,
+            att_lse,
             q_extend,
             k_extend,
             v_extend,
@@ -201,13 +202,13 @@ class WindowedVerifyMLA(VerifyMLA):
             qo_indptr,
             kv_indptr,
             num_splits,
-            self.att_out.stride(0),
-            self.att_out.stride(1),
-            self.att_out.stride(2),
-            self.att_out.stride(3),
-            self.att_lse.stride(0),
-            self.att_lse.stride(1),
-            self.att_lse.stride(2),
+            att_out.stride(0),
+            att_out.stride(1),
+            att_out.stride(2),
+            att_out.stride(3),
+            att_lse.stride(0),
+            att_lse.stride(1),
+            att_lse.stride(2),
             q_extend.stride(0),
             q_extend.stride(1),
             k_extend.stride(0),

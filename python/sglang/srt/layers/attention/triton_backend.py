@@ -102,6 +102,23 @@ def _mla_decode_kv_splits_cap(
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
 
 
+# Measured on SM120: past 16 draft rows the hd256 tiles need more than the 99 KB of
+# shared memory of SM86 / SM89 / SM120.
+_WINDOW_VERIFY_MAX_DRAFT_TOKENS = 16
+
+
+def _should_use_verify_window_shared_kv(spec_algorithm, topk, num_draft_tokens):
+    # The kernel merges draft rows as a causal chain inside the window: only chain
+    # drafters at topk == 1 (NGRAM at breadth 1 still verifies a tree).
+    return (
+        _is_cuda
+        and topk == 1
+        and (spec_algorithm.is_eagle() or spec_algorithm.is_standalone())
+        and num_draft_tokens is not None
+        and num_draft_tokens <= _WINDOW_VERIFY_MAX_DRAFT_TOKENS
+    )
+
+
 def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
     if not is_gfx95_supported() or topk != 1:
         return False
@@ -318,9 +335,11 @@ class TritonAttnBackend(AttentionBackend):
             and model_runner.spec_algorithm.is_dflash()
             and not self.use_mla
         )
-        # verify_splitkv declines sliding-window layers; at topk == 1 every draft row
-        # lies inside the window, so the grouped-head kernel serves them on CUDA.
-        self.use_verify_window_shared_kv = _is_cuda and self.topk == 1
+        # verify_splitkv declines sliding-window layers; the grouped-head kernel
+        # serves them on CUDA.
+        self.use_verify_window_shared_kv = _should_use_verify_window_shared_kv(
+            model_runner.spec_algorithm, self.topk, self.num_draft_tokens
+        )
         self.verify_window_shared_kv_fwd = torch.compiler.disable(
             functools.partial(verify_shared_kv_fwd, allow_sliding_window=True)
         )

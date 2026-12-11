@@ -440,17 +440,30 @@ class VerifyMLA:
 
     def _alloc(self, max_bs):
         self.max_bs = max_bs
+        # A launch of bs requests uses bs * _num_splits(bs) split slots; size the flat
+        # scratch for the largest, not for max_bs * MAX_N_SPLITS.
+        slots = max(bs * self._num_splits(bs) for bs in range(1, max_bs + 1))
+        rows = slots * self.h_q * self.l_pad
         # Preserve cancellation residuals until the final prefix/draft merge.
         self.att_out = torch.empty(
-            (max_bs, self.h_q, MAX_N_SPLITS, self.l_pad, self.v_head_dim),
-            dtype=torch.float32,
-            device=self.device,
+            (rows * self.v_head_dim,), dtype=torch.float32, device=self.device
         )
-        self.att_lse = torch.empty(
-            (max_bs, self.h_q, MAX_N_SPLITS, self.l_pad),
-            dtype=torch.float32,
-            device=self.device,
-        )
+        self.att_lse = torch.empty((rows,), dtype=torch.float32, device=self.device)
+        self._scratch_views = {}
+
+    def _scratch(self, bs, num_splits):
+        # [bs, H_Q, num_splits, L_EXT, Dv] and [bs, H_Q, num_splits, L_EXT] views
+        views = self._scratch_views.get(bs)
+        if views is None:
+            rows = bs * self.h_q * num_splits * self.l_pad
+            views = (
+                self.att_out[: rows * self.v_head_dim].view(
+                    bs, self.h_q, num_splits, self.l_pad, self.v_head_dim
+                ),
+                self.att_lse[:rows].view(bs, self.h_q, num_splits, self.l_pad),
+            )
+            self._scratch_views[bs] = views
+        return views
 
     def grow_buffers(self, max_bs):
         if max_bs > self.max_bs:
@@ -475,6 +488,7 @@ class VerifyMLA:
         v_scale,
         sliding_window_size=-1,
     ):
+        att_out, att_lse = self._scratch(bs, num_splits)
         grid = (bs, self.n_head_blocks, num_splits)
         _verify_mla_prefix_stage1[grid](
             q_extend,
@@ -486,8 +500,8 @@ class VerifyMLA:
             qo_indptr,
             kv_indptr,
             kv_indices,
-            self.att_out,
-            self.att_lse,
+            att_out,
+            att_lse,
             num_splits,
             q_extend.stride(0),
             q_extend.stride(1),
@@ -495,13 +509,13 @@ class VerifyMLA:
             v_buffer.stride(0),
             k_buffer.stride(1),
             v_buffer.stride(1),
-            self.att_out.stride(0),
-            self.att_out.stride(1),
-            self.att_out.stride(2),
-            self.att_out.stride(3),
-            self.att_lse.stride(0),
-            self.att_lse.stride(1),
-            self.att_lse.stride(2),
+            att_out.stride(0),
+            att_out.stride(1),
+            att_out.stride(2),
+            att_out.stride(3),
+            att_lse.stride(0),
+            att_lse.stride(1),
+            att_lse.stride(2),
             H_Q=self.h_q,
             L_EXT=self.l_pad,
             BLOCK_H=self.block_h,
@@ -533,10 +547,11 @@ class VerifyMLA:
         sm_scale,
         is_causal=True,
     ):
+        att_out, att_lse = self._scratch(bs, num_splits)
         grid = (bs, self.h_q)
         _verify_mla_combine_stage2[grid](
-            self.att_out,
-            self.att_lse,
+            att_out,
+            att_lse,
             q_extend,
             k_extend,
             v_extend,
@@ -545,13 +560,13 @@ class VerifyMLA:
             qo_indptr,
             kv_indptr,
             num_splits,
-            self.att_out.stride(0),
-            self.att_out.stride(1),
-            self.att_out.stride(2),
-            self.att_out.stride(3),
-            self.att_lse.stride(0),
-            self.att_lse.stride(1),
-            self.att_lse.stride(2),
+            att_out.stride(0),
+            att_out.stride(1),
+            att_out.stride(2),
+            att_out.stride(3),
+            att_lse.stride(0),
+            att_lse.stride(1),
+            att_lse.stride(2),
             q_extend.stride(0),
             q_extend.stride(1),
             k_extend.stride(0),
@@ -762,6 +777,10 @@ def can_handle(
         return False
     # the window is applied to the prefix only; draft-draft pairs must all be inside it
     if has_window and sliding_window_size < mle:
+        return False
+    # A causal window hides at most mle - 1 leading prefix keys and a split holds
+    # BLOCK_N keys (or the whole prefix), so no split is empty for the plain combine.
+    if has_window and is_causal and mle > block_config(q_extend.shape[2])[1]:
         return False
     return True
 
