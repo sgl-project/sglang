@@ -243,6 +243,7 @@ class Gemma4Router(nn.Module):
 
     def fuse_scale(self):
         """Fold scale * root_size into norm.weight so forward needs no extra mul."""
+        self.norm.with_scale = True
         fused = (self.scale * self.root_size).to(self.norm.weight.dtype)
         self.norm.weight.data.copy_(fused)
         self._scale_fused = True
