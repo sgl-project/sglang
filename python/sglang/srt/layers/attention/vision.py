@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from sglang._lazy_import import LazyImport
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
@@ -1134,6 +1135,32 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+class VisionApplyRotaryPosEmb(BaseFusedOp):
+    def forward_native(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if cos.size(-1) * 2 == q.size(-1):
+            cos = torch.cat([cos, cos], dim=-1)
+            sin = torch.cat([sin, sin], dim=-1)
+
+        # `apply_rotary_pos_emb` is torch.compile-decorated. Its first
+        # specialization may otherwise be compiled while a ViT CUDA graph
+        # is being captured, which makes Inductor attempt an illegal
+        # CPU-to-CUDA copy. The eager version is captured as part of the
+        # graph, so its pointwise work is still replayed without launch
+        # overhead.
+        rotary_fn = (
+            apply_rotary_pos_emb_native_eager
+            if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+            else apply_rotary_pos_emb
+        )
+        return rotary_fn(q, k, cos, sin)
+
+
 class VisionAttention(nn.Module):
     r"""
         Multi-headed attention without any cache, mostly used for multimodal transformers.
@@ -1228,6 +1255,7 @@ class VisionAttention(nn.Module):
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
+        self.apply_rotary_pos_emb = VisionApplyRotaryPosEmb()
         self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
             head_dim=self.head_size,
             num_heads=self.num_attention_heads_per_partition,
@@ -1538,23 +1566,7 @@ class VisionAttention(nn.Module):
             # [total_tokens, head, head_size] for q / [total_tokens, kv_head, head_size] for k
             q = q.view(-1, head, self.head_size)
             k = k.view(-1, kv_head, self.head_size)
-
-            if cos.size(-1) * 2 == self.head_size:
-                cos = torch.cat([cos, cos], dim=-1)
-                sin = torch.cat([sin, sin], dim=-1)
-
-            # `apply_rotary_pos_emb` is torch.compile-decorated. Its first
-            # specialization may otherwise be compiled while a ViT CUDA graph
-            # is being captured, which makes Inductor attempt an illegal
-            # CPU-to-CUDA copy. The eager version is captured as part of the
-            # graph, so its pointwise work is still replayed without launch
-            # overhead.
-            rotary_fn = (
-                apply_rotary_pos_emb_native_eager
-                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                else apply_rotary_pos_emb
-            )
-            q, k = rotary_fn(q, k, cos, sin)
+            q, k = self.apply_rotary_pos_emb(q, k, cos, sin)
             q = q.view(original_q_shape)
             k = k.view(original_k_shape)
 

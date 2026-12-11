@@ -136,5 +136,60 @@ def test_strided_qkv_keeps_attention_output_bit_identical(monkeypatch, single_ra
     torch.testing.assert_close(strided_output, dense_output, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("use_override", [False, True], ids=["native", "override"])
+@torch.no_grad()
+def test_vision_rotary_dispatch(monkeypatch, single_rank, use_override):
+    """An override receives the original frequencies and replaces native rotary."""
+    from sglang.kernels import fused_op
+    from sglang.srt.environ import envs
+
+    platform_key = "vision_rotary_test"
+    x = torch.tensor([[[1.0, 2.0, 3.0, 4.0]]])
+    cos = torch.tensor([[0.0, 1.0]])
+    sin = torch.tensor([[1.0, 0.0]])
+
+    def override(_op, q, k, cos_arg, sin_arg):
+        torch.testing.assert_close(cos_arg, cos)
+        torch.testing.assert_close(sin_arg, sin)
+        return q + 10, k - 10
+
+    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "sdpa", _RecordingBackend)
+    op_cls = getattr(vision, "VisionApplyRotaryPosEmb", None)
+    if use_override and op_cls is not None:
+        monkeypatch.setitem(
+            fused_op.BaseFusedOp._oot_forward_registry, platform_key, {}
+        )
+        fused_op.BaseFusedOp.register_oot_forward(op_cls, override, platform_key)
+    monkeypatch.setattr(
+        fused_op, "_oot_dispatch_key", lambda: platform_key if use_override else None
+    )
+    attention = vision.VisionAttention(
+        embed_dim=4,
+        num_heads=1,
+        projection_size=4,
+        use_qkv_parallel=True,
+        qkv_backend="sdpa",
+        qkv_bias=False,
+        proj_bias=False,
+        use_data_parallel=True,
+    )
+    eye = torch.eye(4)
+    attention.qkv_proj.weight.copy_(torch.cat((eye, 2 * eye, 3 * eye)))
+    attention.proj.weight.copy_(eye)
+
+    # Select the eager implementation without compiling on CPU.
+    with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
+        attention(x, position_embeddings=(cos, sin))
+
+    q, k, v = attention.qkv_backend.received
+    if use_override:
+        expected_q, expected_k = [11.0, 12.0, 13.0, 14.0], [-8.0, -6.0, -4.0, -2.0]
+    else:
+        expected_q, expected_k = [-3.0, 2.0, 1.0, 4.0], [-6.0, 4.0, 2.0, 8.0]
+    torch.testing.assert_close(q, torch.tensor(expected_q).reshape_as(q))
+    torch.testing.assert_close(k, torch.tensor(expected_k).reshape_as(k))
+    torch.testing.assert_close(v, (3 * x).reshape_as(v))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
