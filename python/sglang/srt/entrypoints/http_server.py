@@ -18,10 +18,12 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import base64
 import copy
 import dataclasses
 import errno
 import inspect
+import io
 import ipaddress
 import logging
 import os
@@ -34,6 +36,7 @@ import time
 import traceback
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import partial
 from http import HTTPStatus
@@ -75,6 +78,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
+from PIL import Image
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
@@ -553,6 +557,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_lora,
+    get_mm,
     get_model,
     get_observability,
     get_parallel,
@@ -2533,10 +2538,10 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
 def _vlm_warmup_generate_request(
     model_info: dict, max_new_tokens: int
 ) -> Dict[str, Any]:
-    """The VLM startup warmup as a ``/generate`` request: its image, and the
-    prompt the chat path renders for a user message with that image and
+    """The VLM startup warmup as a ``/generate`` request: its images, and the
+    prompt the chat path renders for a user message with those images and
     "Describe the image.". A P/D prefill server adds its fake bootstrap."""
-    image_url = f"data:image/png;base64,{_get_vlm_warmup_image_base64(model_info)}"
+    image_urls = _vlm_warmup_image_urls(model_info)
     tokenizer_manager = _global_state.tokenizer_manager
     serving_chat = tokenizer_manager.serving_chat_class(
         tokenizer_manager, _global_state.template_manager
@@ -2547,7 +2552,10 @@ def _vlm_warmup_generate_request(
             {
                 "role": "user",
                 "content": [
-                    {"type": "image_url", "image_url": {"url": image_url}},
+                    *(
+                        {"type": "image_url", "image_url": {"url": url}}
+                        for url in image_urls
+                    ),
                     {"type": "text", "text": "Describe the image."},
                 ],
             }
@@ -2561,9 +2569,34 @@ def _vlm_warmup_generate_request(
     )
     return {
         **prompt,
-        "image_data": [image_url],
+        "image_data": image_urls,
         "sampling_params": {"temperature": 0, "max_new_tokens": max_new_tokens},
     }
+
+
+def _vlm_warmup_image_urls(model_info: dict) -> List[str]:
+    """One warmup image, or one per rank of a data-parallel vision encoder.
+
+    That encoder spreads a request's images over its attention-TP ranks, so a
+    single image would leave every rank but one to set up its vision tower on
+    a live request.
+    """
+    image_base64 = _get_vlm_warmup_image_base64(model_info)
+    count = get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
+    image_limit = (get_mm().limit_mm_data_per_request or {}).get("image")
+    if image_limit is not None:
+        count = max(1, min(count, image_limit))
+    with Image.open(io.BytesIO(base64.b64decode(image_base64))) as image:
+        size = image.size
+    images = [image_base64]
+    for index in range(1, count):
+        # Distinct pixels: identical images would be encoded once, on one rank.
+        buffer = io.BytesIO()
+        Image.new("RGB", size, color=(index * 61 % 256, 128, 255 - index)).save(
+            buffer, format="PNG"
+        )
+        images.append(base64.b64encode(buffer.getvalue()).decode())
+    return [f"data:image/png;base64,{image}" for image in images]
 
 
 def _is_vlm_warmup_model(model_info: dict) -> bool:
@@ -2628,6 +2661,48 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _vlm_warmup_dp_ranks() -> List[Optional[int]]:
+    """DP ranks to pin one VLM warmup each to; ``None`` leaves routing to the server.
+
+    Each DP replica encodes its own requests' images, and a request reaches one.
+    Attention-DP ranks step in lockstep: their warmups would run one after another,
+    each adding a cold forward to the startup.
+    """
+    parallel = get_parallel()
+    if parallel.num_dp_ranks > 1 and not parallel.attn_dp_enabled:
+        return list(range(parallel.num_dp_ranks))
+    return [None]
+
+
+def _post_warmup_to_dp_ranks(
+    url: str,
+    json_data: Dict[str, Any],
+    dp_ranks: List[Optional[int]],
+    headers: Dict[str, str],
+    timeout: int,
+    verify: Union[bool, str],
+) -> List[requests.Response]:
+    """Post the warmup concurrently, pinned to each of ``dp_ranks``; a ``None``
+    rank leaves the routing to the server."""
+    with ThreadPoolExecutor(max_workers=len(dp_ranks)) as pool:
+        return list(
+            pool.map(
+                lambda dp_rank: requests.post(
+                    url,
+                    json=(
+                        json_data
+                        if dp_rank is None
+                        else {**json_data, "routed_dp_rank": dp_rank}
+                    ),
+                    headers=headers,
+                    timeout=timeout,
+                    verify=verify,
+                ),
+                dp_ranks,
+            )
+        )
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2688,6 +2763,7 @@ def _execute_server_warmup(server_args: ServerArgs):
             "max_new_tokens": max_new_tokens,
         },
     }
+    warmup_dp_ranks = [None]
     if get_serving().skip_tokenizer_init:
         json_data["input_ids"] = [
             [10, 11, 12] for _ in range(get_parallel().num_dp_ranks)
@@ -2697,6 +2773,7 @@ def _execute_server_warmup(server_args: ServerArgs):
             json_data["input_ids"] = json_data["input_ids"][0]
     elif vlm_warmup is not None and get_disagg().disaggregation_mode == "null":
         json_data = vlm_warmup
+        warmup_dp_ranks = _vlm_warmup_dp_ranks()
     else:
         json_data["text"] = [
             "The capital city of France is"
@@ -2738,14 +2815,15 @@ def _execute_server_warmup(server_args: ServerArgs):
     warmup_timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     try:
         if get_disagg().disaggregation_mode == "null":
-            res = requests.post(
-                url + request_name,
-                json=json_data,
+            for res in _post_warmup_to_dp_ranks(
+                url=url + request_name,
+                json_data=json_data,
+                dp_ranks=warmup_dp_ranks,
                 headers=headers,
                 timeout=warmup_timeout if warmup_timeout > 0 else 600,
                 verify=ssl_verify,
-            )
-            assert res.status_code == 200, f"{res.text}"
+            ):
+                assert res.status_code == 200, f"{res.text}"
             _mark_server_up(server_args)
 
         else:
