@@ -83,6 +83,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.srt.speculative.dspark_components.dspark_sps import (
+    build_additive_sps_table_from_graph_latencies,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
@@ -847,6 +850,81 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        self._maybe_install_auto_profiled_sps_table()
+
+    def _maybe_install_auto_profiled_sps_table(self) -> None:
+        if not self._verify_planner.needs_auto_sps_profile:
+            return
+        if self._simulate_acc_len > 0 and self._simulate_acc_len != 1.0:
+            return
+        tp_group = get_parallel().tp_group
+        local_tier_items: list[tuple[int, float]] = []
+        local_draft_items: list[tuple[int, float]] = []
+        if tp_group.rank_in_group == 0:
+            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
+            if tier_latencies:
+                local_tier_items = sorted(
+                    (int(tier), float(latency_s))
+                    for tier, latency_s in tier_latencies.items()
+                    if float(latency_s) > 0.0
+                )
+            draft_runner = getattr(
+                self.draft_model_runner, "decode_cuda_graph_runner", None
+            )
+            draft_latencies = getattr(
+                draft_runner, "dspark_draft_bs_latencies_s", None
+            )
+            if draft_latencies:
+                local_draft_items = sorted(
+                    (int(bs), float(latency_s))
+                    for bs, latency_s in draft_latencies.items()
+                    if float(latency_s) > 0.0
+                )
+        synced_tier_items, synced_draft_items = tp_group.broadcast_object(
+            (local_tier_items, local_draft_items), src=0
+        )
+        if (
+            not synced_tier_items
+            or len(synced_tier_items) < 2
+            or not synced_draft_items
+        ):
+            if get_parallel().tp_rank == 0:
+                logger.warning(
+                    "DSpark SPS table is uninitialized (flat): auto-profiling "
+                    "requires at least 2 captured ragged verify tiers and 1 "
+                    "captured draft decode graph (found %d verify tiers, %d "
+                    "draft graphs), so the verify budget degenerates to "
+                    "verify-all. Pass a profiled --speculative-dspark-sps-table-path.",
+                    len(synced_tier_items or ()),
+                    len(synced_draft_items or ()),
+                )
+            return
+
+        synced_latencies = dict(synced_tier_items)
+        synced_draft_latencies = dict(synced_draft_items)
+        sps_table = build_additive_sps_table_from_graph_latencies(
+            tier_latencies_s=synced_latencies,
+            draft_bs_latencies_s=synced_draft_latencies,
+        )
+        self._verify_planner.install_sps_table(sps_table)
+        if get_parallel().tp_rank == 0:
+            verify_summary = ", ".join(
+                f"{tier}->{latency_s * 1e3:.2f}ms"
+                for tier, latency_s in synced_tier_items
+            )
+            draft_summary = ", ".join(
+                f"bs{bs}->{latency_s * 1e3:.2f}ms"
+                for bs, latency_s in synced_draft_items
+            )
+            logger.info(
+                "DSpark auto-profiled additive SPS table installed from %d "
+                "verify tiers (%s) and %d draft graphs (%s).",
+                len(synced_tier_items),
+                verify_summary,
+                len(synced_draft_items),
+                draft_summary,
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
