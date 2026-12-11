@@ -270,7 +270,13 @@ async def generations(
         )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
-        raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
+        raw_request,
+        request.prompt,
+        enabled=request.enhance_prompt,
+        task="image",
+        size=request.size,
+        width=request.width,
+        height=request.height,
     )
 
     write_output_files = (
@@ -304,6 +310,7 @@ async def generations(
             flow_shift=request_field_value(request, "flow_shift"),
             enable_teacache=request.enable_teacache,
             enable_cache_dit=request_extra_value(request, "enable_cache_dit"),
+            vae_decoder=request_extra_value(request, "vae_decoder"),
             cache_dit_params=request_extra_value(request, "cache_dit_params"),
             cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
             attention_backend_override=request_extra_value(
@@ -428,6 +435,7 @@ async def edits(
     output_compression: Optional[int] = Form(None),
     enable_teacache: Optional[bool] = Form(False),
     enable_cache_dit: Optional[bool] = Form(None),
+    vae_decoder: Optional[str] = Form(None),
     cache_dit_params: Optional[Json[dict]] = Form(None),
     enable_upscaling: Optional[bool] = Form(False),
     upscaling_model_path: Optional[str] = Form(None),
@@ -523,6 +531,7 @@ async def edits(
             num_inference_steps=num_inference_steps,
             enable_teacache=enable_teacache,
             enable_cache_dit=enable_cache_dit,
+            vae_decoder=vae_decoder,
             cache_dit_params=cache_dit_params,
             num_frames=num_frames,
             lora=lora,
