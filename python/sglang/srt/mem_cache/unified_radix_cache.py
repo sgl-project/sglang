@@ -2529,19 +2529,38 @@ class UnifiedRadixCache(BasePrefixCache):
             if device_value.numel() == 0 and not comp_xfers:
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
-            host_indices = self._execute_kv_backup(
-                node_id, device_value, comp_xfers, sidecar_xfers
-            )
-            if host_indices is None:
-                return None
-            self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
+            # Host allocation can evict a state and split a source window
+            # between build_backup_spec and commit_backup.
             lock_params = None
             if not write_back:
                 lock_params = self.inc_lock_ref(node_id).to_dec_params()
-            publish_node_ids = self._backup_publish_node_ids(node_id, comp_xfers)
-            self._track_write_through_node(
-                node_id, lock_params, publish_node_ids=publish_node_ids
-            )
+            elif self.supports_swa() and self.supports_mamba():
+                lock_params = self.inc_lock_ref(
+                    node_id,
+                    skip_lock_components=(
+                        BASE_COMPONENT_TYPE,
+                        self.slot_id(TREE_STATE),
+                    ),
+                ).to_dec_params()
+            try:
+                host_indices = self._execute_kv_backup(
+                    node_id, device_value, comp_xfers, sidecar_xfers
+                )
+                if host_indices is None:
+                    return None
+                self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
+                publish_node_ids = self._backup_publish_node_ids(node_id, comp_xfers)
+                self._track_write_through_node(
+                    node_id,
+                    None if write_back else lock_params,
+                    publish_node_ids=publish_node_ids,
+                )
+                if not write_back:
+                    # The ack now owns the write-through lock.
+                    lock_params = None
+            finally:
+                if lock_params is not None:
+                    self.dec_lock_ref(node_id, lock_params)
             written = len(host_indices)
         return written
 

@@ -478,20 +478,6 @@ impl EvictLayer {
     }
 }
 
-/// Window rows and states released for their readers are device frees; only a
-/// device walk counts them toward its goal.
-fn device_release_tracker<'a>(
-    tracker: &'a mut HashMap<ComponentType, usize>,
-    uncounted: &'a mut HashMap<ComponentType, usize>,
-    walk_layer: EvictLayer,
-) -> &'a mut HashMap<ComponentType, usize> {
-    if walk_layer.contains(EvictLayer::Device) {
-        tracker
-    } else {
-        uncounted
-    }
-}
-
 /// The request fields load-back planning reads.
 #[derive(Default)]
 pub struct Req {
@@ -3641,8 +3627,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
         self.update_evictable_leaf_sets_(node_id);
         if had_state && !self.holds_(node_id, self.family_slot_(Family::State)) {
-            let mut uncounted = HashMap::new();
-            let tracker = device_release_tracker(tracker, &mut uncounted, target);
+            let tracker = target.contains(EvictLayer::Device).then_some(tracker);
             self.release_stateless_windows_(
                 node_id,
                 tracker,
@@ -3655,119 +3640,87 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     fn release_stateless_windows_(
         &mut self,
-        node_id: NodeIdx_,
-        tracker: &mut HashMap<ComponentType, usize>,
+        mut node_id: NodeIdx_,
+        mut tracker: Option<&mut HashMap<ComponentType, usize>>,
         device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
-        // A match resumes only at a state, so window rows no stored state reads
-        // behind the one that just left `node_id` can never serve a hit.
         let window = self.family_slot_(Family::Window);
         let span = self.state_window_span;
-        let end = self.path_len_(node_id);
-        let (mut x, mut x_end) = (node_id, end);
-        while !self.arena.node(x).is_root() && end - x_end < span {
-            let node = self.arena.node(x);
+        let mut covered = 0;
+        let mut scanned = None;
+        let mut nearest = span;
+        while !self.arena.node(node_id).is_root() && covered < span {
+            let node = self.arena.node(node_id);
             let parent = node.parent();
-            let x_start = x_end - node.key.atom_len();
+            let width = node.key.atom_len();
+            covered += width;
             if node.has_device_value(window)
                 && node.device_lock_ref(window) == 0
-                && !self.evictable_device_leaves.contains(x)
+                && node.write_through_pending_id.is_none()
+                && !self.evictable_device_leaves.contains(node_id)
             {
-                let read_from = self.window_read_from_(x, x_start, x_end);
-                let dead_len = (read_from - x_start) / self.page_size * self.page_size;
-                if dead_len > 0 {
-                    self.evict_window_head_(
-                        x,
-                        dead_len,
-                        tracker,
+                nearest = self.nearest_window_reader_(node_id, scanned, nearest);
+                scanned = Some(node_id);
+                let dead = width.saturating_sub(span - nearest) / self.page_size * self.page_size;
+                if dead > 0 {
+                    let mut head = node_id;
+                    if dead < width {
+                        let (prefix, action) = self.split_node_(node_id, dead);
+                        head = prefix;
+                        if let Some(action) = action {
+                            cache_actions.push(Box::new(action));
+                        }
+                    }
+                    self.evict_component_and_detach_lru_(
+                        head,
+                        window,
                         device_frees,
                         host_frees,
                         cache_actions,
+                        EvictLayer::Device,
+                        tracker.as_deref_mut(),
                     );
                 }
             }
-            x = parent;
-            x_end = x_start;
+            node_id = parent;
         }
     }
 
-    fn evict_window_head_(
-        &mut self,
-        mut node_id: NodeIdx_,
-        dead_len: usize,
-        tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        cache_actions: &mut CacheActions,
-    ) {
-        if dead_len < self.arena.node(node_id).key.atom_len() {
-            let (head, action) = self.split_node_(node_id, dead_len);
-            if let Some(action) = action {
-                cache_actions.push(Box::new(action));
-            }
-            node_id = head;
-        }
-        self.evict_component_and_detach_lru_(
-            node_id,
-            self.family_slot_(Family::Window),
-            device_frees,
-            host_frees,
-            cache_actions,
-            EvictLayer::Device,
-            Some(tracker),
-        );
-    }
-
-    // The first position in [start, end) that a stored state at or below
-    // `node_id` reads through its window; `end` when none does.
-    fn window_read_from_(&self, node_id: NodeIdx_, start: usize, end: usize) -> usize {
+    fn nearest_window_reader_(
+        &self,
+        node_id: NodeIdx_,
+        scanned: Option<NodeIdx_>,
+        cached: usize,
+    ) -> usize {
+        // A split leaves the scanned suffix at the same depth.
         let state = self.family_slot_(Family::State);
-        let span = self.state_window_span;
-        let mut read_from = end;
-        let mut stack = vec![(node_id, end)];
-        while let Some((n, n_end)) = stack.pop() {
-            let node = self.arena.node(n);
-            if node.has_device_value(state) || node.has_host_value(state) {
-                read_from = read_from.min(start.max(n_end.saturating_sub(span)));
-                if read_from == start {
-                    return start;
+        let mut nearest = self.state_window_span;
+        let mut stack = vec![(node_id, 0)];
+        while let Some((current, distance)) = stack.pop() {
+            if distance >= nearest {
+                continue;
+            }
+            if Some(current) == scanned {
+                nearest = nearest.min(distance + cached);
+            } else if self.holds_(current, state) {
+                nearest = distance;
+            } else {
+                for &child in self.arena.node(current).children.values() {
+                    let child_distance = distance + self.arena.node(child).key.atom_len();
+                    if child_distance < nearest {
+                        stack.push((child, child_distance));
+                    }
                 }
             }
-            stack.extend(
-                self.children_with_ends_(n, n_end)
-                    .into_iter()
-                    .filter(|&(_, child_end)| child_end.saturating_sub(span) < end),
-            );
         }
-        read_from
+        nearest
     }
 
     fn holds_(&self, node_id: NodeIdx_, component_type: ComponentType) -> bool {
         self.arena.has_device_value(node_id, component_type)
             || self.arena.has_host_value(node_id, component_type)
-    }
-
-    fn children_with_ends_(&self, node_id: NodeIdx_, end: usize) -> Vec<(NodeIdx_, usize)> {
-        self.arena
-            .node(node_id)
-            .children
-            .values()
-            .map(|&child| (child, end + self.arena.node(child).key.atom_len()))
-            .collect()
-    }
-
-    fn path_len_(&self, mut node_id: NodeIdx_) -> usize {
-        let mut len = 0;
-        loop {
-            let node = self.arena.node(node_id);
-            if node.is_root() {
-                return len;
-            }
-            len += node.key.atom_len();
-            node_id = node.parent();
-        }
     }
 
     /// Decide whether one component participates in a cascade eviction.
