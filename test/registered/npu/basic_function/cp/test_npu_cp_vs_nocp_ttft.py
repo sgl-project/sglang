@@ -35,7 +35,6 @@ MODEL_CONFIG_NOCPNOMTP = {
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "STREAMS_PER_DEVICE": "32",
         "TASK_QUEUE_ENABLE": "0",
-        "SGLANG_SCHEDULER_SKIP_ALL_GATHER": "1",
         "HCCL_SOCKET_IFNAME": NIC_NAME,
         "GLOO_SOCKET_IFNAME": NIC_NAME,
         "HCCL_BUFFSIZE": "400",
