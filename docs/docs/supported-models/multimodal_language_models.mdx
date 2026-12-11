@@ -257,6 +257,8 @@ curl http://localhost:30000/v1/audio/transcriptions \
   -F response_format=verbose_json
 ```
 
+For Whisper, add a `prompt` form field with preceding transcript text or an example of the desired spelling and punctuation. Whisper uses the most recent 223 text tokens. For recordings longer than 30 seconds, SGLang applies the same prompt to each independently transcribed audio chunk.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "30%"}} />

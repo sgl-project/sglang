@@ -18,6 +18,8 @@ class TranscriptionAdapter(ABC):
     the built-in Whisper and Qwen3-ASR implementations.
     """
 
+    supports_prompt = False
+
     @abstractmethod
     def build_sampling_params(self, request: TranscriptionRequest) -> dict:
         """Return the ``sampling_params`` dict for ``GenerateReqInput``."""

@@ -200,8 +200,7 @@ class WhisperProcessor(BaseMultimodalProcessor):
             return_tensors="pt",
         )["input_features"][0]
 
-        # Whisper is a pure speech-to-text model; text prompts are ignored.
-        # The full decoder sequence is:
+        # The decoder's task prefix is:
         #   <|startoftranscript|> <|lang|> <|transcribe|> [<|notimestamps|> | <|0.00|>]
         #
         # When language is known, we build this prefix explicitly below.
@@ -240,6 +239,20 @@ class WhisperProcessor(BaseMultimodalProcessor):
                 transcribe_token_id,
                 timestamp_token_id,
             ]
+
+        prompt = self._pop_sampling_param(request_obj, "transcription_prompt")
+        if prompt:
+            # Whisper keeps <|startofprev|> and the most recent text tokens
+            # in the first half of its decoder context.
+            prompt_ids = self._tokenizer.get_prompt_ids(prompt).tolist()
+            max_positions = self.hf_config.max_target_positions
+            text_limit = max_positions // 2 - 1
+            input_ids = prompt_ids[:1] + prompt_ids[1:][-text_limit:] + input_ids
+            remaining = max_positions - len(input_ids)
+            requested = request_obj.sampling_params.get("max_new_tokens")
+            request_obj.sampling_params["max_new_tokens"] = (
+                min(requested, remaining) if requested is not None else remaining
+            )
 
         return MultimodalProcessorOutput(
             input_ids=input_ids,

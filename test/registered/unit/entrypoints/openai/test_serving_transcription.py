@@ -264,7 +264,9 @@ class TestLongAudioChunkedNonStreaming(CustomTestCase):
                 for t in texts
             ]
         )
-        result = self._create_transcription(tm, _long_wav_bytes(65.0))
+        result = self._create_transcription(
+            tm, _long_wav_bytes(65.0), prompt="Use British spelling."
+        )
 
         self.assertIsInstance(result, TranscriptionResponse, result)
         # In-order plain concatenation (vLLM-parity stitching).
@@ -282,11 +284,24 @@ class TestLongAudioChunkedNonStreaming(CustomTestCase):
         for req in tm.requests:
             self.assertFalse(req.stream)
             self.assertEqual(req.modalities, ["audio"])
+            self.assertEqual(
+                req.sampling_params["transcription_prompt"], "Use British spelling."
+            )
             data, sr = sf.read(io.BytesIO(req.audio_data), dtype="float32")
             self.assertEqual(sr, 16000)
             self.assertLessEqual(len(data), 30 * 16000)
             total_samples += len(data)
         self.assertEqual(total_samples, 65 * 16000)
+
+    def test_prompt_rejected_for_adapter_without_context_support(self):
+        tm = _MockChunkTokenizerManager([])
+        tm.model_config.hf_config.architectures = ["Qwen3ASRForConditionalGeneration"]
+        result = self._create_transcription(
+            tm, _long_wav_bytes(1.0), prompt="Earlier text."
+        )
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("transcription prompts", json.loads(result.body)["message"])
+        self.assertEqual(tm.requests, [])
 
     def test_chunk_failure_returns_error_and_stops_dispatch(self):
         # When one chunk request fails, create_transcription must return an
