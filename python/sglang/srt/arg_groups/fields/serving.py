@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from typing import (
     Any,
@@ -17,6 +18,12 @@ from sglang.srt.arg_groups.arg_utils import (
     Arg,
     json_list_type,
 )
+
+
+def _parse_strict_thinking(value: str) -> bool:
+    if value.lower() not in ("true", "false"):
+        raise argparse.ArgumentTypeError(f"Expected true or false, got {value!r}")
+    return value.lower() == "true"
 
 
 class Serving(msgspec.Struct):
@@ -200,7 +207,7 @@ class Serving(msgspec.Struct):
         bool,
         "Return sampled output token ids on the response-level sglext extension for every chat completion request, as if return_output_ids_in_sglext were set on the request.",
     ] = False
-    reasoning_parser: Optional[str] = None
+    reasoning_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     default_chat_template_kwargs: A[
         Optional[Dict[str, Any]],
         Arg(
@@ -209,6 +216,7 @@ class Serving(msgspec.Struct):
             "expects (e.g. enable_thinking, thinking, reasoning_effort). Per-request "
             "chat_template_kwargs takes precedence.",
             type_parser=json.loads,
+            resolvable=True,
         ),
     ] = None
     strip_thinking_cache: A[
@@ -216,10 +224,16 @@ class Serving(msgspec.Struct):
         "Skip caching reasoning-model output (thinking + answer) in the radix tree on finish; keep only the prompt prefix. Opt-in: changes cache contents.",
     ] = False
     enable_strict_thinking: A[
-        bool,
-        "Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
-    ] = False
-    tool_call_parser: Optional[str] = None
+        Optional[bool],
+        Arg(
+            help="Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering. Enabled by default for Ergo tokenizers with CONTROL tokens; pass false to disable.",
+            action="store",
+            action_kwargs={"nargs": "?", "const": True, "type": _parse_strict_thinking},
+            resolvable=True,
+            fallback=False,
+        ),
+    ] = None
+    tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     tool_server: A[
         Optional[str],
         "Either 'demo' or a comma-separated list of tool server urls to use for the model. If not specified, no tool server will be used.",

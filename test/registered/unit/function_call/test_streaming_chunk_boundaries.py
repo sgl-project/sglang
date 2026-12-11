@@ -545,6 +545,7 @@ SAMPLES = {
 
 # Parsers that cannot be driven from a fixed sample, with the reason.
 NOT_COVERED = {
+    "ergo": "Grammar-only detector; CONTROL token IDs are parsed in serving_ergo.py",
     "gigachat3": "the chat template renders only one tool call per message",
     "response_template": (
         "built from a per-model response template; chunking is covered in "

@@ -219,6 +219,11 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_moe_a2a_backend",
                     "disable_shared_experts_fusion",
                     "kv_cache_dtype",
+                    "reasoning_parser",
+                    "tool_call_parser",
+                    "default_chat_template_kwargs",
+                    "enable_strict_thinking",
+                    "grammar_backend",
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
@@ -4942,6 +4947,38 @@ class TestGlm5NextAgenticMambaPool(CustomTestCase):
                 self.assertEqual(
                     self._declared(**fields), {"mamba_full_memory_ratio": 0.25}
                 )
+
+
+class TestErgoServingBundle(CustomTestCase):
+    def test_defaults_and_explicit_overrides(self):
+        from sglang.srt.server_args import ServerArgs
+
+        cases = [(True, None, None, True), (False, None, None, False)]
+        cases += [(True, "none", None, False), (True, "outlines", None, False)]
+        cases += [(True, "none", True, True), (True, None, False, False)]
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        ks = "reasoning_parser tool_call_parser default_chat_template_kwargs "
+        ks += "grammar_backend enable_strict_thinking moe_runner_backend "
+        ks += "moe_a2a_backend speculative_draft_kv_cache_dtype"
+        for control, gb, strict, expected_strict in cases:
+            ex = strict is not None
+            tok = SimpleNamespace(control_protocol=object() if control else None)
+            with (
+                self.subTest(c=control, g=gb, s=strict),
+                patch(target, return_value=tok),
+            ):
+                dkv = "fp8_e4m3" if ex else None
+                kw = {"enable_strict_thinking": strict} if ex else {}
+                kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
+                kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
+                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
+                self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
 
 if __name__ == "__main__":
