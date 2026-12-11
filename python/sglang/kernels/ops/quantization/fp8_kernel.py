@@ -179,21 +179,27 @@ def _block_quant_fp8_kernel(
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLUMNS: tl.constexpr,
     TILE_COLUMNS: tl.constexpr,
+    UNIT_COL_STRIDE: tl.constexpr,
 ):
     """Quantize one logical 2D block per Triton program."""
-    block_row = tl.program_id(0)
-    block_column = tl.program_id(1)
+    block_row = tl.program_id(0).to(tl.int64)
+    block_column = tl.program_id(1).to(tl.int64)
     row_start = block_row * BLOCK_ROWS
-    column_offsets = block_column * BLOCK_COLUMNS + tl.arange(0, TILE_COLUMNS)
-    column_mask = (column_offsets < num_columns) & (
-        column_offsets < (block_column + 1) * BLOCK_COLUMNS
-    )
+    col_start = block_column * BLOCK_COLUMNS
+    col_local = tl.arange(0, TILE_COLUMNS)
+    column_offsets = col_start + col_local
+    column_mask = (column_offsets < num_columns) & (col_local < BLOCK_COLUMNS)
 
     block_amax = 0.0
     for row_offset in tl.range(0, BLOCK_ROWS):
         row = row_start + row_offset
+        x_base = x_ptr + row * stride_x_row + col_start * stride_x_column
+        if UNIT_COL_STRIDE:
+            x_ptrs = x_base + col_local
+        else:
+            x_ptrs = x_base + col_local.to(tl.int64) * stride_x_column
         values = tl.load(
-            x_ptr + row * stride_x_row + column_offsets * stride_x_column,
+            x_ptrs,
             mask=(row < num_rows) & column_mask,
             other=0.0,
         ).to(tl.float32)
@@ -204,8 +210,19 @@ def _block_quant_fp8_kernel(
     for row_offset in tl.range(0, BLOCK_ROWS):
         row = row_start + row_offset
         mask = (row < num_rows) & column_mask
+        x_base = x_ptr + row * stride_x_row + col_start * stride_x_column
+        out_base = (
+            output_ptr + row * stride_output_row + col_start * stride_output_column
+        )
+        if UNIT_COL_STRIDE:
+            x_ptrs = x_base + col_local
+            out_ptrs = out_base + col_local
+        else:
+            col_local_i64 = col_local.to(tl.int64)
+            x_ptrs = x_base + col_local_i64 * stride_x_column
+            out_ptrs = out_base + col_local_i64 * stride_output_column
         values = tl.load(
-            x_ptr + row * stride_x_row + column_offsets * stride_x_column,
+            x_ptrs,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
@@ -213,9 +230,7 @@ def _block_quant_fp8_kernel(
             output_ptr.dtype.element_ty
         )
         tl.store(
-            output_ptr
-            + row * stride_output_row
-            + column_offsets * stride_output_column,
+            out_ptrs,
             quantized,
             mask=mask,
         )
@@ -288,6 +303,7 @@ def block_quant_fp8(
         device=x.device,
     )
     tile_columns = triton.next_power_of_2(block_columns)
+    unit_col_stride = x.stride(1) == 1 and output.stride(1) == 1
     _block_quant_fp8_kernel[scales.shape](
         x,
         output,
@@ -306,6 +322,7 @@ def block_quant_fp8(
         BLOCK_ROWS=block_rows,
         BLOCK_COLUMNS=block_columns,
         TILE_COLUMNS=tile_columns,
+        UNIT_COL_STRIDE=unit_col_stride,
         num_warps=min(max(tile_columns // 32, 1), 8),
         num_stages=1,
     )
@@ -363,9 +380,11 @@ def _per_token_group_quant_8bit_colmajor(
     y_q_ptr,
     y_s_ptr,
     group_size,
-    # Num columns of y
+    # Num rows (token dim) and columns of y
+    y_num_rows,
     y_num_columns,
-    # Stride from one column to the next of y_s
+    # Strides of y_s along batch and column axes
+    y_s_batch_stride,
     y_s_col_stride,
     # Avoid to divide zero
     eps,
@@ -380,17 +399,19 @@ def _per_token_group_quant_8bit_colmajor(
     quantization on a tensor.
     This function converts the tensor values into float8 values.
     """
-    # Map the program id to the row of X and Y it should compute.
-    g_id = tl.program_id(0)
-    y_ptr += g_id.to(tl.int64) * group_size
-    y_q_ptr += g_id.to(tl.int64) * group_size
+    # Map the program id to the group of X and Y it should compute.
+    # Use int64 because offsets pass int32 once numel >= 2^31.
+    g_id = tl.program_id(0).to(tl.int64)
+    y_ptr += g_id * group_size
+    y_q_ptr += g_id * group_size
 
-    # Convert g_id the flattened block coordinate to 2D so we can index
-    # into the output y_scales matrix
+    # Convert flattened group coordinate g_id to (batch, row, col) for y_s.
     blocks_per_row = y_num_columns // group_size
     scale_col = g_id % blocks_per_row
-    scale_row = g_id // blocks_per_row
-    y_s_ptr += scale_col * y_s_col_stride + scale_row
+    total_row = g_id // blocks_per_row
+    batch_idx = total_row // y_num_rows
+    scale_row = total_row % y_num_rows
+    y_s_ptr += batch_idx * y_s_batch_stride + scale_col * y_s_col_stride + scale_row
 
     cols = tl.arange(0, BLOCK)  # group_size <= BLOCK
     mask = cols < group_size
@@ -475,19 +496,24 @@ def _per_token_group_quant_8bit_raw(
 
     M = x.numel() // group_size
     N = group_size
+    if M == 0:
+        return x_q, x_s
 
     BLOCK = triton.next_power_of_2(N)
     # heuristics for number of warps
     num_warps = min(max(BLOCK // 256, 1), 8)
     num_stages = 1
     if column_major_scales:
+        y_s_batch_stride = x_s.stride(-3) if x.ndim > 2 else 0
         _per_token_group_quant_8bit_colmajor[(M,)](
             x,
             x_q,
             x_s,
             group_size,
-            x.shape[1],
-            x_s.stride(1),
+            x.shape[-2],
+            x.shape[-1],
+            y_s_batch_stride,
+            x_s.stride(-1),
             eps,
             bit8_min=bit8_min,
             bit8_max=bit8_max,
@@ -573,10 +599,10 @@ def create_per_token_group_quant_fp8_output_scale(
             ).transpose(-1, -2)[..., : x_shape[-2], :]
         else:
             return torch.empty(
-                (x_shape[-1] // group_size,) + x_shape[:-1],
+                x_shape[:-2] + (x_shape[-1] // group_size, x_shape[-2]),
                 device=device,
                 dtype=torch.float32,
-            ).permute(-1, -2)
+            ).transpose(-1, -2)
     else:
         return torch.empty(
             x_shape[:-1] + (x_shape[-1] // group_size,),
@@ -992,8 +1018,8 @@ def _per_tensor_quant_mla_fp8_stage1(
     fp8_max,
     BLOCK_SIZE: tl.constexpr,
 ):
-    seq_id = tl.program_id(0)
-    head_id = tl.program_id(1)
+    seq_id = tl.program_id(0).to(tl.int64)
+    head_id = tl.program_id(1).to(tl.int64)
     offset = tl.arange(0, BLOCK_SIZE)
     mask = offset < head_size
 
@@ -1018,8 +1044,8 @@ def _per_tensor_quant_mla_fp8_stage2(
     FP8_DTYPE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    seq_id = tl.program_id(0)
-    head_id = tl.program_id(1)
+    seq_id = tl.program_id(0).to(tl.int64)
+    head_id = tl.program_id(1).to(tl.int64)
     offset = tl.arange(0, BLOCK_SIZE)
     mask = offset < head_size
 
@@ -1051,6 +1077,8 @@ def per_tensor_quant_mla_fp8(
     x_q = x.new_empty(x.size(), dtype=fp8_dtype)
 
     num_head, num_seq, head_size = x.shape
+    if num_head == 0 or num_seq == 0 or head_size == 0:
+        return x_q, x_s_out
     BLOCK_SIZE = triton.next_power_of_2(head_size)
     grid = (num_seq, num_head)
 
@@ -1107,8 +1135,8 @@ def _per_token_group_quant_mla_deep_gemm_masked_fp8(
     y and y_q: (b, t, k)
     y_s: (b, k//group_size, t)
     """
-    t_id = tl.program_id(0)
-    b_id = tl.program_id(1)
+    t_id = tl.program_id(0).to(tl.int64)
+    b_id = tl.program_id(1).to(tl.int64)
 
     y_ptr += b_id * y_stride_b + t_id * y_stride_t
     y_q_ptr += b_id * y_q_stride_b + t_id * y_q_stride_t
@@ -1156,6 +1184,9 @@ def per_token_group_quant_mla_deep_gemm_masked_fp8(
     x_q = x.new_empty((b, aligned_m, k), dtype=dtype)
     x_s = x.new_empty((b, num_tiles_k, aligned_m), dtype=torch.float32)
     masked_m = x.new_empty((b,), dtype=torch.int32)
+    if m == 0 or b == 0:
+        masked_m.zero_()
+        return x_q, x_s.transpose(1, 2), masked_m, m, aligned_m
 
     BLOCK_SIZE = triton.next_power_of_2(group_size)
     grid = (m, b)
@@ -1350,11 +1381,14 @@ else:
 def _dequant_group_fp8_kernel(
     X, S, Y, M, K: tl.constexpr, SS: tl.constexpr, BLOCK: tl.constexpr
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    base = tl.program_id(0).to(tl.int64) * BLOCK
+    local_offs = tl.arange(0, BLOCK)
+    offsets = base + local_offs
     rows, cols = offsets // K, offsets % K
-    value = tl.load(X + offsets, offsets < M * K, 0.0).to(tl.float32)
-    scale = tl.load(S + rows * SS + cols // 32, rows < M, 0.0)
-    tl.store(Y + offsets, value * scale, offsets < M * K)
+    mask = rows < M
+    value = tl.load(X + base + local_offs, mask, 0.0).to(tl.float32)
+    scale = tl.load(S + rows * SS + cols // 32, mask, 0.0)
+    tl.store(Y + base + local_offs, value * scale, mask)
 
 
 def dequant_group_fp8_to_bf16(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
