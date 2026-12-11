@@ -167,6 +167,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
     SCHEDULER_STAGE_PROCESS_QUEUE,
     scheduler_stage_method,
+    waits_before_launch,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -4282,7 +4283,8 @@ class SchedulerDisaggregationDecodeMixin:
                 self.last_batch
             )
             if process_last_batch_early:
-                pop_and_process()
+                with waits_before_launch(self.scheduler_stage_metrics):
+                    pop_and_process()
 
             # Get the next batch to run
             with span("select_batch", self.forward_ct + 1):

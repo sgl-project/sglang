@@ -90,6 +90,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
+        self.scheduler_stage_metrics = None
         self.maybe_send_health_check_signal = Mock()
         self.req_to_metadata_buffer_idx_allocator = Mock()
         self.enable_hicache_storage = True
@@ -407,7 +408,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
                 scheduler.handle_inflight_transfer_failure = calls.failure
                 scheduler._release_mm_inputs = Mock()
                 scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
-                scheduler.scheduler_stage_metrics = None
                 req = _Req()
                 req.pending_bootstrap = False
                 req.return_routed_experts = False

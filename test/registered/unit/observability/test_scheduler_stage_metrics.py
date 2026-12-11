@@ -6,10 +6,13 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_NONE,
     FORWARD_OVERLAP_PARTIAL,
     SCHEDULER_STAGE_GET_NEXT_BATCH,
+    SCHEDULER_STAGE_PROCESS_BATCH_RESULT,
     SCHEDULER_STAGE_PROCESS_QUEUE,
     SCHEDULER_STAGE_RUN_BATCH,
     SchedulerStageMetricsRecorder,
     scheduler_stage_method,
+    wait_forward,
+    waits_before_launch,
 )
 from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -111,6 +114,55 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
             {
                 ("other", FORWARD_OVERLAP_NONE): 20,
                 ("run_batch", FORWARD_OVERLAP_NONE): 30,
+            },
+        )
+
+    def test_wait_forward_is_taken_out_of_the_enclosing_stage(self):
+        recorder = SchedulerStageMetricsRecorder(enabled=True)
+        recorder.start(wall_ns=0)
+        copy_done = Mock()
+
+        with patch(
+            "sglang.srt.observability.scheduler_stage_metrics.time.monotonic_ns",
+            side_effect=[10, 20, 90, 100],
+        ):
+            with recorder.record(SCHEDULER_STAGE_PROCESS_BATCH_RESULT):
+                wait_forward(recorder, copy_done)
+                wait_forward(recorder, None)
+
+        copy_done.synchronize.assert_called_once_with()
+        wait_forward(None, copy_done)
+        self.assertEqual(copy_done.synchronize.call_count, 2)
+        self.assertEqual(
+            recorder.drain(wall_ns=100),
+            {
+                ("other", FORWARD_OVERLAP_NONE): 10,
+                ("process_batch_result", FORWARD_OVERLAP_NONE): 20,
+                ("wait_forward", FORWARD_OVERLAP_NONE): 70,
+            },
+        )
+
+    def test_waits_marked_before_launch_use_their_own_stage(self):
+        recorder = SchedulerStageMetricsRecorder(enabled=True)
+        recorder.start(wall_ns=0)
+
+        with patch(
+            "sglang.srt.observability.scheduler_stage_metrics.time.monotonic_ns",
+            side_effect=[10, 20, 30, 50, 60, 90],
+        ):
+            wait_forward(recorder, Mock(), before_launch=True)
+            with waits_before_launch(recorder):
+                wait_forward(recorder, Mock())
+            wait_forward(recorder, Mock())
+        with waits_before_launch(None):
+            pass
+
+        self.assertEqual(
+            recorder.drain(wall_ns=100),
+            {
+                ("other", FORWARD_OVERLAP_NONE): 40,
+                ("wait_before_launch", FORWARD_OVERLAP_NONE): 30,
+                ("wait_forward", FORWARD_OVERLAP_NONE): 30,
             },
         )
 

@@ -149,7 +149,7 @@ class TestPPCommOverlap(CustomTestCase):
         )
         message = managers_utils.get_logprob_dict_from_result(result)
         pp_mod.pp_output_rows_to_lists(
-            message, SimpleNamespace(synchronize=lambda: None)
+            message, SimpleNamespace(synchronize=lambda: None), None
         )
         received = pickle.loads(pickle.dumps(message))
         processor = object.__new__(SchedulerBatchResultProcessor)

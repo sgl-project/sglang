@@ -420,6 +420,8 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_PROCESS_REQUESTS,
     SCHEDULER_STAGE_RUN_BATCH,
     scheduler_stage_method,
+    wait_forward,
+    waits_before_launch,
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
@@ -2019,6 +2021,7 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+        self.future_map.scheduler_stage_metrics = self.scheduler_stage_metrics
 
         self._confidence_budget_prepare = None
         if (
@@ -2507,7 +2510,8 @@ class Scheduler(
                 self.last_batch
             )
             if process_last_batch_early:
-                pop_and_process()
+                with waits_before_launch(self.scheduler_stage_metrics):
+                    pop_and_process()
                 # Opportunistic flush at the early-processing sync boundary:
                 # forward_stream is idle (prev forward drained, next not launched),
                 # so `_flush`'s non-urgent guard compacts freely. Sync-free. A
@@ -3438,6 +3442,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
 
     def init_internal_state(self) -> None:
@@ -6636,9 +6641,9 @@ class Scheduler(
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end
             # before the step is processed.
-            copy_done = getattr(result, "copy_done", None)
-            if copy_done is not None:
-                copy_done.synchronize()
+            wait_forward(
+                self.scheduler_stage_metrics, getattr(result, "copy_done", None)
+            )
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)

@@ -8,6 +8,10 @@ import torch
 
 from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
 from sglang.srt.environ import envs
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SchedulerStageMetricsRecorder,
+    wait_forward,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
@@ -333,6 +337,9 @@ class FutureMap:
         # full decision (per-backend flag + TBO / piecewise CG overrides).
         self.needs_cpu_seq_lens = needs_cpu_seq_lens
         self.needs_confidence_relay = needs_confidence_relay
+        # Bound by Scheduler.init_overlap: spec plugins override the signature of
+        # create_future_map, so it does not come through the constructor.
+        self.scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
         self.req_pool_size = req_to_token_pool.req_to_token.shape[0]
         # Kept for the mixed-tail late binding (reserved-slot gather).
         self.req_to_token = req_to_token_pool.req_to_token
@@ -663,7 +670,11 @@ class FutureMap:
             return
         if self.publish_ready is not None:
             if _is_hip:
-                self.publish_ready.synchronize()
+                wait_forward(
+                    self.scheduler_stage_metrics,
+                    self.publish_ready,
+                    before_launch=True,
+                )
             else:
                 self.publish_ready.wait()
         fresh = self.new_seq_lens_buf[idx]
@@ -686,7 +697,11 @@ class FutureMap:
                 self.new_seq_lens_cpu_pinned.copy_(
                     self.new_seq_lens_buf, non_blocking=True
                 )
-            self.fwd_prepare_d2h_stream.synchronize()
+            wait_forward(
+                self.scheduler_stage_metrics,
+                self.fwd_prepare_d2h_stream,
+                before_launch=True,
+            )
             fresh_cpu = self.new_seq_lens_cpu_pinned[batch.mix_running_indices_cpu]
         if batch.seq_lens_cpu is not None:
             seq_lens_cpu = batch.seq_lens_cpu.clone()
@@ -720,7 +735,11 @@ class FutureMap:
                 self._publish_fresh = False
             if _is_hip:
                 # Temporary workaround: Event.wait() regresses TPOT on AMD MI355.
-                self.publish_ready.synchronize()
+                wait_forward(
+                    self.scheduler_stage_metrics,
+                    self.publish_ready,
+                    before_launch=True,
+                )
             else:
                 self.publish_ready.wait()
         batch.seq_lens = self.new_seq_lens_buf[fi]
@@ -749,7 +768,11 @@ class FutureMap:
         self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
         with torch.get_device_module(self.device).stream(self.fwd_prepare_d2h_stream):
             self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
-        self.fwd_prepare_d2h_stream.synchronize()
+        wait_forward(
+            self.scheduler_stage_metrics,
+            self.fwd_prepare_d2h_stream,
+            before_launch=True,
+        )
 
         # FIXME: fi == batch.req_pool_indices; unify future_indices and req_pool_indices.
         batch.seq_lens_cpu = self.new_seq_lens_cpu_pinned[batch.req_pool_indices_cpu]

@@ -7,7 +7,7 @@ import math
 import queue
 import types
 import unittest
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from functools import partial
 from itertools import count
@@ -50,6 +50,7 @@ from sglang.srt.observability.metrics_collector import (
     QueueCount,
     SchedulerMetricsCollector,
 )
+from sglang.srt.observability.scheduler_stage_metrics import wait_forward
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.device_timer import DeviceTimer, _TimingInterval, device_timer_ctx
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
@@ -1143,6 +1144,7 @@ class TestSchedulerTimeAccounting(CustomTestCase):
         self.idle_seconds = []
         self.process_cpu_seconds = []
         self.stage_seconds = []
+        self.wall_seconds = defaultdict(float)
         self.reporter.enable_metrics = True
         self.reporter.scheduler_stage_metrics.enabled = True
         self.reporter.metrics_collector = types.SimpleNamespace(
@@ -1151,7 +1153,13 @@ class TestSchedulerTimeAccounting(CustomTestCase):
             increment_scheduler_stage_seconds=lambda **kwargs: (
                 self.stage_seconds.append(kwargs)
             ),
+            increment_scheduler_wall_seconds=self._add_wall_seconds,
         )
+
+    def _add_wall_seconds(self, state, seconds):
+        # A prometheus Counter raises on a negative increment.
+        self.assertGreater(seconds, 0)
+        self.wall_seconds[state] += seconds
 
     def test_cpu_clock_reset_after_restore_rebases_accounting(self):
         """CPU clock resets must count CPU time since restore, never decrement."""
@@ -1283,6 +1291,43 @@ class TestSchedulerTimeAccounting(CustomTestCase):
             sum(sample["seconds"] for sample in self.stage_seconds), 4.1
         )
         self.assertEqual({sample["stage"] for sample in self.stage_seconds}, {"other"})
+        self.assertEqual(set(self.wall_seconds), {"host"})
+        self.assertAlmostEqual(self.wall_seconds["host"], 4.1 - 2.5)
+
+    def test_wall_time_splits_into_host_and_the_two_waits(self):
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic_ns",
+                side_effect=[
+                    0,
+                    500_000_000,
+                    1_000_000_000,
+                    1_600_000_000,
+                    1_700_000_000,
+                    1_900_000_000,
+                    2_000_000_000,
+                    2_000_000_000,
+                ],
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.process_time_ns",
+                side_effect=[0, 100_000_000],
+            ),
+        ):
+            self.reporter.start_scheduler_time_accounting()
+            self.reporter.record_scheduler_active(event_ns=500_000_000)
+            recorder = self.reporter.scheduler_stage_metrics
+            wait_forward(recorder, Mock())
+            wait_forward(recorder, Mock(), before_launch=True)
+            self.reporter.record_scheduler_idle()
+
+        self.assertEqual(
+            set(self.wall_seconds), {"host", "wait_forward", "wait_before_launch"}
+        )
+        self.assertAlmostEqual(self.wall_seconds["wait_forward"], 0.6)
+        self.assertAlmostEqual(self.wall_seconds["wait_before_launch"], 0.2)
+        self.assertEqual(self.idle_seconds, [0.5])
+        self.assertAlmostEqual(self.wall_seconds["host"], 2.0 - 0.6 - 0.2 - 0.5)
 
 
 class TestEstimatedPrefillPerf(CustomTestCase):

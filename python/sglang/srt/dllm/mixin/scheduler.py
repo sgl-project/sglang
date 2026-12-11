@@ -24,6 +24,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
+from sglang.srt.observability.scheduler_stage_metrics import wait_forward
 from sglang.srt.runtime_context import get_exec, get_schedule
 
 logger = logging.getLogger(__name__)
@@ -118,8 +119,7 @@ class SchedulerDllmMixin:
         assert not get_schedule().launches_before_result, (
             "dLLM requires overlap scheduling off"
         )
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        wait_forward(self.scheduler_stage_metrics, result.copy_done)
 
         if (
             self.dllm_config.requires_separate_context_encoding

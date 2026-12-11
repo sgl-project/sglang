@@ -119,6 +119,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_PROCESS_QUEUE,
     SchedulerStageMetricsRecorder,
     scheduler_stage_method,
+    wait_forward,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -1350,8 +1351,7 @@ class SchedulerDisaggregationPrefillMixin:
             result.copy_done,
         )
 
-        if copy_done is not None:
-            copy_done.synchronize()
+        wait_forward(self.scheduler_stage_metrics, copy_done)
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )

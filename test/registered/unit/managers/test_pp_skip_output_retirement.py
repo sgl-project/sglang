@@ -177,7 +177,7 @@ class TestPrebuiltInnerForward(CustomTestCase):
         forward's launch: its `copy_done` is synchronized before the step is
         processed."""
         order = []
-        scheduler = mock.Mock(enable_fpm=False)
+        scheduler = mock.Mock(enable_fpm=False, scheduler_stage_metrics=None)
         scheduler.batch_result_processor.process_batch_result_prebuilt.side_effect = (
             lambda batch: order.append("prebuilt")
         )

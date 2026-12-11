@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
+from sglang.srt.observability.scheduler_stage_metrics import wait_forward
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
@@ -301,7 +302,7 @@ class SchedulerPPMixin:
                         )
                     )
                 if self.mbs[next_mb_id] is not None:
-                    d2h_event.synchronize()
+                    wait_forward(self.scheduler_stage_metrics, d2h_event)
                     process_target = self.mbs[next_mb_id]
                     next_md = self.mb_metadata[next_mb_id]
                     if next_md is not None and next_md.fwd_batch is not None:
@@ -437,7 +438,7 @@ class SchedulerPPMixin:
                 block_upto_forward_iter is not None
                 and forward_iter <= block_upto_forward_iter
             ):
-                ready.synchronize()
+                wait_forward(self.scheduler_stage_metrics, ready)
             elif not ready.query():
                 return
             pending.popleft()
@@ -601,7 +602,7 @@ class SchedulerPPMixin:
 
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
-                    d2h_event.synchronize()
+                    wait_forward(self.scheduler_stage_metrics, d2h_event)
                     if early_send:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
@@ -794,7 +795,7 @@ class SchedulerPPMixin:
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     if not self.mbs[next_mb_id].forward_mode.is_prebuilt():
-                        d2h_event.synchronize()
+                        wait_forward(self.scheduler_stage_metrics, d2h_event)
                         self._pp_process_batch_result(
                             self.mbs[next_mb_id],
                             next_batch_result,
@@ -1981,7 +1982,11 @@ class SchedulerPPMixin:
                     not target.forward_mode.is_prebuilt()
                     and not _pp_can_skip_output_comm(target)
                 ):
-                    pp_output_rows_to_lists(pp_outputs_to_send.tensors, q_event)
+                    pp_output_rows_to_lists(
+                        pp_outputs_to_send.tensors,
+                        q_event,
+                        self.scheduler_stage_metrics,
+                    )
                     with torch.profiler.record_function("send_res_dict_to_next_stage"):
                         send_output_work = self._pp_send_dict_to_next_stage(
                             pp_outputs_to_send.tensors,
@@ -2155,7 +2160,9 @@ class SchedulerPPMixin:
                     else:
                         self.device_module.current_stream().wait_event(q_event)
                         send_dict = dict(pp_outputs_to_send.tensors)
-                        pp_output_rows_to_lists(send_dict, q_event)
+                        pp_output_rows_to_lists(
+                            send_dict, q_event, self.scheduler_stage_metrics
+                        )
                         send_dict["__msg_type__"] = "output"
         elif pp_outputs:
             if pp_outputs.tensors.get("__skip__"):

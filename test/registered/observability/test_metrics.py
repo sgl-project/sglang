@@ -206,6 +206,7 @@ class TestEnableMetrics(CustomTestCase):
             "sglang:scheduler_idle_seconds_total",
             "sglang:scheduler_process_cpu_seconds_total",
             "sglang:scheduler_stage_seconds_total",
+            "sglang:scheduler_wall_seconds_total",
         ]
         mfu_metrics = [
             "sglang:estimated_flops_per_gpu_total",
@@ -259,6 +260,8 @@ class TestEnableMetrics(CustomTestCase):
                 "sglang:request_time_per_output_token_seconds_count",
                 {"is_streaming": "true"},
             ),
+            ("sglang:scheduler_wall_seconds_total", {"state": "host"}),
+            ("sglang:scheduler_wall_seconds_total", {"state": "wait_forward"}),
         ]
         _check_metrics_positive(self, metrics, metrics_to_check)
 

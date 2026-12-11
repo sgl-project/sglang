@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import TypeVar, cast
+from typing import Protocol, TypeVar, cast
 
 from sglang.srt.utils.nvtx_utils import (
     NVTX_SCHEDULER_ENABLED,
@@ -36,6 +36,8 @@ SCHEDULER_STAGE_PROCESS_QUEUE = "process_queue"
 SCHEDULER_STAGE_RUN_BATCH = "run_batch"
 SCHEDULER_STAGE_PROCESS_BATCH_RESULT = "process_batch_result"
 SCHEDULER_STAGE_SANITY_CHECK_CACHE = "sanity_check_cache"
+SCHEDULER_STAGE_WAIT_FORWARD = "wait_forward"
+SCHEDULER_STAGE_WAIT_BEFORE_LAUNCH = "wait_before_launch"
 SCHEDULER_STAGE_IDLE = "idle"
 
 SCHEDULER_STAGE_CATEGORIES = (
@@ -47,9 +49,20 @@ SCHEDULER_STAGE_CATEGORIES = (
     SCHEDULER_STAGE_RUN_BATCH,
     SCHEDULER_STAGE_PROCESS_BATCH_RESULT,
     SCHEDULER_STAGE_SANITY_CHECK_CACHE,
+    SCHEDULER_STAGE_WAIT_FORWARD,
+    SCHEDULER_STAGE_WAIT_BEFORE_LAUNCH,
     SCHEDULER_STAGE_IDLE,
 )
 _SCHEDULER_STAGE_CATEGORY_SET = frozenset(SCHEDULER_STAGE_CATEGORIES)
+
+# What the loop is doing while it has work, coarser than the stages: its own
+# host work, or blocked in one of the two wait stages.
+SCHEDULER_STATE_HOST = "host"
+SCHEDULER_WAIT_STAGES = (
+    SCHEDULER_STAGE_WAIT_FORWARD,
+    SCHEDULER_STAGE_WAIT_BEFORE_LAUNCH,
+)
+SCHEDULER_STATES = (SCHEDULER_STATE_HOST, *SCHEDULER_WAIT_STAGES)
 
 FORWARD_OVERLAP_FULL = "full"
 FORWARD_OVERLAP_PARTIAL = "partial"
@@ -70,6 +83,12 @@ class SchedulerStageMetricsRecorder:
     scheduler-loop wall time. Active torch profilers receive matching
     ``scheduler.<stage>`` ranges without requiring Python stacks.
 
+    The two wait stages are the time the loop is blocked in ``wait_forward()``.
+    ``wait_before_launch`` is a wait the next launch comes after, so that launch
+    does not overlap the forward being waited on: a value of the previous forward
+    that the launch reads, or a result processed early. ``wait_forward`` is every
+    other wait on a forward's results.
+
     Forward overlap is sampled at each exclusive span's endpoints: ``full`` when
     both observe active forward, ``partial`` when only one does, ``none`` otherwise
     (including unavailable timing). ``full`` can span a GPU gap, and ``none`` can
@@ -82,6 +101,7 @@ class SchedulerStageMetricsRecorder:
     _trace_stage: str | None = None
     _last_wall_ns: int | None = None
     _last_forward_active: bool = False
+    _waits_before_launch: bool = False
     _wall_ns: dict[tuple[str, str], int] = field(
         default_factory=lambda: defaultdict(int)
     )
@@ -161,6 +181,50 @@ class SchedulerStageMetricsRecorder:
             self._wall_ns[self._current_stage, overlap] += wall_ns - self._last_wall_ns
         self._last_wall_ns = wall_ns
         self._last_forward_active = forward_active
+
+
+class _Synchronizable(Protocol):
+    def synchronize(self) -> None: ...
+
+
+def wait_forward(
+    recorder: SchedulerStageMetricsRecorder | None,
+    event_or_stream: _Synchronizable | None,
+    before_launch: bool = False,
+) -> None:
+    """Block on an event or stream that a launched forward completes.
+
+    ``before_launch``, or an enclosing ``waits_before_launch()``, marks a wait
+    the next launch comes after.
+    """
+    if event_or_stream is None:
+        return
+    if recorder is None:
+        event_or_stream.synchronize()
+        return
+    stage = (
+        SCHEDULER_STAGE_WAIT_BEFORE_LAUNCH
+        if before_launch or recorder._waits_before_launch
+        else SCHEDULER_STAGE_WAIT_FORWARD
+    )
+    with recorder.record(stage):
+        event_or_stream.synchronize()
+
+
+@contextmanager
+def waits_before_launch(
+    recorder: SchedulerStageMetricsRecorder | None,
+) -> Iterator[None]:
+    """Mark the waits inside as ones the next launch comes after."""
+    if recorder is None:
+        yield
+        return
+    previous = recorder._waits_before_launch
+    recorder._waits_before_launch = True
+    try:
+        yield
+    finally:
+        recorder._waits_before_launch = previous
 
 
 _F = TypeVar("_F", bound=Callable)

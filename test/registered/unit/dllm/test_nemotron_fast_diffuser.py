@@ -1609,6 +1609,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
         scheduler = SimpleNamespace(
             dllm_config=SimpleNamespace(requires_separate_context_encoding=True),
             metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
+            scheduler_stage_metrics=None,
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,

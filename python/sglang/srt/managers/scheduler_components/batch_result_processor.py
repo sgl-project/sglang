@@ -44,6 +44,10 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SchedulerStageMetricsRecorder,
+    wait_forward,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -213,6 +217,7 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert current_disaggregation_mode() == DisaggregationMode.DECODE
@@ -436,8 +441,7 @@ class SchedulerBatchResultProcessor:
         checkpoint_reqs: List[Req] = []
 
         if self.is_generation:
-            if result.copy_done is not None:
-                result.copy_done.synchronize()
+            wait_forward(self.scheduler_stage_metrics, result.copy_done)
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -646,8 +650,7 @@ class SchedulerBatchResultProcessor:
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
         else:  # embedding or reward model
-            if result.copy_done is not None:
-                result.copy_done.synchronize()
+            wait_forward(self.scheduler_stage_metrics, result.copy_done)
 
             embeddings = self._convert_embeddings(
                 result=result, batch=batch, still_in_batch_rows=still_in_batch_rows
@@ -1110,8 +1113,7 @@ class SchedulerBatchResultProcessor:
         if result.output_ids is not None:
             return result.output_ids
         still_in_batch_rows = self._rows_still_in_batch(batch)
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        wait_forward(self.scheduler_stage_metrics, result.copy_done)
         next_token_ids = result.next_token_ids
         # CUDA workers return a tensor, MLX a host list[int].
         if torch.is_tensor(next_token_ids):
@@ -1222,8 +1224,7 @@ class SchedulerBatchResultProcessor:
         """
         if result.output_emitted or not self._can_emit_before_retire(result, batch):
             return
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        wait_forward(self.scheduler_stage_metrics, result.copy_done)
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         logits_output = result.logits_output
@@ -1318,8 +1319,7 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        wait_forward(self.scheduler_stage_metrics, result.copy_done)
 
         self.output_streamer._stream_output_generation(
             batch.reqs, batch.return_logprob, is_idle_batch=True
@@ -1330,8 +1330,7 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        wait_forward(self.scheduler_stage_metrics, result.copy_done)
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output

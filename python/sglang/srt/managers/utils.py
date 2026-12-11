@@ -21,6 +21,10 @@ from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SchedulerStageMetricsRecorder,
+    wait_forward,
+)
 from sglang.srt.runtime_context import (
     get_memory,
     get_serving,
@@ -502,7 +506,11 @@ def pp_output_rows_to_host(tensor_dict: dict) -> bool:
     return copied
 
 
-def pp_output_rows_to_lists(tensor_dict: dict, rows_ready: torch.Event) -> None:
+def pp_output_rows_to_lists(
+    tensor_dict: dict,
+    rows_ready: torch.Event,
+    scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder],
+) -> None:
     """Before the output message is pickled: wait for the host copies and turn the rows
     into Python lists. Pickle stores a view's whole storage, and the rows share one."""
     if not any(
@@ -510,7 +518,7 @@ def pp_output_rows_to_lists(tensor_dict: dict, rows_ready: torch.Event) -> None:
         for rows in tensor_dict.values()
     ):
         return
-    rows_ready.synchronize()
+    wait_forward(scheduler_stage_metrics, rows_ready)
     for key, rows in tensor_dict.items():
         if isinstance(rows, list) and any(torch.is_tensor(row) for row in rows):
             tensor_dict[key] = [

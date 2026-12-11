@@ -214,6 +214,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
         disagg_prefill_early_send_on=False,
         send_kv=steps.send_kv,
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
+        scheduler_stage_metrics=None,
         maybe_send_health_check_signal=Mock(),
         disaggregation_mode=DisaggregationMode.PREFILL,
         transfer_backend=TransferBackend.MOONCAKE,

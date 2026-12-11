@@ -31,6 +31,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
     FORWARD_OVERLAP_NONE,
     SCHEDULER_STAGE_CATEGORIES,
+    SCHEDULER_STATES,
 )
 from sglang.srt.observability.utils import exponential_buckets, generate_buckets
 from sglang.srt.runtime_context import (
@@ -1145,14 +1146,29 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             name="sglang:scheduler_stage_seconds_total",
             documentation=(
                 "Total scheduler-loop wall time exclusively attributed to each stage."
+                " wait_forward and wait_before_launch are the wait states of"
+                " sglang:scheduler_wall_seconds_total."
                 f" forward_overlap ({', '.join(FORWARD_OVERLAP_CATEGORIES)}):"
                 " full=both endpoints active, partial=one, none=no observed overlap"
                 " (including unavailable timing). Not exact overlapped/exposed seconds."
             ),
             labelnames=list(labels.keys()) + ["category", "forward_overlap"],
         )
+        self.scheduler_wall_seconds_total = Counter(
+            name="sglang:scheduler_wall_seconds_total",
+            documentation=(
+                "Total scheduler-loop wall time while the scheduler has work"
+                " (idle time is sglang:scheduler_idle_seconds_total), by state:"
+                " wait_before_launch=an overlap loop blocked on the previous forward"
+                " before it launches the next one, wait_forward=every other wait on"
+                " a forward's results, host=the rest, the loop's own work."
+            ),
+            labelnames=list(labels.keys()) + ["state"],
+        )
         self.scheduler_idle_seconds_total.labels(**labels)
         self.scheduler_process_cpu_seconds_total.labels(**labels)
+        for state in SCHEDULER_STATES:
+            self.scheduler_wall_seconds_total.labels(**labels, state=state)
         for category in SCHEDULER_STAGE_CATEGORIES:
             self.scheduler_stage_seconds_total.labels(
                 **labels, category=category, forward_overlap=FORWARD_OVERLAP_NONE
@@ -1701,6 +1717,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def increment_scheduler_process_cpu_seconds(self, t: float) -> None:
         self.scheduler_process_cpu_seconds_total.labels(**self.labels).inc(t)
+
+    def increment_scheduler_wall_seconds(self, state: str, seconds: float) -> None:
+        self.scheduler_wall_seconds_total.labels(**self.labels, state=state).inc(
+            seconds
+        )
 
     def increment_scheduler_stage_seconds(
         self, stage: str, seconds: float, forward_overlap: str = FORWARD_OVERLAP_NONE

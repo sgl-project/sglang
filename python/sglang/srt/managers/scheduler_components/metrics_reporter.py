@@ -34,6 +34,9 @@ from sglang.srt.observability.metrics_collector import (
     compute_routing_key_stats,
 )
 from sglang.srt.observability.scheduler_stage_metrics import (
+    SCHEDULER_STATE_HOST,
+    SCHEDULER_STATES,
+    SCHEDULER_WAIT_STAGES,
     SchedulerStageMetricsRecorder,
 )
 from sglang.srt.runtime_context import (
@@ -1428,12 +1431,24 @@ class SchedulerMetricsReporter:
         self.metrics_collector.increment_scheduler_process_cpu_seconds(
             elapsed_process_cpu_ns / 1e9
         )
+        # The stages add up to loop wall time, idle periods included, so host
+        # time is what the waits and the idle time leave of it.
+        state_wall_ns = dict.fromkeys(SCHEDULER_STATES, 0)
+        state_wall_ns[SCHEDULER_STATE_HOST] = -accounting.accumulate_idle_ns
         for (stage, overlap), elapsed_wall_ns in self.scheduler_stage_metrics.drain(
             now_wall_ns
         ).items():
             self.metrics_collector.increment_scheduler_stage_seconds(
                 stage=stage, seconds=elapsed_wall_ns / 1e9, forward_overlap=overlap
             )
+            state = stage if stage in SCHEDULER_WAIT_STAGES else SCHEDULER_STATE_HOST
+            state_wall_ns[state] += elapsed_wall_ns
+        for state, wall_ns in state_wall_ns.items():
+            # A clock reset drops stage spans that the idle total still covers.
+            if wall_ns > 0:
+                self.metrics_collector.increment_scheduler_wall_seconds(
+                    state=state, seconds=wall_ns / 1e9
+                )
         accounting.reset(now_wall_ns, now_process_cpu_ns, is_idle)
 
     def _reset_device_timer_window(self):
