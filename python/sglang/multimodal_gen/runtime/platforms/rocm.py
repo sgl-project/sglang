@@ -257,17 +257,11 @@ class RocmPlatform(Platform):
                 )
 
         try:
-            from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
-                has_vae_fast_path_gate,
-            )
             from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
                 maybe_optimize_flux2_vae,
             )
 
             vae = maybe_optimize_flux2_vae(vae)
-            if has_vae_fast_path_gate(vae):
-                # without it MIOpen returns NCHW, so every fused GroupNorm+SiLU declines
-                os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "1")
         except Exception:
             logger.warning(
                 "Failed to apply the FLUX.2 VAE fast path; using the unmodified VAE.",
