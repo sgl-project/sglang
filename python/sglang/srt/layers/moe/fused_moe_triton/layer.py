@@ -1033,10 +1033,18 @@ class FusedMoE(torch.nn.Module):
             shard_size = expert_data.shape[shard_dim]
 
         if not load_full:
+            if is_bias and not _is_cpu and self.moe_tp_rank != 0:
+                # w2 is row-parallel: the bias is added once after the all-reduce, so only
+                # TP rank 0 keeps it; enforced here rather than trusting each caller.
+                loaded_weight = torch.zeros_like(loaded_weight)
             if self.use_padded_loading:
-                if _is_cpu and is_bias:
-                    shard_dim = 1
+                if is_bias:
+                    # w2 bias is [experts, hidden]: narrow its last dim, not the weight's shard_dim.
+                    shard_dim = expert_data.dim() - 1
                 weight_start = shard_size * self.moe_tp_rank
+                # The w2 bias is not TP-sharded on GPU, so every rank reads it from offset 0.
+                if is_bias and not _is_cpu:
+                    weight_start = 0
                 # Pre-sharded CPU weights are rank-local; do not apply the TP offset again.
                 if _is_cpu and self.use_presharded_weights:
                     weight_start = 0
@@ -1751,6 +1759,19 @@ class FusedMoE(torch.nn.Module):
             if not is_transposed
             else SHARD_ID_TO_SHARDED_DIM_TRANSPOSE[shard_id]
         )
+
+        # Fused checkpoints (gpt-oss HF format) hold every global expert in one tensor;
+        # under EP keep only the experts stored on this rank.
+        if (
+            self.moe_ep_size > 1
+            and loaded_weight.shape[0] == self._num_global_routed
+            and expert_data.shape[0] == self._num_local_routed
+        ):
+            loaded_weight = loaded_weight.narrow(
+                0,
+                self._expert_storage_rank * self._num_local_routed,
+                self._num_local_routed,
+            )
 
         # Case model weights
         if "weight" in weight_name:
