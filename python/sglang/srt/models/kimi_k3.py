@@ -4895,11 +4895,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
             )
 
         if self.use_data_parallel:
-            from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+            from sglang.srt.multimodal.mm_utils import (
+                run_dp_sharded_vision_model_on_items,
+            )
 
-            image_embeds = run_dp_sharded_mrope_vision_model(
+            image_embeds = run_dp_sharded_vision_model_on_items(
+                items,
                 self.vision_tower,
-                None,
                 grid_thw_list,
                 rope_type="rope_2d",
                 # K3's tower pools the temporal dimension away: a t>1 grid

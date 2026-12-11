@@ -39,6 +39,10 @@ import torch
 from PIL import Image
 
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    CudaIpcTensorTransportProxy,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import flatten_nested_list
 
@@ -422,6 +426,7 @@ def process_images(images, image_processor, model_cfg):
 def get_dp_encoder_lb_assignment(
     sizes: list[int],
     num_gpus: int = 2,
+    pinned_ranks: Optional[Sequence[Optional[int]]] = None,
 ) -> tuple[list[int], list[int], list[int]]:
     """
     Generate load balancing assignment and metadata
@@ -432,6 +437,7 @@ def get_dp_encoder_lb_assignment(
     Args:
         sizes: The size of each image
         num_gpus: Number of GPUs to balance across
+        pinned_ranks: Per image, the GPU that must encode it, or None to balance it
 
     Returns:
         shuffle_indices:
@@ -459,11 +465,20 @@ def get_dp_encoder_lb_assignment(
     gpu_assignments = [list[int]() for _ in range(num_gpus)]
     gpu_loads = [0] * num_gpus  # This tracks total SIZE, not sample count
 
+    unpinned_indices = []
+    for idx in range(n_samples):
+        rank = None if pinned_ranks is None else pinned_ranks[idx]
+        if rank is None:
+            unpinned_indices.append(idx)
+        else:
+            gpu_assignments[rank].append(idx)
+            gpu_loads[rank] += sizes[idx]
+
     # Sort indices by size (largest first for better load balancing)
     # sizes = [1000, 100, 200, 50]
     # large_to_small_indices = [0, 2, 1, 3]
     large_to_small_indices = sorted(
-        range(n_samples), key=lambda i: sizes[i], reverse=True
+        unpinned_indices, key=lambda i: sizes[i], reverse=True
     )
 
     for idx in large_to_small_indices:
@@ -564,6 +579,7 @@ def run_dp_sharded_mrope_vision_model(
     pixel_values_device: Optional[torch.device] = None,
     pixel_values_dtype: Optional[torch.dtype] = None,
     pass_grid_thw_list: bool = False,
+    pinned_ranks: Optional[Sequence[Optional[int]]] = None,
 ):
     """Run a vision model with data parallelism (DP) sharding.
     The function will shard the input image tensor on the
@@ -585,6 +601,8 @@ def run_dp_sharded_mrope_vision_model(
                    the spatial merge area instead of t * h * w divided by it.
         pass_grid_thw_list: Forward the existing host grid list to the vision
             model so graph-aware towers do not materialize it from a CUDA tensor.
+        pinned_ranks: Per image, the attention-TP rank that must encode it, or
+            None to let load balancing place it.
     Returns:
         torch.Tensor: Output image embeddings
 
@@ -658,7 +676,7 @@ def run_dp_sharded_mrope_vision_model(
     # gpu_sample_counts = [1, 3]
     # grouped_pixel_values_len = [1000, 350]
     image_to_tp_rank, gpu_sample_counts, _ = get_dp_encoder_lb_assignment(
-        patches_per_image, tp_size
+        patches_per_image, tp_size, pinned_ranks
     )
 
     # cu_gpu_sample_counts = [0, 1, 4]
@@ -770,7 +788,9 @@ def run_dp_sharded_mrope_vision_model(
     # Single-image fast path. Bit-identical to the all-gather below, which for
     # one image just pads the owner's rows and slices them back out.
     if len(grid_thw_list) == 1:
-        owner_local = image_to_tp_rank[0]
+        owner_local = next(
+            rank for rank, count in enumerate(gpu_sample_counts) if count
+        )
         n_tok = output_tokens_per_image[0]
         if tp_rank_local == owner_local:
             out_embeddings = image_embeds_local.contiguous()
@@ -824,6 +844,62 @@ def run_dp_sharded_mrope_vision_model(
             current_idx += count
     out_embeddings = torch.cat(original_order_embeddings, dim=0)
     return out_embeddings
+
+
+# Attention-TP rank that encoded a deferred item; it encodes the item again if needed.
+DP_ENCODER_RANK_KEY = "_sglang_dp_encoder_rank"
+
+
+def run_dp_sharded_vision_model_on_items(
+    items: Sequence,
+    vision_model: torch.nn.Module,
+    grid_thw_list: list,
+    **kwargs,
+):
+    """``run_dp_sharded_mrope_vision_model`` over ``items``, loaded lazily per rank.
+
+    An item whose GPU feature is reconstructed only on the rank that encodes it
+    stays with that rank: later encodes of it (the next prefill chunk, a re-prefill)
+    go there too, so every other rank releases its transport lease right away
+    instead of when the request finishes.
+    """
+    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
+    embeddings = run_dp_sharded_mrope_vision_model(
+        vision_model, None, grid_thw_list, pinned_ranks=pinned_ranks, **kwargs
+    )
+    _keep_deferred_items_on_their_encoder_rank(items, grid_thw_list, pinned_ranks)
+    return embeddings
+
+
+def _keep_deferred_items_on_their_encoder_rank(
+    items: Sequence, grid_thw_list: list, pinned_ranks: Sequence[Optional[int]]
+) -> None:
+    parallel = get_parallel()
+    if parallel.attn_tp_size == 1:
+        return
+    shuffled, counts, _ = get_dp_encoder_lb_assignment(
+        [math.prod(grid) for grid in grid_thw_list],
+        parallel.attn_tp_size,
+        pinned_ranks,
+    )
+    item_ranks = [0] * len(items)
+    start = 0
+    for rank, count in enumerate(counts):
+        for index in shuffled[start : start + count]:
+            item_ranks[index] = rank
+        start += count
+    for item, rank in zip(items, item_ranks):
+        # The marker is set by the processor, so every rank pins the same items.
+        if not item.model_specific_data.get(
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
+        ):
+            continue
+        item.model_specific_data[DP_ENCODER_RANK_KEY] = rank
+        if rank != parallel.attn_tp_rank and isinstance(
+            item.feature, CudaIpcTensorTransportProxy
+        ):
+            item.release_transport_proxies()
+            item.feature = None
 
 
 def run_dp_presharded_mrope_vision_model(
