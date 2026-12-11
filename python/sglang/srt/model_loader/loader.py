@@ -79,7 +79,11 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.load_config import (
+    _DEFAULT_LOAD_GROUP,
+    LoadConfig,
+    LoadFormat,
+)
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
     ConnectorType,
@@ -124,6 +128,7 @@ from sglang.srt.model_loader.weight_utils import (
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_safetensors_files_by_weight_map,
     filter_safetensors_files_by_weight_name,
     get_gguf_extra_tensor_names,
     get_quant_config,
@@ -4338,6 +4343,40 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files
 
+    def _select_safetensors_files(
+        self, source: Source, root: str, files: List[str]
+    ) -> List[str]:
+        from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
+
+        if (
+            source.is_unused_weight is None
+            or source.prefix
+            or self.load_config.draft_model_idx is not None
+        ):
+            return files
+        if not is_runai_obj_uri(root):
+            return filter_safetensors_files_by_weight_name(
+                hf_weights_files=files,
+                is_unused_weight=source.is_unused_weight,
+            )
+        if source.safetensors_index_file is None:
+            return files
+        try:
+            with open(
+                os.path.join(
+                    ObjectStorageModel.get_path(root), source.safetensors_index_file
+                )
+            ) as index:
+                weight_map = json.load(index)["weight_map"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return files
+        return filter_safetensors_files_by_weight_map(
+            files=files,
+            model_root=root,
+            weight_map=weight_map,
+            is_unused_weight=source.is_unused_weight,
+        )
+
     def _get_weights_iterator(
         self, source: Source
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
@@ -4361,11 +4400,34 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 source.model_config.hf_config,
             )
 
+        selected_files = self._select_safetensors_files(
+            source=source, root=hf_folder, files=hf_weights_files
+        )
+        load_group = self.load_config.load_group
+        if (
+            self._is_distributed
+            and torch.distributed.is_initialized()
+            and load_group is not None
+            and (
+                load_group is _DEFAULT_LOAD_GROUP
+                or load_group.world_size == torch.distributed.get_world_size()
+            )
+        ):
+            # RunAI streams across WORLD only. Stage-local and noncollective
+            # loading must not wait for ranks that are not loading this model.
+            selections = get_parallel().world_group.all_gather_object(
+                (hf_weights_files, selected_files)
+            )
+            if all(files == hf_weights_files for files, _ in selections):
+                needed = {path for _, selected in selections for path in selected}
+                selected_files = [path for path in hf_weights_files if path in needed]
+            else:
+                selected_files = hf_weights_files
         weights_iterator = runai_safetensors_weights_iterator(
-            hf_weights_files,
+            selected_files,
             self._is_distributed,
             self.target_device_str,
-            load_group=self.load_config.load_group,
+            load_group=load_group,
         )
 
         if self.load_config.draft_model_idx is not None:
