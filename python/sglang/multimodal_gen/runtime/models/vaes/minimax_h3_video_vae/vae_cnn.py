@@ -4,8 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.platforms import current_platform
-
 from .conv import BaseConv3d
 from .norm import TemporalIsolatedGroupNorm, get_group_norm_3d, get_spatial_norm_3d
 
@@ -26,10 +24,10 @@ def norm_silu_conv(x, norm, conv, cond=None):
         cond is None
         and isinstance(norm, TemporalIsolatedGroupNorm)
         and x.is_cuda
+        and torch.version.hip is None
         # TODO(#50713): Enable MUSA once fused SiLU + padding matches PyTorch
         # elementwise for FP16, BF16, and FP32.
-        and not current_platform.is_musa()
-        and torch.version.hip is None
+        and (not hasattr(torch.version, "musa") or torch.version.musa is None)
         and not torch.is_grad_enabled()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and min(x.shape[-2:]) > 1
