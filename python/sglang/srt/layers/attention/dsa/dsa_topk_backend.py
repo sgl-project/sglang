@@ -54,6 +54,8 @@ class DSATopKBackend(Enum):
         return self == DSATopKBackend.FLASHINFER
 
     def should_use_topk_v2(self) -> bool:
+        if not self.is_sgl_kernel():
+            return False
         return select_dsa_topk_v2(self.value, envs.SGLANG_OPT_USE_TOPK_V2.get())
 
     def topk_func(

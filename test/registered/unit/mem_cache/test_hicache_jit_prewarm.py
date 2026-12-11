@@ -74,6 +74,20 @@ class TestHicacheJitPrewarmProvider(unittest.TestCase):
 
 
 class TestDsaTopkJitPrewarmProvider(unittest.TestCase):
+    def test_runtime_skips_topk_v2_env_for_non_sgl_backends(self):
+        for backend in (
+            dsa_topk_backend.DSATopKBackend.TORCH,
+            dsa_topk_backend.DSATopKBackend.FLASHINFER,
+        ):
+            with (
+                self.subTest(backend=backend),
+                mock.patch.object(
+                    dsa_topk_backend.envs.SGLANG_OPT_USE_TOPK_V2, "get"
+                ) as get_topk_v2,
+            ):
+                self.assertFalse(backend.should_use_topk_v2())
+                get_topk_v2.assert_not_called()
+
     def test_provider_matches_runtime_topk_v2_selection(self):
         for target in dsa_topk_backend.DSATopKBackend:
             for draft in (None, *dsa_topk_backend.DSATopKBackend):

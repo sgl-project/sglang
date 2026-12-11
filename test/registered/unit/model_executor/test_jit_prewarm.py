@@ -1,6 +1,7 @@
 import os
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -32,6 +33,8 @@ class TestJitPrewarm(unittest.TestCase):
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.version, "hip", None),
             mock.patch.object(torch.cuda, "set_device"),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "get_device_properties"),
         ]
         for p in patches:
             p.start()
@@ -216,6 +219,43 @@ class TestJitPrewarm(unittest.TestCase):
                 second.join(timeout=5)
         build.assert_called_once_with(1)
         self.assertIs(results[0], results[1])
+
+    def test_cache_once_builds_distinct_keys_concurrently(self):
+        first_started = threading.Event()
+        second_started = threading.Event()
+        duplicate_started = threading.Event()
+        release = threading.Event()
+
+        def build_module(key):
+            if key == 1:
+                first_started.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release the first build")
+            else:
+                second_started.set()
+            return object()
+
+        build = mock.Mock(side_effect=build_module)
+        cached = cache_once(build)
+
+        def duplicate():
+            duplicate_started.set()
+            return cached(1)
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            first = executor.submit(cached, 1)
+            try:
+                self.assertTrue(first_started.wait(5))
+                same_key = executor.submit(duplicate)
+                self.assertTrue(duplicate_started.wait(5))
+                other_key = executor.submit(cached, 2)
+                self.assertTrue(second_started.wait(5))
+                self.assertFalse(same_key.done())
+            finally:
+                release.set()
+            self.assertIs(first.result(), same_key.result())
+            self.assertIsNot(first.result(), other_key.result())
+        self.assertEqual(build.call_args_list, [mock.call(1), mock.call(2)])
 
     def test_cold_cache_once_can_be_traced(self):
         @cache_once
