@@ -1,0 +1,175 @@
+"""The canary's storage on static KV pools: one side buffer of label rows per
+band, beside the pool."""
+
+from __future__ import annotations
+
+import logging
+
+import torch
+
+from sglang.srt.kv_canary.config import CanaryConfig
+from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
+    alloc_canary_buf,
+    make_kv_row_sources,
+    resolve_real_kv_read_bytes,
+)
+from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
+from sglang.srt.kv_canary.storage.api import CanaryBand, CanaryCarriage, PoolKind
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.memory.views import MHAKVView
+from sglang.srt.mem_cache.memory_pool import (
+    KVCache,
+    MHATokenToKVPool,
+    MHATokenToKVPoolFP4,
+)
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+logger = logging.getLogger(__name__)
+
+# The pool classes whose labels have conformance coverage; the gate refuses
+# the rest by name.
+_SERVED_POOLS: set[type] = {
+    MHATokenToKVPool,
+    MHATokenToKVPoolFP4,
+    SWAKVPool,
+    DeepSeekV4TokenToKVPool,
+}
+
+
+def serve_pool_class(pool_class: type) -> None:
+    """Let the static storage serve ``pool_class`` (tests serve fake pools)."""
+    _SERVED_POOLS.add(pool_class)
+
+
+class StaticCanaryStorage:
+    """A static pool's bands: one per token sub-pool its layer router lists,
+    each with a label buffer of its own. A window sub-pool's band translates
+    token ids through the pool's full-to-window table."""
+
+    def __init__(
+        self, *, bands: tuple[CanaryBand, ...], carriage: CanaryCarriage
+    ) -> None:
+        self._bands = bands
+        self._carriage = carriage
+
+    def bands(self) -> tuple[CanaryBand, ...]:
+        return self._bands
+
+    def carriage(self) -> CanaryCarriage:
+        return self._carriage
+
+    @staticmethod
+    def serves(pool: KVCache) -> bool:
+        return type(pool) in _SERVED_POOLS
+
+    @classmethod
+    def attach(
+        cls,
+        *,
+        pool: KVCache,
+        config: CanaryConfig,
+        device: torch.device,
+        kv_token_id_vs_position_offset: int,
+    ) -> StaticCanaryStorage:
+        """Allocate ``pool``'s label buffers and carry them through its
+        retraction backup. ``kv_token_id_vs_position_offset`` goes into every
+        band (0 for a target pool; 1 for a draft pool, whose input-ids rotation
+        shifts the slot-to-token mapping by one)."""
+        if not cls.serves(pool):
+            raise NotImplementedError(
+                f"kv-canary: no label storage for pool class {type(pool).__name__}; "
+                f"served: {sorted(c.__name__ for c in _SERVED_POOLS)}"
+            )
+        if isinstance(pool, DeepSeekV4TokenToKVPool):
+            storage = cls(
+                bands=(
+                    _dsv4_window_band(
+                        pool,
+                        device=device,
+                        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+                    ),
+                ),
+                carriage=CanaryCarriage(pd=False, retraction=False),
+            )
+        else:
+            read_bytes = resolve_real_kv_read_bytes(config)
+            router = pool.layer_router
+            storage = cls(
+                bands=tuple(
+                    _mha_band(
+                        pool,
+                        sub_pool=sub_pool.name,
+                        view=router.view(sub_pool.name),
+                        device=device,
+                        read_bytes=read_bytes,
+                        fold_v=config.fold_v_into_fingerprint,
+                        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+                    )
+                    for sub_pool in router.sub_pools()
+                ),
+                carriage=CanaryCarriage(pd=True, retraction=True),
+            )
+        logger.info(
+            "kv-canary static storage: pool=%s read_bytes=%d bands=%s "
+            "kv_token_id_vs_position_offset=%d carriage=%s",
+            type(pool).__name__,
+            resolve_real_kv_read_bytes(config),
+            [band.kind.name for band in storage.bands()],
+            kv_token_id_vs_position_offset,
+            storage.carriage(),
+        )
+        return storage
+
+
+def _mha_band(
+    pool: KVCache,
+    *,
+    sub_pool: str,
+    view: object,
+    device: torch.device,
+    read_bytes: int,
+    fold_v: bool,
+    kv_token_id_vs_position_offset: int,
+) -> CanaryBand:
+    if not isinstance(view, MHAKVView):
+        raise NotImplementedError(
+            f"kv-canary: sub-pool {sub_pool!r} of {type(pool).__name__} keeps its "
+            f"rows in a {type(view).__name__}; labels cover MHA K/V rows only"
+        )
+    window = sub_pool == IdSpaceKind.SLIDING_WINDOW
+    band = CanaryBand(
+        kind=PoolKind.SWA if window else PoolKind.FULL,
+        labels=alloc_canary_buf(
+            num_slots=int(view.k_buffer[0].shape[0]), device=device
+        ),
+        real_kv_sources=make_kv_row_sources(
+            k_buffer=view.k_buffer[0],
+            v_buffer=view.v_buffer[0],
+            read_bytes=read_bytes,
+            fold_v=fold_v,
+        ),
+        swa_index_lut=pool.full_to_swa_index_mapping if window else None,
+        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+    )
+    # Per sub-pool: a window's copy is indexed and masked in window slots.
+    patch_cpu_copy_methods(view, band=band)
+    return band
+
+
+def _dsv4_window_band(
+    pool: DeepSeekV4TokenToKVPool,
+    *,
+    device: torch.device,
+    kv_token_id_vs_position_offset: int,
+) -> CanaryBand:
+    """Only the window sub-pool is labelled, and without a fingerprint: its
+    584-byte rows are not a multiple of the fold's 16-byte loads. The c4,
+    c128, indexer and compress-state sub-pools are not covered."""
+    return CanaryBand(
+        kind=PoolKind.SWA,
+        labels=alloc_canary_buf(num_slots=int(pool.swa_kv_pool.size), device=device),
+        real_kv_sources=(),
+        swa_index_lut=pool.full_to_swa_index_mapping,
+        kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+    )

@@ -14,8 +14,8 @@ from typing import Tuple
 
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.config import CanaryConfig
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.kv.decl import Region
 from sglang.srt.mem_cache.static_kv_storage import LabelStateEntry
 
@@ -41,7 +41,7 @@ def label_wire_key(config: CanaryConfig) -> str:
 
 
 def label_state_entries(
-    groups: Tuple[CanaryBufferGroup, ...], *, page_size: int, wire_key: str
+    groups: Tuple[CanaryBand, ...], *, page_size: int, wire_key: str
 ) -> Tuple[LabelStateEntry, ...]:
     """Each band's label rows, a page of ``page_size`` rows per item."""
     return tuple(
@@ -54,7 +54,7 @@ def label_state_entries(
     )
 
 
-def _label_region(group: CanaryBufferGroup, *, page_size: int) -> Region:
+def _label_region(group: CanaryBand, *, page_size: int) -> Region:
     labels = group.labels
     return Region(
         ptrs=(labels.data_ptr(),),

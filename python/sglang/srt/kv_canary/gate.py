@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.kv_canary.pool_patcher.api import has_pool_attacher
+from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -151,7 +151,7 @@ def _pd_refusals(config: CanaryGateConfig) -> list[str]:
 def _pool_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
     if config.enable_unified_memory:
         return []
-    if not has_pool_attacher(pool):
+    if not StaticCanaryStorage.serves(pool):
         return [f"the {type(pool).__name__} KV pool"]
     if isinstance(pool, DeepSeekV4TokenToKVPool):
         # Its labels cover one of its sub-pools, and no transfer carries them.

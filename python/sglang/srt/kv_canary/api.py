@@ -11,9 +11,9 @@ from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.gate import CanaryGateConfig, refuse_unsupported_at_install
 from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
-from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -79,18 +79,19 @@ def install_canary(
     # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;
     # target pools have no such shift. Threaded into the plan-side expected-token gather kernel.
     kv_token_id_vs_position_offset = 1 if model_runner.is_draft_worker else 0
-    buffer_groups = attach_canary_buffers(
+    storage = StaticCanaryStorage.attach(
         pool=model_runner.token_to_kv_pool,
         config=config,
         device=device,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
+    bands = storage.bands()
     allocator = model_runner.token_to_kv_pool_allocator
     # A draft's labels never travel: the gate refuses speculative decoding under PD.
-    if not model_runner.is_draft_worker:
+    if storage.carriage().pd and not model_runner.is_draft_worker:
         kv_storage_of(model_runner.req_to_token_pool, allocator).bind_label_entries(
             label_state_entries(
-                buffer_groups,
+                bands,
                 page_size=model_runner.page_size,
                 wire_key=label_wire_key(config),
             )
@@ -106,7 +107,7 @@ def install_canary(
     manager = CanaryManager(
         config=config,
         perturb_config=perturb_config,
-        buffer_groups=buffer_groups,
+        bands=bands,
         device=device,
         req_to_token_pool=model_runner.req_to_token_pool,
         launch_capacities=launch_capacities,
@@ -123,14 +124,14 @@ def install_canary(
     # Disaggregation mode is included so PD logs are unambiguous about which side this is.
     logger.info(
         "install_canary: disaggregation_mode=%s config=%s perturb_config=%s "
-        "launch_capacities=%s n_buffer_groups=%d buffer_group_kinds=%s "
+        "launch_capacities=%s n_bands=%d band_kinds=%s "
         "swa_window_size=%d speculative_num_steps=%d",
         get_disagg().disaggregation_mode,
         config,
         perturb_config,
         launch_capacities,
-        len(buffer_groups),
-        [g.kind.name for g in buffer_groups],
+        len(bands),
+        [band.kind.name for band in bands],
         swa_window_size,
         speculative_num_steps,
     )

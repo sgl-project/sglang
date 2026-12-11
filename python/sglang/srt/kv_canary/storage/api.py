@@ -1,0 +1,58 @@
+"""What the canary core knows of where its labels live.
+
+A band is one chain of labels over one sub-pool's slots. A storage backend
+hands out its bands and says which copy paths carry their labels; the core
+reads and writes labels only through the bands it is given.
+"""
+
+from __future__ import annotations
+
+from enum import IntEnum
+from typing import Optional, Protocol
+
+import msgspec
+import torch
+
+from sglang.kernels.ops.kv_canary.verify import RealKvSource
+
+
+class PoolKind(IntEnum):
+    """The attention regime a band covers: ``FULL`` a request's whole sequence,
+    ``SWA`` its sliding window ``[max(0, K_req - window), K_req)``."""
+
+    FULL = 0
+    SWA = 1
+
+
+class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
+    """One chain of labels over one sub-pool's slots.
+
+    ``labels``: one label row per slot, ``[slots, CANARY_SLOT_BYTES]`` uint8.
+    ``real_kv_sources``: the KV bytes each label's fingerprint covers; empty
+    for none. ``swa_index_lut``: the full-to-window slot table,
+    ``[full_slots + 1]`` int64, for a window band; None when token ids index
+    the labels directly. ``kv_token_id_vs_position_offset``: 0 for the
+    target's chain; 1 for an EAGLE draft runner's, whose slot ``p`` holds the
+    token at ``p + 1``.
+    """
+
+    kind: PoolKind
+    labels: torch.Tensor
+    real_kv_sources: tuple[RealKvSource, ...]
+    swa_index_lut: Optional[torch.Tensor]
+    kv_token_id_vs_position_offset: int
+
+
+class CanaryCarriage(msgspec.Struct, frozen=True, kw_only=True):
+    """Which copy paths carry the labels with the KV they label."""
+
+    # PD sends each band's labels as a state component of their own.
+    pd: bool
+    # The ``cpu_tensor`` retraction backup saves and restores them.
+    retraction: bool
+
+
+class CanaryStorage(Protocol):
+    def bands(self) -> tuple[CanaryBand, ...]: ...
+
+    def carriage(self) -> CanaryCarriage: ...

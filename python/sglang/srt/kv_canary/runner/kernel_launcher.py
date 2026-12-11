@@ -13,11 +13,11 @@ from sglang.kernels.ops.kv_canary.verify import (
     VerifyPlan,
 )
 from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint, is_sweep_tag
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.plan_input import PlanInput
 from sglang.srt.kv_canary.state import ViolationLog
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -34,7 +34,7 @@ def invoke_plan(
     plan_input: PlanInput,
     verify_plan: VerifyPlan,
     write_plan: WritePlan,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     req_to_token: torch.Tensor,
     swa_window_size: int,
     req_to_verify_expected_tokens: Optional[torch.Tensor],
@@ -59,7 +59,7 @@ def invoke_plan(
 def launch_endpoints_per_forward(
     *,
     endpoints: tuple[CanaryEndpoint, ...],
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     tag_filter: Callable[[CanaryLaunchTag], bool],
     verify_plan: VerifyPlan,
     write_plan: WritePlan,
@@ -113,7 +113,7 @@ def launch_endpoints_per_forward(
 def launch_endpoints_sweep(
     *,
     endpoints: tuple[CanaryEndpoint, ...],
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     verify_plan: VerifyPlan,
     violation_log: ViolationLog,
     real_kv_hash_mode: RealKvHashMode,
@@ -134,9 +134,7 @@ def launch_endpoints_sweep(
         )
 
 
-def _endpoint_belongs_to_group(
-    endpoint: CanaryEndpoint, group: CanaryBufferGroup
-) -> bool:
+def _endpoint_belongs_to_group(endpoint: CanaryEndpoint, group: CanaryBand) -> bool:
     suffix = endpoint.kernel_kind.name.rsplit("_", 1)[1]
     return suffix == group.kind.name
 

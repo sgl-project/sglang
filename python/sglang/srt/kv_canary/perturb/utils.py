@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.perturb.config import PerturbConfig, TargetGroupKind
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 logger = logging.getLogger(__name__)
 
@@ -88,14 +88,14 @@ def should_run_perturbation(
 
 def pick_target_group(
     *,
-    buffer_groups: tuple[CanaryBufferGroup, ...],
+    bands: tuple[CanaryBand, ...],
     target_kind: TargetGroupKind,
-) -> Optional[CanaryBufferGroup]:
-    """Filter buffer_groups by target_kind restricted to groups with non-empty real_kv_sources.
+) -> Optional[CanaryBand]:
+    """Filter bands by target_kind restricted to groups with non-empty real_kv_sources.
 
     Returns None if no group matches.
     """
-    eligible = [group for group in buffer_groups if group.real_kv_sources]
+    eligible = [group for group in bands if group.real_kv_sources]
     if not eligible:
         return None
     if target_kind == TargetGroupKind.FULL:
@@ -114,7 +114,7 @@ def pick_target_group(
 def flip_random_source_byte_and_log(
     *,
     perturb_name: str,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     slot_idx: int,
 ) -> None:
     """Pick a random K-half real_kv source on group, flip byte 0 of slot_idx's tile
@@ -159,7 +159,7 @@ def flip_random_source_byte_and_log(
 
 def flip_first_byte_in_source(
     *,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     source: RealKvSource,
     slot_idx: int,
     slot_is_physical: bool = False,

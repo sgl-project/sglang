@@ -18,10 +18,11 @@ from sglang.kernels.ops.kv_canary.verify import (
 )
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.utils import check_state_wire
-from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
-from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
+from sglang.srt.kv_canary.storage.api import CanaryCarriage, PoolKind
+from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -38,6 +39,10 @@ register_cuda_ci(est_time=16, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=45, suite="extra-a-test-1-gpu-small-amd")
 
 
+def attach_bands(**kwargs):
+    return StaticCanaryStorage.attach(**kwargs).bands()
+
+
 class PoolPatcherHelper:
     def setUp(self):
         self.device = DEFAULT_DEVICE
@@ -52,7 +57,7 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
         for fold_v in (False, True):
             with self.subTest(fold_v=fold_v):
                 pool = make_mha_pool(self.device, num_slots=16, dim=8, layer_num=2)
-                (group,) = attach_canary_buffers(
+                (group,) = attach_bands(
                     pool=pool,
                     config=dataclasses.replace(config, fold_v_into_fingerprint=fold_v),
                     device=self.device,
@@ -66,10 +71,10 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
                     [buffer.data_ptr() for buffer in rows],
                 )
 
-    def test_canary_buffer_group_allocate_full_and_swa(self):
-        """Verify SWA pools allocate full and SWA canary buffers."""
+    def test_a_window_pool_gets_a_full_band_and_a_window_band(self):
+        """Verify SWA pools allocate full and SWA label buffers."""
         pool = make_swa_pool(self.device, full_slots=16, swa_slots=8)
-        groups_tuple = attach_canary_buffers(
+        groups_tuple = attach_bands(
             pool=pool,
             config=self.config,
             device=self.device,
@@ -81,6 +86,64 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
         self.assertEqual(groups[PoolKind.SWA].labels.shape[0], 8)
         self.assertIsNotNone(groups[PoolKind.SWA].swa_index_lut)
         self.assertIsNone(groups[PoolKind.FULL].swa_index_lut)
+
+
+class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
+    def test_bands_follow_the_layer_router(self):
+        """One band per token sub-pool the layer router lists, in its order:
+        label rows per slot of that sub-pool, a fingerprint over its first
+        layer's K rows, the window band translating through the pool's table.
+        PD and the retraction backup carry every band."""
+        config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
+        mha = MHATokenToKVPool(
+            size=32,
+            page_size=1,
+            head_num=2,
+            head_dim=64,
+            dtype=torch.bfloat16,
+            layer_num=2,
+            device=self.device,
+            enable_memory_saver=False,
+        )
+        swa = SWAKVPool(
+            size=32,
+            size_swa=16,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            swa_attention_layer_ids=[0],
+            full_attention_layer_ids=[1],
+            device=self.device,
+        )
+        swa.register_mapping(torch.zeros(33, dtype=torch.int64, device=self.device))
+        for pool in (mha, swa):
+            with self.subTest(pool=type(pool).__name__):
+                storage = StaticCanaryStorage.attach(
+                    pool=pool,
+                    config=config,
+                    device=self.device,
+                    kv_token_id_vs_position_offset=0,
+                )
+                router = pool.layer_router
+                sub_pools = router.sub_pools()
+                self.assertEqual(len(storage.bands()), len(sub_pools))
+                for band, sub_pool in zip(storage.bands(), sub_pools, strict=True):
+                    view = router.view(sub_pool.name)
+                    window = sub_pool.name == IdSpaceKind.SLIDING_WINDOW
+                    self.assertIs(band.kind, PoolKind.SWA if window else PoolKind.FULL)
+                    self.assertEqual(band.labels.shape[0], view.k_buffer[0].shape[0])
+                    (source,) = band.real_kv_sources
+                    self.assertEqual(
+                        source.tensor.data_ptr(), view.k_buffer[0].data_ptr()
+                    )
+                    self.assertIs(
+                        band.swa_index_lut,
+                        pool.full_to_swa_index_mapping if window else None,
+                    )
+                self.assertEqual(
+                    storage.carriage(), CanaryCarriage(pd=True, retraction=True)
+                )
 
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
@@ -130,7 +193,7 @@ class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
     stay as the pools register them."""
 
     def _attach(self, pool):
-        return attach_canary_buffers(
+        return attach_bands(
             pool=pool,
             config=self.config,
             device=self.device,
@@ -246,7 +309,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
 
     def test_mha_restore_moves_labels_and_kv_to_the_new_slots(self):
         pool = self._mha_pool()
-        (group,) = attach_canary_buffers(
+        (group,) = attach_bands(
             pool=pool,
             config=self.config,
             device=self.device,
@@ -289,7 +352,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         full_to_swa[[4, 5, 6]] = torch.tensor([2, 3, 4])
         full_to_swa[[25, 26]] = torch.tensor([9, 10])
         pool.register_mapping(full_to_swa.to(self.device))
-        groups = attach_canary_buffers(
+        groups = attach_bands(
             pool=pool,
             config=self.config,
             device=self.device,
@@ -322,7 +385,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         the restore runs while the pool is short of memory."""
         pool = self._mha_pool()
         pool.cpu_offloading_chunk_size = 2
-        (group,) = attach_canary_buffers(
+        (group,) = attach_bands(
             pool=pool,
             config=self.config,
             device=self.device,
@@ -353,7 +416,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
     def test_a_copy_that_is_not_a_layer_list_is_refused(self):
         """A pool whose CPU copy is not a list of per-layer entries (DSA's is a
         dict) has no place for the labels: unpacking it would keep its keys."""
-        (group,) = attach_canary_buffers(
+        (group,) = attach_bands(
             pool=self._mha_pool(),
             config=self.config,
             device=self.device,
@@ -372,7 +435,7 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
                 pass
 
         pool = DictCopyPool()
-        patch_cpu_copy_methods(pool, group=group)
+        patch_cpu_copy_methods(pool, band=group)
         slots = torch.tensor([1, 2], device=self.device)
         with self.assertRaisesRegex(NotImplementedError, "not a list of per-layer"):
             pool.get_cpu_copy(slots)
@@ -384,7 +447,7 @@ class TestCanaryBufferBudget(PoolPatcherHelper, CustomTestCase):
     def test_canary_buf_per_token_bytes_within_budget(self):
         """Verify canary per-token storage stays below the real KV budget."""
         pool = make_mha_pool(self.device, num_slots=16, dim=64, layer_num=2)
-        groups_tuple = attach_canary_buffers(
+        groups_tuple = attach_bands(
             pool=pool,
             config=self.config,
             device=self.device,

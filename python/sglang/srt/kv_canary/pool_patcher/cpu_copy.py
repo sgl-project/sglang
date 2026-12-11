@@ -4,12 +4,12 @@ from typing import Any, Callable
 
 import torch
 
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 
-def patch_cpu_copy_methods(sub_pool: object, *, group: CanaryBufferGroup) -> None:
-    """Carry ``group``'s labels through ``sub_pool``'s CPU copy, the ``cpu_tensor``
+def patch_cpu_copy_methods(sub_pool: object, *, band: CanaryBand) -> None:
+    """Carry ``band``'s labels through ``sub_pool``'s CPU copy, the ``cpu_tensor``
     retraction backup, so a restore into new slots brings them along.
 
     The labels ride as one more entry after the per-layer ones, chunked as those
@@ -17,7 +17,7 @@ def patch_cpu_copy_methods(sub_pool: object, *, group: CanaryBufferGroup) -> Non
     A copy that is not a list of per-layer entries has no place for them, and
     is refused.
     """
-    label_buffers = _label_buffers(group)
+    label_buffers = _label_buffers(band)
     chunk_size = sub_pool.cpu_offloading_chunk_size
 
     def _get_cpu_copy(
@@ -54,8 +54,8 @@ def _layer_entries(kv_cache_cpu: Any, sub_pool: object) -> list:
     return kv_cache_cpu
 
 
-def _label_buffers(group: CanaryBufferGroup) -> tuple[torch.Tensor, ...]:
-    return (group.labels,)
+def _label_buffers(band: CanaryBand) -> tuple[torch.Tensor, ...]:
+    return (band.labels,)
 
 
 def _copy_rows(

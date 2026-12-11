@@ -11,7 +11,6 @@ from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.canary_info.aux_output import CanaryInfoDeviceOutput
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig
@@ -33,6 +32,7 @@ from sglang.srt.kv_canary.single_forward_manager.manager import (
     _PreOpsMaybeInsideGraphOutput,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
 from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.utils import create_device_stream
@@ -53,7 +53,7 @@ class CanaryManager:
         *,
         config: CanaryConfig,
         perturb_config: PerturbConfig,
-        buffer_groups: tuple[CanaryBufferGroup, ...],
+        bands: tuple[CanaryBand, ...],
         device: torch.device,
         req_to_token_pool: ReqToTokenPool,
         launch_capacities: CanaryLaunchCapacities,
@@ -71,13 +71,11 @@ class CanaryManager:
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
 
-        self._buffer_groups: tuple[CanaryBufferGroup, ...] = tuple(buffer_groups)
+        self._bands: tuple[CanaryBand, ...] = tuple(bands)
         self._launch_capacities = launch_capacities
         self._is_eagle_draft_decode = is_eagle_draft_decode
         self._canary_info_buf: Optional[torch.Tensor] = (
-            next(
-                (g.labels for g in self._buffer_groups if g.kind is PoolKind.FULL), None
-            )
+            next((g.labels for g in self._bands if g.kind is PoolKind.FULL), None)
             if config.enable_info and not is_eagle_draft_decode
             else None
         )
@@ -100,7 +98,7 @@ class CanaryManager:
 
         self._endpoints: tuple[CanaryEndpoint, ...] = tuple(
             endpoint
-            for group in self._buffer_groups
+            for group in self._bands
             for endpoint in build_endpoints_from_group(
                 group=group, device_state=self._device_state
             )
@@ -139,7 +137,7 @@ class CanaryManager:
         self._sweep_orchestrator = SweepOrchestrator(
             config=config,
             device_state=self._device_state,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             endpoints=self._endpoints,
             swa_window_size=self._swa_window_size,
             outer_step_counter_getter=self._get_outer_step_counter,
@@ -147,7 +145,7 @@ class CanaryManager:
         self._perturb_manager = PerturbManager(
             config=perturb_config,
             req_to_token_pool=req_to_token_pool,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             outer_step_counter_getter=self._get_outer_step_counter,
             swa_window_size=self._swa_window_size,
             sweep_interval=config.sweep_interval,
@@ -175,7 +173,7 @@ class CanaryManager:
                 config=config,
                 device=device,
                 device_state=self._device_state,
-                buffer_groups=self._buffer_groups,
+                bands=self._bands,
                 endpoints=self._endpoints,
                 req_to_token_pool=req_to_token_pool,
                 swa_window_size=self._swa_window_size,
@@ -192,7 +190,7 @@ class CanaryManager:
 
     def per_forward_workspace_bytes(self) -> int:
         return self._launch_capacities.per_forward_workspace_bytes(
-            num_buffer_groups=len(self._buffer_groups)
+            num_bands=len(self._bands)
         )
 
     @contextlib.contextmanager
