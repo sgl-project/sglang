@@ -257,7 +257,7 @@ class Parallel(msgspec.Struct):
         bool,
         "Shard dense MLP weights across the attention TP group under DP attention.",
     ] = False
-    kda_dwdp_size: A[
+    dense_dwdp_size: A[
         Optional[int],
         "DWDP for Kimi-K3 KDA projection and shared-expert weights on PD prefill "
         "workers (--disaggregation-mode prefill) under attention DP: each group of "
