@@ -9,12 +9,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property, wraps
 from io import BytesIO
 from json import dumps
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import numpy as np
 import pybase64
@@ -278,39 +279,54 @@ def encode_video_base64(video_path: str, num_frames: int = 16):
     return video_base64
 
 
-def download_and_cache_file(url: str, filename: Optional[str] = None):
-    """Read and cache a file from a url."""
+def download_and_cache_file(
+    url: str,
+    filename: Optional[str] = None,
+    *,
+    cache_validator: Optional[Callable[[str], bool]] = None,
+):
+    """Read and cache a URL, optionally validating an existing cache entry."""
     if filename is None:
         filename = os.path.join("/tmp", url.split("/")[-1])
 
     # Check if the cache file already exists
-    if os.path.exists(filename):
+    is_cache_valid = cache_validator or os.path.exists
+    if is_cache_valid(filename):
         return filename
 
     print(f"Downloading from {url} to {filename}")
 
-    # Stream the response to show the progress bar
-    response = requests.get(url, stream=True)
-    response.raise_for_status()  # Check for request errors
-
-    # Total size of the file in bytes
-    total_size = int(response.headers.get("content-length", 0))
-    chunk_size = 1024  # Download in chunks of 1KB
-
-    # Use tqdm to display the progress bar
-    with (
-        open(filename, "wb") as f,
-        tqdm(
-            desc=filename,
-            total=total_size,
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as bar,
-    ):
-        for chunk in response.iter_content(chunk_size=chunk_size):
-            f.write(chunk)
-            bar.update(len(chunk))
+    temp_filename = None
+    try:
+        with requests.get(url, stream=True) as response:
+            response.raise_for_status()
+            total_size = int(response.headers.get("content-length", 0))
+            # Keep the download on the same filesystem for atomic publication.
+            temp_path = os.path.join(
+                os.path.dirname(os.path.abspath(filename)),
+                f".sglang-download-{uuid.uuid4().hex}.part",
+            )
+            # Exclusive creation also preserves the usual umask-based file mode.
+            with open(temp_path, "xb") as f:
+                temp_filename = f.name
+                with tqdm(
+                    desc=filename,
+                    total=total_size,
+                    unit="B",
+                    unit_scale=True,
+                    unit_divisor=1024,
+                ) as bar:
+                    for chunk in response.iter_content(chunk_size=1024):
+                        f.write(chunk)
+                        bar.update(len(chunk))
+        # A failed transfer must never be visible as a completed cache entry.
+        os.replace(temp_filename, filename)
+    finally:
+        if temp_filename is not None:
+            try:
+                os.unlink(temp_filename)
+            except FileNotFoundError:
+                pass
 
     return filename
 
