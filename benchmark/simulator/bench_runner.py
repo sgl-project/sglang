@@ -4,11 +4,14 @@ import asyncio
 import atexit
 import json
 import os
+import time
+from contextlib import nullcontext
 from typing import Iterator, Optional
 
 import numpy as np
 from sglang_simulator.dataset import BaseDataset, GenericRequest
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
+from sglang_simulator.simulation.manager import Envs
 from sglang_simulator.utils.logger import get_logger
 
 SGLANG_SIMULATOR_OUTPUT_DIR = os.getenv(
@@ -27,6 +30,7 @@ from sglang_simulator.simulation.sglang.engine import (  # noqa: E402
 # isort: split
 # Import SGLang after engine.py installs the simulator hooks.
 from sglang.srt.server_args import ServerArgs  # noqa: E402
+from sglang.srt.utils.common import temp_set_env  # noqa: E402
 
 logger = get_logger("sglang_simulator")
 
@@ -47,7 +51,14 @@ async def _gather_with_cleanup(*awaitables):
 
 
 class SGLangBenchmarkRunner(BaseBenchmarkRunner):
-    """Run a simulator workload directly through SGLang's in-process Engine."""
+    """Run an OFFLINE workload, selecting the streaming runner in BLOCKING mode."""
+
+    blocking = False
+
+    def __new__(cls, *args, **kwargs):
+        if cls is SGLangBenchmarkRunner and Envs.simulation_mode() == "BLOCKING":
+            cls = SGLangBlockingBenchmarkRunner
+        return super().__new__(cls)
 
     def __init__(self, server_args: ServerArgs, output_dir: Optional[str] = None):
         # A spawned scheduler reads its output directory from the environment as
@@ -55,16 +66,12 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         self.output_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
         self.metrics_path = f"{self.output_dir}/metrics.json"
 
-        previous_output_dir = os.environ.get("SGLANG_SIMULATOR_OUTPUT_DIR")
-        os.environ["SGLANG_SIMULATOR_OUTPUT_DIR"] = self.output_dir
-        try:
+        with temp_set_env(
+            allow_sglang=True,
+            SGLANG_SIMULATOR_OUTPUT_DIR=self.output_dir,
+            SGLANG_SIMULATOR_OUTPUT_MODE="BLOCKING" if self.blocking else "OFFLINE",
+        ):
             self.engine = SGLangSimulationEngine(server_args=server_args)
-        finally:
-            # Otherwise the next engine spawned here would inherit it.
-            if previous_output_dir is None:
-                os.environ.pop("SGLANG_SIMULATOR_OUTPUT_DIR", None)
-            else:
-                os.environ["SGLANG_SIMULATOR_OUTPUT_DIR"] = previous_output_dir
 
         self.server_args = self.engine.server_args
         self._shutdown = False
@@ -77,12 +84,8 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
             self.engine.tokenizer_manager.clear_hicache_storage()
         )
 
-    def get_request(
-        self,
-        dataset: BaseDataset,
-        ignore_timestamp: bool = False,
-        request_rate: float = float("inf"),
-    ) -> Iterator[tuple[GenericRequest, dict]]:
+    @staticmethod
+    def _arrivals(dataset, ignore_timestamp, request_rate):
         yield_delay = 0
         for req in dataset:
             if ignore_timestamp:
@@ -90,7 +93,17 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 yield_delay += np.random.exponential(1.0 / request_rate)
             else:
                 created_time = req.custom_params.get("created_time", 0)
+            yield req, created_time
 
+    def get_request(
+        self,
+        dataset: BaseDataset,
+        ignore_timestamp: bool = False,
+        request_rate: float = float("inf"),
+    ) -> Iterator[tuple[GenericRequest, dict]]:
+        for req, created_time in self._arrivals(
+            dataset, ignore_timestamp, request_rate
+        ):
             simulation_params = {
                 "total_request": len(dataset),  # Include the warmup requests.
                 "created_time": created_time,
@@ -197,3 +210,123 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         finally:
             self._shutdown = True
             atexit.unregister(self.engine.shutdown)
+
+
+class SGLangBlockingBenchmarkRunner(SGLangBenchmarkRunner):
+    """Pace requests on the wall clock and measure streaming responses on the client."""
+
+    blocking = True
+
+    def __init__(self, server_args: ServerArgs, output_dir: str | None = None):
+        super().__init__(server_args, output_dir)
+        self._client_requests = []
+
+    async def async_benchmark(
+        self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
+    ):
+        arrivals = sorted(
+            self._arrivals(
+                dataset,
+                benchmark_config.ignore_request_timestamp,
+                benchmark_config.request_rate,
+            ),
+            key=lambda item: item[1],
+        )
+        origin = arrivals[0][1] if arrivals else 0
+        limit = (
+            asyncio.Semaphore(benchmark_config.max_concurrency)
+            if benchmark_config.max_concurrency
+            else nullcontext()
+        )
+        start = time.perf_counter()
+
+        async def issue(req, arrival):
+            await asyncio.sleep(
+                max(0, arrival - origin - (time.perf_counter() - start))
+            )
+            async with limit:
+                sent = time.perf_counter()
+                stream = await self.engine.async_generate(
+                    prompt=req.prompt,
+                    input_ids=req.token_ids,
+                    sampling_params={
+                        "ignore_eos": True,
+                        "max_new_tokens": req.output_length,
+                    },
+                    **{**req.extra_args, "stream": True},
+                )
+                meta = None
+                ttft = previous = None
+                itls = []
+                output_tokens = 0
+                async for chunk in stream:
+                    now = time.perf_counter()
+                    meta = chunk["meta_info"]
+                    count = meta["completion_tokens"]
+                    if count > output_tokens:
+                        if previous is None:
+                            ttft = now - sent
+                        else:
+                            new_tokens = count - output_tokens
+                            itls.extend([(now - previous) / new_tokens] * new_tokens)
+                        previous = now
+                        output_tokens = count
+                if meta is None:
+                    raise RuntimeError("Engine stream ended without a response")
+                if (meta.get("finish_reason") or {}).get("type") == "abort":
+                    raise RuntimeError(
+                        f"Engine aborted request: {meta['finish_reason']}"
+                    )
+                return {
+                    "created_time": sent - start,
+                    "input_length": meta["prompt_tokens"],
+                    "output_length": output_tokens,
+                    "latency": time.perf_counter() - sent,
+                    "ttft": ttft,
+                    "itl": itls,
+                }
+
+        self._client_requests = []
+        rows = await _gather_with_cleanup(
+            *(issue(req, arrival) for req, arrival in arrivals)
+        )
+        duration = time.perf_counter() - start
+        self._client_requests = rows
+        total_input = sum(row["input_length"] for row in rows)
+        total_output = sum(row["output_length"] for row in rows)
+        metrics = {
+            "completed": len(rows),
+            "total_input": total_input,
+            "total_output": total_output,
+            "duration": duration,
+            "request_throughput": len(rows) / duration,
+            "input_throughput": total_input / duration,
+            "output_throughput": total_output / duration,
+            "total_throughput": (total_input + total_output) / duration,
+        }
+        samples = {
+            "e2e_latency": [row["latency"] for row in rows],
+            "ttft": [row["ttft"] for row in rows if row["ttft"] is not None],
+            "itl": [gap for row in rows for gap in row["itl"]],
+            "tpot": [
+                (row["latency"] - row["ttft"]) / (row["output_length"] - 1)
+                for row in rows
+                if row["output_length"] > 1
+            ],
+        }
+        for name, values in samples.items():
+            ms = np.asarray(values or [0]) * 1000
+            metrics[f"mean_{name}_ms"] = float(ms.mean())
+            metrics[f"median_{name}_ms"] = float(np.median(ms))
+            metrics[f"std_{name}_ms"] = float(ms.std())
+            for percentile in (90, 95, 99):
+                metrics[f"p{percentile}_{name}_ms"] = float(
+                    np.percentile(ms, percentile)
+                )
+        return metrics
+
+    def get_iteration_stats(self) -> list[dict]:
+        return []
+
+    def get_request_stats(self) -> list[dict]:
+        return self._client_requests
