@@ -2656,17 +2656,17 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         "expected 'nhd' or 'vectorized_5d'."
                     )
                 self.kv_cache_layout = layout
-                if layout == "vectorized_5d":
-                    # X = 16 / storage itemsize: sized by the STORAGE dtype (not compute
-                    # dtype) since it tiles the 16-byte on-pool vector.
-                    self._kv_vector_x = 16 // self.store_dtype.itemsize
-                    assert (self.size + self.page_size) % self.page_size == 0
-                    assert self.page_size % self._kv_vector_x == 0, (
-                        f"page_size={self.page_size} must be divisible by "
-                        f"X={self._kv_vector_x} for vectorized_5d layout"
-                    )
-                    assert self.head_dim % self._kv_vector_x == 0
-                    assert self.v_head_dim % self._kv_vector_x == 0
+        if self.kv_cache_layout == "vectorized_5d":
+            # X = 16 / storage itemsize: sized by the STORAGE dtype (not compute
+            # dtype) since it tiles the 16-byte on-pool vector.
+            self._kv_vector_x = 16 // self.store_dtype.itemsize
+            assert (self.size + self.page_size) % self.page_size == 0
+            assert self.page_size % self._kv_vector_x == 0, (
+                f"page_size={self.page_size} must be divisible by "
+                f"X={self._kv_vector_x} for vectorized_5d layout"
+            )
+            assert self.head_dim % self._kv_vector_x == 0
+            assert self.v_head_dim % self._kv_vector_x == 0
 
         self.quant_method = (
             quant_method if quant_method is not None else UnquantizedKVCacheMethod()
@@ -2953,6 +2953,15 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 (self.num_pages, self.head_num, self.page_size, self.head_dim),
                 (self.num_pages, self.head_num, self.page_size, self.v_head_dim),
             )
+        if self.kv_cache_layout == "vectorized_5d":
+            num_blocks = (self.size + self.page_size) // self.page_size
+            x = self._kv_vector_x
+            # K: (num_blocks, H, D_k // X, page, X)
+            # V: (num_blocks, H, page // X, D_v, X)
+            return (
+                (num_blocks, self.head_num, self.head_dim // x, self.page_size, x),
+                (num_blocks, self.head_num, self.page_size // x, self.v_head_dim, x),
+            )
         rows = self.size + self.page_size
         return (
             (rows, self.head_num, self.head_dim),
@@ -2968,34 +2977,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             ):
                 # The padded page (slot 0's page) absorbs dummy padded-token writes.
                 if self.kv_cache_layout == "vectorized_5d":
-                    total_slots = self.size + self.page_size
-                    num_blocks = total_slots // self.page_size
-                    x = self._kv_vector_x
-                    # K: (num_blocks, H, D_k // X, page, X)
+                    k_shape, v_shape = self._kv_buffer_shapes()
                     self.k_buffer = [
                         torch.zeros(
-                            (
-                                num_blocks,
-                                self.head_num,
-                                self.head_dim // x,
-                                self.page_size,
-                                x,
-                            ),
+                            k_shape,
                             dtype=self.store_dtype,
                             device=self.device,
                         )
                         for _ in range(self.layer_num)
                     ]
-                    # V: (num_blocks, H, page // X, D_v, X)
                     self.v_buffer = [
                         torch.zeros(
-                            (
-                                num_blocks,
-                                self.head_num,
-                                self.page_size // x,
-                                self.v_head_dim,
-                                x,
-                            ),
+                            v_shape,
                             dtype=self.store_dtype,
                             device=self.device,
                         )
@@ -3053,9 +3046,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         CUDA-VMM post-capture backing and PD-transfer registration
         (get_contiguous_buf_infos). Override per layout."""
         itemsize = self.store_dtype.itemsize
-        # Derive from the real buffers when they exist (covers arbitrary layouts,
-        # e.g. vectorized_5d); fall back to _kv_buffer_shapes for the pre-allocation
-        # post-capture call, which only runs for NHD/HND.
+        # Derive from the real buffers when they exist; fall back to
+        # _kv_buffer_shapes for zero-layer pools or the pre-allocation
+        # post-capture call.
         if self.k_buffer and self.v_buffer:
             k_shape = tuple(self.k_buffer[0].shape)
             v_shape = tuple(self.v_buffer[0].shape)
@@ -3183,49 +3176,225 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         item_lens = [d.item_len_bytes(self.page_size) for d in self._kv_buffer_descs]
         return ptrs, lens, item_lens
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        assert not self.use_hnd, (
-            "CPU KV offload indexes by slot (NHD); HND KV cache "
-            "(SGLANG_USE_HND_KVCACHE) is not supported with CPU offload yet."
+    def _cpu_copy_layout(self) -> str:
+        layout = (
+            "hnd"
+            if getattr(self, "use_hnd", False)
+            else getattr(self, "kv_cache_layout", "nhd")
         )
+        if layout not in ("nhd", "hnd", "vectorized_5d"):
+            raise NotImplementedError(
+                f"CPU KV offload is not supported for kv_cache_layout={layout!r}."
+            )
+        return layout
+
+    _PAGED_CPU_COPY_INDEX_DTYPES = frozenset(
+        getattr(torch, name)
+        for name in (
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+        )
+        if hasattr(torch, name)
+    )
+
+    def _validate_paged_cpu_copy_indices(self, indices, layout: str) -> torch.Tensor:
+        if isinstance(indices, torch.Tensor):
+            raw_indices = indices
+        elif isinstance(indices, (list, tuple, range)) and len(indices) == 0:
+            raw_indices = torch.empty(0, dtype=torch.long)
+        else:
+            raw_indices = torch.as_tensor(indices)
+        if raw_indices.dtype not in self._PAGED_CPU_COPY_INDEX_DTYPES:
+            raise TypeError(
+                f"Expected integer token slot indices for {layout} CPU copy, "
+                f"got dtype={raw_indices.dtype}"
+            )
+        if raw_indices.ndim != 1:
+            raise ValueError(
+                f"Expected 1-D token slot indices for {layout} CPU copy, "
+                f"got shape={tuple(raw_indices.shape)}"
+            )
+        return raw_indices
+
+    def _prepare_paged_cpu_copy_indices(self, raw_indices: torch.Tensor, layout: str):
+        k_buf = self.k_buffer[0]
+        v_buf = self.v_buffer[0]
+        if layout == "hnd":
+            assert k_buf.ndim == 4 and v_buf.ndim == 4, (
+                f"HND KV cache expects 4-D buffers, got K={tuple(k_buf.shape)} "
+                f"V={tuple(v_buf.shape)}"
+            )
+            assert (
+                k_buf.shape[0] == v_buf.shape[0]
+                and k_buf.shape[2] == self.page_size
+                and v_buf.shape[2] == self.page_size
+            ), (
+                f"HND buffer shape mismatch for page_size={self.page_size}: "
+                f"got K={tuple(k_buf.shape)} V={tuple(v_buf.shape)}"
+            )
+        else:
+            assert k_buf.ndim == 5 and v_buf.ndim == 5, (
+                f"vectorized_5d KV cache expects 5-D buffers, got K={tuple(k_buf.shape)} "
+                f"V={tuple(v_buf.shape)}"
+            )
+            expected_x = 16 // self.store_dtype.itemsize
+            vector_x = v_buf.shape[-1]
+            assert (
+                k_buf.shape[0] == v_buf.shape[0]
+                and vector_x == expected_x
+                and k_buf.shape[-1] == vector_x
+                and k_buf.shape[3] == self.page_size
+                and v_buf.shape[2] * vector_x == self.page_size
+            ), (
+                f"vectorized_5d buffer shape mismatch for page_size={self.page_size}, "
+                f"expected_x={expected_x}: got K={tuple(k_buf.shape)} V={tuple(v_buf.shape)}"
+            )
+
+        max_slots = min(self.size + self.page_size, k_buf.shape[0] * self.page_size)
+        # Normalize integer dtypes (including uint16/uint32/uint64 which lack CPU
+        # aminmax kernels) to int64 before bounds reduction. Any uint64 value
+        # >= 2**63 wraps to a negative int64 and is caught by min_val < 0.
+        indices_i64 = raw_indices.to(dtype=torch.long)
+        min_slot, max_slot = torch.aminmax(indices_i64)
+        min_val = int(min_slot.item())
+        max_val = int(max_slot.item())
+        if min_val < 0 or max_val >= max_slots:
+            if raw_indices.dtype == torch.uint64 and min_val < 0:
+                raise IndexError(
+                    f"Token slot index out of range [0, {max_slots}) for {layout} "
+                    "CPU copy: got uint64 value >= 2**63"
+                )
+            raise IndexError(
+                f"Token slot index out of range [0, {max_slots}) for {layout} "
+                f"CPU copy: got min={min_val}, max={max_val}"
+            )
+        device = k_buf.device
+        slot_indices = indices_i64.to(device=device, non_blocking=True)
+        pages = slot_indices // self.page_size
+        offs = slot_indices % self.page_size
+        if layout == "hnd":
+            return pages, offs, None, None
+        return pages, offs, offs // vector_x, offs % vector_x
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        layout = self._cpu_copy_layout()
         current_platform.synchronize()
         kv_cache_cpu = []
         chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            kv_cache_cpu.append([])
-            for i in range(0, len(indices), chunk_size):
-                chunk_indices = indices[i : i + chunk_size]
-                k_cpu = self.k_buffer[layer_id][chunk_indices].to(
-                    "cpu", non_blocking=True
+        if layout == "nhd":
+            num_tokens = len(indices)
+            for layer_id in range(self.layer_num):
+                kv_cache_cpu.append([])
+                for i in range(0, num_tokens, chunk_size):
+                    chunk_indices = indices[i : i + chunk_size]
+                    k_cpu = self.k_buffer[layer_id][chunk_indices].to(
+                        "cpu", non_blocking=True
+                    )
+                    v_cpu = self.v_buffer[layer_id][chunk_indices].to(
+                        "cpu", non_blocking=True
+                    )
+                    kv_cache_cpu[-1].append([k_cpu, v_cpu])
+        else:
+            raw_indices = self._validate_paged_cpu_copy_indices(indices, layout)
+            num_tokens = raw_indices.shape[0]
+            pages = offs = page_outers = page_inners = None
+            if self.layer_num > 0 and num_tokens > 0:
+                pages, offs, page_outers, page_inners = (
+                    self._prepare_paged_cpu_copy_indices(raw_indices, layout)
                 )
-                v_cpu = self.v_buffer[layer_id][chunk_indices].to(
-                    "cpu", non_blocking=True
-                )
-                kv_cache_cpu[-1].append([k_cpu, v_cpu])
+            for layer_id in range(self.layer_num):
+                kv_cache_cpu.append([])
+                k_buf = self.k_buffer[layer_id]
+                v_buf = self.v_buffer[layer_id]
+                for i in range(0, num_tokens, chunk_size):
+                    end = i + chunk_size
+                    p = pages[i:end]
+                    o = offs[i:end]
+                    if layout == "hnd":
+                        k_cpu = k_buf[p, :, o, :].to("cpu", non_blocking=True)
+                        v_cpu = v_buf[p, :, o, :].to("cpu", non_blocking=True)
+                    else:
+                        po = page_outers[i:end]
+                        pi = page_inners[i:end]
+                        k_cpu = (
+                            k_buf[p, :, :, o, :]
+                            .reshape(
+                                len(p), k_buf.shape[1], k_buf.shape[2] * k_buf.shape[4]
+                            )
+                            .to("cpu", non_blocking=True)
+                        )
+                        v_cpu = v_buf[p, :, po, :, pi].to("cpu", non_blocking=True)
+                    kv_cache_cpu[-1].append([k_cpu, v_cpu])
         current_platform.synchronize()
         return kv_cache_cpu
 
     def load_cpu_copy(
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
-        assert not self.use_hnd, (
-            "CPU KV offload indexes by slot (NHD); HND KV cache "
-            "(SGLANG_USE_HND_KVCACHE) is not supported with CPU offload yet."
-        )
+        layout = self._cpu_copy_layout()
         current_platform.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            for i in range(0, len(indices), chunk_size):
-                chunk_indices = indices[i : i + chunk_size]
-                k_cpu, v_cpu = (
-                    kv_cache_cpu[layer_id][i // chunk_size][0],
-                    kv_cache_cpu[layer_id][i // chunk_size][1],
+        if layout == "nhd":
+            num_tokens = len(indices)
+            for layer_id in range(self.layer_num):
+                for i in range(0, num_tokens, chunk_size):
+                    chunk_indices = indices[i : i + chunk_size]
+                    k_cpu, v_cpu = (
+                        kv_cache_cpu[layer_id][i // chunk_size][0],
+                        kv_cache_cpu[layer_id][i // chunk_size][1],
+                    )
+                    assert k_cpu.shape[0] == v_cpu.shape[0] == len(chunk_indices)
+                    k_chunk = k_cpu.to(self.k_buffer[0].device, non_blocking=True)
+                    v_chunk = v_cpu.to(self.v_buffer[0].device, non_blocking=True)
+                    self.k_buffer[layer_id][chunk_indices] = k_chunk
+                    self.v_buffer[layer_id][chunk_indices] = v_chunk
+        else:
+            raw_indices = self._validate_paged_cpu_copy_indices(indices, layout)
+            num_tokens = raw_indices.shape[0]
+            pages = offs = page_outers = page_inners = None
+            if self.layer_num > 0 and num_tokens > 0:
+                pages, offs, page_outers, page_inners = (
+                    self._prepare_paged_cpu_copy_indices(raw_indices, layout)
                 )
-                assert k_cpu.shape[0] == v_cpu.shape[0] == len(chunk_indices)
-                k_chunk = k_cpu.to(self.k_buffer[0].device, non_blocking=True)
-                v_chunk = v_cpu.to(self.v_buffer[0].device, non_blocking=True)
-                self.k_buffer[layer_id][chunk_indices] = k_chunk
-                self.v_buffer[layer_id][chunk_indices] = v_chunk
+            for layer_id in range(self.layer_num):
+                k_buf = self.k_buffer[layer_id]
+                v_buf = self.v_buffer[layer_id]
+                for i in range(0, num_tokens, chunk_size):
+                    end = i + chunk_size
+                    p = pages[i:end]
+                    o = offs[i:end]
+                    k_cpu, v_cpu = (
+                        kv_cache_cpu[layer_id][i // chunk_size][0],
+                        kv_cache_cpu[layer_id][i // chunk_size][1],
+                    )
+                    assert k_cpu.shape[0] == v_cpu.shape[0] == len(p)
+                    k_chunk = k_cpu.to(k_buf.device, non_blocking=True)
+                    v_chunk = v_cpu.to(v_buf.device, non_blocking=True)
+                    if layout == "hnd":
+                        k_buf[p, :, o, :] = k_chunk
+                        v_buf[p, :, o, :] = v_chunk
+                    else:
+                        po = page_outers[i:end]
+                        pi = page_inners[i:end]
+                        expected_k_shape = (
+                            len(p),
+                            k_buf.shape[1],
+                            k_buf.shape[2] * k_buf.shape[4],
+                        )
+                        assert k_chunk.shape == expected_k_shape, (
+                            f"Expected vectorized_5d K chunk shape {expected_k_shape}, "
+                            f"got {tuple(k_chunk.shape)}"
+                        )
+                        k_buf[p, :, :, o, :] = k_chunk.reshape(
+                            len(p), k_buf.shape[1], k_buf.shape[2], k_buf.shape[4]
+                        )
+                        v_buf[p, :, po, :, pi] = v_chunk
         current_platform.synchronize()
 
     def _get_key_buffer(self, layer_id: int):
