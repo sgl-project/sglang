@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -40,6 +42,8 @@ from sglang.srt.lora.moe.plan import (
     GateUpOverlap,
     MoeLoraLaunchConfig,
     MoePlan,
+    RouteBuilderFamily,
+    RouteRequirement,
     SelectedPlan,
     Site,
     resolve_plans,
@@ -47,11 +51,33 @@ from sglang.srt.lora.moe.plan import (
 from sglang.srt.lora.moe.quant_info import nvfp4_activation_scale_mode
 from sglang.srt.lora.moe.routing import MoeLoraRoutes, build_moe_routes
 from sglang.srt.lora.utils import Phase, architecture_for_capability
-from sglang.srt.lora.workspace import LoraWorkspace
+from sglang.srt.lora.workspace import (
+    LoraWorkspace,
+    MoeStageGroup,
+    MoeStageLayout,
+    MoeStageSpec,
+    plan_moe_stage_layout,
+)
 
 logger = logging.getLogger(__name__)
 
 _BASE_ONLY_ROWS = {Phase.PREFILL: "route_major", Phase.DECODE: "expert_major"}
+
+
+@functools.cache
+def _beside_base_routes(
+    plan: MoePlan,
+) -> tuple[frozenset[RouteRequirement], frozenset[RouteRequirement]]:
+    """Split a plan's routes for building beside the base stage: the ones gate/up
+    LoRA-A waits for, and the ones a second side stream builds beside it."""
+    every = plan.route_requirements()
+    own = plan.gate_up_a.route_requirements()
+    rest = every - own
+    # Raw routes are host-side views; only the others launch a GPU kernel.
+    if rest <= {RouteRequirement.RAW_PER_EXPERT, RouteRequirement.RAW_SHARED_OUTER}:
+        return every, frozenset()
+    return own, rest
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -163,6 +189,12 @@ class MoeLoraRunner:
         self.is_gated = is_gated
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
+        # The adapter pools' rank; None serves base-only forwards.
+        self.physical_rank: int | None = None
+        # (provider, plan, shape key, layout) of the last forward; the next repeats it.
+        self._stage_layout_cache: tuple | None = None
+        # Bytes a stage slab baked in by a graph of each family (is_prefill) must hold.
+        self._slab_reserve = {False: 0, True: 0}
 
     @property
     def derived_base_weights(self) -> str | None:
@@ -264,6 +296,7 @@ class MoeLoraRunner:
                     physical_rank
                 )
         runner.plans = dict(plans)
+        runner.physical_rank = physical_rank
         if plans:
             _log_selection(plan_key, plans, runner.providers)
         return runner
@@ -344,7 +377,6 @@ class MoeLoraRunner:
         hidden_states = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
         assert TopKOutputChecker.format_is_standard(topk_output)
-        topk_ids = topk_output.topk_ids
 
         num_tokens = hidden_states.shape[0]
         if (
@@ -361,27 +393,49 @@ class MoeLoraRunner:
         self.workspace.begin_forward(
             graph_mode=batch.use_cuda_graph, is_prefill_graph=batch.is_prefill
         )
-        routes = build_moe_routes(
-            selected.plan,
-            topk_ids=topk_ids,
-            token_lora_mapping=batch.token_lora_mapping,
-            num_local_experts=self.num_local_experts,
+        layout = self._stage_layout(
+            provider,
+            selected,
+            num_tokens,
             max_loras=batch.max_loras,
-            block_size=launch_config.routing_block_size,
-            workspace=self.workspace,
+            gate_up_bridge=batch.gate_up_lora_a.shape[2],
+            down_bridge=batch.down_lora_a.shape[2],
         )
+        with self._stage_scope(
+            layout, hidden_states.device, is_prefill=batch.is_prefill
+        ):
+            output = self._run_stages(
+                selected,
+                launch_config,
+                provider,
+                hidden_states,
+                topk_output,
+                batch,
+                num_tokens,
+            )
+        return StandardCombineInput(hidden_states=output)
 
-        gate_up, base_gemm_state, gateup_out = self._run_gate_up(
+    def _run_stages(
+        self,
+        selected: SelectedPlan,
+        launch_config: MoeLoraLaunchConfig,
+        provider: MoeBaseProvider,
+        hidden_states: torch.Tensor,
+        topk_output,
+        batch: MoeLoraBatch,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        topk_ids = topk_output.topk_ids
+        routes, gate_up, base_gemm_state, gateup_out = self._run_gate_up(
             selected.plan,
             launch_config,
             provider,
-            routes,
             hidden_states,
             topk_ids,
             batch,
             num_tokens,
         )
-        act_out, down_a_input, down_a_gather = self._run_act(
+        act_out, act_pairs = self._run_act(
             selected.plan,
             launch_config,
             provider,
@@ -405,11 +459,10 @@ class MoeLoraRunner:
             routes,
             base_gemm_state,
             act_out,
-            down_a_input,
-            down_a_gather,
+            act_pairs,
             batch,
         )
-        output = self._run_finalize(
+        return self._run_finalize(
             selected.plan,
             launch_config,
             provider,
@@ -423,7 +476,6 @@ class MoeLoraRunner:
             batch,
             num_tokens,
         )
-        return StandardCombineInput(hidden_states=output)
 
     def run_base_only(
         self,
@@ -454,42 +506,211 @@ class MoeLoraRunner:
         self.workspace.begin_forward(
             graph_mode=use_cuda_graph, is_prefill_graph=is_prefill
         )
-        row_state = provider.prepare(
-            hidden_states, topk_ids, self.top_k, self.workspace
-        )
-        gateup_out = self.workspace.tensor(
-            "base:gateup",
-            provider.gateup_out_shape(row_state),
-            dtype=torch.bfloat16,
-            device=hidden_states.device,
-        )
-        provider.gateup(row_state, gateup_out)
-        act_out = self.workspace.tensor(
-            "act:masked",
-            provider.act_out_shape(row_state),
-            dtype=torch.bfloat16,
-            device=hidden_states.device,
-        )
-        provider.act_with_delta(
-            row_state,
-            gateup_out,
-            None,
-            topk_ids,
-            act_out,
-            None,
-            activation=self.activation.value,
-        )
-        down_out = provider.down_output(row_state, self.workspace)
-        provider.down(row_state, act_out, down_out)
-        provider.finalize(
-            row_state,
-            down_out,
-            topk_ids,
-            topk_output.topk_weights,
-            self.routed_scaling_factor,
-            output,
-        )
+        layout = self._stage_layout(provider, None, num_tokens)
+        with self._stage_scope(layout, hidden_states.device, is_prefill=is_prefill):
+            row_state = provider.prepare(
+                hidden_states, topk_ids, self.top_k, self.workspace
+            )
+            gateup_out = self.workspace.stage(
+                "base:gateup",
+                provider.gateup_out_shape(row_state),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
+            provider.gateup(row_state, gateup_out)
+            act_out = self.workspace.stage(
+                "act:masked",
+                provider.act_out_shape(row_state),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
+            provider.act_with_delta(
+                row_state,
+                gateup_out,
+                None,
+                topk_ids,
+                act_out,
+                None,
+                activation=self.activation.value,
+            )
+            down_out = provider.down_output(row_state, self.workspace)
+            provider.down(row_state, act_out, down_out)
+            provider.finalize(
+                row_state,
+                down_out,
+                topk_ids,
+                topk_output.topk_weights,
+                self.routed_scaling_factor,
+                output,
+            )
         return StandardCombineInput(hidden_states=output)
+
+    def required_slab_bytes(
+        self, num_tokens: int, *, is_prefill: bool, max_loras: int
+    ) -> int:
+        """Stage-slab bytes of one layer forward at this shape."""
+        phase = Phase.PREFILL if is_prefill else Phase.DECODE
+        selected = self.plans.get(phase)
+        rows = _BASE_ONLY_ROWS[phase] if selected is None else selected.base_gemm_rows
+        rank = self.physical_rank or 0
+        return self._stage_layout(
+            self.providers[rows],
+            selected,
+            num_tokens,
+            max_loras=max_loras,
+            gate_up_bridge=self.gate_up_slices * rank,
+            down_bridge=rank,
+        ).nbytes
+
+    def _max_slab_bytes_up_to(
+        self, max_tokens: int, *, is_prefill: bool, max_loras: int
+    ) -> int:
+        """Largest slab in 1..max_tokens: non-decreasing within each tile rule,
+        so the max is at max_tokens or a lower rule bound (e.g. larger SPLIT_K)."""
+        selected = self.plans.get(Phase.PREFILL if is_prefill else Phase.DECODE)
+        candidates = [max_tokens]
+        if selected is not None:
+            candidates.extend(b for b in selected.tiles.bounds if 0 < b < max_tokens)
+        return max(
+            self.required_slab_bytes(n, is_prefill=is_prefill, max_loras=max_loras)
+            for n in candidates
+        )
+
+    def reserve_stage_slab(
+        self,
+        *,
+        is_prefill: bool,
+        max_tokens: int,
+        decode_max_tokens: int = 0,
+        max_loras: int,
+    ) -> None:
+        """Record the max slab bytes for this graph family (plus decode for prefill)."""
+        reserve = self._max_slab_bytes_up_to(
+            max_tokens, is_prefill=is_prefill, max_loras=max_loras
+        )
+        if is_prefill and decode_max_tokens > 0:
+            reserve = max(
+                reserve,
+                self._max_slab_bytes_up_to(
+                    decode_max_tokens, is_prefill=False, max_loras=max_loras
+                ),
+            )
+        self._slab_reserve[is_prefill] = reserve
+
+    def _stage_scope(
+        self, layout: MoeStageLayout, device: torch.device, *, is_prefill: bool
+    ):
+        return self.workspace.stage_layer(
+            layout, device, reserve=self._slab_reserve[is_prefill]
+        )
+
+    def _stage_layout(
+        self,
+        provider: MoeBaseProvider,
+        selected: SelectedPlan | None,
+        num_tokens: int,
+        *,
+        max_loras: int = 0,
+        gate_up_bridge: int = 0,
+        down_bridge: int = 0,
+    ) -> MoeStageLayout:
+        key = (num_tokens, max_loras, gate_up_bridge, down_bridge)
+        cached = self._stage_layout_cache
+        if (
+            cached is not None
+            and cached[0] is provider
+            and cached[1] is selected
+            and cached[2] == key
+        ):
+            return cached[3]
+        layout = plan_moe_stage_layout(
+            self._stage_specs(
+                provider,
+                selected,
+                num_tokens,
+                max_loras=max_loras,
+                gate_up_bridge=gate_up_bridge,
+                down_bridge=down_bridge,
+            )
+        )
+        self._stage_layout_cache = (provider, selected, key, layout)
+        return layout
+
+    def _stage_specs(
+        self,
+        provider: MoeBaseProvider,
+        selected: SelectedPlan | None,
+        num_tokens: int,
+        *,
+        max_loras: int,
+        gate_up_bridge: int,
+        down_bridge: int,
+    ) -> list[MoeStageSpec]:
+        """Every stage buffer one layer forward takes, grouped by when it is live.
+        ``selected`` None is the base-only forward."""
+        lead = provider.stage_rows(num_tokens, self.top_k)
+        pairs = num_tokens * self.top_k
+        hidden, inter = self.hidden_size, self.intermediate_size
+        plan = None if selected is None else selected.plan
+        fused_act = plan is not None and plan.act.family is ActFamily.B_ACTIVATION
+        specs = list(provider.stage_specs(lead, fused_act=fused_act))
+
+        def add(group, name, shape, dtype=torch.bfloat16):
+            specs.append(MoeStageSpec(group=group, name=name, shape=shape, dtype=dtype))
+
+        def add_bridge(group, site, spec, width, *, output=True):
+            rows = (
+                num_tokens if spec.output_layout is BridgeLayout.TOKEN_MAJOR else pairs
+            )
+            if output:
+                planes = (max_loras,) if spec.family is AFamily.TOKEN_DENSE else ()
+                add(group, f"{site}:output", (*planes, rows, width))
+            split_k = int(launch_config.for_a(spec.site).get("SPLIT_K", 1))
+            if spec.family is AFamily.GROUPED and split_k > 1:
+                add(group, f"{site}:partial", (split_k, rows, width), torch.float32)
+
+        add(MoeStageGroup.GATE_UP, "base:gateup", (*lead, self.gate_up_slices * inter))
+        add(MoeStageGroup.ACT, "act:masked", (*lead, inter))
+        add(MoeStageGroup.DOWN, "base:down", (*lead, hidden))
+        if plan is None:
+            return specs
+
+        launch_config = selected.tiles.config_for(num_tokens)
+        epilogue = _epilogue_down_b(plan)
+        add_bridge(MoeStageGroup.GATE_UP, "gate_up_a", plan.gate_up_a, gate_up_bridge)
+        if plan.gate_up_b is not None:
+            add(
+                MoeStageGroup.GATE_UP,
+                "gate_up_b:delta",
+                (pairs, self.gate_up_slices * inter),
+            )
+        if not plan.down_a_uses_provider_rows:
+            add(MoeStageGroup.ACT, "act:pairs", (num_tokens, self.top_k, inter))
+        add_bridge(
+            MoeStageGroup.DOWN, "down_a", plan.down_a, down_bridge, output=not epilogue
+        )
+        if epilogue:
+            add(
+                MoeStageGroup.DOWN,
+                "down_epilogue:planes",
+                (max_loras, math.prod(lead), -(-down_bridge // 16) * 16),
+            )
+        elif plan.down_b is not None and not plan.down_b_into_base:
+            # Under down-A overlap, down-B runs after the join: the activation is dead.
+            late = plan.down_overlap is DownOverlap.DOWN_A
+            add(
+                MoeStageGroup.TAIL if late else MoeStageGroup.DOWN,
+                "down_b:delta",
+                (pairs, hidden),
+            )
+        if plan.finalize.family is FinalizeFamily.SHARED_TOKEN_DELTA:
+            add(
+                MoeStageGroup.TAIL,
+                "finalize:shared_token_rank",
+                (num_tokens, down_bridge),
+            )
+            add(MoeStageGroup.TAIL, "finalize:shared_token_delta", (num_tokens, hidden))
+        return specs
 
     def _run_a(
         self,
@@ -523,7 +744,7 @@ class MoeLoraRunner:
             # One bridge plane per resident slot; per-row B indexes the planes.
             shape = (route.max_loras, num_output_rows, weight.shape[1])
         if output is None:
-            output = self.workspace.tensor(
+            output = self.workspace.stage(
                 f"{name}:output",
                 shape,
                 dtype=self.lora_delta_dtype,
@@ -540,7 +761,7 @@ class MoeLoraRunner:
                 if split_k > 1:
                     # Serial split-K: the last arrival sums the FP32 planes and
                     # resets its counter for the next graph replay.
-                    partial = self.workspace.tensor(
+                    partial = self.workspace.stage(
                         f"{name}:partial",
                         (split_k, num_output_rows, weight.shape[1]),
                         dtype=torch.float32,
@@ -624,15 +845,37 @@ class MoeLoraRunner:
         plan: MoePlan,
         launch_config: MoeLoraLaunchConfig,
         provider: MoeBaseProvider,
-        routes: MoeLoraRoutes,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         batch: MoeLoraBatch,
         num_tokens: int,
-    ) -> tuple[_LoraStageState, object, torch.Tensor]:
+    ) -> tuple[MoeLoraRoutes, _LoraStageState, object, torch.Tensor]:
         state = _LoraStageState()
+        routes = MoeLoraRoutes()
+        build_routes = functools.partial(
+            build_moe_routes,
+            plan,
+            topk_ids=topk_ids,
+            token_lora_mapping=batch.token_lora_mapping,
+            num_local_experts=self.num_local_experts,
+            max_loras=batch.max_loras,
+            block_size=launch_config.routing_block_size,
+            workspace=self.workspace,
+            out=routes,
+        )
+        if (
+            plan.route_builder is RouteBuilderFamily.BESIDE_BASE
+            and plan.gate_up_overlap is not GateUpOverlap.NONE
+            and provider.routes_beside_base
+        ):
+            a_routes, other_routes = _beside_base_routes(plan)
+        else:
+            build_routes()
+            a_routes = other_routes = None
 
         def gate_up_a() -> None:
+            if a_routes:
+                build_routes(requirements=a_routes)
             state.rank = self._run_a(
                 launch_config,
                 plan.gate_up_a,
@@ -643,7 +886,7 @@ class MoeLoraRunner:
             )
 
         def gate_up_b() -> None:
-            delta = self.workspace.tensor(
+            delta = self.workspace.stage(
                 "gate_up_b:delta",
                 (
                     num_tokens * self.top_k,
@@ -670,7 +913,7 @@ class MoeLoraRunner:
                 self.top_k,
                 self.workspace,
             )
-            gateup_out = self.workspace.tensor(
+            gateup_out = self.workspace.stage(
                 "base:gateup",
                 provider.gateup_out_shape(base_gemm_state),
                 dtype=torch.bfloat16,
@@ -679,6 +922,15 @@ class MoeLoraRunner:
             provider.gateup(base_gemm_state, gateup_out)
             return base_gemm_state, gateup_out
 
+        side_a = gate_up_a
+        if other_routes:
+            side_a = functools.partial(
+                self.workspace.run_parallel,
+                name="route:beside_a",
+                device=hidden_states.device,
+                compute=gate_up_a,
+                side=lambda: build_routes(requirements=other_routes),
+            )
         if plan.gate_up_overlap is GateUpOverlap.NONE:
             gate_up_a()
             if plan.gate_up_b is not None:
@@ -689,14 +941,14 @@ class MoeLoraRunner:
                 name=plan.gate_up_overlap.value,
                 device=hidden_states.device,
                 compute=base,
-                side=gate_up_a,
+                side=side_a,
             )
             if plan.gate_up_b is not None:
                 gate_up_b()
         else:
 
             def gate_up_a_b() -> None:
-                gate_up_a()
+                side_a()
                 gate_up_b()
 
             base_gemm_state, gateup = self.workspace.run_parallel(
@@ -705,7 +957,7 @@ class MoeLoraRunner:
                 compute=base,
                 side=gate_up_a_b,
             )
-        return state, base_gemm_state, gateup
+        return routes, state, base_gemm_state, gateup
 
     def _run_act(
         self,
@@ -719,28 +971,21 @@ class MoeLoraRunner:
         topk_ids: torch.Tensor,
         batch: MoeLoraBatch,
         num_tokens: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        act_out = self.workspace.tensor(
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        act_out = self.workspace.stage(
             "act:masked",
             provider.act_out_shape(base_gemm_state),
             dtype=torch.bfloat16,
             device=gateup_out.device,
         )
-        provider_rows = act_out.view(-1, act_out.shape[-1])
-        pair_to_row = base_gemm_state.pair_to_row
-        # Fused B+activation can feed grouped down-A through the provider's row map.
-        exposes_pair_activation = not (
-            plan.act.family is ActFamily.B_ACTIVATION
-            and plan.down_a.family is AFamily.GROUPED
-        )
         act_pairs = (
-            self.workspace.tensor(
+            self.workspace.stage(
                 "act:pairs",
                 (num_tokens, self.top_k, provider.intermediate_size),
                 dtype=torch.bfloat16,
                 device=gateup_out.device,
             )
-            if exposes_pair_activation
+            if not plan.down_a_uses_provider_rows
             else None
         )
         if plan.act.family is ActFamily.MATERIALIZED:
@@ -757,29 +1002,24 @@ class MoeLoraRunner:
                 act_pairs,
                 activation=self.activation.value,
             )
-            # Pair-major input needs no gather.
-            return act_out, act_pairs, None
-
-        provider.fused_act(
-            base_gemm_state,
-            activation=self.activation.value,
-            base_gateup=gateup_out,
-            act_rows=act_out,
-            act_pairs=act_pairs,
-            routing=routes.aligned(False),
-            config=launch_config.for_act(plan.act.family),
-            bridge_gateup=gate_up.rank,
-            b_gate_up=batch.gate_up_lora_b.flatten(0, 1),
-            bridge_top_k=(
-                self.top_k
-                if plan.gate_up_a.output_layout is BridgeLayout.TOKEN_MAJOR
-                else 1
-            ),
-        )
-        if exposes_pair_activation:
-            return act_out, act_pairs, None
-        # Only provider-ordered input uses pair_to_row; pair-major input must not.
-        return act_out, provider_rows, pair_to_row
+        else:
+            provider.fused_act(
+                base_gemm_state,
+                activation=self.activation.value,
+                base_gateup=gateup_out,
+                act_rows=act_out,
+                act_pairs=act_pairs,
+                routing=routes.aligned(False),
+                config=launch_config.for_act(plan.act.family),
+                bridge_gateup=gate_up.rank,
+                b_gate_up=batch.gate_up_lora_b.flatten(0, 1),
+                bridge_top_k=(
+                    self.top_k
+                    if plan.gate_up_a.output_layout is BridgeLayout.TOKEN_MAJOR
+                    else 1
+                ),
+            )
+        return act_out, act_pairs
 
     def _run_down(
         self,
@@ -789,8 +1029,7 @@ class MoeLoraRunner:
         routes: MoeLoraRoutes,
         base_gemm_state,
         act_out: torch.Tensor,
-        down_a_input: torch.Tensor,
-        down_a_gather: torch.Tensor | None,
+        act_pairs: torch.Tensor | None,
         batch: MoeLoraBatch,
     ) -> tuple[
         torch.Tensor,
@@ -800,20 +1039,21 @@ class MoeLoraRunner:
         state = _LoraStageState()
 
         def down_a(*, row_planes: torch.Tensor | None = None) -> None:
+            rows = act_out if act_pairs is None else act_pairs
             state.rank = self._run_a(
                 launch_config,
                 plan.down_a,
-                down_a_input.view(-1, self.intermediate_size),
+                rows.view(-1, self.intermediate_size),
                 batch.down_lora_a.flatten(0, 1),
                 routes,
                 "down_a",
-                pair_to_row=down_a_gather,
+                pair_to_row=base_gemm_state.pair_to_row if act_pairs is None else None,
                 output=row_planes,
                 place_rows=row_planes is not None,
             )
 
         def down_b() -> None:
-            delta = self.workspace.tensor(
+            delta = self.workspace.stage(
                 "down_b:delta",
                 (state.rank.shape[0], self.hidden_size),
                 dtype=self.lora_delta_dtype,

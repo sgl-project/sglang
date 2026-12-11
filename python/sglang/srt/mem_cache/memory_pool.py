@@ -649,6 +649,8 @@ class MambaPool:
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
     replayssm_is_mamba2 = False
+    # Verify scratch rows are batch positions (stable request rows under PP spec).
+    verify_scratch_by_request_unit = False
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,

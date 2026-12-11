@@ -408,14 +408,23 @@ def auto_partition(
     partition for the specified rank.
 
     `live_est`: optional `filename -> est seconds` overrides; missing
-    files fall back to in-source `est_time`.
+    files fall back to in-source `est_time`. CUDA extra-a 1-gpu-large also
+    uses the source estimate as a floor for cold JIT tests.
     """
     if not files or size <= 0:
         return []
 
     def est_of(f: CIRegistry) -> float:
         if live_est is not None and f.filename in live_est:
-            return live_est[f.filename]
+            measured = live_est[f.filename]
+            # This CUDA lane mixes cold JIT builds with warm-cache observations.
+            # Use the registered estimate as a floor for placement, not fanout.
+            if (
+                f.backend == HWBackend.CUDA
+                and f.effective_suite == "extra-a-test-1-gpu-large"
+            ):
+                return max(f.est_time, measured)
+            return measured
         return f.est_time
 
     # Sort by estimated_time descending; filename as tie-breaker for
