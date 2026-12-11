@@ -786,7 +786,7 @@ Breaks large prefill computations into smaller, fixed-size chunks for better sch
 
 ### PPU Graph (`--cuda-graph-bs-decode`, `--cuda-graph-max-bs-decode`)
 
-Captures the compute graph on PPU and replays it to eliminate kernel launch overhead, analogous to CUDA Graph on NVIDIA GPUs. Most effective for decode with stable, predictable batch sizes: capture an explicit batch-size list via `--cuda-graph-bs-decode`, or let sizes be bucketed automatically up to `--cuda-graph-max-bs-decode`. Has partial compatibility with most features because graph capture requires fixed control flow and tensor shapes.
+Captures the compute graph on PPU and replays it to eliminate kernel launch overhead, analogous to graph-mode replay on GPUs. Most effective for decode with stable, predictable batch sizes: capture an explicit batch-size list via `--cuda-graph-bs-decode`, or let sizes be bucketed automatically up to `--cuda-graph-max-bs-decode`. Has partial compatibility with most features because graph capture requires fixed control flow and tensor shapes.
 
 ### Speculative Decoding (`--speculative-algorithm`)
 

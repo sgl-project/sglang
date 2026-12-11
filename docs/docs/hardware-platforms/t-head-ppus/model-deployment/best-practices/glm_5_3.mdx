@@ -673,7 +673,7 @@ Platform-measured results (SGLang 0.5.23, W8A8-INT8, 1P1D & MTP; throughput is p
 <Note>
 Known issues for GLM-5.3 on T-Head PPU (same as GLM-5.2):
 
-- LongBench v2 shows a score drop (about 5%) relative to H20, under investigation.
+- LongBench v2 shows a score drop (about 5%) relative to the reference run, under investigation.
 - When the launch command includes `--prefill-attention-backend fa3`:
   - **Do not** add `--disable-chunked-prefix-cache`.
   - With MTP enabled, `--speculative-attention-mode decode` **must** be added.
