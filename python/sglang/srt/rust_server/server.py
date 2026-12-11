@@ -1214,9 +1214,10 @@ class RustServer:
             tiers than the device), for the whole frame, the attached
             ``storage_backend``, ``request_stats`` (by row: a finished
             request's ``meta_info`` keys from scheduler state, which the
-            frontend reports as they are), and the element counts of the
+            frontend reports as they are), the element counts of the
             requests' input candidate weights (``None`` for a request without
-            a selector).
+            a selector), and each request's ``spec_verify_ct`` so far (empty
+            without speculative decoding).
           - ``data``: the raw little-endian numeric buffer: the token ids
             first, as the 8-byte ``array("q")`` bytes the scheduler already
             holds, then every logprob / hidden column as 4-byte elements
@@ -1358,8 +1359,8 @@ class RustServer:
             assert len(header_cols) - extras_start == _EXTRAS_HEADER_COLS, (
                 "_EXTRAS_HEADER_COLS no longer matches the extras families"
             )
-            # An input candidate selector's weights: their header column comes
-            # last (below), their bytes after the extras'.
+            # An input candidate selector's weights: their header column is a
+            # trailing one (below), their bytes after the extras'.
             weights = OptionalArrayColumn(
                 "input_top_logprobs_weights", payload.input_top_logprobs_weights
             )
@@ -1399,6 +1400,7 @@ class RustServer:
             storage_backend,
             stats,
             weights_lens,
+            payload.spec_verify_ct or [],
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
