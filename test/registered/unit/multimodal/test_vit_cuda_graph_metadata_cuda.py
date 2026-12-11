@@ -85,5 +85,22 @@ def test_vit_graph_replays_current_attention_and_position_metadata():
     )
 
 
+def test_vit_graph_result_survives_the_next_replay_of_its_graph():
+    """Callers keep an encoder result while the encoder runs again (the embedding
+    cache, a later pack); replaying the same graph must not rewrite it."""
+    runner = ViTCudaGraphRunner(_VisionTower())
+    cu_seqlens = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+    positions = torch.zeros(4, 1, device="cuda")
+
+    def run(value):
+        x = torch.full((4, 1), value, device="cuda")
+        return runner.run(x, cu_seqlens, None, (positions, positions))
+
+    first = run(1.0)
+    run(2.0)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(first.cpu(), torch.full((4, 1), 5.0))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

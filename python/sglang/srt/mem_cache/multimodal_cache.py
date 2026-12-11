@@ -105,7 +105,9 @@ class MultiModalStaticCache(MultimodalCache):
         mm_hash: Hashable,
         embedding: EmbeddingResult,
         loc: Optional[torch.Tensor] = None,
+        evict: bool = True,
     ) -> bool:
+        """With ``evict=False`` the entry is admitted only into free room."""
         assert isinstance(embedding, EmbeddingResult), embedding
         if mm_hash in self.mm_cache:
             self.mm_cache.move_to_end(mm_hash)
@@ -115,6 +117,8 @@ class MultiModalStaticCache(MultimodalCache):
         data_size = min(storage_size, tensor.element_size() * tensor.numel())
         # An uncacheable video must not evict useful entries on every chunk.
         if data_size > self.max_size:
+            return False
+        if not evict and self.current_size + data_size > self.max_size:
             return False
         while self.current_size + data_size > self.max_size:
             if not self.mm_cache:
