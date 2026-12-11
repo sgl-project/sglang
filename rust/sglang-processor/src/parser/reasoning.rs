@@ -12,13 +12,14 @@ pub const GEMMA4_REASONING_START: &str = "<|channel>thought\n";
 
 /// The `--reasoning-parser` names that select Dynamo's Gemma 4 parser.
 pub fn is_gemma4_reasoning_parser(name: &str) -> bool {
-    matches!(name, "gemma4" | "gemma-4")
+    name.eq_ignore_ascii_case("gemma4") || name.eq_ignore_ascii_case("gemma-4")
 }
 
 /// Build the parser a Python `--reasoning-parser` name selects. Names Dynamo
 /// does not know fall back to its non-forced basic parser.
 fn build_reasoning_parser(server_name: &str) -> ReasoningParserWrapper {
-    let name = match server_name {
+    let lower = server_name.to_ascii_lowercase();
+    let name = match lower.as_str() {
         "deepseek-r1" | "step3p5" => "deepseek_r1",
         "kimi_k2" => "kimi_k25",
         "gpt-oss" => "gpt_oss",
@@ -26,7 +27,7 @@ fn build_reasoning_parser(server_name: &str) -> ReasoningParserWrapper {
         "interns1" => "qwen3",
         // Python forces reasoning for these; R1 is the same `<think>` parser, forced.
         "qwen3-thinking" | "minimax" => "deepseek_r1",
-        _ => server_name,
+        _ => lower.as_str(),
     };
     ReasoningParserType::get_reasoning_parser_from_name(name)
 }
@@ -162,6 +163,12 @@ mod tests {
         let split =
             build_reasoning_parser("qwen3-thinking").detect_and_parse_reasoning("plain", &[]);
         assert_eq!(split.reasoning_text, "plain");
+        let split = build_reasoning_parser("DEEPSEEK-R1")
+            .detect_and_parse_reasoning("think</think>ok", &[]);
+        assert_eq!(
+            (split.reasoning_text.as_str(), split.normal_text.as_str()),
+            ("think", "ok")
+        );
     }
 
     #[test]
