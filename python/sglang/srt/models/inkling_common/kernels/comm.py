@@ -450,7 +450,7 @@ def symm_mem_all_reduce(
         comm is not None
         and not comm.disabled
         and group.world_size in _INKLING_AR_WORLD_SIZES
-        and comm.should_torch_symm_mem_allreduce(input)
+        and comm.fits_buffer(input)
     ):
         n = input.numel()
         num_tokens = input.shape[0] if input.dim() >= 2 else n

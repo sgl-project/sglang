@@ -2846,12 +2846,6 @@ class Envs:
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
     SGLANG_DEBUG_SYMM_MEM = EnvBool(False)
-    # --enable-torch-symm-mem: only all-reduces below this many MiB take the
-    # symmetric-memory path (its staging copies cost more than they save on
-    # large inputs); 0 keeps the built-in limit.
-    SGLANG_TORCH_SYMM_MEM_AR_MAX_MB = EnvInt(0)
-    # --enable-torch-symm-mem: always use the two-shot kernel instead of multimem.
-    SGLANG_TORCH_SYMM_MEM_TWO_SHOT = EnvBool(False)
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)

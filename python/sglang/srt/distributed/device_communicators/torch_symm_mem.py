@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/bf214ca22625e311a2c4c0dfbf7af19128f4919c/vllm/distributed/device_communicators/symm_mem.py
 import logging
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.srt.distributed.device_communicators.all_reduce_utils import (
+    TORCH_SYMM_MEM_ALL_REDUCE_CUTOFFS,
     TORCH_SYMM_MEM_ALL_REDUCE_MAX_SIZES,
 )
 from sglang.srt.environ import envs
@@ -30,6 +31,11 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _device_entry(table: dict, capability: Tuple[int, int]):
+    """Entry keyed by the exact (major, minor) capability, else by the major."""
+    return table.get(capability, table.get(capability[0]))
+
+
 class TorchSymmMemCommunicator:
     """
     Thin wrapper around torch-symmetric-memory collectives.
@@ -44,9 +50,10 @@ class TorchSymmMemCommunicator:
     decline to perform symmetric-memory all-reduce.
     """
 
-    # Mapping: compute capability major -> supported world sizes for multimem
-    # If the current (cc_major, world_size) is not listed, we fall back
-    # to the two-shot path.
+    # Mapping: compute capability major, or a (major, minor) pair that
+    # overrides it -> world sizes whose all_reduce() uses multimem. World
+    # sizes not listed use two-shot. Only all_reduce() reads this; callers
+    # that run multimem on ``self.buffer`` themselves are not affected.
     _WORLD_SIZES_MULTIMEM = {
         9: [4, 6, 8],
         10: [4, 6, 8],
@@ -62,11 +69,9 @@ class TorchSymmMemCommunicator:
         self.disabled = True
         self.buffer = None
         self.max_size = 0
-        # Opt-in: sizes at or above the cap go back to the default all-reduce,
-        # and two-shot can replace multimem where it measures faster.
-        cap_mb = envs.SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.get()
-        self.all_reduce_cap = cap_mb << 20 if cap_mb > 0 else None
-        self.force_two_shot = envs.SGLANG_TORCH_SYMM_MEM_TWO_SHOT.get()
+        # Byte limit of the fast path in should_torch_symm_mem_allreduce().
+        self.all_reduce_max_size = 0
+        self.use_multimem = False
 
         if not torch_symm_mem_available:
             return
@@ -80,7 +85,8 @@ class TorchSymmMemCommunicator:
         self.device = device
         self.group = group
         self.world_size = dist.get_world_size(self.group)
-        self.device_capability = torch.cuda.get_device_capability(device)[0]
+        capability = tuple(torch.cuda.get_device_capability(device))
+        self.device_capability = capability[0]
         supported_max_sizes = TORCH_SYMM_MEM_ALL_REDUCE_MAX_SIZES.get(
             self.device_capability
         )
@@ -111,6 +117,13 @@ class TorchSymmMemCommunicator:
                 # Fused extend kernels are out-of-place, so OUT must hold the
                 # same maximum prefill payload as IN, including tail regions.
                 self.max_size = max(self.max_size, 512 * 1024 * 1024)
+        cutoff = (
+            _device_entry(TORCH_SYMM_MEM_ALL_REDUCE_CUTOFFS, capability) or {}
+        ).get(self.world_size, self.max_size)
+        self.all_reduce_max_size = min(self.max_size, cutoff)
+        self.use_multimem = self.world_size in (
+            _device_entry(self._WORLD_SIZES_MULTIMEM, capability) or ()
+        )
         self.buffer = torch_symm_mem.empty(
             self.max_size // self.dtype.itemsize,
             device=self.device,
@@ -127,19 +140,7 @@ class TorchSymmMemCommunicator:
             return
         self.disabled = False
 
-    def fits_buffer(self, inp: torch.Tensor) -> bool:
-        """
-        Whether a tensor can be staged in the symmetric-memory buffer.
-
-        Conditions:
-          - Communicator must be enabled.
-          - dtype must be bfloat16 (matches kernel + buffer dtype).
-          - Total byte size must be 4-byte aligned (hardware requirement).
-          - Payload must be smaller than the symmetric-memory max size.
-
-        Callers that only reuse ``self.buffer`` use this check; it ignores
-        SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.
-        """
+    def _fits(self, inp: torch.Tensor, limit: int) -> bool:
         if self.disabled:
             return False
         if inp.device != self.device:
@@ -150,24 +151,34 @@ class TorchSymmMemCommunicator:
         # enforce 4-byte alignment
         if inp_size % 4 != 0:
             return False
-        return inp_size < self.max_size
+        return inp_size < limit
+
+    def fits_buffer(self, inp: torch.Tensor) -> bool:
+        """
+        Whether a tensor can be staged in the symmetric-memory buffer.
+
+        Conditions:
+          - Communicator must be enabled.
+          - dtype must be bfloat16 (matches kernel + buffer dtype).
+          - Total byte size must be 4-byte aligned (hardware requirement).
+          - Payload must be smaller than the symmetric-memory max size.
+
+        For callers that run their own kernels on ``self.buffer``; it ignores
+        the all_reduce() cutoff.
+        """
+        return self._fits(inp, self.max_size)
 
     def should_torch_symm_mem_allreduce(self, inp: torch.Tensor):
         """
-        Fast-path eligibility check for a given tensor.
-
-        Requires ``fits_buffer(inp)`` and, when set, a payload smaller than
-        SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.
+        Fast-path eligibility check for all_reduce(): ``fits_buffer(inp)``
+        with the payload also below the per-device cutoff
+        (TORCH_SYMM_MEM_ALL_REDUCE_CUTOFFS), so larger inputs take the
+        default all-reduce.
 
         Returns:
             True if the symmetric-memory path can handle this tensor.
         """
-        if not self.fits_buffer(inp):
-            return False
-        return (
-            self.all_reduce_cap is None
-            or inp.numel() * inp.element_size() < self.all_reduce_cap
-        )
+        return self._fits(inp, self.all_reduce_max_size)
 
     def all_reduce(
         self, inp: torch.Tensor, *, out: Optional[torch.Tensor] = None
@@ -192,11 +203,7 @@ class TorchSymmMemCommunicator:
         if out is None:
             out = torch.empty_like(inp)
         self.buffer[: inp.numel()].copy_(inp.view(-1))
-        if (
-            not self.force_two_shot
-            and self.world_size
-            in self._WORLD_SIZES_MULTIMEM.get(self.device_capability, ())
-        ):
+        if self.use_multimem:
             torch.ops.symm_mem.multimem_all_reduce_(
                 self.buffer[: inp.numel()], "sum", self.group.group_name
             )
