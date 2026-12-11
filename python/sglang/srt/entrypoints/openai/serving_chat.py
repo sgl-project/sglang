@@ -135,6 +135,7 @@ from sglang.srt.parser.jinja_template_utils import (
 from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
+    GptOssDetector,
     IQuestQ1ReasoningDetector,
     ReasoningParser,
 )
@@ -592,6 +593,27 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             set_request_answer_frame(sampling_params, ANSWER_FRAME_OFF)
 
+    def _resolve_reasoning_detector(self):
+        detector = self._reasoning_detector
+        if detector is None and self.reasoning_parser:
+            try:
+                detector = ReasoningParser(
+                    model_type=self.reasoning_parser,
+                    stream_reasoning=True,
+                    tokenizer=self.tokenizer_manager.tokenizer,
+                ).detector
+            except ValueError:
+                detector = None
+        return detector
+
+    def _reasoning_think_tokens(self) -> tuple[str, str] | None:
+        detector = self._resolve_reasoning_detector()
+        if isinstance(detector, (ResponseTemplateReasoningDetector, GptOssDetector)):
+            return None
+        if isinstance(detector, BaseReasoningFormatDetector):
+            return detector.think_start_token, detector.think_end_token
+        return "<think>", "</think>"
+
     def _handle_last_assistant_message(
         self,
         messages: list[dict[str, Any]],
@@ -601,7 +623,7 @@ class OpenAIServingChat(OpenAIServingBase):
         Handle continue_final_message feature: separate final assistant message.
 
         If continue_final_message is enabled and the last message is from assistant,
-        extract its content and remove it from the message list.
+        extract its content (and any reasoning_content) and remove it from the message list.
         Otherwise, convert a final text reply to a user message only when
         it has no reasoning_content for the template to render.
 
@@ -614,19 +636,47 @@ class OpenAIServingChat(OpenAIServingBase):
         Returns:
             Tuple of (processed_messages, assistant_prefix)
             - processed_messages: Messages with last assistant message handled appropriately
-            - assistant_prefix: Content of the last assistant message (string only), or None
+            - assistant_prefix: Prefix of the last assistant message (string only), or None
         """
         assistant_prefix = None
         if messages and messages[-1].get("role") == "assistant":
             last_content = messages[-1].get("content")
+            last_reasoning = messages[-1].get("reasoning_content")
+            if last_reasoning is None:
+                last_reasoning = messages[-1].get("reasoning")
+            if (
+                last_content is None
+                and request.continue_final_message
+                and isinstance(last_reasoning, str)
+            ):
+                last_content = ""
             # Only process string content, ignore multimodal content (lists)
             if isinstance(last_content, str):
                 if request.continue_final_message:
-                    # Extract content and remove the assistant message
-                    assistant_prefix = last_content
+                    think_tokens = (
+                        self._reasoning_think_tokens()
+                        if isinstance(last_reasoning, str) and last_reasoning
+                        else None
+                    )
+                    if think_tokens is not None:
+                        think_start, think_end = think_tokens
+                        if last_content:
+                            if think_end and think_end not in last_reasoning:
+                                sep = "" if last_reasoning.endswith("\n") else "\n"
+                                body = f"{last_reasoning}{sep}{think_end}\n\n{last_content}"
+                            else:
+                                body = f"{last_reasoning}\n\n{last_content}"
+                        else:
+                            body = last_reasoning
+                        if think_start and not body.startswith(think_start):
+                            assistant_prefix = f"{think_start}\n{body}"
+                        else:
+                            assistant_prefix = body
+                    else:
+                        assistant_prefix = last_content
                     request._continuation_prefix = assistant_prefix
                     messages = messages[:-1]
-                elif messages[-1].get("reasoning_content") is None:
+                elif last_reasoning is None:
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
@@ -661,7 +711,7 @@ class OpenAIServingChat(OpenAIServingBase):
         Returns:
             Updated prompt_ids with assistant prefix appended
         """
-        detector = self._reasoning_detector
+        detector = self._resolve_reasoning_detector()
         if isinstance(detector, ResponseTemplateReasoningDetector):
             prompt = self.tokenizer_manager.tokenizer.decode(
                 prompt_ids,
@@ -669,6 +719,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 spaces_between_special_tokens=False,
             )
             assistant_prefix = detector.answer_opener(prompt) + assistant_prefix
+        else:
+            think_tokens = self._reasoning_think_tokens()
+            think_start = think_tokens[0] if think_tokens is not None else ""
+            if think_start and assistant_prefix.startswith(think_start):
+                prompt = self.tokenizer_manager.tokenizer.decode(
+                    prompt_ids,
+                    skip_special_tokens=False,
+                    spaces_between_special_tokens=False,
+                )
+                if prompt.rstrip().endswith(think_start):
+                    assistant_prefix = assistant_prefix[len(think_start) :]
+                    if prompt.endswith("\n") and assistant_prefix.startswith("\n"):
+                        assistant_prefix = assistant_prefix[1:]
         encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
         if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
             encoded = encoded[1:]

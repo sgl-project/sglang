@@ -4679,6 +4679,214 @@ class ServingChatTestCase(CustomTestCase):
                         (*expected, []),
                     )
 
+    def test_continued_final_message_preserves_reasoning_content(self):
+        self._setup_fallback("qwen3")
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+
+        # Case 1: reasoning_content only (empty content) when the generation prompt
+        # already ends with `<think>\n` -> avoid duplicate `<think>`, keep reasoning open.
+        prompt_with_think = "<|im_start|>assistant\n<think>\n"
+        self.tm.tokenizer.apply_chat_template.return_value = prompt_with_think
+        self.tm.tokenizer.decode.side_effect = lambda ids, **kw: "".join(
+            chr(i) for i in ids
+        )
+        self.tm.tokenizer.encode.side_effect = lambda text, **kw: (
+            text if isinstance(text, list) else [ord(c) for c in text]
+        )
+        fields_open = {
+            "messages": [
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step 1: check rows.",
+                    "content": "",
+                },
+            ],
+            "continue_final_message": True,
+            "separate_reasoning": True,
+        }
+        adapted, _ = self._convert_rendered_as("", **fields_open)
+        self.assertIs(
+            get_request_reasoning_open(adapted.sampling_params.get("custom_params")),
+            True,
+        )
+        rendered_text = "".join(chr(t) for t in adapted.input_ids)
+        self.assertEqual(rendered_text, prompt_with_think + "Step 1: check rows.")
+        for stream in (False, True):
+            self.assertEqual(
+                self._served(
+                    self._stopped_on_token(" Step 2.</think>\n\n42", 2),
+                    stream,
+                    **fields_open,
+                ),
+                (" Step 2.", "\n\n42", []),
+            )
+
+        # Case 2: reasoning_content + non-empty content -> close `<think>` before
+        # content and parse continuation directly into `content`.
+        fields_closed = {
+            "messages": [
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step 1: check rows.",
+                    "content": "Final answer: ",
+                },
+            ],
+            "continue_final_message": True,
+            "separate_reasoning": True,
+        }
+        adapted_closed, _ = self._convert_rendered_as("", **fields_closed)
+        self.assertIs(
+            get_request_reasoning_open(
+                adapted_closed.sampling_params.get("custom_params")
+            ),
+            False,
+        )
+        rendered_closed = "".join(chr(t) for t in adapted_closed.input_ids)
+        self.assertEqual(
+            rendered_closed,
+            prompt_with_think + "Step 1: check rows.\n</think>\n\nFinal answer: ",
+        )
+        for stream in (False, True):
+            self.assertEqual(
+                self._served(
+                    self._stopped_on_token("42", 2),
+                    stream,
+                    **fields_closed,
+                ),
+                (
+                    "",
+                    "42",
+                    [],
+                ),
+            )
+
+        # Case 3: generation prompt does NOT open `<think>` -> emit `<think>\n`.
+        prompt_without_think = "<|im_start|>assistant\n"
+        self.tm.tokenizer.apply_chat_template.return_value = prompt_without_think
+        adapted_unopened, _ = self._convert_rendered_as("", **fields_open)
+        rendered_unopened = "".join(chr(t) for t in adapted_unopened.input_ids)
+        self.assertEqual(
+            rendered_unopened, prompt_without_think + "<think>\nStep 1: check rows."
+        )
+
+    def test_continued_final_message_skips_reasoning_prefix_for_template_detector(
+        self,
+    ):
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "beam", "tool_call_parser": "beam"}
+        )
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+
+        prompt = "<|start|>assistant"
+        self.tm.tokenizer.apply_chat_template.return_value = prompt
+        self.tm.tokenizer.decode.side_effect = lambda ids, **kw: "".join(
+            chr(i) for i in ids
+        )
+        self.tm.tokenizer.encode.side_effect = lambda text, **kw: (
+            text if isinstance(text, list) else [ord(c) for c in text]
+        )
+
+        req_with_content = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "Ans",
+                },
+            ],
+            continue_final_message=True,
+        )
+        adapted, _ = self._convert_rendered_as("", request=req_with_content)
+        self.assertEqual(req_with_content._continuation_prefix, "Ans")
+        rendered_text = "".join(chr(t) for t in adapted.input_ids)
+        self.assertEqual(rendered_text, f"{prompt}<|channel|>final<|message|>Ans")
+        self.assertNotIn("<think>", rendered_text)
+
+        req_without_content = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "",
+                },
+            ],
+            continue_final_message=True,
+        )
+        adapted_empty, _ = self._convert_rendered_as("", request=req_without_content)
+        self.assertEqual(req_without_content._continuation_prefix, "")
+        self.assertEqual("".join(chr(t) for t in adapted_empty.input_ids), prompt)
+
+        # GptOssDetector also uses channel framing (`<|channel|>analysis...<|end|>`
+        # followed by a separate final channel opener), so skip flat think markup.
+        self.tm._config_overrides.pop("reasoning_parser", None)
+        self.tm._config_overrides.pop("tool_call_parser", None)
+        self._setup_fallback("gpt-oss")
+        self.assertEqual(self.chat.reasoning_parser, "gpt-oss")
+        req_gpt_oss = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "Ans",
+                },
+            ],
+            continue_final_message=True,
+        )
+        _, prefix_gpt_oss = self.chat._handle_last_assistant_message(
+            [
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "Ans",
+                },
+            ],
+            req_gpt_oss,
+        )
+        self.assertEqual(prefix_gpt_oss, "Ans")
+        self.assertEqual(req_gpt_oss._continuation_prefix, "Ans")
+
+        # Callers that do not coerce `content=None` before `_handle_last_assistant_message`
+        # (such as the dsv32 encoding path) should still preserve `reasoning_content`.
+        self._setup_fallback("qwen3")
+        req_null_content = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step 1",
+                    "content": None,
+                },
+            ],
+            continue_final_message=True,
+        )
+        remaining, prefix_null = self.chat._handle_last_assistant_message(
+            [
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step 1",
+                    "content": None,
+                },
+            ],
+            req_null_content,
+        )
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(prefix_null, "<think>\nStep 1")
+        self.assertEqual(req_null_content._continuation_prefix, "<think>\nStep 1")
+
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
