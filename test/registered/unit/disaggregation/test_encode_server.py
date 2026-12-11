@@ -244,23 +244,22 @@ class TestEncoderCacheIdentity(CustomTestCase):
             override.restore()
 
     def test_glm5_next_video_preserves_encoder_item_and_part_order(self):
-        encoder = MMEncoder.__new__(MMEncoder)
-        encoder.rank = 0
-        encoder.model_type = "glm5_next"
-        encoder.cache_namespace = "sha256:" + "12" * 32
-        encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        encoder.preprocessor.model_type = encoder.model_type
-        encoder._stage_embedding_batch = Mock()
-
+        enc, prep_obj = object.__new__(MMEncoder), object.__new__(EncoderPreprocessor)
+        prep_obj.model_type = "glm5_next"
+        enc.__dict__.update(
+            rank=0,
+            model_type="glm5_next",
+            cache_namespace="sha256:" + "12" * 32,
+            preprocessor=prep_obj,
+            _stage_embedding_batch=Mock(),
+        )
         grids = torch.tensor([[2, 2, 4], [3, 2, 2]])
         patches = torch.arange(56, dtype=torch.float32).reshape(28, 2)
-        preprocess = EncoderPreprocessResult(
-            mm_inputs={"pixel_values_videos": patches, "video_grid_thw": grids},
-            grid_thw=grids,
-            token_counts=[4, 3],
+        prep = EncoderPreprocessResult(
+            {"pixel_values_videos": patches, "video_grid_thw": grids}, grids, [4, 3]
         )
         model = SimpleNamespace(
-            visual=lambda pixels, grid_thw: pixels[::4], use_data_parallel=False
+            visual=lambda p, grid_thw: p[::4], use_data_parallel=False
         )
         seen_grids = []
 
@@ -269,51 +268,29 @@ class TestEncoderCacheIdentity(CustomTestCase):
             seen_grids.append(items[0].video_grid_thw.tolist())
             return Glm5NextForConditionalGeneration.get_video_feature(model, items)
 
-        ctx = EncodeContext(
-            req_id="video-parts",
-            modality=Modality.VIDEO,
-            preprocess_result=preprocess,
-            get_feature_fn=encode,
-            mm_feature=patches,
-            num_items=2,
-            items_per_req=[1, 1],
-            aux_data={},
-            str_mm_hashes=None,
-            use_global_cache=False,
-            is_health_check=True,
-        )
+        args = ("video-parts", Modality.VIDEO, prep, encode, patches, 2, [1, 1])
+        ctx = EncodeContext(*args, {}, None, False, True)
         with get_context().override_server_args(enable_prefix_mm_cache=False):
-            direct = asyncio.run(
-                encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
-            )
-            # The global cache miss path can encode a subset in a different order.
-            misses = encoder._encode_missing(
-                patches, preprocess, [1, 0], Modality.VIDEO, encode
-            )
+            direct = asyncio.run(enc._compute_direct_embedding(ctx, keep_on_gpu=False))
+            misses = enc._encode_missing(patches, prep, [1, 0], Modality.VIDEO, encode)
         self.assertEqual(seen_grids, [grids.tolist(), grids.flip(0).tolist()])
         torch.testing.assert_close(direct, patches[::4])
         torch.testing.assert_close(misses[0], direct[4:])
         torch.testing.assert_close(misses[1], direct[:4])
 
-        sizes = encoder._stage_embeddings(
-            ctx,
-            [dict(req_id=ctx.req_id, num_parts=2, part_idx=i) for i in range(2)],
-            direct,
-            keep_on_gpu=False,
-        )
-        self.assertEqual([entry[1] for entry in sizes], [4, 3])
-        first, second = encoder._stage_embedding_batch.call_args.args[0]
+        reqs = [dict(req_id=ctx.req_id, num_parts=2, part_idx=i) for i in range(2)]
+        sizes = enc._stage_embeddings(ctx, reqs, direct, keep_on_gpu=False)
+        self.assertEqual([s[1] for s in sizes], [4, 3])
+        first, second = enc._stage_embedding_batch.call_args.args[0]
         self.assertEqual((first.part_idx, second.part_idx), (0, 1))
-        receiver = MultiModalEmbeddingData.from_embedding_data(
-            second, model_type=encoder.model_type
+        recv = MultiModalEmbeddingData.from_embedding_data(
+            second, model_type="glm5_next"
         )
-        receiver.add(first)
-        self.assertTrue(receiver.ready)
+        recv.add(first)
+        self.assertTrue(recv.ready)
+        torch.testing.assert_close(recv.get_mm_extra_meta()["video_grid_thw"], grids)
         torch.testing.assert_close(
-            receiver.get_mm_extra_meta()["video_grid_thw"], grids
-        )
-        torch.testing.assert_close(
-            receiver.get_embedding(is_concat=True)[Modality.VIDEO], direct
+            recv.get_embedding(is_concat=True)[Modality.VIDEO], direct
         )
 
     def test_grid_content_and_namespace_identify_each_embedding(self):

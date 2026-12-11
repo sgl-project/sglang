@@ -11,18 +11,7 @@ import torch
 from transformers import BatchFeature
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers import io_struct, mm_utils
-from sglang.srt.managers.io_struct import (
-    TokenizedGenerateReqInput,
-    msgpack_decode,
-    msgpack_encode,
-)
-from sglang.srt.managers.mm_utils import pad_mm_tokens
-from sglang.srt.managers.req_types import (
-    MultimodalDataItem,
-    MultimodalInputs,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers import io_struct, mm_utils, req_types
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import estimate_shm_bytes
@@ -243,307 +232,230 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     )
 
 
-def _glm5_next_processor():
-    processor = _processor()
-    processor.hf_config = SimpleNamespace(
-        model_type="glm5_next",
-        image_token_id=99,
-        video_start_token_id=101,
+_NS, _I, _V = SimpleNamespace, Modality.IMAGE, Modality.VIDEO
+_ITEM = req_types.MultimodalDataItem
+_MM_IN, _MM_OUT = req_types.MultimodalInputs, req_types.MultimodalProcessorOutput
+
+
+def _glm5_next_processor(pixel_dtype=None):
+    proc, vc = _processor(), _NS(spatial_merge_size=2)
+    cfg = _NS(
+        **dict(model_type="glm5_next", image_token_id=99, video_start_token_id=101),
         video_end_token_id=102,
-        vision_config=SimpleNamespace(spatial_merge_size=2),
+        vision_config=vc,
     )
-    processor.processor_fingerprint = "sha256:" + "12" * 32
-    processor.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
-    processor._processor = SimpleNamespace()
-    processor._tokenizer = None
-    processor.mm_processor_executor = None
-    processor.video_config = {}
-    processor._pixel_values_dtype = None
-    processor.precompute_hash_before_cpu_transfer = False
-    processor._feature_transport = SimpleNamespace(
-        prepare_mm_items_for_transport=lambda items: items
+    proc.hf_config, proc.processor_fingerprint = cfg, "sha256:" + "12" * 32
+    proc.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+    proc._processor, proc._tokenizer, proc.mm_processor_executor = _NS(), None, None
+    proc.video_config, proc._pixel_values_dtype = {}, pixel_dtype
+    proc.precompute_hash_before_cpu_transfer = False
+    proc._feature_transport = _NS(prepare_mm_items_for_transport=lambda items: items)
+    proc.ATTR_NAME_TO_MODALITY = dict(image_grid_thw=_I, pixel_values=_I) | dict(
+        video_grid_thw=_V, pixel_values_videos=_V
     )
-    processor.ATTR_NAME_TO_MODALITY = {
-        "image_grid_thw": Modality.IMAGE,
-        "pixel_values": Modality.IMAGE,
-        "video_grid_thw": Modality.VIDEO,
-        "pixel_values_videos": Modality.VIDEO,
-    }
-    processor.FEATURE_NAMES = ["pixel_values", "pixel_values_videos"]
-    return processor
+    proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos"]
+    return proc
 
 
-def _glm5_next_hf_fixture(processor, media):
-    ids = [1]
-    grids = {Modality.IMAGE: [], Modality.VIDEO: []}
-    offsets = {Modality.IMAGE: [], Modality.VIDEO: []}
-    frames = []
-    for modality, t, h, w, num_frames in media:
-        grids[modality].append((t, h, w))
-        if modality == Modality.VIDEO:
-            frames.append(torch.zeros((num_frames, 2, 2, 3), dtype=torch.uint8))
+def _glm5_next_hf_fixture(proc, media):
+    ids, frames, grids, offsets = [1], [], {_I: [], _V: []}, {_I: [], _V: []}
+
+    def add_span(mod, n_toks):
+        s = len(ids)
+        ids.extend([99] * n_toks)
+        offsets[mod].append((s, len(ids) - 1))
+
+    for mod, t, h, w, n_frames in media:
+        grids[mod].append((t, h, w))
+        if mod == _V:
+            frames.append(torch.zeros((n_frames, 2, 2, 3), dtype=torch.uint8))
             ids.append(101)
-            for index in range(t):
-                ids.extend([11] * (index + 1))  # Non-uniform timestamp token lengths.
-                start = len(ids)
-                ids.extend([99] * (h * w // 4))
-                offsets[modality].append((start, len(ids) - 1))
+            for idx in range(t):
+                ids.extend([11] * (idx + 1))  # Non-uniform timestamp lengths.
+                add_span(mod, h * w // 4)
             ids.append(102)
         else:
             ids.append(103)
-            start = len(ids)
-            ids.extend([99] * (t * h * w // 4))
-            offsets[modality].append((start, len(ids) - 1))
+            add_span(mod, t * h * w // 4)
             ids.append(104)
         ids.append(12)
 
     ret = BatchFeature({"input_ids": torch.tensor([ids])})
     ret["attention_mask"] = torch.ones_like(ret.input_ids)
-    for modality, feature_field in [
-        (Modality.IMAGE, "pixel_values"),
-        (Modality.VIDEO, "pixel_values_videos"),
-    ]:
-        if grids[modality]:
-            ret[f"{modality.name.lower()}_grid_thw"] = torch.tensor(
-                grids[modality], dtype=torch.int32
-            )
-            patch_rows = sum(t * h * w for t, h, w in grids[modality])
-            ret[feature_field] = torch.arange(
-                patch_rows * 3, dtype=torch.float32
-            ).reshape(patch_rows, 3)
-    images = [object() for _ in grids[Modality.IMAGE]]
-    processor.load_mm_data = AsyncMock(
-        return_value=BaseMultiModalProcessorOutput(
-            input_text="prompt", images=images, videos=frames
-        )
+    for mod, field in ((_I, "pixel_values"), (_V, "pixel_values_videos")):
+        if grids[mod]:
+            grid_t = torch.tensor(grids[mod], dtype=torch.int32)
+            ret[f"{mod.name.lower()}_grid_thw"] = grid_t
+            rows = sum(t * h * w for t, h, w in grids[mod])
+            ret[field] = torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 3)
+    images = [object() for _ in grids[_I]]
+    mm_out = BaseMultiModalProcessorOutput("prompt", images=images, videos=frames)
+    proc.load_mm_data = AsyncMock(return_value=mm_out)
+    proc.process_mm_data = Mock(return_value=ret)
+    req = _NS(video_data=["fixture"] * len(frames))
+    return asyncio.run(proc.process_mm_data_async(images, "prompt", req)), ret, offsets
+
+
+def _rope(proc, input_ids, ret, mask=None):
+    return MRotaryEmbedding.get_rope_index_glm4v(
+        input_ids=input_ids,
+        hf_config=proc.hf_config,
+        image_grid_thw=ret.get("image_grid_thw"),
+        video_grid_thw=ret.get("video_grid_thw"),
+        attention_mask=mask,
     )
-    processor.process_mm_data = Mock(return_value=ret)
-    request = SimpleNamespace(video_data=["fixture"] * len(frames))
-    output = asyncio.run(processor.process_mm_data_async(images, "prompt", request))
-    return output, ret, offsets
+
+
+def _item(modality, **kw):
+    return req_types.MultimodalDataItem(modality=modality, **kw)
+
+
+def _split_video(n, h=2, w=2, pixel_dtype=None):
+    proc, toks = _glm5_next_processor(pixel_dtype=pixel_dtype), h * w // 4
+    src = torch.arange(n * h * w * 3, dtype=torch.float32).reshape(n * h * w, 3)
+    offs = [((toks + 1) * i + 1, (toks + 1) * i + toks) for i in range(n)]
+    grid = {"video_grid_thw": torch.tensor([[n, h, w]])}
+    parent = _item(_V, feature=src, offsets=offs, model_specific_data=grid)
+    return proc._postprocess_mm_items_before_transport([parent], images=[]), src
+
+
+def _tok_req(items):
+    return io_struct.TokenizedGenerateReqInput(
+        **dict(input_text="", input_ids=array("q", [1]), input_embeds=None),
+        **dict(mm_inputs=_MM_OUT(mm_items=items), token_type_ids=None),
+        **dict(sampling_params=SamplingParams(), return_logprob=False),
+        **dict(logprob_start_len=0, top_logprobs_num=0, token_ids_logprob=None),
+        stream=False,
+    )
 
 
 @pytest.mark.parametrize(
     "media",
     [
-        [
-            (Modality.VIDEO, 1, 2, 4, 1)
-        ],  # HF yields one temporal patch from a one-frame clip.
-        [(Modality.VIDEO, 3, 4, 2, 6)],
-        [
-            (Modality.VIDEO, 2, 2, 4, 4),
-            (Modality.IMAGE, 1, 2, 2, 0),
-            (Modality.VIDEO, 3, 4, 4, 6),
-            (Modality.IMAGE, 1, 4, 2, 0),
-        ],
-        [(Modality.IMAGE, 1, 2, 2, 0), (Modality.IMAGE, 1, 2, 4, 0)],
+        [(_V, 1, 2, 4, 1)],  # One temporal patch from a one-frame clip.
+        [(_V, 3, 4, 2, 6)],
+        [(_V, 2, 2, 4, 4), (_I, 1, 2, 2, 0), (_V, 3, 4, 4, 6), (_I, 1, 4, 2, 0)],
+        [(_I, 1, 2, 2, 0), (_I, 1, 2, 4, 0)],
     ],
 )
 def test_glm5_next_video_items_and_mrope_match_hf_layout(media):
-    processor = _glm5_next_processor()
-    output, ret, offsets = _glm5_next_hf_fixture(processor, media)
-    assert output.input_ids == ret.input_ids[0].tolist()
-    images = [item for item in output.mm_items if item.is_image()]
-    videos = [item for item in output.mm_items if item.is_video()]
-    assert [item.offsets for item in images] == [
-        [offset] for offset in offsets[Modality.IMAGE]
-    ]
-    assert [item.offsets for item in videos] == [
-        [offset] for offset in offsets[Modality.VIDEO]
-    ]
-    if images:
-        assert torch.equal(
-            torch.cat([item.feature for item in images]), ret.pixel_values
-        )
-        assert torch.equal(
-            torch.cat([item.image_grid_thw for item in images]), ret.image_grid_thw
-        )
-    if videos:
-        expected_grids = [
-            [1, h, w] for t, h, w in ret.video_grid_thw.tolist() for _ in range(t)
-        ]
-        assert [item.video_grid_thw[0].tolist() for item in videos] == expected_grids
-        assert all(
-            item.video_grid_thw.dtype == ret.video_grid_thw.dtype for item in videos
-        )
-        assert torch.equal(
-            torch.cat([item.feature for item in videos]), ret.pixel_values_videos
-        )
-        assert [len(item.feature) for item in videos] == [
-            h * w for _, h, w in expected_grids
-        ]
-        labels = [f"video-{index}" for index in range(len(ret.video_grid_thw))]
-        attach_mm_routing_labels(output.mm_items, {"video": labels})
-        assert [item.routing_label for item in videos] == [
-            label
-            for label, (t, _, _) in zip(labels, ret.video_grid_thw.tolist())
-            for _ in range(t)
-        ]
-    assert MultimodalInputs.from_processor_output(output).compute_mm_token_counts() == (
-        sum(end - start + 1 for start, end in offsets[Modality.IMAGE]),
-        0,
-        sum(end - start + 1 for start, end in offsets[Modality.VIDEO]),
-    )
+    proc = _glm5_next_processor()
+    out, ret, offs = _glm5_next_hf_fixture(proc, media)
+    assert out.input_ids == ret.input_ids[0].tolist()
+    imgs = [i for i in out.mm_items if i.is_image()]
+    vids = [i for i in out.mm_items if i.is_video()]
+    assert [i.offsets for i in imgs] == [[o] for o in offs[_I]]
+    assert [i.offsets for i in vids] == [[o] for o in offs[_V]]
+    if imgs:
+        assert torch.equal(torch.cat([i.feature for i in imgs]), ret.pixel_values)
+        ig = torch.cat([i.image_grid_thw for i in imgs])
+        assert torch.equal(ig, ret.image_grid_thw)
+    if vids:
+        vgrid = ret.video_grid_thw.tolist()
+        exp_grids = [[1, h, w] for t, h, w in vgrid for _ in range(t)]
+        assert [i.video_grid_thw[0].tolist() for i in vids] == exp_grids
+        assert all(i.video_grid_thw.dtype == ret.video_grid_thw.dtype for i in vids)
+        vcat = torch.cat([i.feature for i in vids])
+        assert torch.equal(vcat, ret.pixel_values_videos)
+        assert [len(i.feature) for i in vids] == [h * w for _, h, w in exp_grids]
+        labels = [f"video-{idx}" for idx in range(len(vgrid))]
+        attach_mm_routing_labels(out.mm_items, {"video": labels})
+        exp_lbls = [lbl for lbl, (t, _, _) in zip(labels, vgrid) for _ in range(t)]
+        assert [i.routing_label for i in vids] == exp_lbls
+    n_img = sum(e - s + 1 for s, e in offs[_I])
+    n_vid = sum(e - s + 1 for s, e in offs[_V])
+    counts = _MM_IN.from_processor_output(out).compute_mm_token_counts()
+    assert counts == (n_img, 0, n_vid)
 
-    expected, delta = MRotaryEmbedding.get_rope_index_glm4v(
-        input_ids=ret.input_ids,
-        hf_config=processor.hf_config,
-        image_grid_thw=ret.get("image_grid_thw"),
-        video_grid_thw=ret.get("video_grid_thw"),
-        attention_mask=ret.attention_mask,
-    )
-    assert torch.equal(output.mrope_positions, expected.squeeze(1))
-    assert torch.equal(output.mrope_position_delta, delta)
-    # Reversed items check prompt ordering within each modality.
-    positions, actual_delta = processor.compute_mrope_positions(
-        output.input_ids, output.mm_items[::-1]
-    )
-    assert torch.equal(positions, output.mrope_positions)
-    assert torch.equal(actual_delta, delta)
-    processor.hf_config.model_type = "glm4v"
-    legacy, _, _ = _glm5_next_hf_fixture(processor, media)
-    positions, actual_delta = processor.compute_mrope_positions(
-        legacy.input_ids, legacy.mm_items
-    )
-    assert torch.equal(positions, output.mrope_positions)
-    assert torch.equal(actual_delta, delta)
+    expected, delta = _rope(proc, ret.input_ids, ret, ret.attention_mask)
+    assert torch.equal(out.mrope_positions, expected.squeeze(1))
+    assert torch.equal(out.mrope_position_delta, delta)
+    # Reversed items check prompt ordering; legacy model_type="glm4v" stays identical.
+    pos, d = proc.compute_mrope_positions(out.input_ids, out.mm_items[::-1])
+    assert torch.equal(pos, out.mrope_positions) and torch.equal(d, delta)
+    proc.hf_config.model_type = "glm4v"
+    legacy, _, _ = _glm5_next_hf_fixture(proc, media)
+    pos, d = proc.compute_mrope_positions(legacy.input_ids, legacy.mm_items)
+    assert torch.equal(pos, out.mrope_positions) and torch.equal(d, delta)
 
 
-def test_glm5_next_scheduler_recomputes_from_unpadded_ids_with_session_prefix():
-    processor = _glm5_next_processor()
-    output, ret, _ = _glm5_next_hf_fixture(processor, [(Modality.VIDEO, 2, 2, 4, 4)])
-    prefix = array("q", [55, 56, 57])
-    original_ids = array("q", output.input_ids)
-    ids_with_prefix = prefix + original_ids
-    mm_inputs = MultimodalInputs.from_processor_output(output)
-    mm_inputs.mrope_positions = mm_inputs.mrope_position_delta = None
-    padded_prompt = prefix + pad_mm_tokens(original_ids, mm_inputs)
-    SessionController.adjust_mm_offsets(len(prefix), mm_inputs, padded_prompt)
-    req = SimpleNamespace(
-        origin_input_ids=padded_prompt,
-        origin_input_ids_unpadded=ids_with_prefix,
-        multimodal_inputs=mm_inputs,
+def test_scheduler_mrope_recompute_uses_unpadded_or_expanded_padded_ids():
+    proc = _glm5_next_processor()
+    out, ret, _ = _glm5_next_hf_fixture(proc, [(_V, 2, 2, 4, 4)])
+    pfx, orig = array("q", [55, 56, 57]), array("q", out.input_ids)
+    ids_pfx, mm = pfx + orig, _MM_IN.from_processor_output(out)
+    mm.mrope_positions = mm.mrope_position_delta = None
+    padded = pfx + mm_utils.pad_mm_tokens(orig, mm)
+    SessionController.adjust_mm_offsets(len(pfx), mm, padded)
+    req = _NS(
+        origin_input_ids=padded, origin_input_ids_unpadded=ids_pfx, multimodal_inputs=mm
     )
     assert req.origin_input_ids != req.origin_input_ids_unpadded
     assert len(req.origin_input_ids) == len(req.origin_input_ids_unpadded)
-    Scheduler._maybe_compute_mrope_positions(
-        SimpleNamespace(_mm_processor=processor), req
-    )
-    expected, delta = MRotaryEmbedding.get_rope_index_glm4v(
-        input_ids=torch.tensor([list(ids_with_prefix)]),
-        hf_config=processor.hf_config,
-        video_grid_thw=ret.video_grid_thw,
-        image_grid_thw=None,
-        attention_mask=None,
-    )
-    assert torch.equal(mm_inputs.mrope_positions, expected.squeeze(1))
-    assert torch.equal(mm_inputs.mrope_position_delta, delta)
+    Scheduler._maybe_compute_mrope_positions(_NS(_mm_processor=proc), req)
+    expected, delta = _rope(proc, torch.tensor([list(ids_pfx)]), ret)
+    assert torch.equal(mm.mrope_positions, expected.squeeze(1))
+    assert torch.equal(mm.mrope_position_delta, delta)
 
-
-def test_scheduler_recomputes_mrope_from_padded_ids_when_padding_expands():
-    padded_ids = array("q", [1, 1001, 1002, 2])
-    unpadded_ids = array("q", [1, 99, 2])
-    positions = torch.arange(len(padded_ids)).expand(3, -1)
-    delta = torch.zeros(1, 1, dtype=torch.long)
-    processor = Mock()
-    processor.compute_mrope_positions.return_value = (positions, delta)
-    mm_inputs = SimpleNamespace(mm_items=[object()], mrope_positions=None)
-    req = SimpleNamespace(
-        origin_input_ids=padded_ids,
-        origin_input_ids_unpadded=unpadded_ids,
-        multimodal_inputs=mm_inputs,
-    )
-
-    Scheduler._maybe_compute_mrope_positions(
-        SimpleNamespace(_mm_processor=processor), req
-    )
-
-    processor.compute_mrope_positions.assert_called_once_with(
-        padded_ids, mm_inputs.mm_items
-    )
-    assert mm_inputs.mrope_positions is positions
-    assert mm_inputs.mrope_position_delta is delta
+    # Expanded padding must pass padded IDs to compute_mrope_positions.
+    pad_ids, unpad_ids = array("q", [1, 1001, 1002, 2]), array("q", [1, 99, 2])
+    pos = torch.arange(len(pad_ids)).expand(3, -1)
+    d = torch.zeros(1, 1, dtype=torch.long)
+    mproc = Mock(compute_mrope_positions=Mock(return_value=(pos, d)))
+    emm = _NS(mm_items=[object()], mrope_positions=None)
+    ereq = _NS(origin_input_ids=pad_ids, origin_input_ids_unpadded=unpad_ids)
+    ereq.multimodal_inputs = emm
+    Scheduler._maybe_compute_mrope_positions(_NS(_mm_processor=mproc), ereq)
+    mproc.compute_mrope_positions.assert_called_once_with(pad_ids, emm.mm_items)
+    assert emm.mrope_positions is pos and emm.mrope_position_delta is d
 
 
 def _raw_video(**overrides):
-    fields = dict(
-        modality=Modality.VIDEO,
-        feature=torch.arange(48).reshape(16, 3),
-        offsets=[(1, 2), (5, 6)],
-        model_specific_data={"video_grid_thw": torch.tensor([[2, 2, 4]])},
-    )
-    return MultimodalDataItem(**(fields | overrides))
+    grid = {"video_grid_thw": torch.tensor([[2, 2, 4]])}
+    feat = torch.arange(48).reshape(16, 3)
+    base = dict(modality=_V, feature=feat, offsets=[(1, 2), (5, 6)])
+    return _ITEM(**(base | {"model_specific_data": grid} | overrides))
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"offsets": [(1, 2)]},
-        {"offsets": [(1, 2), (5, 7)]},
-        {"offsets": [(1, 2), (2, 3)]},
-        {"feature": torch.zeros(15, 3)},
-        {"format": MultimodalInputFormat.PRECOMPUTED_EMBEDDING},
-        {"format": MultimodalInputFormat.PROCESSOR_OUTPUT},
-        {
-            "model_specific_data": {
-                "video_grid_thw": torch.tensor([[2, 2, 4]]),
-                "dp_decode_sharded": True,
-            }
-        },
-    ],
-)
-def test_glm5_next_keeps_unproven_video_layout(overrides):
-    processor = _glm5_next_processor()
-    parent = _raw_video(**overrides)
-    assert (
-        processor._postprocess_mm_items_before_transport([parent], images=[])[0]
-        is parent
-    )
-
-
-def test_glm5_next_keeps_precomputed_video_as_one_item():
-    processor = _glm5_next_processor()
-    embeddings = torch.zeros(4, 3)
-    # A precomputed video can have one span per slice without raw patches.
-    parent = _raw_video(feature=None, precomputed_embeddings=embeddings)
-
-    (item,) = processor._postprocess_mm_items_before_transport([parent], images=[])
-
-    assert item is parent
-    assert item.precomputed_embeddings is embeddings
-    assert item.offsets == [(1, 2), (5, 6)]
-
-
-def test_glm5_next_slice_identity_is_local_to_patch_grid_and_processor():
-    processor = _glm5_next_processor()
+def test_glm5_next_unproven_layout_and_slice_identity():
+    proc = _glm5_next_processor()
 
     def split(item):
-        return processor._postprocess_mm_items_before_transport([item], images=[])
+        return proc._postprocess_mm_items_before_transport([item], images=[])
+
+    sharded = {"video_grid_thw": torch.tensor([[2, 2, 4]]), "dp_decode_sharded": True}
+    fmt = MultimodalInputFormat
+    unproven = [
+        *[dict(offsets=o) for o in ([(1, 2)], [(1, 2), (5, 7)], [(1, 2), (2, 3)])],
+        dict(feature=torch.zeros(15, 3)),
+        dict(format=fmt.PRECOMPUTED_EMBEDDING),
+        dict(format=fmt.PROCESSOR_OUTPUT),
+        dict(feature=None, precomputed_embeddings=torch.zeros(4, 3)),
+        dict(model_specific_data=sharded),
+    ]
+    for overrides in unproven:
+        parent = _raw_video(**overrides)
+        exp_offsets, exp_emb = list(parent.offsets), parent.precomputed_embeddings
+        (item,) = split(parent)
+        assert item is parent and item.offsets == exp_offsets
+        assert item.precomputed_embeddings is exp_emb
 
     parent = _raw_video()
-    old_key = parent.cache_key
-    slices = split(parent)
-    assert all(
-        item.identity is None and item.hash is None and item.pad_values is None
-        for item in slices
-    )
-    assert all(
-        item.processor_fingerprint == processor.processor_fingerprint for item in slices
-    )
+    old_key, slices = parent.cache_key, split(parent)
+    assert all((i.identity, i.hash, i.pad_values) == (None, None, None) for i in slices)
+    assert all(i.processor_fingerprint == proc.processor_fingerprint for i in slices)
     assert slices[0].model_specific_data is not slices[1].model_specific_data
-    base = [item.cache_key for item in slices]
-    assert old_key not in base
-    assert base == [item.cache_key for item in split(_raw_video())]
+    base = [i.cache_key for i in slices]
+    assert old_key not in base and base == [i.cache_key for i in split(_raw_video())]
     pixels = parent.feature.clone()
     pixels[0, 0] += 1
-    changed = [item.cache_key for item in split(_raw_video(feature=pixels))]
+    changed = [i.cache_key for i in split(_raw_video(feature=pixels))]
     assert changed[0] != base[0] and changed[1] == base[1]
-    turned = split(
-        _raw_video(model_specific_data={"video_grid_thw": torch.tensor([[2, 4, 2]])})
-    )
-    assert all(item.cache_key != key for item, key in zip(turned, base))
-    processor.processor_fingerprint = "sha256:" + "34" * 32
-    assert all(item.cache_key != key for item, key in zip(split(_raw_video()), base))
+    t_grid = {"video_grid_thw": torch.tensor([[2, 4, 2]])}
+    turned = split(_raw_video(model_specific_data=t_grid))
+    assert all(i.cache_key != k for i, k in zip(turned, base))
+    proc.processor_fingerprint = "sha256:" + "34" * 32
+    assert all(i.cache_key != k for i, k in zip(split(_raw_video()), base))
 
 
 @pytest.mark.parametrize("pickle_ipc", [False, True])
@@ -551,209 +463,108 @@ def test_glm5_next_slice_identity_is_local_to_patch_grid_and_processor():
 def test_glm5_next_split_video_uses_one_shm_segment_and_reconstructs_views(
     monkeypatch, pickle_ipc, pixel_dtype
 ):
-    num_slices = 1024
-    processor = _glm5_next_processor()
-    processor._pixel_values_dtype = pixel_dtype
-    source = torch.arange(num_slices * 4 * 3, dtype=torch.float32).reshape(
-        num_slices * 4, 3
-    )
-    expected = source.to(pixel_dtype) if pixel_dtype is not None else source
-    offsets = [(2 * i + 1, 2 * i + 1) for i in range(num_slices)]
-    parent = MultimodalDataItem(
-        modality=Modality.VIDEO,
-        feature=source,
-        offsets=offsets,
-        model_specific_data={"video_grid_thw": torch.tensor([[num_slices, 2, 2]])},
-    )
-    slices = processor._postprocess_mm_items_before_transport([parent], images=[])
-    assert len(slices) == num_slices
-
-    req = TokenizedGenerateReqInput(
-        input_text="",
-        input_ids=array("q", [1]),
-        input_embeds=None,
-        mm_inputs=MultimodalProcessorOutput(mm_items=slices),
-        token_type_ids=None,
-        sampling_params=SamplingParams(),
-        return_logprob=False,
-        logprob_start_len=0,
-        top_logprobs_num=0,
-        token_ids_logprob=None,
-        stream=False,
-    )
+    slices, src = _split_video(1024, 2, 2, pixel_dtype=pixel_dtype)
+    exp = src.to(pixel_dtype) if pixel_dtype is not None else src
+    assert len(slices) == 1024
+    req = _tok_req(slices)
     monkeypatch.setattr(mm_utils, "_get_is_default_transport", lambda: False)
-    monkeypatch.setattr(
-        mm_utils, "get_serving", lambda: SimpleNamespace(skip_tokenizer_init=False)
-    )
+    monkeypatch.setattr(mm_utils, "get_serving", lambda: _NS(skip_tokenizer_init=False))
     monkeypatch.setattr(io_struct, "_USE_PICKLE_IPC", pickle_ipc)
 
     handles = []
     try:
         mm_utils.wrap_shm_features(req, pending_handles=handles)
-        assert len(handles) == 1
+        assert len(handles) == 1 and mm_utils.has_shm_features([req])
         shm_name = handles[0].shm_name
-        assert mm_utils.has_shm_features([req])
-        assert estimate_shm_bytes(req) == expected.numel() * expected.element_size()
+        assert estimate_shm_bytes(req) == exp.numel() * exp.element_size()
 
         req.wrap_pickle_fields()
-        wire = pickle.dumps(req) if pickle_ipc else msgpack_encode(req)
+        wire = pickle.dumps(req) if pickle_ipc else io_struct.msgpack_encode(req)
+        opens, real_shm = [0], shared_memory.SharedMemory
 
-        open_count = 0
-        real_shm = shared_memory.SharedMemory
-
-        def counted_shm(*args, **kwargs):
-            nonlocal open_count
-            open_count += 1
-            return real_shm(*args, **kwargs)
+        def counted_shm(*a, **kw):
+            opens[0] += 1
+            return real_shm(*a, **kw)
 
         monkeypatch.setattr(mm_utils.shared_memory, "SharedMemory", counted_shm)
-        received = pickle.loads(wire) if pickle_ipc else msgpack_decode(wire)
-        received.unwrap_pickle_fields()
-        assert open_count == 1
-        assert mm_utils.has_shm_features([received])
+        recv = pickle.loads(wire) if pickle_ipc else io_struct.msgpack_decode(wire)
+        recv.unwrap_pickle_fields()
+        assert opens[0] == 1 and mm_utils.has_shm_features([recv])
 
-        mm_utils.unwrap_shm_features(received)
-        restored = [item.feature for item in received.mm_inputs.mm_items]
-        assert len(restored) == num_slices
+        mm_utils.unwrap_shm_features(recv)
+        restored = [i.feature for i in recv.mm_inputs.mm_items]
+        assert len(restored) == 1024
         assert all(
-            isinstance(t, torch.Tensor) and t.dtype == expected.dtype for t in restored
+            isinstance(t, torch.Tensor) and t.dtype == exp.dtype for t in restored
         )
-        assert torch.equal(torch.cat(restored, dim=0), expected)
+        assert torch.equal(torch.cat(restored, dim=0), exp)
         with pytest.raises(FileNotFoundError):
             real_shm(name=shm_name)
     finally:
-        for handle in handles:
-            handle.close_and_unlink()
+        for h in handles:
+            h.close_and_unlink()
 
 
-def test_pp_relay_compacts_unhashed_shared_storage_video_slices():
-    num_slices = 16
-    processor = _glm5_next_processor()
-    source = torch.arange(num_slices * 256 * 3, dtype=torch.float32).reshape(
-        num_slices * 256, 3
-    )
-    offsets = [(65 * i + 1, 65 * i + 64) for i in range(num_slices)]
-    parent = MultimodalDataItem(
-        modality=Modality.VIDEO,
-        feature=source,
-        offsets=offsets,
-        model_specific_data={"video_grid_thw": torch.tensor([[num_slices, 16, 16]])},
-    )
-    slices = processor._postprocess_mm_items_before_transport([parent], images=[])
-    assert len(slices) == num_slices
-    assert all(item.hash is None for item in slices)
-    req = TokenizedGenerateReqInput(
-        input_text="",
-        input_ids=array("q", [1]),
-        input_embeds=None,
-        mm_inputs=MultimodalProcessorOutput(mm_items=slices),
-        token_type_ids=None,
-        sampling_params=SamplingParams(),
-        return_logprob=False,
-        logprob_start_len=0,
-        top_logprobs_num=0,
-        token_ids_logprob=None,
-        stream=False,
-    )
+def test_pp_relay_and_tp_broadcast_avoid_shared_storage_amplification(monkeypatch):
+    # PP relay compacts unhashed shared-storage slices while keeping stage-0 intact.
+    pp_slices, pp_src = _split_video(16, 16, 16)
+    assert len(pp_slices) == 16 and all(i.hash is None for i in pp_slices)
+    (relayed,) = mm_utils.strip_mm_features_for_pp_relay([_tok_req(pp_slices)])
+    wire = pickle.dumps(relayed, -1)
+    assert len(wire) < pp_src.numel() * pp_src.element_size() * 2 + 16384
+    recv = pickle.loads(wire)
+    cat_pp = torch.cat([i.feature for i in recv.mm_inputs.mm_items], dim=0)
+    assert torch.equal(cat_pp, pp_src)
+    p0_ptr = pp_slices[0].feature.untyped_storage().data_ptr()
+    assert p0_ptr == pp_src.untyped_storage().data_ptr()
 
-    (relayed,) = mm_utils.strip_mm_features_for_pp_relay([req])
-    wire = pickle.dumps(relayed, protocol=pickle.HIGHEST_PROTOCOL)
-    logical_bytes = source.numel() * source.element_size()
-    assert len(wire) < logical_bytes * 2 + 16384
-    received = pickle.loads(wire)
-    restored = [item.feature for item in received.mm_inputs.mm_items]
-    assert torch.equal(torch.cat(restored, dim=0), source)
-    # Original slices remain intact on the first stage.
-    assert (
-        slices[0].feature.untyped_storage().data_ptr()
-        == source.untyped_storage().data_ptr()
-    )
+    # TP broadcast strips locally-unwrapped CPU slices and compacts fallback linearly.
+    s0, src = _split_video(64, 8, 16)
+    s1, _ = _split_video(64, 8, 16)
+    wires = []
 
-
-def test_tp_broadcast_mm_inputs_avoids_shared_storage_amplification(monkeypatch):
-    num_slices = 64
-    processor = _glm5_next_processor()
-
-    def build_raw():
-        source = torch.arange(num_slices * 128 * 3, dtype=torch.float32).reshape(
-            num_slices * 128, 3
-        )
-        offsets = [(33 * i + 1, 33 * i + 32) for i in range(num_slices)]
-        parent = MultimodalDataItem(
-            modality=Modality.VIDEO,
-            feature=source,
-            offsets=offsets,
-            model_specific_data={"video_grid_thw": torch.tensor([[num_slices, 8, 16]])},
-        )
-        slices = processor._postprocess_mm_items_before_transport([parent], images=[])
-        return MultimodalProcessorOutput(mm_items=slices), source
-
-    raw_rank0, source = build_raw()
-    raw_rank1, _ = build_raw()
-    wire_bytes = []
-
-    def fake_broadcast(obj_list, src, group):
+    def fake_bcast(obj_list, src, group):
         if obj_list[0] is not None:
-            wire_bytes.append(
-                pickle.dumps(obj_list[0], protocol=pickle.HIGHEST_PROTOCOL)
-            )
+            wires.append(pickle.dumps(obj_list[0], -1))
         else:
-            obj_list[0] = pickle.loads(wire_bytes[-1])
+            obj_list[0] = pickle.loads(wires[-1])
 
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
-    monkeypatch.setattr(torch.distributed, "broadcast_object_list", fake_broadcast)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", fake_bcast)
 
-    def fake_sched(rank):
-        return SimpleNamespace(
-            dp_tp_cpu_group=object(),
-            dp_tp_group=SimpleNamespace(rank_in_group=rank, first_rank=0),
-            model_config=SimpleNamespace(requires_mm_token_modalities=False),
+    def run_rank(rank, items):
+        grp = _NS(rank_in_group=rank, first_rank=0)
+        cfg = _NS(requires_mm_token_modalities=False)
+        sched = _NS(dp_tp_cpu_group=object(), dp_tp_group=grp, model_config=cfg)
+        return Scheduler._process_and_broadcast_mm_inputs(
+            sched, _MM_OUT(mm_items=items)
         )
 
-    out0 = Scheduler._process_and_broadcast_mm_inputs(fake_sched(0), raw_rank0)
-    out1 = Scheduler._process_and_broadcast_mm_inputs(fake_sched(1), raw_rank1)
-
-    logical_bytes = source.numel() * source.element_size()
-    # Locally-unwrapped CPU slices are stripped to a sentinel on the wire.
-    assert len(wire_bytes[0]) < logical_bytes
-    assert torch.equal(torch.cat([i.feature for i in out0.mm_items]), source)
-    assert torch.equal(torch.cat([i.feature for i in out1.mm_items]), source)
+    out0, out1 = run_rank(0, s0), run_rank(1, s1)
+    nbytes = src.numel() * src.element_size()
+    assert len(wires[0]) < nbytes
+    for out in (out0, out1):
+        assert torch.equal(torch.cat([i.feature for i in out.mm_items]), src)
     assert [i.cache_key for i in out0.mm_items] == [i.cache_key for i in out1.mm_items]
-    assert [i.padding_values() for i in out0.mm_items] == [
-        i.padding_values() for i in out1.mm_items
-    ]
-    # Fallback compaction without local-tensor stripping stays linear, never O(N^2).
+    p0 = [i.padding_values() for i in out0.mm_items]
+    assert p0 == [i.padding_values() for i in out1.mm_items]
     compacted = mm_utils.prepare_mm_inputs_for_tp_broadcast(out0)
-    compacted_wire = pickle.dumps(compacted, protocol=pickle.HIGHEST_PROTOCOL)
-    assert len(compacted_wire) < logical_bytes * 2 + 32768
+    assert len(pickle.dumps(compacted, -1)) < nbytes * 2 + 32768
 
 
 def test_session_cuts_media_rejects_mid_split_video_and_preserves_turn_boundaries():
-    def make_turn_video(offsets):
-        return MultimodalInputs(
-            mm_items=[
-                MultimodalDataItem(
-                    modality=Modality.VIDEO,
-                    offsets=[span],
-                    routing_group_index=0,
-                )
-                for span in offsets
-            ]
-        )
+    def turn_video(spans):
+        items = [_item(_V, offsets=[s], routing_group_index=0) for s in spans]
+        return _MM_IN(mm_items=items)
 
-    mm1 = make_turn_video([(2, 3), (6, 7)])
-    mm2 = make_turn_video([(12, 13), (16, 17)])
+    mm1, mm2 = turn_video([(2, 3), (6, 7)]), turn_video([(12, 13), (16, 17)])
     mm1.merge(mm2)
-
-    assert [item.routing_group_index for item in mm1.mm_items] == [0, 0, 1, 1]
-    assert [item.routing_group_index for item in mm2.mm_items] == [0, 0]
-
-    for cut in (3, 4, 5, 6, 7, 13, 14, 15, 16, 17):
-        assert Session._cuts_media(mm1, cut) is True
-    for cut in (2, 8, 10, 12, 18):
-        assert Session._cuts_media(mm1, cut) is False
+    assert [i.routing_group_index for i in mm1.mm_items] == [0, 0, 1, 1]
+    assert [i.routing_group_index for i in mm2.mm_items] == [0, 0]
+    assert all(Session._cuts_media(mm1, c) for c in (3, 4, 5, 6, 7, 13, 14, 15, 16, 17))
+    assert not any(Session._cuts_media(mm1, c) for c in (2, 8, 10, 12, 18))
 
 
 if __name__ == "__main__":

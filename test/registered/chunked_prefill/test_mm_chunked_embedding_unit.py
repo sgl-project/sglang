@@ -270,147 +270,105 @@ def test_video_time_slices_encode_only_overlapping_misses(
     monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
     monkeypatch.setattr(mm_schedule, "_is_xpu", False)
     mm_schedule.init_mm_embedding_cache(cache_bytes)
+    ac = torch.testing.assert_close
 
-    def make_item(value, h, w, offset):
+    def mk(val, h, w, off):
+        g = {"video_grid_thw": torch.tensor([[1, h, w]])}
+        f = torch.full((h * w, 2), val, dtype=torch.float32)
         return MultimodalDataItem(
-            modality=Modality.VIDEO,
-            offsets=[offset],
-            feature=torch.full((h * w, 2), value, dtype=torch.float32),
-            model_specific_data={"video_grid_thw": torch.tensor([[1, h, w]])},
+            modality=Modality.VIDEO, offsets=[off], feature=f, model_specific_data=g
         )
 
-    a = make_item(1, 2, 4, (2, 3))
-    b = make_item(2, 2, 4, (6, 7))
-    c = make_item(3, 4, 4, (10, 13))
-    shared_a = make_item(1, 2, 4, (4, 5))
+    a, b, c = mk(1, 2, 4, (2, 3)), mk(2, 2, 4, (6, 7)), mk(3, 4, 4, (10, 13))
+    shared_a = mk(1, 2, 4, (4, 5))
     assert shared_a.cache_key == a.cache_key
     calls = []
 
     def encode(items):
-        calls.append([(item.cache_key, len(item.feature)) for item in items])
-        return torch.cat([item.feature[::4] for item in items])
+        calls.append([(i.cache_key, len(i.feature)) for i in items])
+        return torch.cat([i.feature[::4] for i in items])
 
-    def run(requests, prefixes, lengths):
-        flat = [item for request in requests for item in request]
-        sizes = [0]
-        for request in requests:
-            sizes.append(sizes[-1] + len(request))
-        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
-            encode,
-            flat,
-            sizes,
-            prefixes,
-            lengths,
-            [[item.offsets[0] for item in request] for request in requests],
-            torch.zeros(sum(lengths), dtype=torch.long),
-        )
-        return chunk
+    def run(reqs, pfxs, lens):
+        flat, sizes = [i for r in reqs for i in r], [0]
+        for r in reqs:
+            sizes.append(sizes[-1] + len(r))
+        offs = [[i.offsets[0] for i in r] for r in reqs]
+        ids = torch.zeros(sum(lens), dtype=torch.long)
+        return mm_schedule._get_chunked_prefill_embedding(
+            encode, flat, sizes, pfxs, lens, offs, ids
+        )[0]
 
     def seen():
-        return [entry for batch in calls for entry in batch]
+        return [e for batch in calls for e in batch]
 
-    item_a = (a.cache_key, 8)
-    item_b = (b.cache_key, 8)
-    item_c = (c.cache_key, 16)
+    ka, kb, kc = (a.cache_key, 8), (b.cache_key, 8), (c.cache_key, 16)
     video = [a, b, c]
-    torch.testing.assert_close(
-        run([video, [shared_a]], [0, 4], [3, 1]), torch.ones(2, 2)
-    )
-    assert seen() == [item_a] * (2 if per_request and cache_bytes == 0 else 1)
-    assert run([video], [4], [2]) is None  # Timestamps, no vision rows.
-    torch.testing.assert_close(run([video], [3], [1]), torch.ones(1, 2))
-    assert seen() == [item_a] * (
-        3 if per_request and cache_bytes == 0 else 2 if cache_bytes == 0 else 1
-    )
+    ac(run([video, [shared_a]], [0, 4], [3, 1]), torch.ones(2, 2))
+    assert seen() == [ka] * (2 if per_request and cache_bytes == 0 else 1)
+    assert run([video], [4], [2]) is None  # Timestamps only, no vision rows.
+    ac(run([video], [3], [1]), torch.ones(1, 2))
+    n_hits = 3 if per_request and cache_bytes == 0 else 2 if cache_bytes == 0 else 1
+    assert seen() == [ka] * n_hits
     calls.clear()
-
-    # B displaces A when the cache holds just one two-token slice.
-    torch.testing.assert_close(run([video], [6], [1]), torch.full((1, 2), 2.0))
-    torch.testing.assert_close(run([video], [3], [1]), torch.ones(1, 2))
-    assert seen() == ([item_b] if cache_bytes == 4096 else [item_b, item_a])
+    # B displaces A when the cache holds only one 2-token slice.
+    ac(run([video], [6], [1]), torch.full((1, 2), 2.0))
+    ac(run([video], [3], [1]), torch.ones(1, 2))
+    assert seen() == ([kb] if cache_bytes == 4096 else [kb, ka])
 
     calls.clear()
     mm_schedule.init_mm_embedding_cache(cache_bytes)
-    expected = torch.cat([item.feature[::4] for item in video])
-    torch.testing.assert_close(run([video], [0], [15]), expected)
-    assert calls == [[item_a, item_b, item_c]]
+    ac(run([video], [0], [15]), torch.cat([i.feature[::4] for i in video]))
+    assert calls == [[ka, kb, kc]]
 
 
 def test_embed_mm_inputs_limits_pad_table_to_overlapping_slices(monkeypatch):
     mm_schedule.init_mm_embedding_cache(1 << 20)
-    num_slices = 64
-    tokens = [1]
-    items = []
-    for i in range(num_slices):
-        tokens.append(2)  # timestamp
-        start = len(tokens)
+    tokens, items, grid = [1], [], {"video_grid_thw": torch.tensor([[1, 2, 2]])}
+    for i in range(64):
+        tokens.append(2)
+        s = len(tokens)
         tokens.extend([99, 99, 99, 99])
-        item = MultimodalDataItem(
+        f = torch.full((4, 2), float(i + 1), dtype=torch.float32)
+        it = MultimodalDataItem(
             modality=Modality.VIDEO,
-            offsets=[(start, start + 3)],
-            feature=torch.full((4, 2), float(i + 1), dtype=torch.float32),
-            model_specific_data={"video_grid_thw": torch.tensor([[1, 2, 2]])},
+            offsets=[(s, s + 3)],
+            feature=f,
+            model_specific_data=grid,
         )
-        item.set_pad_value()
-        items.append(item)
-    mm_inputs = MultimodalInputs(mm_items=items, video_token_id=99)
-    padded = mm_utils.pad_mm_tokens(array("q", tokens), mm_inputs)
-
-    seen_item_counts = []
-    real_sorted = mm_utils._sorted_pad_values_tensor
+        it.set_pad_value()
+        items.append(it)
+    mm = MultimodalInputs(mm_items=items, video_token_id=99)
+    padded = mm_utils.pad_mm_tokens(array("q", tokens), mm)
+    counts, real_sorted = [], mm_utils._sorted_pad_values_tensor
 
     def spy_sorted(items, device):
-        seen_item_counts.append(len(items))
+        counts.append(len(items))
         return real_sorted(items, device)
 
     monkeypatch.setattr(mm_utils, "_sorted_pad_values_tensor", spy_sorted)
-    input_embedding = torch.nn.Embedding(128, 2)
+    emb = torch.nn.Embedding(128, 2)
     model = SimpleNamespace(
-        get_video_feature=lambda batch: torch.cat([x.feature for x in batch], dim=0)
+        get_video_feature=lambda b: torch.cat([x.feature for x in b])
     )
 
-    # Chunk 0: pure text/timestamp [0, 2) overlaps zero video slices -> no pad table built.
-    chunk0_ids = torch.tensor(list(padded[0:2]), dtype=torch.long)
-    mm_utils.embed_mm_inputs(
-        mm_inputs_list=[mm_inputs],
-        extend_prefix_lens=[0],
-        extend_seq_lens=[2],
-        input_ids=chunk0_ids,
-        input_embedding=input_embedding,
-        multimodal_model=model,
-    )
-    assert seen_item_counts == []
+    # Pure text/timestamp chunk [0, 2) overlaps zero video slices -> no pad table.
+    mm_utils.embed_mm_inputs([mm], [0], [2], torch.tensor(list(padded[:2])), emb, model)
+    assert counts == []
 
-    # Chunk overlapping only slice 10 -> pad table sorts only that 1 slice (4 pad values).
-    target_start, target_end = items[10].offsets[0]
-    chunk_ids = torch.tensor(
-        list(padded[target_start - 1 : target_end + 1]), dtype=torch.long
-    )
-    embeds, _ = mm_utils.embed_mm_inputs(
-        mm_inputs_list=[mm_inputs],
-        extend_prefix_lens=[target_start - 1],
-        extend_seq_lens=[5],
-        input_ids=chunk_ids,
-        input_embedding=input_embedding,
-        multimodal_model=model,
-    )
-    assert seen_item_counts == [1]
-    assert chunk_ids.tolist() == [2, 99, 99, 99, 99]
+    # Chunk overlapping only slice 10 sorts only that 1 slice (4 pad values).
+    s10, e10 = items[10].offsets[0]
+    win = list(padded[s10 - 1 : e10 + 1])
+    chunk_ids = torch.tensor(win, dtype=torch.long)
+    embeds, _ = mm_utils.embed_mm_inputs([mm], [s10 - 1], [5], chunk_ids, emb, model)
+    assert counts == [1] and chunk_ids.tolist() == [2, 99, 99, 99, 99]
     torch.testing.assert_close(embeds[1:], torch.full((4, 2), 11.0))
 
     # Non-first PP rank placeholder restoration also limits pad table to overlap.
-    seen_item_counts.clear()
-    pp_ids = torch.tensor(
-        list(padded[target_start - 1 : target_end + 1]), dtype=torch.long
-    )
-    mm_utils._fill_mm_placeholder_token_ids_from_pad_values(
-        input_ids=pp_ids,
-        mm_inputs_list=[mm_inputs],
-        extend_prefix_lens=[target_start - 1],
-        extend_seq_lens=[5],
-    )
-    assert seen_item_counts == [1]
-    assert pp_ids.tolist() == [2, 99, 99, 99, 99]
+    counts.clear()
+    pp_ids = torch.tensor(win, dtype=torch.long)
+    fill_pp = mm_utils._fill_mm_placeholder_token_ids_from_pad_values
+    fill_pp(pp_ids, [mm], [s10 - 1], [5])
+    assert counts == [1] and pp_ids.tolist() == [2, 99, 99, 99, 99]
 
 
 @pytest.mark.parametrize("per_request", [False, True])
