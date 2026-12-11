@@ -751,6 +751,22 @@ for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
         )
 del _fn, _backend, _target
 
+# The HIP implementations check for gfx950 before compiling.
+for _op, _fn in (
+    ("fast_topk_v2", "dsa_sampled_topk_v2"),
+    ("fast_topk_transform_fused", "dsa_sampled_topk_transform_fused"),
+    ("fast_topk_transform_ragged_fused", "dsa_sampled_topk_transform_ragged_fused"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.dsa.sampled_topk_hip:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _op, _fn
+
 # Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
 # QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).
 for _mod, _fn in (

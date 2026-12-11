@@ -705,6 +705,55 @@ def ragged_mqa_logits(
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
 
 
+def paged_chunk_topk(
+    metadata,
+    logits: torch.Tensor,
+    topk: int,
+    *,
+    row_starts: torch.Tensor,
+    lengths: torch.Tensor,
+    row_to_batch: torch.Tensor,
+) -> torch.Tensor:
+    from sglang.kernels.ops.attention.dsa import sampled_topk_hip
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if (
+        type(metadata) is DSAIndexerMetadata
+        and metadata.topk_transform_method == TopkTransformMethod.PAGED
+        and metadata.topk_backend.is_sgl_kernel()
+        and not metadata.topk_backend.should_use_topk_v2()
+        and not metadata.force_unfused_topk
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and sampled_topk_hip.can_use_sampled_topk(logits, topk)
+        and row_to_batch.device == logits.device
+        and row_to_batch.dtype == torch.int32
+        and row_to_batch.shape == (logits.shape[0],)
+        and row_to_batch.is_contiguous()
+    ):
+        # A chunk may begin mid-request: its token map addresses the original table.
+        return sampled_topk_hip.dsa_sampled_topk_transform_fused(
+            score=logits,
+            lengths=lengths,
+            page_table_size_1=metadata.get_page_table_1(),
+            cu_seqlens_q=None,
+            topk=topk,
+            row_starts=row_starts,
+            row_to_batch=row_to_batch,
+        )
+
+    return metadata.topk_transform(
+        logits,
+        topk,
+        ks=row_starts,
+        cu_seqlens_q=torch.ones_like(lengths, dtype=torch.int32),
+        ke_offset=lengths,
+        batch_idx_list=row_to_batch,
+        topk_indices_offset_override=None,
+    )
+
+
 def tp_split_topk_rows(
     tp_split, rows: int, topk: int, device
 ) -> Tuple[torch.Tensor, torch.Tensor]:

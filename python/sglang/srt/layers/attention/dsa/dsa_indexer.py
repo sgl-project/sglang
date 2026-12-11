@@ -2220,7 +2220,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
-        if global_topk_offset is None:
+        if global_topk_offset is None and not _is_gfx95_supported:
             cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)
 
         assert seq_lens_expanded.shape[0] == q_offset, (
@@ -2243,8 +2243,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst_base = row_lo
 
-        start = row_lo
-        while start < row_hi:
+        for start in range(row_lo, row_hi, max_rows):
             end = min(start + max_rows, row_hi)
 
             with self._with_real_sm_count():
@@ -2289,6 +2288,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             lengths_chunk = seq_lens_expanded[start:end]
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
 
+            if _is_gfx95_supported and global_topk_offset is None:
+                dst[start - dst_base : end - dst_base] = (
+                    dsa_indexer_hip.paged_chunk_topk(
+                        metadata,
+                        logits_chunk,
+                        self.index_topk,
+                        row_starts=ks[start:end],
+                        lengths=lengths_chunk,
+                        row_to_batch=token_to_batch_idx[start:end],
+                    )
+                )
+                del logits_chunk
+                continue
+
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
                 # RAGGED path
@@ -2312,7 +2325,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             dst[start - dst_base : end - dst_base] = raw_topk_chunk
             del logits_chunk
-            start = end
 
         if split:
             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
