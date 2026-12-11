@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
     MiniMaxH3Qwen3VLConfig,
 )
+from sglang.multimodal_gen.runtime.cache.conditioning import DeferredCudaInput
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
@@ -362,6 +363,11 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             pixels.to(self.device, torch.bfloat16), grid
         )
 
+    def _prepare_encoder_kwargs(self, kwargs):
+        if isinstance(kwargs.get("input_ids"), DeferredCudaInput):
+            return DeferredCudaInput.upload(kwargs)
+        return kwargs
+
     @torch.no_grad()
     def encode_ids(
         self,
@@ -409,13 +415,35 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 host_video_grid_thw,
                 attention_mask=torch.ones_like(host_ids),
             )
-        ids = host_ids.to(self.device)
+        device = self.device
+        # Only Ref2VA's plain CPU video inputs are eligible. Keep FSDP/cache
+        # bypass, precomputed image features and other device inputs on their
+        # normal path. The model and its forward hooks only see real tensors.
+        defer_video = (
+            pixel_values_videos is not None
+            and not has_image
+            and device.type == "cuda"
+            and pixel_values_videos.dtype in (torch.float32, torch.bfloat16)
+            and DeferredCudaInput.enabled(self)
+            and all(
+                type(t) is torch.Tensor
+                and t.device.type == "cpu"
+                and t.is_contiguous()
+                and not t.requires_grad
+                and not t.is_conj()
+                and not t.is_neg()
+                for t in (host_ids, pixel_values_videos, position_ids)
+                if t is not None
+            )
+        )
+        input_device = torch.device("cpu") if defer_video else device
+        ids = host_ids.to(input_device)
         call_kwargs: dict[str, Any] = {
             "input_ids": ids,
             "attention_mask": torch.ones_like(ids),
         }
         if position_ids is not None:
-            call_kwargs["position_ids"] = position_ids.to(self.device)
+            call_kwargs["position_ids"] = position_ids.to(input_device)
         if pixel_values is not None:
             call_kwargs["pixel_values"] = pixel_values.to(self.device, torch.bfloat16)
         if has_image:
@@ -423,11 +451,24 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
         if image_features is not None:
             call_kwargs["image_features"] = image_features
         if pixel_values_videos is not None:
-            call_kwargs["pixel_values_videos"] = pixel_values_videos.to(
-                self.device, torch.bfloat16
+            call_kwargs["pixel_values_videos"] = (
+                pixel_values_videos
+                if defer_video
+                else pixel_values_videos.to(device, torch.bfloat16)
             )
             call_kwargs["video_grid_thw"] = host_video_grid_thw
 
+        if defer_video:
+            target = (
+                device
+                if device.index is not None
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+            # video_grid_thw stays on CPU in the original forward.
+            for key in call_kwargs.keys() - {"video_grid_thw"}:
+                value = call_kwargs[key]
+                dtype = torch.bfloat16 if key == "pixel_values_videos" else value.dtype
+                call_kwargs[key] = DeferredCudaInput(value, target, dtype)
         hidden = self(**call_kwargs).last_hidden_state[0]
         if self.conditioning_projection is not None:
             hidden = self.conditioning_projection(hidden)
