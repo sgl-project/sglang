@@ -1288,7 +1288,7 @@ class ExecOffload(msgspec.Struct):
     ] = 1
     offload_prefetch_step: A[
         int,
-        "Steps to prefetch in offloading.",
+        "Steps to prefetch in offloading. Use 0 to load weights on demand.",
     ] = 1
     offload_mode: A[str, "Mode of offloading."] = "cpu"
     ple_offload_embedding: A[

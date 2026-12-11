@@ -315,16 +315,24 @@ class OffloaderV2(BaseOffloader):
 
 
 def _hook_module_forward_for_offloader(index, module, offloaders, prefetch_step):
+    offloader = offloaders[index]
+    if prefetch_step == 0:
+        # Load on the forward stream and retain the tensors only for this call.
+        _hook_module_forward_raw(
+            module,
+            on_forward_end=None,
+            get_parameter_and_buffer_dicts=offloader._create_device_tensors,
+        )
+        return
+
     def _on_forward_end():
         offloaders[(index + prefetch_step) % len(offloaders)].start_onload()
-        offloaders[index].offload()
+        offloader.offload()
 
     _hook_module_forward_raw(
         module,
         on_forward_end=_on_forward_end,
-        get_parameter_and_buffer_dicts=lambda: offloaders[
-            index
-        ].wait_and_get_device_tensors(),
+        get_parameter_and_buffer_dicts=offloader.wait_and_get_device_tensors,
     )
 
 
@@ -336,7 +344,8 @@ def _hook_module_forward_raw(module, on_forward_end, get_parameter_and_buffer_di
         output = functional_call(
             module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
         )
-        on_forward_end()
+        if on_forward_end is not None:
+            on_forward_end()
         module.forward = forward
         return output
 

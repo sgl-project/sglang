@@ -211,6 +211,43 @@ class TestCpuOffloader(CustomTestCase):
                 )
                 self.assertEqual(model.projection.weight.device.type, "cpu")
 
+    @unittest.skipUnless(torch.cuda.is_available(), "OffloaderV2 uses CUDA streams")
+    def test_v2_zero_prefetch_loads_weights_for_each_forward(self) -> None:
+        with torch.no_grad():
+            model = nn.Sequential(
+                nn.Linear(3, 3, bias=False),
+                nn.Linear(3, 3, bias=False),
+            ).to(self.device)
+            for layer in model:
+                layer.weight.copy_(torch.eye(3, device=self.device))
+            inputs = torch.arange(6, device=self.device, dtype=torch.float32).view(2, 3)
+            with (
+                patch(
+                    "sglang.srt.layers.offloader.get_parallel",
+                    return_value=SimpleNamespace(dp_rank=0, num_dp_ranks=1),
+                ),
+                patch(
+                    "sglang.srt.layers.offloader.get_stream",
+                    return_value=torch.cuda.Stream(device=self.device),
+                ),
+                patch.dict(os.environ, {"SGLANG_RUN_ID": "test-cpu-offloader"}),
+            ):
+                offloader = OffloaderV2(
+                    group_size=1, num_in_group=1, prefetch_step=0, mode="cpu"
+                )
+                offloader.wrap_modules(
+                    iter(model),
+                    submodule_accessor=lambda module: module,
+                    whitelist_param_names_creator=lambda module: ["weight"],
+                )
+                offloader.post_init()
+            torch.testing.assert_close(model(inputs), inputs)
+            self.assertTrue(all(layer.weight.device.type == "cpu" for layer in model))
+
+            # The next forward must read the updated host weight.
+            model[0].weight.mul_(2)
+            torch.testing.assert_close(model(inputs), 2 * inputs)
+
     def test_v2_whitelist_preserves_cached_convolution_storage(self) -> None:
         with torch.no_grad():
             model = CachedConvolution("conv1d", self.device)
