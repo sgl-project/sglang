@@ -47,6 +47,14 @@ class StateType(str, enum.Enum):
     # KV it describes (whole sequence for full attention, window for SWA).
     BLOCK_SCALE = "block_scale"
     BLOCK_SCALE_SWA = "block_scale_swa"
+    # The KV canary's label rows (`--kv-canary`), one component per band, each
+    # carrying the index payload of the KV it labels as the block scales do.
+    # Rows have no K/V halves: entries pair flat, by position.
+    KV_CANARY = "kv_canary"
+    KV_CANARY_SWA = "kv_canary_swa"
+
+
+KV_CANARY_STATE_TYPES = frozenset((StateType.KV_CANARY, StateType.KV_CANARY_SWA))
 
 
 @dataclasses.dataclass

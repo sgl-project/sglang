@@ -13,7 +13,12 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
+    KVArgs,
+    KVPoll,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -138,6 +143,20 @@ _PREPARED_STATE_TYPES = frozenset(
         StateType.BLOCK_SCALE_SWA,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
+    )
+)
+# Sent page by page on the generic path, each entry paired with its peer's.
+_GENERIC_STATE_TYPES = frozenset(
+    (
+        StateType.SWA,
+        StateType.BLOCK_SCALE,
+        StateType.BLOCK_SCALE_SWA,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        *KV_CANARY_STATE_TYPES,
     )
 )
 # Flat per-entry layout on the generic path even on an MHA backend.
@@ -149,6 +168,7 @@ _FLAT_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.MINIMAX_INDEX_K,
         StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
     )
 )
 
@@ -3408,15 +3428,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
-            elif st in (
-                StateType.SWA,
-                StateType.BLOCK_SCALE,
-                StateType.BLOCK_SCALE_SWA,
-                StateType.QSA_PENDING,
-                StateType.QSA_COMPRESSED,
-                StateType.SWA_RING,
-                StateType.DSV4_REQUEST_STATE,
-            ):
+            elif st in _GENERIC_STATE_TYPES:
                 # QSA state is whole on every rank, so it pairs by state TP.
                 src_tp_size = (
                     self.state_tp_size
@@ -3444,7 +3456,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     prefill_data_indices=np.array(src_indices, dtype=np.int32),
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     state_type=st,
-                    force_flat=st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED),
+                    force_flat=st in _FLAT_STATE_TYPES,
                     src_layer_ids=src_lids,
                     dst_layer_ids=dst_lids,
                     dst_item_lens=dst_lens,

@@ -3,7 +3,6 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
-from sglang.srt.kv_canary.pool_patcher.buf_info_splice import patch_buf_info_method
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
     make_row_source,
@@ -38,13 +37,6 @@ def attach_mha(
         ),
         swa_index_lut=None,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
-    )
-    patch_buf_info_method(
-        pool,
-        method_name="get_contiguous_buf_infos",
-        group=group,
-        has_v_half=True,
-        page_size=pool.page_size,
     )
     patch_cpu_copy_methods(pool, group=group)
     return (group,)

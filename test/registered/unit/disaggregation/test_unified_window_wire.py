@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import json
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -182,6 +183,13 @@ def _served_info(server):
     return PrefillServerInfo(**json.loads(response.text))
 
 
+@contextmanager
+def _refused(test, reason):
+    """The block raises the decode's refusal of that prefill, matching ``reason``."""
+    with test.assertRaisesRegex(RuntimeError, reason):
+        yield
+
+
 class TestStateEntryAgreement(CustomTestCase):
     def test_a_prefill_keeping_more_of_a_window_pairs(self):
         decode = _wire({"window_16": 16, "window_8": 8})
@@ -334,6 +342,60 @@ class TestStateEntryAgreement(CustomTestCase):
             check_stage_state_wires([[["swa", None]]] * 2, decode_wire)
         # A stage not registered yet leaves the coverage to be judged later.
         check_stage_state_wires([[["swa", None]], None], decode_wire)
+
+    def test_canary_labels_pair_only_with_the_same_format(self):
+        """A peer writing or checking labels another way would report every row
+        it receives; one without labels, or with another label format or
+        fingerprint recipe, is refused as a canary mismatch, from either side."""
+        labels = [["kv_canary", "fmt.partial"], ["kv_canary_swa", "fmt.partial"]]
+        ours = [["swa", None], *labels]
+        check_state_wire(ours, ours)
+        other_recipe = [["swa", None]] + [[t, "fmt.all"] for t, _ in labels]
+        for theirs in ([["swa", None]], other_recipe):
+            for prefill, decode in ((theirs, ours), (ours, theirs)):
+                with self.subTest(prefill=prefill, decode=decode):
+                    with _refused(self, "KV canary labels"):
+                        check_state_wire(prefill, decode)
+
+    def test_canary_labels_need_a_prefill_that_registers_them(self):
+        """A dense prefill without labels registers no state entries and sends
+        no state wire, which the entry check accepts; a decode checking labels
+        refuses it, and a prefill on another attention TP or PP size, whose
+        labels fingerprint other heads and layers."""
+
+        def decode(state_types):
+            return SimpleNamespace(
+                attn_tp_size=1,
+                pp_size=1,
+                kv_args=SimpleNamespace(
+                    state_types=state_types,
+                    state_wire_keys=["fmt"] * len(state_types),
+                    state_window_tails=[None] * len(state_types),
+                ),
+            )
+
+        stateless = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        with_labels = dataclasses.replace(stateless, state_wire=[["kv_canary", "fmt"]])
+        check = CommonKVManager._check_prefill_canary_labels
+        with _refused(self, "registers no canary labels"):
+            check(decode(["kv_canary"]), stateless)
+        for field in ("attn_tp_size", "pp_size"):
+            with self.subTest(field=field):
+                with _refused(self, "same attention TP and PP"):
+                    check(
+                        decode(["kv_canary"]),
+                        dataclasses.replace(with_labels, **{field: 2}),
+                    )
+        check(decode(["kv_canary"]), with_labels)
+        check(decode([]), stateless)
 
     def test_ranks_of_one_stage_must_agree(self):
         server = CommonKVBootstrapServer("127.0.0.1", 0)

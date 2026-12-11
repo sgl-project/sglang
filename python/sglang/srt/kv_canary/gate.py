@@ -154,14 +154,9 @@ def _pool_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
     if not has_pool_attacher(pool):
         return [f"the {type(pool).__name__} KV pool"]
     if isinstance(pool, DeepSeekV4TokenToKVPool):
-        if (
-            config.disaggregation_mode == "decode"
-            and config.decode_retraction_backup != "none"
-        ):
-            return [
-                "DeepSeek-V4 with PD decode retraction; pass "
-                "--disaggregation-decode-retraction-backup none"
-            ]
+        # Its labels cover one of its sub-pools, and no transfer carries them.
+        if config.disaggregation_mode != "null":
+            return ["DeepSeek-V4 with PD disaggregation"]
         return []
     if isinstance(pool, SWAKVPool):
         if pool.swa_req_ring_size is not None or pool.request_window is not None:

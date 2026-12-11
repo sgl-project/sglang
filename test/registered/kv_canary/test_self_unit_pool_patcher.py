@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -14,10 +16,14 @@ from sglang.kernels.ops.kv_canary.verify import (
     VerifyPlan,
     launch_canary_verify_kernel,
 )
+from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.environ import envs
 from sglang.srt.kv_canary.buffer_group import PoolKind
+from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.fixtures import (
@@ -115,71 +121,74 @@ class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
             )
 
 
-class TestPoolPatcherBufferInfos(PoolPatcherHelper, CustomTestCase):
-    def test_get_contiguous_buf_infos_inserts_canary_entries(self):
-        """Verify contiguous buffer metadata includes canary entries after patching."""
-        for patched in (False, True):
-            with self.subTest(patched=patched):
-                pool = make_mha_pool(self.device, num_slots=16, dim=8, layer_num=2)
-                ptrs_before, _, _ = pool.get_contiguous_buf_infos()
-                n_before = len(ptrs_before)
+class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
+    """PD carries a band's labels as one state entry of their own, read at the
+    pages of the KV they label; the KV and window lists peers pair by position
+    stay as the pools register them."""
 
-                if patched:
-                    attach_canary_buffers(
-                        pool=pool,
-                        config=self.config,
-                        device=self.device,
-                        kv_token_id_vs_position_offset=0,
-                    )
-                    ptrs_after, _, _ = pool.get_contiguous_buf_infos()
-                    self.assertEqual(len(ptrs_after), n_before + 4)
-                else:
-                    ptrs_after, _, _ = pool.get_contiguous_buf_infos()
-                    self.assertEqual(ptrs_after, ptrs_before)
+    def _attach(self, pool):
+        return attach_canary_buffers(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
 
-    def test_swa_attach_splices_full_into_contiguous_and_swa_into_state(self):
-        """Verify SWA patching splices canary buffers into both buffer lists."""
+    def test_attach_leaves_the_kv_and_window_lists_alone(self):
         pool = make_swa_pool(self.device, full_slots=16, swa_slots=8)
-        contiguous_before, _, _ = pool.get_contiguous_buf_infos()
-        state_before, _, _ = pool.get_state_buf_infos()
-
-        attach_canary_buffers(
-            pool=pool,
-            config=self.config,
-            device=self.device,
-            kv_token_id_vs_position_offset=0,
+        before = (pool.get_contiguous_buf_infos(), pool.get_state_buf_infos())
+        self._attach(pool)
+        self.assertEqual(
+            (pool.get_contiguous_buf_infos(), pool.get_state_buf_infos()), before
         )
 
-        contiguous_after, _, _ = pool.get_contiguous_buf_infos()
-        state_after, _, _ = pool.get_state_buf_infos()
-        self.assertEqual(len(contiguous_after), len(contiguous_before) + 4)
-        self.assertEqual(len(state_after), len(state_before) + 4)
+    def test_each_band_registers_its_labels_at_its_own_pages(self):
+        groups = self._attach(make_swa_pool(self.device, full_slots=16, swa_slots=8))
+        entries = label_state_entries(groups, page_size=4, wire_key="fmt")
+        by_type = {entry.state_type: entry for entry in entries}
+        self.assertEqual(set(by_type), {StateType.KV_CANARY, StateType.KV_CANARY_SWA})
+        for group in groups:
+            entry = by_type[
+                StateType.KV_CANARY
+                if group.kind is PoolKind.FULL
+                else StateType.KV_CANARY_SWA
+            ]
+            buffers = _label_buffers(group)
+            self.assertEqual(entry.region.ptrs, tuple(b.data_ptr() for b in buffers))
+            # An item is one page of label rows, as a payload names pages.
+            self.assertEqual(entry.region.item_lens, (4 * CANARY_SLOT_BYTES,) * 4)
+            self.assertEqual(entry.wire_key, "fmt")
 
-    def test_pd_layout_canary_inserted_correctly(self):
-        """Verify PD (prefill-decode disaggregation) canary buffers are inserted in layout order."""
+    def test_the_storage_registers_them_and_keeps_them_across_tables(self):
         pool = make_mha_pool(self.device, num_slots=16, dim=8, layer_num=2)
-        k_ptrs_orig = [b.data_ptr() for b in pool.k_buffer]
-        v_ptrs_orig = [b.data_ptr() for b in pool.v_buffer]
-
-        groups_tuple = attach_canary_buffers(
-            pool=pool,
-            config=self.config,
-            device=self.device,
-            kv_token_id_vs_position_offset=0,
+        entries = label_state_entries(
+            self._attach(pool), page_size=1, wire_key=label_wire_key(self.config)
         )
-        group = {g.kind: g for g in groups_tuple}[PoolKind.FULL]
-        ptrs_after, _, _ = pool.get_contiguous_buf_infos()
+        allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+        kv_storage_of(_request_table(), allocator).bind_label_entries(entries)
+        # The scheduler's storage over another request table adopts the binding.
+        storage = kv_storage_of(_request_table(), allocator)
+        (wire_entry,) = storage.wire_entries()
+        self.assertEqual(wire_entry.state_type, StateType.KV_CANARY)
+        self.assertEqual(storage.regions(wire_entry.sub_pool), entries[0].region)
+        self.assertEqual(
+            storage.entry_wire_key(wire_entry), label_wire_key(self.config)
+        )
 
-        canary_k_ptrs = [group.k_head.data_ptr(), group.k_tail.data_ptr()]
-        canary_v_ptrs = [group.v_head.data_ptr(), group.v_tail.data_ptr()]
-        self.assertEqual(ptrs_after[0], canary_k_ptrs[0])
-        self.assertEqual(ptrs_after[1 : 1 + len(k_ptrs_orig)], k_ptrs_orig)
-        k_tail_idx = 1 + len(k_ptrs_orig)
-        self.assertEqual(ptrs_after[k_tail_idx], canary_k_ptrs[1])
-        self.assertEqual(ptrs_after[k_tail_idx + 1], canary_v_ptrs[0])
-        v_start = k_tail_idx + 2
-        self.assertEqual(ptrs_after[v_start : v_start + len(v_ptrs_orig)], v_ptrs_orig)
-        self.assertEqual(ptrs_after[-1], canary_v_ptrs[1])
+    def test_the_wire_key_names_the_fingerprint_recipe(self):
+        """Peers that fingerprint other bytes would report every row they
+        receive; their keys differ, so the handshake refuses the pair."""
+        keys = set()
+        for mode in RealKvHashMode:
+            for fold_v in (False, True):
+                config = dataclasses.replace(self.config, real_kv_hash_mode=mode)
+                with envs.SGLANG_KV_CANARY_ENABLE_MHA_V.override(fold_v):
+                    keys.add(label_wire_key(config))
+        self.assertEqual(len(keys), len(RealKvHashMode) * 2)
+
+
+def _request_table():
+    return ReqToTokenPool(size=4, row_width=8, device="cpu", enable_memory_saver=False)
 
 
 def _label_buffers(group) -> tuple[torch.Tensor, ...]:
