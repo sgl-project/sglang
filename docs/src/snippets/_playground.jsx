@@ -482,6 +482,28 @@ export const Playground = ({ config }) => {
   };
   const cpEnabledIn = (flags) =>
     CP_ENABLE_HEADS.some((head) => hasFlag(flags, head));
+
+  // Keep the original preset recognition rules for tuned base recipes.
+  const LEGACY_SPECULATIVE_PRESET_HEADS = new Set([
+    "--speculative-algorithm",
+    "--speculative-num-steps",
+    "--speculative-eagle-topk",
+    "--speculative-num-draft-tokens",
+    // Adaptive draft depth is part of an EAGLE preset.
+    "--speculative-adaptive",
+    "--speculative-dspark-block-size",
+    "--speculative-use-block-verification",
+    "--enable-linear-replayssm-spec",
+    "--linear-replayssm-cache-len",
+    "--speculative-ngram-max-bfs-breadth",
+  ]);
+
+  const isSpeculativeFlag = (flag) => {
+    const head = flag.split(/[\s=]/)[0];
+    return head.startsWith("--speculative-") ||
+      ["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
+  };
+
   // Apply a speculative preset's CLI flags and environment as one selection.
   const applySpeculativeOption = ({ flags, env, value, fc, sel, h, derived }) => {
     if (value === "current") return { flags, env };
@@ -493,11 +515,9 @@ export const Playground = ({ config }) => {
       cpOn: cpEnabledIn(flags),
     }).disabled) return { flags, env };
 
-    flags = flags.filter((flag) => {
-      const head = flag.split(/[\s=]/)[0];
-      return !head.startsWith("--speculative-") &&
-        !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
-    });
+    // Adaptive draft depth must be cleared when switching to another algorithm.
+    // Only EAGLE/EAGLE3 honor it.
+    flags = flags.filter((flag) => !isSpeculativeFlag(flag));
     const preset = (fc.options || []).find((p) => p.id === value);
     if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
 
@@ -1047,40 +1067,32 @@ export const Playground = ({ config }) => {
     speculative: {
       initState: () => "current",
 
-      // Match base's `--speculative-*` set against each option. No spec flags
-      // → "off"; some but no match → "current".
       deriveFromBase: (cell, fc) => {
         const flags = (cell && cell.flags) || [];
-        const baseSpec = flags.filter((f) => {
-          const head = f.split(/[\s=]/)[0];
-          return head === "--speculative-algorithm"
-              || head === "--speculative-num-steps"
-              || head === "--speculative-eagle-topk"
-              || head === "--speculative-num-draft-tokens"
-              // Adaptive draft depth is part of an EAGLE preset, not a
-              // separate knob: a base that carries it must strip it when
-              // another algorithm is picked, or the flag survives and the
-              // server warns it away (only EAGLE/EAGLE3 honor it).
-              || head === "--speculative-adaptive"
-              || head === "--speculative-dspark-block-size"
-              || head === "--speculative-use-block-verification"
-              || head === "--enable-linear-replayssm-spec"
-              || head === "--linear-replayssm-cache-len"
-              || head === "--speculative-ngram-max-bfs-breadth";
-        });
+        const options = fc.options || [];
+        const baseSpec = flags.filter((flag) =>
+          LEGACY_SPECULATIVE_PRESET_HEADS.has(flag.split(/[\s=]/)[0]));
         if (baseSpec.length === 0) return "off";
-        for (const opt of (fc.options || [])) {
+        for (const opt of options) {
           if (!opt.flags || opt.flags.length !== baseSpec.length) continue;
           const ok = opt.flags.every((pf) => baseSpec.includes(pf));
           if (ok) return opt.id;
         }
         // Resolved PD recipes display their inherited algorithm even when
-        // their block size is tuned. Legacy cells retain their original label.
-        if (!cell.pd) return "current";
-        const algorithm = flags.find((f) => f.startsWith("--speculative-algorithm "));
-        const algorithmOnly = (fc.options || []).find((opt) =>
-          opt.flags && opt.flags.length === 1 && opt.flags[0] === algorithm);
-        return algorithmOnly ? algorithmOnly.id : "current";
+        // their block size is tuned.
+        if (cell.pd) {
+          const algorithm = flags.find((f) => f.startsWith("--speculative-algorithm "));
+          const algorithmOnly = options.find((opt) =>
+            opt.flags && opt.flags.length === 1 && opt.flags[0] === algorithm);
+          if (algorithmOnly) return algorithmOnly.id;
+        }
+
+        // Try the full flag list for presets with additional parameters, such as DFlash2.
+        const speculativeFlags = flags.filter(isSpeculativeFlag).sort();
+        const exactMatches = options.filter((opt) =>
+          opt.flags?.length === speculativeFlags.length &&
+          [...opt.flags].sort().every((flag, i) => flag === speculativeFlags[i]));
+        return exactMatches.length === 1 ? exactMatches[0].id : "current";
       },
 
       apply: (args) => applySpeculativeOption(args),
