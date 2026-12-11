@@ -551,15 +551,16 @@ def _encode_items_in_packs(
 ) -> List[torch.Tensor]:
     """Per-item embeddings; each encoder call takes at most the patch cap, whole items only."""
     max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
-    packs = (
-        [list(range(len(items)))]
-        if max_patches is None
-        else _pack_by_patch_count(items, max_patches)
-    )
+    if max_patches is None:
+        packs = [(items, token_counts)]
+    else:
+        packs = (
+            ([items[i] for i in indices], [token_counts[i] for i in indices])
+            for indices in _pack_by_patch_count(items, max_patches)
+        )
 
     embeddings: List[torch.Tensor] = []
-    for pack in packs:
-        pack_items = [items[i] for i in pack]
+    for pack_items, pack_tokens in packs:
         _move_items_to_device(pack_items, device, data_embedding_func)
         pack_embedding = data_embedding_func(pack_items)
         if isinstance(pack_embedding, list):
@@ -571,9 +572,7 @@ def _encode_items_in_packs(
             embeddings.extend(e.reshape(-1, e.shape[-1]) for e in pack_embedding)
         else:
             pack_embedding = pack_embedding.reshape(-1, pack_embedding.shape[-1])
-            embeddings.extend(
-                torch.split(pack_embedding, [token_counts[i] for i in pack], dim=0)
-            )
+            embeddings.extend(torch.split(pack_embedding, pack_tokens, dim=0))
     return embeddings
 
 
@@ -605,7 +604,7 @@ def _batch_encode_per_image_misses(
             deduplicated within the same batch.
     """
     unique_misses: Dict[Tuple[bytes, int], Tuple[MultimodalDataItem, int]] = {}
-    read_by_next_chunk: Dict[Tuple[bytes, int], bool] = {}
+    read_by_next_chunk: set[Tuple[bytes, int]] = set()
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
 
     prefetched = _prefetched_source(data_embedding_func)
@@ -623,10 +622,6 @@ def _batch_encode_per_image_misses(
 
         for _idx, item, expected_token_count in overlapping:
             cache_key = (item.cache_key, expected_token_count)
-            read_by_next_chunk[cache_key] = (
-                read_by_next_chunk.get(cache_key, False)
-                or item.offsets[-1][1] >= chunk_end
-            )
             if cache_key in hash_to_embedding:
                 continue
             if prefetched is not None:
@@ -654,6 +649,13 @@ def _batch_encode_per_image_misses(
                     item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY] = True
                 unique_misses[cache_key] = (item, expected_token_count)
 
+            if (
+                cache_key in unique_misses
+                and item.model_specific_data.get(_VIDEO_FRAME_GROUP_KEY, False)
+                and item.offsets[-1][1] >= chunk_end
+            ):
+                read_by_next_chunk.add(cache_key)
+
     # Phase 1b: single ViT call for all unique cache misses
     if unique_misses:
         ordered_cache_keys = list(unique_misses.keys())
@@ -667,7 +669,7 @@ def _batch_encode_per_image_misses(
             ordered_cache_keys, miss_items, split_embeddings
         ):
             if _cache_embedding(
-                item, emb, read_by_next_chunk=read_by_next_chunk[cache_key]
+                item, emb, read_by_next_chunk=cache_key in read_by_next_chunk
             ):
                 cached = embedding_cache.get_single(cache_key[0])
                 if _embedding_token_count(cached.embedding) == cache_key[1]:
