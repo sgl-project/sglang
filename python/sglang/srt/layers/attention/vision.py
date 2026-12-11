@@ -145,9 +145,16 @@ def _flash_keeps_segment_unsplit(
     return num_heads * -(-length // 64) >= 1.6 * num_sms + 1
 
 
-# Asking SDPA for its choice costs 15-20 us where cuDNN is preferred (H200, B200),
-# more than a block saves, so routings whose lone segment skipped flash are kept.
-_SEGMENT_ROUTINGS_WITHOUT_FLASH: set[tuple] = set()
+def _segment_batch(
+    *tensors: torch.Tensor, count: int, length: int
+) -> List[torch.Tensor]:
+    # [count * length, h, d] --> [count, h, length, d]
+    return [x.unflatten(0, (count, length)).transpose(1, 2) for x in tensors]
+
+
+# Asking SDPA for its choice costs 15-20 us where cuDNN is preferred (H200, B200), so
+# the blocks of one vision forward (same cu_seqlens) reuse the answer for one layout.
+_segment_batching: tuple[Optional[torch.Tensor], tuple, bool] = (None, (), False)
 
 
 @dataclasses.dataclass
@@ -461,7 +468,12 @@ class VisionSdpaAttention(nn.Module):
         return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
 
     def _sdpa_equal_segments(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        seq_lens: List[int],
+        cu_seqlens: Optional[torch.Tensor],
     ) -> Optional[torch.Tensor]:
         """One flash SDPA call over equal segments, bit-identical to ``_sdpa_per_sequence``
         since flash keeps each segment's arithmetic while it does not split keys; else None.
@@ -485,28 +497,38 @@ class VisionSdpaAttention(nn.Module):
             )
         ):
             return None
-        routing = (
+        global _segment_batching
+        layout = (
             q.device,
             q.dtype,
             self.num_heads,
             self.head_size,
+            self.scale,
+            count,
+            length,
+            q.stride(),
+            k.stride(),
+            v.stride(),
             torch.backends.cuda.flash_sdp_enabled(),
             torch.backends.cuda.cudnn_sdp_enabled(),
         )
-        if routing in _SEGMENT_ROUTINGS_WITHOUT_FLASH:
-            return None
-        # [count * length, h, d] --> [count, h, length, d]; the first segment
-        # alone is what each call of _sdpa_per_sequence sees.
-        batch = [x.unflatten(0, (count, length)).transpose(1, 2) for x in (q, k, v)]
-        flash = int(SDPBackend.FLASH_ATTENTION)
-        lone = [x[:1] for x in batch]
-        if torch._fused_sdp_choice(*lone, None, 0.0, False, scale=self.scale) != flash:
-            _SEGMENT_ROUTINGS_WITHOUT_FLASH.add(routing)
-            return None
-        if torch._fused_sdp_choice(*batch, None, 0.0, False, scale=self.scale) != flash:
+        cached_cu_seqlens, cached_layout, batches = _segment_batching
+        if cached_cu_seqlens is not cu_seqlens or cached_layout != layout:
+            flash = int(SDPBackend.FLASH_ATTENTION)
+            batch = _segment_batch(q, k, v, count=count, length=length)
+            # The first segment alone is what each call of _sdpa_per_sequence sees.
+            batches = all(
+                torch._fused_sdp_choice(*xs, None, 0.0, False, scale=self.scale)
+                == flash
+                for xs in ([x[:1] for x in batch], batch)
+            )
+            _segment_batching = (cu_seqlens, layout, batches)
+        if not batches:
             return None
         output = F.scaled_dot_product_attention(
-            *batch, is_causal=False, scale=self.scale
+            *_segment_batch(q, k, v, count=count, length=length),
+            is_causal=False,
+            scale=self.scale,
         )
         # [count, h, length, d] --> [s, h, d], a view of flash's [count, length, h, d]
         return output.transpose(1, 2).reshape(-1, self.num_heads, self.head_size)
@@ -550,7 +572,9 @@ class VisionSdpaAttention(nn.Module):
             if seq_lens is not None:
                 # Only where the readback was skipped, which more than pays for the check.
                 if host_seq_ends is not None:
-                    output = self._sdpa_equal_segments(q=q, k=k, v=v, seq_lens=seq_lens)
+                    output = self._sdpa_equal_segments(
+                        q=q, k=k, v=v, seq_lens=seq_lens, cu_seqlens=cu_seqlens
+                    )
                     if output is not None:
                         return output
                 return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
