@@ -9,6 +9,7 @@ import msgspec
 import torch
 from safetensors.torch import load_file
 from torch import nn
+from transformers import Qwen3VLConfig
 
 from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n1d7 import (
     Gr00tN1d7PipelineConfig,
@@ -18,6 +19,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     set_default_torch_dtype,
     skip_init_modules,
 )
+from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n1d7_core import Gr00tActionHead
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.vla.gr00t_n1d7_processor import Gr00tModelInputs
@@ -43,12 +47,29 @@ class Gr00tBackboneFeatures(msgspec.Struct):
 
 
 def _build_backbone(*, backbone_dir: Path, num_layers: int) -> nn.Module:
-    from transformers import Qwen3VLConfig, Qwen3VLModel
-
     backbone_config = Qwen3VLConfig.from_pretrained(str(backbone_dir))
     # The checkpoint stores only the layers below the one the action head reads.
     backbone_config.text_config.num_hidden_layers = num_layers
     return Qwen3VLModel(backbone_config)
+
+
+def _load_backbone_weights(
+    backbone: nn.Module, backbone_state: dict[str, torch.Tensor]
+) -> None:
+    params = dict(backbone.named_parameters(remove_duplicate=False))
+    loaded: set[str] = set()
+    for name, weight in backbone_state.items():
+        if name.startswith("visual."):
+            name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
+        param = params.get(name)
+        if param is None:
+            raise KeyError(f"Unexpected GR00T backbone weight: {name}")
+        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+        weight_loader(param, weight.to(param.dtype))
+        loaded.add(name)
+    missing = params.keys() - loaded
+    if missing:
+        raise KeyError(f"GR00T backbone weights missing: {sorted(missing)[:5]}")
 
 
 def _split_checkpoint(
@@ -110,7 +131,8 @@ class Gr00tN1d7PolicyModel(nn.Module):
         )
         # assign=True adopts the tensors already on the device instead of copying them.
         action_head.load_state_dict(action_head_state, strict=True, assign=True)
-        backbone.load_state_dict(backbone_state, strict=True, assign=True)
+        backbone.to(device)
+        _load_backbone_weights(backbone, backbone_state)
         # The action head was trained on the last kept layer's output, before the
         # language model's final norm (hidden_states[-1] of transformers 4.57).
         backbone.language_model.norm = nn.Identity()
@@ -139,13 +161,14 @@ class Gr00tN1d7PolicyModel(nn.Module):
     def encode_backbone(self, inputs: Gr00tModelInputs) -> Gr00tBackboneFeatures:
         input_ids = inputs.input_ids.to(self.device)
         attention_mask = inputs.attention_mask.to(self.device)
-        outputs = self.backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            pixel_values=inputs.pixel_values.to(self.device, dtype=self.dtype),
-            image_grid_thw=inputs.image_grid_thw.to(self.device),
-            mm_token_type_ids=inputs.mm_token_type_ids.to(self.device),
-        )
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            outputs = self.backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                pixel_values=inputs.pixel_values.to(self.device, dtype=self.dtype),
+                image_grid_thw=inputs.image_grid_thw.to(self.device),
+                mm_token_type_ids=inputs.mm_token_type_ids.to(self.device),
+            )
         return Gr00tBackboneFeatures(
             features=outputs.last_hidden_state,
             attention_mask=attention_mask == 1,
