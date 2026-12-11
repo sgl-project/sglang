@@ -14,6 +14,10 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.utils import (
+    select_verify_intermediate_state_indices,
+    verify_scratch_source_rows,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     ForwardStateSlots,
@@ -22,6 +26,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -598,6 +603,7 @@ class TestRequestSource(CustomTestCase):
         hold row 0, unit -1 (skipped by ring kernels) and scratch row 0 (the sink),
         and Mamba2's metadata conversion keeps all three."""
         f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=False)
+        f.backend.state_pool.verify_scratch_by_request_unit = True
         table = torch.tensor(_UNITS)
         self.assertTrue(f.backend._holds_verify_scratch())
         captured = _capture_verify_graph(f, table)
@@ -625,12 +631,97 @@ class TestRequestSource(CustomTestCase):
         """An eager verify resolves the request source a graph replay does."""
         f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=False)
         backend = f.backend
+        backend.state_pool.verify_scratch_by_request_unit = True
         backend._request_ids = _unit_space(torch.tensor(_UNITS))
         backend.init_forward_metadata(f.fb)
         md = backend.forward_metadata
         self.assertEqual(md.request_rows.tolist(), [1, 2])
         self.assertEqual(md.request_units.tolist(), [7, 4])
         self.assertEqual(md.verify_scratch_rows.tolist(), [7, 4])
+
+
+class TestWriterScratchSource(CustomTestCase):
+    """A verify writer and its commit address the same scratch rows: request units
+    only when the pool keeps verify scratch per request unit, else fixed scratch's
+    batch positions (stable request rows under PP spec), on static and unified
+    pools, eager and on graph replay. Rows, units and positions all differ."""
+
+    def tearDown(self):
+        reset_context()
+
+    @staticmethod
+    def _static(f):
+        # A static pool: the identity request ids, and no request-unit scratch.
+        static = object.__new__(MambaPool)
+        static.mamba_cache = f.backend.state_pool.mamba_cache
+        static.enable_linear_replayssm = False
+        f.backend.state_pool = static
+        f.backend._request_ids = SimpleNamespace(ids=lambda rows: rows)
+
+    def _metadata(self, f, graph):
+        if graph:
+            _capture_verify_graph(f, f.table)
+            return _replay_verify_graph(f, (1, 2))
+        f.fb.req_pool_indices = torch.tensor([1, 2, 0])
+        f.fb.batch_size = 3
+        f.fb.seq_lens = f.fb.seq_lens_cpu = torch.tensor([9, 9, 1])
+        f.fb.mamba_track_indices = None
+        f.backend._request_ids = _unit_space(f.table)
+        f.backend.init_forward_metadata(f.fb)
+        return f.backend.forward_metadata
+
+    def test_writer_and_commit_rows_agree(self):
+        positions = torch.arange(3, dtype=torch.int32)
+        for pool in ("static", "unified"):
+            for by_request_unit in (False, True) if pool == "unified" else (False,):
+                for graph in (False, True):
+                    for stable_rows in (False, True):
+                        with self.subTest(
+                            pool=pool,
+                            by_request_unit=by_request_unit,
+                            graph=graph,
+                            pp=stable_rows,
+                        ):
+                            f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=False)
+                            f.table = torch.tensor(_UNITS)
+                            f.backend.state_pool.verify_scratch_by_request_unit = (
+                                by_request_unit
+                            )
+                            if pool == "static":
+                                self._static(f)
+                            md = self._metadata(f, graph)
+                            rows = torch.tensor([1, 2, 0])
+                            with patch(
+                                _LINEAR_UTILS + ".pp_spec_stable_rows_enabled",
+                                return_value=stable_rows,
+                            ):
+                                writer = select_verify_intermediate_state_indices(
+                                    positions,
+                                    rows,
+                                    lambda: rows > 0,
+                                    8,
+                                    md.verify_scratch_rows,
+                                )
+                                commit = verify_scratch_source_rows(
+                                    by_request_unit=f.backend.state_pool.verify_scratch_by_request_unit,
+                                    state_slots=ForwardStateSlots(
+                                        md.mamba_cache_indices, None, md.request_units
+                                    ),
+                                    request_rows=rows,
+                                    num_requests=3,
+                                )
+                            if commit is None:
+                                commit = positions
+                            self.assertEqual(writer.tolist(), commit.tolist())
+                            if by_request_unit:
+                                expected = [7, 4, 0]
+                            elif stable_rows:
+                                expected = [1, 2, 0]
+                            else:
+                                expected = [0, 1, 2]
+                            self.assertEqual(writer.tolist(), expected)
+                            if not by_request_unit:
+                                self.assertIsNone(md.verify_scratch_rows)
 
     def test_mamba2_mixed_conversion_keeps_the_request_source(self):
         source = dict(
