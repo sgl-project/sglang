@@ -171,7 +171,10 @@ class Ernie5_5DSparkStage(Ernie5_5DecoderLayer):
             self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     @staticmethod
-    def _build_self_attn(config, layer_id, quant_config, prefix, alt_streams):
+    def _build_self_attn(
+        config, layer_id, quant_config, prefix, alt_streams, *, enable_flashindexer
+    ):
+        # The draft has no DSA indexer, so there is no FlashIndexer gate to build.
         return Ernie5_5DSparkAttention(
             config, layer_id, quant_config, prefix, alt_streams
         )
