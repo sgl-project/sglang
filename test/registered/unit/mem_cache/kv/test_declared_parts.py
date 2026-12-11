@@ -873,8 +873,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized, smaller_estimate)
         self.assertGreaterEqual(sized.max_running_requests, 1)
         self.assertLess(sized.max_running_requests, 8)
-        self.assertEqual(sized.scratch_rows, sized.max_running_requests + 1)
-        self.assertEqual(sized.request_rows, sized.scratch_rows)
+        self.assertEqual(sized.request_rows, sized.max_running_requests + 1)
         self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, inp.budget_bytes)
         frozen = size_plan(
             plan,
@@ -882,7 +881,7 @@ class TestDeclaredParts(CustomTestCase):
             frozen=sized,
         )
         self.assertEqual(frozen.fixed, sized.fixed)
-        self.assertEqual(frozen.scratch_rows, sized.scratch_rows)
+        self.assertEqual(frozen.request_rows, sized.request_rows)
         self.assertLessEqual(frozen.max_running_requests, sized.max_running_requests)
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 

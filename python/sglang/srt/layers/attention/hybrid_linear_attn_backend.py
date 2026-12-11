@@ -707,9 +707,10 @@ class MambaAttnBackendBase(AttentionBackend):
         """Whether the forward needs request rows, request units and verify
         scratch rows.
 
-        Verify scratch rows exist only when the pool keeps verify scratch per
-        request unit: writers then address them, and commits read them back.
-        Otherwise both stay on fixed scratch's positional (or PP-stable) rows."""
+        Verify scratch rows exist only on a unified pool, which keeps verify
+        scratch per request unit: writers then address them, and commits read
+        them back. A static pool's scratch stays on positional (or PP-stable)
+        rows."""
         scratch = self._holds_verify_scratch()
         return (
             scratch or self.accept_count is not None,
@@ -1964,7 +1965,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             request_rows=req_pool_indices,
             num_requests=request_number,
         )
-        # PLE side states keep fixed scratch.
+        # PLE side states keep their own static scratch (refused under unified
+        # memory).
         ple_src_indices_raw = verify_scratch_source_rows(
             by_request_unit=False,
             state_slots=state_slots,

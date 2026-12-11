@@ -66,7 +66,6 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
     window_tokens: int
     state_units: Tuple[Tuple[str, int], ...]
     max_running_requests: int
-    scratch_rows: int
     request_rows: int
     # The request table's req_to_token row width.
     req_to_token_row_width: int
@@ -331,10 +330,10 @@ def size_plan(
     if frozen is None:
         if explicit_chain is not None:
             budget = chain + sum(t.bytes for t in fixed)
-        scratch_rows, request_rows = running + 1, running + inp.pre_alloc_rows + 1
+        request_rows = running + inp.pre_alloc_rows + 1
         req_to_token_row_width = inp.req_to_token_row_width
     else:
-        scratch_rows, request_rows = frozen.scratch_rows, frozen.request_rows
+        request_rows = frozen.request_rows
         req_to_token_row_width = frozen.req_to_token_row_width
     check_bs1_floor(total_bytes=chain, floor_terms=terms, where="size_plan")
     if full <= 0 or running <= 0:
@@ -346,7 +345,6 @@ def size_plan(
         window_tokens=window,
         state_units=tuple(units.items()),
         max_running_requests=running,
-        scratch_rows=scratch_rows,
         request_rows=request_rows,
         req_to_token_row_width=req_to_token_row_width,
         fixed=fixed,
