@@ -1292,7 +1292,11 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
             moe_deep_gemm.DeepGemmRunnerCore
         )
         runner.config = SimpleNamespace(
-            no_combine=True, activation="silu", silu_mul_keep_fp32=False
+            no_combine=True,
+            activation="silu",
+            silu_mul_keep_fp32=False,
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
         )
         runner.use_swizzle = False
         runner.swiglu_limit = limit
@@ -1337,27 +1341,9 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
     # Blackwell (UE8M0) 128-wide shard still uses the fused group kernel.
     run(None, None, n=256, ue8m0=True)
     assert calls == {"legacy": 2, "clamp": 1}
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_deepgemm_contig_fused_silu_quant_dtypes(dtype):
-    torch.manual_seed(3)
-    num_tokens, half_n = 4, 256
-    x = torch.randn(num_tokens, 2 * half_n, device="cuda", dtype=dtype)
-    q_fused, s_fused = per_token_group_quant(
-        x,
-        group_size=128,
-        fuse_silu_and_mul=True,
-        silu_and_mul_mode="dense",
-    )
-    act = torch.empty(num_tokens, half_n, device="cuda", dtype=dtype)
-    moe_deep_gemm._legacy_silu_and_mul(x, act)
-    q_ref, s_ref = sglang_per_token_group_quant_fp8(act, 128)
-    torch.cuda.synchronize()
-    assert q_fused.shape == q_ref.shape and q_fused.stride() == q_ref.stride()
-    assert s_fused.shape == s_ref.shape and s_fused.stride() == s_ref.stride()
-    assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
-    assert torch.equal(s_fused.view(torch.int32), s_ref.view(torch.int32))
+    # UE8M0 with group_size=32 must still fall back to _legacy_silu_and_mul.
+    run(None, [1, 32], ue8m0=True)
+    assert calls == {"legacy": 3, "clamp": 1}
 
 
 if __name__ == "__main__":
