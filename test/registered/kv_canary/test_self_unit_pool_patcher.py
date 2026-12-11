@@ -24,9 +24,14 @@ from sglang.srt.kv_canary.storage.api import CanaryCarriage, PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    MLATokenToKVPool,
+    ReqToTokenPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
@@ -163,6 +168,26 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         )
         self.assertGreaterEqual(band.labels.shape[0], 128 + 64)
 
+    def test_an_mla_pool_gets_one_band_over_its_latent_rows(self):
+        """An MLA pool's labels fingerprint its first layer's latent rows, the
+        whole row (K and V are one latent vector)."""
+        config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
+        pool = _mla_pool(self.device)
+        storage = StaticCanaryStorage.attach(
+            pool=pool,
+            config=config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        (band,) = storage.bands()
+        self.assertIs(band.kind, PoolKind.FULL)
+        self.assertEqual(band.labels.shape[0], pool.kv_buffer[0].shape[0])
+        (source,) = band.real_kv_sources
+        self.assertEqual(source.tensor.data_ptr(), pool.kv_buffer[0].data_ptr())
+        self.assertEqual(source.read_bytes, pool.kv_buffer[0][0].nbytes)
+        self.assertIsNone(band.swa_index_lut)
+        self.assertEqual(storage.carriage(), CanaryCarriage(pd=True, retraction=True))
+
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
     def test_real_kv_sources_above_4_raises(self):
@@ -284,6 +309,19 @@ class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
             )
 
 
+def _mla_pool(device) -> MLATokenToKVPool:
+    return MLATokenToKVPool(
+        size=32,
+        page_size=1,
+        dtype=torch.bfloat16,
+        kv_lora_rank=64,
+        qk_rope_head_dim=32,
+        layer_num=2,
+        device=device,
+        enable_memory_saver=False,
+    )
+
+
 def _request_table():
     return ReqToTokenPool(size=4, row_width=8, device="cpu", enable_memory_saver=False)
 
@@ -348,6 +386,33 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         for buffer, expected in zip(_label_buffers(group), labels, strict=True):
             self.assertTrue(torch.equal(buffer[new], expected))
         for buffer, expected in zip((*pool.k_buffer, *pool.v_buffer), kv, strict=True):
+            self.assertTrue(torch.equal(buffer[new], expected))
+
+    def test_mla_restore_moves_labels_and_latent_rows_to_the_new_slots(self):
+        pool = _mla_pool(self.device)
+        (band,) = attach_bands(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        old = torch.tensor([3, 4, 5], device=self.device)
+        new = torch.tensor([20, 21, 22], device=self.device)
+        labels = _fill_labels(band, old, seed=4)
+        for buffer in pool.kv_buffer:
+            buffer[old] = torch.randn_like(buffer[old])
+        latent = [buffer[old].clone() for buffer in pool.kv_buffer]
+
+        # The MLA pool's copies read the DCP layout.
+        with get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0):
+            backup = pool.get_cpu_copy(old)
+            for buffer in _label_buffers(band):
+                buffer.zero_()
+            pool.load_cpu_copy(backup, new)
+
+        for buffer, expected in zip(_label_buffers(band), labels, strict=True):
+            self.assertTrue(torch.equal(buffer[new], expected))
+        for buffer, expected in zip(pool.kv_buffer, latent, strict=True):
             self.assertTrue(torch.equal(buffer[new], expected))
 
     def test_window_restore_drops_the_same_rows_from_labels_as_from_kv(self):
