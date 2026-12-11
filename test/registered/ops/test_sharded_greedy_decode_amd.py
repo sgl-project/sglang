@@ -66,6 +66,7 @@ def _producer(model_class, local, vocab, cap, group):
     processor.vocab_size = vocab
     processor.final_logit_softcapping = cap
     processor.beam_trie_output_head = None
+    processor._lm_head_vp_group = None
     processor.do_tensor_parallel_all_gather = True
     processor.do_tensor_parallel_all_gather_dp_attn = False
     processor.use_attn_tp_group = processor.use_tp_lm_head_all_to_all = False

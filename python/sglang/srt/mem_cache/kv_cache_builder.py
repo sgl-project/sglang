@@ -60,6 +60,9 @@ from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cac
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -341,6 +344,34 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     return backend
 
 
+def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) -> bool:
+    """Whether a prefix match must end where the tree keeps a whole window of SWA."""
+    # SWA the tree does not own must not gate prefix matching: a per-request ring,
+    # or paged SWA beside the target's encoder-replay request window, which then
+    # only the draft uses.
+    if is_swa_req_ring(token_to_kv_pool_allocator) or (
+        isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        and token_to_kv_pool.request_window is not None
+    ):
+        return False
+    # A PD decode radix match reuses only full-attention KV when decode caps the
+    # match at fill - window tail and receives that whole SWA tail from prefill
+    # (DecodePreallocQueue._match_prefix_and_lock). Gating such a match on the
+    # tree's SWA values hits only where a kept window ends at or before that cap,
+    # i.e. only when a turn adds more than a window past the cached end. The cap
+    # exists only with SWA tail prealloc (DecodePreallocQueue._uses_swa_tail_prealloc:
+    # page_size > 1 and alloc_extend_swa_tail); without it the match could end
+    # where decode holds no SWA KV, so the gate stays.
+    disagg = get_disagg()
+    decode_caps_match_below_swa_tail = (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_enable_radix_cache
+        and token_to_kv_pool_allocator.page_size > 1
+        and hasattr(token_to_kv_pool_allocator, "alloc_extend_swa_tail")
+    )
+    return not decode_caps_match_below_swa_tail
+
+
 def validate_decode_radix_cache(
     *,
     model_config: ModelConfig,
@@ -382,6 +413,27 @@ def validate_decode_radix_cache(
         )
 
 
+def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> bool:
+    # The native media-aware token representation is larger even for text.
+    # Only select it for deployments that can actually publish causal media keys.
+    if (
+        disable_radix_cache
+        or not model_config.is_multimodal
+        or model_impl != ModelImpl.SGLANG
+        or envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+        or not supports_causal_media_architectures(
+            getattr(model_config.hf_config, "architectures", None)
+        )
+    ):
+        return False
+    disagg = get_disagg()
+    return (
+        disagg.disaggregation_mode == "null"
+        and not disagg.encoder_only
+        and not disagg.language_only
+    )
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -401,9 +453,8 @@ def build_kv_cache(
     sliding_window_size: Optional[int] = None
     full_tokens_per_layer: Optional[int] = None
     swa_tokens_per_layer: Optional[int] = None
-    uses_transformers_backend = (
-        get_resolved_model_impl(model_config) == ModelImpl.TRANSFORMERS
-    )
+    model_impl = get_resolved_model_impl(model_config)
+    uses_transformers_backend = model_impl == ModelImpl.TRANSFORMERS
 
     # Hybrid memory pool
     token_to_kv_pool = tp_worker.model_runner.token_to_kv_pool
@@ -430,15 +481,8 @@ def build_kv_cache(
         sliding_window_size, draft_window_reaches
     )
     mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
-    # SWA the tree does not own must not gate prefix matching: a per-request ring,
-    # or paged SWA beside the target's encoder-replay request window, which then
-    # only the draft uses.
-    swa_gates_prefix_match = not (
-        is_swa_req_ring(token_to_kv_pool_allocator)
-        or (
-            isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
-            and token_to_kv_pool.request_window is not None
-        )
+    swa_gates_prefix_match = swa_gates_tree_prefix_match(
+        token_to_kv_pool_allocator, token_to_kv_pool
     )
 
     retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
@@ -480,6 +524,9 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        enable_media_prefix=_enable_media_prefix_tree(
+            model_config, model_impl, disable_radix_cache
+        ),
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,

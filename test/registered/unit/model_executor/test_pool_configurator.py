@@ -5,8 +5,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
+    get_context,
     get_parallel,
     get_schedule,
     get_server_args,
@@ -15,7 +18,7 @@ from sglang.srt.runtime_context import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 @contextlib.contextmanager
@@ -44,8 +47,6 @@ def mock_cpu_env(kv_size=2, tp_size=1, swa_eviction_interval=4):
 def _publish_config(testcase, **fields):
     """Restored on the case's cleanup, so a failed case cannot leak a partial
     publish into a later file of a monolithic run."""
-    from sglang.srt.runtime_context import get_context
-
     override = get_context().override_server_args(**fields)
     override.install()
     testcase.addCleanup(override.restore)
@@ -93,6 +94,7 @@ def _make_model_runner(
     mr.use_mla_backend = use_mla_backend
     mr.modelslim_cache_layout = None
     mr.is_draft_worker = False
+    mr.sparse_kv_budget_plan = None
     mr.dflash_draft_cell_size_per_token = None
     mr.dflash_draft_loc_space_scale = 1
     mr.num_effective_layers = num_layers
@@ -106,6 +108,7 @@ def _make_model_runner(
 
     mc = SimpleNamespace()
     mc.head_dim = head_dim
+    mc.num_attention_heads = 128
     mc.v_head_dim = v_head_dim
     mc.kv_lora_rank = kv_lora_rank
     mc.qk_rope_head_dim = qk_rope_head_dim
@@ -167,6 +170,7 @@ def _make_model_runner(
     spec.is_standalone.return_value = False
     spec.is_dflash.return_value = False
     spec.is_dflash_family.return_value = False
+    spec.is_dspark.return_value = False
     spec.is_none.return_value = True
     mr.spec_algorithm = spec
 
@@ -199,6 +203,8 @@ def _configure_dsa_model(model_runner):
     hf_config.architectures = ["GlmMoeDsaForCausalLM"]
     hf_config.index_topk = 2048
     hf_config.index_head_dim = 128
+    hf_config.index_n_heads = 64
+    model_runner.model_config.index_head_dim = 128
 
 
 KV_SIZE = 2  # bf16
@@ -265,6 +271,196 @@ class TestDefaultConfigurator(CustomTestCase):
             constrained = cfg.calculate_pool_sizes_from_max_tokens(1000, page_size=128)
         self.assertEqual(constrained.max_total_num_tokens, 896)  # 1000 // 128 * 128
 
+    def test_npu_bf16_dsa_indexer_sizes_match_target_owners_and_draft_layers(self):
+        from sglang.srt.model_executor import pool_configurator
+
+        _publish_config(
+            self,
+            enable_hisparse=False,
+            enable_hierarchical_cache=False,
+            enable_unified_memory=False,
+        )
+        # GLM-5.2's candidate config marks 0, 1, 2, then every fourth layer
+        # from 6 as "full" and the intervening layers as "shared".
+        owner_ids = {0, 1, 2, *range(6, 78, 4)}
+        hf_config = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLM"],
+            index_topk=2048,
+            index_head_dim=128,
+            indexer_types=[
+                "full" if layer_id in owner_ids else "shared" for layer_id in range(78)
+            ],
+        )
+
+        def make_kvc(*, start_layer, end_layer, is_draft_worker):
+            return SimpleNamespace(
+                model_config=SimpleNamespace(hf_config=hf_config),
+                layer_info=SimpleNamespace(
+                    start_layer=start_layer, end_layer=end_layer
+                ),
+                kv_cache_dtype=torch.bfloat16,
+                server_args=SimpleNamespace(
+                    enable_hisparse=False, indexer_kv_cache_dtype=None
+                ),
+                is_draft_worker=is_draft_worker,
+                mambaish_config=None,
+            )
+
+        configurator = object.__new__(pool_configurator.DefaultPoolConfigurator)
+        target = make_kvc(start_layer=0, end_layer=78, is_draft_worker=False)
+        draft = make_kvc(start_layer=78, end_layer=79, is_draft_worker=True)
+        # The MTP draft uses the target's config but has one local layer at 78.
+        # Its existing all-layers policy remains independent of target sharing.
+        with (
+            mock_cpu_env(kv_size=2),
+            patch.object(pool_configurator, "_is_npu", True),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_cp_layer_shard_info",
+                return_value=(0, 1),
+            ),
+        ):
+            target_bytes = configurator._compute_dsa_indexer_cell_size(
+                kvc=target, num_layers=78
+            )
+            draft_bytes = configurator._compute_dsa_indexer_cell_size(
+                kvc=draft, num_layers=1, allocate_all_layers=True
+            )
+
+        self.assertEqual(len(owner_ids), 21)
+        self.assertEqual(target_bytes, 21 * 128 * 2)
+        self.assertEqual(draft_bytes, 1 * 128 * 2)
+
+    def test_sparse_offload_cell_size_uses_compact_target_indexer_and_draft(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+            get_sparse_kv_budget,
+        )
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(
+            self,
+            num_layers=78,
+            use_mla_backend=True,
+            page_size=128,
+            max_running_requests=2,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            speculative_eagle_topk=1,
+        )
+        _configure_dsa_model(mr)
+        owner_ids = {0, 1, 2, *range(6, 78, 4)}
+        mr.model_config.hf_config.indexer_types = [
+            "full" if layer_id in owner_ids else "shared" for layer_id in range(78)
+        ]
+        mr.model_config.index_head_dim = 128
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_standalone.return_value = False
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+
+        with (
+            get_context().override_server_args(
+                attention_backend="ascend",
+                max_running_requests=2,
+                page_size=128,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+                speculative_eagle_topk=1,
+            ),
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(12288),
+            mock_cpu_env(kv_size=2),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
+                return_value=True,
+            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_fused_sparse_kv_offload_enabled",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.get_sparsity_driven_kv_offload_sparse_context_len",
+                return_value=2048,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.get_sparse_kv_budget",
+                wraps=get_sparse_kv_budget,
+            ) as mock_sparse_budget,
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_cp_layer_shard_info",
+                return_value=(None, 1),
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_layer_split_effective_num_layers",
+                side_effect=lambda kvc, count: count,
+            ),
+        ):
+            cfg = DefaultPoolConfigurator(mr)
+            self.assertIsNone(mr.sparse_kv_budget_plan)
+            second_cfg = DefaultPoolConfigurator(mr)
+            mock_sparse_budget.assert_not_called()
+            available = cfg._cell_size * 1_000_000
+            sizes = cfg.calculate_pool_sizes(available, 128)
+            selected_plan = mr.sparse_kv_budget_plan
+            self.assertEqual(second_cfg.calculate_pool_sizes(available, 128), sizes)
+            self.assertIs(mr.sparse_kv_budget_plan, selected_plan)
+
+        # The compact target Indexer K and the draft's CKV/KPE and Indexer K
+        # stay in HBM. BF16 LIM uses unscaled keys.
+        self.assertEqual(len(owner_ids), 21)
+        self.assertEqual(cfg._cell_size, (21 + 1) * 128 * 2 + 576 * 2)
+        self.assertEqual(
+            cfg.get_sparse_kv_hbm_sizing(
+                available, sizes.max_total_num_tokens
+            ).planned_bytes,
+            cfg._fixed_overhead_bytes
+            + selected_plan.managed_hbm_bytes
+            + sizes.max_total_num_tokens * cfg._cell_size,
+        )
+        self.assertEqual(mock_sparse_budget.call_count, 1)
+
+    def test_legacy_offload_does_not_reserve_fused_buffers(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(self, num_layers=2, use_mla_backend=True)
+        _configure_dsa_model(mr)
+        mr.model_config.index_head_dim = 128
+        mr.kv_cache_dtype = torch.bfloat16
+        with (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(False),
+            mock_cpu_env(kv_size=2),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_sparsity_driven_kv_offload_enabled",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.get_sparse_kv_budget",
+                side_effect=AssertionError("Legacy must not resolve a fused budget"),
+            ),
+        ):
+            cfg = DefaultPoolConfigurator(mr)
+            sizes = cfg.calculate_pool_sizes(1 << 20, 128)
+
+        self.assertEqual(sizes.max_total_num_tokens, 2048)
+        self.assertEqual(cfg._cell_size, 2 * 128 * 2)
+        self.assertEqual(cfg._fixed_overhead_bytes, 0)
+        self.assertIsNone(mr.sparse_kv_budget_plan)
+
 
 class TestHybridSWAConfigurator(CustomTestCase):
     """Hybrid SWA: full/swa split, ratio, memory invariant."""
@@ -306,6 +502,49 @@ class TestHybridSWAConfigurator(CustomTestCase):
         used = _actual_memory_used(mr, config)
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
+
+    def test_step5_budget_leaves_room_for_request_slot_rings(self):
+        from sglang.srt.configs.step5 import Step5Config
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        mr = self._make_swa_runner(full_layers=4, swa_layers=12)
+        mr.model_config.hf_config = Step5Config(
+            sparse_config={
+                "proxy_dim": 256,
+                "sparse_indexer_num_heads": 16,
+                "sparse_indexer_rope_dim": 32,
+                "sparse_indexer_num_k_heads": 1,
+                "num_provider_groups": 4,
+                "region_block_size": 8,
+                "topk": 512,
+            }
+        )
+        mr.attn_dp_size = 1
+        mr._unified_sized = None
+        mr.resolve_max_num_reqs = lambda token_capacity: (
+            KVCacheConfigurator.resolve_max_num_reqs(mr, token_capacity)
+        )
+        slot_bytes = (2 * 8 * 256 * 2 + 8 * 8) * 4
+
+        def used_bytes(config, full_tokens):
+            index_keys = full_tokens * (256 // 8) * 4
+            rings = (mr.resolve_max_num_reqs(full_tokens) + 1) * slot_bytes
+            return _actual_memory_used(mr, config) + index_keys + rings
+
+        for available in (10_000_000, 256 * 1024 * 1024):
+            with self.subTest(available=available):
+                with mock_cpu_env():
+                    from sglang.srt.model_executor.pool_configurator import (
+                        create_memory_pool_configurator,
+                    )
+
+                    cfg = create_memory_pool_configurator(mr)
+                    config = cfg.calculate_pool_sizes(available, 1)
+                full_tokens = config.full_max_total_num_tokens
+                self.assertGreater(full_tokens, 0)
+                used = used_bytes(config, full_tokens)
+                self.assertLessEqual(used, available)
+                self.assertGreater(used, available * 0.99)
 
     def test_draft_does_not_inherit_target_shared_byte_budget(self):
         """A separate draft pool must not allocate the target's byte envelope again."""
@@ -779,6 +1018,403 @@ class TestAllSWAConfigurator(CustomTestCase):
 
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
+
+    def test_sparse_mtp_reserves_target_manager_and_full_draft_kv(self):
+        """Target admission reserves full draft KV alongside the target offload manager."""
+        import torch
+
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+            get_sparse_kv_budget,
+        )
+        from sglang.srt.mem_cache.allocation_sizing import (
+            get_req_to_token_row_width,
+        )
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(
+            self,
+            num_layers=4,
+            use_mla_backend=True,
+            page_size=128,
+            max_running_requests=2,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=2,
+            speculative_num_draft_tokens=3,
+            speculative_eagle_topk=1,
+        )
+        _configure_dsa_model(mr)
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+        with (
+            get_context().override_server_args(
+                attention_backend="ascend",
+                max_running_requests=2,
+                page_size=128,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=2,
+                speculative_num_draft_tokens=3,
+                speculative_eagle_topk=1,
+            ),
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(8192),
+            # Isolate the hardware predicate; all config decisions are real.
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
+                return_value=True,
+            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            mock_cpu_env(),
+        ):
+            cfg = DefaultPoolConfigurator(mr)
+            options = dict(
+                model_config=mr.model_config,
+                available_bytes=1 << 40,
+                index_k_and_draft_bytes_per_token=5 * 128 * 2 + 576 * 2,
+                context_len=get_req_to_token_row_width(mr.model_config.context_len),
+                top_k=2048,
+                kv_bytes_per_token=576 * 2,
+            )
+            unpadded = get_sparse_kv_budget(num_layers=4, **options)
+            manager_bytes = unpadded.managed_hbm_bytes
+            # Five BF16 index-K layers and the draft's full KV. Only the
+            # target owns bounded residency; BF16 index keys have no scales.
+            cell_size = 5 * 128 * 2 + 576 * 2
+            self.assertEqual(cfg._cell_size, cell_size)
+            available = manager_bytes + 2 * unpadded.context_len * cell_size
+            sizes = cfg.calculate_pool_sizes(available, 128)
+            self.assertEqual(sizes.max_total_num_tokens, 2 * unpadded.context_len)
+            self.assertEqual(mr.sparse_kv_budget_plan.managed_hbm_bytes, manager_bytes)
+            self.assertEqual(
+                cfg.get_sparse_kv_hbm_sizing(
+                    available, sizes.max_total_num_tokens
+                ).planned_bytes,
+                manager_bytes + sizes.max_total_num_tokens * cell_size,
+            )
+
+            # With automatic C, charge the plan for query width times TopK.
+            with envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(0):
+                mr.sparse_kv_budget_plan = None
+                automatic = DefaultPoolConfigurator(mr)
+                automatic.calculate_pool_sizes(available, 128)
+                plan = mr.sparse_kv_budget_plan
+                self.assertEqual(plan.cache_tokens, 3 * 2048)
+                self.assertEqual(plan.device_kv_bytes, 3 * 4 * (3 * 2048) * 1152)
+
+            # Eager MLP-sync alignment does not change the allocated budget.
+            with get_parallel().override(
+                tp_size=16,
+                attn_tp_size=8,
+                attn_dp_size=2,
+                attn_cp_size=1,
+                attn_dp_enabled=True,
+                moe_ep_size=16,
+                moe_dp_size=1,
+                moe_tp_size=1,
+            ):
+                padded = get_sparse_kv_budget(num_layers=4, **options)
+                self.assertEqual(padded.device_kv_bytes, 3 * 4 * 8192 * 1152)
+                self.assertEqual(padded.resident_rows, unpadded.resident_rows)
+                self.assertEqual(padded.copy_sfa_query_heads, 16)
+                self.assertEqual(padded.managed_hbm_bytes, unpadded.managed_hbm_bytes)
+
+    def test_sparse_mtp_budget_rows_follow_attention_dp_worker_capacity(self):
+        """Budget the target manager per attention-DP worker, including PD slots."""
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+            get_sparse_kv_budget,
+        )
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(
+            self,
+            num_layers=4,
+            use_mla_backend=True,
+            page_size=128,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=2,
+            speculative_num_draft_tokens=3,
+            speculative_eagle_topk=1,
+        )
+        _configure_dsa_model(mr)
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+
+        cases = (
+            # requested, attention-DP, outer DP, PD extras, expected rows
+            (8, 1, 1, 0, 9),
+            (8, 2, 1, 0, 5),
+            (8, 4, 1, 0, 3),
+            (8, 1, 2, 0, 9),
+            (2, 4, 1, 0, 2),
+            (10, 4, 1, 3, 6),
+        )
+        with (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(8192),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
+                return_value=True,
+            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_cp_layer_shard_info",
+                return_value=(None, 1),
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_layer_split_effective_num_layers",
+                side_effect=lambda kvc, count: count,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_fused_sparse_kv_offload_enabled",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.get_sparsity_driven_kv_offload_sparse_context_len",
+                return_value=2048,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.get_sparse_kv_budget",
+                wraps=get_sparse_kv_budget,
+            ) as mock_sparse_budget,
+            mock_cpu_env(tp_size=16),
+        ):
+            for requested, attn_dp, dp, extra, expected_rows in cases:
+                with self.subTest(
+                    requested=requested,
+                    attn_dp=attn_dp,
+                    dp=dp,
+                    extra=extra,
+                ):
+                    mock_sparse_budget.reset_mock()
+                    with (
+                        get_context().override_server_args(
+                            attention_backend="ascend",
+                            max_running_requests=requested,
+                            page_size=128,
+                            speculative_algorithm="EAGLE",
+                            speculative_num_steps=2,
+                            speculative_num_draft_tokens=3,
+                            speculative_eagle_topk=1,
+                            disaggregation_mode="decode" if extra else "null",
+                            disaggregation_decode_extra_slots=extra,
+                        ),
+                        get_parallel().override(
+                            dp_size=dp,
+                            tp_size=16,
+                            attn_tp_size=16 // attn_dp,
+                            attn_dp_size=attn_dp,
+                        ),
+                    ):
+                        mr.dp_size = dp
+                        mr.attn_dp_size = attn_dp
+                        mr.sparse_kv_budget_plan = None
+                        configurator = DefaultPoolConfigurator(mr)
+                        self.assertIsNone(mr.sparse_kv_budget_plan)
+                        mock_sparse_budget.assert_not_called()
+                        configurator.calculate_pool_sizes(1 << 30, 128)
+                        plan = mr.sparse_kv_budget_plan
+                        self.assertEqual(plan.request_rows, expected_rows)
+                        self.assertEqual(plan.resident_rows, expected_rows - extra)
+                        self.assertEqual(plan.num_layers, 4)
+
+                    mock_sparse_budget.assert_called_once()
+
+    def test_pd_sparse_best_effort_sets_the_running_limit(self):
+        self._check_sparse_running_limit("decode", 3)
+
+    def test_mixed_sparse_best_effort_sets_the_running_limit(self):
+        self._check_sparse_running_limit("null", 0)
+
+    def _check_sparse_running_limit(self, mode, extra_rows):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+            resolve_sparse_kv_budget,
+        )
+        from sglang.srt.mem_cache.allocation_sizing import (
+            get_req_to_token_row_width,
+        )
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        page_size = 128
+        max_running_requests, attn_dp_size = 8, 2
+        cache_tokens = 6144
+        mr = _make_model_runner(
+            self,
+            num_layers=4,
+            use_mla_backend=True,
+            page_size=page_size,
+            max_running_requests=max_running_requests,
+            disaggregation_mode=mode,
+            disaggregation_decode_extra_slots=extra_rows,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=2,
+            speculative_num_draft_tokens=3,
+            speculative_eagle_topk=1,
+        )
+        mr.attn_dp_size = attn_dp_size
+        _configure_dsa_model(mr)
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.config_from_budget.side_effect = lambda budget: (
+            KVCacheConfigurator.config_from_budget(mr, budget)
+        )
+        mr._apply_token_constraints.side_effect = lambda tokens: (
+            KVCacheConfigurator._apply_token_constraints(mr, tokens)
+        )
+        mr.resolve_max_num_reqs.side_effect = lambda tokens: (
+            KVCacheConfigurator.resolve_max_num_reqs(mr, tokens)
+        )
+        mr._req_pool_pre_alloc_size.side_effect = lambda: (
+            KVCacheConfigurator._req_pool_pre_alloc_size(mr)
+        )
+
+        server_args = dict(
+            attention_backend="ascend",
+            disaggregation_mode=mode,
+            disaggregation_transfer_backend="ascend",
+            prefill_max_requests=0,
+            disaggregation_decode_extra_slots=extra_rows,
+            page_size=page_size,
+            max_running_requests=max_running_requests,
+            num_reserved_decode_tokens=8192,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=2,
+            speculative_num_draft_tokens=3,
+            speculative_eagle_topk=1,
+        )
+        with (
+            get_context().override_server_args(**server_args, max_total_tokens=None),
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(True),
+            envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(True),
+            envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(cache_tokens),
+            patch(
+                "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
+                return_value=True,
+            ),
+            patch("sglang.srt.model_executor.pool_configurator._is_npu", True),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            mock_cpu_env(tp_size=attn_dp_size),
+            get_parallel().override(
+                dp_size=attn_dp_size, attn_tp_size=1, attn_dp_size=attn_dp_size
+            ),
+        ):
+            # Target and draft Indexer K plus the draft's full MLA KV.
+            index_k_and_draft_bytes_per_token = 5 * 128 * 2 + 576 * 2
+
+            context_len = get_req_to_token_row_width(mr.model_config.context_len)
+            aligned_context_len = (context_len + page_size - 1) // page_size * page_size
+            slot_map_bytes_per_request = aligned_context_len * 4 * torch.int32.itemsize
+            fixed_slot_map_bytes = 2 * slot_map_bytes_per_request
+            request_bytes = (
+                cache_tokens * 4 * 576 * 2
+                + aligned_context_len * index_k_and_draft_bytes_per_token
+                + slot_map_bytes_per_request
+            )
+
+            # The tightest of HBM, complete contexts and the per-rank request limit wins.
+            for available, cap, bs in (
+                (2 * request_bytes + fixed_slot_map_bytes - 1, None, 1),
+                (2 * request_bytes + fixed_slot_map_bytes, None, 2),
+                (5 * request_bytes + fixed_slot_map_bytes, 3 * aligned_context_len, 3),
+                (
+                    5 * request_bytes + fixed_slot_map_bytes,
+                    3 * aligned_context_len - 1,
+                    2,
+                ),
+                (2 * request_bytes + fixed_slot_map_bytes, 5 * aligned_context_len, 2),
+                (5 * request_bytes + fixed_slot_map_bytes, None, 4),
+            ):
+                with self.subTest(available=available, cap=cap):
+                    mr.sparse_kv_budget_plan = None
+                    mr._profile_available_bytes.return_value = available
+                    with (
+                        get_schedule().override(max_total_tokens=cap),
+                        patch(
+                            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.resolve_sparse_kv_budget",
+                            wraps=resolve_sparse_kv_budget,
+                        ) as resolve_plan,
+                    ):
+                        sizes, sizing = KVCacheConfigurator._resolve_memory_pool_config(
+                            mr, pre_model_load_memory=0
+                        )
+                    self.assertEqual(resolve_plan.call_count, 1)
+                    self.assertEqual(sizes.max_running_requests, bs)
+                    plan = mr.sparse_kv_budget_plan
+                    tokens = (
+                        available - plan.managed_hbm_bytes
+                    ) // index_k_and_draft_bytes_per_token
+                    if cap is not None:
+                        tokens = min(tokens, cap)
+                    tokens = tokens // page_size * page_size
+                    self.assertEqual(sizes.max_total_num_tokens, tokens)
+                    index_k_and_draft_bytes = tokens * index_k_and_draft_bytes_per_token
+                    planned_bytes = plan.managed_hbm_bytes + index_k_and_draft_bytes
+                    self.assertEqual(
+                        sizing.full_context_bytes_per_request, request_bytes
+                    )
+                    self.assertEqual(sizing.available_bytes, available)
+                    self.assertEqual(sizing.planned_bytes, planned_bytes)
+                    self.assertEqual(
+                        sizing.index_k_and_draft_bytes, index_k_and_draft_bytes
+                    )
+                    self.assertEqual(plan.resident_rows, bs + 1)
+                    self.assertEqual(plan.request_rows, bs + extra_rows + 1)
+                    for name in ("device_k_buffer", "device_v_buffer"):
+                        self.assertEqual(plan.resident_buffers[name].shape[0], bs + 1)
+                    self.assertEqual(
+                        plan.resident_buffers["device_slot_map"].shape[0],
+                        bs + 2,
+                    )
+                    self.assertEqual(
+                        plan.slot_map_bytes,
+                        (bs + 2) * slot_map_bytes_per_request,
+                    )
+                    self.assertEqual(
+                        plan.resident_buffers["last_prefix"].shape[0], bs + 2
+                    )
+
+            for available, cap, error in (
+                (
+                    5 * request_bytes + fixed_slot_map_bytes,
+                    aligned_context_len - 1,
+                    rf"max_total_tokens={aligned_context_len - 1}",
+                ),
+                (
+                    request_bytes + fixed_slot_map_bytes - 1,
+                    None,
+                    "one sparse KV resident row",
+                ),
+                (request_bytes + fixed_slot_map_bytes, None, "Not enough memory"),
+            ):
+                with self.subTest(available=available, cap=cap):
+                    mr.sparse_kv_budget_plan = None
+                    mr._profile_available_bytes.return_value = available
+                    with get_schedule().override(max_total_tokens=cap):
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            KVCacheConfigurator._resolve_memory_pool_config(
+                                mr, pre_model_load_memory=0
+                            )
+                    self.assertIsNone(mr.sparse_kv_budget_plan)
 
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""
@@ -1365,15 +2001,25 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
     @contextlib.contextmanager
     def _planner(
-        self, layout, option, page_size, index_page_size, ratios, sources, stage=None
+        self,
+        layout,
+        option,
+        page_size,
+        index_page_size,
+        ratios,
+        sources,
+        stage=None,
+        *,
+        npu=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+        from sglang.srt.model_executor import pool_configurator
 
         mr = _make_model_runner(
             self,
             num_layers=len(ratios),
             page_size=page_size,
+            is_hybrid_swa=True,
             sliding_window_size=128,
             max_running_requests=2,
         )
@@ -1393,22 +2039,26 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         mr.server_args = get_server_args()
         mr.kv_cache_dtype_str = "fp8_e4m3"
         mr.model_config.qk_nope_head_dim = 448
+        mr.model_config.qk_rope_head_dim = 64
         mr.model_config.index_head_dim = 128
         mr.model_config.compress_ratios = ratios
+        mr.model_config.mla_layer_ids = []
         mr.model_config.window_size = 128
+        mr.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         mr.model_config.hf_config.kv_source_layer_ids = sources
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
         with (
+            patch.object(pool_configurator, "_is_npu", npu),
             patch(
                 f"{module}.select_dsv4_kv_layout",
                 return_value=(KVLayout(layout), option),
             ),
             patch(f"{module}.DSV41_INDEX_PAGE_SIZE", index_page_size),
         ):
-            planner = DSV4PoolConfigurator(mr)
+            planner = pool_configurator.create_memory_pool_configurator(mr)
             # Isolate global KV and its request-scoped pair state. SWA's existing
             # ratio/cap/replay tests above cover its separate budget contract.
             planner.swa_cap_tokens = 0
@@ -1493,6 +2143,65 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 self.assertEqual(config.max_total_num_tokens, tokens)
                 smaller = planner.calculate_pool_sizes(budget - 1, page)
                 self.assertEqual(smaller.max_total_num_tokens, tokens - page)
+
+    def test_npu_v4_budget_uses_bf16_kv_rows(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            self._planner("v4", None, 128, 128, [4, 128], [], npu=True) as planner,
+        ):
+            planner.swa_cap_tokens = 1280
+            planner.bytes_per_full_token = planner._get_bytes_per_full_token()
+            logical_swa = 1280 * 1024 * 2 + 80 * (512 + 128) * 4 * 4
+            self.assertEqual(planner._get_swa_fixed_bytes(), logical_swa)
+            budget = logical_swa + 3200 * (1024 + 130) + 100 * 1024 + 640 * 512 * 2 * 4
+            self.assertEqual(
+                planner.calculate_pool_sizes(budget, 128).max_total_num_tokens, 12800
+            )
+            self.assertEqual(
+                planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens,
+                12672,
+            )
+            planner.swa_cap_tokens = None
+            planner.swa_ratio = 0.1
+            self.assertEqual(
+                planner._get_low_ratio_kv_padding_bytes(12800),
+                128 * 1024 * 2,
+            )
+
+    def test_npu_v41_budget_uses_distinct_swa_and_compressed_rows(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=True),
+            self._planner(
+                "v41", None, 128, 128, [1, 2, 2], [0, 1], npu=True
+            ) as planner,
+        ):
+            planner.swa_cap_tokens = 384
+            planner.bytes_per_full_token = planner._get_bytes_per_full_token()
+            # All three layers own SWA; only the two sources own compressed
+            # rows. Indexer storage includes the reserved FULL and index pages.
+            budget = (
+                512 * 544 * 3 + (640 + 320) * 320 + (768 + 384) * 68 + 10 * 512 * 2 * 4
+            )
+            self.assertEqual(
+                planner.calculate_pool_sizes(budget, 128).max_total_num_tokens, 512
+            )
+            self.assertEqual(
+                planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens, 384
+            )
+
+    def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        npu_layout = "sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
+            self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
+        ):
+            planner.ring_sizes[2] = 8
+            # Six banks, one guard ring, and one guard row round to eight rings.
+            self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
 
 
 if __name__ == "__main__":

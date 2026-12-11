@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.model_config import (
+    dsa_shared_kv_providers,
     get_dsa_index_kpool,
     get_dsa_index_kpool_compress,
     is_deepseek_dsa,
@@ -45,8 +46,9 @@ def register_kv_shard_transfer_backend(name: str) -> None:
     _KV_SHARD_TRANSFER_BACKENDS.add(name)
 
 
-# HiCache storage backends that support KV sharding.
-_KV_SHARD_STORAGE_BACKENDS: set[str] = {"file"}
+# Built-in HiCache storage backends that use ownership-filtered unified keys.
+KV_SHARD_NATIVE_STORAGE_BACKENDS = frozenset({"file", "mooncake"})
+_KV_SHARD_STORAGE_BACKENDS: set[str] = set(KV_SHARD_NATIVE_STORAGE_BACKENDS)
 
 
 def register_kv_shard_storage_backend(name: str) -> None:
@@ -104,6 +106,13 @@ def validate_kv_shard_attention_backend(server_args: Any, cfg: Any = None) -> No
                 "DSA KV sharding requires Mooncake or NIXL, uncompressed index_kpool=1 "
                 "and no DSA cache layer splitting."
             )
+        # Reader layers read their provider's latent KV, but the two-slot
+        # prefix scratch only keeps the current and next layer resident.
+        if dsa_shared_kv_providers(hf_config):
+            raise ValueError(
+                "DSA KV sharding does not support cross-layer KV sharing "
+                "(kv_sharing_config with non-identity source layers)."
+            )
         return
     if is_deepseek_dsa(model_config_of(server_args).hf_config):
         raise ValueError("DSA KV sharding requires the dsa attention backend.")
@@ -137,7 +146,7 @@ def check_kv_shard_storage(
         raise ValueError(
             f"HiCache storage backend {storage_backend!r} does not support KV sharding."
         )
-    if storage_backend != "file":
+    if storage_backend not in KV_SHARD_NATIVE_STORAGE_BACKENDS:
         return
     if host_memory_mode != "cache":
         raise ValueError(
@@ -147,7 +156,7 @@ def check_kv_shard_storage(
     if key_scheme != "unified":
         raise ValueError(
             "--enable-kv-cache-sharding requires --hicache-storage-key-scheme "
-            "unified with File storage."
+            f"unified with the {storage_backend} storage backend."
         )
 
 
@@ -243,7 +252,7 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
     if cfg.enable_hierarchical_cache and is_deepseek_dsa(
         model_config_of(server_args).hf_config
     ):
-        if storage_backend == "file":
+        if storage_backend in KV_SHARD_NATIVE_STORAGE_BACKENDS:
             raise ValueError(
                 "--enable-kv-cache-sharding does not support "
                 "--hicache-storage-backend for DSA models: sharded storage "

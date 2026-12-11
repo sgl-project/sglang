@@ -1192,19 +1192,24 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_5_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b",
@@ -1411,6 +1416,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL",
@@ -1513,6 +1519,9 @@
                   {
                     "group": "NVIDIA",
                     "pages": [
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision",
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank",
+                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Super",
                       "cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning",
                       "cookbook/autoregressive/NVIDIA/Nemotron3-Ultra",
@@ -1664,6 +1673,7 @@
                     "group": "GensPI",
                     "tag": "NEW",
                     "pages": [
+                      "cookbook/diffusion/GensPI/Vidu-S3",
                       "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },
@@ -1768,6 +1778,7 @@
                     "group": "Robbyant",
                     "pages": [
                       "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
+                      "cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
                       "cookbook/diffusion/LingBot-World/LingBot-World",
                       "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
                     ]

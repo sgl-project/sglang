@@ -37,6 +37,7 @@ def _processor():
     processor.vocab_size = 8
     processor.use_row_gather = False
     processor.final_logit_softcapping = None
+    processor._lm_head_vp_group = None
     return processor
 
 
@@ -89,6 +90,7 @@ def _suppression_worker(rank, world, rendezvous):
         metadata = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             next_token_logits_buffer=None,
+            logits_in_lm_head_dtype=False,
             decode_deferred_gather=False,
         )
         with (

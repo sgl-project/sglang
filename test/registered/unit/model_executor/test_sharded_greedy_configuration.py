@@ -89,6 +89,7 @@ def _startup_worker(rank, world, rendezvous):
                     None
                 )
                 processor.verify_lm_head = processor.logit_scale = None
+                processor._lm_head_vp_group = None
                 processor.do_tensor_parallel_all_gather = True
                 processor.do_tensor_parallel_all_gather_dp_attn = False
                 processor.use_attn_tp_group = processor.use_tp_lm_head_all_to_all = (
@@ -135,6 +136,7 @@ def _startup_worker(rank, world, rendezvous):
                 metadata = SimpleNamespace(
                     forward_mode=ForwardMode.DECODE,
                     next_token_logits_buffer=None,
+                    logits_in_lm_head_dtype=False,
                     decode_deferred_gather=False,
                 )
                 actual = processor._get_logits(torch.ones(1, 4), None, metadata)
