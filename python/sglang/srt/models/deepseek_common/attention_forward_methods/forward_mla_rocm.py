@@ -10,10 +10,14 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.triton_rope_hip import (
+    try_triton_rotary_embedding_module_hip,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -25,6 +29,7 @@ from sglang.srt.layers.dcp import (
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
     dcp_a2a_lse_reduce,
+    dcp_ll_push_combine_covers,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -55,9 +60,10 @@ from sglang.srt.lora.deepseek_mla_correction import (
     is_kv_b_lora_active,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, defer_dsa_kv_store
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
 )
@@ -385,7 +391,10 @@ def rocm_absorb_v_bmm(
                 and _vab.covered(attn_output, attn.w_vc)
             ):
                 # the monokernel's decode-sized batch: one launch, what the bmm writes
-                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf)
+                _gate = attn.take_output_gate_for_v_absorb(
+                    attn_output.shape[0], attn.num_local_heads * attn.w_vc.shape[2]
+                )
+                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf, gate=_gate)
             elif _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
                 x=attn_output, w=attn.w_vc, w_scale=attn.w_scale
             ):
@@ -517,6 +526,90 @@ def _fused_rope_cat_and_cache(
         attn.rotary_emb.is_neox_style,
         q_out_dtype=q_out_dtype,
     )
+
+
+def _front_kv_store_ok(attn, forward_batch) -> bool:
+    """Whether prepare may write the MLA KV with the indexer front's launch:
+    core would store exactly (k_nope, latent's rope part) through the absorb
+    path's plain attn_mqa / attn_mqa_for_dcp_decode call -- no RoPE or fused
+    rope-and-cache write."""
+    mode = forward_batch.forward_mode
+    return (
+        attn.save_kv_cache
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+        and attn.rotary_emb is None
+        and attn.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and not attn.use_deep_gemm_bmm
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+    )
+
+
+def _dcp_kv_prefetch_setup(attn, forward_batch, num_q_tokens: int, q_dtype: torch.dtype):
+    """If eager extend will run dsa_backend_hip.dcp_gather_kv_cache_raw, return
+    (backend, metadata, kv_cache, side_stream) so prepare can store MLA KV early
+    and overlap the 656-B DCP KV all-gather with filter_topk / q_b_proj / bmm."""
+    if not (
+        _is_gfx95_supported
+        and attn.use_dsa
+        and attn.save_kv_cache
+        and attn.rotary_emb is None
+        and attn.dcp_size > 1
+        and (attn.dcp_size & (attn.dcp_size - 1)) == 0
+        and attn.kv_lora_rank == 512
+        and attn.qk_rope_head_dim == 64
+        and attn.num_local_heads <= 16
+        and q_dtype == torch.bfloat16
+        and attn.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and not attn.use_deep_gemm_bmm
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not is_kv_b_lora_active(attn)
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and not attn.is_dcp_mla_decode_phase(forward_batch)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    from sglang.srt.models.kimi_k3_amd.moe import _eager_side_stream
+
+    side_stream = _eager_side_stream()
+    if side_stream is None:
+        return None
+    backend = get_attn_backend()
+    if backend is not None and hasattr(backend, "resolve"):
+        backend = backend.resolve(forward_batch.forward_mode)
+    if backend is None:
+        return None
+    metadata = getattr(backend, "forward_metadata", None)
+    if metadata is None or getattr(metadata, "dcp_gathered_prefill", True):
+        return None
+    if not (
+        getattr(backend, "dsa_shards_index_k", False)
+        and getattr(backend, "dsa_prefill_impl", None) == "triton"
+        and getattr(backend, "use_fused_topk", False)
+        and getattr(backend, "hisparse_coordinator", None) is None
+        and not getattr(backend, "use_mha", False)
+        and getattr(backend, "kv_cache_dim", None) == 656
+        and getattr(backend, "attn_dcp_size", 1) == attn.dcp_size
+        and metadata.dcp_local_kv_rows is not None
+        and forward_batch.seq_lens_cpu is not None
+        and metadata.dsa_extend_seq_lens_list is not None
+        and len(forward_batch.seq_lens_cpu) == len(metadata.dsa_extend_seq_lens_list)
+        and sum(metadata.dsa_extend_seq_lens_list) <= num_q_tokens
+    ):
+        return None
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if (
+        backend.get_topk_transform_method(forward_batch.forward_mode)
+        != TopkTransformMethod.RAGGED
+    ):
+        return None
+    kv_cache = get_kv_layers().read(attn.attn_mqa.layer_id).key()
+    if kv_cache.element_size() != 1:
+        return None
+    kv_2d = kv_cache.view(torch.uint8).view(-1, backend.kv_cache_dim)
+    if kv_2d.shape[-1] != 656 or kv_2d.stride(0) != 656:
+        return None
+    return backend, metadata, kv_cache, side_stream
 
 
 def _dcp_fused_kv_write_matches_pool() -> bool:
@@ -652,6 +745,19 @@ class DeepseekMLARocmForwardMixin:
 
     save_kv_cache: bool = True
 
+    def take_output_gate_for_v_absorb(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """A [rows, width] output gate for the v absorb to apply in its epilogue,
+        or None (the default: this attention has no such gate)."""
+        return None
+
+    def take_output_gate_for_dcp_combine(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """A [rows, width] output gate for dcp_ll_push_combine to apply in its
+        epilogue, or None (the default: this attention has no such gate)."""
+        return None
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
@@ -702,6 +808,7 @@ class DeepseekMLARocmForwardMixin:
         )
         q_lora = None
         topk_indices = None
+        q_nope_out_pre = None
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -710,19 +817,37 @@ class DeepseekMLARocmForwardMixin:
             latent_cache = pre["latent"]
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
+            # a forward that stopped between prepare and core must not make this
+            # one skip its KV write
+            self.__dict__.pop("_mla_kv_saved", None)
             if self.should_run_indexer(prev_topk_indices):
-                topk_indices = self.indexer(
-                    x=hidden_states,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    layer_id=self.layer_id,
-                )
+                front_kv_store = _front_kv_store_ok(self, forward_batch)
+                with defer_dsa_kv_store() if front_kv_store else nullcontext():
+                    if front_kv_store:
+                        # the indexer reads no MLA KV, so the write rides its front
+                        # launch and core skips its store
+                        get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
+                            self.attn_mqa,
+                            KVWriteLoc.for_layer(forward_batch, self.attn_mqa),
+                            k_nope,
+                            latent_cache[..., self.kv_lora_rank :].unsqueeze(1),
+                        )
+                    topk_indices = self.indexer(
+                        x=hidden_states,
+                        q_lora=q_lora,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        layer_id=self.layer_id,
+                    )
+                if front_kv_store:
+                    self.__dict__["_mla_kv_saved"] = True
             else:
                 topk_indices = maybe_capture_indexer_topk(
                     self.layer_id, prev_topk_indices
                 )
         elif self.q_lora_rank is not None:
+            self.__dict__.pop("_mla_kv_saved", None)
+            self.attn_mqa.__dict__.pop("_dcp_prefetched_kv", None)
             q, latent_cache = (
                 get_attn_tp_context()
                 .fetch_qkv_latent()
@@ -733,15 +858,9 @@ class DeepseekMLARocmForwardMixin:
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
-            # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
-                current_stream = torch.cuda.current_stream()
-                self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
-                with torch.cuda.stream(self.alt_stream):
-                    k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
-            elif _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
+            # Prefer single-launch fused_qk_rmsnorm_bf16 over alt_stream fork/join
+            # on ROCm BF16 layers (cuts 2 graph barriers + 1 launch per DSA layer).
+            if _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
                 q, _, k_nope, *_ = fused_rms_mxfp4_quant(
                     q,
                     self.q_a_layernorm.weight,
@@ -803,6 +922,13 @@ class DeepseekMLARocmForwardMixin:
                     self.kv_a_layernorm.weight,
                     self.kv_a_layernorm.variance_epsilon,
                 )
+            elif self.alt_stream is not None and get_is_capture_mode():
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                q = self.q_a_layernorm(q)
+                with torch.cuda.stream(self.alt_stream):
+                    k_nope = self.kv_a_layernorm(k_nope)
+                current_stream.wait_stream(self.alt_stream)
             else:
                 q = self.q_a_layernorm(q)
                 k_nope = self.kv_a_layernorm(k_nope)
@@ -842,28 +968,174 @@ class DeepseekMLARocmForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
-                    q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
-                        -1,
-                        self.num_local_heads * self.dcp_size,
-                        self.qk_head_dim,
+                run_idx = q_lora is not None and self.should_run_indexer(
+                    prev_topk_indices
+                )
+                merged_qb_w = (
+                    getattr(self, "q_b_wq_b_qrep_weight", None)
+                    if q_replicate_active
+                    and run_idx
+                    and envs.SGLANG_ROCM_K3_MERGED_MLA_FRONT.get()
+                    and getattr(self.indexer, "rocm_nope_prologue", None) is not None
+                    and self.indexer.rocm_nope_prologue.applies(
+                        hidden_states,
+                        forward_batch,
+                        False,
+                        getattr(self.indexer, "weights_proj_lora", None),
                     )
-                else:
-                    q = self.q_b_proj_forward(q)
+                    else None
+                )
+                dcp_prefetch_ctx = (
+                    _dcp_kv_prefetch_setup(self, forward_batch, q.shape[0], q.dtype)
+                    if not q_replicate_active
+                    and merged_qb_w is None
+                    and not get_is_capture_mode()
+                    else None
+                )
+                if dcp_prefetch_ctx is not None:
+                    from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
-                if q_lora is not None:
-                    if self.should_run_indexer(prev_topk_indices):
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
+                    _pf_backend, _pf_meta, _pf_kv, _pf_stream = dcp_prefetch_ctx
+                    _pf_num_q = q.shape[0]
+                    # Write this layer's MLA KV up front so the side stream can
+                    # all-gather 656-B KV rows during filter_topk / q_b_proj / bmm.
+                    get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
+                        self.attn_mqa,
+                        KVWriteLoc.for_layer(forward_batch, self.attn_mqa),
+                        k_nope,
+                        latent_cache[..., self.kv_lora_rank :].unsqueeze(1),
+                    )
+                    self.__dict__["_mla_kv_saved"] = True
+                    _pf_slot = None
+
+                    def _launch_dcp_kv_prefetch():
+                        nonlocal _pf_slot
+                        if _pf_slot is not None:
+                            return _pf_slot
+                        main_s = torch.cuda.current_stream(_pf_kv.device)
+                        ev_in = torch.cuda.Event()
+                        ev_in.record(main_s)
+                        with torch.cuda.stream(_pf_stream):
+                            _pf_stream.wait_event(ev_in)
+                            g_kv, g_remap = dsa_backend_hip.dcp_gather_kv_cache_raw(
+                                _pf_backend, _pf_kv, forward_batch, _pf_meta, _pf_num_q
+                            )
+                            ev_done = torch.cuda.Event()
+                            ev_done.record(_pf_stream)
+                        _pf_slot = [g_kv, g_remap, ev_done]
+                        self.attn_mqa.__dict__["_dcp_prefetched_kv"] = _pf_slot
+                        return _pf_slot
+
+                    if q_lora is not None:
+                        if run_idx:
+                            self.indexer.__dict__["_on_post_index_gather"] = (
+                                _launch_dcp_kv_prefetch
+                            )
+                            try:
+                                topk_indices = self.indexer(
+                                    x=hidden_states,
+                                    q_lora=q_lora,
+                                    positions=positions,
+                                    forward_batch=forward_batch,
+                                    layer_id=self.layer_id,
+                                )
+                            finally:
+                                self.indexer.__dict__.pop("_on_post_index_gather", None)
+                        else:
+                            topk_indices = maybe_capture_indexer_topk(
+                                self.layer_id, prev_topk_indices
+                            )
+                    # If the indexer took a non-filter path (e.g. short context),
+                    # still launch the KV gather now to overlap q_b_proj + bmm.
+                    _launch_dcp_kv_prefetch()
+                    q = self.q_b_proj_forward(q)
+                else:
+                    if merged_qb_w is not None:
+                        qb_rows = self.q_b_proj_qrep_weight.shape[0]
+                        qb_all = a16w16_linear(q, merged_qb_w)
+                        q = qb_all[..., :qb_rows].view(
+                            -1,
+                            self.num_local_heads * self.dcp_size,
+                            self.qk_head_dim,
+                        )
+                        self.indexer.__dict__["_merged_stage2_q"] = qb_all[..., qb_rows:]
+                    elif q_replicate_active:
+                        q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
+                            -1,
+                            self.num_local_heads * self.dcp_size,
+                            self.qk_head_dim,
                         )
                     else:
-                        topk_indices = maybe_capture_indexer_topk(
-                            self.layer_id, prev_topk_indices
+                        q = self.q_b_proj_forward(q)
+
+                    overlap_qrep_bmm = (
+                        q_replicate_active
+                        and run_idx
+                        and q_lora is not None
+                        and (pre is None or "q_nope_out" not in pre)
+                        and self.alt_stream is not None
+                        and get_is_capture_mode()
+                        and not is_in_tc_piecewise_cuda_graph()
+                        and (
+                            forward_batch.forward_mode.is_decode_or_idle()
+                            or forward_batch.forward_mode.is_target_verify()
                         )
+                    )
+                    if overlap_qrep_bmm:
+                        current_stream = torch.cuda.current_stream()
+                        self.alt_stream.wait_stream(current_stream)
+                        with torch.cuda.stream(self.alt_stream):
+                            q_nope_alt = q[..., : self.qk_nope_head_dim]
+                            q_nope_out_pre = q_nope_alt.new_empty(
+                                q_nope_alt.shape[0],
+                                q_nope_alt.shape[1],
+                                self.kv_lora_rank,
+                            )
+                            torch.bmm(
+                                q_nope_alt.transpose(0, 1),
+                                self.w_kc_qrep,
+                                out=q_nope_out_pre.transpose(0, 1),
+                            )
+
+                    if q_lora is not None:
+                        if run_idx:
+                            front_kv_store = _front_kv_store_ok(self, forward_batch)
+                            try:
+                                with (
+                                    defer_dsa_kv_store()
+                                    if front_kv_store
+                                    else nullcontext()
+                                ):
+                                    if front_kv_store:
+                                        get_kv_layers().layer(
+                                            self.attn_mqa.layer_id
+                                        ).store_mla(
+                                            self.attn_mqa,
+                                            KVWriteLoc.for_layer(
+                                                forward_batch, self.attn_mqa
+                                            ),
+                                            k_nope,
+                                            latent_cache[
+                                                ..., self.kv_lora_rank :
+                                            ].unsqueeze(1),
+                                        )
+                                    topk_indices = self.indexer(
+                                        x=hidden_states,
+                                        q_lora=q_lora,
+                                        positions=positions,
+                                        forward_batch=forward_batch,
+                                        layer_id=self.layer_id,
+                                    )
+                            finally:
+                                self.indexer.__dict__.pop("_merged_stage2_q", None)
+                            if front_kv_store:
+                                self.__dict__["_mla_kv_saved"] = True
+                        else:
+                            topk_indices = maybe_capture_indexer_topk(
+                                self.layer_id, prev_topk_indices
+                            )
+                    if overlap_qrep_bmm:
+                        current_stream.wait_stream(self.alt_stream)
         else:
             if q_replicate_active:
                 q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
@@ -900,6 +1172,9 @@ class DeepseekMLARocmForwardMixin:
         if pre_qn is not None:
             # the plugin's q_nope @ w_kc, already token-major
             q_nope_out = pre_qn
+        elif q_nope_out_pre is not None:
+            # overlapped on alt_stream while the indexer ran
+            q_nope_out = q_nope_out_pre
         elif q_replicate_active and not is_in_tc_piecewise_cuda_graph():
             # Write token-major directly; a head-major result would need a full
             # [T, H, kv_lora_rank] transpose copy before attention.
@@ -978,7 +1253,10 @@ class DeepseekMLARocmForwardMixin:
                 [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
             )
         elif self._applies_rope_in_prepare(forward_batch):
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            if not try_triton_rotary_embedding_module_hip(
+                self.rotary_emb, positions, q_pe, k_pe
+            ):
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
         if self.dcp_size > 1:
@@ -1079,6 +1357,8 @@ class DeepseekMLARocmForwardMixin:
         asm_q8: bool = False,
     ):
         save_kv_cache = self.save_kv_cache
+        # prepare already wrote this layer's MLA KV (_front_kv_store_ok)
+        kv_saved = self.__dict__.pop("_mla_kv_saved", False)
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -1170,8 +1450,8 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
-                        # Prepare wrote the KV with the asm query.
-                        save_kv_cache=save_kv_cache and not asm_q8,
+                        # Prepare wrote the KV with the asm query or deferred indexer front.
+                        save_kv_cache=save_kv_cache and not asm_q8 and not kv_saved,
                         asm_q8=asm_q8,
                         **extra_args,
                         **(
@@ -1188,7 +1468,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
-                        save_kv_cache=save_kv_cache,
+                        save_kv_cache=save_kv_cache and not kv_saved,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
@@ -1205,59 +1485,118 @@ class DeepseekMLARocmForwardMixin:
             )
             and self.dcp_size > 1
         ):
-            q = torch.cat([q_nope_out, q_pe], dim=-1)
-            if llama_4_scaling is not None:
-                q[..., : self.kv_lora_rank] *= llama_4_scaling
+            _cur_backend = get_attn_backend()
+            if _cur_backend is not None and hasattr(_cur_backend, "resolve"):
+                _cur_backend = _cur_backend.resolve(forward_batch.forward_mode)
+            use_dcp_win = (
+                forward_batch.forward_mode.is_target_verify()
+                and self.attn_mqa_for_dcp_decode.sliding_window_size is not None
+                and self.attn_mqa_for_dcp_decode.sliding_window_size > -1
+                and getattr(_cur_backend, "mla_dcp_window_verify", None) is not None
+            )
+            if use_dcp_win:
+                if llama_4_scaling is not None:
+                    q_nope_out = q_nope_out * llama_4_scaling
+                q = q_nope_out
+            else:
+                q = torch.cat([q_nope_out, q_pe], dim=-1)
+                if llama_4_scaling is not None:
+                    q[..., : self.kv_lora_rank] *= llama_4_scaling
             get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
                 self.attn_mqa,
                 KVWriteLoc.for_batch(forward_batch),
                 k_nope,
                 k_pe,
             )
-            if forward_batch.forward_mode.is_target_verify():
+            if forward_batch.forward_mode.is_target_verify() and not use_dcp_win:
                 k_window = torch.cat([k_nope, k_pe], dim=-1)
                 v_window = k_nope
             else:
                 k_window = None
                 v_window = None
-            attn_output, lse = self.attn_mqa_for_dcp_decode(
-                q,
-                k_window,
-                v_window,
-                forward_batch,
-                save_kv_cache=False,
-                **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
-            )
+            if use_dcp_win:
+                self.attn_mqa_for_dcp_decode.__dict__["_dcp_win_q_rope"] = q_pe
+            try:
+                attn_output, lse = self.attn_mqa_for_dcp_decode(
+                    q,
+                    k_window,
+                    v_window,
+                    forward_batch,
+                    save_kv_cache=False,
+                    **(
+                        dict(topk_indices=topk_indices)
+                        if topk_indices is not None
+                        else {}
+                    ),
+                )
+            finally:
+                if use_dcp_win:
+                    self.attn_mqa_for_dcp_decode.__dict__.pop("_dcp_win_q_rope", None)
         else:
-            if self._skip_rope_for_aiter_fused_mla() or self._fuse_rope_for_gfx1250_mla(
-                forward_batch
-            ):
-                q, _, _, k = _fused_rope_cat_and_cache(
-                    self,
-                    q_nope_out,
+            _cur_backend = get_attn_backend()
+            if _cur_backend is not None and hasattr(_cur_backend, "resolve"):
+                _cur_backend = _cur_backend.resolve(forward_batch.forward_mode)
+            use_split_draft_verify = (
+                _use_aiter_gfx95
+                and forward_batch.forward_mode.is_target_verify()
+                and llama_4_scaling is None
+                and getattr(_cur_backend, "verify_mla_draft_fwd", None) is not None
+                and not (
+                    self._skip_rope_for_aiter_fused_mla()
+                    or self._fuse_rope_for_gfx1250_mla(forward_batch)
+                )
+            )
+            if use_split_draft_verify:
+                self.attn_mqa.__dict__["_draft_verify_split_rope"] = (
                     q_pe,
                     k_nope,
                     k_pe,
-                    positions,
-                    forward_batch.out_cache_loc,
                 )
-                save_kv_cache = False
+                try:
+                    attn_output = self.attn_mqa(
+                        q_nope_out,
+                        None,
+                        None,
+                        forward_batch,
+                        save_kv_cache=save_kv_cache,
+                        **(
+                            dict(topk_indices=topk_indices)
+                            if topk_indices is not None
+                            else {}
+                        ),
+                    )
+                finally:
+                    self.attn_mqa.__dict__.pop("_draft_verify_split_rope", None)
             else:
-                q = torch.cat([q_nope_out, q_pe], dim=-1)
-                k = torch.cat([k_nope, k_pe], dim=-1)
+                if self._skip_rope_for_aiter_fused_mla() or self._fuse_rope_for_gfx1250_mla(
+                    forward_batch
+                ):
+                    q, _, _, k = _fused_rope_cat_and_cache(
+                        self,
+                        q_nope_out,
+                        q_pe,
+                        k_nope,
+                        k_pe,
+                        positions,
+                        forward_batch.out_cache_loc,
+                    )
+                    save_kv_cache = False
+                else:
+                    q = torch.cat([q_nope_out, q_pe], dim=-1)
+                    k = torch.cat([k_nope, k_pe], dim=-1)
 
-            # Apply llama 4 scaling if provided
-            if llama_4_scaling is not None:
-                q *= llama_4_scaling
+                # Apply llama 4 scaling if provided
+                if llama_4_scaling is not None:
+                    q *= llama_4_scaling
 
-            attn_output = self.attn_mqa(
-                q,
-                k,
-                k_nope,
-                forward_batch,
-                save_kv_cache=save_kv_cache,
-                **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
-            )
+                attn_output = self.attn_mqa(
+                    q,
+                    k,
+                    k_nope,
+                    forward_batch,
+                    save_kv_cache=save_kv_cache,
+                    **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
+                )
 
         # correct attn_output with respect to lse from other ranks
         if self.is_dcp_mla_decode_phase(forward_batch):
@@ -1280,12 +1619,25 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
+                    projected = self._dcp_project_partials(attn_output)
+                    _dcp_gate = None
+                    if dcp_comm_backend == "a2a" and dcp_ll_push_combine_covers(
+                        projected, lse
+                    ):
+                        _dcp_gate = self.take_output_gate_for_dcp_combine(
+                            projected.shape[0],
+                            self.num_local_heads * self.v_head_dim,
+                        )
+                        lse_in = lse
+                    else:
+                        lse_in = lse.contiguous()
                     attn_bmm_output = dcp_a2a_lse_reduce(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
+                        projected,
+                        lse_in,
                         get_parallel().dcp_group,
                         is_lse_base_on_e=is_lse_base_on_e,
                         comm_backend=dcp_comm_backend,
+                        gate=_dcp_gate,
                     ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:

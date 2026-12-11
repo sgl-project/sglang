@@ -2219,16 +2219,28 @@ fn check_mamba_host_eviction_during_full_load_back(lock_ancestor_host: bool) {
     if let Some(params) = ancestor_host_lock {
         tc.dec_host_lock_ref(a_id, &params).expect("live ancestor");
     }
+    // After load-back finishes under write_back, B has a coexisting GPU+Host
+    // Mamba copy, so host eviction reclaims B's redundant host copy [21] first
+    // before touching host-only ancestor A [20].
     let result = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
-    assert_eq!(result.tracker[&MAMBA], usize::from(lock_ancestor_host));
+    assert_eq!(result.tracker[&MAMBA], 1);
+    assert_eq!(result.host_frees[&MAMBA].len(), 1);
+    assert!(result.host_frees[&MAMBA][0].equal(&Tensor::from_slice(&[21i64])));
+    assert!(!tc.arena.has_host_value(b, MAMBA));
+    assert!(tc.arena.has_device_value(b, MAMBA));
+    assert_eq!(tc.arena.has_host_value(a, MAMBA), lock_ancestor_host);
+
+    // Next host eviction falls through to host-only ancestor A [20] if still present.
+    let result2 = tc.drive_host_eviction(MAMBA, /* num_tokens = */ 1);
+    assert_eq!(result2.tracker[&MAMBA], usize::from(lock_ancestor_host));
     if lock_ancestor_host {
-        assert_eq!(result.host_frees[&MAMBA].len(), 1);
-        assert!(result.host_frees[&MAMBA][0].equal(&Tensor::from_slice(&[20i64])));
+        assert_eq!(result2.host_frees[&MAMBA].len(), 1);
+        assert!(result2.host_frees[&MAMBA][0].equal(&Tensor::from_slice(&[20i64])));
     } else {
-        assert!(result.host_frees.is_empty());
+        assert!(result2.host_frees.is_empty());
     }
     assert!(!tc.arena.has_host_value(a, MAMBA));
-    assert!(tc.arena.has_host_value(b, MAMBA));
+    assert!(!tc.arena.has_host_value(b, MAMBA));
     assert!(!tc.arena.node(a).is_load_back_pending());
     assert!(!tc.arena.node(b).is_load_back_pending());
     tc.sanity_check(&[], &[]);

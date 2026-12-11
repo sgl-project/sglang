@@ -12,10 +12,12 @@ register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 import unittest
+from unittest import mock
 
 import torch
 
 try:
+    import sglang.kernels.ops.mamba.mamba_state_scatter_triton as scatter_module
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
         _require_entry_contiguous,
@@ -27,6 +29,7 @@ try:
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
+    scatter_module = None
     _require_entry_contiguous = None
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
@@ -283,6 +286,38 @@ def _make_envelope_views(device="cpu"):
         max_slots=slots,
     )
     return conv_views, temporal
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_conv_window_scatter_raw_indices_match_cast_path(self):
+        """int64 and int32 indices read uncast, scratch rows implicit or given, land
+        the rows the cast path lands."""
+        if fused_conv_window_scatter_with_mask is None:
+            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
+        torch.manual_seed(11)
+        device = torch.device("cuda")
+        layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
+        shared = torch.randn((layers, B, dim, D + km1 - 1), device=device)
+        src = shared.as_strided(
+            (layers, B, D, dim, km1),
+            (shared.stride(0), shared.stride(1), 1, shared.stride(2), 1),
+        )
+        before = torch.randn((layers, slots, dim, km1), device=device)
+        step = torch.randint(0, D, (B,), device=device, dtype=torch.int64)
+        step[1] = -1
+        dst_idx = torch.randperm(slots, device=device)[:B]
+        rows = torch.randperm(B, device=device)
+        for dst_dtype in (torch.int64, torch.int32):
+            for src_rows in (None, rows, rows.to(torch.int32)):
+                results = []
+                for raw in (False, True):
+                    dst = before.clone()
+                    with mock.patch.object(scatter_module, "_RAW_INDICES", raw):
+                        fused_conv_window_scatter_with_mask(
+                            dst, src, dst_idx.to(dst_dtype), step, src_rows
+                        )
+                    results.append(dst)
+                self.assertFalse(torch.equal(results[0], before))
+                self.assertTrue(torch.equal(results[0], results[1]))
 
 
 class TestMambaStateScatterEnvelopeDst(unittest.TestCase):

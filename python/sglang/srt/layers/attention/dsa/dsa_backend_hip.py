@@ -62,9 +62,15 @@ def forward_triton_dcp_partial(
     # Each rank holds about 1/N of the global top-k; bound rows by their share.
     expected_topk = -(-page_table_1.shape[-1] // backend.attn_dcp_size)
     # gfx950: the MXFP8 opus port instead of Triton split-K for fp8_ds_mla decode
+    prequant_q = layer.__dict__.pop("_prequant_dcp_q", None)
     if _is_gfx95 and supports_sparse_mla_decode_gfx950(
         q_nope, kv_cache, layer.v_head_dim
     ):
+        if prequant_q is not None and (
+            prequant_q[0].shape[0] != q_nope.shape[0]
+            or prequant_q[0].shape[1] != q_nope.shape[1]
+        ):
+            prequant_q = None
         o, lse = sparse_mla_decode_gfx950(
             q_nope=q_nope,
             q_rope=q_rope,
@@ -73,6 +79,7 @@ def forward_triton_dcp_partial(
             sm_scale=layer.scaling,
             topk_length=topk_length,
             expected_topk=expected_topk,
+            prequant_q=prequant_q,
         )
         return o.squeeze(0), lse
 
@@ -119,3 +126,64 @@ def dcp_gather_kv_cache(
         page_size=backend.physical_page_size,
     )
     return gathered.view(kv_cache.dtype)
+
+
+def _get_dcp_kv_gather_buf(
+    device: torch.device, num_rows: int, row_bytes: int
+) -> torch.Tensor:
+    from sglang.kernels.ops.prefill_scratch_hip import get_prefill_scratch_bytes
+
+    return get_prefill_scratch_bytes(device, num_rows * row_bytes).view(
+        num_rows, row_bytes
+    )
+
+
+def dcp_gather_kv_cache_raw(
+    backend: DeepseekSparseAttnBackend,
+    kv_cache: torch.Tensor,
+    forward_batch: ForwardBatch,
+    metadata: DSAMetadata,
+    num_q_tokens: int,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, int, int, int]]:
+    """Zero-deinterleave DCP prefill KV gather for sparse_mla_prefill_gfx950:
+    gathers this rank's 656-B rows via a vectorized uint4 HIP kernel, runs one
+    float32-viewed all-gather (unlocking AITER custom AG <= 16 MiB), and returns
+    the raw rank-major gathered buffer plus the per-token remap tuple so
+    sparse_mla_prefill_gfx950 remaps indices in SALU with zero HBM de-interleave
+    copy and zero second KV buffer allocation."""
+    from sglang.kernels.ops.attention.dsa.dcp_prefill_gather_hip import (
+        dcp_kv_gather_send_hip,
+        dcp_sparse_mla_remap_plan,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    assert metadata.dcp_local_kv_rows is not None
+    assert forward_batch.seq_lens_cpu is not None
+    assert metadata.dsa_extend_seq_lens_list is not None
+    parallel = get_parallel()
+    dcp_size = parallel.dcp_size
+    dcp_rank = parallel.dcp_rank
+    rows = kv_cache.view(torch.uint8).view(-1, backend.kv_cache_dim)
+    send, num_slots = dcp_kv_gather_send_hip(
+        rows,
+        metadata.dcp_local_kv_rows,
+        forward_batch.seq_lens_cpu,
+        dcp_size,
+        dcp_rank,
+    )
+    gathered = _get_dcp_kv_gather_buf(
+        rows.device, dcp_size * num_slots, backend.kv_cache_dim
+    )
+    if num_slots > 0:
+        parallel.dcp_group.all_gather_into_tensor(
+            gathered.view(torch.float32), send.view(torch.float32)
+        )
+    del send
+    dcp_remap = dcp_sparse_mla_remap_plan(
+        forward_batch.seq_lens_cpu,
+        metadata.dsa_extend_seq_lens_list,
+        num_q_tokens,
+        dcp_size,
+        kv_cache.device,
+    )
+    return gathered.view(kv_cache.dtype), dcp_remap

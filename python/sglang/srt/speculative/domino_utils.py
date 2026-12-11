@@ -40,6 +40,19 @@ def _domino_pool_positions(
     if tp_size == 1:
         return torch.topk(scores, k=pool_size, dim=-1, sorted=False).indices
     # topk's unsorted order and tie pick are unspecified, and TP ranks must list one pool
+    if (
+        scores.is_cuda
+        and scores.dtype == torch.bfloat16
+        and scores.ndim == 2
+        and scores.stride(1) == 1
+        and 0 < pool_size < scores.shape[1]
+        and (scores.shape[1] <= 32768 or scores.shape[0] > 1)
+    ):
+        from sglang.kernels.ops.speculative.domino_pool_hip import (
+            bf16_deterministic_topk,
+        )
+
+        return bf16_deterministic_topk(scores, pool_size)
     order = scores.sort(dim=-1, descending=True, stable=True).indices
     return order[:, :pool_size].contiguous()
 
@@ -77,6 +90,7 @@ def _domino_tp_candidate_state(
     org_vocab_start: int,
     num_org: int,
     tp_group,
+    out_bs_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build one strict global candidate pool from vocab-sharded base logits."""
     num_steps, batch_size, local_vocab_size = local_feedback_logits.shape
@@ -86,6 +100,48 @@ def _domino_tp_candidate_state(
         raise ValueError("Domino TP shards do not cover the requested candidate pool.")
 
     pool_scores = local_feedback_logits.amax(dim=0)
+    use_packed_ag = (
+        local_feedback_logits.is_cuda
+        and local_feedback_logits.dtype == torch.bfloat16
+        and local_vocab_size <= 65535
+        and int(getattr(tp_group, "rank_in_group", -1)) * local_vocab_size
+        == int(org_vocab_start)
+    )
+    if use_packed_ag:
+        from sglang.kernels.ops.speculative.domino_pool_hip import (
+            bf16_local_topk_pack_f32,
+            bf16_tp_packed_topk_ids,
+            gather_owned_candidate_base,
+        )
+
+        # Pack (bf16 score, uint16 local pos) into one float32-viewed tensor so
+        # all_gather_into_tensor stays on AITER custom AG (no int64 RCCL fallback)
+        # and cuts wire bytes 2.5x.
+        local_packed = bf16_local_topk_pack_f32(pool_scores, int(num_org), local_k)
+        gathered_packed = torch.empty(
+            (tp_size * batch_size, local_k),
+            dtype=torch.float32,
+            device=local_packed.device,
+        )
+        tp_group.all_gather_into_tensor(gathered_packed, local_packed)
+        candidate_ids = bf16_tp_packed_topk_ids(
+            gathered_packed,
+            tp_size=tp_size,
+            batch_size=batch_size,
+            local_k=local_k,
+            local_vocab_size=local_vocab_size,
+            pool_size=int(candidate_pool_size),
+        )
+        candidate_base = gather_owned_candidate_base(
+            local_feedback_logits,
+            candidate_ids,
+            org_vocab_start=int(org_vocab_start),
+            num_org=int(num_org),
+            out_bs_first=out_bs_first,
+        )
+        candidate_base = tp_group.all_reduce(candidate_base)
+        return candidate_ids, candidate_base
+
     if num_org < local_vocab_size:
         pool_scores[:, num_org:].fill_(float("-inf"))
     local_scores, local_positions = torch.topk(
@@ -135,7 +191,17 @@ def _domino_tp_candidate_state(
     # reconstructs its base logit without gathering the full vocabulary.
     candidate_base.masked_fill_(~owned[:, None, :], 0)
     candidate_base = tp_group.all_reduce(candidate_base.contiguous())
-    return candidate_ids, candidate_base.transpose(0, 1)
+    return candidate_ids, (
+        candidate_base if out_bs_first else candidate_base.transpose(0, 1)
+    )
+
+
+def _domino_lm_head_linear(x_2d: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if x_2d.is_cuda and x_2d.dtype == weight.dtype == torch.bfloat16:
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+        return a16w16_linear(x_2d, weight)
+    return F.linear(x_2d, weight)
 
 
 def corrector_unary_scores(
@@ -162,7 +228,7 @@ def corrector_unary_scores(
     batch_size, num_slots = hidden.shape[:2]
     # As rows: matmul runs a strided 3-D input one request at a time, 1.3 ms
     # against 0.07 ms at batch 32 on B300.
-    local = F.linear(hidden.reshape(batch_size * num_slots, -1), weight)
+    local = _domino_lm_head_linear(hidden.reshape(batch_size * num_slots, -1), weight)
     local = local.view(batch_size, num_slots, -1)
     num_corrected = num_slots - num_unary_slots
     pool_size = min(candidate_pool_size, vocab_size)
@@ -191,20 +257,38 @@ def corrector_unary_scores(
         candidate_ids, scores = _domino_tp_candidate_state(
             local[:, num_unary_slots:].transpose(0, 1),
             candidate_pool_size=pool_size,
+            out_bs_first=True,
             **shard_range,
         )
         return (
             local.new_zeros((batch_size, 0), dtype=torch.int64)
             if not unary_picks
             else torch.stack(unary_picks, dim=1),
-            scores.transpose(0, 1),
+            scores,
             candidate_ids,
         )
     scores = tp_group.all_gather(local, dim=-1)[..., :vocab_size]
-    unary_picks = scores[:, :num_unary_slots].argmax(dim=-1)
-    scores = scores[:, num_unary_slots:]
+    if num_unary_slots == 0:
+        unary_picks = scores.new_empty((batch_size, 0), dtype=torch.int64)
+    else:
+        unary_picks = scores[:, :num_unary_slots].argmax(dim=-1)
+        scores = scores[:, num_unary_slots:]
     if not pooled:
         return unary_picks, scores, None
+    if (
+        batch_size == 1
+        and scores.is_cuda
+        and scores.dtype == torch.bfloat16
+        and scores.stride(-1) == 1
+    ):
+        from sglang.kernels.ops.speculative.domino_pool_hip import (
+            bf16_amax_topk_gather_1row,
+        )
+
+        fused = bf16_amax_topk_gather_1row(scores, pool_size)
+        if fused is not None:
+            candidate_ids, scores = fused
+            return unary_picks, scores, candidate_ids
     candidate_ids = _domino_pool_positions(
         scores.amax(dim=1), pool_size, tp_size=int(tp_group.world_size)
     )
@@ -468,7 +552,7 @@ def domino_greedy_rollout(
         .contiguous()
         .view(num_proposals * batch_size, hidden_size)
     )
-    local_logits = F.linear(logits_input, weight).view(
+    local_logits = _domino_lm_head_linear(logits_input, weight).view(
         num_proposals, batch_size, local_vocab_size
     )
     use_tp_candidate_pool = (

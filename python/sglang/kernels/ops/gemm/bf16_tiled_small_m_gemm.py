@@ -92,6 +92,17 @@ ROW_MAJOR = {
     (256, 2048, 16): (16, 256, 1, 2, 3),
     (256, 2048, 32): (16, 256, 1, 2, 3),
     (256, 2048, 64): (16, 256, 1, 4, 3),
+    # Kimi-K3.1 TP8 DFlash2 draft:
+    # conv kernel projection [1792, 7168] (10 calls/step; conv_prepare sums partials in-kernel),
+    (1792, 7168, 16): (64, 128, 8, 4, 3),
+    (1792, 7168, 32): (64, 128, 8, 4, 3),
+    (1792, 7168, 64): (32, 256, 4, 4, 3),
+    (1792, 7168, 128): (64, 128, 8, 8, 3),
+    # context fc TP8 slice [896, 43008] (6 captured target layers x 7168),
+    (896, 43008, 16): (64, 128, 16, 4, 3),
+    (896, 43008, 32): (64, 128, 16, 4, 3),
+    (896, 43008, 64): (64, 128, 16, 4, 3),
+    (896, 43008, 128): (64, 128, 16, 4, 3),
 }
 # (N, K, BM) -> per-N-block K-start rotation stride (coprime to the per-split K-tile count, 16 or 32 here) of the
 # long-K launches, so concurrent workgroups stream different K tiles; 0 or absent: the canonical in-order K loop.

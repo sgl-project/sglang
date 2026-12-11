@@ -410,6 +410,10 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
     ):
         if not self._has_transfer_indices(host_indices, device_indices):
             return
+        mamba_dev_pool = getattr(device_pool, "mamba_pool", device_pool)
+        flush_lazy = getattr(mamba_dev_pool, "flush_kda_lazy_fold", None)
+        if flush_lazy is not None:
+            flush_lazy(device_indices)
         self._transfer_pages(
             self._device_page_buffer,
             self._host_page_buffer_view,
@@ -436,6 +440,10 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             host_indices, device_indices
         ):
             return
+        mamba_dev_pool = getattr(device_pool, "mamba_pool", device_pool)
+        clear_lazy = getattr(mamba_dev_pool, "clear_kda_lazy_fold", None)
+        if clear_lazy is not None:
+            clear_lazy(device_indices)
         with self._direct_transfer(host_indices, device_indices, io_backend) as (
             host_indices,
             device_indices,
@@ -467,6 +475,10 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             host_indices, device_indices
         ):
             return
+        mamba_dev_pool = getattr(device_pool, "mamba_pool", device_pool)
+        clear_lazy = getattr(mamba_dev_pool, "clear_kda_lazy_fold", None)
+        if clear_lazy is not None:
+            clear_lazy(device_indices)
         self._transfer_pages(
             self._host_page_buffer_view,
             self._device_page_buffer,

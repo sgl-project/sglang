@@ -27,8 +27,11 @@ if not torch.cuda.is_available():
     )
 
 from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (  # noqa: E402
+    clear_kda_replayssm_pending,
+    commit_kda_replayssm_after_verify,
     commit_kda_replayssm_spec,
     commit_kda_replayssm_spec_all_layers,
+    flush_kda_replayssm_pending_all_layers,
 )
 
 DEV = "cuda"
@@ -133,6 +136,121 @@ def test_fold_batched_matches_per_layer(
         f"batched fold != per-layer loop; max abs diff "
         f"{(ref - bat).abs().max().item():.3e}"
     )
+
+
+def test_lazy_fold_defer_flush_track_and_cudagraph():
+    """Verify cross-step lazy-fold defer, eager prefix layer, track-crossing fold,
+    duplicate-slot atomic flush, clear, and CUDA graph capture/replay idempotency."""
+    from types import SimpleNamespace
+
+    NL, NSLOTS, HV, H, K, V, L = 6, 16, 4, 4, 128, 128, 16
+    r = _rand_rings(NL, NSLOTS, HV, H, K, V, L)
+    conv_ref = [torch.randn(NL, NSLOTS, 3, 64, device=DEV, dtype=torch.bfloat16)]
+    cwin = [torch.randn(NL, 8, 4, 3, 64, device=DEV, dtype=torch.bfloat16)]
+    st_eager = SimpleNamespace(
+        temporal=r["temporal"].clone(),
+        replayssm_rawv=r["rawv"],
+        replayssm_rawk=r["rawk"],
+        replayssm_g=r["gk"],
+        replayssm_beta=r["beta"],
+        conv=[c.clone() for c in conv_ref],
+        intermediate_conv_window=cwin,
+    )
+    st_lazy = SimpleNamespace(
+        temporal=r["temporal"].clone(),
+        replayssm_rawv=r["rawv"],
+        replayssm_rawk=r["rawk"],
+        replayssm_g=r["gk"],
+        replayssm_beta=r["beta"],
+        conv=[c.clone() for c in conv_ref],
+        intermediate_conv_window=cwin,
+    )
+    # 5 requests: slots 1, 2, 3, 4 and padding -1; slot 2 crosses a track boundary.
+    slots = torch.tensor([1, 2, 3, 4, -1], device=DEV, dtype=torch.int32)
+    accept = torch.tensor([3, 4, 2, 1, 3], device=DEV, dtype=torch.int32)
+    last_step = torch.clamp(accept - 1, min=0)
+    track_idx = torch.tensor([-1, 10, -1, -1, -1], device=DEV, dtype=torch.int32)
+    track_step = torch.tensor([-1, 1, -1, -1, -1], device=DEV, dtype=torch.int32)
+    pending = torch.zeros((NSLOTS,), device=DEV, dtype=torch.int32)
+
+    commit_kda_replayssm_after_verify(
+        spec_state=st_eager,
+        state_batch_indices=slots,
+        accept_lens=accept,
+        last_correct_step_indices=last_step,
+        mamba_track_indices=track_idx,
+        mamba_steps_to_track=track_step,
+        null_block_id=-1,
+    )
+    commit_kda_replayssm_after_verify(
+        spec_state=st_lazy,
+        state_batch_indices=slots,
+        accept_lens=accept,
+        last_correct_step_indices=last_step,
+        mamba_track_indices=track_idx,
+        mamba_steps_to_track=track_step,
+        null_block_id=-1,
+        pending_accept_len=pending,
+        lazy_start_layer=1,
+    )
+
+    # Layer 0 (eager prefix) and track-crossing slot 2 + track slot 10 must already be exact.
+    assert torch.equal(st_eager.temporal[0], st_lazy.temporal[0])
+    assert torch.equal(st_eager.temporal[:, 2], st_lazy.temporal[:, 2])
+    assert torch.equal(st_eager.temporal[:, 10], st_lazy.temporal[:, 10])
+    assert torch.equal(st_eager.conv[0], st_lazy.conv[0])
+    assert pending[1].item() == 3
+    assert pending[2].item() == 0
+    assert pending[3].item() == 2
+    assert pending[4].item() == 1
+
+    # Duplicate-slot flush on [1, 1, 2, -1] must fold slot 1 once and leave slots 3 & 4 pending.
+    flush_kda_replayssm_pending_all_layers(
+        spec_state=st_lazy,
+        pending_accept_len=pending,
+        slot_indices=torch.tensor([1, 1, 2, -1], device=DEV, dtype=torch.int32),
+        start_layer=1,
+        null_block_id=-1,
+    )
+    assert torch.equal(st_eager.temporal[:, 1], st_lazy.temporal[:, 1])
+    assert pending[1].item() == 0
+    assert pending[3].item() == 2
+    assert pending[4].item() == 1
+
+    # Clear slot 4 without folding (simulating slot reuse/eviction).
+    clear_kda_replayssm_pending(
+        pending, torch.tensor([4, -1], device=DEV, dtype=torch.int32), null_block_id=-1
+    )
+    assert pending[4].item() == 0
+
+    # CUDA graph capture/replay of flush on slot 3 + idempotent second replay.
+    g_slots = torch.tensor([3, -1], device=DEV, dtype=torch.int32)
+    flush_kda_replayssm_pending_all_layers(
+        spec_state=st_lazy,
+        pending_accept_len=pending,
+        slot_indices=torch.tensor([-1, -1], device=DEV, dtype=torch.int32),
+        start_layer=1,
+        null_block_id=-1,
+    )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        flush_kda_replayssm_pending_all_layers(
+            spec_state=st_lazy,
+            pending_accept_len=pending,
+            slot_indices=g_slots,
+            start_layer=1,
+            null_block_id=-1,
+        )
+    assert pending[3].item() == 2
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(st_eager.temporal[:, 3], st_lazy.temporal[:, 3])
+    assert pending[3].item() == 0
+    # Second replay must be an idempotent no-op.
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(st_eager.temporal[:, 3], st_lazy.temporal[:, 3])
 
 
 if __name__ == "__main__":

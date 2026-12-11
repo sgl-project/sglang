@@ -27,7 +27,6 @@
 /// weights stream from global straight into MFMA operand registers and never touch LDS; in gate/up
 /// every steady-state load is inline asm and every vmcnt wait is a literal placed by hand.
 ///
-///   sort:   AITER moe_sorting's layout as a counting sort (rows of one expert in any order)
 ///   gateup: inter[p] = MXFP8(SiTUv2(x[tok(p)] @ Wg[e]^T, x[tok(p)] @ Wu[e]^T))   p = sorted row
 ///   down:   y[p] = bf16(inter[p] @ W2[e]^T), y as [N / 512][sorted rows][512]
 ///   reduce: out[tok] = bf16(sum_slot w[tok][slot] * y[pos[tok * topk + slot]])   (fp32 sum)
@@ -165,6 +164,31 @@ SGL_DEVICE f32x4 mfma_a8w4(u32x4 w, u32x4 a_lo, u32x4 a_hi, f32x4 c, u32 scale_w
       wv, a8, c, 4, 0, OPSEL_W, (int)scale_w, OPSEL_A, (int)scale_a);
 }
 
+// A4W4: weights (A, fp4, cbsz 4) x activations (B, fp4, blgp 4) at 2x gfx950 MFMA peak (16 cyc).
+template <int OPSEL_W, int OPSEL_A>
+SGL_DEVICE f32x4 mfma_a4w4(u32x4 w, u32x4 a, f32x4 c, u32 scale_w, u32 scale_a) {
+  const i32x4 w4 = __builtin_bit_cast(i32x4, w);
+  const i32x8 wv = __builtin_shufflevector(w4, w4, 0, 1, 2, 3, -1, -1, -1, -1);
+  const i32x4 a4 = __builtin_bit_cast(i32x4, a);
+  const i32x8 av = __builtin_shufflevector(a4, a4, 0, 1, 2, 3, -1, -1, -1, -1);
+  return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(
+      wv, av, c, 4, 4, OPSEL_W, (int)scale_w, OPSEL_A, (int)scale_a);
+}
+
+SGL_DEVICE void st_b16(__amdgpu_buffer_rsrc_t r, u32 v, u32 voff) {
+  asm volatile("buffer_store_short %0, %1, %2, 0 offen"  // codespell:ignore offen
+               ::"v"(v),
+               "v"(voff),
+               "s"(r)
+               : "memory");
+}
+
+// Bank-conflict-free LDS offset of 16-byte chunk c (0..3) of row r in a 64-byte-per-row FP4 slab.
+// Across any 8 consecutive rows, XORing c with (r & 3) ^ ((r >> 2) & 1) hits all 32 distinct banks.
+SGL_DEVICE int a_slab_off_fp4(int r, int c) {
+  return r * 64 + ((c ^ (r & 3) ^ ((r >> 2) & 1)) << 4);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Numerics shared with AITER's A8W4 SiTUv2 path.
 // ---------------------------------------------------------------------------------------------
@@ -211,97 +235,6 @@ typedef float f32x2 __attribute__((ext_vector_type(2)));
 // v_cvt_pk_bf16_f32: RNE under the default round mode.
 SGL_DEVICE u32 bf16x2_rne(float lo, float hi) {
   return __builtin_bit_cast(u32, __builtin_convertvector((f32x2){lo, hi}, bf16x2));
-}
-
-// =============================================================================================
-// sort: AITER moe_sorting's layout as a counting sort. sorted_ids = (slot << 24) | token, each expert's
-// rows padded to whole BM blocks with (topk << 24) | T; expert_ids per block; num_valid[0] = padded rows.
-// Rows of one expert come in any order: gate/up and down are per row and the reduce gathers by (token, slot).
-// =============================================================================================
-constexpr int kSortThreads = 256;
-constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
-
-__global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
-    const int* __restrict__ topk_ids, int n, int E, int* __restrict__ count) {
-  __shared__ int hist[1024];
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    hist[e] = 0;
-  __syncthreads();
-  const int base = blockIdx.x * kSortThreads * kSortPerThread;
-#pragma unroll 4
-  for (int k = 0; k < kSortPerThread; ++k) {
-    const int i = base + k * kSortThreads + threadIdx.x;
-    if (i < n) {
-      const int e = topk_ids[i];
-      if (e >= 0 && e < E) atomicAdd(&hist[e], 1);
-    }
-  }
-  __syncthreads();
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    if (hist[e]) atomicAdd(&count[e], hist[e]);
-}
-
-// One workgroup, a thread per expert, E <= 1024.
-__global__ __launch_bounds__(1024) void sort_offsets_kernel(
-    int* __restrict__ count,
-    int E,
-    int T,
-    int topk,
-    int bm,
-    int* __restrict__ sorted_ids,
-    int* __restrict__ expert_ids,
-    int* __restrict__ num_valid) {
-  __shared__ int scan[1024];
-  const int t = threadIdx.x;
-  const int rows = t < E ? count[t] : 0;
-  const int blocks = (rows + bm - 1) / bm;
-  scan[t] = blocks;
-  __syncthreads();
-  for (int off = 1; off < 1024; off <<= 1) {
-    const int v = t >= off ? scan[t - off] : 0;
-    __syncthreads();
-    scan[t] += v;
-    __syncthreads();
-  }
-  const int first_block = scan[t] - blocks;
-  for (int b = 0; b < blocks; ++b)
-    expert_ids[first_block + b] = t;
-  for (int r = first_block * bm + rows; r < (first_block + blocks) * bm; ++r)
-    sorted_ids[r] = (topk << 24) | T;
-  if (t < E) count[t] = first_block * bm;  // becomes the expert's write cursor
-  if (t == 1023) {
-    num_valid[0] = scan[t] * bm;
-    num_valid[1] = T;
-  }
-}
-
-__global__ __launch_bounds__(kSortThreads) void sort_scatter_kernel(
-    const int* __restrict__ topk_ids, int n, int topk, int E, int* __restrict__ cursor, int* __restrict__ sorted_ids) {
-  __shared__ int hist[1024];
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    hist[e] = 0;
-  __syncthreads();
-  const int base = blockIdx.x * kSortThreads * kSortPerThread;
-  int expert[kSortPerThread], rank[kSortPerThread];
-#pragma unroll
-  for (int k = 0; k < kSortPerThread; ++k) {
-    const int i = base + k * kSortThreads + threadIdx.x;
-    expert[k] = i < n ? topk_ids[i] : -1;
-    rank[k] = (expert[k] >= 0 && expert[k] < E) ? atomicAdd(&hist[expert[k]], 1) : 0;
-  }
-  __syncthreads();
-  // reserve this workgroup's rows of each expert; hist becomes the range start
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    if (hist[e]) hist[e] = atomicAdd(&cursor[e], hist[e]);
-  __syncthreads();
-#pragma unroll
-  for (int k = 0; k < kSortPerThread; ++k) {
-    const int i = base + k * kSortThreads + threadIdx.x;
-    if (expert[k] >= 0 && expert[k] < E) {
-      const int tok = i / topk;
-      sorted_ids[hist[expert[k]] + rank[k]] = ((i - tok * topk) << 24) | tok;
-    }
-  }
 }
 
 // =============================================================================================
@@ -703,7 +636,8 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
 
   const auto a_rsrc = make_rsrc(p.inter, (uint64_t)live_m * BM * p.I);
   const auto as_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
-  const auto y_rsrc = make_rsrc(p.y, (uint64_t)p.y_rows * p.N * 2);
+  const uint64_t y_chunk_bytes = (uint64_t)p.y_rows * (uint64_t)C::BN * 2u;
+  const auto y_rsrc = make_rsrc(p.y + (size_t)chunk * (size_t)p.y_rows * (size_t)C::BN, y_chunk_bytes);
 
   // A of block blk -> LDS slot by DMA: wave load g covers k-step s, rows 8 * rg .. + 7; lane l lands at
   // byte 16 l of it = row 8 rg + l / 8, swizzled chunk l % 8, so it fetches chunk (l % 8) ^ (row & 7).
@@ -752,7 +686,7 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
       *reinterpret_cast<u32x4*>(base + C::A_BYTES + tid * 16) = o;
       const int tok = st_sid & 0xFFFFFF, topk_slot = (int)((u32)st_sid >> 24);
       const int prow = blk * BM + tid;
-      const u32 yoff = ((u32)chunk * (u32)p.y_rows + (u32)prow) * (u32)C::BN * 2u;
+      const u32 yoff = (u32)prow * (u32)C::BN * 2u;
       *reinterpret_cast<u32*>(base + C::A_BYTES + BM * 16 + tid * 4) = tok < p.T ? yoff : kOffDrop;
       if (chunk == 0 && tok < p.T) p.pos[tok * p.topk + topk_slot] = prow;
     }
@@ -840,9 +774,11 @@ __global__ __launch_bounds__(256) void reduce_kernel(
     int y_rows) {
   const int tok = blockIdx.x;
   const float* wt = w + (size_t)tok * TOPK;
-  const auto y_rsrc = make_rsrc(y, y_bytes);
+  const bool per_chunk_rsrc = chunk_cols >= 512 && (chunk_cols & 511) == 0;
+  const uint64_t y_chunk_bytes = (uint64_t)y_rows * (uint64_t)chunk_cols * 2u;
+  const auto y_rsrc_full = make_rsrc(y, y_bytes);
   float ws[TOPK];
-  u32 row_off[TOPK];  // byte offset of each slot's row: y stays under 4 GB
+  u32 row_off[TOPK];  // byte offset of each slot's row within its column chunk
 #pragma unroll
   for (int s = 0; s < TOPK; ++s) {
     ws[s] = wt[s];
@@ -850,9 +786,18 @@ __global__ __launch_bounds__(256) void reduce_kernel(
     row_off[s] = (pos ? (u32)pos[tok * TOPK + s] : (u32)(tok * TOPK + s)) * (u32)(chunk_cols ? chunk_cols : N) * 2u;
   }
   for (int c = threadIdx.x; c < N / 8; c += blockDim.x) {
-    const u32 col_off =
-        chunk_cols ? ((u32)(c * 8 / chunk_cols) * (u32)y_rows * (u32)chunk_cols + (u32)(c * 8 % chunk_cols)) * 2u
-                   : (u32)c * 16u;
+    __amdgpu_buffer_rsrc_t y_rsrc = y_rsrc_full;
+    u32 col_off;
+    if (per_chunk_rsrc) {
+      // chunk_cols is a multiple of 512 (64 lanes x 8 bf16), so every lane in a wave64 shares one chunk
+      const u32 chunk = to_sgpr((u32)(c * 8 / chunk_cols));
+      y_rsrc = make_rsrc(y + (size_t)chunk * (size_t)y_rows * (size_t)chunk_cols, y_chunk_bytes);
+      col_off = (u32)(c * 8 % chunk_cols) * 2u;
+    } else {
+      col_off =
+          chunk_cols ? ((u32)(c * 8 / chunk_cols) * (u32)y_rows * (u32)chunk_cols + (u32)(c * 8 % chunk_cols)) * 2u
+                     : (u32)c * 16u;
+    }
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int s = 0; s < TOPK; ++s) {
@@ -871,36 +816,517 @@ __global__ __launch_bounds__(256) void reduce_kernel(
   }
 }
 
+// =============================================================================================
+// sort: AITER moe_sorting's output for this path (sorted_ids = (slot << 24) | token, each expert's rows
+// padded to whole BM blocks with token = T; expert_ids per block; num_valid[0] = padded rows) as a
+// counting sort in three launches: per-workgroup expert histograms into a global count, one workgroup
+// for the block offsets and padding, then a scatter that reserves each workgroup's range per expert.
+// Rows of an expert come in no particular order: gate/up and down are per row and the reduce gathers
+// by (token, slot), so no result depends on it.
+// =============================================================================================
+constexpr int kSortThreads = 256;
+constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
+constexpr int kSortMaxE = 1024;
+
+__global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
+    const int* __restrict__ topk_ids, int n, int E, int* __restrict__ count) {
+  __shared__ int h[kSortMaxE];
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    h[e] = 0;
+  __syncthreads();
+  const int base = blockIdx.x * kSortThreads * kSortPerThread;
+#pragma unroll 4
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    if (i < n) {
+      const int e = topk_ids[i];
+      if (e >= 0 && e < E) atomicAdd(&h[e], 1);
+    }
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    if (h[e]) atomicAdd(&count[e], h[e]);
+}
+
+// One workgroup of 1024: count -> first row per expert (cursor), expert_ids, padding rows, num_valid.
+__global__ __launch_bounds__(1024) void sort_offsets_kernel(
+    int* __restrict__ count, int E, int T, int bm, int* __restrict__ sorted_ids, int* __restrict__ expert_ids,
+    int* __restrict__ num_valid) {
+  __shared__ int scan[1024];
+  const int t = threadIdx.x;
+  const int c = t < E ? count[t] : 0;
+  const int nb = (c + bm - 1) / bm;
+  scan[t] = nb;
+  __syncthreads();
+  for (int o = 1; o < 1024; o <<= 1) {
+    const int v = t >= o ? scan[t - o] : 0;
+    __syncthreads();
+    scan[t] += v;
+    __syncthreads();
+  }
+  const int b0 = scan[t] - nb;
+  for (int b = 0; b < nb; ++b)
+    expert_ids[b0 + b] = t;
+  for (int r = b0 * bm + c; r < (b0 + nb) * bm; ++r)
+    sorted_ids[r] = T;
+  if (t < E) count[t] = b0 * bm;  // becomes the expert's write cursor
+  if (t == 1023) {
+    num_valid[0] = scan[t] * bm;
+    num_valid[1] = T;
+  }
+}
+
+__global__ __launch_bounds__(kSortThreads) void sort_scatter_kernel(
+    const int* __restrict__ topk_ids, int n, int topk, int E, int* __restrict__ cursor, int* __restrict__ sorted_ids) {
+  __shared__ int h[kSortMaxE];
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    h[e] = 0;
+  __syncthreads();
+  const int base = blockIdx.x * kSortThreads * kSortPerThread;
+  int ex[kSortPerThread], rk[kSortPerThread];
+#pragma unroll
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    ex[k] = i < n ? topk_ids[i] : -1;
+    rk[k] = (ex[k] >= 0 && ex[k] < E) ? atomicAdd(&h[ex[k]], 1) : 0;
+  }
+  __syncthreads();
+  // reserve this workgroup's rows of each expert; h becomes the range start
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    if (h[e]) h[e] = atomicAdd(&cursor[e], h[e]);
+  __syncthreads();
+#pragma unroll
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    if (ex[k] >= 0 && ex[k] < E) {
+      const int tok = i / topk;
+      sorted_ids[h[ex[k]] + rk[k]] = ((i - tok * topk) << 24) | tok;
+    }
+  }
+}
+
+// =============================================================================================
+// A4W4 gate/up & down_ws: MXFP4 activations x MXFP4 weights on the exact same AITER
+// shuffle_weight_a16w4 GU-interleaved weights as A8W4 (so decode keeps A8W4 while prefill runs
+// 2x MFMA throughput and 2x smaller activation/inter memory traffic).
+// =============================================================================================
+template <int BM, int NW, int NT>
+struct GateUpA4Cfg {
+  static_assert(BM % 16 == 0 && NT % 2 == 0, "whole row tiles, whole 32-column quant groups");
+  static constexpr int NTHR = NW * 64;
+  static constexpr int RT = BM / 16;
+  static constexpr int BN = NW * NT * 16;
+  static constexpr int kRowBytes = kKStep / 2;           // 64 bytes = 128 FP4 values per k-step
+  static constexpr int CHUNKS = BM * (kRowBytes / 16);   // 4 x 16-byte chunks per row
+  static constexpr int GPT = (CHUNKS + NTHR - 1) / NTHR;
+  static constexpr int A_OPS = GPT;
+  static constexpr int B_OPS = NT * 3;
+  static constexpr int SLAB_OPS = A_OPS + B_OPS;
+  static constexpr int SLAB_BYTES = BM * kRowBytes;
+  static_assert(SLAB_OPS + B_OPS <= 63, "vmcnt rungs");
+};
+
+template <int BM, int NW, int NT, int MIN_BLKS = ((NW <= 4 && BM <= 64) ? 2 : 1)>
+__global__ __launch_bounds__(NW * 64, MIN_BLKS) void gateup_a4w4_kernel(const GateUpParams p) {
+  using C = GateUpA4Cfg<BM, NW, NT>;
+  constexpr int RT = C::RT, GPT = C::GPT;
+
+  const int tid = threadIdx.x, lane = tid & 63, wave = (int)to_sgpr((u32)tid >> 6);
+  const int lrow = lane & 15, lgrp = lane >> 4;
+  const int nblk_n = p.I / C::BN;
+  const int live_m = min((p.num_valid[0] + BM - 1) / BM, p.max_blocks);
+  const int lin = xcd_linear(live_m * nblk_n);
+  if (lin < 0) return;
+  const int pid_m = lin / nblk_n;
+  const int pid_n = lin - pid_m * nblk_n;
+  const int expert = p.expert_ids[pid_m];
+  if (expert < 0 || expert >= p.E) return;
+
+  const int KS = p.K / kKStep;
+  const int k_bytes = p.K / 2;
+  extern __shared__ __attribute__((aligned(16))) uint8_t lds[];
+  uint8_t* a_lds = lds;                                          // [2][BM][64]
+  u32* as_lds = reinterpret_cast<u32*>(lds + 2 * C::SLAB_BYTES);  // [KS/4][BM][4]
+
+  {
+    const int ngrp = KS / 4;
+    for (int idx = tid; idx < ngrp * BM; idx += C::NTHR) {
+      const int q = idx / BM, row = idx - q * BM;
+      const int tok = p.sorted_ids[pid_m * BM + row] & 0xFFFFFF;
+      u32x4 d = {0, 0, 0, 0};
+      if (tok < p.T) d = *reinterpret_cast<const u32x4*>(p.a_scale + (size_t)tok * (p.K / 32) + q * 16);
+      u32x4 o;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        o[j] = ((d[0] >> (8 * j)) & 0xFF) | (((d[1] >> (8 * j)) & 0xFF) << 8) | (((d[2] >> (8 * j)) & 0xFF) << 16) |
+               (((d[3] >> (8 * j)) & 0xFF) << 24);
+      *reinterpret_cast<u32x4*>(as_lds + (q * BM + row) * 4) = o;
+    }
+  }
+
+  int st_lds[GPT];
+  u32 st_voff[GPT];
+  bool st_live[GPT];
+#pragma unroll
+  for (int g = 0; g < GPT; ++g) {
+    const int c = tid + g * C::NTHR;
+    st_live[g] = c < C::CHUNKS;
+    const int row = st_live[g] ? c / 4 : 0, ch = c & 3;
+    const int tok = p.sorted_ids[pid_m * BM + row] & 0xFFFFFF;
+    st_voff[g] = (st_live[g] && tok < p.T) ? (u32)tok * (u32)k_bytes + (u32)(ch * 16) : kOffDrop;
+    st_lds[g] = a_slab_off_fp4(row, ch);
+  }
+
+  const auto a_rsrc = make_rsrc(p.a, (uint64_t)p.T * k_bytes);
+  const uint64_t w_bytes = (uint64_t)2 * p.I * k_bytes;
+  const uint64_t ws_bytes = (uint64_t)2 * p.I * (p.K / 32);
+  const auto w_rsrc = make_rsrc(p.w + (size_t)expert * w_bytes, w_bytes);
+  const auto ws_rsrc = make_rsrc(p.w_scale + (size_t)expert * ws_bytes, ws_bytes);
+
+  const int ntile0 = pid_n * (C::BN / 16) + wave * NT;
+  u32 b_voff[NT][2], s_voff[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+#pragma unroll
+    for (int gu = 0; gu < 2; ++gu)
+      b_voff[t][gu] = (u32)(((ntile0 + t) * 2 + gu) * KS) * kTileBytes + lane * 16;
+    s_voff[t] = (u32)((ntile0 + t) * (KS / 2)) * 256 + lane * 4;
+  }
+
+  f32x4 acc[RT][NT][2];
+#pragma unroll
+  for (int r = 0; r < RT; ++r)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+      acc[r][t][0] = acc[r][t][1] = (f32x4){0.f, 0.f, 0.f, 0.f};
+
+  u32x4 a_ring[2][GPT];
+  u32x4 b_ring[2][NT][2];
+  u32 s_ring[2][NT];
+
+  auto issue_a = [&](int slot, int slab) {
+    const u32 cur = to_sgpr((u32)slab * C::kRowBytes);
+#pragma unroll
+    for (int g = 0; g < GPT; ++g)
+      a_ring[slot][g] = ld_b128(a_rsrc, st_voff[g], cur);
+  };
+  auto issue_b = [&](int slot, int slab) {
+    const u32 bcur = to_sgpr((u32)slab * kTileBytes);
+    const u32 scur = to_sgpr((u32)(slab >> 1) * 256);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      b_ring[slot][t][0] = ld_b128(w_rsrc, b_voff[t][0], bcur);
+      b_ring[slot][t][1] = ld_b128(w_rsrc, b_voff[t][1], bcur);
+      s_ring[slot][t] = ld_b32(ws_rsrc, s_voff[t], scur);
+    }
+  };
+  auto stage_a = [&](int slot) {
+#pragma unroll
+    for (int g = 0; g < GPT; ++g)
+      if (st_live[g]) *reinterpret_cast<u32x4*>(a_lds + slot * C::SLAB_BYTES + st_lds[g]) = a_ring[slot][g];
+  };
+  auto wait_b = [&](auto slot_tag) {
+    constexpr int S = decltype(slot_tag)::value;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      guard<C::SLAB_OPS>(b_ring[S][t][0]);
+      guard<C::SLAB_OPS>(b_ring[S][t][1]);
+      guard<C::SLAB_OPS>(s_ring[S][t]);
+    }
+  };
+  auto wait_a = [&](auto slot_tag, auto cnt_tag) {
+    constexpr int S = decltype(slot_tag)::value;
+    constexpr int N = decltype(cnt_tag)::value;
+#pragma unroll
+    for (int g = 0; g < GPT; ++g)
+      guard<N>(a_ring[S][g]);
+  };
+
+  u32 asc[RT];
+  auto body = [&](auto slot_tag, auto q_tag, int s) {
+    constexpr int S = decltype(slot_tag)::value;
+    constexpr int Q = decltype(q_tag)::value;
+    wait_b(slot_tag);
+    if constexpr (Q == 0) {
+#pragma unroll
+      for (int r = 0; r < RT; ++r)
+        asc[r] = as_lds[((s >> 2) * BM + r * 16 + lrow) * 4 + lgrp];
+    }
+    const uint8_t* slab = a_lds + S * C::SLAB_BYTES;
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      const int row = r * 16 + lrow;
+      const u32x4 av = *reinterpret_cast<const u32x4*>(slab + a_slab_off_fp4(row, lgrp));
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        acc[r][t][0] = mfma_a4w4<S * 2 + 0, Q>(b_ring[S][t][0], av, acc[r][t][0], s_ring[S][t], asc[r]);
+        acc[r][t][1] = mfma_a4w4<S * 2 + 1, Q>(b_ring[S][t][1], av, acc[r][t][1], s_ring[S][t], asc[r]);
+      }
+    }
+    wait_a(std::integral_constant<int, S ^ 1>{}, std::integral_constant<int, C::B_OPS>{});
+    stage_a(S ^ 1);
+    const int next = s + 2 < KS ? s + 2 : KS - 1;
+    issue_a(S, next);
+    issue_b(S, next);
+    lds_barrier();
+  };
+
+  issue_a(0, 0);
+  issue_b(0, 0);
+  issue_a(1, 1);
+  issue_b(1, 1);
+  wait_a(std::integral_constant<int, 0>{}, std::integral_constant<int, C::B_OPS + C::SLAB_OPS>{});
+  stage_a(0);
+  __syncthreads();
+
+  for (int s = 0; s < KS; s += 4) {
+    body(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, s);
+    body(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, s + 1);
+    body(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{}, s + 2);
+    body(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, s + 3);
+  }
+#pragma unroll
+  for (int sl = 0; sl < 2; ++sl) {
+#pragma unroll
+    for (int g = 0; g < GPT; ++g)
+      guard<0>(a_ring[sl][g]);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      guard<0>(b_ring[sl][t][0]);
+      guard<0>(b_ring[sl][t][1]);
+      guard<0>(s_ring[sl][t]);
+    }
+  }
+
+  // Epilogue: SiTUv2 -> hardware MXFP4 per 32 inter columns into [max_sorted, I/2].
+  const int i_bytes = p.I / 2;
+  const auto i_rsrc = make_rsrc(p.inter, (uint64_t)live_m * BM * i_bytes);
+  const auto is_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    const u32 prow = (u32)(pid_m * BM + r * 16 + lrow);
+#pragma unroll
+    for (int g = 0; g < NT / 2; ++g) {
+      float h[8];
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt)
+#pragma unroll
+        for (int v = 0; v < 4; ++v)
+          h[tt * 4 + v] =
+              situ_v2(acc[r][2 * g + tt][0][v], acc[r][2 * g + tt][1][v], p.beta, p.inv_beta, p.lbeta, p.inv_lbeta);
+      float amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        amax = __builtin_fmaxf(amax, __builtin_fabsf(h[i]));
+      amax = __builtin_fmaxf(amax, __shfl_xor(amax, 16));
+      amax = __builtin_fmaxf(amax, __shfl_xor(amax, 32));
+      const u32 code = e8m0_ceil(__builtin_fmaxf(amax, 1e-10f) * (1.0f / 6.0f));
+      const float scale_f32 = __builtin_bit_cast(float, code << 23);
+      const int col_b = (ntile0 + 2 * g) * 8 + 2 * lgrp;
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        u32 q = 0;
+        q = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(q, h[tt * 4 + 0], h[tt * 4 + 1], scale_f32, 0);
+        q = __builtin_amdgcn_cvt_scalef32_pk_fp4_f32(q, h[tt * 4 + 2], h[tt * 4 + 3], scale_f32, 1);
+        st_b16(i_rsrc, q, prow * (u32)i_bytes + (u32)(col_b + tt * 8));
+      }
+      if (lgrp == 0) st_b8(is_rsrc, code, prow * (u32)(p.I / 32) + (u32)((ntile0 + 2 * g) / 2));
+    }
+  }
+}
+
+template <int BM, int NW, int KS>
+struct DownWsA4Cfg {
+  static constexpr int NTHR = NW * 64;
+  static constexpr int RT = BM / 16;
+  static constexpr int NTILE = 4;
+  static constexpr int BN = NW * NTILE * 16;
+  static constexpr int K1 = (KS + 1) / 2;
+  static constexpr int kRowBytes = kKStep / 2;         // 64 bytes per k-step (128 FP4 values)
+  static constexpr int A_BYTES = BM * KS * kRowBytes;  // [KS][BM][64]
+  static constexpr int A_WLOADS = A_BYTES / 1024;      // 1 KB = 16 rows x 64 B per wave load
+  static constexpr int WLOADS_PER_WAVE = (A_WLOADS + NW - 1) / NW;
+  // + scale dwords (BM*16) + y row byte offsets (BM*4)
+  static constexpr int SLOT_BYTES = A_BYTES + BM * 16 + BM * 4;
+  // epilogue staging: each wave transposes one [16][NTILE*16] bf16 tile through LDS for coalesced 16B stores
+  static constexpr int LDS_BYTES = 2 * SLOT_BYTES + NW * 16 * NTILE * 16 * 2;
+  static constexpr int STORES = RT * 2;
+  static_assert(BM % 16 == 0 && BM <= NTHR, "whole 16-row wave loads, one thread a row");
+};
+
+// Coalesced A4W4 down_ws: writes coalesced non-temporal 16B bf16 rows to y [N/512][rows][512]
+// and records pos[tok * topk + slot] for the fp32 reduce_kernel.
+template <int BM, int NW, int KS>
+__global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 2)) void down_ws_a4w4_kernel(const DownParams p) {
+  using C = DownWsA4Cfg<BM, NW, KS>;
+  constexpr int RT = C::RT, NTILE = C::NTILE, K1 = C::K1;
+
+  const int tid = threadIdx.x, lane = tid & 63, wave = (int)to_sgpr((u32)tid >> 6);
+  const int lrow = lane & 15, lgrp = lane >> 4;
+  const int nchunk = p.N / C::BN;
+  const int lin = xcd_linear(min(p.items[0].x, p.max_items) * nchunk);
+  if (lin < 0) return;
+  const int item = lin / nchunk, chunk = lin - item * nchunk;
+  const int live_m = min((p.num_valid[0] + BM - 1) / BM, p.max_blocks);
+  const int4 work = p.items[1 + item];
+  const int expert = (int)to_sgpr((u32)work.x);
+  const int blk_lo = (int)to_sgpr((u32)work.y), blk_hi = min((int)to_sgpr((u32)work.z), live_m);
+  if (blk_lo >= blk_hi) return;
+
+  extern __shared__ __attribute__((aligned(16))) uint8_t lds[];
+
+  const int i_bytes = p.I / 2;
+  const uint64_t w_bytes = (uint64_t)p.N * i_bytes;
+  const int ks_pad = ((p.I / 32) + 7) / 8 * 8;
+  const uint64_t ws_bytes = (uint64_t)p.N * ks_pad;
+  const auto w_rsrc = make_rsrc(p.w + (size_t)expert * w_bytes, w_bytes);
+  const auto ws_rsrc = make_rsrc(p.w_scale + (size_t)expert * ws_bytes, ws_bytes);
+  const int tile0 = chunk * (C::BN / 16) + wave * NTILE;
+  const u32 k1_stride = (u32)(ks_pad / 8);
+  u32x4 b[NTILE][KS];
+  u32 sc[NTILE / 2][K1];
+#pragma unroll
+  for (int t = 0; t < NTILE; ++t)
+#pragma unroll
+    for (int s = 0; s < KS; ++s)
+      b[t][s] = __builtin_bit_cast(
+          u32x4,
+          __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, (u32)(((tile0 + t) * KS + s) * kTileBytes + lane * 16), 0, 0));
+#pragma unroll
+  for (int q = 0; q < NTILE / 2; ++q)
+#pragma unroll
+    for (int k1 = 0; k1 < K1; ++k1)
+      sc[q][k1] = __builtin_amdgcn_raw_buffer_load_b32(
+          ws_rsrc, (((u32)(tile0 / 2 + q) * k1_stride + k1) * 64 + lane) * 4, 0, 0);
+
+  const auto a_rsrc = make_rsrc(p.inter, (uint64_t)live_m * BM * i_bytes);
+  const auto as_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
+  const uint64_t y_chunk_bytes = (uint64_t)p.y_rows * (uint64_t)C::BN * 2u;
+  const auto y_rsrc = make_rsrc(p.y + (size_t)chunk * (size_t)p.y_rows * (size_t)C::BN, y_chunk_bytes);
+
+  u32 st_sc[KS];
+  int st_sid = 0;
+  const u32 lds_base = (u32)(uintptr_t)(__attribute__((address_space(3))) uint8_t*)lds;
+  auto load_block = [&](int blk, int slot) {
+#pragma unroll
+    for (int i = 0; i < C::WLOADS_PER_WAVE; ++i) {
+      const int g = wave + i * NW;
+      if (C::A_WLOADS % NW != 0 && g >= C::A_WLOADS) break;
+      const int s = g / (BM / 16), rg = g - s * (BM / 16);
+      const int row = rg * 16 + (lane >> 2);
+      const int cc = (lane & 3) ^ (row & 3) ^ ((row >> 2) & 1);
+      const u32 off = (u32)(blk * BM + row) * (u32)i_bytes + (u32)(s * C::kRowBytes + cc * 16);
+      const u32 dst = to_sgpr(lds_base + (u32)(slot * C::SLOT_BYTES + s * BM * C::kRowBytes + rg * 1024));
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, 0 offen lds"  // codespell:ignore offen
+                   ::"v"(off),
+                   "s"(dst),
+                   "s"(a_rsrc)
+                   : "memory", "m0");
+    }
+    if (tid < BM) {
+      const int prow = blk * BM + tid;
+#pragma unroll
+      for (int i = 0; i < KS; ++i)
+        st_sc[i] = __builtin_amdgcn_raw_buffer_load_b32(as_rsrc, (u32)prow * (u32)(p.I / 32) + 4 * i, 0, 0);
+      st_sid = p.sorted_ids[prow];
+    }
+  };
+  auto stage_block = [&](int slot, int blk) {
+    uint8_t* base = lds + slot * C::SLOT_BYTES;
+    if (tid < BM) {
+      u32x4 o;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        u32 v = 0;
+#pragma unroll
+        for (int i = 0; i < KS; ++i)
+          v |= ((st_sc[i] >> (8 * j)) & 0xFF) << (8 * i);
+        o[j] = v;
+      }
+      *reinterpret_cast<u32x4*>(base + C::A_BYTES + tid * 16) = o;
+      const int tok = st_sid & 0xFFFFFF, topk_slot = (int)((u32)st_sid >> 24);
+      const int prow = blk * BM + tid;
+      const u32 yoff = (u32)prow * (u32)C::BN * 2u;
+      *reinterpret_cast<u32*>(base + C::A_BYTES + BM * 16 + tid * 4) = tok < p.T ? yoff : kOffDrop;
+      if (chunk == 0 && tok < p.T) p.pos[tok * p.topk + topk_slot] = prow;
+    }
+  };
+  auto compute_block = [&](int slot) {
+    const uint8_t* base = lds + slot * C::SLOT_BYTES;
+    uint8_t* xs = lds + 2 * C::SLOT_BYTES + wave * (16 * NTILE * 16 * 2);
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      const int row = r * 16 + lrow;
+      const u32 asc = *reinterpret_cast<const u32*>(base + C::A_BYTES + row * 16 + lgrp * 4);
+      f32x4 acc[NTILE];
+#pragma unroll
+      for (int t = 0; t < NTILE; ++t)
+        acc[t] = (f32x4){0.f, 0.f, 0.f, 0.f};
+      auto kstep = [&](auto s_tag) {
+        constexpr int s = decltype(s_tag)::value;
+        const u32x4 av = *reinterpret_cast<const u32x4*>(base + s * BM * C::kRowBytes + a_slab_off_fp4(row, lgrp));
+#pragma unroll
+        for (int t = 0; t < NTILE; ++t)
+          acc[t] = (t & 1) ? mfma_a4w4<(s & 1) * 2 + 1, s>(b[t][s], av, acc[t], sc[t >> 1][s >> 1], asc)
+                           : mfma_a4w4<(s & 1) * 2 + 0, s>(b[t][s], av, acc[t], sc[t >> 1][s >> 1], asc);
+      };
+      [&]<int... Ss>(std::integer_sequence<int, Ss...>) {
+        (kstep(std::integral_constant<int, Ss>{}), ...);
+      }(std::make_integer_sequence<int, KS>{});
+#pragma unroll
+      for (int t = 0; t < NTILE; ++t) {
+        const u32x2 v = {bf16x2_rne(acc[t][0], acc[t][1]), bf16x2_rne(acc[t][2], acc[t][3])};
+        const int ch = t * 2 + (lgrp >> 1);
+        *reinterpret_cast<u32x2*>(xs + lrow * 128 + ((ch ^ (lrow & 7)) << 4) + (lgrp & 1) * 8) = v;
+      }
+      __builtin_amdgcn_wave_barrier();
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int c = k * 64 + lane, rr = c >> 3, cc = c & 7;
+        const u32x4 v = *reinterpret_cast<const u32x4*>(xs + rr * 128 + ((cc ^ (rr & 7)) << 4));
+        const u32 yr = *reinterpret_cast<const u32*>(base + C::A_BYTES + BM * 16 + (r * 16 + rr) * 4);
+        const u32 off = yr == kOffDrop ? kOffDrop : yr + (u32)(wave * NTILE * 16 + cc * 8) * 2u;
+        // aux 2 = nt on gfx950: write-once y does not evict W2/inter from L2
+        __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(u32x4, v), y_rsrc, off, 0, 2);
+      }
+      __builtin_amdgcn_wave_barrier();
+    }
+  };
+
+  load_block(blk_lo, 0);
+  __builtin_amdgcn_s_waitcnt(0x0F70);
+  stage_block(0, blk_lo);
+  __syncthreads();
+  for (int blk = blk_lo; blk < blk_hi; ++blk) {
+    const int slot = (blk - blk_lo) & 1;
+    const bool more = blk + 1 < blk_hi;
+    if (more) load_block(blk + 1, slot ^ 1);
+    compute_block(slot);
+    if (more) {
+      stage_block(slot ^ 1, blk + 1);
+      wait_vmcnt<C::STORES>();
+    }
+    __syncthreads();
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Host launchers.
 // ---------------------------------------------------------------------------------------------
-inline void launch_sort(
-    const int* topk_ids,
-    int* count,
-    int* sorted_ids,
-    int* expert_ids,
-    int* num_valid,
-    int n,
-    int T,
-    int topk,
-    int E,
-    int bm,
-    hipStream_t stream) {
-  const int grid = (n + kSortThreads * kSortPerThread - 1) / (kSortThreads * kSortPerThread);
-  if (grid > 0) hipLaunchKernelGGL(sort_count_kernel, dim3(grid), dim3(kSortThreads), 0, stream, topk_ids, n, E, count);
-  hipLaunchKernelGGL(
-      sort_offsets_kernel, dim3(1), dim3(1024), 0, stream, count, E, T, topk, bm, sorted_ids, expert_ids, num_valid);
-  if (grid > 0)
-    hipLaunchKernelGGL(
-        sort_scatter_kernel, dim3(grid), dim3(kSortThreads), 0, stream, topk_ids, n, topk, E, count, sorted_ids);
-}
-
 template <int BM, int NW, int NT>
 inline void launch_gateup(const GateUpParams& p, hipStream_t stream) {
   using C = GateUpCfg<BM, NW, NT>;
   const int nblk_n = p.I / C::BN;
   const size_t lds = 2 * C::SLAB_BYTES + (size_t)(p.K / 512) * BM * 16;
   hipLaunchKernelGGL((gateup_kernel<BM, NW, NT>), dim3(p.max_blocks * nblk_n), dim3(C::NTHR), lds, stream, p);
+}
+
+template <int BM, int NW, int NT>
+inline void launch_gateup_a4w4(const GateUpParams& p, hipStream_t stream) {
+  using C = GateUpA4Cfg<BM, NW, NT>;
+  const int nblk_n = p.I / C::BN;
+  const size_t lds = 2 * C::SLAB_BYTES + (size_t)(p.K / 512) * BM * 16;
+  hipLaunchKernelGGL((gateup_a4w4_kernel<BM, NW, NT>), dim3(p.max_blocks * nblk_n), dim3(C::NTHR), lds, stream, p);
 }
 
 template <int BM, int NW, int KS>
@@ -921,6 +1347,31 @@ inline void launch_down_ws(const DownParams& p, hipStream_t stream) {
       const_cast<int4*>(p.items));
   hipLaunchKernelGGL(
       (down_ws_kernel<BM, NW, KS>), dim3(p.max_items * (p.N / C::BN)), dim3(C::NTHR), C::LDS_BYTES, stream, p);
+}
+
+template <int BM, int NW, int KS>
+inline void launch_down_ws_a4w4(const DownParams& p, hipStream_t stream) {
+  using C = DownWsA4Cfg<BM, NW, KS>;
+  hipLaunchKernelGGL(
+      down_items_kernel,
+      dim3(1),
+      dim3(1024),
+      0,
+      stream,
+      p.expert_ids,
+      p.num_valid,
+      BM,
+      p.max_blocks,
+      p.E,
+      p.seg_blocks,
+      const_cast<int4*>(p.items));
+  hipLaunchKernelGGL(
+      (down_ws_a4w4_kernel<BM, NW, KS>),
+      dim3(p.max_items * (p.N / C::BN)),
+      dim3(C::NTHR),
+      C::LDS_BYTES,
+      stream,
+      p);
 }
 
 template <int TOPK>
@@ -946,53 +1397,6 @@ namespace sglang {
 
 /// Host entry points of the K3 A8W4 MoE. Byte tensors (e4m3, e8m0, packed e2m1) arrive as uint8.
 struct K3A8W4MoE {
-  /// \brief AITER moe_sorting's (sorted_ids, expert_ids, num_valid) for topk_ids; count [E] arrives zeroed.
-  static void sort(
-      const tvm::ffi::TensorView topk_ids,
-      const tvm::ffi::TensorView sorted_ids,
-      const tvm::ffi::TensorView expert_ids,
-      const tvm::ffi::TensorView num_valid,
-      const tvm::ffi::TensorView count,
-      const int64_t block_m) {
-    using namespace host;
-    auto T_ = SymbolicSize{"num_tokens"};
-    auto K_ = SymbolicSize{"topk"};
-    auto S_ = SymbolicSize{"max_sorted"};
-    auto B_ = SymbolicSize{"max_blocks"};
-    auto V_ = SymbolicSize{"num_valid"};
-    auto E_ = SymbolicSize{"num_experts"};
-    auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
-    TensorMatcher({T_, K_}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
-    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
-    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
-    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
-    TensorMatcher({E_}).with_dtype<int32_t>().with_device(device_).verify(count);
-    const int64_t E = E_.unwrap();
-    RuntimeCheck(E >= 1 && E <= 1024, "the sort takes 1 to 1024 experts, got ", E);
-    RuntimeCheck(V_.unwrap() >= 2, "num_valid must hold 2 ints");
-    const int64_t n = T_.unwrap() * K_.unwrap();
-    RuntimeCheck(
-        S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
-        "sorted_ids / expert_ids must hold every expert padded to whole blocks");
-    RuntimeCheck(
-        T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "(slot << 24) | token must fit an int");
-    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
-    k3_a8w4::launch_sort(
-        static_cast<const int*>(topk_ids.data_ptr()),
-        static_cast<int*>(count.data_ptr()),
-        static_cast<int*>(sorted_ids.data_ptr()),
-        static_cast<int*>(expert_ids.data_ptr()),
-        static_cast<int*>(num_valid.data_ptr()),
-        static_cast<int>(n),
-        static_cast<int>(T_.unwrap()),
-        static_cast<int>(K_.unwrap()),
-        static_cast<int>(E),
-        static_cast<int>(block_m),
-        stream);
-    RuntimeDeviceCheck();
-  }
-
   /// \brief inter[p] = MXFP8(SiTUv2(gate, up)) for every sorted row p of a BM block.
   static void gateup(
       const tvm::ffi::TensorView a,
@@ -1146,6 +1550,7 @@ struct K3A8W4MoE {
     // 8 waves x 64 columns a workgroup: hidden splits into 512-column chunks
     RuntimeCheck(p.N % 512 == 0, "hidden must be a multiple of 512, got ", p.N);
     RuntimeCheck(S_.unwrap() >= B_.unwrap() * block_m, "max_sorted below max_blocks * block_m");
+    RuntimeCheck(S_.unwrap() * 512 * 2 < (int64_t{1} << 32), "y chunk must stay under 4 GB");
     p.inter = static_cast<const uint8_t*>(inter.data_ptr());
     p.inter_scale = static_cast<const uint8_t*>(inter_scale.data_ptr());
     p.w = static_cast<const uint8_t*>(w.data_ptr());
@@ -1181,6 +1586,256 @@ struct K3A8W4MoE {
 
   /// \brief out[tok] = bf16(sum_slot topk_weights[tok][slot] * y[pos[tok * topk + slot]]), fp32 sum;
   /// y is [hidden / chunk_cols][rows][chunk_cols], as down writes it.
+  static void sort(
+      const tvm::ffi::TensorView topk_ids,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_valid,
+      const tvm::ffi::TensorView count,
+      const int64_t block_m) {
+    using namespace host;
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto K_ = SymbolicSize{"topk"};
+    auto S_ = SymbolicSize{"max_sorted"};
+    auto B_ = SymbolicSize{"max_blocks"};
+    auto V_ = SymbolicSize{"num_valid"};
+    auto E_ = SymbolicSize{"num_experts"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({T_, K_}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
+    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
+    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
+    TensorMatcher({E_}).with_dtype<int32_t>().with_device(device_).verify(count);
+    const int64_t E = E_.unwrap();
+    RuntimeCheck(E >= 1 && E <= k3_a8w4::kSortMaxE, "1..1024 experts");
+    RuntimeCheck(V_.unwrap() >= 2, "num_valid holds 2 ints");
+    const int64_t n = T_.unwrap() * K_.unwrap();
+    // every expert's rows padded to whole blocks: at most n + E * (block_m - 1) rows
+    RuntimeCheck(S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
+                 "sorted_ids / expert_ids too short");
+    RuntimeCheck(T_.unwrap() < (1 << 24) && K_.unwrap() <= 128 && n < (1LL << 31), "token / slot packing");
+    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    // count must arrive zeroed
+    const int grid = static_cast<int>((n + k3_a8w4::kSortThreads * k3_a8w4::kSortPerThread - 1) /
+                                      (k3_a8w4::kSortThreads * k3_a8w4::kSortPerThread));
+    const int* ids = static_cast<const int*>(topk_ids.data_ptr());
+    int* cnt = static_cast<int*>(count.data_ptr());
+    if (grid > 0)
+      hipLaunchKernelGGL(
+          k3_a8w4::sort_count_kernel, dim3(grid), dim3(k3_a8w4::kSortThreads), 0, stream, ids, (int)n, (int)E, cnt);
+    hipLaunchKernelGGL(
+        k3_a8w4::sort_offsets_kernel,
+        dim3(1),
+        dim3(1024),
+        0,
+        stream,
+        cnt,
+        (int)E,
+        (int)T_.unwrap(),
+        (int)block_m,
+        static_cast<int*>(sorted_ids.data_ptr()),
+        static_cast<int*>(expert_ids.data_ptr()),
+        static_cast<int*>(num_valid.data_ptr()));
+    if (grid > 0)
+      hipLaunchKernelGGL(
+          k3_a8w4::sort_scatter_kernel,
+          dim3(grid),
+          dim3(k3_a8w4::kSortThreads),
+          0,
+          stream,
+          ids,
+          (int)n,
+          (int)K_.unwrap(),
+          (int)E,
+          cnt,
+          static_cast<int*>(sorted_ids.data_ptr()));
+    RuntimeDeviceCheck();
+  }
+
+  static void gateup_a4w4(
+      const tvm::ffi::TensorView a,
+      const tvm::ffi::TensorView a_scale,
+      const tvm::ffi::TensorView w,
+      const tvm::ffi::TensorView w_scale,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_valid,
+      const tvm::ffi::TensorView inter,
+      const tvm::ffi::TensorView inter_scale,
+      const int64_t block_m,
+      const double beta,
+      const double linear_beta) {
+    using namespace host;
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto KP_ = SymbolicSize{"hidden / 2"};
+    auto KG_ = SymbolicSize{"hidden / 32"};
+    auto E_ = SymbolicSize{"num_experts"};
+    auto N2_ = SymbolicSize{"2 * inter"};
+    auto EN_ = SymbolicSize{"num_experts * 2 * inter"};
+    auto S_ = SymbolicSize{"max_sorted"};
+    auto B_ = SymbolicSize{"max_blocks"};
+    auto V_ = SymbolicSize{"num_valid"};
+    auto IP_ = SymbolicSize{"inter / 2"};
+    auto IG_ = SymbolicSize{"inter / 32"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({T_, KP_}).with_dtype<uint8_t>().with_device(device_).verify(a);
+    TensorMatcher({T_, KG_}).with_dtype<uint8_t>().with_device(device_).verify(a_scale);
+    TensorMatcher({E_, N2_, KP_}).with_dtype<uint8_t>().with_device(device_).verify(w);
+    TensorMatcher({EN_, KG_}).with_dtype<uint8_t>().with_device(device_).verify(w_scale);
+    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
+    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
+    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
+    TensorMatcher({S_, IP_}).with_dtype<uint8_t>().with_device(device_).verify(inter);
+    TensorMatcher({S_, IG_}).with_dtype<uint8_t>().with_device(device_).verify(inter_scale);
+
+    k3_a8w4::GateUpParams p;
+    p.T = static_cast<int>(T_.unwrap());
+    p.K = static_cast<int>(KP_.unwrap() * 2);
+    p.I = static_cast<int>(IP_.unwrap() * 2);
+    p.E = static_cast<int>(E_.unwrap());
+    p.max_blocks = static_cast<int>(B_.unwrap());
+    RuntimeCheck(KG_.unwrap() * 32 == p.K, "hidden packing");
+    RuntimeCheck(N2_.unwrap() == 2 * p.I && IG_.unwrap() * 32 == p.I, "inter packing");
+    RuntimeCheck(EN_.unwrap() == E_.unwrap() * N2_.unwrap(), "w_scale rows");
+    RuntimeCheck(p.K % 512 == 0, "hidden must be a multiple of 512, got ", p.K);
+    RuntimeCheck(S_.unwrap() >= B_.unwrap() * block_m, "max_sorted below max_blocks * block_m");
+    p.a = static_cast<const uint8_t*>(a.data_ptr());
+    p.a_scale = static_cast<const uint8_t*>(a_scale.data_ptr());
+    p.w = static_cast<const uint8_t*>(w.data_ptr());
+    p.w_scale = static_cast<const uint8_t*>(w_scale.data_ptr());
+    p.sorted_ids = static_cast<const int*>(sorted_ids.data_ptr());
+    p.expert_ids = static_cast<const int*>(expert_ids.data_ptr());
+    p.num_valid = static_cast<const int*>(num_valid.data_ptr());
+    p.inter = static_cast<uint8_t*>(inter.data_ptr());
+    p.inter_scale = static_cast<uint8_t*>(inter_scale.data_ptr());
+    p.beta = static_cast<float>(beta);
+    p.inv_beta = static_cast<float>(1.0 / beta);
+    p.lbeta = static_cast<float>(linear_beta);
+    p.inv_lbeta = static_cast<float>(1.0 / linear_beta);
+    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    RuntimeCheck(p.I % 128 == 0, "inter must be a multiple of 128, got ", p.I);
+    switch (block_m) {
+      case 16:
+        k3_a8w4::launch_gateup_a4w4<16, 4, 2>(p, stream);
+        break;
+      case 32:
+        k3_a8w4::launch_gateup_a4w4<32, 4, 2>(p, stream);
+        break;
+      case 64:
+        k3_a8w4::launch_gateup_a4w4<64, 4, 2>(p, stream);
+        break;
+      case 128:
+        k3_a8w4::launch_gateup_a4w4<128, 4, 2>(p, stream);
+        break;
+      default:
+        RuntimeCheck(false, "block_m must be 16, 32, 64 or 128, got ", block_m);
+    }
+    RuntimeDeviceCheck();
+  }
+
+  static void down_a4w4(
+      const tvm::ffi::TensorView inter,
+      const tvm::ffi::TensorView inter_scale,
+      const tvm::ffi::TensorView w,
+      const tvm::ffi::TensorView w_scale,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_valid,
+      const tvm::ffi::TensorView y,
+      const tvm::ffi::TensorView pos,
+      const tvm::ffi::TensorView topk_weights,
+      const tvm::ffi::TensorView work,
+      const int64_t block_m,
+      const int64_t seg_blocks) {
+    using namespace host;
+    auto S_ = SymbolicSize{"max_sorted"};
+    auto IP_ = SymbolicSize{"inter / 2"};
+    auto IG_ = SymbolicSize{"inter / 32"};
+    auto E_ = SymbolicSize{"num_experts"};
+    auto N_ = SymbolicSize{"hidden"};
+    auto EN_ = SymbolicSize{"num_experts * hidden"};
+    auto GP_ = SymbolicSize{"pad8(inter / 32)"};
+    auto B_ = SymbolicSize{"max_blocks"};
+    auto V_ = SymbolicSize{"num_valid"};
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto K_ = SymbolicSize{"topk"};
+    auto R_ = SymbolicSize{"num_tokens * topk"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({S_, IP_}).with_dtype<uint8_t>().with_device(device_).verify(inter);
+    TensorMatcher({S_, IG_}).with_dtype<uint8_t>().with_device(device_).verify(inter_scale);
+    TensorMatcher({E_, N_, IP_}).with_dtype<uint8_t>().with_device(device_).verify(w);
+    TensorMatcher({EN_, GP_}).with_dtype<uint8_t>().with_device(device_).verify(w_scale);
+    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
+    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
+    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
+    TensorMatcher({T_, K_}).with_dtype<float>().with_device(device_).verify(topk_weights);
+    TensorMatcher({S_, N_}).with_dtype<bf16_t>().with_device(device_).verify(y);
+    TensorMatcher({R_}).with_dtype<int32_t>().with_device(device_).verify(pos);
+    RuntimeCheck(R_.unwrap() == T_.unwrap() * K_.unwrap(), "pos must hold num_tokens * topk entries");
+
+    k3_a8w4::DownParams p{};
+    p.I = static_cast<int>(IP_.unwrap() * 2);
+    p.N = static_cast<int>(N_.unwrap());
+    p.T = static_cast<int>(T_.unwrap());
+    p.topk = static_cast<int>(K_.unwrap());
+    p.y = static_cast<uint16_t*>(y.data_ptr());
+    p.pos = static_cast<int*>(pos.data_ptr());
+    p.y_rows = static_cast<int>(S_.unwrap());
+    p.E = static_cast<int>(E_.unwrap());
+    p.max_blocks = static_cast<int>(B_.unwrap());
+    RuntimeCheck(E_.unwrap() <= 1024, "the work list builder takes at most 1024 experts");
+    RuntimeCheck(seg_blocks >= 1, "seg_blocks must be >= 1");
+    p.seg_blocks = static_cast<int>(seg_blocks);
+    p.max_items = static_cast<int>((B_.unwrap() + seg_blocks - 1) / seg_blocks + E_.unwrap());
+    auto W_ = SymbolicSize{"work ints"};
+    TensorMatcher({W_}).with_dtype<int32_t>().with_device(device_).verify(work);
+    RuntimeCheck(W_.unwrap() >= 4 * (1 + p.max_items), "work must hold 4 * (1 + max_items) ints");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(work.data_ptr()) % 16 == 0, "work must be 16 B aligned");
+    p.items = static_cast<const int4*>(work.data_ptr());
+    RuntimeCheck(IG_.unwrap() * 32 == p.I, "inter packing");
+    RuntimeCheck(GP_.unwrap() == (IG_.unwrap() + 7) / 8 * 8, "w_scale columns must be pad8(inter / 32)");
+    RuntimeCheck(EN_.unwrap() == E_.unwrap() * N_.unwrap(), "w_scale rows");
+    RuntimeCheck(p.N % 512 == 0, "hidden must be a multiple of 512, got ", p.N);
+    RuntimeCheck(S_.unwrap() >= B_.unwrap() * block_m, "max_sorted below max_blocks * block_m");
+    RuntimeCheck(S_.unwrap() * 512 * 2 < (int64_t{1} << 32), "y chunk must stay under 4 GB");
+    p.inter = static_cast<const uint8_t*>(inter.data_ptr());
+    p.inter_scale = static_cast<const uint8_t*>(inter_scale.data_ptr());
+    p.w = static_cast<const uint8_t*>(w.data_ptr());
+    p.w_scale = static_cast<const uint8_t*>(w_scale.data_ptr());
+    p.sorted_ids = static_cast<const int*>(sorted_ids.data_ptr());
+    p.expert_ids = static_cast<const int*>(expert_ids.data_ptr());
+    p.num_valid = static_cast<const int*>(num_valid.data_ptr());
+    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    RuntimeCheck(p.I == 384 || p.I == 512, "inter must be 384 or 512, got ", p.I);
+    auto go = [&](auto ks) {
+      constexpr int KS = decltype(ks)::value;
+      switch (block_m) {
+        case 16:
+          k3_a8w4::launch_down_ws_a4w4<16, 8, KS>(p, stream);
+          break;
+        case 32:
+          k3_a8w4::launch_down_ws_a4w4<32, 8, KS>(p, stream);
+          break;
+        case 64:
+          k3_a8w4::launch_down_ws_a4w4<64, 8, KS>(p, stream);
+          break;
+        case 128:
+          k3_a8w4::launch_down_ws_a4w4<128, 8, KS>(p, stream);
+          break;
+        default:
+          RuntimeCheck(false, "block_m must be 16, 32, 64 or 128, got ", block_m);
+      }
+    };
+    if (p.I == 384)
+      go(std::integral_constant<int, 3>{});
+    else
+      go(std::integral_constant<int, 4>{});
+    RuntimeDeviceCheck();
+  }
+
   static void reduce(
       const tvm::ffi::TensorView y,
       const tvm::ffi::TensorView topk_weights,
@@ -1205,7 +1860,9 @@ struct K3A8W4MoE {
     RuntimeCheck(chunk_cols > 0 && chunk_cols % 8 == 0 && N_.unwrap() % chunk_cols == 0, "chunk_cols");
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());
     if (T_.unwrap() == 0) return;
-    RuntimeCheck(R_.unwrap() * N_.unwrap() * 2 < (int64_t{1} << 32), "y must stay under 4 GB");
+    const int64_t rsrc_bytes =
+        (chunk_cols >= 512 && (chunk_cols & 511) == 0) ? R_.unwrap() * chunk_cols * 2 : R_.unwrap() * N_.unwrap() * 2;
+    RuntimeCheck(rsrc_bytes < (int64_t{1} << 32), "y chunk must stay under 4 GB");
     k3_a8w4::launch_reduce<16>(
         static_cast<const uint16_t*>(y.data_ptr()),
         static_cast<uint64_t>(R_.unwrap() * N_.unwrap() * 2),

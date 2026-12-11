@@ -47,8 +47,23 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 
         backend.verify_mla_draft_fwd = torch.compiler.disable(verify_mla_draft_fwd)
+        # Pre-warm the gfx950 HIP draft-verify module outside capture / profiling.
+        from sglang.kernels.ops.attention.draft_verify_mla_gfx950 import (
+            _jit_module as _draft_verify_jit,
+            is_gfx950 as _is_draft_gfx950,
+        )
+
+        if _is_draft_gfx950():
+            _draft_verify_jit()
     if algorithm.is_dflash() and backend.use_mla and backend.dcp_size > 1:
         backend.mla_dcp_window_verify = MlaDcpWindowVerify(backend)
+        from sglang.kernels.ops.attention.draft_verify_mla_gfx950 import (
+            _jit_module as _draft_verify_jit,
+            is_gfx950 as _is_draft_gfx950,
+        )
+
+        if _is_draft_gfx950():
+            _draft_verify_jit()
         # Each layer applies its own window there, so the backend builds no
         # window rail.
         backend.sliding_window_size = None
@@ -150,18 +165,42 @@ class MlaDcpWindowVerify:
                 "target-verify forwards"
             )
         indices, _ = self.window_sparse_indices(layer, forward_batch)
-        q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        q_rope = layer.__dict__.pop("_dcp_win_q_rope", None)
+        if q_rope is not None:
+            q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+            q_rope = q_rope.view(
+                -1, layer.tp_q_head_num, layer.qk_head_dim - layer.v_head_dim
+            )
+        else:
+            q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            q_nope = q[..., : layer.v_head_dim]
+            q_rope = q[..., layer.v_head_dim :]
+        kv_buf = self.backend.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        from sglang.kernels.ops.attention.draft_verify_mla_gfx950 import (
+            dcp_window_mla_gfx950,
+            supports_dcp_window_mla_gfx950,
+        )
+
+        if supports_dcp_window_mla_gfx950(q_nope, q_rope, kv_buf):
+            out, lse = dcp_window_mla_gfx950(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv=kv_buf,
+                indices=indices,
+                sm_scale=layer.scaling,
+            )
+            return out.flatten(1), lse
         out, lse = triton_sparse_mla_fwd(
-            q_nope=q[..., : layer.v_head_dim],
-            q_rope=q[..., layer.v_head_dim :],
-            kv=self.backend.token_to_kv_pool.get_key_buffer(layer.layer_id),
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv=kv_buf,
             indices=indices.unsqueeze(1),
             sm_scale=layer.scaling,
             d_v=layer.v_head_dim,
             return_lse=True,
             # A raw FP8 cache is upcast; q stays BF16.
             bf16_dot=True,
+            natural_lse=False,
         )
-        # The kernel's LSE is natural log and the merge of Triton partials is base 2
-        # (is_mla_dcp_lse_base_on_e); -inf rows (no owned key) stay -inf.
-        return out.squeeze(0).flatten(1), lse * math.log2(math.e)
+        # natural_lse=False already returns base-2 LSE (-inf for rows with no key).
+        return out.squeeze(0).flatten(1), lse

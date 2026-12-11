@@ -89,6 +89,50 @@ class TestDSAIndexerHip(CustomTestCase):
         self.assertTrue(ref.any(), "no index-K row was stored")
         self.assertTrue(torch.equal(got, ref))
 
+    def test_dcp_logits_grid_keeps_every_rows_bits(self):
+        """The DCP decode grid knobs only change how AITER spreads the rows' key
+        chunks: through the indexer's schedule + logits wrappers, each row's logits
+        over its length are the default grid's bits. A schedule built with other
+        knobs than the logits call, or knobs that split a key's score, fail here."""
+        from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
+            aiter_paged_mqa_logits,
+        )
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+        grid = dsa_indexer_hip.dcp_paged_logits_grid(8, 72)
+        self.assertTrue(grid)
+        self.assertEqual(dsa_indexer_hip.dcp_paged_logits_grid(1, 72), {})
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        rows, pages = 72, 40
+        lens = torch.randint(1, pages * PAGE, (rows,), generator=gen, device="cuda")
+        lens = lens.to(torch.int32)
+        n_pages = rows * pages
+        # e4m3 bytes below 0x78: finite; 4-byte fp32 scales after each page's keys
+        cache = torch.randint(0, 0x78, (n_pages, PAGE * (HEAD_DIM + 4)),
+                              generator=gen, dtype=torch.uint8, device="cuda")  # fmt: skip
+        scales = torch.rand(n_pages, PAGE, generator=gen, device="cuda") * 0.1 + 0.01
+        cache[:, PAGE * HEAD_DIM :] = scales.view(torch.uint8)
+        cache = cache.view(n_pages, PAGE, 1, HEAD_DIM + 4)
+        table = torch.randperm(n_pages, generator=gen, device="cuda")
+        table = table.view(rows, pages).int()
+        q = torch.randn(rows, HEADS, HEAD_DIM, generator=gen, device="cuda")
+        q = q.to(torch.float8_e4m3fn)
+        w = torch.randn(rows, HEADS, generator=gen, device="cuda")
+        out = []
+        for knobs in ({}, grid):
+            sched = dsa_indexer_hip.paged_logits_persistent_schedule(
+                SimpleNamespace(), 0, lens, pages * PAGE, **knobs
+            )
+            out.append(
+                aiter_paged_mqa_logits(q, cache, w, lens, table, pages * PAGE,
+                                       preshuffle=True, kv_block_size=PAGE,
+                                       persistent_schedule=sched, **knobs)  # fmt: skip
+            )
+        for r in range(rows):
+            n = int(lens[r])
+            got, ref = out[1][r, :n].view(torch.int32), out[0][r, :n].view(torch.int32)
+            self.assertTrue(torch.equal(got, ref), f"row {r} of length {n}")
+
 
 def _exact_linear(x, weight):
     # fp64 accumulation: the bf16 result does not depend on the GEMM's N or blocking

@@ -1100,7 +1100,10 @@ class LogitsProcessor(nn.Module):
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
-            if aux_hidden_states is not None:
+            if (
+                aux_hidden_states is not None
+                and not logits_metadata.capture_hidden_mode.is_full()
+            ):
                 aux_pruned_states = (
                     aux_hidden_states[last_index]
                     if isinstance(aux_hidden_states, torch.Tensor)
@@ -1600,7 +1603,9 @@ class LogitsProcessor(nn.Module):
             and bool(self.final_logit_softcapping)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            # A half-precision shard is gathered as is and cast in the softcap
+            # pass: the same FP32 values as the gather, cast and softcap launches.
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(

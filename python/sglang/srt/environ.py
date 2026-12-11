@@ -302,6 +302,10 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     )
 
 
+def _either(a: Callable[[], Any], b: Callable[[], Any]) -> Callable[[], bool]:
+    return lambda: bool(a() or b())
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -336,6 +340,8 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
+    # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
+    SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
@@ -1187,9 +1193,16 @@ class Envs:
     SGLANG_M3_USE_AITER_FUSED_QKNORM = EnvBool(True)
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
-    SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
+    SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(True)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
-    SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
+    SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(True)
+    # Kimi-K3 gfx950 prefill: all-to-all o_proj input onto row shards with full weight (+176 MB/layer)
+    SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_O_PROJ = EnvBool(False)
+    # Kimi-K3 gfx950 prefill: overlap o_proj GEMM and reduce-scatter across N row chunks (0/1 disables)
+    SGLANG_ROCM_K3_O_PROJ_RS_CHUNKS = EnvInt(3)
+    # Kimi-K3 gfx950 prefill: replicate BF16 shared experts per rank for prefill only (+19.6 GiB/rank),
+    # eliminating normed-input all-gather and shared-expert reduce-scatter while keeping TP8 decode slice
+    SGLANG_ENABLE_ROCM_K3_REPLICATED_PREFILL_SHARED_EXPERTS = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of
@@ -1982,18 +1995,27 @@ class Envs:
     # compiled before the freeze and called outside graph replay recompiles once at
     # the freeze and again whenever a new variable enters the memo.
     SGLANG_OPT_FREEZE_ENV_READS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # Runtime optimizations that follow SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     # The fused small-field copy gives each field its own blocks and moves aligned fields in 16 B units.
     SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # Verify input staging, bit-identical: reuse last round's mamba track indices while their
     # inputs are unchanged, and skip the replay-time input_ids / positions copies that the
     # same-stream pre-planned load_batch already made.
     SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
@@ -2019,7 +2041,10 @@ class Envs:
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # With SGLANG_OPT_SCHEDULER_SHM_SYNC, a group across hosts exchanges per host and only
     # the host leaders meet (HierTagExchange); with two hosts, optionally over one TCP link.
@@ -2058,7 +2083,10 @@ class Envs:
     )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
@@ -2066,7 +2094,9 @@ class Envs:
     )
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
-    SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
+    SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
@@ -2077,8 +2107,30 @@ class Envs:
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
+    # ROCm: cast the DFLASH draft KV's bf16 rows to fp8 inside the write kernel.
+    # Out-of-range values saturate where the torch cast ahead of the scatter writes NaN.
+    SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # Write every DFLASH MLA draft layer's context KV in one launch; needs the
+    # cast-on-write above.
+    SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # ROCm: the fused DFLASH grouped-conv kernels also take a group count that is not
+    # a power of two; the normed output is then within one BF16 ulp of aiter's.
+    SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # Run the Domino corrector rollout's block steps, output-head input and token
+    # gather in fused launches. Opt-in: the fused GEMMs sum in another order than
+    # the unfused ops, so draft proposals are not bit-identical.
+    SGLANG_DOMINO_FUSED_ROLLOUT = EnvBool(False)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
@@ -2092,7 +2144,17 @@ class Envs:
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".
     # The default syncs only the startup memory probes: ranks compute every per-step
     # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
-    SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "init"))
+    SGLANG_SPEC_TP_SYNC = EnvStr(
+        lambda: (
+            "all"
+            if envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+            else (
+                "all,-dflash-accept-greedy"
+                if envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
+                else "init"
+            )
+        )
+    )
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
@@ -2857,6 +2919,12 @@ class Envs:
     # kernels/ops/attention/dcp_push_combine.py.
     SGLANG_ENABLE_DCP_PUSH_COMBINE = EnvBool(True)
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
+    # gfx950 DCP decode: the reduce of 128-wide head partials as one push + combine
+    # launch over LL lines, bitwise the pack + RCCL all-to-all + combine it replaces.
+    SGLANG_OPT_ROCM_DCP_LL_PUSH_COMBINE = EnvBool(True)
+    # gfx950 Kimi-K3.1 MLA: merge [fused_qkv_a | g_proj | wk | weights_proj] (Stage-1)
+    # and [q_b_proj_qrep | indexer.wq_b] (Stage-2) as zero-extra-HBM weight views.
+    SGLANG_ROCM_K3_MERGED_MLA_FRONT = EnvBool(True)
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention

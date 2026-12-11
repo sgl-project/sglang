@@ -950,6 +950,26 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.mamba_chunk_size,
                 )
 
+    def _maybe_flush_kda_lazy_fold(
+        self, layer_id: int, forward_batch: ForwardBatch, cache_indices: torch.Tensor
+    ) -> None:
+        """Flush any deferred KDA ReplaySSM lazy-fold steps once per non-wide step."""
+        pool = getattr(self, "state_pool", None)
+        if pool is None or getattr(pool, "replayssm_pending_accept_len", None) is None:
+            return
+        if getattr(forward_batch, "_kda_wide_active", False):
+            return
+        first_layer = getattr(self, "_first_kda_lazy_flush_layer_id", None)
+        if first_layer is None:
+            mamba_layers = getattr(pool, "mamba_layer_ids", None)
+            first_layer = mamba_layers[0] if mamba_layers else layer_id
+            self._first_kda_lazy_flush_layer_id = first_layer
+        if layer_id != first_layer:
+            return
+        pool.flush_kda_lazy_fold(
+            cache_indices, in_graph=torch.cuda.is_current_stream_capturing()
+        )
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -964,6 +984,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
+        self._maybe_flush_kda_lazy_fold(layer.layer_id, forward_batch, cache_indices)
 
         # ReplaySSM is mostly a GDN bandwidth optimization. It remains wired for
         # KDA correctness paths, but packed decode is faster for KDA today.
@@ -1251,6 +1272,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
         if forward_batch.forward_mode.is_target_verify():
+            self._maybe_flush_kda_lazy_fold(
+                layer.layer_id, forward_batch, self.forward_metadata.mamba_cache_indices
+            )
             physical_num_tokens = mixed_qkv.shape[0]
             logical_num_tokens = physical_num_tokens
             if forward_batch.ragged_verify_layout is None:
@@ -1270,6 +1294,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         if self.prefill_graph_metadata is not None:
+            self._maybe_flush_kda_lazy_fold(
+                layer.layer_id, forward_batch, self.prefill_graph_metadata.cache_indices
+            )
             # Breakable prefill CUDA graph bucket: host-free chain on static
             # tables refreshed before each replay.
             from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -1291,6 +1318,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
+        self._maybe_flush_kda_lazy_fold(layer.layer_id, forward_batch, cache_indices)
 
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)

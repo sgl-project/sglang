@@ -246,6 +246,10 @@ class StateView:
     replayssm_spec_write_pos = None
     replayssm_cache_base = None
     replayssm_is_flush = None
+    replayssm_pending_accept_len = None
+    _kda_lazy_fold_armed = False
+    _kda_lazy_fold_dirty = False
+    _kda_lazy_start_layer = 0
     # Verify scratch lives beside the arena, its rows batch positions (stable
     # request rows under PP spec), not request units.
     verify_scratch_by_request_unit = False
@@ -328,6 +332,22 @@ class StateView:
             # Parts a request owns (the GDN and KDA speculative rings) are indexed
             # by the request row's unit, the rest by state slot.
             self.replayssm_request_ring = "replayssm_d" in request_parts
+            if (
+                self.replayssm_spec_fold
+                and self.replayssm_is_kda
+                and not self.replayssm_request_ring
+            ):
+                self.replayssm_pending_accept_len = torch.zeros(
+                    (max_slots,), dtype=torch.int32, device=self.device
+                )
+                self._kda_lazy_start_layer = (
+                    1
+                    if (
+                        len(self.mamba_layer_ids) > 1
+                        and self.mamba_layer_ids[0] == 0
+                    )
+                    else 0
+                )
         if intermediate_conv_window is None:
             self.mamba_cache = self.State(
                 conv=list(conv_views), temporal=temporal_view, **ring_fields
@@ -370,7 +390,12 @@ class StateView:
 
     # -- slot operations, on physical slot ids and whole entries --
 
+    arm_kda_lazy_fold = MambaPool.arm_kda_lazy_fold
+    clear_kda_lazy_fold = MambaPool.clear_kda_lazy_fold
+    flush_kda_lazy_fold = MambaPool.flush_kda_lazy_fold
+
     def clear_slots(self, indices: torch.Tensor) -> None:
+        self.clear_kda_lazy_fold(indices)
         # index_fill_, not `view[indices] = 0`: assigning a Python scalar
         # through an index tensor synchronizes the host.
         self._entry_words.index_fill_(0, indices.to(torch.int64), 0)
@@ -381,6 +406,7 @@ class StateView:
                 )
 
     def copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
+        self.flush_kda_lazy_fold(src_indices)
         # Whole entries through the band's unit copy: one word-wide launch,
         # with no entry-sized gathered temporary.
         if resolve_level() >= InvariantCheckLevel.WARN:
@@ -392,6 +418,7 @@ class StateView:
                 msg=f"{self._sub_pool_name}: a state copy writes one of its sources",
             )
         self._arena.move_units(self._sub_pool_name, dst_indices, src_indices)
+        self.clear_kda_lazy_fold(dst_indices)
 
     def prewarm_copy(self) -> None:
         """Compile and load the copy for the int32 slot ids a copy-on-write
@@ -403,6 +430,7 @@ class StateView:
         self._arena.move_units(self._sub_pool_name, sink, sink)
 
     def get_cpu_copy(self, indices):
+        self.flush_kda_lazy_fold(indices)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -426,6 +454,7 @@ class StateView:
             extra_cpu = []
         if len(extra_cpu) != len(self._checkpoint_extra_buffers):
             raise ValueError("checkpoint copy omits declared state parts")
+        self.clear_kda_lazy_fold(indices)
         current_platform.synchronize()
         for i, conv in enumerate(self.mamba_cache.conv):
             conv[:, indices] = conv_cpu[i].to(conv.device, non_blocking=True)

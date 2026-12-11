@@ -3,6 +3,7 @@ GEMMs that bypass UnquantizedLinearMethod go through AITER's tuned table (or hip
 where it is faster) and AITER's tuned FlyDSL kernel into caller storage; the gfx950 MoE
 layer lives in ``moe``."""
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -16,7 +17,33 @@ from sglang.srt.layers.quantization.unquant_hip import (
     a16w16_into,
     a16w16_tgemm,
     a16w16_tuned,
+    prefer_hipblaslt,
 )
+from sglang.srt.utils.aiter import use_aiter
+
+_use_aiter = use_aiter()
+
+
+@lru_cache(maxsize=4096)
+def _a16w16_tuned_libtype(
+    m: int, n: int, k: int, out_dtype_str: str
+) -> Optional[str]:
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    cfg = get_GEMM_A16W16_tuned_config(
+        m, n, k, False, str(torch.bfloat16), out_dtype_str
+    )
+    if cfg is None:
+        return None
+    lib = str(cfg["libtype"])
+    if lib == "hipblaslt":
+        # Reject legacy AITER rows whose kernelName is NaN/empty (e.g. stale ROCm
+        # solidx=443xxx for (6016,7168) fp32 that abort hipblaslt_ext::getAlgosFromIndex
+        # with HIPBLAS_STATUS_INVALID_VALUE on current ROCm).
+        kn = cfg.get("kernelName")
+        if not isinstance(kn, str) or not kn.strip() or kn.strip().lower() == "nan":
+            return None
+    return lib
 
 
 def k3_bf16_gemm_hip(
@@ -24,9 +51,33 @@ def k3_bf16_gemm_hip(
 ) -> Optional[torch.Tensor]:
     """_k3_bf16_gemm's ROCm routing: the shapes AITER's bf16 table tunes (and
     hipBLASLt does not run faster) through AITER, and an out= GEMM through AITER's
-    tuned FlyDSL kernel; None leaves the GEMM to torch (hipBLASLt)."""
+    tuned table (or FlyDSL for untuned out_dtype/strided decode shapes); None leaves
+    the GEMM to torch (hipBLASLt)."""
     if out is None:
         return a16w16_tgemm(x, weight)
+    if (
+        _use_aiter
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and out.dtype in (torch.bfloat16, torch.float32)
+        and out.is_contiguous()
+        and out.shape == (x.shape[0], weight.shape[0])
+        and x.shape[1] == weight.shape[1]
+        and x.shape[0] > 0
+        and not prefer_hipblaslt(x.shape[0], weight.shape[0], weight.shape[1])
+    ):
+        lib = _a16w16_tuned_libtype(
+            x.shape[0], weight.shape[0], weight.shape[1], str(out.dtype)
+        )
+        if lib == "torch":
+            if out.dtype == torch.float32 or x.shape[0] > 512:
+                return None
+        elif lib in ("hipblaslt", "opus", "asm", "triton"):
+            if x.is_contiguous() and weight.is_contiguous():
+                from aiter.tuned_gemm import tgemm
+
+                return tgemm.mm(x, weight, otype=out.dtype, out=out)
     return out if a16w16_into(x, weight, out) else None
 
 
@@ -55,11 +106,54 @@ def aggregate_stream_hip(
     nvb: int,
     score_proj: ReplicatedLinear,
     score_norm: RMSNorm,
+    aux_keep_indices: Optional[torch.Tensor] = None,
+    aux_keep_cpu: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """aggregate_stream of ``bank``'s stream on every row. Off a stream the row-sharded
     MoE tail left on this rank's rows, it aggregates those bank rows and gathers the
-    mixture, keeping the bank sharded."""
+    mixture, keeping the bank sharded. When ``aux_keep_indices``/``aux_keep_cpu`` are
+    provided (DFlash ring-window trim), aggregates and communicates only those rows."""
     rows = _bank_rows(bank, hidden_states)
+    if (
+        rows is not None
+        and aux_keep_cpu is not None
+        and 0 < aux_keep_cpu.numel() < bank.block_residual.shape[0]
+    ):
+        from sglang.srt.runtime_context import get_parallel
+
+        start, stop = rows.start, rows.stop
+        sel_pos = torch.nonzero(
+            (aux_keep_cpu >= start) & (aux_keep_cpu < stop), as_tuple=False
+        ).squeeze(-1)
+        out = hidden_states.new_zeros(
+            (int(aux_keep_cpu.numel()), hidden_states.shape[1])
+        )
+        if sel_pos.numel() > 0:
+            local_idx = (aux_keep_cpu[sel_pos] - start).to(
+                device=hidden_states.device, non_blocking=True
+            )
+            dst_idx = sel_pos.to(device=hidden_states.device, non_blocking=True)
+            mixed_sub = aggregate_stream(
+                hidden_states.index_select(0, local_idx),
+                bank.block_residual[rows].index_select(0, local_idx),
+                nvb,
+                score_proj,
+                score_norm,
+            )
+            out.index_copy_(0, dst_idx, mixed_sub)
+        return get_parallel().attn_tp_group.all_reduce(out)
+    if (
+        rows is None
+        and aux_keep_indices is not None
+        and 0 < aux_keep_indices.numel() < hidden_states.shape[0]
+    ):
+        return aggregate_stream(
+            hidden_states.index_select(0, aux_keep_indices),
+            bank.block_residual.index_select(0, aux_keep_indices),
+            nvb,
+            score_proj,
+            score_norm,
+        )
     mixed = aggregate_stream(
         hidden_states,
         bank.block_residual if rows is None else bank.block_residual[rows],

@@ -767,6 +767,10 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        # SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS: the fused kernels also take a group
+        # count that is not a power of two (Kimi-K3.1 draft: 448); the normed output is
+        # then this kernel's FP32 RMSNorm instead of aiter's (within one BF16 ulp).
+        self.fused_any_num_groups = envs.SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -774,6 +778,7 @@ class DFlashGroupedConv(nn.Module):
             block_size=self.block_size,
             taps=self.taps,
             num_groups=self.num_groups,
+            any_num_groups=self.fused_any_num_groups,
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
@@ -1075,6 +1080,25 @@ class DFlashDraftModel(nn.Module):
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
+        parallel = get_parallel()
+        self._fc_tp_shard_range: Optional[Tuple[int, int]] = None
+        if (
+            self.fc_tp_columns is None
+            and not self.quantizable
+            and self.shards_context_fc
+            and muse_gfx95_like
+            and parallel.tp_size > 1
+            and not parallel.attn_dp_enabled
+            and parallel.attn_cp_size == 1
+            and hidden_size % parallel.tp_size == 0
+            and type(self).project_target_hidden
+            is DFlashDraftModel.project_target_hidden
+        ):
+            width = hidden_size // parallel.tp_size
+            self._fc_tp_shard_range = (
+                parallel.tp_rank * width,
+                (parallel.tp_rank + 1) * width,
+            )
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -1109,6 +1133,11 @@ class DFlashDraftModel(nn.Module):
                     and lease.group is get_parallel().tp_group.cpu_group
                 ):
                     self._fc_ag_comm = lease
+        elif self._fc_tp_shard_range is not None:
+            start, end = self._fc_tp_shard_range
+            self.fc = nn.Linear(
+                self.num_context_features * hidden_size, end - start, bias=False
+            )
         else:
             self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
@@ -1220,7 +1249,7 @@ class DFlashDraftModel(nn.Module):
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))
-        elif (
+        elif self._fc_tp_shard_range is not None or (
             self.shards_context_fc
             and muse_gfx95_like
             and get_parallel().tp_size > 1
@@ -1276,8 +1305,17 @@ class DFlashDraftModel(nn.Module):
         draft's largest read (Muse Spark: [8192, 5 x 8192] BF16, 671 MB per step per rank)."""
         weight = self.fc.weight
         parallel = get_parallel()
-        rows = weight.shape[0] // parallel.tp_size
-        shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
+        if self._fc_tp_shard_range is not None:
+            assert parallel.tp_size * self.fc.out_features == int(
+                self.config.hidden_size
+            ), (
+                f"sharded fc out_features {self.fc.out_features} * tp {parallel.tp_size} "
+                f"!= hidden_size {self.config.hidden_size}"
+            )
+            shard = weight
+        else:
+            rows = weight.shape[0] // parallel.tp_size
+            shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
         if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
         else:
@@ -1423,7 +1461,10 @@ class DFlashDraftModel(nn.Module):
                             getattr(param, "pack_factor", None) is None
                             and tuple(loaded_weight.shape) == tuple(param.shape)
                         )
-                    elif self.fc_tp_columns is not None:
+                    elif (
+                        self.fc_tp_columns is not None
+                        or self._fc_tp_shard_range is not None
+                    ):
                         expected_shape = (
                             int(self.config.hidden_size),
                             int(self.num_context_features * self.config.hidden_size),
@@ -1431,7 +1472,11 @@ class DFlashDraftModel(nn.Module):
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
                         if shape_matches:
-                            start, end = self.fc_tp_columns
+                            start, end = (
+                                self.fc_tp_columns
+                                if self.fc_tp_columns is not None
+                                else self._fc_tp_shard_range
+                            )
                             loaded_weight = loaded_weight[start:end]
                     else:
                         expected_shape = tuple(param.shape)

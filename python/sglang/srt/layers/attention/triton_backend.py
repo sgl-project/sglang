@@ -861,6 +861,15 @@ class TritonAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
+        if self.mla_dcp_window_verify is not None:
+            # MlaDcpWindowVerify builds its own window indices from req_to_token
+            # and never reads qo_indptr, kv_indptr, custom_mask, or mask_indptr.
+            return (
+                self.qo_indptr[: bs + 1],
+                None,
+                None,
+                self.mask_indptr[: bs + 1],
+            )
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         windows = self.window_lengths
         if (
@@ -913,26 +922,29 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
-        kv_indptr = self._fill_kv_indptr_and_indices(
-            plan,
-            bs,
-            seq_lens,
-            req_pool_indices,
-            None if self.verify_reads_window_kv_only else self.cuda_graph_kv_indices,
-        )
+        if self.verify_reads_window_kv_only:
+            kv_indptr = self.kv_indptr[: bs + 1]
+        else:
+            kv_indptr = self._fill_kv_indptr_and_indices(
+                plan,
+                bs,
+                seq_lens,
+                req_pool_indices,
+                self.cuda_graph_kv_indices,
+            )
         self._window_rails(
             plan, bs, seq_lens[:bs], req_pool_indices, with_offsets=True, graph=True
         )
         custom_mask = (
             self._verify_mask.buffer if self._verify_mask is not None else None
         )
+        mask_indptr = self.mask_indptr[: bs + 1]
         if spec_info is not None and spec_info.custom_mask is not None:
             custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
+            seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
+            mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         else:
             custom_mask = None
-        seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
-        mask_indptr = self.mask_indptr[: bs + 1]
-        mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         return qo_indptr, kv_indptr, custom_mask, mask_indptr
 
     def _update_dllm_buffers(
@@ -1971,6 +1983,37 @@ class TritonAttnBackend(AttentionBackend):
         ):
             return self._forward_dense_fp8_chunked_mha(q, k, v, layer, forward_batch)
 
+        if (
+            self.dcp_size > 1
+            and self.mla_dcp_window_verify is not None
+            and k is None
+            and v is None
+            and layer.sliding_window_size is not None
+            and layer.sliding_window_size > -1
+        ):
+            if score_mod is not None:
+                raise NotImplementedError(
+                    "DCP Triton extend does not support score_mod"
+                )
+            if sinks is not None:
+                raise NotImplementedError("DCP Triton extend does not support sinks")
+            if self.forward_metadata.custom_mask is not None:
+                raise NotImplementedError(
+                    "DCP Triton extend does not support custom masks"
+                )
+            causal = not (
+                layer.is_cross_attention
+                or layer.attn_type == AttentionType.ENCODER_ONLY
+                or (
+                    layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL
+                    and (
+                        self.allow_bidirectional_attention_in_extend
+                        or forward_batch.forward_mode.is_dllm_extend()
+                    )
+                )
+            )
+            return self.mla_dcp_window_verify.forward(q, layer, forward_batch, causal)
+
         # TODO: reuse the buffer across layers
         attn_out = getattr(forward_batch, "_attn_output", None)
         if attn_out is not None:
@@ -1985,7 +2028,29 @@ class TritonAttnBackend(AttentionBackend):
             else None
         )
 
-        if k is None and v is None:
+        split_rope = layer.__dict__.pop("_draft_verify_split_rope", None)
+        if split_rope is not None:
+            q_rope_in, k_nope_in, k_rope_in = split_rope
+            k = k_nope_in
+            v = k_nope_in
+            if save_kv_cache:
+                loc_info = KVWriteLoc.for_batch(
+                    forward_batch,
+                    window_locs=self._window_write_locs(),
+                )
+                if layer.k_scale is not None and layer.k_scale_float != 1.0:
+                    kn_store = k_nope_in / layer.k_scale
+                    kr_store = k_rope_in / layer.k_scale
+                else:
+                    kn_store = k_nope_in
+                    kr_store = k_rope_in
+                self.kv_layers.layer(layer.layer_id).store_mla(
+                    layer,
+                    loc_info,
+                    kn_store,
+                    kr_store,
+                )
+        elif k is None and v is None:
             cache_loc = forward_batch.out_cache_loc
             sub_pool = self.kv_layers.route(layer.layer_id).sub_pool
             window_locs = self._window_write_locs()
@@ -2229,21 +2294,36 @@ class TritonAttnBackend(AttentionBackend):
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
             verify_options = {"bf16_dot": self.draft_bf16_dot}
+            if split_rope is not None:
+                q_rope_in, k_nope_in, k_rope_in = split_rope
+                verify_options["q_rope"] = q_rope_in
+                verify_options["k_rope"] = k_rope_in
+                q_for_verify = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+                k_for_verify = k_nope_in
+            else:
+                q_for_verify = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                k_for_verify = k.contiguous()
         elif self.use_verify_shared_kv:
             verify_fwd = self.verify_shared_kv_fwd
+            q_for_verify = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            k_for_verify = k
         elif self.use_verify_splitkv:
             verify_fwd = self.verify_splitkv_fwd
+            q_for_verify = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            k_for_verify = k.contiguous()
         else:
             verify_fwd = None
+            q_for_verify = q
+            k_for_verify = k
         if (
             verify_fwd is not None
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(
-                q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                q_for_verify,
                 # the grouped-head kernel reads the draft rows through their strides
-                k if self.use_verify_shared_kv else k.contiguous(),
-                v if self.use_verify_shared_kv else v.contiguous(),
+                k_for_verify,
+                v if (self.use_verify_shared_kv or split_rope is not None) else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                 self.kv_layers.read(layer.layer_id).key(),
                 self.kv_layers.read(layer.layer_id).value(),
@@ -2267,6 +2347,10 @@ class TritonAttnBackend(AttentionBackend):
             )
         ):
             return o
+        if split_rope is not None:
+            q_rope_in, k_nope_in, k_rope_in = split_rope
+            q = torch.cat([q.view(-1, layer.tp_q_head_num, layer.v_head_dim), q_rope_in], dim=-1)
+            k = torch.cat([k_nope_in, k_rope_in], dim=-1)
 
         if _is_hip and _hip.takes_rel_extend(self, rel_bias, sinks, layer):
             o = _hip.forward_rel_extend(
@@ -3292,10 +3376,7 @@ def update_sliding_window_buffer(
     """
     if kind is None:
         kind = runner_ids.window_storage
-    window_kv_lens = torch.minimum(
-        seq_lens,
-        torch.tensor(sliding_window_size),
-    )
+    window_kv_lens = seq_lens.clamp(max=sliding_window_size)
     window_kv_indptr[1 : bs + 1] = torch.cumsum(window_kv_lens, dim=0)
     window_kv_indptr = window_kv_indptr[: bs + 1]
     if window_kv_indices is None:

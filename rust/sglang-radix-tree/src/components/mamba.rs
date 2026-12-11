@@ -1014,6 +1014,68 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
     }
 
+    /// Reclaim host Mamba slots that coexist with device-resident Mamba states
+    /// under write-back before evicting host-only leaves (which destroys their
+    /// Host KV subtrees too). Walk device-resident Mamba nodes MRU -> LRU so
+    /// hot GPU states (least likely to demote soon) free host slots first.
+    fn reclaim_coexisting_host_values(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        num_tokens: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        let mut candidates: Vec<NodeIdx_> = Vec::new();
+        let mut cur = tree_core.device_lru_list(MAMBA).get_lru_where(|_| true);
+        while let Some(node_id) = cur {
+            let node = tree_core.arena.node(node_id);
+            if node.has_device_value(MAMBA)
+                && node.has_host_value(MAMBA)
+                && !node.write_back_queued
+            {
+                candidates.push(node_id);
+            }
+            cur = tree_core
+                .device_lru_list(MAMBA)
+                .get_prev_where(node_id, |_| true);
+        }
+        // Reverse LRU -> MRU so hottest GPU-resident states are reclaimed first.
+        candidates.reverse();
+        for spare_imminent_demotes in [true, false] {
+            if tracker[&MAMBA] >= num_tokens {
+                break;
+            }
+            for &node_id in &candidates {
+                if tracker[&MAMBA] >= num_tokens {
+                    break;
+                }
+                let node = tree_core.arena.node(node_id);
+                if !node.has_device_value(MAMBA)
+                    || !node.has_host_value(MAMBA)
+                    || node.write_back_queued
+                {
+                    continue;
+                }
+                if spare_imminent_demotes && tree_core.is_device_walk_candidate_(node_id) {
+                    continue;
+                }
+                if !tree_core.can_reclaim_coexisting_host_value_(node_id, MAMBA) {
+                    continue;
+                }
+                tree_core.release_coexisting_host_value_(
+                    node_id,
+                    MAMBA,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                );
+            }
+        }
+    }
+
     /// Evict mamba host resources: internal nodes tombstone privately, host
     /// leaves evict atomically.
     fn drive_host_eviction(

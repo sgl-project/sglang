@@ -45,7 +45,7 @@ def kda_prefill_gfx950(
 ) -> torch.Tensor:
     """Returns the output; ssm_states[cache_indices] is updated in place."""
     device = q.device
-    output = torch.empty_like(q)
+    output = torch.empty(q.shape, dtype=q.dtype, device=device)
     kernel = _prefill_kernel
     if kernel is None:
         _load()

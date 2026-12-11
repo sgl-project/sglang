@@ -299,6 +299,20 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
+# The conv-window scatter reads its int32 / int64 index tensors as they are and its
+# scratch rows implicitly: no int32 copies and no arange ahead of the launch.
+# backend-specific: the same rows land either way; only verified on ROCm so far.
+_RAW_INDICES = torch.version.hip is not None
+
+
+def _is_raw_index(indices: torch.Tensor | None) -> bool:
+    return indices is None or (
+        indices.ndim == 1
+        and indices.is_contiguous()
+        and indices.dtype in (torch.int32, torch.int64)
+    )
+
+
 def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Tensor:
     if src is None:
         src = torch.arange(steps.shape[0], dtype=torch.int32, device=steps.device)
@@ -431,6 +445,7 @@ def _fused_conv_window_scatter_with_mask_kernel(
     src_step_size,
     dst_req_size,
     BLOCK_SIZE: tl.constexpr,
+    SRC_IS_ROW: tl.constexpr = False,
 ):
     """Scatter accepted conv windows from the deduplicated sliding-window source.
 
@@ -451,7 +466,11 @@ def _fused_conv_window_scatter_with_mask_kernel(
         return
 
     dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
-    src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
+    # SRC_IS_ROW: request i reads scratch row i, and src_indices_raw_ptr is unused.
+    if SRC_IS_ROW:
+        src_idx = pid_req.to(tl.int64)
+    else:
+        src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
     if not (
         (dst_idx >= 0)
@@ -538,9 +557,23 @@ def fused_conv_window_scatter_with_mask(
     # (unlike the dense scatter).
     _require_entry_contiguous(dst, 2, "fused_conv_window_scatter_with_mask")
 
-    dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
-    step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
-    src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+    src_is_row = False
+    if _RAW_INDICES and all(
+        _is_raw_index(t) for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
+    ):
+        # the kernel widens whatever integer type it loads
+        src_is_row = src_indices_raw is None
+        if src_is_row:
+            src_indices_raw = step_indices_raw
+        elif src_indices_raw.shape != step_indices_raw.shape:
+            raise ValueError(
+                f"source indices length mismatch: {src_indices_raw.shape=} vs "
+                f"{step_indices_raw.shape=}"
+            )
+    else:
+        dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
+        step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
+        src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
     BLOCK_SIZE = 1024
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
@@ -564,6 +597,7 @@ def fused_conv_window_scatter_with_mask(
         src_step_size,
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        SRC_IS_ROW=src_is_row,
     )
 
 

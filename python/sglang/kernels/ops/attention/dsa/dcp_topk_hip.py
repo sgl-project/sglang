@@ -50,6 +50,34 @@ def _local_chunked_module(per: int) -> Module:
 
 
 @cache_once
+def _local_chunked_fused_module(per: int) -> Module:
+    args = make_cpp_args(per)
+    return load_jit(
+        "dcp_local_candidates_chunked_fused_hip",
+        *args,
+        cuda_files=["dsa/dcp_topk_hip.cuh"],
+        cuda_wrappers=[("run", f"DcpLocalCandidatesChunkedFusedHip<{args}>::run")],
+    )
+
+
+# Per-row arrival counters of the one-launch chunked step, by device: zeroed once,
+# and every launch leaves them zeroed (the row's last chunk block resets its own).
+_ARRIVALS: dict = {}
+_ARRIVAL_ROWS = 4096
+
+
+def _arrivals(device: torch.device, rows: int) -> torch.Tensor | None:
+    buf = _ARRIVALS.get(device)
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            # a zeroing captured into the graph would be a launch a replay
+            return None
+        buf = torch.zeros(_ARRIVAL_ROWS, dtype=torch.int32, device=device)
+        _ARRIVALS[device] = buf
+    return buf if rows <= buf.shape[0] else None
+
+
+@cache_once
 def _global_module(world: int) -> Module:
     args = make_cpp_args(world)
     return load_jit(
@@ -90,6 +118,10 @@ def dcp_local_candidates_hip(
             (rows, max_chunks, TOPK), dtype=torch.float32, device=logits.device
         )
         chunk_positions = torch.empty_like(chunk_scores, dtype=torch.int32)
+        # Keep the 2-launch chunked path: on MI355X (gfx950), the fused arrival
+        # barrier's buffer_wbl2/buffer_inv stalls L2/MALL when rows reach >= 3
+        # chunks (>= 260k ctx at DCP8: 178-267 us vs 31-46 us for 2-launch,
+        # +3.5..5.3 ms/step across 24 DSA layers).
         _local_chunked_module(_LOCAL_PER_THREAD).run(
             logits,
             local_lens.to(torch.int32),

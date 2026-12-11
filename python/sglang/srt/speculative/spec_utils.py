@@ -905,6 +905,10 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 )
 
 
+def _verify_track_indices() -> Optional[VerifyTrackIndices]:
+    return _VERIFY_TRACK_INDICES
+
+
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
 
@@ -937,8 +941,9 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
             for req in batch.reqs
         ]
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
-        _VERIFY_TRACK_INDICES.set_from_reqs(batch)
+    verify_track_indices = _verify_track_indices()
+    if track_positions is None and verify_track_indices is not None:
+        verify_track_indices.set_from_reqs(batch)
     else:
         set_mamba_track_indices_from_reqs(batch, track_positions)
     batch.mamba_track_mask = None
@@ -1248,6 +1253,13 @@ def commit_mamba_states_after_verify(
                 "request-scoped ring without rows"
             )
             ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
+        lazy_armed = (
+            ring_indices is None
+            and getattr(mamba_pool, "_kda_lazy_fold_armed", False)
+            and getattr(mamba_pool, "replayssm_pending_accept_len", None) is not None
+        )
+        if lazy_armed:
+            mamba_pool._kda_lazy_fold_dirty = True
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
@@ -1258,6 +1270,10 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            pending_accept_len=(
+                mamba_pool.replayssm_pending_accept_len if lazy_armed else None
+            ),
+            lazy_start_layer=(mamba_pool._kda_lazy_start_layer if lazy_armed else 0),
         )
         return
 

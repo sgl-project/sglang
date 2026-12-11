@@ -624,6 +624,78 @@ def dcp_push_combine_reduce(
     return pc.dcp_push_combine(n, v, lse, is_lse_base_on_e=is_lse_base_on_e)
 
 
+_LL_PUSH_COMBINE_COMM = None
+
+
+def init_dcp_ll_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
+    """Build the scratch of the one-launch DCP reduce on gfx950 (see
+    dcp_ll_push_combine_reduce): a collective over the CP group. Call once per
+    process during model construction, before CUDA-graph capture."""
+    global _LL_PUSH_COMBINE_COMM
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_device, get_exec
+
+    if _LL_PUSH_COMBINE_COMM is not None or cp_group.world_size == 1:
+        return
+    if (
+        not get_platform().is_gfx95
+        or not envs.SGLANG_OPT_ROCM_DCP_LL_PUSH_COMBINE.get()
+        or get_exec().comm.disable_custom_all_reduce
+        or num_heads % cp_group.world_size
+    ):
+        return
+    from sglang.kernels.ops.attention import dcp_ll_push_combine_hip as ll
+
+    if cp_group.world_size not in ll.WORLD_SIZES:
+        return
+    _LL_PUSH_COMBINE_COMM = ll.create_dcp_ll_comm(
+        cp_group.cpu_group,
+        torch.device("cuda", torch.cuda.current_device()),
+        envs.SGLANG_DCP_PUSH_COMBINE_MAX_ROWS.get()
+        * (num_heads // cp_group.world_size),
+        # below the server's watchdog, as the AMD monokernel's waits
+        deadline_s=min(60.0, 0.5 * get_device().watchdog_timeout),
+    )
+    if _LL_PUSH_COMBINE_COMM is None:
+        logger.warning(
+            "DCP LL push-combine: no aiter custom all-reduce on the CP group, "
+            "keeping the a2a reduce"
+        )
+
+
+def dcp_ll_push_combine_covers(
+    v: torch.Tensor,
+    lse: torch.Tensor,
+    gate: Optional[torch.Tensor] = None,
+) -> bool:
+    """Whether dcp_ll_push_combine_reduce takes partials ``v`` with LSE ``lse``:
+    the scratch is set up (init_dcp_ll_push_combine) and ``v`` is [B, H, 128]
+    bf16 with a dense last dim, ``lse`` fp32 [B, H], B x H / N rows within the
+    scratch. The same on every rank, as it reads shapes alone."""
+    from sglang.kernels.ops.attention import dcp_ll_push_combine_hip as ll
+
+    return ll.covers(_LL_PUSH_COMBINE_COMM, v, lse, gate=gate)
+
+
+def dcp_ll_push_combine_reduce(
+    v: torch.Tensor,
+    lse: torch.Tensor,
+    is_lse_base_on_e: bool = True,
+    gate: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """The DCP reduce of 128-wide head partials ``v`` [B, H, 128] as one push +
+    combine launch on gfx950; returns this rank's heads [B, H / N, 128], bitwise
+    what dcp_a2a_lse_reduce's a2a path returns (plus fused K3 MLA output gate if
+    ``gate`` is given), or None when not covered."""
+    from sglang.kernels.ops.attention import dcp_ll_push_combine_hip as ll
+
+    if not dcp_ll_push_combine_covers(v, lse, gate=gate):
+        return None
+    return ll.dcp_ll_push_combine(
+        _LL_PUSH_COMBINE_COMM, v, lse, is_lse_base_on_e=is_lse_base_on_e, gate=gate
+    )
+
+
 def dcp_a2a_lse_reduce(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
@@ -631,6 +703,7 @@ def dcp_a2a_lse_reduce(
     is_lse_base_on_e: bool = True,
     cuda_graph_buffers: Optional[dict] = None,
     comm_backend: str = "a2a",
+    gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """A2A DCP reduce: all-to-all exchange of head partials, then local Triton
     combine. Output + fp32 LSE are packed into ONE all_to_all (LSE reinterpreted
@@ -641,9 +714,20 @@ def dcp_a2a_lse_reduce(
         return cp_attn_out
 
     if comm_backend == "fi_a2a":
+        assert gate is None, "gate fusion requires dcp_ll_push_combine"
         return _dcp_fi_a2a_lse_reduce(
             cp_attn_out, cp_attn_lse, cp_group, is_lse_base_on_e
         )
+
+    if _LL_PUSH_COMBINE_COMM is not None:
+        reduced = dcp_ll_push_combine_reduce(
+            cp_attn_out, cp_attn_lse, is_lse_base_on_e, gate=gate
+        )
+        if reduced is not None:
+            return reduced
+    assert gate is None, "gate passed to dcp_a2a_lse_reduce when LL combine did not cover"
+    if not cp_attn_lse.is_contiguous():
+        cp_attn_lse = cp_attn_lse.contiguous()
 
     N = cp_group.world_size
     B, H, D = cp_attn_out.shape

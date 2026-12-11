@@ -3043,11 +3043,6 @@ class DeepseekSparseAttnBackend(
         if dcp_gathered:
             # The caller all-gathered the prefix and appended this extend's KV.
             kv_cache = forward_batch.attn_dcp_metadata.dcp_kv_buffer
-        if (
-            self.dsa_shards_index_k
-            and not forward_batch.forward_mode.is_target_verify()
-        ):
-            kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
 
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -3067,6 +3062,52 @@ class DeepseekSparseAttnBackend(
         topk_transform_method = self.get_topk_transform_method(
             forward_batch.forward_mode
         )
+        dcp_remap = None
+        prefetched_dcp_kv = layer.__dict__.pop("_dcp_prefetched_kv", None)
+        if (
+            self.dsa_shards_index_k
+            and not forward_batch.forward_mode.is_target_verify()
+        ):
+            if prefetched_dcp_kv is not None:
+                kv_cache, dcp_remap, ev_kv_done = prefetched_dcp_kv
+                if ev_kv_done is not None:
+                    torch.cuda.current_stream(kv_cache.device).wait_event(ev_kv_done)
+            else:
+                use_raw_dcp_gather = False
+                if (
+                    _IS_GFX95
+                    and dsa_impl == "triton"
+                    and not dcp_gathered
+                    and self.use_fused_topk
+                    and self.hisparse_coordinator is None
+                    and topk_transform_method == TopkTransformMethod.RAGGED
+                    and self.kv_cache_dim == 656
+                    and kv_cache.element_size() == 1
+                    and self.attn_dcp_size > 1
+                    and (self.attn_dcp_size & (self.attn_dcp_size - 1)) == 0
+                    and forward_batch.seq_lens_cpu is not None
+                    and metadata.dsa_extend_seq_lens_list is not None
+                    and len(forward_batch.seq_lens_cpu)
+                    == len(metadata.dsa_extend_seq_lens_list)
+                    and sum(metadata.dsa_extend_seq_lens_list) <= q_nope.shape[0]
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+                        supports_sparse_mla_prefill_gfx950,
+                    )
+
+                    use_raw_dcp_gather = supports_sparse_mla_prefill_gfx950(
+                        q_nope,
+                        q_rope,
+                        kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim),
+                        layer.v_head_dim,
+                    )
+                if use_raw_dcp_gather:
+                    kv_cache, dcp_remap = dsa_backend_hip.dcp_gather_kv_cache_raw(
+                        self, kv_cache, forward_batch, metadata, q_nope.shape[0]
+                    )
+                else:
+                    kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
         # q8 is only wired on the RAGGED route; PAGED would run the bf16 kernel.
         if (
             dsa_impl == "flashmla_sparse_q8"
@@ -3197,6 +3238,7 @@ class DeepseekSparseAttnBackend(
                     if self.dsa_index_kpool <= 1
                     else None
                 ),
+                dcp_remap=dcp_remap,
             ).squeeze(0)
         elif dsa_impl in (
             "flashmla_sparse",

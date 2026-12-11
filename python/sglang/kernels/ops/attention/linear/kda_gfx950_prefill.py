@@ -19,6 +19,11 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend
 
+# Per-device caches avoiding redundant float32 param and int32 index casts across
+# the 69 KDA layers of an eager prefill batch.
+_PARAM_F32_CACHE: dict = {}
+_IDX_I32_CACHE: dict = {}
+
 
 @lru_cache(maxsize=1)
 def available() -> bool:
@@ -86,17 +91,67 @@ def extend(
     # A breakable prefill graph pads the batch to its bound with empty PAD_SLOT_ID
     # sequences (its chunk tables are not needed); pick the launch path for one.
     padded = kwargs.get("chunk_indices") is not None
+    # Cache static float32 params (A_log, dt_bias) and per-batch int32 index
+    # tensors across the 69 KDA layers to avoid 276 redundant cast/copy launches
+    # per eager prefill batch.
+    capturing = torch.cuda.is_current_stream_capturing()
+
+    def _as_f32_1d(t: torch.Tensor) -> torch.Tensor:
+        if t.dtype == torch.float32 and t.is_contiguous():
+            return t.reshape(-1)
+        if capturing:
+            return t.reshape(-1).float().contiguous()
+        key = (t.data_ptr(), t.numel(), t._version, t.device)
+        cached = _PARAM_F32_CACHE.get(key)
+        if cached is None:
+            if len(_PARAM_F32_CACHE) > 512:
+                _PARAM_F32_CACHE.clear()
+            cached = t.reshape(-1).float().contiguous()
+            _PARAM_F32_CACHE[key] = cached
+        return cached
+
+    def _as_i32_contig(slot: str, t: torch.Tensor) -> torch.Tensor:
+        if t.dtype == torch.int32 and t.is_contiguous():
+            return t
+        if capturing:
+            return t.to(torch.int32).contiguous()
+        key = (slot, t.device)
+        sig = (t.data_ptr(), t.shape, t._version)
+        prev = _IDX_I32_CACHE.get(key)
+        if prev is not None and prev[0] == sig:
+            return prev[1]
+        out = t.to(torch.int32).contiguous()
+        _IDX_I32_CACHE[key] = (sig, out)
+        return out
+
+    def _as_strided_4d(t: torch.Tensor) -> torch.Tensor:
+        if (
+            t.stride(3) == 1
+            and (t.shape[2] == 1 or t.stride(2) == 128)
+            and (t.shape[1] <= 1 or (t.stride(1) >= 0 and (t.stride(1) & 7) == 0))
+            and (t.data_ptr() & 15) == 0
+        ):
+            return t
+        return t.contiguous()
+
+    def _as_strided_beta(t: torch.Tensor) -> torch.Tensor:
+        if (t.shape[2] == 1 or t.stride(2) == 1) and (
+            t.shape[1] <= 1 or t.stride(1) >= 0
+        ):
+            return t
+        return t.contiguous()
+
     output = get_kernel("attention.kda_prefill_gfx950", KernelBackend.KDA)(
-        q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
-        g.contiguous(),
-        beta.contiguous(),
-        A_log.reshape(-1).float().contiguous(),
-        dt_bias.reshape(-1).float().contiguous(),
+        _as_strided_4d(q),
+        _as_strided_4d(k),
+        _as_strided_4d(v),
+        _as_strided_4d(g),
+        _as_strided_beta(beta),
+        _as_f32_1d(A_log),
+        _as_f32_1d(dt_bias),
         ssm_states,
-        cache_indices.to(torch.int32).contiguous(),
-        query_start_loc.to(torch.int32).contiguous(),
+        _as_i32_contig("cache_indices", cache_indices),
+        _as_i32_contig("query_start_loc", query_start_loc),
         max(seq_lens) if seq_lens else q.shape[1],
         q.shape[-1] ** -0.5,
         track_state=track_state,

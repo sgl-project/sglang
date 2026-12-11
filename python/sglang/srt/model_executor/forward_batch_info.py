@@ -758,6 +758,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # Decode-graph-owned destination for AuxHiddenStatePacker; None when eager.
     aux_hidden_states_buffer: Optional[torch.Tensor] = None
+    # Optional prefill row indices kept for DFlash aux capture (ring-window trim).
+    aux_keep_indices: Optional[torch.Tensor] = None
+    aux_keep_cpu: Optional[torch.Tensor] = None
 
     # Prefill body-CUDA-graph context limit. Attention backends that allocate
     # context-shaped metadata use this fixed maximum instead of deriving a
@@ -1199,6 +1202,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if _is_npu and get_parallel().dcp_enabled and not model_runner.is_draft_worker:
             ret.origin_out_cache_loc = ret.out_cache_loc
         ret._maybe_init_non_generation_fields(batch)
+        ret.aux_keep_indices = getattr(batch, "aux_keep_indices", None)
+        ret.aux_keep_cpu = getattr(batch, "aux_keep_cpu", None)
 
         device = model_runner.device
 

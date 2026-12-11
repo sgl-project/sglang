@@ -3689,6 +3689,16 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     _accumulate_step(
         core.drive_host_eviction(component, amount), tracker, {}, host_frees
     )
+    if backend == "rust" and component == ComponentType.MAMBA:
+        # Rust MambaComponent reclaims child's coexisting GPU+Host duplicate
+        # first under write_back before evicting host-only parent.
+        assert tracker.get(component, 0) == amount
+        assert len(host_frees.get(component, [])) == 1
+        assert [v.tolist() for v in host_frees[component]] != [expected_free]
+        tracker, host_frees = {}, {}
+        _accumulate_step(
+            core.drive_host_eviction(component, amount), tracker, {}, host_frees
+        )
     assert tracker.get(component, 0) == (amount if pin_ancestor else 0)
     assert [value.tolist() for value in host_frees.get(component, [])] == (
         [expected_free] if pin_ancestor else []

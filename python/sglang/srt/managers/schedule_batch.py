@@ -200,11 +200,17 @@ def set_mamba_track_indices_from_reqs(
     # A request with no ping-pong buffer (none given yet in spec v2 verify, or
     # freed under overlap, when it may already belong to another request) has
     # no slot.
+    pos_list = [
+        -1 if req.kv.mamba_next_track_idx is None else position
+        for req, position in zip(batch.reqs, track_positions)
+    ]
+    if all(p < 0 for p in pos_list):
+        batch.mamba_track_indices = torch.zeros(
+            (len(pos_list),), dtype=mapping.dtype, device=mapping.device
+        )
+        return
     positions = async_h2d(
-        [
-            -1 if req.kv.mamba_next_track_idx is None else position
-            for req, position in zip(batch.reqs, track_positions)
-        ],
+        pos_list,
         dtype=torch.int64,
         device=mapping.device,
     )

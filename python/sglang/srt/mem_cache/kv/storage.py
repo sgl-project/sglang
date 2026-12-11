@@ -711,6 +711,9 @@ class KVStorage:
     ) -> None:
         """Quantize the state in slots ``active`` into ``checkpoint``."""
         state = self._allocator.state
+        flush_lazy = getattr(state.pool, "flush_kda_lazy_fold", None)
+        if flush_lazy is not None:
+            flush_lazy(active.view(-1))
         state.ckpt_pool.store_from_active(state.pool, active.view(-1), checkpoint)
 
     def free_checkpoints(self, sub_pool: str, checkpoints: torch.Tensor) -> None:
@@ -720,19 +723,28 @@ class KVStorage:
         """At a request's finish: the tokens its slot's state lags behind the
         request (its replay ring's unflushed depth, 0 without one); the lag
         restarts at zero."""
-        write_pos = self._allocator.state.pool.replayssm_write_pos
+        pool = self._allocator.state.pool
+        slot = self._allocator.state_ids(sub_pool).ids(slot)
+        flush_lazy = getattr(pool, "flush_kda_lazy_fold", None)
+        if flush_lazy is not None:
+            flush_lazy(slot)
+        write_pos = pool.replayssm_write_pos
         if write_pos is None:
             return 0
-        slot = self._allocator.state_ids(sub_pool).ids(slot)
         lag = int(write_pos[slot].item())
         write_pos[slot] = 0
         return lag
 
     def restart_replay(self, sub_pool: str, slots: torch.Tensor) -> None:
         """A loaded state is current: its replay lag restarts at zero."""
-        write_pos = self._allocator.state.pool.replayssm_write_pos
+        pool = self._allocator.state.pool
+        ids = self._allocator.state_ids(sub_pool).ids(slots)
+        clear_lazy = getattr(pool, "clear_kda_lazy_fold", None)
+        if clear_lazy is not None:
+            clear_lazy(ids)
+        write_pos = pool.replayssm_write_pos
         if write_pos is not None:
-            write_pos[self._allocator.state_ids(sub_pool).ids(slots)] = 0
+            write_pos[ids] = 0
 
     @property
     def plan(self) -> KVStoragePlan:

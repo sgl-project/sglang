@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
@@ -120,6 +121,39 @@ def _context_attention(
     return torch.einsum("bshw,bwhd->bshd", probs, value).flatten(2).to(query.dtype)
 
 
+def _fused_rollout(
+    hidden_query: torch.Tensor, token_inputs: torch.Tensor, head_dim: int
+) -> bool:
+    """Whether a slot's blocks run as domino_rollout_fused's launches."""
+    if not envs.SGLANG_DOMINO_FUSED_ROLLOUT.get():
+        return False
+    from sglang.kernels.ops.speculative.domino_rollout_fused import (
+        MAX_ROWS,
+        MAX_WIDTH,
+        MIN_WIDTH,
+    )
+
+    bs, _, width = hidden_query.shape
+    return (
+        _fused_attention(hidden_query, head_dim)
+        and hidden_query.dtype == token_inputs.dtype == torch.bfloat16
+        and token_inputs.is_contiguous()
+        and 0 < 2 * bs <= MAX_ROWS
+        and MIN_WIDTH <= width <= MAX_WIDTH
+        and width & (width - 1) == 0
+    )
+
+
+def _fused_head(embed_proj: nn.Sequential, state_t: torch.Tensor) -> bool:
+    """Whether corrector_head_correction serves a fused rollout's output head."""
+    emb = state_t.shape[1]
+    return (
+        isinstance(embed_proj[1], nn.SiLU)
+        and state_t.dtype == torch.float32
+        and (emb % 64 == 0 or emb & (emb - 1) == 0)
+    )
+
+
 class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
     """How each request of a block draws its proposals."""
 
@@ -127,7 +161,7 @@ class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
     temperatures: torch.Tensor
     # [batch]; these rows take the argmax.
     greedy_mask: torch.Tensor
-    # [batch, K] FP32 scratch, redrawn for every slot.
+    # [batch, K] or [slots, batch, K] FP32 scratch, redrawn once per block (3D) or per slot (2D).
     noise: torch.Tensor
 
 
@@ -136,7 +170,11 @@ _FUSED_DRAW_MAX_POOL = 8192
 
 
 def _draw(
-    scores: torch.Tensor, candidate_ids: torch.Tensor, sampling: CorrectorSampling
+    scores: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    sampling: CorrectorSampling,
+    *,
+    noise: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Draw [batch] tokens from q = softmax(scores / T) over the candidates, and
     return them with q, [batch, K].
@@ -145,7 +183,8 @@ def _draw(
     captured graph serves greedy and sampled rows. The contract is
     ``corrector_draw``'s; this is its reference.
     """
-    noise = sampling.noise.exponential_()
+    if noise is None:
+        noise = sampling.noise.exponential_()
     if (
         scores.is_cuda
         and scores.dtype == torch.float32
@@ -209,14 +248,88 @@ class TransformerCorrector(nn.Module):
         self.output_norm = nn.RMSNorm(width, eps)
         self.mlp_act = SiluAndMul()
         self._rollout_plans: dict = {}
+        self._head_weight_cache: dict = {}
+        self._cross_kv_cache: dict = {}
 
     def project_context(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project committed target context to [..., layers, 2 * d_model]."""
+        num_layers = len(self.blocks)
+        if num_layers == 1:
+            return self.blocks[0].cross_kv(hidden).unsqueeze(-2)
+        if all(b.cross_kv.bias is None for b in self.blocks):
+            weights = tuple(b.cross_kv.weight for b in self.blocks)
+            key = tuple((id(w), w.data_ptr(), w._version) for w in weights)
+            w_cat = self._cross_kv_cache.get(key)
+            if w_cat is None:
+                self._cross_kv_cache.clear()
+                w_cat = torch.cat(weights, dim=0).contiguous()
+                self._cross_kv_cache[key] = w_cat
+            hidden_2d = hidden.reshape(-1, hidden.shape[-1])
+            if (
+                hidden_2d.shape[0] <= 1024
+                and hidden_2d.is_cuda
+                and hidden_2d.dtype == w_cat.dtype == torch.bfloat16
+            ):
+                from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+                out = a16w16_linear(hidden_2d, w_cat)
+            else:
+                out = F.linear(hidden_2d, w_cat)
+            return out.view(*hidden.shape[:-1], num_layers, -1)
         return torch.stack([block.cross_kv(hidden) for block in self.blocks], dim=-2)
+
+    def _head_weights(
+        self, embed_proj: nn.Sequential, wide: torch.dtype, hidden_size: int
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+        """Cached ``(w_hid_bf16, w_hid_wide, state_t_contig)`` for ``embed_proj[0]``."""
+        w = embed_proj[0].weight
+        key = (id(w), w.data_ptr(), w._version, wide, hidden_size)
+        cached = self._head_weight_cache.get(key)
+        if cached is None:
+            self._head_weight_cache.clear()
+            w_hid_bf16 = (
+                w[:, :hidden_size].contiguous() if w.dtype == torch.bfloat16 else None
+            )
+            state_t = w[:, hidden_size:].to(wide).T.contiguous()
+            cached = [w_hid_bf16, None, state_t]
+            self._head_weight_cache[key] = cached
+        return cached[0], cached[1], cached[2]
+
+    def _head_weight_hid_wide(
+        self, embed_proj: nn.Sequential, wide: torch.dtype, hidden_size: int
+    ) -> torch.Tensor:
+        w = embed_proj[0].weight
+        key = (id(w), w.data_ptr(), w._version, wide, hidden_size)
+        cached = self._head_weight_cache[key]
+        if cached[1] is None:
+            cached[1] = w[:, :hidden_size].to(wide).contiguous()
+        return cached[1]
 
     @torch.no_grad()
     def token_table(self, embedding: Callable, vocab_size: int) -> torch.Tensor:
         """[vocab, width]: what each token id adds to a slot's streams."""
+        from sglang.srt.distributed import tensor_model_parallel_all_gather
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        if (
+            isinstance(embedding, VocabParallelEmbedding)
+            and not getattr(embedding, "enable_lora", False)
+            and getattr(embedding, "num_added_embeddings", 0) == 0
+            and embedding.weight.is_cuda
+            and embedding.weight.shape[0] == embedding.num_embeddings_per_partition
+            and vocab_size <= embedding.org_vocab_size_padded
+            and getattr(embedding, "quant_method", None).__class__.__name__
+            == "UnquantizedEmbeddingMethod"
+        ):
+            w = embedding.weight
+            if w.dtype != self.input_token.weight.dtype:
+                w = w.to(self.input_token.weight.dtype)
+            local_tbl = self.input_token(w)
+            if embedding.tp_size > 1:
+                full_tbl = tensor_model_parallel_all_gather(local_tbl, dim=0)
+            else:
+                full_tbl = local_tbl
+            return full_tbl[:vocab_size].contiguous()
         ids = torch.arange(vocab_size, device=self.input_token.weight.device)
         # Chunked: the embeddings of the whole vocabulary are tens of times the table.
         return torch.cat(
@@ -228,7 +341,161 @@ class TransformerCorrector(nn.Module):
         key = (num_slots, weight.device, weight.dtype)
         if key not in self._rollout_plans:
             self._rollout_plans[key] = _RolloutPlan.build(self, num_slots)
+            if (
+                weight.is_cuda
+                and weight.dtype == torch.bfloat16
+                and self.head_dim == 64
+                and torch.version.hip is not None
+            ):
+                from sglang.kernels.ops.speculative.domino_corrector import (
+                    _context_ring_hip_mod,
+                )
+
+                _context_ring_hip_mod()
         return self._rollout_plans[key]
+
+    def _fused_slot_blocks(
+        self,
+        plan: "_RolloutPlan",
+        token_inputs: torch.Tensor,
+        previous: torch.Tensor,
+        slot_inputs: torch.Tensor,
+        history: list[torch.Tensor],
+        slot: int,
+        context_kv: Optional[torch.Tensor],
+        context_valid: Optional[torch.Tensor],
+        *,
+        need_output: bool = True,
+        defer_last_residual: bool = False,
+        context_ring: Optional["CorrectorContext"] = None,
+        req_pool_indices: Optional[torch.Tensor] = None,
+        anchor_positions: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor]]]:
+        """A slot's streams after every block: [batch, width] (stream 1 only)
+        when ``need_output`` is True, or [2 * batch, width] when False, plus an
+        optional deferred final MLP residual ``(hidden_mlp, down_t)`` when
+        ``defer_last_residual`` is True (fused into ``corrector_head_correction``).
+
+        The streams and each step's rounding points are ``propose``'s unfused
+        loop's; the launches are ``domino_rollout_fused``'s. When
+        ``need_output`` is False (a unary slot whose final streams are never
+        read), the last block stops right after recording its history KV. On
+        the last block when ``need_output`` is True, stream 0 is dead after
+        history attention (only stream 1 feeds the output head), so cross
+        attention and the MLP run on stream 1 alone.
+        """
+        from sglang.kernels.ops.speculative.domino_corrector import (
+            corrector_context_attention,
+            corrector_context_attention_ring,
+            corrector_history_attention,
+        )
+        from sglang.kernels.ops.speculative.domino_rollout_fused import (
+            corrector_norm_gemm,
+            corrector_residual,
+        )
+
+        bs, _, width = slot_inputs.shape
+        heads = width // self.head_dim
+        flat = slot_inputs.new_empty((bs * 2, width))
+        # The first launch also forms the streams and stores them to flat.
+        gather = {
+            "token_table": token_inputs,
+            "previous": previous,
+            "slot_inputs": slot_inputs,
+        }
+        last_block = len(plan.blocks) - 1
+        pending_res: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        for j, (block, norms) in enumerate(zip(plan.blocks, self.blocks)):
+            is_last = j == last_block
+            if pending_res is not None:
+                # Fuse the previous block's MLP down-projection residual into this
+                # block's self-attention RMSNorm + QKV GEMM (eliminates _residual_kernel).
+                next_flat = torch.empty_like(flat)
+                qkv = corrector_norm_gemm(
+                    flat,
+                    norms.self_norm.weight,
+                    norms.self_norm.eps,
+                    block.query_key_value_t[slot],
+                    res_in=pending_res[0],
+                    w_res=pending_res[1],
+                    x_out=next_flat,
+                )
+                flat = next_flat
+                pending_res = None
+            else:
+                qkv = corrector_norm_gemm(
+                    flat,
+                    norms.self_norm.weight,
+                    norms.self_norm.eps,
+                    block.query_key_value_t[slot],
+                    **(gather if j == 0 else {}),
+                )
+            stream1_only = is_last and need_output
+            attended = corrector_history_attention(
+                qkv.view(bs, 2, 3 * width),
+                history[j],
+                slot,
+                heads=heads,
+                out_stream1_only=stream1_only,
+            )
+            if not need_output and is_last:
+                break
+            num_s = 1 if stream1_only else 2
+            rows_out = bs * num_s
+            after_self = flat.new_empty((rows_out, width))
+            query = corrector_norm_gemm(
+                flat,
+                norms.cross_norm.weight,
+                norms.cross_norm.eps,
+                block.cross_query_t[slot],
+                res_in=attended.view(rows_out, width),
+                w_res=block.self_out_t,
+                x_out=after_self,
+                **(
+                    {"x_row_stride": 2 * width, "x_row_offset": width}
+                    if stream1_only
+                    else {}
+                ),
+            )
+            if context_ring is not None:
+                attended = corrector_context_attention_ring(
+                    query.view(bs, num_s, width),
+                    context_ring.kv,
+                    req_pool_indices,
+                    anchor_positions,
+                    context_ring.ring.min_pos,
+                    plan.context_cos,
+                    plan.context_sin,
+                    window=self.context_window,
+                    layer=j,
+                    heads=heads,
+                )
+            else:
+                attended = corrector_context_attention(
+                    query.view(bs, num_s, width),
+                    context_kv,
+                    context_valid,
+                    plan.context_cos,
+                    plan.context_sin,
+                    layer=j,
+                    heads=heads,
+                )
+            flat = torch.empty_like(after_self)
+            hidden_mlp = corrector_norm_gemm(
+                after_self,
+                norms.mlp_norm.weight,
+                norms.mlp_norm.eps,
+                block.gate_up_t,
+                res_in=attended.view(rows_out, width),
+                w_res=block.cross_out_t,
+                x_out=flat,
+                act=True,
+            )
+            if not is_last:
+                pending_res = (hidden_mlp, block.down_t)
+            else:
+                corrector_residual(flat, hidden_mlp, block.down_t)
+        return flat, pending_res
 
     @torch.no_grad()
     def propose(
@@ -236,14 +503,19 @@ class TransformerCorrector(nn.Module):
         *,
         hidden: torch.Tensor,
         anchors: torch.Tensor,
-        context_kv: torch.Tensor,
-        context_mask: torch.Tensor,
+        context_kv: Optional[torch.Tensor] = None,
+        context_mask: Optional[torch.Tensor] = None,
         token_inputs: torch.Tensor,
         embed_proj: nn.Sequential,
         unary_picks: torch.Tensor,
         unary_scores: torch.Tensor,
         candidate_ids: Optional[torch.Tensor] = None,
         sampling: Optional[CorrectorSampling] = None,
+        context_ring: Optional["CorrectorContext"] = None,
+        req_pool_indices: Optional[torch.Tensor] = None,
+        anchor_positions: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+        q_out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Propose [batch, slots] tokens. Slot 1 follows the anchor.
 
@@ -267,17 +539,60 @@ class TransformerCorrector(nn.Module):
         heads = width // head_dim
 
         # The correction's first layer, split into its draft hidden and state inputs.
-        head_weight = embed_proj[0].weight.to(wide)
-        hidden_part = F.linear(hidden.to(wide), head_weight[:, :hidden_size])
-        state_t = head_weight[:, hidden_size:].T
-        if candidate_ids is not None:
-            # [batch, K, emb_dim]: the output rows of the pool, shared by the block.
-            candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight).to(wide)
-            unary_scores = unary_scores.to(wide)
+        # Flatten hidden once and reuse across hidden_part and input_hidden.
+        hidden_2d = hidden.reshape(bs * num_slots, hidden_size)
+        w_hid_bf16, _, state_t = self._head_weights(embed_proj, wide, hidden_size)
+        emb = state_t.shape[1]
+        hidden_part = None
+        if (
+            w_hid_bf16 is not None
+            and hidden_2d.is_cuda
+            and hidden_2d.dtype == torch.bfloat16
+            and wide == torch.float32
+        ):
+            from sglang.srt.layers.quantization.unquant_hip import a16w16_into
 
-        context_valid = context_mask.to(torch.uint8)
+            out_2d = torch.empty(
+                (bs * num_slots, emb), dtype=wide, device=hidden_2d.device
+            )
+            if a16w16_into(hidden_2d, w_hid_bf16, out_2d):
+                hidden_part = out_2d.view(bs, num_slots, emb)
+        if hidden_part is None:
+            w_hid_wide = self._head_weight_hid_wide(embed_proj, wide, hidden_size)
+            hidden_part = F.linear(hidden_2d.to(wide), w_hid_wide).view(
+                bs, num_slots, emb
+            )
+
+        use_bf16_cand_scores = (
+            candidate_ids is not None
+            and hidden.is_cuda
+            and wide == torch.float32
+            and embed_proj[2].weight.dtype == torch.bfloat16
+        )
+        if candidate_ids is not None:
+            if use_bf16_cand_scores:
+                # Keep [batch, K, emb_dim] in BF16 (avoids 50 MB FP32 cast and
+                # halves per-slot candidate GEMV reads).
+                candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight)
+            else:
+                candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight).to(
+                    wide
+                )
+                unary_scores = unary_scores.to(wide)
+
         # [batch, slots, 2 streams, width]: what each stream adds to the token.
-        hidden_query = self.input_hidden(hidden)
+        if (
+            hidden_2d.is_cuda
+            and self.input_hidden.bias is None
+            and hidden_2d.dtype == self.input_hidden.weight.dtype == torch.bfloat16
+        ):
+            from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+            hidden_query = a16w16_linear(hidden_2d, self.input_hidden.weight).view(
+                bs, num_slots, width
+            )
+        else:
+            hidden_query = self.input_hidden(hidden)
         slot_inputs = torch.stack((torch.zeros_like(hidden_query), hidden_query), dim=2)
         # [batch, heads, slots, 2 * head_dim]: a slot's key, then its value.
         history = [
@@ -286,64 +601,168 @@ class TransformerCorrector(nn.Module):
         ]
         previous = anchors
         picks, q_rows = [], []
+        num_corrected = num_slots - num_unary_slots
+        noise_all = (
+            sampling.noise[:num_corrected].exponential_()
+            if (
+                sampling is not None
+                and num_corrected > 0
+                and sampling.noise.ndim == 3
+            )
+            else None
+        )
+        direct_tokens = out is not None and num_unary_slots == 0
+        direct_q = q_out is not None and num_unary_slots == 0
+        all_direct_tokens = direct_tokens and num_slots > 0
+        all_direct_q = direct_q and sampling is not None and num_slots > 0
+        fused = _fused_rollout(hidden_query, token_inputs, head_dim)
+        fused_head = fused and _fused_head(embed_proj, state_t)
+        use_ring_direct = fused and context_ring is not None
+        if not use_ring_direct and context_kv is None:
+            assert context_ring is not None
+            context_kv, context_mask = context_ring.gather(
+                req_pool_indices, anchor_positions
+            )
+        context_valid = (
+            None
+            if use_ring_direct
+            else (
+                context_mask.view(torch.uint8)
+                if context_mask.dtype == torch.bool
+                else context_mask.to(torch.uint8)
+            )
+        )
         for i in range(num_slots):
-            streams = token_inputs[previous][:, None, :] + slot_inputs[:, i]
-            flat = streams.view(bs * 2, width)
-            for j, (block, norms) in enumerate(zip(plan.blocks, self.blocks)):
-                inputs = _rms_norm(streams, norms.self_norm)
-                attended = _history_attention(
-                    torch.matmul(inputs, block.query_key_value_t[i]),
-                    history[j],
+            need_output = i >= num_unary_slots
+            pending_res = None
+            if fused:
+                flat, pending_res = self._fused_slot_blocks(
+                    plan,
+                    token_inputs,
+                    previous,
+                    slot_inputs[:, i],
+                    history,
                     i,
-                    heads,
-                )
-                flat.addmm_(attended.reshape(bs * 2, width), block.self_out_t)
-
-                inputs = _rms_norm(streams, norms.cross_norm)
-                attended = _context_attention(
-                    torch.matmul(inputs, block.cross_query_t[i]),
                     context_kv,
                     context_valid,
-                    plan.context_cos,
-                    plan.context_sin,
-                    layer=j,
-                    heads=heads,
+                    need_output=need_output,
+                    defer_last_residual=False,
+                    context_ring=context_ring if use_ring_direct else None,
+                    req_pool_indices=req_pool_indices if use_ring_direct else None,
+                    anchor_positions=anchor_positions if use_ring_direct else None,
                 )
-                flat.addmm_(attended.reshape(bs * 2, width), block.cross_out_t)
+                streams = flat.view(bs, -1, width)
+            else:
+                streams = token_inputs[previous][:, None, :] + slot_inputs[:, i]
+                flat = streams.view(bs * 2, width)
+                last_block = len(plan.blocks) - 1
+                for j, (block, norms) in enumerate(zip(plan.blocks, self.blocks)):
+                    inputs = _rms_norm(streams, norms.self_norm)
+                    attended = _history_attention(
+                        torch.matmul(inputs, block.query_key_value_t[i]),
+                        history[j],
+                        i,
+                        heads,
+                    )
+                    if not need_output and j == last_block:
+                        break
+                    flat.addmm_(attended.reshape(bs * 2, width), block.self_out_t)
 
-                inputs = _rms_norm(streams, norms.mlp_norm)
-                gate_up = torch.matmul(inputs, block.gate_up_t)
-                # The fused op picks its backend by machine, not by tensor.
-                hidden_mlp = (
-                    self.mlp_act(gate_up)
-                    if _on_kernels(gate_up)
-                    else self.mlp_act.forward_native(gate_up)
-                )
-                flat.addmm_(hidden_mlp.view(bs * 2, -1), block.down_t)
+                    inputs = _rms_norm(streams, norms.cross_norm)
+                    attended = _context_attention(
+                        torch.matmul(inputs, block.cross_query_t[i]),
+                        context_kv,
+                        context_valid,
+                        plan.context_cos,
+                        plan.context_sin,
+                        layer=j,
+                        heads=heads,
+                    )
+                    flat.addmm_(attended.reshape(bs * 2, width), block.cross_out_t)
+
+                    inputs = _rms_norm(streams, norms.mlp_norm)
+                    gate_up = torch.matmul(inputs, block.gate_up_t)
+                    # The fused op picks its backend by machine, not by tensor.
+                    hidden_mlp = (
+                        self.mlp_act(gate_up)
+                        if _on_kernels(gate_up)
+                        else self.mlp_act.forward_native(gate_up)
+                    )
+                    flat.addmm_(hidden_mlp.view(bs * 2, -1), block.down_t)
             if i < num_unary_slots:
                 previous = unary_picks[:, i]
             else:
-                state = _rms_norm(streams[:, 1].to(wide), self.output_norm)
-                correction = embed_proj[1](
-                    torch.addmm(hidden_part[:, i], state, state_t)
-                )
+                if fused_head:
+                    from sglang.kernels.ops.speculative.domino_rollout_fused import (
+                        corrector_head_correction,
+                    )
+
+                    correction = corrector_head_correction(
+                        streams,
+                        self.output_norm.weight,
+                        self.output_norm.eps,
+                        hidden_part[:, i],
+                        state_t,
+                    )
+                else:
+                    state = _rms_norm(streams[:, -1].to(wide), self.output_norm)
+                    correction = embed_proj[1](
+                        torch.addmm(hidden_part[:, i], state, state_t)
+                    )
                 scores = unary_scores[:, i - num_unary_slots]
                 if candidate_ids is None:
                     previous = (
                         scores + embed_proj[2](correction.to(scores.dtype))
                     ).argmax(dim=-1)
+                    if all_direct_tokens:
+                        picks = [out[:, k] for k in range(i)]
+                        all_direct_tokens = False
+                    if all_direct_q:
+                        q_rows = [q_out[:, k] for k in range(i - num_unary_slots)]
+                        all_direct_q = False
                 else:
-                    scores = torch.baddbmm(
-                        scores[:, :, None], candidate_weight, correction[:, :, None]
-                    )[:, :, 0]
+                    slot_corr_idx = i - num_unary_slots
+                    if all_direct_tokens:
+                        picks = [out[:, k] for k in range(i)]
+                        all_direct_tokens = False
+                    if all_direct_q:
+                        q_rows = [q_out[:, k] for k in range(slot_corr_idx)]
+                        all_direct_q = False
+                    if use_bf16_cand_scores:
+                        from sglang.kernels.ops.speculative.domino_rollout_fused import (
+                            corrector_cand_scores_bf16,
+                        )
+
+                        scores = corrector_cand_scores_bf16(
+                            scores, candidate_weight, correction
+                        )
+                    else:
+                        scores = torch.baddbmm(
+                            scores[:, :, None],
+                            candidate_weight,
+                            correction[:, :, None],
+                        )[:, :, 0]
                     if sampling is None:
                         choice = scores.argmax(dim=-1, keepdim=True)
                         previous = candidate_ids.gather(1, choice).squeeze(1)
                     else:
-                        previous, q = _draw(scores, candidate_ids, sampling)
+                        slot_noise = (
+                            noise_all[slot_corr_idx]
+                            if noise_all is not None
+                            else None
+                        )
+                        previous, q = _draw(
+                            scores, candidate_ids, sampling, noise=slot_noise
+                        )
                         q_rows.append(q)
-            picks.append(previous)
-        return torch.stack(picks, dim=1), torch.stack(q_rows, dim=1) if q_rows else None
+            if not all_direct_tokens:
+                picks.append(previous)
+        return (
+            out if all_direct_tokens else torch.stack(picks, dim=1, out=out),
+            q_out
+            if all_direct_q
+            else (torch.stack(q_rows, dim=1, out=q_out) if q_rows else None),
+        )
 
 
 class _BlockPlan(msgspec.Struct, frozen=True, kw_only=True):
@@ -512,6 +931,21 @@ class CorrectorContext:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
     ) -> torch.Tensor:
+        if self._fused_verify_locs(req_pool_indices, positions, commit_lens):
+            from sglang.kernels.ops.speculative.dflash_ring_locs import (
+                dflash_ring_block_locs,
+            )
+
+            # One launch, bitwise equal to the ops below (fourteen launches).
+            return dflash_ring_block_locs(
+                req_pool_indices,
+                positions.view(-1),
+                block_size=positions.shape[1],
+                rows_per_req=self.ring.rows_per_req,
+                dcp_size=self.ring.dcp_size,
+                commit_lens=commit_lens,
+                span=self.ring.span,
+            )
         steps = torch.arange(positions.shape[1], device=positions.device)
         # A block may be longer than the window. Only its last committed window
         # has unique ring addresses and will be visible to the next proposal.
@@ -519,6 +953,35 @@ class CorrectorContext:
         keep = (steps < end) & (steps >= end - self.ring.span)
         locs = self.ring.locs(req_pool_indices[:, None], positions)
         return torch.where(keep, locs, 0).flatten()
+
+    def _fused_verify_locs(
+        self,
+        req_pool_indices: torch.Tensor,
+        positions: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> bool:
+        # The kernel's ring is unpaged with a one-row sink (DFlashDraftKVRing.locs).
+        return (
+            positions.is_cuda
+            and not self.ring.paged
+            and self.ring.sink_rows == 1
+            and positions.dim() == 2
+            and positions.is_contiguous()
+            and req_pool_indices.dim() == 1
+            and commit_lens.dim() == 1
+            and commit_lens.is_contiguous()
+            and req_pool_indices.shape[0] == positions.shape[0] == commit_lens.shape[0]
+        )
+
+    def warm_verify_locs(self, max_bs: int, block_size: int) -> None:
+        """Compile verify_locs' launch for every batch size before serving."""
+        device = self.ring.min_pos.device
+        req = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        positions = torch.zeros(max_bs, block_size, dtype=torch.int64, device=device)
+        for len_dtype in (torch.int32, torch.int64):
+            lens = torch.ones(max_bs, dtype=len_dtype, device=device)
+            for bs in range(1, max_bs + 1):
+                self.verify_locs(req[:bs], positions[:bs], lens[:bs])
 
     def write(self, locs: torch.Tensor, context_kv: torch.Tensor) -> None:
         self.kv[locs] = context_kv
@@ -558,6 +1021,12 @@ class CorrectorDraftSampler:
         self.corrector = corrector
         self.context = context
         self.token_inputs = corrector.token_table(embedding, vocab_size)
+        if self.token_inputs.is_cuda:
+            from sglang.kernels.ops.speculative.domino_pool_hip import (
+                warm_domino_pool_coop_1row,
+            )
+
+            warm_domino_pool_coop_1row(self.token_inputs.device)
         self.lm_head = lm_head
         self.embed_proj = embed_proj
         self.tp_group = tp_group
@@ -576,7 +1045,9 @@ class CorrectorDraftSampler:
         pool = candidate_pool_size if sampling_enabled else 0
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
-        self.noise = torch.empty((max_bs, pool), dtype=torch.float32, device=device)
+        self.noise = torch.empty(
+            (slots * max_bs, pool), dtype=torch.float32, device=device
+        )
         self.candidate_out = torch.empty(
             (max_bs, slots, pool), dtype=torch.int64, device=device
         )
@@ -613,7 +1084,9 @@ class CorrectorDraftSampler:
             temperatures=temperatures,
             greedy_mask=greedy_mask,
             noise=torch.empty(
-                (bs, self.candidate_pool_size), dtype=torch.float32, device=device
+                (self.block_size - 1, bs, self.candidate_pool_size),
+                dtype=torch.float32,
+                device=device,
             ),
         )
 
@@ -626,18 +1099,34 @@ class CorrectorDraftSampler:
         positions: torch.Tensor,
         in_cuda_graph: bool,
         sampling: Optional[CorrectorSampling] = None,
+        out: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """[batch, block_size - 1] proposals for a draft block given token-major.
 
         With ``sampling``, also each slot's candidates and their q, both
-        [batch, block_size - 1, K], for the accept.
+        [batch, block_size - 1, K], for the accept. ``out`` holds the three
+        outputs' destinations, written in place of new tensors.
         """
+        tokens_out, candidates_out, q_out = out if out is not None else (None,) * 3
         bs = hidden_states.shape[0] // self.block_size
         hidden = hidden_states.view(bs, self.block_size, -1)[:, 1:]
         # A block's first position is its anchor's.
-        context_kv, context_mask = self.context.gather(
-            req_pool_indices, positions.view(bs, self.block_size)[:, 0]
+        anchor_positions = positions.view(bs, self.block_size)[:, 0]
+        req_indices = req_pool_indices[:bs]
+        ring = self.context.ring
+        use_ring_direct = (
+            hidden_states.is_cuda
+            and not ring.paged
+            and ring.sink_rows == 1
+            and ring.dcp_size == 1
+            and ring.rows_per_req == self.corrector.context_window
         )
+        if use_ring_direct:
+            context_kv = context_mask = None
+        else:
+            context_kv, context_mask = self.context.gather(
+                req_indices, anchor_positions
+            )
         unary_picks, unary_scores, candidate_ids = corrector_unary_scores(
             hidden,
             self.lm_head,
@@ -660,10 +1149,26 @@ class CorrectorDraftSampler:
             unary_scores=unary_scores,
             candidate_ids=candidate_ids,
             sampling=sampling,
+            context_ring=self.context if use_ring_direct else None,
+            req_pool_indices=req_indices if use_ring_direct else None,
+            anchor_positions=anchor_positions if use_ring_direct else None,
+            out=tokens_out,
+            q_out=q_out if unary_picks.shape[1] == 0 else None,
         )
         if q_rows is None:
             return tokens, None, None
         num_unary_slots, pool = unary_picks.shape[1], q_rows.shape[-1]
+        if num_unary_slots == 0:
+            if candidates_out is not None:
+                candidates_out.copy_(
+                    candidate_ids[:, None, :].expand(-1, q_rows.shape[1], -1)
+                )
+                candidates = candidates_out
+            else:
+                candidates = candidate_ids[:, None, :].expand(-1, q_rows.shape[1], -1)
+                if not in_cuda_graph:
+                    candidates = candidates.contiguous()
+            return tokens, candidates, q_rows
         # An uncorrected slot is a point mass on a pick that may sit outside the
         # pool: its row repeats the pick, with q = 1 on every copy.
         candidates = torch.cat(
@@ -672,9 +1177,10 @@ class CorrectorDraftSampler:
                 candidate_ids[:, None, :].expand(-1, q_rows.shape[1], -1),
             ),
             dim=1,
+            out=candidates_out,
         )
         q_rows = torch.cat(
-            (q_rows.new_ones((bs, num_unary_slots, pool)), q_rows), dim=1
+            (q_rows.new_ones((bs, num_unary_slots, pool)), q_rows), dim=1, out=q_out
         )
         return tokens, candidates, q_rows
 
@@ -683,6 +1189,7 @@ class CorrectorDraftSampler:
         graph's own input buffers, so a replay stages only the sampling parameters."""
         del runner, num_tokens
         bs = out.hidden_states.shape[0] // self.block_size
+        slots = self.block_size - 1
         sampling = None
         if self.sampling_enabled:
             self._resolve_rows(
@@ -694,17 +1201,19 @@ class CorrectorDraftSampler:
             sampling = CorrectorSampling(
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
-                noise=self.noise[:bs],
+                noise=self.noise[: slots * bs].view(slots, bs, -1),
             )
-        tokens, candidates, q_rows = self.propose(
+        dests = (
+            self.out[: bs * slots].view(bs, slots),
+            self.candidate_out[:bs],
+            self.q_out[:bs],
+        )
+        self.propose(
             hidden_states=out.hidden_states,
             input_ids=forward_batch.input_ids,
             req_pool_indices=forward_batch.req_pool_indices,
             positions=forward_batch.positions,
             in_cuda_graph=True,
             sampling=sampling,
+            out=dests,
         )
-        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
-        if q_rows is not None:
-            self.candidate_out[:bs].copy_(candidates)
-            self.q_out[:bs].copy_(q_rows)

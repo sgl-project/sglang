@@ -1,0 +1,708 @@
+// Native MXFP4 DSA prefill indexer top-2048 on gfx950 without the [rows, keys] logits matrix.
+//
+// Scores MXFP4 queries (Fp4IndexQuery payload [rows, 32, 64] + scale [rows, 1, 4, 16, 4])
+// directly against gathered 68-byte MXFP4 keys [n_kv, 68] (64 B payload + 4 B ue8m0 scales)
+// using CDNA4 hardware-scaled v_mfma_scale_f32_32x32x64_f8f6f4 (cbsz=4, blgp=4), skipping
+// key page staging, dense FP32 logits allocation, and per-request schedules.
+//
+// 4-pass architecture (matching prefill_filter_topk_hip.cuh):
+//   1. score_kernel_fp4<RPW, false>  strided sample of each row's keys
+//   2. sample_threshold_kernel       per-row threshold T from sample
+//   3. score_kernel_fp4<RPW, true>   full key scan, keeping (pos, score) >= T in slab
+//   4. candidate_topk_kernel_fp4     exact radix-256 top-k over kept candidates (or exact repair)
+
+#pragma once
+
+#ifndef USE_ROCM
+#error "prefill_filter_topk_fp4_hip.cuh targets gfx950: scaled CDNA4 MFMA and wave64"
+#endif
+
+#include "prefill_filter_topk_hip.cuh"
+
+namespace sglang {
+
+namespace prefill_filter_topk_fp4_hip_detail {
+
+using namespace prefill_filter_topk_hip_detail;
+
+constexpr int kFp4RowBytes = 68;   // 64 B e2m1 payload + 4 B ue8m0 scales
+constexpr int kQPayloadBytes = 64; // 128 dims / 2
+constexpr int kQScaleRowBytes = 256; // [1, 4, 16, 4] ue8m0 per row
+constexpr int kFilterGroupChunk = 256;
+constexpr uint32_t kFp4BufCfg = 0x00020000u;
+
+struct Fp4RowOperands {
+  i32x4 qa[2];
+  uint32_t qs_pk;
+  f32x2 w[8];
+};
+
+__device__ __forceinline__ float bf16_u16_to_f32(uint16_t u) {
+  return __uint_as_float(static_cast<uint32_t>(u) << 16);
+}
+
+__device__ __forceinline__ void load_row_fp4(
+    Fp4RowOperands& row,
+    const uint8_t* __restrict__ q_payload,
+    const uint8_t* __restrict__ q_scale,
+    const uint16_t* __restrict__ wgt,
+    float weight_scale,
+    int index,
+    int lane) {
+  const int n = lane & 31, g = lane >> 5;
+  const uint8_t* qp = q_payload + (static_cast<size_t>(index) * kHeads + n) * kQPayloadBytes + g * 16;
+  __builtin_memcpy(&row.qa[0], qp, 16);
+  __builtin_memcpy(&row.qa[1], qp + 32, 16);
+
+  const uint8_t* qsp = q_scale + static_cast<size_t>(index) * kQScaleRowBytes + (n & 15) * 4 + (n >> 4);
+  row.qs_pk = static_cast<uint32_t>(qsp[g * 64]) | (static_cast<uint32_t>(qsp[(2 + g) * 64]) << 8);
+
+  const uint16_t* wp = wgt + static_cast<size_t>(index) * kHeads + g * 4;
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    const uint16_t* w4 = wp + m * 8;
+    const float f0 = bf16_u16_to_f32(w4[0]) * weight_scale;
+    const float f1 = bf16_u16_to_f32(w4[1]) * weight_scale;
+    const float f2 = bf16_u16_to_f32(w4[2]) * weight_scale;
+    const float f3 = bf16_u16_to_f32(w4[3]) * weight_scale;
+    row.w[2 * m] = f32x2{f0, f1};
+    row.w[2 * m + 1] = f32x2{f2, f3};
+  }
+}
+
+__device__ __forceinline__ void load_tile_fp4(
+    i32x4& b0,
+    i32x4& b1,
+    uint32_t& ks_u32,
+    const uint8_t* __restrict__ kv_rows,
+    int tile,
+    int stride,
+    int n_kv,
+    int lane) {
+  const int n = lane & 31, g = lane >> 5;
+  const int col = min((tile * kTile + n) * stride, n_kv - 1);
+  const uint8_t* kp = kv_rows + static_cast<size_t>(col) * kFp4RowBytes;
+  __builtin_memcpy(&b0, kp + g * 16, 16);
+  __builtin_memcpy(&b1, kp + 32 + g * 16, 16);
+  __builtin_memcpy(&ks_u32, kp + 64, 4);
+}
+
+__device__ __forceinline__ f32x16 mfma_fp4(i32x4 a4, i32x4 b4, f32x16 c, int sa, int sb) {
+  const i32x8 av = __builtin_shufflevector(a4, a4, 0, 1, 2, 3, -1, -1, -1, -1);
+  const i32x8 bv = __builtin_shufflevector(b4, b4, 0, 1, 2, 3, -1, -1, -1, -1);
+  return __builtin_amdgcn_mfma_scale_f32_32x32x64_f8f6f4(av, bv, c, 4, 4, 0, sa, 0, sb);
+}
+
+__device__ __forceinline__ f32x2 pk_mul_f32(f32x2 a, f32x2 b) {
+  f32x2 r;
+  asm("v_pk_mul_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+  return r;
+}
+
+__device__ __forceinline__ f32x2 pk_fma_f32(f32x2 a, f32x2 b, f32x2 c) {
+  f32x2 r;
+  asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+  return r;
+}
+
+__device__ __forceinline__ f32x2 pk_add_f32(f32x2 a, f32x2 b) {
+  f32x2 r;
+  asm("v_pk_add_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+  return r;
+}
+
+__device__ __forceinline__ float add_xor32_fp4(float x) {
+  // v_permlane32_swap_b32 a, b swaps a[32..63] <-> b[0..31], so with a=b=x
+  // every lane 0..63 ends up with a + b == x[lane&31] + x[(lane&31)+32].
+  float a = x, b = x;
+  asm("s_nop 1\n\tv_permlane32_swap_b32 %0, %1" : "+v"(a), "+v"(b));
+  return a + b;
+}
+
+__device__ __forceinline__ float lane_score_fp4(const f32x16& acc, const f32x2* w) {
+  auto relu2 = [](float a, float b) { return f32x2{fmaxf(a, 0.f), fmaxf(b, 0.f)}; };
+  f32x2 s0 = pk_mul_f32(relu2(acc[0], acc[1]), w[0]);
+  f32x2 s1 = pk_mul_f32(relu2(acc[2], acc[3]), w[1]);
+  s0 = pk_fma_f32(relu2(acc[4], acc[5]), w[2], s0);
+  s1 = pk_fma_f32(relu2(acc[6], acc[7]), w[3], s1);
+  s0 = pk_fma_f32(relu2(acc[8], acc[9]), w[4], s0);
+  s1 = pk_fma_f32(relu2(acc[10], acc[11]), w[5], s1);
+  s0 = pk_fma_f32(relu2(acc[12], acc[13]), w[6], s0);
+  s1 = pk_fma_f32(relu2(acc[14], acc[15]), w[7], s1);
+  const f32x2 st = pk_add_f32(s0, s1);
+  return add_xor32_fp4(st[0] + st[1]);
+}
+
+template <int RPW, bool FILTER>
+__global__ __launch_bounds__(64) void score_kernel_fp4(
+    const uint8_t* __restrict__ q_payload,
+    const uint8_t* __restrict__ q_scale,
+    const uint8_t* __restrict__ kv_rows,
+    const uint16_t* __restrict__ wgt,
+    float weight_scale,
+    const int32_t* __restrict__ ks,
+    const int32_t* __restrict__ ke,
+    int rows,
+    int n_kv,
+    int stride,
+    float* __restrict__ sample,
+    int64_t sample_stride,
+    const float* __restrict__ thr,
+    uint64_t* __restrict__ cand,
+    uint32_t* __restrict__ cnt_out,
+    int splits) {
+  __shared__ uint64_t s_stage[FILTER ? RPW * kStage : 1];
+  const int lane = threadIdx.x;
+  const int n = lane & 31, g = lane >> 5;
+  const int groups = (rows + RPW - 1) / RPW;
+  int y, grp;
+  if constexpr (FILTER) {
+    // Process contiguous 256-group chunks across splits so concurrent waves on each XCD
+    // share the same hot KV tile range in L2 while maintaining balanced multi-seq scheduling.
+    const int chunk = min(groups, kFilterGroupChunk);
+    const int bid = static_cast<int>(blockIdx.x);
+    const int g_in = bid % chunk;
+    const int rem = bid / chunk;
+    y = rem % splits;
+    const int c = rem / splits;
+    grp = c * chunk + g_in;
+    if (grp >= groups) return;
+  } else {
+    y = static_cast<int>(blockIdx.x) % splits;
+    grp = groups - 1 - static_cast<int>(blockIdx.x / splits);
+    if (grp < 0 || grp >= groups) return;
+  }
+  const int row0 = grp * RPW;
+
+  Fp4RowOperands ops[RPW];
+  int rs[RPW], re[RPW];
+  float t_row[RPW];
+  uint32_t cnt[RPW];
+  int u0 = n_kv, u1 = 0;
+  int i0 = 0, i1 = n_kv;
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+    const int row = row0 + r;
+    const bool live = row < rows;
+    const int rl = live ? row : rows - 1;
+    const int a = max(ks[rl], 0), b = min(ke[rl], n_kv);
+    rs[r] = live ? a : 0;
+    re[r] = live ? b : 0;
+    if (live) {
+      u0 = min(u0, a);
+      u1 = max(u1, b);
+      i0 = max(i0, a);
+      i1 = min(i1, b);
+    } else {
+      i1 = 0;
+    }
+    load_row_fp4(ops[r], q_payload, q_scale, wgt, weight_scale, rl, lane);
+    t_row[r] = FILTER ? thr[rl] : 0.f;
+    cnt[r] = 0;
+  }
+
+  const int slot_lo = u0 / stride;
+  const int slot_hi = (max(u1, u0) + stride - 1) / stride;
+  const int tile_lo = slot_lo / kTile;
+  const int tiles = max((slot_hi + kTile - 1) / kTile - tile_lo, 0);
+  const int per = (tiles + splits - 1) / splits;
+  const int ta = tile_lo + y * per;
+  const int tb = min(ta + per, tile_lo + tiles);
+
+  const auto flush = [&](int r) {
+    const uint32_t num = cnt[r];
+    uint32_t base = 0;
+    if (lane == 0) base = atomicAdd(&cnt_out[row0 + r], num);
+    base = __shfl(base, 0, 64);
+    uint64_t* __restrict__ slab = cand + static_cast<size_t>(row0 + r) * kCandCap;
+    for (uint32_t i = lane; i < num; i += 64) {
+      if (base + i < static_cast<uint32_t>(kCandCap)) slab[base + i] = s_stage[r * kStage + i];
+    }
+    cnt[r] = 0;
+  };
+
+  if (ta < tb) {
+    // kv_rows.size(0) < 2^24 guarantees n_kv * 68 < 1.15 GiB < 2 GiB, so 32-bit raw_buffer_load
+    // covers the entire KV table with hardware bounds checking (OOB returns 0 safely) whenever
+    // the maximum strided tile offset fits in 31 bits.
+    const bool use_buf = FILTER || (stride <= 64);
+    const uint32_t kv_bytes = static_cast<uint32_t>(static_cast<uint64_t>(n_kv) * kFp4RowBytes);
+    const __amdgpu_buffer_rsrc_t kv_rsrc =
+        __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(kv_rows), 0, kv_bytes, kFp4BufCfg);
+    const uint32_t eff_stride = FILTER ? 1u : static_cast<uint32_t>(stride);
+    const uint32_t lane_off_b0 = static_cast<uint32_t>(n) * eff_stride * kFp4RowBytes + static_cast<uint32_t>(g * 16);
+    const uint32_t lane_off_b1 = lane_off_b0 + 32u;
+    const uint32_t lane_off_ks = static_cast<uint32_t>(n) * eff_stride * kFp4RowBytes + 64u;
+    const uint32_t tile_step_bytes = static_cast<uint32_t>(kTile) * eff_stride * kFp4RowBytes;
+
+    auto load_buf = [&](uint32_t tile_soff, i32x4& b0, i32x4& b1, uint32_t& ks_u32) {
+      b0 = __builtin_bit_cast(i32x4, __builtin_amdgcn_raw_buffer_load_b128(kv_rsrc, lane_off_b0, tile_soff, 0));
+      b1 = __builtin_bit_cast(i32x4, __builtin_amdgcn_raw_buffer_load_b128(kv_rsrc, lane_off_b1, tile_soff, 0));
+      ks_u32 = __builtin_amdgcn_raw_buffer_load_b32(kv_rsrc, lane_off_ks, tile_soff, 0);
+    };
+
+    i32x4 nb0, nb1;
+    uint32_t nks;
+    uint32_t soff = static_cast<uint32_t>(ta) * tile_step_bytes;
+    if (use_buf) {
+      load_buf(soff, nb0, nb1, nks);
+    } else {
+      load_tile_fp4(nb0, nb1, nks, kv_rows, ta, stride, n_kv, lane);
+    }
+
+    auto run_tile = [&](int t, bool interior) {
+      const i32x4 b0 = nb0, b1 = nb1;
+      const uint32_t ks_u32 = nks;
+      soff += tile_step_bytes;
+      if (t + 1 < tb) {
+        if (use_buf) {
+          load_buf(soff, nb0, nb1, nks);
+        } else {
+          load_tile_fp4(nb0, nb1, nks, kv_rows, t + 1, stride, n_kv, lane);
+        }
+      }
+      const int ks0 = static_cast<int>((ks_u32 >> (g * 8)) & 0xffu);
+      const int ks1 = static_cast<int>((ks_u32 >> ((2 + g) * 8)) & 0xffu);
+      const int slot = t * kTile + n;
+      const int col = FILTER ? slot : slot * stride;
+
+      f32x16 acc[RPW];
+      const f32x16 zero = {};
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        acc[r] = mfma_fp4(ops[r].qa[0], b0, zero, static_cast<int>(ops[r].qs_pk & 0xffu), ks0);
+      }
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        acc[r] = mfma_fp4(ops[r].qa[1], b1, acc[r], static_cast<int>(ops[r].qs_pk >> 8), ks1);
+      }
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        const float v = lane_score_fp4(acc[r], ops[r].w);
+        if constexpr (FILTER) {
+          const bool hit = interior
+              ? ((g == 0) && (v >= t_row[r]))
+              : ((g == 0) && (col >= rs[r]) && (col < re[r]) && (v >= t_row[r]));
+          const uint64_t mask = __ballot(hit);
+          if (mask != 0) {
+            const uint32_t pos = cnt[r] + static_cast<uint32_t>(__popcll(mask & ((1ull << lane) - 1ull)));
+            if (hit) {
+              s_stage[r * kStage + pos] =
+                  (static_cast<uint64_t>(__float_as_uint(v)) << 32) | static_cast<uint32_t>(col - rs[r]);
+            }
+            cnt[r] += static_cast<uint32_t>(__popcll(mask));
+            if (cnt[r] > static_cast<uint32_t>(kStage - kTile)) flush(r);
+          }
+        } else {
+          if ((g == 0) && (col >= rs[r]) && (col < re[r])) {
+            sample[static_cast<size_t>(row0 + r) * sample_stride + slot] = v;
+          }
+        }
+      }
+    };
+
+    if constexpr (FILTER) {
+      // Interior tiles [it_a, it_b) are strictly within [rs[r], re[r]) for every live row r.
+      const int it_a = max(ta, (i0 + kTile - 1) / kTile);
+      const int it_b = min(tb, i1 / kTile);
+      if (it_a < it_b) {
+        for (int t = ta; t < it_a; ++t) run_tile(t, false);
+        for (int t = it_a; t < it_b; ++t) run_tile(t, true);
+        for (int t = it_b; t < tb; ++t) run_tile(t, false);
+      } else {
+        for (int t = ta; t < tb; ++t) run_tile(t, false);
+      }
+    } else {
+      for (int t = ta; t < tb; ++t) run_tile(t, false);
+    }
+  }
+
+  if constexpr (FILTER) {
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      if (cnt[r] != 0) flush(r);
+    }
+  }
+}
+
+struct Fp4ScoreInputs {
+  const uint8_t* __restrict__ q_payload;
+  const uint8_t* __restrict__ q_scale;
+  const uint8_t* __restrict__ kv_rows;
+  const uint16_t* __restrict__ wgt;
+  float weight_scale;
+  const int32_t* __restrict__ ks;
+  const int32_t* __restrict__ ke;
+  int n_kv;
+};
+
+template <int Threads>
+__device__ __forceinline__ void
+repair_row_fp4(SelectSmem& s, const Fp4ScoreInputs& in, int row, int32_t base, int32_t* __restrict__ o, int topk) {
+#pragma clang fp contract(off)
+  const int tx = threadIdx.x;
+  const int lane = tx & 63, wave = tx >> 6;
+  const int rs = max(in.ks[row], 0), re = min(in.ke[row], in.n_kv);
+  const int len = max(re - rs, 0);
+  if (len <= topk) {
+    for (int i = tx; i < topk; i += Threads)
+      o[i] = i < len ? i + base : -1;
+    return;
+  }
+
+  Fp4RowOperands ops;
+  load_row_fp4(ops, in.q_payload, in.q_scale, in.wgt, in.weight_scale, row, lane);
+  const auto scan = [&](auto&& op) {
+    const int g = lane >> 5;
+    for (int t = rs / kTile + wave; t < (re + kTile - 1) / kTile; t += Threads / 64) {
+      i32x4 b0, b1;
+      uint32_t ks_u32;
+      load_tile_fp4(b0, b1, ks_u32, in.kv_rows, t, 1, in.n_kv, lane);
+      const int ks0 = static_cast<int>((ks_u32 >> (g * 8)) & 0xffu);
+      const int ks1 = static_cast<int>((ks_u32 >> ((2 + g) * 8)) & 0xffu);
+      const f32x16 zero = {};
+      const f32x16 acc = mfma_fp4(
+          ops.qa[1],
+          b1,
+          mfma_fp4(ops.qa[0], b0, zero, static_cast<int>(ops.qs_pk & 0xffu), ks0),
+          static_cast<int>(ops.qs_pk >> 8),
+          ks1);
+      const float v = lane_score_fp4(acc, ops.w);
+      const int col = t * kTile + (lane & 31);
+      const uint64_t c = (static_cast<uint64_t>(order_key32(v)) << 32) | static_cast<uint32_t>(~(col - rs));
+      op(c, lane < 32 && col >= rs && col < re);
+    }
+  };
+
+  if (tx == 0) {
+    s.cursor = 0;
+    s.min_hi = 0xffffffffu;
+    s.max_hi = 0u;
+  }
+  __syncthreads();
+  uint32_t k_min = 0xffffffffu, k_max = 0u;
+  scan([&](uint64_t c, bool live) {
+    if (live) {
+      k_min = min(k_min, static_cast<uint32_t>(c >> 32));
+      k_max = max(k_max, static_cast<uint32_t>(c >> 32));
+    }
+  });
+  k_min = wave_min(k_min);
+  k_max = wave_max(k_max);
+  if (lane == 0) {
+    atomicMin(&s.min_hi, k_min);
+    atomicMax(&s.max_hi, k_max);
+  }
+  __syncthreads();
+  const uint32_t diff = s.min_hi ^ s.max_hi;
+  int hi = diff == 0 ? 32 : 64 - __clz(static_cast<int>(diff));
+  uint64_t prefix = hi >= 64 ? 0ull : ((static_cast<uint64_t>(s.max_hi) << 32) >> hi) << hi;
+  uint32_t want = static_cast<uint32_t>(topk);
+  int lo;
+  for (;;) {
+    lo = max(hi - 8, 0);
+    const uint32_t digit_mask = (1u << (hi - lo)) - 1u;
+    for (int i = tx; i < kRadix; i += Threads)
+      s.hist[i] = 0u;
+    __syncthreads();
+    scan([&](uint64_t c, bool live) {
+      if (live && (hi >= 64 || (c >> hi) == (prefix >> hi))) {
+        atomicAdd(&s.hist[static_cast<uint32_t>(c >> lo) & digit_mask], 1u);
+      }
+    });
+    __syncthreads();
+    find_bin<(Threads < 256 ? Threads : 256)>(s.hist, s.scratch, want, &s.bin, &s.above);
+    __syncthreads();
+    const uint32_t bin = s.bin;
+    prefix |= static_cast<uint64_t>(bin) << lo;
+    want -= s.above;
+    if (s.hist[bin] == want || lo == 0) break;
+    __syncthreads();
+    hi = lo;
+  }
+  scan([&](uint64_t c, bool live) {
+    if (live && (c >> lo) >= (prefix >> lo)) {
+      const uint32_t p = atomicAdd(&s.cursor, 1u);
+      if (p < static_cast<uint32_t>(topk)) o[p] = static_cast<int32_t>(~static_cast<uint32_t>(c)) + base;
+    }
+  });
+}
+
+template <int kSelThreads>
+__global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel_fp4(
+    const uint64_t* __restrict__ cand,
+    const uint32_t* __restrict__ cnt,
+    const int32_t* __restrict__ offsets,
+    int32_t* __restrict__ out,
+    int topk,
+    Fp4ScoreInputs in) {
+  __shared__ SelectSmem s;
+  const int row = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+  const int32_t base = offsets != nullptr ? offsets[row] : 0;
+  int32_t* __restrict__ o = out + static_cast<size_t>(row) * topk;
+
+  const uint32_t total = cnt[row];
+  if (needs_repair(total, topk)) {
+    repair_row_fp4<kSelThreads>(s, in, row, base, o, topk);
+    return;
+  }
+  if (tx == 0) {
+    s.cursor = 0;
+    s.min_hi = 0xffffffffu;
+    s.max_hi = 0u;
+  }
+  __syncthreads();
+  const uint64_t* __restrict__ slab = cand + static_cast<size_t>(row) * kCandCap;
+  const auto composite = [&](uint32_t i, bool low) {
+    const uint32_t pos = low ? static_cast<uint32_t>(slab[i]) : 0u;
+    return (static_cast<uint64_t>(s.key[i]) << 32) | static_cast<uint32_t>(~pos);
+  };
+  uint32_t k_min = 0xffffffffu, k_max = 0u;
+  for (uint32_t i = tx; i < total; i += kSelThreads) {
+    const uint32_t key = order_key32(__uint_as_float(static_cast<uint32_t>(slab[i] >> 32)));
+    s.key[i] = key;
+    k_min = min(k_min, key);
+    k_max = max(k_max, key);
+  }
+  k_min = wave_min(k_min);
+  k_max = wave_max(k_max);
+  if ((tx & 63) == 0) {
+    atomicMin(&s.min_hi, k_min);
+    atomicMax(&s.max_hi, k_max);
+  }
+  __syncthreads();
+  const uint32_t diff = s.min_hi ^ s.max_hi;
+  int hi = diff == 0 ? 32 : 64 - __clz(static_cast<int>(diff));
+  uint64_t prefix = hi >= 64 ? 0ull : ((static_cast<uint64_t>(s.max_hi) << 32) >> hi) << hi;
+  uint32_t want = static_cast<uint32_t>(topk);
+  int lo;
+  for (;;) {
+    lo = max(hi - 8, 0);
+    const uint32_t digit_mask = (1u << (hi - lo)) - 1u;
+    for (uint32_t i = tx; i < kRadix; i += kSelThreads)
+      s.hist[i] = 0u;
+    __syncthreads();
+    for (uint32_t i = tx; i < total; i += kSelThreads) {
+      const uint64_t c = composite(i, lo < 32);
+      if (hi >= 64 || (c >> hi) == (prefix >> hi)) {
+        atomicAdd(&s.hist[static_cast<uint32_t>(c >> lo) & digit_mask], 1u);
+      }
+    }
+    __syncthreads();
+    find_bin<(kSelThreads < 256 ? kSelThreads : 256)>(s.hist, s.scratch, want, &s.bin, &s.above);
+    __syncthreads();
+    const uint32_t bin = s.bin;
+    prefix |= static_cast<uint64_t>(bin) << lo;
+    want -= s.above;
+    if (s.hist[bin] == want || lo == 0) break;
+    __syncthreads();
+    hi = lo;
+  }
+
+  for (uint32_t i = tx; i < total; i += kSelThreads) {
+    const uint32_t pos = static_cast<uint32_t>(slab[i]);
+    const uint64_t c = (static_cast<uint64_t>(s.key[i]) << 32) | static_cast<uint32_t>(~pos);
+    if ((c >> lo) >= (prefix >> lo)) {
+      const uint32_t p = atomicAdd(&s.cursor, 1u);
+      if (p < static_cast<uint32_t>(topk)) o[p] = static_cast<int32_t>(pos) + base;
+    }
+  }
+}
+
+inline auto is_bf16(DLDataType dtype) -> bool {
+  return dtype.lanes == 1 && dtype.bits == 16 && dtype.code == kDLBfloat;
+}
+
+inline auto is_u8(DLDataType dtype) -> bool {
+  return dtype.lanes == 1 && dtype.bits == 8 && dtype.code == kDLUInt;
+}
+
+}  // namespace prefill_filter_topk_fp4_hip_detail
+
+template <int RPW>
+struct PrefillFilterTopkFp4Hip {
+  static void check_inputs(
+      const tvm::ffi::TensorView q_payload,
+      const tvm::ffi::TensorView q_scale,
+      const tvm::ffi::TensorView kv_rows,
+      const tvm::ffi::TensorView weights,
+      const tvm::ffi::TensorView ks,
+      const tvm::ffi::TensorView ke) {
+    using namespace host;
+    using namespace prefill_filter_topk_fp4_hip_detail;
+    const int64_t rows = q_payload.size(0);
+    RuntimeCheck(
+        q_payload.ndim() == 3 && q_payload.size(1) == kHeads && q_payload.size(2) == kQPayloadBytes &&
+            q_payload.is_contiguous() && is_u8(q_payload.dtype()),
+        "q_payload must be dense uint8 [rows, 32, 64]");
+    RuntimeCheck(
+        q_scale.size(0) == rows && q_scale.numel() == rows * kQScaleRowBytes &&
+            q_scale.is_contiguous() && is_u8(q_scale.dtype()),
+        "q_scale must be dense uint8 [rows, 1, 4, 16, 4]");
+    RuntimeCheck(
+        kv_rows.ndim() == 2 && kv_rows.size(1) == kFp4RowBytes && kv_rows.is_contiguous() && is_u8(kv_rows.dtype()),
+        "kv_rows must be dense uint8 [keys, 68]");
+    RuntimeCheck(kv_rows.size(0) >= 1 && kv_rows.size(0) < (int64_t{1} << 24), "kv_rows must hold 1..2^24-1 keys");
+    RuntimeCheck(
+        weights.ndim() == 2 && weights.size(0) == rows && weights.size(1) == kHeads &&
+            weights.is_contiguous() && is_bf16(weights.dtype()),
+        "weights must be dense bf16 [rows, 32]");
+    RuntimeCheck(ks.ndim() == 1 && ks.size(0) == rows && ks.is_contiguous(), "one window start per row");
+    RuntimeCheck(ke.ndim() == 1 && ke.size(0) == rows && ke.is_contiguous(), "one window end per row");
+  }
+
+  static void sample(
+      const tvm::ffi::TensorView q_payload,
+      const tvm::ffi::TensorView q_scale,
+      const tvm::ffi::TensorView kv_rows,
+      const tvm::ffi::TensorView weights,
+      const double weight_scale,
+      const tvm::ffi::TensorView ks,
+      const tvm::ffi::TensorView ke,
+      const tvm::ffi::TensorView sample,
+      const int64_t stride,
+      const int64_t splits) {
+    using namespace host;
+    using namespace prefill_filter_topk_fp4_hip_detail;
+    check_inputs(q_payload, q_scale, kv_rows, weights, ks, ke);
+    const int64_t rows = q_payload.size(0), n_kv = kv_rows.size(0);
+    RuntimeCheck(stride >= 1 && splits >= 1, "stride and splits must be positive");
+    RuntimeCheck(
+        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 &&
+            sample.size(1) >= ((n_kv + stride - 1) / stride + kTile - 1) / kTile * kTile,
+        "sample must be [rows, at least the slots of whole tiles]");
+    if (rows == 0) return;
+    const int64_t groups = (rows + RPW - 1) / RPW;
+    LaunchKernel(static_cast<uint32_t>(groups * splits), 64, q_payload.device())(
+        score_kernel_fp4<RPW, false>,
+        static_cast<const uint8_t*>(q_payload.data_ptr()),
+        static_cast<const uint8_t*>(q_scale.data_ptr()),
+        static_cast<const uint8_t*>(kv_rows.data_ptr()),
+        static_cast<const uint16_t*>(weights.data_ptr()),
+        static_cast<float>(weight_scale),
+        static_cast<const int32_t*>(ks.data_ptr()),
+        static_cast<const int32_t*>(ke.data_ptr()),
+        static_cast<int>(rows),
+        static_cast<int>(n_kv),
+        static_cast<int>(stride),
+        static_cast<float*>(sample.data_ptr()),
+        sample.stride(0),
+        static_cast<const float*>(nullptr),
+        static_cast<uint64_t*>(nullptr),
+        static_cast<uint32_t*>(nullptr),
+        static_cast<int>(splits));
+  }
+
+  static void filter(
+      const tvm::ffi::TensorView q_payload,
+      const tvm::ffi::TensorView q_scale,
+      const tvm::ffi::TensorView kv_rows,
+      const tvm::ffi::TensorView weights,
+      const double weight_scale,
+      const tvm::ffi::TensorView ks,
+      const tvm::ffi::TensorView ke,
+      const tvm::ffi::TensorView thr,
+      const tvm::ffi::TensorView cand,
+      const tvm::ffi::TensorView cnt,
+      const int64_t splits) {
+    using namespace host;
+    using namespace prefill_filter_topk_fp4_hip_detail;
+    check_inputs(q_payload, q_scale, kv_rows, weights, ks, ke);
+    const int64_t rows = q_payload.size(0);
+    RuntimeCheck(thr.ndim() == 1 && thr.size(0) == rows && thr.is_contiguous(), "one threshold per row");
+    RuntimeCheck(
+        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous(),
+        "cand must be a dense [rows, 8192]");
+    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+    RuntimeCheck(splits >= 1, "splits must be positive");
+    if (rows == 0) return;
+    const int64_t groups = (rows + RPW - 1) / RPW;
+    const int64_t chunk = groups < kFilterGroupChunk ? groups : int64_t{kFilterGroupChunk};
+    const int64_t padded_groups = ((groups + chunk - 1) / chunk) * chunk;
+    LaunchKernel(static_cast<uint32_t>(padded_groups * splits), 64, q_payload.device())(
+        score_kernel_fp4<RPW, true>,
+        static_cast<const uint8_t*>(q_payload.data_ptr()),
+        static_cast<const uint8_t*>(q_scale.data_ptr()),
+        static_cast<const uint8_t*>(kv_rows.data_ptr()),
+        static_cast<const uint16_t*>(weights.data_ptr()),
+        static_cast<float>(weight_scale),
+        static_cast<const int32_t*>(ks.data_ptr()),
+        static_cast<const int32_t*>(ke.data_ptr()),
+        static_cast<int>(rows),
+        static_cast<int>(kv_rows.size(0)),
+        1,
+        static_cast<float*>(nullptr),
+        int64_t{0},
+        static_cast<const float*>(thr.data_ptr()),
+        static_cast<uint64_t*>(cand.data_ptr()),
+        static_cast<uint32_t*>(cnt.data_ptr()),
+        static_cast<int>(splits));
+  }
+};
+
+template <int THR, int SEL>
+struct PrefillFilterTopkFp4SelectHip {
+  static void threshold(
+      const tvm::ffi::TensorView sample,
+      const tvm::ffi::TensorView ks,
+      const tvm::ffi::TensorView ke,
+      const tvm::ffi::TensorView thr,
+      const tvm::ffi::TensorView cnt,
+      const int64_t n_kv,
+      const int64_t stride,
+      const int64_t topk,
+      const double sigmas) {
+    PrefillFilterTopkSelectHip<THR, SEL>::threshold(
+        sample, ks, ke, thr, cnt, n_kv, stride, topk, sigmas);
+  }
+
+  static void select(
+      const tvm::ffi::TensorView q_payload,
+      const tvm::ffi::TensorView q_scale,
+      const tvm::ffi::TensorView kv_rows,
+      const tvm::ffi::TensorView weights,
+      const double weight_scale,
+      const tvm::ffi::TensorView ks,
+      const tvm::ffi::TensorView ke,
+      const tvm::ffi::TensorView cand,
+      const tvm::ffi::TensorView cnt,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> offsets,
+      const tvm::ffi::TensorView out) {
+    using namespace host;
+    using namespace prefill_filter_topk_fp4_hip_detail;
+    PrefillFilterTopkFp4Hip<1>::check_inputs(q_payload, q_scale, kv_rows, weights, ks, ke);
+    const int64_t rows = q_payload.size(0);
+    RuntimeCheck(
+        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous(),
+        "cand must be a dense [rows, 8192]");
+    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+    RuntimeCheck(
+        out.ndim() == 2 && out.size(0) == rows && out.is_contiguous() && out.size(1) >= 1 && out.size(1) <= kCandCap,
+        "out must be a dense [rows, topk]");
+    const int32_t* offsets_ptr = nullptr;
+    if (offsets.has_value()) {
+      RuntimeCheck(offsets.value().size(0) >= rows && offsets.value().is_contiguous(), "one output offset per row");
+      offsets_ptr = static_cast<const int32_t*>(offsets.value().data_ptr());
+    }
+    if (rows == 0) return;
+    LaunchKernel(static_cast<uint32_t>(rows), SEL, out.device())(
+        candidate_topk_kernel_fp4<SEL>,
+        static_cast<const uint64_t*>(cand.data_ptr()),
+        static_cast<const uint32_t*>(cnt.data_ptr()),
+        offsets_ptr,
+        static_cast<int32_t*>(out.data_ptr()),
+        static_cast<int>(out.size(1)),
+        Fp4ScoreInputs{
+            static_cast<const uint8_t*>(q_payload.data_ptr()),
+            static_cast<const uint8_t*>(q_scale.data_ptr()),
+            static_cast<const uint8_t*>(kv_rows.data_ptr()),
+            static_cast<const uint16_t*>(weights.data_ptr()),
+            static_cast<float>(weight_scale),
+            static_cast<const int32_t*>(ks.data_ptr()),
+            static_cast<const int32_t*>(ke.data_ptr()),
+            static_cast<int>(kv_rows.size(0))});
+  }
+};
+
+}  // namespace sglang

@@ -1324,6 +1324,7 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.utils import is_gfx95_supported
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1357,22 +1358,56 @@ class ModelRunner:
                 continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
-                m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
+                qrep = dcp_group.all_gather(local.contiguous(), dim=0)
                 # The local q_b_proj rows are this rank's slice of the replica;
                 # alias them so the replica does not double the q_b_proj
                 # footprint.
                 rows = local.shape[0]
                 r = dcp_group.rank_in_group
+                # On gfx950 DSA NoPE layers, merge [q_b_proj_qrep | indexer.wq_b]
+                # into one contiguous weight buffer (0 extra HBM) so DCP decode
+                # computes both projections in one GEMM on q_lora.
+                idx = getattr(m, "indexer", None)
+                if (
+                    is_gfx95_supported()
+                    and getattr(m, "use_dsa", False)
+                    and idx is not None
+                    and getattr(idx, "skip_rope", False)
+                    and getattr(idx, "rocm_nope_prologue", None) is not None
+                    and isinstance(idx.wq_b.quant_method, UnquantizedLinearMethod)
+                    and qrep.dtype == torch.bfloat16
+                    and idx.wq_b.weight.dtype == torch.bfloat16
+                    and qrep.shape[1] == idx.wq_b.weight.shape[1]
+                ):
+                    qrep_rows = qrep.shape[0]
+                    merged = torch.cat([qrep, idx.wq_b.weight.data], dim=0)
+                    m.q_b_wq_b_qrep_weight = merged
+                    m.q_b_proj_qrep_weight = merged[:qrep_rows]
+                    idx.wq_b.weight.data = merged[qrep_rows:]
+                else:
+                    m.q_b_proj_qrep_weight = qrep
                 qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
+            # Store w_kc_qrep / w_vc_qrep K-contiguous so torch.bmm dispatches
+            # to bmm_tn (0 extra VRAM, exact same logical shape [H, K, N]).
+            m.w_kc_qrep = (
+                dcp_group.all_gather(w_kc, dim=0)
+                .transpose(1, 2)
+                .contiguous()
+                .transpose(1, 2)
+            )
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
-                m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+                m.w_vc_qrep = (
+                    dcp_group.all_gather(w_vc, dim=0)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .transpose(1, 2)
+                )
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
@@ -2385,6 +2420,21 @@ class ModelRunner:
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
                 )
+                if (
+                    current_platform.is_rocm()
+                    and self.device == "cuda"
+                    and forward_batch.forward_mode.is_extend()
+                    and forward_batch.seq_lens_cpu is not None
+                    and not torch.cuda.is_current_stream_capturing()
+                    and (
+                        (
+                            forward_batch.input_ids is not None
+                            and forward_batch.input_ids.shape[0] >= 4096
+                        )
+                        or int(forward_batch.seq_lens_cpu.sum().item()) >= 500_000
+                    )
+                ):
+                    self._maybe_release_rocm_fragmented_cache()
 
             if (
                 forward_batch.global_num_tokens_cpu is not None
@@ -2393,6 +2443,50 @@ class ModelRunner:
                 forward_batch.post_forward_mlp_sync_batch(ret)
 
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+
+    def _maybe_release_rocm_fragmented_cache(self) -> None:
+        """Coordinate HIP caching-allocator cleanup across all TP ranks when
+        any rank accumulates >= 6 GiB of cached-free segments.
+
+        Unsynchronized empty_cache() triggers hipFree() while peers still run
+        in-flight collectives or launch the next step's collectives (e.g.,
+        DFlash project_target_hidden), deadlocking ROCm event waits. Fence both
+        sides with torch.cuda.synchronize() + CPU Gloo barriers.
+        """
+        device = torch.cuda.current_device()
+        cached_free = int(
+            torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        )
+        parallel = get_parallel()
+        cpu_group = (
+            parallel.tp_group.cpu_group
+            if parallel.tp_size > 1 and parallel.tp_group is not None
+            else None
+        )
+        max_cached_free = cached_free
+        if cpu_group is not None:
+            t = torch.tensor([cached_free], dtype=torch.int64)
+            dist.all_reduce(t, op=dist.ReduceOp.MAX, group=cpu_group)
+            max_cached_free = int(t.item())
+        if max_cached_free < 2 * (1024**3):
+            return
+        torch.cuda.synchronize(device)
+        if cpu_group is not None:
+            dist.barrier(group=cpu_group)
+        if torch.version.hip is not None:
+            from sglang.kernels.ops.attention.dsa.dcp_prefill_gather_hip import (
+                release_dcp_kv_send_slab,
+            )
+            from sglang.kernels.ops.attention.dsa.prefill_filter_topk_fp4_hip import (
+                release_prefill_filter_fp4_workspace,
+            )
+
+            dev = torch.device("cuda", device)
+            release_dcp_kv_send_slab(dev)
+            release_prefill_filter_fp4_workspace(dev)
+        torch.cuda.empty_cache()
+        if cpu_group is not None:
+            dist.barrier(group=cpu_group)
 
     def sample(
         self,

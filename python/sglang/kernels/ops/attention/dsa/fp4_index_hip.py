@@ -23,12 +23,25 @@ from sglang.kernels.ops.quantization.fp4_indexer_quant import (
 )
 
 PAGE_KEYS = 64
+SUPPORTED_PAGE_SIZES = (8, 64)
 HEAD_DIM = 128
 PAYLOAD_PAGE_BYTES = PAGE_KEYS * HEAD_DIM // 2
 SCALE_PAGE_BYTES = PAGE_KEYS * HEAD_DIM // 32
 # a gathered key: 64 payload bytes, then its 4 exponents in chunk order
 ROW_BYTES = HEAD_DIM // 2 + HEAD_DIM // 32
 _Q_HEADS_PER_PROGRAM = 16
+
+
+def _page_keys_from_buffers(payload: torch.Tensor, scale: torch.Tensor) -> int:
+    assert payload.dtype == scale.dtype == torch.uint8
+    assert payload.ndim == 2 and scale.ndim == 2
+    assert payload.shape[1] % (HEAD_DIM // 2) == 0
+    page_keys = payload.shape[1] // (HEAD_DIM // 2)
+    assert page_keys in SUPPORTED_PAGE_SIZES, (
+        f"unsupported FP4 index-K page_size={page_keys}; expected one of {SUPPORTED_PAGE_SIZES}"
+    )
+    assert scale.shape[1] == page_keys * (HEAD_DIM // 32)
+    return page_keys
 
 
 @dataclass(frozen=True)
@@ -67,6 +80,7 @@ def _q_fp4_head_gate_kernel(
     QS,
     W,
     HEADS: tl.constexpr,
+    Q_STRIDE: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
     SOFTMAX_SCALE: tl.constexpr,
@@ -78,7 +92,7 @@ def _q_fp4_head_gate_kernel(
     h = tl.program_id(1) * HB + tl.arange(0, HB)
     live = h < HEADS
     values = tl.load(
-        Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
+        Q + t * Q_STRIDE + h[:, None] * 128 + tl.arange(0, 128)[None, :],
         mask=live[:, None],
         other=0.0,
     ).to(tl.float32)
@@ -119,7 +133,12 @@ def indexer_q_fp4_head_gate(
     them but without a query scale (the kernels apply the group scales). The prefill kernel reads
     bf16 weights: pass softmax_scale 1 and apply it as its weight_scale."""
     assert query.is_cuda and query.dtype == torch.bfloat16
-    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
+    assert (
+        query.ndim == 3
+        and query.shape[-1] == HEAD_DIM
+        and query.stride(-1) == 1
+        and query.stride(1) == HEAD_DIM
+    )
     tokens, heads, _ = query.shape
     assert heads % 16 == 0 and heads <= 64, (
         f"{heads} heads: AITER takes 16-head groups up to 64"
@@ -139,6 +158,7 @@ def indexer_q_fp4_head_gate(
             scale,
             weights,
             heads,
+            query.stride(0),
             gate.stride(0),
             heads**-0.5,
             softmax_scale,
@@ -148,7 +168,9 @@ def indexer_q_fp4_head_gate(
 
 
 @triton.jit
-def _store_fp4_index_k_kernel(K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr):
+def _store_fp4_index_k_kernel(
+    K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr, PAGE_KEYS: tl.constexpr
+):
     t = tl.program_id(0)
     loc = tl.load(LOC + t).to(tl.int64)
     if loc < 0:
@@ -158,14 +180,42 @@ def _store_fp4_index_k_kernel(K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr):
     packed, packed_sf = quantize_fp4_indexer_row(
         values, v0, v1, BLOCK_N=128, GROUP_N=32, RNE=True
     )
-    page, slot = loc // 64, loc % 64
+    page, slot = loc // PAGE_KEYS, loc % PAGE_KEYS
     byte = tl.arange(0, 64)
-    tl.store(PAYLOAD + page * 4096 + byte // 16 * 1024 + slot * 16 + byte % 16, packed)
     chunks = tl.arange(0, 4)
-    tl.store(
-        SCALE + page * 256 + chunks * 64 + slot % 16 * 4 + slot // 16,
-        ((packed_sf >> (8 * chunks)) & 0xFF).to(tl.uint8),
-    )
+    if PAGE_KEYS >= 64:
+        tl.store(
+            PAYLOAD
+            + page * (PAGE_KEYS * 64)
+            + (byte // 16) * (PAGE_KEYS * 16)
+            + slot * 16
+            + (byte % 16),
+            packed,
+        )
+        tl.store(
+            SCALE
+            + page * (PAGE_KEYS * 4)
+            + chunks * PAGE_KEYS
+            + (slot % 16) * 4
+            + (slot // 16),
+            ((packed_sf >> (8 * chunks)) & 0xFF).to(tl.uint8),
+        )
+    else:
+        # AITER lane-major layout for page_size < 64 (e.g. 8):
+        # [page, k_tile=1, slot%4, chunk, slot//4, byte%16] and [page, k_tile=1, chunk, slot]
+        tl.store(
+            PAYLOAD
+            + page * (PAGE_KEYS * 64)
+            + (slot % 4) * (PAGE_KEYS * 16)
+            + (byte // 16) * (PAGE_KEYS * 4)
+            + (slot // 4) * 16
+            + (byte % 16),
+            packed,
+        )
+        tl.store(
+            SCALE + page * (PAGE_KEYS * 4) + chunks * PAGE_KEYS + slot,
+            ((packed_sf >> (8 * chunks)) & 0xFF).to(tl.uint8),
+        )
 
 
 def store_fp4_index_k(
@@ -173,44 +223,69 @@ def store_fp4_index_k(
 ) -> None:
     """Quantize [T, 128] keys into their pages at row ``loc``; a negative loc skips the key."""
     assert key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
-    assert payload.dtype == scale.dtype == torch.uint8
-    assert payload.shape[1:] == (PAYLOAD_PAGE_BYTES,) and scale.shape[1:] == (
-        SCALE_PAGE_BYTES,
-    )
+    page_keys = _page_keys_from_buffers(payload, scale)
     tokens = min(key.shape[0], loc.shape[0])
     if tokens:
-        _store_fp4_index_k_kernel[(tokens,)](key, loc, payload, scale, key.stride(0))
+        _store_fp4_index_k_kernel[(tokens,)](
+            key, loc, payload, scale, key.stride(0), page_keys
+        )
 
 
 @triton.jit
 def _gather_fp4_rows_kernel(
-    PAYLOAD, SCALE, TABLE, LENS, CU, OUT, TABLE_STRIDE, BLOCK: tl.constexpr
+    PAYLOAD,
+    SCALE,
+    TABLE,
+    LENS,
+    CU,
+    OUT,
+    TABLE_STRIDE,
+    BLOCK: tl.constexpr,
+    PAGE_KEYS: tl.constexpr,
 ):
     b = tl.program_id(0)
     rows = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     valid = rows < tl.load(LENS + b)
-    page = tl.load(TABLE + b * TABLE_STRIDE + rows // 64, valid, 0).to(tl.int64)
-    slot = rows % 64
+    page = tl.load(TABLE + b * TABLE_STRIDE + rows // PAGE_KEYS, valid, 0).to(tl.int64)
+    slot = rows % PAGE_KEYS
     dst = (tl.load(CU + b) + rows).to(tl.int64) * 68
     byte = tl.arange(0, 64)
-    keys = tl.load(
-        PAYLOAD
-        + page[:, None] * 4096
-        + byte[None, :] // 16 * 1024
-        + slot[:, None] * 16
-        + byte[None, :] % 16,
-        valid[:, None],
-    )
-    tl.store(OUT + dst[:, None] + byte[None, :], keys, valid[:, None])
     chunks = tl.arange(0, 4)
-    exps = tl.load(
-        SCALE
-        + page[:, None] * 256
-        + chunks[None, :] * 64
-        + slot[:, None] % 16 * 4
-        + slot[:, None] // 16,
-        valid[:, None],
-    )
+    if PAGE_KEYS >= 64:
+        keys = tl.load(
+            PAYLOAD
+            + page[:, None] * (PAGE_KEYS * 64)
+            + (byte[None, :] // 16) * (PAGE_KEYS * 16)
+            + slot[:, None] * 16
+            + (byte[None, :] % 16),
+            valid[:, None],
+        )
+        exps = tl.load(
+            SCALE
+            + page[:, None] * (PAGE_KEYS * 4)
+            + chunks[None, :] * PAGE_KEYS
+            + (slot[:, None] % 16) * 4
+            + (slot[:, None] // 16),
+            valid[:, None],
+        )
+    else:
+        keys = tl.load(
+            PAYLOAD
+            + page[:, None] * (PAGE_KEYS * 64)
+            + (slot[:, None] % 4) * (PAGE_KEYS * 16)
+            + (byte[None, :] // 16) * (PAGE_KEYS * 4)
+            + (slot[:, None] // 4) * 16
+            + (byte[None, :] % 16),
+            valid[:, None],
+        )
+        exps = tl.load(
+            SCALE
+            + page[:, None] * (PAGE_KEYS * 4)
+            + chunks[None, :] * PAGE_KEYS
+            + slot[:, None],
+            valid[:, None],
+        )
+    tl.store(OUT + dst[:, None] + byte[None, :], keys, valid[:, None])
     tl.store(OUT + dst[:, None] + 64 + chunks[None, :], exps, valid[:, None])
 
 
@@ -223,19 +298,33 @@ def gather_fp4_index_k_rows(
     max_len: int,
 ) -> torch.Tensor:
     """Each request's first ``lens`` keys from its pages, back to back as [total, 68] bytes."""
+    page_keys = _page_keys_from_buffers(payload, scale)
     out = torch.empty((total, ROW_BYTES), dtype=torch.uint8, device=payload.device)
     if total:
         cu = torch.cumsum(lens, 0, dtype=torch.int64) - lens
         block = 32
         _gather_fp4_rows_kernel[(lens.shape[0], triton.cdiv(max_len, block))](
-            payload, scale, page_table, lens, cu, out, page_table.stride(0), block
+            payload,
+            scale,
+            page_table,
+            lens,
+            cu,
+            out,
+            page_table.stride(0),
+            block,
+            page_keys,
         )
     return out
 
 
 @lru_cache(maxsize=1024)
 def _rowgroup_plan(
-    num_seqs: int, max_qlen: int, num_rows: int, heads: int, max_seq_len: int
+    num_seqs: int,
+    max_qlen: int,
+    num_rows: int,
+    heads: int,
+    max_seq_len: int,
+    page_size: int = PAGE_KEYS,
 ):
     from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_rowgroup import (
         make_fp4_mqa_plan,
@@ -246,7 +335,7 @@ def _rowgroup_plan(
         max_qlen=max_qlen,
         num_rows=num_rows,
         heads=heads,
-        page_size=PAGE_KEYS,
+        page_size=page_size,
         max_seq_len=max_seq_len,
     )
 
@@ -267,20 +356,26 @@ def fp4_paged_mqa_logits(
         flydsl_pa_mqa_logits_fp4_rowgroup,
     )
 
+    page_keys = _page_keys_from_buffers(payload, scale)
     rows, heads = query.shape[:2]
     num_seqs = block_tables.shape[0]
     plan = _rowgroup_plan(
-        num_seqs, max(1, rows // max(num_seqs, 1)), rows, heads, max_seq_len
+        num_seqs, max(1, rows // max(num_seqs, 1)), rows, heads, max_seq_len, page_keys
     )
     logits = torch.empty(
         (rows, max_seq_len), dtype=torch.float32, device=payload.device
+    )
+    kv_view = (
+        payload.view(-1, 1, 4, page_keys, 16)
+        if page_keys >= 64
+        else payload.view(-1, 1, 4, 4, page_keys // 4, 16)
     )
     return flydsl_pa_mqa_logits_fp4_rowgroup(
         plan,
         query.payload,
         query.scale,
-        payload.view(-1, 1, 4, PAGE_KEYS, 16),
-        scale.view(-1, 1, 4, PAGE_KEYS),
+        kv_view,
+        scale.view(-1, 1, 4, page_keys),
         block_tables,
         weights,
         query_start_loc,
@@ -327,6 +422,14 @@ def stage_fp4_index_k_rows(rows: torch.Tensor) -> Fp4IndexKeys:
     return Fp4IndexKeys(payload, scale, n)
 
 
+def _get_fp4_logits_buf(
+    device: torch.device, rows: int, num_keys: int
+) -> torch.Tensor:
+    from sglang.kernels.ops.prefill_scratch_hip import get_prefill_scratch_bytes
+
+    return get_prefill_scratch_bytes(device, rows * num_keys * 4).view(torch.float32).view(rows, num_keys)
+
+
 def fp4_ragged_mqa_logits(
     query: Fp4IndexQuery,
     weights: torch.Tensor,
@@ -336,6 +439,7 @@ def fp4_ragged_mqa_logits(
     ke: torch.Tensor,
     plans: Optional[dict] = None,
     ks_cpu: Optional[torch.Tensor] = None,
+    plan_key: Optional[tuple] = None,
 ) -> torch.Tensor:
     """Prefill logits [rows, num_keys] of each row over keys [ks, ke), as fp8_mqa_logits
     lays them out; AITER writes only each row's window. weights: bf16 [rows, H], scaled
@@ -343,13 +447,15 @@ def fp4_ragged_mqa_logits(
     ks/ke these rows slice, keeps their schedules for the batch's other layers.
     ks_cpu: ks on the host, read back when None."""
     rows = query.shape[0]
-    logits = torch.empty(
-        (rows, keys.num_keys), dtype=torch.float32, device=keys.payload.device
-    )
+    logits = _get_fp4_logits_buf(keys.payload.device, rows, keys.num_keys)
     if rows == 0:
         return logits
     # ks/ke rows of the batch's metadata, read the same by every layer
-    key = (ks.data_ptr(), ke.data_ptr(), rows, keys.payload.shape[0], keys.num_keys)
+    key = (
+        (plan_key, rows, keys.payload.shape[0], keys.num_keys)
+        if plan_key is not None
+        else (ks.data_ptr(), ke.data_ptr(), rows, keys.payload.shape[0], keys.num_keys)
+    )
     runs = None if plans is None else plans.get(key)
     if runs is None:
         runs = _fp4_request_runs(keys, ks, ke, ks_cpu)
@@ -472,11 +578,11 @@ def check_pool(dcp_replicated: bool, index_kpool: int, page_size: int) -> None:
         and aiter_has_fp4_mqa_logits()
         and not dcp_replicated
         and index_kpool == 1
-        and page_size == 64
+        and page_size in SUPPORTED_PAGE_SIZES
     ):
         raise ValueError(
-            "--enable-dsa-fp4-indexer needs AITER's FP4 logits (ROCm gfx950) on 64-key "
-            "pages with index_kpool=1 and non-replicated index-K"
+            "--enable-dsa-fp4-indexer needs AITER's FP4 logits (ROCm gfx950) on "
+            f"{SUPPORTED_PAGE_SIZES}-key pages with index_kpool=1 and non-replicated index-K"
         )
 
 

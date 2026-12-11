@@ -33,6 +33,8 @@ def _module() -> Module:
             ("sort", "K3A8W4MoE::sort"),
             ("gateup", "K3A8W4MoE::gateup"),
             ("down", "K3A8W4MoE::down"),
+            ("gateup_a4w4", "K3A8W4MoE::gateup_a4w4"),
+            ("down_a4w4", "K3A8W4MoE::down_a4w4"),
             ("reduce", "K3A8W4MoE::reduce"),
         ],
         extra_cuda_cflags=["-O3"],
@@ -50,17 +52,37 @@ def pick_block_m(num_tokens: int, top_k: int, num_experts: int) -> int:
     return 64
 
 
-def _sort_routes(topk_ids, *, num_experts: int, block_m: int):
+def _sort_routes(
+    topk_ids, topk_weights=None, *, num_experts: int, hidden: int = 3584, block_m: int
+):
     """(sorted_ids, expert_ids, num_valid) in AITER's moe_sorting format, padded per block_m."""
-    # AITER's buffer sizes: every expert padded to whole blocks
-    num_routes, top_k = topk_ids.numel(), topk_ids.shape[1]
-    rows = -(-(num_routes + num_experts * block_m - top_k) // block_m) * block_m
-    dev = topk_ids.device
-    sorted_ids = torch.empty(rows, dtype=torch.int32, device=dev)
-    expert_ids = torch.empty(rows // block_m, dtype=torch.int32, device=dev)
-    num_valid = torch.empty(2, dtype=torch.int32, device=dev)
-    count = torch.zeros(num_experts, dtype=torch.int32, device=dev)
-    _module().sort(topk_ids, sorted_ids, expert_ids, num_valid, count, block_m)
+    if num_experts <= 1024:
+        # AITER's buffer sizes: every expert padded to whole blocks
+        num_routes, top_k = topk_ids.numel(), topk_ids.shape[1]
+        rows = -(-(num_routes + num_experts * block_m - top_k) // block_m) * block_m
+        dev = topk_ids.device
+        sorted_ids = torch.empty(rows, dtype=torch.int32, device=dev)
+        expert_ids = torch.empty(rows // block_m, dtype=torch.int32, device=dev)
+        num_valid = torch.empty(2, dtype=torch.int32, device=dev)
+        count = torch.zeros(num_experts, dtype=torch.int32, device=dev)
+        _module().sort(topk_ids, sorted_ids, expert_ids, num_valid, count, block_m)
+        return sorted_ids, expert_ids, num_valid
+    from aiter.fused_moe import moe_sorting
+
+    weights = (
+        topk_weights
+        if topk_weights is not None
+        else torch.ones(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
+    )
+    sorted_ids, _, expert_ids, num_valid, _ = moe_sorting(
+        topk_ids,
+        weights,
+        num_experts,
+        hidden,
+        torch.bfloat16,
+        block_size=block_m,
+        accumulate=False,
+    )
     return sorted_ids, expert_ids, num_valid
 
 
@@ -70,6 +92,17 @@ def quant_mxfp8(x: torch.Tensor):
     from aiter.ops.quant import per_1x32_mx_quant_hip
 
     q, s = per_1x32_mx_quant_hip(x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0)
+    return q.view(torch.uint8), s.view(torch.uint8)
+
+
+def quant_mxfp4(x: torch.Tensor):
+    """[T, K] bf16 -> ([T, K/2] fp4x2, [T, K/32] e8m0) as uint8, AITER's A4W4 activation quant."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+
+    q, s = per_1x32_mx_quant_hip(
+        x, quant_dtype=dtypes.fp4x2, scale_type=dtypes.fp8_e8m0
+    )
     return q.view(torch.uint8), s.view(torch.uint8)
 
 
@@ -207,6 +240,115 @@ def k3_a8w4_moe(
         topk_weights,
         block_m=block_m,
         seg_blocks=_DOWN_SEG_BLOCKS,
+    )
+    _module().reduce(y, topk_weights, pos, out, _Y_CHUNK_COLS)
+    return out
+
+
+def pick_block_m_a4w4(
+    num_tokens: int, top_k: int, num_experts: int, hidden: int
+) -> int:
+    rows_per_expert = num_tokens * top_k / num_experts
+    if rows_per_expert <= 4:
+        return 16
+    if rows_per_expert <= 32:
+        return 32
+    # BM=128 halves weight HBM reads when experts fill 1 block (~64..115 rows)
+    # or >=3 blocks (>=220 rows, e.g. 16k/32k chunks), avoiding 2-block (~146 rows)
+    # padding overhead, while keeping each 512-col y chunk under the 4 GiB SRD limit.
+    max_rows_128 = -(-(num_tokens * top_k + num_experts * 128 - top_k) // 128) * 128
+    if (
+        (56 <= rows_per_expert <= 115 or rows_per_expert >= 220)
+        and max_rows_128 * _Y_CHUNK_COLS * 2 < (1 << 32)
+    ):
+        return 128
+    return 64
+
+
+def _get_a4w4_y_buf(device: torch.device, rows: int, n: int) -> torch.Tensor:
+    from sglang.kernels.ops.prefill_scratch_hip import get_prefill_scratch_bytes
+
+    return (
+        get_prefill_scratch_bytes(device, rows * n * 2)
+        .view(torch.bfloat16)
+        .view(rows, n)
+    )
+
+
+def k3_a4w4_moe(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    beta: float,
+    linear_beta: float,
+    out: Optional[torch.Tensor] = None,
+    a_mx: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    block_m_override: Optional[int] = None,
+) -> torch.Tensor:
+    """Routed experts of one K3 MoE layer in A4W4 (MXFP4 activations x MXFP4 weights)
+    on AITER's A8W4 GU-interleaved preshuffled weights."""
+    num_tokens, hidden = hidden_states.shape
+    num_experts = w13.shape[0]
+    if out is None:
+        out = torch.empty(
+            num_tokens,
+            w2.shape[1],
+            dtype=torch.bfloat16,
+            device=hidden_states.device,
+        )
+    if num_tokens == 0:
+        return out
+    block_m = (
+        block_m_override
+        if block_m_override is not None
+        else pick_block_m_a4w4(num_tokens, topk_ids.shape[1], num_experts, w2.shape[1])
+    )
+    sorted_ids, expert_ids, num_valid = _sort_routes(
+        topk_ids, topk_weights, num_experts=num_experts, hidden=hidden, block_m=block_m
+    )
+    a, a_scale = quant_mxfp4(hidden_states) if a_mx is None else a_mx
+    inter_dim = w13.shape[1] // 2
+    rows = expert_ids.shape[0] * block_m
+    inter = torch.empty(rows, inter_dim // 2, dtype=torch.uint8, device=a.device)
+    inter_scale = torch.empty(rows, inter_dim // 32, dtype=torch.uint8, device=a.device)
+    _module().gateup_a4w4(
+        a,
+        a_scale,
+        w13.view(torch.uint8),
+        w13_scale.view(torch.uint8),
+        sorted_ids,
+        expert_ids,
+        num_valid,
+        inter,
+        inter_scale,
+        block_m,
+        float(beta),
+        float(linear_beta),
+    )
+    dev = inter.device
+    max_items = -(-expert_ids.shape[0] // _DOWN_SEG_BLOCKS) + w2.shape[0]
+    work = torch.empty(4 * (1 + max_items), dtype=torch.int32, device=dev)
+    y = _get_a4w4_y_buf(dev, sorted_ids.shape[0], w2.shape[1])
+    pos = torch.empty(num_tokens * topk_weights.shape[1], dtype=torch.int32, device=dev)
+    _module().down_a4w4(
+        inter,
+        inter_scale,
+        w2.view(torch.uint8),
+        w2_scale.view(torch.uint8),
+        sorted_ids,
+        expert_ids,
+        num_valid,
+        y,
+        pos,
+        topk_weights,
+        work,
+        block_m,
+        _DOWN_SEG_BLOCKS,
     )
     _module().reduce(y, topk_weights, pos, out, _Y_CHUNK_COLS)
     return out

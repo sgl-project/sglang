@@ -6,8 +6,14 @@ from typing import Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.speculative.dflash_mla_ctx import stacked_latent_rmsnorm
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+from sglang.kernels.ops.speculative.dflash_mla_ctx import (
+    fused_norm_rope_write_ctx_kv_fp8,
+    stacked_latent_rmsnorm,
+    write_ctx_kv_fp8,
+)
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MLATokenToKVPool
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -56,6 +62,11 @@ class MlaContextKV:
             [a.kv_a_layernorm.weight for a in attns]
         ).contiguous()
         self.rotary_emb = a0.rotary_emb
+        # one-launch write (_fused_write_ok): decided on the first write
+        self._fused_write_pool = None
+        self._fused_write_static = False
+        self._layer_buffer_ptrs: Optional[torch.Tensor] = None
+        self._layer_buffer_stride = 0
 
     @classmethod
     def for_worker(cls, worker) -> Optional["MlaContextKV"]:
@@ -127,6 +138,9 @@ class MlaContextKV:
     ) -> None:
         """Every layer's context-KV rows into the committed prefix of each
         cache_loc_2d row; set_mla_kv_buffer_prefix_valid's masking, built once."""
+        if self._fused_write_ok(pool, cache_loc_2d, commit_lens):
+            self._write_fused(positions, hidden, cache_loc_2d, commit_lens)
+            return
         k_nope, k_pe = self.project_all(positions, hidden)
         offsets = torch.arange(cache_loc_2d.shape[1], device=cache_loc_2d.device)
         loc = KVWriteLoc(
@@ -135,3 +149,149 @@ class MlaContextKV:
         )
         for i, attn in enumerate(self.attns):
             pool.set_mla_kv_buffer(attn.attn_mqa, loc, k_nope[i], k_pe[i])
+
+    def _fused_write_ok(self, pool, cache_loc_2d, commit_lens) -> bool:
+        """Whether one launch can write every layer's rows exactly as the
+        per-layer set_mla_kv_buffer calls would (the fp8 cast-on-write door)."""
+        if pool is not self._fused_write_pool:
+            # raw buffer addresses are cached per pool
+            self._fused_write_pool = pool
+            fusable = (
+                envs.SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE.get()
+                and isinstance(pool, MLATokenToKVPool)
+                and type(pool).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
+                and type(pool)._write_mla_kv_buffer
+                is MLATokenToKVPool._write_mla_kv_buffer
+                and pool.rocm_fp8_cast_on_write
+                # write_ctx_kv_fp8 casts bf16 rows to e4m3fn
+                and pool.dtype == torch.float8_e4m3fn
+                and self.kv_a_weight.dtype == torch.bfloat16
+                and not pool.use_dsa
+                and not pool.dsa_kv_cache_store_fp8
+            )
+            if fusable:
+                layer_buffers = [
+                    pool.kv_buffer[a.attn_mqa.layer_id - pool.start_layer]
+                    for a in self.attns
+                ]
+                first = layer_buffers[0]
+                fusable = all(
+                    buffer.element_size() == 1
+                    and paged_layout(buffer) is None
+                    and buffer.stride(0) == first.stride(0)
+                    and buffer.shape[-1] >= self.R + self.P
+                    for buffer in layer_buffers
+                )
+                if fusable:
+                    self._layer_buffer_ptrs = torch.tensor(
+                        [buffer.data_ptr() for buffer in layer_buffers],
+                        dtype=torch.int64,
+                        device=first.device,
+                    )
+                    self._layer_buffer_stride = first.stride(0)
+                    # the pool's owner rule (_write_mla_kv_buffer): rank loc % span
+                    self._dcp_world = pool._write_loc_dcp_span
+                    self._dcp_rank = (
+                        get_parallel().attn_dcp_rank if self._dcp_world > 1 else 0
+                    )
+            self._fused_write_static = fusable
+            if get_parallel().tp_rank == 0:
+                logger.info("DFLASH MLA context KV one-launch write: %s", fusable)
+        return (
+            self._fused_write_static
+            and cache_loc_2d.is_contiguous()
+            and commit_lens.dim() == 1
+            and commit_lens.is_contiguous()
+            and commit_lens.shape[0] == cache_loc_2d.shape[0]
+        )
+
+    def _fused_rope_tables(
+        self,
+    ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        rope = self.rotary_emb
+        if type(rope).__name__ not in (
+            "RotaryEmbedding",
+            "YaRNScalingRotaryEmbedding",
+            "DeepseekScalingRotaryEmbedding",
+        ):
+            return None
+        if not (
+            getattr(rope, "rotary_dim", None) == self.P
+            and getattr(rope, "head_size", None) == self.P
+            and hasattr(rope, "is_neox_style")
+            and self.P >= 2
+            and (self.P & (self.P - 1) == 0)
+        ):
+            return None
+        cache = getattr(rope, "cos_sin_cache", None)
+        if (
+            isinstance(cache, torch.Tensor)
+            and cache.is_cuda
+            and cache.is_contiguous()
+            and cache.ndim == 2
+            and cache.shape[1] == self.P
+        ):
+            return cache, None
+        cos_cache = getattr(rope, "cos_cache", None)
+        sin_cache = getattr(rope, "sin_cache", None)
+        half = self.P // 2
+        if (
+            isinstance(cos_cache, torch.Tensor)
+            and isinstance(sin_cache, torch.Tensor)
+            and cos_cache.is_cuda
+            and sin_cache.is_cuda
+            and cos_cache.is_contiguous()
+            and sin_cache.is_contiguous()
+            and cos_cache.shape == sin_cache.shape
+            and cos_cache.shape[-1] == half
+            and cos_cache.numel() == cos_cache.shape[0] * half
+        ):
+            return cos_cache, sin_cache
+        return None
+
+    def _write_fused(self, positions, hidden, cache_loc_2d, commit_lens):
+        n, L, R, P = hidden.shape[0], len(self.attns), self.R, self.P
+        if (
+            n <= 512
+            and hidden.is_cuda
+            and hidden.dtype == self.kv_a_weight.dtype == torch.bfloat16
+        ):
+            from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+            lat = a16w16_linear(hidden, self.kv_a_weight).view(n, L, R + P)
+        else:
+            lat = F.linear(hidden, self.kv_a_weight).view(n, L, R + P)
+        rope_tables = self._fused_rope_tables()
+        if rope_tables is not None:
+            cos_or_cs, sin_cache = rope_tables
+            fused_norm_rope_write_ctx_kv_fp8(
+                lat,
+                self.norm_weight,
+                self.eps,
+                cos_or_cs,
+                positions.contiguous(),
+                self._layer_buffer_ptrs,
+                self._layer_buffer_stride,
+                cache_loc_2d,
+                commit_lens,
+                is_neox_style=bool(self.rotary_emb.is_neox_style),
+                dcp_world_size=self._dcp_world,
+                dcp_rank=self._dcp_rank,
+                sin_cache=sin_cache,
+            )
+            return
+        k_nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
+        k_pe = lat[..., R:].contiguous()
+        _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
+        # [n, L, P] read as [L, n, P]: no transpose copy
+        k_pe = k_pe.view(n, L, P).transpose(0, 1)
+        write_ctx_kv_fp8(
+            self._layer_buffer_ptrs,
+            self._layer_buffer_stride,
+            k_nope,
+            k_pe,
+            cache_loc_2d,
+            commit_lens,
+            dcp_world_size=self._dcp_world,
+            dcp_rank=self._dcp_rank,
+        )

@@ -8,6 +8,8 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling.topk import radix_topk
@@ -981,6 +983,131 @@ def can_dflash_use_fused_qkv_proj(qkv_proj: Any) -> Tuple[bool, str]:
     return True, ""
 
 
+@triton.jit
+def _assemble_dflash_noise_embeds_kernel(
+    BONUS_EMBEDS,  # [bs, H]
+    MASK_VEC,  # [H] (already multiplied by noise_scale)
+    OUT,  # [bs * block_size, H]
+    bonus_stride0,
+    H,
+    block_size,
+    noise_scale,
+    HAS_SCALE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row_idx = tl.program_id(0)
+    h_tile = tl.program_id(1)
+    cols = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = cols < H
+    b = row_idx // block_size
+    slot = row_idx - b * block_size
+    if slot == 0:
+        val = tl.load(BONUS_EMBEDS + b * bonus_stride0 + cols, mask=mask, other=0.0)
+        if HAS_SCALE:
+            val = (val.to(tl.float32) * noise_scale).to(OUT.dtype.element_ty)
+    else:
+        val = tl.load(MASK_VEC + cols, mask=mask, other=0.0)
+    tl.store(OUT + row_idx * H + cols, val, mask=mask)
+
+
+def assemble_dflash_noise_embeds(
+    bonus_embeds: torch.Tensor,
+    mask_vec: torch.Tensor,
+    block_size: int,
+    noise_scale: float = 1.0,
+) -> torch.Tensor:
+    """Assemble ``[bs * block_size, H]`` draft input embeddings from ``[bs, H]``
+    bonus-token embeddings and the pre-cached (pre-scaled) ``[H]`` mask vector.
+    """
+    bs, hidden = bonus_embeds.shape
+    out = bonus_embeds.new_empty((bs * block_size, hidden))
+    if bs == 0:
+        return out
+    if bonus_embeds.is_cuda and bonus_embeds.stride(-1) == 1 and mask_vec.is_contiguous():
+        block_h = 1024
+        _assemble_dflash_noise_embeds_kernel[
+            (bs * block_size, triton.cdiv(hidden, block_h))
+        ](
+            bonus_embeds,
+            mask_vec,
+            out,
+            bonus_embeds.stride(0),
+            hidden,
+            block_size,
+            float(noise_scale),
+            HAS_SCALE=(noise_scale != 1.0),
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+        return out
+    out_3d = out.view(bs, block_size, hidden)
+    out_3d[:, 0].copy_(
+        bonus_embeds * noise_scale if noise_scale != 1.0 else bonus_embeds
+    )
+    if block_size > 1:
+        out_3d[:, 1:].copy_(mask_vec.view(1, 1, hidden).expand(bs, block_size - 1, hidden))
+    return out
+
+
+@triton.jit
+def _dflash_simulated_accept_triton_kernel(
+    candidates_ptr,
+    target_bonus_ptr,
+    prefix_lens_ptr,
+    num_correct_out_ptr,
+    accept_lens_out_ptr,
+    bonus_out_ptr,
+    accept_tokens_out_ptr,
+    new_seq_lens_out_ptr,
+    cand_stride0,
+    tb_stride0,
+    out_stride0,
+    bs,
+    block_size,
+    forced_num_correct,
+    forced_num_accept,
+    fixed_token,
+    USE_REAL_DRAFT: tl.constexpr,
+    HAS_NEW_SEQ_LENS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= bs:
+        return
+    tl.store(num_correct_out_ptr + row, forced_num_correct)
+    tl.store(accept_lens_out_ptr + row, forced_num_accept)
+    if HAS_NEW_SEQ_LENS:
+        plen = tl.load(prefix_lens_ptr + row)
+        tl.store(new_seq_lens_out_ptr + row, plen + forced_num_accept)
+    cols = tl.arange(0, BLOCK_SIZE)
+    col_mask = cols < block_size
+    if USE_REAL_DRAFT:
+        bonus = tl.load(target_bonus_ptr + row * tb_stride0)
+        tl.store(bonus_out_ptr + row, bonus)
+        cand = tl.load(
+            candidates_ptr + row * cand_stride0 + cols + 1,
+            mask=cols < forced_num_correct,
+            other=0,
+        )
+        tok = tl.where(
+            cols < forced_num_correct,
+            cand,
+            tl.where(cols == forced_num_correct, bonus.to(cand.dtype), 0),
+        )
+        tl.store(
+            accept_tokens_out_ptr + row * out_stride0 + cols,
+            tok,
+            mask=col_mask,
+        )
+    else:
+        tl.store(bonus_out_ptr + row, fixed_token)
+        tl.store(
+            accept_tokens_out_ptr + row * out_stride0 + cols,
+            fixed_token,
+            mask=col_mask,
+        )
+
+
 def apply_dflash_simulated_acceptance(
     *,
     candidates: torch.Tensor,
@@ -1037,6 +1164,37 @@ def apply_dflash_simulated_acceptance(
             new_seq_lens_out=new_seq_lens,
         )
         return new_seq_lens
+
+    if candidates.is_cuda and accept_tokens.is_cuda:
+        has_new = prefix_lens is not None and new_seq_lens is not None
+        tb_ptr = (
+            target_bonus_tokens
+            if (real_draft_tokens and target_bonus_tokens is not None)
+            else bonus_tokens
+        )
+        _dflash_simulated_accept_triton_kernel[(bs,)](
+            candidates,
+            tb_ptr,
+            prefix_lens if has_new else bonus_tokens,
+            num_correct_drafts,
+            accept_lens,
+            bonus_tokens,
+            accept_tokens,
+            new_seq_lens if has_new else bonus_tokens,
+            candidates.stride(0),
+            tb_ptr.stride(0),
+            accept_tokens.stride(0),
+            bs,
+            block_size,
+            forced_num_correct_drafts,
+            forced_num_accept_tokens,
+            fixed_token_id,
+            USE_REAL_DRAFT=real_draft_tokens,
+            HAS_NEW_SEQ_LENS=has_new,
+            BLOCK_SIZE=triton.next_power_of_2(block_size),
+            num_warps=1,
+        )
+        return new_seq_lens if has_new else None
 
     num_correct_drafts.fill_(forced_num_correct_drafts)
     accept_lens.fill_(forced_num_accept_tokens)

@@ -1224,6 +1224,8 @@ class SchedulerBatchResultProcessor:
             return
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        if result.side_stream_done is not None:
+            result.side_stream_done.synchronize()
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         logits_output = result.logits_output
@@ -1320,6 +1322,8 @@ class SchedulerBatchResultProcessor:
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        if result.side_stream_done is not None:
+            result.side_stream_done.synchronize()
 
         self.output_streamer._stream_output_generation(
             batch.reqs, batch.return_logprob, is_idle_batch=True
@@ -1332,6 +1336,8 @@ class SchedulerBatchResultProcessor:
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        if result.side_stream_done is not None:
+            result.side_stream_done.synchronize()
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output

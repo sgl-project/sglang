@@ -1999,6 +1999,14 @@ class HybridLinearAttnBackend(AttentionBackend):
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
+            lazy_armed = (
+                ring_indices is None
+                and getattr(mamba_pool, "_kda_lazy_fold_armed", False)
+                and getattr(mamba_pool, "replayssm_pending_accept_len", None)
+                is not None
+            )
+            if lazy_armed:
+                mamba_pool._kda_lazy_fold_dirty = True
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
@@ -2009,6 +2017,12 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                pending_accept_len=(
+                    mamba_pool.replayssm_pending_accept_len if lazy_armed else None
+                ),
+                lazy_start_layer=(
+                    mamba_pool._kda_lazy_start_layer if lazy_armed else 0
+                ),
             )
             return
 

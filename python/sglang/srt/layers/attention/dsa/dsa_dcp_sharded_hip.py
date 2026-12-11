@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _candidates_to_slots_kernel,
     _gather_candidates_kernel,
     _pack_candidates_kernel,
+    dcp_global_slots_hip,
     dcp_global_slots_localized_hip,
     dcp_local_candidates_hip,
     supports_dcp_topk_hip,
@@ -51,8 +52,59 @@ class DcpTopKHip:
     exchange and exact merge, then this rank's slots compacted with their counts,
     as ``DcpFusedTopK`` returns them. Any row count and context length."""
 
-    def __init__(self, page_size: int):
+    def __init__(self, page_size: int, max_rows: int = 0):
         self.page_size = page_size
+        self._ll_comm = None
+        # Pre-allocate the one-launch local top-k arrival counters eagerly so
+        # graph-captured DCP verify steps always take the fused launch.
+        if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+            from sglang.kernels.ops.attention.dsa.dcp_topk_hip import _arrivals
+
+            device = torch.device("cuda", torch.cuda.current_device())
+            _arrivals(device, 1)
+            self._init_ll_comm(device, max_rows)
+
+    def _init_ll_comm(self, device: torch.device, max_rows: int) -> None:
+        from sglang.kernels.ops.attention.dsa import dcp_ll_topk_hip as ll
+        from sglang.srt.runtime_context import get_device, get_exec
+        from sglang.srt.utils import print_info_once
+
+        parallel = get_parallel()
+        dcp_group = getattr(parallel, "dcp_group", None)
+        try:
+            disable_ar = get_exec().comm.disable_custom_all_reduce
+            deadline_s = min(60.0, 0.5 * get_device().watchdog_timeout)
+        except ValueError:
+            disable_ar = False
+            deadline_s = 30.0
+        if (
+            max_rows <= 0
+            or dcp_group is None
+            or dcp_group.cpu_group is None
+            or parallel.attn_dcp_size not in ll.WORLD_SIZES
+            or disable_ar
+        ):
+            return
+        # Persistent grid caps active CTAs at resident hardware capacity so
+        # any row count (e.g. bs=48/64 x L=6 = 288/384 rows) stays co-resident
+        # across all ranks without deadlocking.
+        comm = ll.create_dcp_ll_topk_comm(
+            dcp_group.cpu_group,
+            device,
+            max_rows,
+            deadline_s=deadline_s,
+        )
+        if comm is None:
+            print_info_once(
+                "DSA DCP LL top-k off: no aiter custom all-reduce on the DCP group, using all-gather top-k"
+            )
+            return
+        ll.warm_dcp_ll_topk(comm, device, self.page_size)
+        self._ll_comm = comm
+        print_info_once(
+            f"DSA DCP LL top-k enabled: world={comm.world_size}, max_rows={comm.max_rows}, "
+            f"scratch={ll.scratch_bytes(comm.world_size, comm.max_rows) / (1024 * 1024):.1f} MiB"
+        )
 
     def usable(self, rows: int) -> bool:
         return True
@@ -74,10 +126,34 @@ class DcpTopKHip:
         world = parallel.attn_dcp_size
         span = self.page_size * world
         global_lens = global_lens.to(torch.int32)
-        if (
-            supports_dcp_topk_hip(slots.shape[1], world)
-            and out_len.dtype == torch.int32
+        if supports_dcp_topk_hip(slots.shape[1], world) and (
+            out_len is None or out_len.dtype == torch.int32
         ):
+            if out_len is None:
+                out_len = torch.empty(
+                    slots.shape[0], dtype=torch.int32, device=slots.device
+                )
+            rows = local_lens.shape[0]
+            if (
+                self._ll_comm is not None
+                and 0 < rows <= self._ll_comm.max_rows
+                and logits.stride(1) == 1
+                and page_table.stride(1) == 1
+            ):
+                from sglang.kernels.ops.attention.dsa.dcp_ll_topk_hip import (
+                    dcp_ll_topk_localized_hip,
+                )
+
+                return dcp_ll_topk_localized_hip(
+                    self._ll_comm,
+                    logits,
+                    local_lens,
+                    global_lens,
+                    page_table,
+                    out_len,
+                    span=span,
+                    local_out=slots,
+                )
             # only the scores travel: every rank selects the same winners from them and
             # compacts its own into slots in the same launch
             scores, positions = dcp_local_candidates_hip(
@@ -227,7 +303,12 @@ def dcp_gather_request_rows(
         src = send_idx if row_ids is None else row_ids[send_idx]
         send = _as_words(local_rows).index_select(0, src).view(torch.uint8)
     gathered = local_rows.new_empty((parallel.dcp_size * num_slots, width))
-    parallel.dcp_group.all_gather_into_tensor(gathered, send.view(torch.uint8))
+    if local_rows.is_cuda and width % 4 == 0:
+        parallel.dcp_group.all_gather_into_tensor(
+            gathered.view(torch.float32), send.view(torch.float32)
+        )
+    else:
+        parallel.dcp_group.all_gather_into_tensor(gathered, send.view(torch.uint8))
     num_rows = recv_idx.shape[0]
     out = local_rows.new_empty((num_rows + (-num_rows % page_size), width))
     torch.index_select(_as_words(gathered), 0, recv_idx, out=_as_words(out)[:num_rows])

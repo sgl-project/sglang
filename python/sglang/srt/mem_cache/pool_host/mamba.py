@@ -668,6 +668,10 @@ class MambaPoolHost(HostKVCache):
         # before that layer's completion event, which is what every reader of a
         # restored slot waits on.
         if layer_id == 0:
+            mamba_dev_pool = getattr(device_pool, "mamba_pool", device_pool)
+            clear_lazy = getattr(mamba_dev_pool, "clear_kda_lazy_fold", None)
+            if clear_lazy is not None:
+                clear_lazy(device_indices)
             self._transfer_slot_states(host_indices, device_indices, to_device=True)
         # no ssm state on conv-only models: nothing to transfer
         if self.temporal_state_elem_size > 0:
@@ -694,6 +698,10 @@ class MambaPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend="kernel"
     ):
+        mamba_dev_pool = getattr(device_pool, "mamba_pool", device_pool)
+        flush_lazy = getattr(mamba_dev_pool, "flush_kda_lazy_fold", None)
+        if flush_lazy is not None:
+            flush_lazy(device_indices)
         temporal_layers = (
             self.temporal_device_layers
             if self.mtp_draft_buffer_infos

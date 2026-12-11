@@ -716,6 +716,8 @@ def verify_mla_draft_fwd(
     xai_temperature_len=-1,
     max_bs=None,
     bf16_dot=False,
+    q_rope=None,
+    k_rope=None,
 ):
     """``verify_shared_kv_fwd`` for the gfx950 monokernel's DFLASH MLA draft.
 
@@ -723,6 +725,71 @@ def verify_mla_draft_fwd(
     causal block too. ``bf16_dot`` upcasts FP8 cached K/V for prefix dots in q's
     dtype; draft-draft attention remains FP32, and a BF16 cache needs no upcast.
     """
+    windowed = sliding_window_size is not None and sliding_window_size > 0
+    if q_rope is not None and k_rope is not None:
+        bs = qo_indptr.shape[0] - 1
+        try:
+            l_ext = int(max_len_extend)
+        except (TypeError, ValueError):
+            l_ext = 0
+        if (
+            sinks is None
+            and not (logit_cap and logit_cap > 0)
+            and not (xai_temperature_len is not None and xai_temperature_len > 0)
+            and (is_causal or custom_mask is None)
+            and bs >= 1
+            and l_ext >= 1
+            and q_extend.shape[0] == bs * l_ext
+            and kv_indices.numel() > 0
+            and (not windowed or sliding_window_size >= l_ext)
+        ):
+            from sglang.kernels.ops.attention.draft_verify_mla_gfx950 import (
+                draft_verify_mla_gfx950,
+                supports_draft_verify_mla_gfx950,
+            )
+
+            if supports_draft_verify_mla_gfx950(
+                q_extend,
+                k_extend,
+                v_extend,
+                o_extend,
+                k_buffer,
+                v_buffer,
+                l_ext,
+                bf16_dot,
+                q_rope=q_rope,
+                k_rope=k_rope,
+            ):
+                if sm_scale is None:
+                    sm_scale = 1.0 / ((q_extend.shape[2] + q_rope.shape[2]) ** 0.5)
+                try:
+                    ks = float(k_scale)
+                except (TypeError, ValueError):
+                    ks = 1.0
+                try:
+                    vs = float(v_scale)
+                except (TypeError, ValueError):
+                    vs = 1.0
+                draft_verify_mla_gfx950(
+                    q_extend,
+                    k_extend,
+                    v_extend,
+                    o_extend,
+                    k_buffer,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    sm_scale=sm_scale,
+                    k_scale=ks,
+                    v_scale=vs,
+                    window=int(sliding_window_size) if windowed else 0,
+                    is_causal=is_causal,
+                    q_rope=q_rope,
+                    k_rope=k_rope,
+                )
+                return True
+        q_extend = torch.cat([q_extend, q_rope], dim=-1)
+        k_extend = torch.cat([k_extend, k_rope], dim=-1)
     if not can_handle(
         q_extend,
         k_extend,
@@ -741,7 +808,6 @@ def verify_mla_draft_fwd(
         xai_temperature_len=xai_temperature_len,
     ):
         return False
-    windowed = sliding_window_size is not None and sliding_window_size > 0
     # the window trims the prefix only; draft-draft pairs must all be inside it
     if windowed and sliding_window_size < int(max_len_extend):
         return False
@@ -768,6 +834,38 @@ def verify_mla_draft_fwd(
         v_scale = float(v_scale)
     except (TypeError, ValueError):
         v_scale = 1.0
+
+    from sglang.kernels.ops.attention.draft_verify_mla_gfx950 import (
+        draft_verify_mla_gfx950,
+        supports_draft_verify_mla_gfx950,
+    )
+
+    if supports_draft_verify_mla_gfx950(
+        q_extend,
+        k_extend,
+        v_extend,
+        o_extend,
+        k_buffer,
+        v_buffer,
+        l_ext,
+        bf16_dot,
+    ):
+        draft_verify_mla_gfx950(
+            q_extend,
+            k_extend,
+            v_extend,
+            o_extend,
+            k_buffer,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            window=int(sliding_window_size) if windowed else 0,
+            is_causal=is_causal,
+        )
+        return True
 
     if max_bs is None or max_bs < bs:
         max_bs = bs
