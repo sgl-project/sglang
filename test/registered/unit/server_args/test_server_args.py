@@ -6441,8 +6441,6 @@ class TestLazyReexports(CustomTestCase):
 class TestRustServerUnsupportedArgs(CustomTestCase):
     # A non-default CLI setting for every refused argument.
     REFUSED = {
-        "ssl_keyfile": ["--ssl-keyfile", "key.pem"],
-        "ssl_certfile": ["--ssl-certfile", "cert.pem"],
         "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
         "enable_ssl_refresh": ["--enable-ssl-refresh"],
@@ -6480,6 +6478,16 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         with patch.dict(os.environ), envs.SGLANG_RUST_SERVER.override(rust_server):
             args.resolve_once()
         return args
+
+    def test_server_tls_flags_are_honored_in_rust_mode(self):
+        tls = ["--ssl-keyfile", "key.pem", "--ssl-certfile", "cert.pem"]
+        args = self._resolve(tls)
+        self.assertEqual(args.ssl_keyfile, "key.pem")
+        self.assertEqual(args.ssl_certfile, "cert.pem")
+        with self.assertRaisesRegex(ValueError, "requires one DP rank"):
+            self._resolve([*tls, "--dp-size", "2"])
+        with self.assertRaisesRegex(ValueError, "combined with --warmups"):
+            self._resolve([*tls, "--warmups", "custom"])
 
     def test_media_policy_reaches_rust_server_config(self):
         from sglang.srt.multimodal.media_io import (
