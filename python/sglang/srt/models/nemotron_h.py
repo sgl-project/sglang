@@ -80,6 +80,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -87,7 +88,6 @@ from sglang.srt.model_loader.weight_utils import (
     replace_substrings,
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_schedule
 from sglang.srt.utils import (
     LazyValue,
@@ -246,6 +246,7 @@ class NemotronHMoE(nn.Module):
         is_nextn: bool = False,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
 
         self.layer_id = layer_idx
         self.is_nextn = is_nextn
@@ -376,7 +377,7 @@ class NemotronHMoE(nn.Module):
         ):
             return self._forward_core_prefill_overlap(hidden_states)
         if _is_cuda and (
-            not get_moe_a2a_backend().is_flashinfer() or get_is_capture_mode()
+            not self.moe_a2a_backend.is_flashinfer() or get_is_capture_mode()
         ):
             return self._forward_core_shared_routed_overlap(hidden_states)
         return self._forward_core_normal(hidden_states)

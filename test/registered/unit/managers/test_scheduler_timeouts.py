@@ -7,13 +7,11 @@ reaching the client is covered by scheduler/test_scheduler_control.py.
 
 import time
 import unittest
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -28,6 +26,9 @@ from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightSteps,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -41,9 +42,10 @@ from sglang.test.scheduler_test_utils import (
     FakeReq,
     empty_request_lists,
     idle_sampling_params_pool,
+    make_inflight_steps,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class _FakeReq(FakeReq):
@@ -91,7 +93,7 @@ def _scheduler(waiting_queue, running_reqs=(), last_batch_reqs=()):
     s = Scheduler.__new__(Scheduler)
     empty_request_lists(s)
     s.enable_continuous_input_polling = False
-    s.result_queue = deque()
+    s.inflight_steps = InflightSteps()
     move(waiting_queue, s.waiting_queue)
     s.enable_hierarchical_cache = False
     s.enable_hicache_storage = False
@@ -210,7 +212,6 @@ class TestQueuedAbort(CustomTestCase):
         req = _req("queued")
         # Still listed in the last batch, as a requeued or dLLM request is.
         s = _scheduler([req], last_batch_reqs=[req])
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.mm_receiver = None
         s.dllm_config = None
         s.grammar_manager = MagicMock()
@@ -261,8 +262,10 @@ class TestRunningTimeout(CustomTestCase):
         fresh = _req("fresh", forward_entry=time.perf_counter())
         s = _scheduler([], last_batch_reqs=[fresh])
         s.enable_continuous_input_polling = True
-        s.result_queue = deque([(_batch([stale]), None), (s.last_batch, None)])
-        s.disaggregation_mode = DisaggregationMode.PREFILL
+        s.inflight_steps = make_inflight_steps(
+            (_batch([stale]), None), (s.last_batch, None)
+        )
+        get_context().override("test", disaggregation_mode="prefill")
         s.mm_receiver = None
         s.dllm_config = None
         s.grammar_manager = MagicMock()
@@ -297,8 +300,8 @@ class TestRunningTimeout(CustomTestCase):
                 s.running_mbs = [s.running_batch]
                 s.mbs = [s.last_batch, _batch([older])]
                 if pp_size == 1:
-                    s.result_queue = deque(
-                        [(_batch([older]), None), (_batch([newer]), None)]
+                    s.inflight_steps = make_inflight_steps(
+                        (_batch([older]), None), (_batch([newer]), None)
                     )
 
                 with envs.SGLANG_REQ_RUNNING_TIMEOUT.override(1.0):
@@ -310,7 +313,7 @@ class TestRunningTimeout(CustomTestCase):
                     [a.rid for a in aborts],
                     ["older", "newer"] if pp_size == 1 else ["newer", "older"],
                 )
-                self.assertEqual(len(s.result_queue), 2 if pp_size == 1 else 0)
+                self.assertEqual(len(s.inflight_steps), 2 if pp_size == 1 else 0)
 
 
 if __name__ == "__main__":

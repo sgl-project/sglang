@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import argparse
+import json
 import os
 from dataclasses import dataclass, field
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTConfig
 from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
@@ -34,6 +37,8 @@ logger = init_logger(__name__)
 @dataclass
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
+
+    light_decoder_arch: str | None = "taeh3"
 
     # Canonical H3 materials are prepared by the model-specific stages. The
     # generic TI2V image resize would both duplicate that work and overwrite
@@ -84,6 +89,33 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
 
     def supports_disaggregation(self) -> bool:
         return False
+
+    @staticmethod
+    def add_pipeline_cli_args(parser: argparse.ArgumentParser) -> None:
+        """Register the H3 request fields for ``sglang generate``.
+
+        They take the same values as the fields of the HTTP video request.
+        """
+        group = parser.add_argument_group("MiniMax H3 request")
+        group.add_argument(
+            "--task",
+            type=str,
+            default=None,
+            help="t2va, fl2va or ref2va.",
+        )
+        group.add_argument(
+            "--target",
+            type=json.loads,
+            default=None,
+            help='JSON object, for example \'{"short_edge": 768, '
+            '"aspect_ratio": "16:9", "duration_seconds": 5}\'.',
+        )
+        group.add_argument(
+            "--conditions",
+            type=json.loads,
+            default=None,
+            help="JSON list of image or audio conditions; empty for t2va.",
+        )
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
@@ -137,6 +169,18 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             return attention_backend
         attention_backend = self._server_arg_value(attention_backend)
         return AttentionBackendEnum[str(attention_backend).strip().upper()]
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
+        # dense attention pipelines its exchange over the copy-engine transport;
+        # a sparse backend's plain exchange picks its transport per call
+        from sglang.multimodal_gen.runtime.layers.attention.layer import (
+            PIPELINED_ATTENTION_BACKENDS,
+        )
+
+        return envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS not in (0, 1) and (
+            self.resolve_transformer_attention_backend(server_args)
+            in (None, *PIPELINED_ATTENTION_BACKENDS)
+        )
 
     def uses_subblock_attention(self, server_args) -> bool:
         """Return whether H3 must build SubBlock-only request metadata."""
