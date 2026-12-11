@@ -498,6 +498,13 @@ def check_server_args(server_args: Any):
     # Check chunked prefill
     # Skip validation if chunked prefill is disabled (i.e., size <= 0).
     # Skip validation if disaggregation mode is decode.
+    # Reject non-positive page sizes first: with page_size=0 the
+    # divisibility check below raises a raw ZeroDivisionError, and a
+    # negative page_size passes it (e.g. 128 % -1 == 0) only to crash later
+    # in the paged allocator. Unset (None) stays valid: resolution fills in
+    # the default before this runs for real models.
+    if cfg.page_size is not None and cfg.page_size <= 0:
+        raise ValueError(f"page_size must be positive, got {cfg.page_size}.")
     if cfg.chunked_prefill_size > 0 and cfg.disaggregation_mode != "decode":
         assert cfg.chunked_prefill_size % cfg.page_size == 0, (
             "chunked_prefill_size must be divisible by page_size"

@@ -2570,6 +2570,42 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestPageSizeValidation(CustomTestCase):
+    """Non-positive --page-size must fail argument validation with a clear
+    error, instead of reaching the chunked_prefill_size divisibility check
+    (page_size=0 raises a raw ZeroDivisionError there) or passing it and
+    crashing later in the paged allocator (page_size=-1)."""
+
+    def _check(self, page_size, chunked_prefill_size=128):
+        return ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            device="cpu",
+            chunked_prefill_size=chunked_prefill_size,
+            page_size=page_size,
+        ).check_server_args()
+
+    def test_non_positive_page_size_rejected(self):
+        for page_size in (0, -1):
+            with (
+                self.subTest(page_size=page_size),
+                self.assertRaisesRegex(
+                    ValueError, f"page_size must be positive, got {page_size}"
+                ),
+            ):
+                self._check(page_size)
+
+    def test_positive_page_size_accepted(self):
+        # 128 is divisible by both, so the chunked-prefill check passes too.
+        for page_size in (1, 16):
+            with self.subTest(page_size=page_size):
+                self._check(page_size)
+
+    def test_unset_page_size_accepted_when_chunked_prefill_disabled(self):
+        # Unset stays valid: resolution fills in the default for real models.
+        self._check(None, chunked_prefill_size=-1)
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
