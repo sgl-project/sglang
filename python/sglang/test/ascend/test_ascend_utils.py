@@ -120,6 +120,9 @@ KIMI_K2_5_EAGLE3_MODEL_PATH = os.path.join(
 KIMI_K3_W4A8_INT_MOE_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "Kimi/Kimi-K3-w4a8-int-moe"
 )
+LING_31_FLASH_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "inclusionAI/Ling-3.1-flash"
+)
 LING_LITE_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "inclusionAI/Ling-lite")
 LLAMA_2_7B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "LLM-Research/Llama-2-7B")
 LLAMA_3_1_8B_INSTRUCT_WEIGHTS_PATH = os.path.join(
