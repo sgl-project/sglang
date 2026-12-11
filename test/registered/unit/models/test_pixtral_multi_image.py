@@ -257,6 +257,8 @@ def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
     TF32, so an fp32 model's native tower keeps a Triton default (A100) only when TF32
     matmuls are allowed, and picks SDPA otherwise."""
     _publish_backend(request, None)
+    # The first table pins a CUDA platform; the ROCm cases below set their own.
+    monkeypatch.setattr(pixtral, "_is_hip", False)
     prev_dtype = torch.get_default_dtype()
     prev_precision = torch.get_float32_matmul_precision()
     for default, dtype, precision, want_sdpa in (
