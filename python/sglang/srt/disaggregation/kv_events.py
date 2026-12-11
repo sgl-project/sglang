@@ -23,6 +23,7 @@ import hashlib
 import logging
 import os
 import queue
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -431,6 +432,10 @@ class EventPublisher(ABC):
         """Describe a source accessible to a separate local process, if any."""
         return None
 
+    def local_relay_endpoint(self) -> Optional[str]:
+        """The private socket the embedded Rust server relays, if any."""
+        return None
+
 
 class NullEventPublisher(EventPublisher):
     """No-op implementation (default when disabled)."""
@@ -475,6 +480,9 @@ class ZmqEventPublisher(EventPublisher):
     bind:
         Whether to bind the PUB socket. When unset, preserve the endpoint-based
         heuristic: bind wildcard, IPC and inproc addresses; connect otherwise.
+    local_relay:
+        Also bind the PUB socket on a private ``ipc://`` address, which the
+        embedded Rust server serves over gRPC.
     """
 
     SHUTDOWN_TIMEOUT: float = 1.0
@@ -493,6 +501,7 @@ class ZmqEventPublisher(EventPublisher):
         max_queue_size: int = 100_000,
         topic: str = "",
         bind: Optional[bool] = None,
+        local_relay: bool = False,
     ) -> None:
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
@@ -512,6 +521,8 @@ class ZmqEventPublisher(EventPublisher):
             replay_endpoint, self._dp_rank
         )
         self._hwm = hwm
+        self._local_relay = local_relay
+        self._relay_endpoint: Optional[str] = None
         self._socket_setup()
 
         # Payload
@@ -576,6 +587,9 @@ class ZmqEventPublisher(EventPublisher):
             source["replay_endpoint"] = replay_endpoint
         return source
 
+    def local_relay_endpoint(self) -> Optional[str]:
+        return self._relay_endpoint
+
     def shutdown(self) -> None:
         """Stop the publisher thread and clean up resources."""
         self._running = False
@@ -609,6 +623,11 @@ class ZmqEventPublisher(EventPublisher):
                 self._replay.close(linger=0)
         finally:
             pass  # Do not terminate context; other sockets may use it
+        if self._relay_endpoint is not None:
+            try:
+                os.unlink(self._relay_endpoint[len("ipc://") :])
+            except FileNotFoundError:
+                pass
 
     def _socket_setup(self) -> None:
         """Initialize sockets
@@ -654,6 +673,13 @@ class ZmqEventPublisher(EventPublisher):
             )
             self._replay.bind(self._replay_endpoint)
             self._local_replay_endpoint = self._bound_endpoint(self._replay)
+
+        # After the user's endpoint, whose bound address is read above.
+        if self._local_relay:
+            self._relay_endpoint = (
+                f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+            )
+            self._pub.bind(self._relay_endpoint)
 
     @staticmethod
     def _bound_endpoint(socket: zmq.Socket) -> str:
@@ -852,6 +878,11 @@ class KVEventsConfig(BaseModel):
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
+    grpc_snapshot: bool = True
+    """Whether the Rust server serves `GetKvSnapshot` on its gRPC port. It then
+    keeps the blocks of the device cache, with their token ids, in memory.
+    """
+
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
         """Parse the CLI value for the event publisher config."""
@@ -877,18 +908,25 @@ class EventPublisherFactory:
         cls._registry[name] = ctor
 
     @classmethod
-    def create(cls, config: Optional[str], attn_dp_rank: int = 0) -> EventPublisher:
-        """Create publisher from a config mapping."""
+    def create(
+        cls, config: Optional[str], attn_dp_rank: int = 0, local_relay: bool = False
+    ) -> EventPublisher:
+        """Create publisher from a config mapping. ``local_relay`` applies to the
+        "zmq" publisher only."""
         if not config:
             return NullEventPublisher()
         config = KVEventsConfig.from_cli(config)
         config_dict = config.model_dump()
         # The cache event recorder uses the format. The publisher does not accept it.
         config_dict.pop("format")
+        # The Rust server reads it, with the relay's endpoint.
+        config_dict.pop("grpc_snapshot")
 
         kind = config_dict.pop("publisher", "null")
         if kind == "null":
             return NullEventPublisher()
+        if kind == "zmq":
+            config_dict["local_relay"] = local_relay
         try:
             constructor = cls._registry[kind]
         except KeyError as exc:

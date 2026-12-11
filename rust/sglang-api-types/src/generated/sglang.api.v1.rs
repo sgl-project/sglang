@@ -1690,6 +1690,153 @@ pub struct HiCacheStorageResponse {
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubscribeKvEventsRequest {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetKvSnapshotRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetKvSnapshotResponse {
+    #[prost(oneof = "get_kv_snapshot_response::Item", tags = "1, 2")]
+    pub item: ::core::option::Option<get_kv_snapshot_response::Item>,
+}
+/// Nested message and enum types in `GetKvSnapshotResponse`.
+pub mod get_kv_snapshot_response {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Item {
+        #[prost(message, tag = "1")]
+        Blocks(super::KvSnapshotBlocks),
+        /// always last
+        #[prost(message, tag = "2")]
+        End(super::KvSnapshotEnd),
+    }
+}
+/// `session_id` is never set on these stores: it describes a store event, not
+/// a block.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvSnapshotBlocks {
+    #[prost(message, repeated, tag = "1")]
+    pub stored: ::prost::alloc::vec::Vec<BlockStored>,
+}
+/// `complete` is false when the server missed batches, so the snapshot may lack
+/// blocks the cache holds or hold blocks the cache dropped; it is true again
+/// once the engine clears its cache.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct KvSnapshotEnd {
+    /// the first batch the snapshot does not include
+    #[prost(uint64, tag = "1")]
+    pub next_sequence_number: u64,
+    #[prost(bool, tag = "2")]
+    pub complete: bool,
+}
+/// Mirrors the engine's EventBatch: \[ts, events, attn_dp_rank\], plus the ZMQ sequence frame.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvEventBatch {
+    /// the engine publisher's own number, same as on ZMQ
+    #[prost(uint64, tag = "1")]
+    pub sequence_number: u64,
+    #[prost(double, tag = "2")]
+    pub ts: f64,
+    #[prost(uint32, optional, tag = "3")]
+    pub attn_dp_rank: ::core::option::Option<u32>,
+    #[prost(message, repeated, tag = "4")]
+    pub events: ::prost::alloc::vec::Vec<KvCacheEvent>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvCacheEvent {
+    #[prost(oneof = "kv_cache_event::Event", tags = "1, 2, 3")]
+    pub event: ::core::option::Option<kv_cache_event::Event>,
+}
+/// Nested message and enum types in `KvCacheEvent`.
+pub mod kv_cache_event {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "1")]
+        BlockStored(super::BlockStored),
+        #[prost(message, tag = "2")]
+        BlockRemoved(super::BlockRemoved),
+        #[prost(message, tag = "3")]
+        AllBlocksCleared(super::AllBlocksCleared),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlockStored {
+    #[prost(int64, repeated, tag = "1")]
+    pub block_hashes: ::prost::alloc::vec::Vec<i64>,
+    /// unset for a root block
+    #[prost(int64, optional, tag = "2")]
+    pub parent_block_hash: ::core::option::Option<i64>,
+    #[prost(uint32, tag = "5")]
+    pub block_size: u32,
+    /// deprecated
+    #[prost(int64, optional, tag = "6")]
+    pub lora_id: ::core::option::Option<i64>,
+    #[prost(string, optional, tag = "7")]
+    pub medium: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "8")]
+    pub cache_salt: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "9")]
+    pub session_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub lora_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// one per block
+    #[prost(message, repeated, tag = "11")]
+    pub mm_routing_spans: ::prost::alloc::vec::Vec<BlockMmRoutingSpans>,
+    /// flat across all blocks in the event
+    #[prost(oneof = "block_stored::TokenIds", tags = "3, 4")]
+    pub token_ids: ::core::option::Option<block_stored::TokenIds>,
+}
+/// Nested message and enum types in `BlockStored`.
+pub mod block_stored {
+    /// flat across all blocks in the event
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum TokenIds {
+        #[prost(message, tag = "3")]
+        Single(super::TokenIdList),
+        /// EAGLE pages: \[token, next token\]
+        #[prost(message, tag = "4")]
+        Pairs(super::TokenIdPairList),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TokenIdList {
+    #[prost(uint64, repeated, tag = "1")]
+    pub token_ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TokenIdPairList {
+    #[prost(message, repeated, tag = "1")]
+    pub pairs: ::prost::alloc::vec::Vec<TokenIdPair>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TokenIdPair {
+    #[prost(uint64, tag = "1")]
+    pub first: u64,
+    #[prost(uint64, tag = "2")]
+    pub second: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BlockRemoved {
+    #[prost(int64, repeated, tag = "1")]
+    pub block_hashes: ::prost::alloc::vec::Vec<i64>,
+    #[prost(string, optional, tag = "2")]
+    pub medium: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AllBlocksCleared {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlockMmRoutingSpans {
+    #[prost(message, repeated, tag = "1")]
+    pub spans: ::prost::alloc::vec::Vec<MmRoutingSpan>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MmRoutingSpan {
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    #[prost(uint64, tag = "2")]
+    pub length: u64,
+    #[prost(string, tag = "3")]
+    pub label: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OllamaMessage {
     #[prost(string, tag = "1")]
@@ -4001,6 +4148,11 @@ pub struct DeploymentInfo {
     /// Each of them reports the same list, so one connection finds the rest.
     #[prost(message, repeated, tag = "20")]
     pub node_listeners: ::prost::alloc::vec::Vec<NodeRustListener>,
+    /// The ranks this listener streams over `KvEvents`; endpoint and
+    /// topic are empty. Kept apart from kv_event_sources, where clients reject a
+    /// second source for one rank.
+    #[prost(message, repeated, tag = "21")]
+    pub grpc_kv_event_sources: ::prost::alloc::vec::Vec<KvEventSource>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.

@@ -17,6 +17,7 @@ import zmq
 
 from sglang.srt.disaggregation.kv_events import (
     EventPublisherFactory,
+    KVEventsConfig,
     KVEventBatch,
     KVEventsConfig,
     is_kv_publisher_rank,
@@ -54,6 +55,8 @@ class SchedulerKvEventsPublisher:
     max_running_requests: int
     max_total_num_tokens: int
     get_stats: Callable
+    # This rank's Rust server relays the events over its gRPC port.
+    local_relay: bool = False
     enable_kv_cache_events: bool = False
     kv_event_publisher: Any = None
     metrics_drop_warned: bool = False
@@ -106,6 +109,7 @@ class SchedulerKvEventsPublisher:
                 select_kv_publisher_dp_rank(
                     parallel.attn_dp_size, parallel.attn_dp_rank, parallel.dp_rank
                 ),
+                local_relay=self.local_relay,
             )
             if owner_source is not None:
                 self._require_external_source()
@@ -185,6 +189,16 @@ class SchedulerKvEventsPublisher:
             return []
         source["format"] = KVEventsConfig.from_cli(self.kv_events_config).format
         return [source]
+
+    def local_kv_event_relay_endpoint(self) -> Optional[str]:
+        if self.kv_event_publisher is None:
+            return None
+        return self.kv_event_publisher.local_relay_endpoint()
+
+    def kv_event_grpc_snapshot(self) -> bool:
+        if not self.kv_events_config:
+            return False
+        return KVEventsConfig.from_cli(self.kv_events_config).grpc_snapshot
 
     def publish_kv_events(self):
         if not self.enable_kv_cache_events:
