@@ -1937,6 +1937,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     request.tool_choice,
                     parallel_tool_calls=request.parallel_tool_calls,
                     thinking_mode=xgrammar_reasoning,
+                    allow_auto_structural_tag=(
+                        self.tokenizer_manager.config_value("grammar_backend")
+                        == "xgrammar"
+                    ),
                 )
                 # Hunyuan excludes think tokens only inside the call payload, where
                 # the reasoning parser would otherwise split them out of an argument.
@@ -3905,6 +3909,15 @@ class OpenAIServingChat(OpenAIServingBase):
         NOTE: This is predefined based on model's chat template
         """
         if not self.reasoning_parser:
+            return False
+
+        if (
+            self.chat_encoding_spec == "ergo"
+            and chat_encoding.continues_final_assistant(
+                last_role=request.messages[-1].role if request.messages else None,
+                continue_final_message=request.continue_final_message,
+            )
+        ):
             return False
 
         if self.reasoning_parser == "iquest_q1":
