@@ -11,10 +11,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
-    packed_attention_metadata,
+    PackedSequenceMetadata,
     qwen_vl_vision_attention,
 )
-from sglang.srt.layers.attention.vision import VisionAttentionMetadata
 from sglang.srt.layers.linear import LinearParallelGroup
 from sglang.srt.models.qwen3_vl import (
     Qwen3_VisionMLP,
@@ -97,16 +96,14 @@ class Qwen3VLVisionBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        metadata: VisionAttentionMetadata,
+        metadata: PackedSequenceMetadata,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        attention = self.attn(
+        hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
-            cu_seqlens=metadata.cu_seqlens,
             position_embeddings=position_embeddings,
             forward_metadata=metadata,
         )
-        hidden_states = hidden_states + attention.squeeze(0)
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
@@ -303,7 +300,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         rotary = rotary.flatten(1)
         rotary = torch.cat((rotary, rotary), dim=-1)
         position_embeddings = (rotary.cos(), rotary.sin())
-        metadata = packed_attention_metadata(_vision_cu_seqlens(grid_thw))
+        metadata = PackedSequenceMetadata.from_cu_seqlens(_vision_cu_seqlens(grid_thw))
 
         deepstack_features = []
         for layer_idx, block in enumerate(self.blocks):

@@ -13,7 +13,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSamplingMaskValidation(CustomTestCase):
@@ -24,6 +24,7 @@ class TestSamplingMaskValidation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         self.manager = TokenizerManager.__new__(TokenizerManager)
+        self.manager.is_single_token_read = False
         self.manager.max_req_len = 128
         self.manager.max_req_input_len = 122
         self.manager.num_reserved_tokens = 0

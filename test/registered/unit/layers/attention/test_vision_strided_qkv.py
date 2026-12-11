@@ -1,5 +1,5 @@
 """CPU coverage for what VisionAttention hands its backend: strided qkv, a
-caller-owned backend module, and eager rotary."""
+caller-owned backend module, eager rotary, and the inline QKV-parallel path."""
 
 import os
 import socket
@@ -14,11 +14,12 @@ from sglang.srt.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from sglang.srt.layers.attention import vision
+from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 EMBED_DIM = 32
 NUM_HEADS = 4
@@ -136,6 +137,54 @@ def test_strided_qkv_keeps_attention_output_bit_identical(monkeypatch, single_ra
     torch.testing.assert_close(strided_output, dense_output, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("num_kv_heads", [NUM_HEADS, 1])
+@pytest.mark.parametrize("backend", ["fa3", "sdpa"])
+def test_inline_path_hands_the_backend_what_the_general_path_does(
+    monkeypatch, single_rank, backend, num_kv_heads
+):
+    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, backend, _RecordingBackend)
+    # both paths call the module's rotary; keep it off the compiled op on CPU
+    monkeypatch.setattr(
+        vision, "apply_rotary_pos_emb", apply_rotary_pos_emb_native_eager
+    )
+    torch.manual_seed(0)
+    layer = _build(backend, num_kv_heads=num_kv_heads)
+    assert layer._fast_qkv_parallel
+    angles = torch.randn(TOKENS, EMBED_DIM // NUM_HEADS // 2)
+    cos, sin = angles.cos(), angles.sin()
+    x = torch.randn(1, TOKENS, EMBED_DIM)
+
+    def run():
+        out = layer(
+            x, cu_seqlens=CU_SEQLENS, rotary_pos_emb_cos=cos, rotary_pos_emb_sin=sin
+        )
+        return out, layer.qkv_backend.received
+
+    with torch.no_grad():
+        inline, inline_qkv = run()
+        monkeypatch.setattr(layer, "_fast_qkv_parallel", False)
+        general, general_qkv = run()
+
+    assert torch.equal(inline, general)
+    for inline_tensor, general_tensor in zip(inline_qkv, general_qkv):
+        assert inline_tensor.stride() == general_tensor.stride()
+        assert inline_tensor.storage_offset() == general_tensor.storage_offset()
+        assert torch.equal(inline_tensor, general_tensor)
+
+
+@pytest.mark.parametrize("backend", ["sdpa", "flashinfer_cudnn"])
+def test_backends_that_sync_keep_the_general_path(monkeypatch, single_rank, backend):
+    # sdpa reads cu_seqlens back with .tolist(), FlashInfer cuDNN checks its bounds
+    # on the host; the cuDNN backend only stores its workspace at init
+    monkeypatch.setattr(vision, "_is_cuda", True)
+    layer = _build(backend)
+    assert isinstance(
+        layer.qkv_backend,
+        (vision.VisionSdpaAttention, vision.VisionFlashInferAttention),
+    )
+    assert not layer._fast_qkv_parallel
+
+
 class _StridedRecordingBackend(_RecordingBackend):
     accepts_strided_qkv = True
 
@@ -185,6 +234,23 @@ def test_eager_rotary_keeps_transformers_arithmetic(monkeypatch, single_rank):
     torch.testing.assert_close(
         layer.qkv_backend.received[0], expected.bfloat16(), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("cos_dtype", [torch.float32, torch.bfloat16])
+def test_eager_rotary_matches_the_shared_eager_rotary(cos_dtype):
+    torch.manual_seed(0)
+    head_dim = EMBED_DIM // NUM_HEADS
+    q = torch.randn(TOKENS, NUM_HEADS, head_dim).bfloat16()
+    k = torch.randn(TOKENS, 1, head_dim).bfloat16()
+    angles = torch.randn(TOKENS, head_dim // 2)
+    angles = torch.cat((angles, angles), dim=-1)
+    cos, sin = angles.cos().to(cos_dtype), angles.sin().to(cos_dtype)
+
+    expected = apply_rotary_pos_emb_native_eager(q, k, cos, sin)
+    actual = vision._apply_rotary_pos_emb_eager(q, k, cos, sin)
+
+    for actual_tensor, expected_tensor in zip(actual, expected):
+        assert torch.equal(actual_tensor, expected_tensor)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,13 @@ concurrency:
   group: pr-test-megakernel-${{ inputs.mega_pr }}
   cancel-in-progress: true
 
+env:
+  # Trial branch: each job installs into its own /tmp venv, removed by the cleanup step.
+  USE_VENV: "1"
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
+
 jobs:
   select:
     runs-on: ubuntu-latest
@@ -120,6 +127,10 @@ jobs:
         run: |
           read -ra paths <<< "$TESTS"
           python3 -m pytest -v -rfE -s "${paths[@]}"
+
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
 
       - name: Save megakernel comparison evidence
         if: always()
