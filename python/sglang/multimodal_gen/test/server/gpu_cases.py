@@ -1807,6 +1807,7 @@ STANDALONE_FILES = {
     "1-gpu": [
         "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py",
+        "../single_test_file/test_ideogram4_nf4_http.py",
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_nomas_offline.py",
@@ -1896,6 +1897,7 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py": 210.0,
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 360.0,
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,
+        "../single_test_file/test_ideogram4_nf4_http.py": 80.0,
         # Initial H200 full-process observation: 97 s; refresh on H100 CI.
         # This is a partitioning estimate, not a performance gate.
         "../single_test_file/test_nomas_offline.py": 100.0,
