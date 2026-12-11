@@ -255,6 +255,19 @@ def match_kv_cache(
             req.kv.mamba_cow_src_index = None
             if req.kv.holds_mamba:
                 req.kv.mamba_needs_clear = True
+        if 0 < req.bidir_prefix_len < len(token_ids):
+            if match_result.device_prefix_len >= req.bidir_prefix_len:
+                # The entire state block is already resident in the device radix
+                # tree and bidir checkpoints are capped at bidir_prefix_len, so
+                # checkpointing this question would only redo an 8k+ tree walk.
+                if not req.skip_radix_cache_insert:
+                    req._bidir_skipped_radix_insert = True
+                    req.skip_radix_cache_insert = True
+            elif getattr(req, "_bidir_skipped_radix_insert", False):
+                # State was evicted between a probe match and admission; allow
+                # this request to re-insert its state block when it finishes.
+                req._bidir_skipped_radix_insert = False
+                req.skip_radix_cache_insert = False
     req.prefix_len = match_result.device_prefix_len
     (
         req.last_node,
