@@ -651,9 +651,8 @@ mod tests {
                             .await;
                     }
                     3 => {
-                        let _ = h
-                            .ctrl_tx
-                            .send(PumpControl::ForgetRanks {
+                        let _ =
+                            h.tx.send(WorkerEvent::ForgetRanks {
                                 ranks: vec![rank],
                                 done: None,
                             })

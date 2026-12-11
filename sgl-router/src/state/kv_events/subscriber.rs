@@ -66,7 +66,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use bytes::Bytes;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
@@ -108,13 +108,14 @@ pub enum SubKind {
     Load,
 }
 
-/// Message forwarded from a per-worker subscriber task to the pump.
+/// Subscriber events and worker teardown, ordered on the pump's FIFO queue.
 ///
 /// The variants partition by subscriber [`SubKind`]: `Batch` and
 /// `PublisherReset` come only from a `SubKind::Kv` subscriber and carry the
 /// cache stream's sequence/replay semantics; `Load` comes only from a
 /// `SubKind::Load` subscriber and is a seqless gauge. A given subscriber
-/// never emits both families.
+/// never emits both families. `ForgetRanks` comes from the index after the
+/// worker's subscribers have stopped, so its acknowledgement also fences queued events.
 #[derive(Debug)]
 pub enum WorkerEvent {
     /// A normal decoded event batch.
@@ -140,15 +141,21 @@ pub enum WorkerEvent {
     /// counter from 0; the pump uses this to reset the cursor so those
     /// fresh events are not filtered as out-of-order.
     PublisherReset { worker: KvWorkerId },
+    /// Clear a removed worker's ranks after all of its queued events are consumed.
+    ForgetRanks {
+        ranks: Vec<KvWorkerId>,
+        done: Option<oneshot::Sender<()>>,
+    },
 }
 
 impl WorkerEvent {
-    /// The worker that produced this event, regardless of variant.
-    pub fn worker(&self) -> &KvWorkerId {
+    /// The producing worker, or `None` for teardown covering several ranks.
+    pub fn worker(&self) -> Option<&KvWorkerId> {
         match self {
-            Self::Batch { worker, .. } => worker,
-            Self::Load { worker, .. } => worker,
-            Self::PublisherReset { worker } => worker,
+            Self::Batch { worker, .. }
+            | Self::Load { worker, .. }
+            | Self::PublisherReset { worker } => Some(worker),
+            Self::ForgetRanks { .. } => None,
         }
     }
 }
@@ -608,7 +615,7 @@ async fn sequence(
             *last_seq = Some(*seq);
         }
         WorkerEvent::PublisherReset { .. } => *last_seq = None,
-        WorkerEvent::Load { .. } => {}
+        WorkerEvent::Load { .. } | WorkerEvent::ForgetRanks { .. } => {}
     }
     out.push(event);
     out
@@ -963,6 +970,7 @@ mod tests {
                 WorkerEvent::PublisherReset { worker } => {
                     panic!("expected Batch, got PublisherReset for {worker:?}")
                 }
+                WorkerEvent::ForgetRanks { .. } => panic!("expected Batch, got ForgetRanks"),
             }
         }
     }

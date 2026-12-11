@@ -213,13 +213,12 @@ async fn pump_forget_ranks_drops_held_state_and_tree() {
         })
         .await
         .unwrap();
-    h.ctrl_tx
-        .send(PumpControl::ForgetRanks {
-            ranks: vec![id.clone()],
-            done: None,
-        })
-        .await
-        .unwrap();
+    h.tx.send(WorkerEvent::ForgetRanks {
+        ranks: vec![id.clone()],
+        done: None,
+    })
+    .await
+    .unwrap();
     drop(h.tx);
     drop(h.ctrl_tx);
     h.pump.await.unwrap();
@@ -262,13 +261,12 @@ async fn pump_forget_ranks_drops_held_queue_so_readd_can_bootstrap() {
     // Worker removed, then re-added: fresh incarnation, publisher renumbered.
     // `remove_worker` forgets the tracker state before it sends `ForgetRanks`.
     tracker.forget(std::slice::from_ref(&id));
-    h.ctrl_tx
-        .send(PumpControl::ForgetRanks {
-            ranks: vec![id.clone()],
-            done: None,
-        })
-        .await
-        .unwrap();
+    h.tx.send(WorkerEvent::ForgetRanks {
+        ranks: vec![id.clone()],
+        done: None,
+    })
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let fresh = tracker.register(std::slice::from_ref(&id));
 
@@ -663,64 +661,101 @@ async fn pump_handles_all_blocks_cleared() {
     );
 }
 
-/// The pump drops events whose worker is not in `live_workers`. This
-/// is the safety net against the remove-then-pump race: an event
-/// queued before `remove_worker` clears the live set must not mutate
-/// the tree.
+/// A re-added worker must not inherit queued events from its old subscription.
 #[tokio::test]
 async fn pump_drops_events_from_detached_workers() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Wake, Waker};
+
+    struct Reattach {
+        live: Arc<Mutex<HashSet<KvWorkerId>>>,
+        worker: KvWorkerId,
+        tx: Mutex<Option<mpsc::Sender<WorkerEvent>>>,
+    }
+
+    impl Wake for Reattach {
+        fn wake(self: Arc<Self>) {
+            self.live.lock().insert(self.worker.clone());
+            self.tx
+                .lock()
+                .take()
+                .unwrap()
+                .try_send(WorkerEvent::Batch {
+                    worker: self.worker.clone(),
+                    seq: 1,
+                    batch: batch(vec![stored(None, vec![77])]),
+                })
+                .unwrap();
+        }
+    }
+
     let live_id = worker_id("http://live", 0);
     let dead_id = worker_id("http://dead", 0);
     let h = spawn_pump(std::slice::from_ref(&live_id));
-    let (tree, tx, pump) = (h.tree, h.tx, h.pump);
-
-    // Event from a worker that was never added (or was already
-    // removed). Must be dropped.
-    tx.send(WorkerEvent::Batch {
+    h.tx.send(WorkerEvent::Batch {
         worker: dead_id.clone(),
-        seq: 1,
-        batch: batch(vec![KvCacheEvent::BlockStored(BlockStored {
-            lora_name: None,
-            cache_salt: None,
-            is_bigram: false,
-
-            parent_block_hash: None,
-            block_hashes: vec![42],
-            token_ids: vec![],
-            block_size: 64,
-            lora_id: None,
-            medium: None,
-        })]),
+        seq: 500,
+        batch: batch(vec![stored(None, vec![42])]),
     })
     .await
     .unwrap();
-    // Sanity: a live event still applies.
-    tx.send(WorkerEvent::Batch {
+    h.tx.send(WorkerEvent::Batch {
         worker: live_id.clone(),
         seq: 1,
-        batch: batch(vec![KvCacheEvent::BlockStored(BlockStored {
-            lora_name: None,
-            cache_salt: None,
-            is_bigram: false,
-
-            parent_block_hash: None,
-            block_hashes: vec![99],
-            token_ids: vec![],
-            block_size: 64,
-            lora_id: None,
-            medium: None,
-        })]),
+        batch: batch(vec![stored(None, vec![99])]),
     })
     .await
     .unwrap();
-    drop(tx);
-    // Don't cancel — let rx.recv() return None naturally so any
-    // queued events drain first. (The pump's `biased` select would
-    // otherwise preempt unprocessed events on cancel.)
-    pump.await.unwrap();
+    h.tx.send(WorkerEvent::Load {
+        worker: dead_id.clone(),
+        load: LoadStat {
+            num_running_reqs: 100,
+            num_waiting_reqs: 100,
+            num_tokens: 1000,
+            max_total_num_tokens: 1000,
+            native_cache: None,
+        },
+    })
+    .await
+    .unwrap();
 
-    assert_eq!(tree.match_prefix(None, &[42]).matched_blocks, 0);
-    assert_eq!(tree.match_prefix(None, &[99]).matched_blocks, 1);
+    // Model another runtime thread reattaching as soon as teardown is acknowledged.
+    let (done_tx, mut done_rx) = oneshot::channel();
+    let waker = Waker::from(Arc::new(Reattach {
+        live: Arc::clone(&h.live_set),
+        worker: dead_id.clone(),
+        tx: Mutex::new(Some(h.tx.clone())),
+    }));
+    assert!(Pin::new(&mut done_rx)
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+    h.tx.send(WorkerEvent::ForgetRanks {
+        ranks: vec![dead_id.clone()],
+        done: Some(done_tx),
+    })
+    .await
+    .unwrap();
+    drop(h.tx);
+    drop(h.ctrl_tx);
+    tokio::time::timeout(Duration::from_secs(2), h.pump)
+        .await
+        .expect("the pump must drain after teardown")
+        .unwrap();
+    done_rx.await.unwrap();
+
+    assert_eq!(
+        (
+            h.tree.match_prefix(None, &[42]).matched_blocks,
+            h.tree.match_prefix(None, &[99]).matched_blocks,
+            h.tree.match_prefix(None, &[77]).matched_blocks,
+            h.cursors.lock().get(&dead_id).copied(),
+            h.engine_reported_load.entry_count(),
+        ),
+        (0, 1, 1, Some(1), 0),
+        "old cache and load must be discarded; the live peer and fresh stream must survive",
+    );
 }
 
 /// `add_worker` must reject a worker whose `EventConfig.block_size`
