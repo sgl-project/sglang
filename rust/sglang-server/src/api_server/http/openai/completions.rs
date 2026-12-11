@@ -45,6 +45,7 @@ struct CompletionRequest {
     /// Python's `skip_special_tokens` request extension; absent keeps the
     /// sampling default (drop them).
     skip_special_tokens: Option<bool>,
+    no_stop_trim: Option<bool>,
     /// Python's `return_token_ids` extension: each choice reports its
     /// `token_ids` and, on its first chunk, the prompt's `prompt_token_ids`.
     #[serde(default)]
@@ -86,6 +87,7 @@ async fn completions(
     let CompletionRequest {
         request,
         skip_special_tokens,
+        no_stop_trim,
         return_token_ids,
         routing,
     } = match body {
@@ -159,6 +161,9 @@ async fn completions(
     };
     if let Some(skip_special_tokens) = skip_special_tokens {
         sampling.skip_special_tokens = skip_special_tokens;
+    }
+    if let Some(no_stop_trim) = no_stop_trim {
+        sampling.no_stop_trim = no_stop_trim;
     }
     if let Err(error) = sampling.normalize(
         state.server_args.skip_tokenizer_init,
