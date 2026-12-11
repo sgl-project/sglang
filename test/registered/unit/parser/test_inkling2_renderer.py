@@ -460,5 +460,69 @@ def test_parses_a_tool_call_with_an_anonymous_header(per_token):
     ]
 
 
+def _kindless(body):
+    return ("<|message_model|>", body, "<|end_message|>")
+
+
+_PLAN = _message("thinking", "The user wants the weather in SF.")
+_WEATHER_CALL = _message(
+    "invoke_tool_json", '{"name":"weather","args":{"city":"SF"}}', name="weather"
+)
+
+
+@pytest.mark.parametrize("spec", ["inkling", "inkling2"])
+@pytest.mark.parametrize("per_token", [False, True])
+@pytest.mark.parametrize(
+    "parts, reasoning, content, calls",
+    [
+        pytest.param(
+            (*_PLAN, *_kindless("It is sunny in SF today.")),
+            "The user wants the weather in SF.",
+            "It is sunny in SF today.",
+            [],
+            id="answer after thinking",
+        ),
+        pytest.param(
+            (*_PLAN, *_kindless("Let me check the weather."), *_WEATHER_CALL),
+            "The user wants the weather in SF.",
+            "Let me check the weather.",
+            [("weather", {"city": "SF"})],
+            id="preamble before a tool call",
+        ),
+        pytest.param(
+            (
+                *_message("text", "It is sunny in SF today."),
+                *_kindless(" Expect a high of 18C."),
+            ),
+            "",
+            "It is sunny in SF today. Expect a high of 18C.",
+            [],
+            id="text block continued without a kind",
+        ),
+    ],
+)
+def test_message_without_a_content_kind_is_text(
+    parts, reasoning, content, calls, spec, per_token
+):
+    """A model message that ends with no content-kind token has no header:
+    its tokens are the visible answer, and the blocks around it still parse."""
+    parsed = _parse(
+        _ids(*parts, *_END_SAMPLING, spec=spec), spec=spec, per_token=per_token
+    )
+    assert (parsed.reasoning, parsed.content) == (reasoning, content)
+    assert [
+        (call.name, json.loads(call.arguments)) for call in parsed.tool_calls
+    ] == calls
+
+
+@pytest.mark.parametrize("spec", ["inkling", "inkling2"])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_empty_message_emits_nothing(spec, per_token):
+    output_ids = _ids(
+        "<|message_model|>", "<|end_message|>", *_message("text", "hi"), spec=spec
+    )
+    assert _parse(output_ids, spec=spec, per_token=per_token).content == "hi"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
