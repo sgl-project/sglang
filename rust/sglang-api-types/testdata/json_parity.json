@@ -230,6 +230,16 @@
       "canonical": "{\"text\":[\"p\",\"q\"],\"stream\":false,\"image_data\":[[\"a\"],[]],\"video_data\":[null,\"v\"],\"return_prompt_token_ids\":false,\"routed_experts_start_len\":0,\"mm_routing_labels\":[[\"x\"],[\"y\"]]}"
     },
     {
+      "type": "GenerateRequest",
+      "name": "mm_routing_labels: a batch entry may be one label, a list, or null",
+      "input": {
+        "text": ["p", "q", "r"],
+        "image_data": [["a"], ["b", "c"], ["d"]],
+        "mm_routing_labels": ["x", ["y", "z"], null]
+      },
+      "canonical": "{\"text\":[\"p\",\"q\",\"r\"],\"stream\":false,\"image_data\":[[\"a\"],[\"b\",\"c\"],[\"d\"]],\"return_prompt_token_ids\":false,\"routed_experts_start_len\":0,\"mm_routing_labels\":[\"x\",[\"y\",\"z\"],null]}"
+    },
+    {
       "type": "SamplingParams",
       "name": "empty object: every schema default is emitted",
       "input": {},

@@ -1229,10 +1229,10 @@ pub struct GenerateRequest {
     pub mm_hashes: ::core::option::Option<StringListOrList>,
     /// One label per image, video and audio input, in that modality order; "" leaves
     /// an input unlabeled. Echoed as `mm_routing_spans` on "dynamo"-format KV events,
-    /// never part of cache identity. A batch takes one list per request (\[\] for none)
-    /// or one label per request.
+    /// never part of cache identity. A batch takes one entry per request: a list, one
+    /// label, or null for none. Not accepted with `encoder_handoff`.
     #[prost(message, optional, tag = "42")]
-    pub mm_routing_labels: ::core::option::Option<StringListOrList>,
+    pub mm_routing_labels: ::core::option::Option<MmRoutingLabelsList>,
     #[prost(message, optional, tag = "21")]
     pub video_data: ::core::option::Option<MediaInput>,
     #[prost(message, optional, tag = "22")]
@@ -1603,6 +1603,18 @@ pub mod media_item {
         #[prost(message, tag = "2")]
         Ref(super::MediaRef),
     }
+}
+/// A batch entry of `mm_routing_labels`: a list, one label, or JSON null.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OptionalMmRoutingLabels {
+    #[prost(message, optional, tag = "1")]
+    pub labels: ::core::option::Option<StringOrList>,
+}
+/// One request's labels (all strings), or one entry per batch request.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MmRoutingLabelsList {
+    #[prost(message, repeated, tag = "1")]
+    pub items: ::prost::alloc::vec::Vec<OptionalMmRoutingLabels>,
 }
 /// A list element that may be JSON null (Python's `\[img, None\]`).
 #[derive(Clone, PartialEq, ::prost::Message)]

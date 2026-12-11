@@ -803,7 +803,9 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
             }
         }
     }
-    if let Some(labels) = &request.mm_routing_labels {
+    if keep("mm_routing_labels")
+        && let Some(labels) = &request.mm_routing_labels
+    {
         set("mm_routing_labels", labels.labels().into());
     }
     set(

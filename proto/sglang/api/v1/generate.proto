@@ -51,9 +51,9 @@ message GenerateRequest {
   optional StringListOrList mm_hashes = 20;
   // One label per image, video and audio input, in that modality order; "" leaves
   // an input unlabeled. Echoed as `mm_routing_spans` on "dynamo"-format KV events,
-  // never part of cache identity. A batch takes one list per request ([] for none)
-  // or one label per request.
-  optional StringListOrList mm_routing_labels = 42;
+  // never part of cache identity. A batch takes one entry per request: a list, one
+  // label, or null for none. Not accepted with `encoder_handoff`.
+  optional MmRoutingLabelsList mm_routing_labels = 42;
   optional MediaInput video_data = 21;
   optional MediaInput audio_data = 22;
   // Prefix-cache namespace: requests share cached prefixes only under the same
@@ -322,6 +322,18 @@ message MediaItem {
     string source = 1;
     MediaRef ref = 2;
   }
+}
+
+// A batch entry of `mm_routing_labels`: a list, one label, or JSON null.
+message OptionalMmRoutingLabels {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_TRANSPARENT;
+  optional StringOrList labels = 1;
+}
+
+// One request's labels (all strings), or one entry per batch request.
+message MmRoutingLabelsList {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_BARE_LIST;
+  repeated OptionalMmRoutingLabels items = 1;
 }
 
 // A list element that may be JSON null (Python's `[img, None]`).

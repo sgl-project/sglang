@@ -470,12 +470,9 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
 
     def test_drain_attaches_routing_labels_to_python_fallback_items(self):
         """The fallback's items get labels per modality too, and a modality
-        whose labels do not match its items stays unlabeled; the scheduler
-        then registers each label under its item's final pad values."""
+        whose labels do not match its items stays unlabeled."""
         import torch
 
-        from sglang.srt.managers.req_types import MultimodalInputs
-        from sglang.srt.mem_cache import events
         from sglang.srt.rust_server.multimodal import PythonMmFallback
 
         def output():
@@ -509,17 +506,6 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
                 self.assertEqual(errors, [])
                 items = obj.mm_inputs.mm_items
                 self.assertEqual([item.routing_label for item in items], expected)
-
-                saved = events.MM_ROUTING_LABELS
-                events.MM_ROUTING_LABELS = events.MmRoutingLabels()
-                try:
-                    events.enable_mm_routing_labels()
-                    MultimodalInputs.from_processor_output(obj.mm_inputs)
-                    for item, label in zip(items, expected):
-                        for value in item.padding_values():
-                            self.assertEqual(events.MM_ROUTING_LABELS.get(value), label)
-                finally:
-                    events.MM_ROUTING_LABELS = saved
 
     def test_python_fallback_hashes_items_as_the_python_frontend_does(self):
         """An item the Python processor leaves unhashed must get the identity

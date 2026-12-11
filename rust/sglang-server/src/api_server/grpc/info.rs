@@ -10,7 +10,7 @@ use crate::message::info::{ModelInfo, ServerInfo};
 
 /// Optional `GenerateRequest` fields a client must detect before sending, since
 /// an older peer drops unknown fields silently.
-pub(crate) const SUPPORTED_GENERATE_FIELDS: &[&str] = &["mm_routing_labels"];
+const SUPPORTED_GENERATE_FIELDS: &[&str] = &["mm_routing_labels"];
 
 pub(super) fn model_info(info: ModelInfo) -> Result<api::GetModelInfoResponse, String> {
     let ModelInfo {

@@ -42,6 +42,16 @@ class TestGenerateContract(CustomTestCase):
         error = generate_contract_error({"text": "hi", "image_data": ["a", ["b"]]})
         self.assertIsNotNone(error)
 
+    def test_batch_routing_labels_take_every_python_shape(self):
+        """A batch entry may be a list, one label or null, as `GenerateReqInput` takes."""
+        for labels in ([["x"], None], [None, ["x"]], ["x", ["y"]], [["x"], "y"]):
+            body = {
+                "text": ["a", "b"],
+                "image_data": ["u", "v"],
+                "mm_routing_labels": labels,
+            }
+            self.assertIsNone(generate_contract_error(body), labels)
+
     def test_sampling_params_follow_the_schema(self):
         self.assertIsNone(
             generate_contract_error(

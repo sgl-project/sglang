@@ -93,6 +93,22 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         self._assert_lockstep(
             TokenizedGenerateReqInput, self._rust_fields(source[start:end])
         )
+        # Rust spells out Python's defaults for these slots; a changed Python
+        # default would otherwise not reach Rust-server requests.
+        fields = TokenizedGenerateReqInput.__struct_fields__
+        defaults = TokenizedGenerateReqInput.__struct_defaults__
+        python_defaults = dict(zip(fields[len(fields) - len(defaults) :], defaults))
+        patterns = {
+            "pp_prefetch_ticketed": r"pp_prefetch_ticketed: (true|false),",
+            "sampling_logprobs_mode": r'sampling_logprobs_mode: "(\w+)",',
+        }
+        for name, pattern in patterns.items():
+            match = re.search(pattern, source)
+            self.assertIsNotNone(match, f"Rust no longer sends {name} as a literal")
+            sent = match.group(1)
+            if name == "pp_prefetch_ticketed":
+                sent = sent == "true"
+            self.assertEqual(sent, python_defaults[name], name)
 
     def test_rust_control_messages_stay_in_lockstep(self):
         """Every control message the Rust frontend sends (the

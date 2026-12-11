@@ -208,6 +208,24 @@ class TestMmRoutingLabels(CustomTestCase):
             [item.routing_label for item in output.mm_items], ["V1", "I1", "V2", "I2"]
         )
 
+    def test_count_mismatch_warning_is_rate_limited_per_modality(self):
+        """A model whose items do not match its labels hits the mismatch on every
+        request: one WARNING per interval per modality, the rest at DEBUG."""
+        events._label_mismatch_last_warning.clear()
+        items = [MultimodalDataItem(modality=Modality.IMAGE, hash=1)]
+        labels = {"image": ["I1", "I2"]}
+        with self.assertLogs(events.logger, level="DEBUG") as logs:
+            for _ in range(3):
+                events.attach_mm_routing_labels(items, labels)
+            events._label_mismatch_last_warning["image"] -= (
+                events._LABEL_MISMATCH_WARN_INTERVAL_S
+            )
+            events.attach_mm_routing_labels(items, labels)
+        self.assertEqual(
+            [record.levelname for record in logs.records],
+            ["WARNING", "DEBUG", "DEBUG", "WARNING"],
+        )
+
     def test_radix_cache_insert_reports_spans_in_the_dynamo_format(self):
         # The real producer path: insert -> record_store -> BlockStored spans.
         # The default format reports none, even for a labeled item.

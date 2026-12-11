@@ -21,6 +21,7 @@ it; the recorder owns the queue and needs nothing back from its owner.
 from __future__ import annotations
 
 import logging
+import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
@@ -50,6 +51,12 @@ if TYPE_CHECKING:
     from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 logger = logging.getLogger(__name__)
+
+# Seconds between WARNINGs for one modality's label/item count mismatch;
+# arbitrary, it only bounds log volume on per-request paths.
+_LABEL_MISMATCH_WARN_INTERVAL_S = 60.0
+# Monotonic time of the last such WARNING, per modality.
+_label_mismatch_last_warning: dict[str, float] = {}
 
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.
@@ -249,7 +256,15 @@ def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
     for modality, labels in labels_by_modality.items():
         items = items_by_modality.get(modality, [])
         if len(items) != len(labels):
-            logger.warning(
+            # Runs per request, also on the scheduler loop: rate-limit the WARNING.
+            now = time.monotonic()
+            last = _label_mismatch_last_warning.get(modality)
+            if last is None or now - last >= _LABEL_MISMATCH_WARN_INTERVAL_S:
+                _label_mismatch_last_warning[modality] = now
+                log = logger.warning
+            else:
+                log = logger.debug
+            log(
                 "mm_routing_labels has %d %s labels for %d %s items; "
                 "leaving those items unlabeled.",
                 len(labels),

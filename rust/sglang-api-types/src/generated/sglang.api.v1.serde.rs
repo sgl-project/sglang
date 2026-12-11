@@ -7901,7 +7901,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                                 ));
                             }
                             f_mm_routing_labels =
-                                Some(map.next_value::<Option<StringListOrList>>()?);
+                                Some(map.next_value::<Option<MmRoutingLabelsList>>()?);
                         }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
@@ -9341,6 +9341,34 @@ impl<'de> ::serde::Deserialize<'de> for MediaItem {
             }
         }
         deserializer.deserialize_any(V)
+    }
+}
+
+impl ::serde::Serialize for OptionalMmRoutingLabels {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.labels.serialize(serializer)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for OptionalMmRoutingLabels {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(OptionalMmRoutingLabels {
+            labels: <Option<StringOrList> as ::serde::Deserialize>::deserialize(deserializer)?,
+        })
+    }
+}
+
+impl ::serde::Serialize for MmRoutingLabelsList {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.items.iter())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for MmRoutingLabelsList {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(MmRoutingLabelsList {
+            items: <::prost::alloc::vec::Vec<OptionalMmRoutingLabels> as ::serde::Deserialize>::deserialize(deserializer)?,
+        })
     }
 }
 
