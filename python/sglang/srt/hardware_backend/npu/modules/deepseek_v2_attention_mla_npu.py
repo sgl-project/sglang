@@ -618,17 +618,19 @@ def prepare_dcp_extend_metadata_npu(
     if backend.is_draft_worker:
         return None
 
-    # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
-    # the query gather rather than raising there.
     if not getattr(m, "use_dsa", False) or kv_cache_dtype not in (
         torch.bfloat16,
         torch.float16,
+        torch.int8,
     ):
         return None
     pool = getattr(backend, "token_to_kv_pool", None)
-    # The gathered operator reads separate latent and RoPE buffers.
-    if getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim:
+    # INT8 reads return separate BF16 latent and RoPE buffers.
+    if kv_cache_dtype != torch.int8 and (
+        getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim
+    ):
         return None
+    gather_dtype = torch.bfloat16 if kv_cache_dtype == torch.int8 else kv_cache_dtype
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
     if not dcp_extend_gathers_kv(
@@ -637,7 +639,7 @@ def prepare_dcp_extend_metadata_npu(
         m.config.num_attention_heads * parallel.attn_dcp_size // parallel.attn_tp_size,
         m.config.kv_lora_rank,
         m.config.qk_rope_head_dim,
-        kv_cache_dtype.itemsize,
+        gather_dtype.itemsize,
     ):
         return None
     metadata = prepare_decode_context_parallel_metadata(

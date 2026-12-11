@@ -2835,19 +2835,6 @@ class KVCacheConfigurator:
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8
-            and dcp_size > 1
-            and not self.is_draft_worker
-        ):
-            # DCP sparse attention reads the packed record through
-            # kv_quant_sparse_flash_attention, which is wired for fp8_e4m3 on
-            # arch35 only; the INT8 record has no DCP read path yet.
-            raise ValueError(
-                "--kv-cache-dtype int8 is not supported with --dcp-size > 1. "
-                "Disable DCP or use --kv-cache-dtype bf16."
-            )
-        if (
-            main_kv_packed
-            and self.kv_cache_dtype == torch.int8
             and dsa_cp_layer_shard_rank is not None
         ):
             # The layer-split pool uses FP32 indexer scales for packed KV;

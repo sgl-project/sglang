@@ -393,19 +393,23 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
     def _host(self, pool, layout):
         from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
-        host = MLATokenToKVPoolHost(
-            pool._mla_buffer_info(),
-            host_to_device_ratio=0,
-            host_size=0,
-            page_size=pool.page_size,
-            layout=layout,
-            pin_memory=False,
-            device_capacity_tokens=pool.size,
-            start_layer=pool.start_layer,
-            end_layer=pool.start_layer + pool.layer_num,
-            target_layer_num=pool.layer_num,
-            host_token_capacity=pool.size,
-        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.base.available_host_memory_bytes",
+            return_value=64 * 1024**3,
+        ):
+            host = MLATokenToKVPoolHost(
+                pool._mla_buffer_info(),
+                host_to_device_ratio=0,
+                host_size=0,
+                page_size=pool.page_size,
+                layout=layout,
+                pin_memory=False,
+                device_capacity_tokens=pool.size,
+                start_layer=pool.start_layer,
+                end_layer=pool.start_layer + pool.layer_num,
+                target_layer_num=pool.layer_num,
+                host_token_capacity=pool.size,
+            )
         self.addCleanup(host.destroy)
         return host
 
@@ -665,13 +669,13 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         ):
             self._build_kwargs(INT8, is_dsa_model=True, requested="int8")
 
-    def test_dcp_reads_the_fp8_record_but_not_the_int8_one(self):
-        """DCP sparse attention reads the packed record through
-        kv_quant_sparse_flash_attention, which is wired for fp8_e4m3 on
-        arch35 only."""
+    def test_dcp_accepts_int8_for_dequant_on_read_and_fp8_on_arch35(self):
         self._use_npu(arch35=False)
-        with self.assertRaisesRegex(ValueError, "--dcp-size"):
-            self._build_kwargs(INT8, is_dsa_model=True, requested="int8", dcp_size=2)
+        kwargs = self._build_kwargs(
+            INT8, is_dsa_model=True, requested="int8", dcp_size=2
+        )
+        self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
+        self.assertEqual(kwargs["index_size"], 32)
         # A draft worker never runs DCP attention.
         self._build_kwargs(
             INT8, is_dsa_model=True, requested="int8", dcp_size=2, is_draft_worker=True

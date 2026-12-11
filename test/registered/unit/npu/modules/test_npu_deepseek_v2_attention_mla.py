@@ -349,6 +349,26 @@ class TestPrepareDcpExtendMetadata(CustomTestCase):
             out = mod.prepare_dcp_extend_metadata_npu(self._m(), torch.bfloat16, 8, [4])
         self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
 
+    def test_int8_planner_accounts_for_bf16_gather_traffic(self):
+        parallel = SimpleNamespace(attn_dcp_size=2, attn_tp_size=1)
+        with (
+            patch.object(mod, "dcp_extend_gathers_kv", return_value=True) as choose,
+            patch.object(mod.runtime_context, "get_parallel", return_value=parallel),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=16),
+            ),
+            patch.object(
+                mod,
+                "prepare_decode_context_parallel_metadata",
+                return_value=NPUDecodeContextParallelMetadata(),
+            ),
+        ):
+            out = mod.prepare_dcp_extend_metadata_npu(self._m(), torch.int8, 8, [4])
+        self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
+        self.assertEqual(choose.call_args.args[-1], torch.bfloat16.itemsize)
+
 
 class TestPadDcpExtendSend(CustomTestCase):
     def test_lays_out_at_padded_offsets(self):

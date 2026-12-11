@@ -5,6 +5,7 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.attention.mla_cache import dequantize_dsa_int8_kv
 from sglang.srt.hardware_backend.npu.kv_capability import (
     DSA_KV_QUANT_BLOCK_SIZE,
     PackedQuantKvCapability,
@@ -1516,6 +1517,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             layer_id = layer_id_override
         else:
             layer_id = layer.layer_id
+        if self.dsa_kv_cache_store_c8 and self.dtype == torch.int8:
+            rows = self.get_key_buffer(layer_id).view(-1, self.kv_cache_dim)
+            rows = rows.index_select(0, loc.to(torch.int64))
+            return dequantize_dsa_int8_kv(
+                rows,
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                dtype=dst_dtype if dst_dtype is not None else torch.bfloat16,
+                quant_block_size=self.quant_block_size,
+            )
         k = self.get_key_buffer(layer_id).view(-1, self.kv_lora_rank)
         v = self.get_value_buffer(layer_id).view(-1, self.qk_rope_head_dim)
         idx = loc.to(torch.int64)
