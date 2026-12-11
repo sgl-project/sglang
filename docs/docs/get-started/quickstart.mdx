@@ -36,6 +36,8 @@ source .venv/bin/activate
 uv pip install --prerelease=allow sglang
 ```
 
+This takes PyTorch's CUDA 13.2 build from PyPI. SGLang is built and tested with CUDA 13.4; see [Install SGLang](/docs/get-started/install#method-1-with-pip-or-uv) for the command that installs that build.
+
 Start the server in that environment. Replace `MODEL_PATH` with your Hugging Face model ID (for example, `Qwen/Qwen3-0.6B`):
 
 ```bash

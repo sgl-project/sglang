@@ -100,11 +100,7 @@ Use Python 3.11 or higher and a compatible CUDA 13 environment.
 
 SGLang requires CUDA 13. CUDA 12 (`cu129`) wheels and images were retired with the upgrade to PyTorch 2.14, which publishes no CUDA 12.9 builds. SGLang 0.5.19 is the last release with a CUDA 12 lane (PyTorch 2.13).
 
-SGLang is built and tested against PyTorch 2.15 for CUDA 13.4 (`cu134`). PyPI's default PyTorch 2.15 Linux wheel targets CUDA 13.2, so add the PyTorch `cu134` index to get the build CI tests:
-
-```bash Command
-uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu134 sglang
-```
+SGLang is built and tested against PyTorch 2.15 for CUDA 13.4 (`cu134`); see the CUDA 13.2 / 13.4 warning under **Install SGLang** below.
 
 A source checkout installed with uv (`uv pip install -e "python"`) takes the `cu134` build automatically through `[tool.uv.sources]` in `python/pyproject.toml`; pip ignores that table and needs the same `--extra-index-url`.
 
@@ -131,6 +127,16 @@ source .venv/bin/activate
 ```bash
 uv pip install --prerelease=allow sglang
 ```
+
+<Warning>
+**PyPI's PyTorch 2.15 is built for CUDA 13.2, but SGLang is built and tested with CUDA 13.4.** The command above takes PyTorch from PyPI, so you get its CUDA 13.2 build next to SGLang's compiled kernel packages (`sglang-kernel`, `sgl-deep-gemm`, `sgl-deep-ep`, `sgl-flash-mla`, `sgl-fa3`), which are built with CUDA 13.4. CI does not test that combination. PyTorch's CUDA 13.4 build is only on the PyTorch index, so add it to install the stack CI tests:
+
+```bash Command
+uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu134 sglang
+```
+
+To check which build you have, run `python -c "import torch; print(torch.__version__, torch.version.cuda)"`. The tested stack prints `2.15.0+cu134 13.4`; PyPI's build prints `2.15.0 13.2`.
+</Warning>
 
 <Accordion title="Why --prerelease=allow?">
 
