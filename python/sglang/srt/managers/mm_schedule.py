@@ -13,6 +13,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
@@ -635,11 +636,11 @@ def _batch_encode_per_image_misses(
                 cached_token_count = _embedding_token_count(cached_embedding)
                 if cached_token_count == expected_token_count:
                     hash_to_embedding[cache_key] = cached_embedding
-                else:
-                    _discard_mismatched_cached_embedding(
-                        item.cache_key, expected_token_count, cached_token_count
-                    )
-                    unique_misses[cache_key] = (item, expected_token_count)
+                    continue
+                _discard_mismatched_cached_embedding(
+                    item.cache_key, expected_token_count, cached_token_count
+                )
+                unique_misses[cache_key] = (item, expected_token_count)
             elif cache_key not in unique_misses:
                 if (
                     item.offsets[0][0] >= chunk_start
@@ -650,8 +651,7 @@ def _batch_encode_per_image_misses(
                 unique_misses[cache_key] = (item, expected_token_count)
 
             if (
-                cache_key in unique_misses
-                and item.model_specific_data.get(_VIDEO_FRAME_GROUP_KEY, False)
+                item.model_specific_data.get(_VIDEO_FRAME_GROUP_KEY, False)
                 and item.offsets[-1][1] >= chunk_end
             ):
                 read_by_next_chunk.add(cache_key)
@@ -781,6 +781,8 @@ def _get_chunked_prefill_embedding(
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
     input_ids: torch.Tensor,
+    *,
+    modality: Optional[Modality] = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """
     Chunked prefill embedding: encode items across all requests and extract
@@ -816,14 +818,15 @@ def _get_chunked_prefill_embedding(
         ):
             continue
 
-        split_items = _split_long_videos(
-            data_embedding_func,
-            embedding_items_per_req,
-            extend_prefix_len,
-            extend_prefix_len + extend_seq_len,
-        )
-        if split_items is not None:
-            embedding_items_per_req = split_items
+        if modality is None or modality == Modality.VIDEO:
+            split_items = _split_long_videos(
+                data_embedding_func,
+                embedding_items_per_req,
+                extend_prefix_len,
+                extend_prefix_len + extend_seq_len,
+            )
+            if split_items is not None:
+                embedding_items_per_req = split_items
         req_info = PerImageRequestInfo(
             req_idx=i,
             items=embedding_items_per_req,
@@ -969,6 +972,8 @@ def get_embedding_and_mask(
     prefix_length: List[int],
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
+    *,
+    modality: Optional[Modality] = None,
 ) -> Tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     """
     Generate multimodal embeddings and create a mask for identifying their positions in the input sequence.
@@ -982,6 +987,7 @@ def get_embedding_and_mask(
         prefix_length: Prefix lengths for each request
         extend_length: Sequence lengths for each request
         items_offset_list: List of offset ranges for multimodal items in each request
+        modality: Modality selected by the caller, if the items have been filtered.
 
     Returns:
         A tuple containing:
@@ -1009,6 +1015,7 @@ def get_embedding_and_mask(
             extend_length,
             items_offset_list,
             input_ids,
+            modality=modality,
         )
         if embedding is None:
             return None, None, input_ids
