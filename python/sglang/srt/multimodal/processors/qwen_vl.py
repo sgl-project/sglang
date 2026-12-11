@@ -60,6 +60,7 @@ from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
@@ -164,10 +165,6 @@ def _estimate_preprocess_bytes(
 
 def _keep(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
-
-
-def _to_cpu(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor.cpu()
 
 
 def _chunk_by_byte_budget(
@@ -789,7 +786,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         f, g = self._run_image_processor(
                             processor, chunk, image_kwargs, processor_device
                         )
-                        f, g = self._split_per_image(f, g, len(chunk), _to_cpu)
+                        f, g = self._split_per_image(f, g, len(chunk), copy_to_host)
                     done = True
                 except RuntimeError as e:
                     if not is_cuda_out_of_memory(e):
@@ -845,7 +842,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             and not self.precompute_hash_before_cpu_transfer
         ):
-            return features.cpu()
+            return copy_to_host(features)
         return features
 
     def prepare_artifact_batch(
