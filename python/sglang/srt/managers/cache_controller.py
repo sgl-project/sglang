@@ -1105,12 +1105,8 @@ class HiCacheController:
             # consecutively in key order.
             layout = self.storage_host_pool.page_unified_layout
             unified_chunk_spans = unified_plan.chunk_spans(layout)
-            # Sidecars register after the storage threads start; plan them
-            # now so an unplannable one fails the attach before any state.
             for entry in self._unified_sidecar_entries():
-                self._unified_sidecar_chunks(
-                    entry, model_name=model_name, attn_cp_size=attn_cp_size
-                )
+                self._check_unified_sidecar(entry)
 
         return HiCacheStorageConfig(
             tp_rank=tp_rank,
@@ -1270,10 +1266,11 @@ class HiCacheController:
                     start_layer=0,
                     end_layer=draft_layer_num,
                     is_final_stage=True,
-                    object_tag=(
-                        f"{object_tag}_{PoolName.DRAFT}"
-                        if object_tag
-                        else str(PoolName.DRAFT)
+                    # Tag like the draft sidecar that would hold these layers.
+                    object_tag=str(
+                        PoolName.DRAFT_SWA
+                        if object_tag == str(PoolName.SWA)
+                        else PoolName.DRAFT
                     ),
                 ),
                 target_layer_num=end_layer - start_layer,
