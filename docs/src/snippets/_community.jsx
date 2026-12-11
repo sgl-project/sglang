@@ -80,6 +80,8 @@ export const CommunityNotes = () => {
   const [notesState, setNotesState] = useState(null);
   const [open, setOpen] = useState(false); // collapsed by default: the section sits at the page bottom
   const [scope, setScope] = useState("setup"); // setup | page
+  const PAGE_SIZE = 10;
+  const [limit, setLimit] = useState(PAGE_SIZE); // notes rendered; "Show more" adds PAGE_SIZE
   const [sort, setSort] = useState("top"); // top | new
   const [expanded, setExpanded] = useState({});
   const [form, setForm] = useState(null); // {editing, title, body, tags, version, license, error, busy}
@@ -148,6 +150,7 @@ export const CommunityNotes = () => {
         if (!ok) return setForm({ ...f, busy: false, error: (data && data.error) || "Could not submit; try again." });
         setForm(null);
         setScope("page");
+        setLimit(PAGE_SIZE);
         loadNotes(page, token);
       })
       .catch(() => setForm({ ...f, busy: false, error: "Could not reach the notes service; try again." }));
@@ -176,11 +179,14 @@ export const CommunityNotes = () => {
   };
 
   const forSetup = (notes || []).filter((n) => noteMatches(n.tags || {}, recipe.tags));
+  // The reader's own unpublished notes come first, so a note just submitted is
+  // on the first page whatever the order.
+  const unpublished = (n) => (n.own && n.status !== "approved" ? 1 : 0);
   const shown = (scope === "setup" ? forSetup : notes || [])
     .slice()
-    .sort((a, b) => sort === "new"
+    .sort((a, b) => unpublished(b) - unpublished(a) || (sort === "new"
       ? String(b.createdAt).localeCompare(String(a.createdAt))
-      : (b.up - b.down) - (a.up - a.down) || String(b.createdAt).localeCompare(String(a.createdAt)));
+      : (b.up - b.down) - (a.up - a.down) || String(b.createdAt).localeCompare(String(a.createdAt))));
 
   // ---- rendering (helpers, not sub-components) ----
   const text = isDark ? "#e5e7eb" : "#374151";
@@ -318,6 +324,10 @@ export const CommunityNotes = () => {
   }
   const setupTags = Object.values(recipe.tags);
   const share = () => { setOpen(true); openForm(null); };
+  // A new filter or order starts again from the first page.
+  const pickScope = (v) => { setScope(v); setLimit(PAGE_SIZE); };
+  const pickSort = (v) => { setSort(v); setLimit(PAGE_SIZE); };
+  const rest = shown.length - limit;
   // A bordered panel: a header that toggles it, then (open) the filters, the
   // form and a list that scrolls inside a fixed height instead of growing the page.
   return (
@@ -346,11 +356,11 @@ export const CommunityNotes = () => {
       {open && (
         <div style={{ borderTop: `1px solid ${line}`, padding: "10px 14px 14px" }}>
           <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
-            {toggle("setup", scope, setScope, `This setup (${forSetup.length})`)}
-            {toggle("page", scope, setScope, `Whole page (${notes.length})`)}
+            {toggle("setup", scope, pickScope, `This setup (${forSetup.length})`)}
+            {toggle("page", scope, pickScope, `Whole page (${notes.length})`)}
             <span style={{ width: "8px" }} />
-            {toggle("top", sort, setSort, "Top")}
-            {toggle("new", sort, setSort, "New")}
+            {toggle("top", sort, pickSort, "Top")}
+            {toggle("new", sort, pickSort, "New")}
           </div>
           {scope === "setup" && setupTags.length > 0 && (
             <div style={{ fontSize: "12px", color: muted, marginTop: "8px" }}>
@@ -359,7 +369,14 @@ export const CommunityNotes = () => {
           )}
           {form && renderForm()}
           <div style={{ maxHeight: "480px", overflowY: "auto", marginTop: "2px", paddingRight: "4px" }}>
-            {shown.map(renderNote)}
+            {shown.slice(0, limit).map(renderNote)}
+            {rest > 0 && (
+              <div style={{ textAlign: "center", marginTop: "10px" }}>
+                <button type="button" style={button} onClick={() => setLimit(limit + PAGE_SIZE)}>
+                  Show {Math.min(rest, PAGE_SIZE)} more ({rest} left)
+                </button>
+              </div>
+            )}
             {!shown.length && (
               <div style={{ fontSize: "13px", color: muted, padding: "12px 0" }}>
                 {scope === "setup" && notes.length ? "No notes for this setup yet; see the whole page." : "No notes yet. Be the first to share one."}
