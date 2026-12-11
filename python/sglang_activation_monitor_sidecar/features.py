@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from sglang_activation_monitor_core.covariance import covariance_features_into
 from sglang_activation_monitor_core.linear import LinearProjection
 from sglang_activation_monitor_core.mlp import mlp_scores_into
 from sglang_activation_monitor_sidecar.checkpoint import (
@@ -31,9 +32,16 @@ class FeatureProjector:
             return
         self.compute_dtype = getattr(torch, self.config.compute_dtype)
         self.is_mlp = self.config.architecture == "mlp"
+        self.is_covariance = self.config.architecture == "covariance"
         self.dtype = torch.float32 if self.is_mlp else self.compute_dtype
         self.output_width = (
-            len(self.config.outputs) if self.is_mlp else self.config.feature_size
+            len(self.config.outputs)
+            if self.is_mlp
+            else (
+                2 * self.config.rank
+                if self.is_covariance
+                else self.config.feature_size
+            )
         )
         weights = self.checkpoint.weights
         self.gain = (
@@ -41,12 +49,17 @@ class FeatureProjector:
             if "input_norm.weight" in weights
             else None
         )
-        self.weight = weights["feature.weight"].to(self.device, self.compute_dtype)
-        self.bias = weights["feature.bias"].to(self.device, self.compute_dtype)
+        weight_key, bias_key = (
+            ("weight", "bias")
+            if self.is_covariance
+            else ("feature.weight", "feature.bias")
+        )
+        self.weight = weights[weight_key].to(self.device, self.compute_dtype)
+        self.bias = weights[bias_key].to(self.device, self.compute_dtype)
         if self.is_mlp:
             self.readout = weights["readout.weight"].to(self.device)
             self.readout_bias = weights["readout.bias"].to(self.device)
-        else:
+        elif not self.is_covariance:
             self.input_dtype = getattr(torch, self.config.input_dtype)
 
     def input_width(self, layer_id):
@@ -90,6 +103,8 @@ class FeatureProjector:
             raise ValueError("Probe input must contain residual rows on its device")
         if self.is_mlp:
             return self._mlp_scores(hidden)
+        if self.is_covariance:
+            return self._covariance_features(hidden)
         features = torch.empty(
             (hidden.shape[0], self.output_width), device=hidden.device, dtype=self.dtype
         )
@@ -128,3 +143,20 @@ class FeatureProjector:
             norm_weight=self.gain,
         )
         return scores
+
+    def _covariance_features(self, hidden):
+        features = torch.empty(
+            (hidden.shape[0], self.output_width),
+            device=hidden.device,
+            dtype=self.dtype,
+        )
+        covariance_features_into(
+            hidden,
+            features,
+            weight=self.weight,
+            bias=self.bias,
+            compute_dtype=self.compute_dtype,
+            normalization=self.config.normalization,
+            norm_weight=self.gain,
+        )
+        return features

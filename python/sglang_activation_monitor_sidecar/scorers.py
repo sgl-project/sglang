@@ -12,6 +12,7 @@ from itertools import accumulate
 
 import torch
 import torch.nn.functional as F
+from sglang_activation_monitor_core.covariance import covariance_scores
 from sglang_activation_monitor_sidecar.checkpoint import (
     LoadedCheckpoint,
     load_checkpoint,
@@ -33,6 +34,14 @@ class AttentionHistory:
     keys: torch.Tensor
     values: torch.Tensor
     memory: torch.Tensor
+
+
+@dataclass(frozen=True)
+class CovarianceHistory:
+    position: int
+    sum_u: torch.Tensor
+    sum_v: torch.Tensor
+    sum_uv: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -692,6 +701,121 @@ class LocalAttentionScorer(_Scorer):
         )
 
 
+class CovarianceScorer:
+    """Cumulative centered cross-covariance scorer over projected [u, v] pairs."""
+
+    history_window = 1
+
+    def __init__(self, checkpoint, device="cpu"):
+        self.projector = FeatureProjector(checkpoint, device)
+        self.checkpoint, self.config = self.projector.checkpoint, self.projector.config
+        if self.config.architecture != "covariance":
+            raise ValueError("Expected a covariance checkpoint")
+        self.compatibility_id = self.projector.compatibility_id
+        self.device = self.projector.device
+        self.dtype = self.projector.dtype
+        self.readout_weight = self.checkpoint.weights["aggregation.readout"].to(
+            self.device
+        )
+        self.readout_bias = self.checkpoint.weights["aggregation.bias"].to(self.device)
+        rank = self.config.rank
+        self.state_shapes = {
+            "sum_u": ((rank,), torch.float32),
+            "sum_v": ((rank,), torch.float32),
+            "sum_uv": ((rank, rank), torch.float32),
+        }
+        self.outputs = [
+            {"name": output.name, "score_type": output.score_type}
+            for output in self.config.outputs
+        ]
+
+    def empty_history(self):
+        rank = self.config.rank
+        return CovarianceHistory(
+            0,
+            torch.zeros(rank, device=self.device, dtype=torch.float32),
+            torch.zeros(rank, device=self.device, dtype=torch.float32),
+            torch.zeros((rank, rank), device=self.device, dtype=torch.float32),
+        )
+
+    def restore_history(self, position, rows):
+        count = min(position, self.history_window)
+        if position < 0 or rows.keys() != self.state_shapes.keys():
+            raise ValueError("Covariance history has invalid position or state names")
+        for name, (shape, dtype) in self.state_shapes.items():
+            value = rows[name]
+            if (
+                value.shape != (count, *shape)
+                or value.dtype != dtype
+                or value.device != self.device
+            ):
+                raise ValueError(f"Invalid history tensor {name!r}")
+        if not position:
+            return self.empty_history()
+        return CovarianceHistory(
+            position, rows["sum_u"][-1], rows["sum_v"][-1], rows["sum_uv"][-1]
+        )
+
+    def history_after(self, history, result):
+        if not result.scores.shape[0]:
+            return history
+        return CovarianceHistory(
+            history.position + result.scores.shape[0],
+            result.state_rows["sum_u"][-1].clone(),
+            result.state_rows["sum_v"][-1].clone(),
+            result.state_rows["sum_uv"][-1].clone(),
+        )
+
+    @torch.no_grad()
+    def score_features(self, features, history=None):
+        if (
+            features.ndim != 2
+            or features.shape[1] != 2 * self.config.rank
+            or features.dtype != self.dtype
+            or features.device != self.device
+        ):
+            raise ValueError("Covariance features do not match the checkpoint layout")
+        history = self.empty_history() if history is None else history
+        rank = self.config.rank
+        if (
+            history.position < 0
+            or history.sum_u.shape != (rank,)
+            or history.sum_v.shape != (rank,)
+            or history.sum_uv.shape != (rank, rank)
+            or history.sum_u.dtype != torch.float32
+            or history.sum_v.dtype != torch.float32
+            or history.sum_uv.dtype != torch.float32
+            or history.sum_u.device != self.device
+            or history.sum_v.device != self.device
+            or history.sum_uv.device != self.device
+        ):
+            raise ValueError(
+                "Covariance history does not match its position and layout"
+            )
+        with torch.autocast(features.device.type, enabled=False):
+            scores, sum_u, sum_v, sum_uv = covariance_scores(
+                features,
+                readout_weight=self.readout_weight,
+                readout_bias=self.readout_bias,
+                position=history.position,
+                sum_u=history.sum_u,
+                sum_v=history.sum_v,
+                sum_uv=history.sum_uv,
+            )
+        return ScoreResult(scores, {"sum_u": sum_u, "sum_v": sum_v, "sum_uv": sum_uv})
+
+    def score(self, hidden, history=None):
+        return self.score_features(self.projector.project(hidden), history)
+
+    def score_batch(self, features, histories):
+        if len(features) != len(histories):
+            raise ValueError("One history is required per feature sequence")
+        return [
+            self.score_features(value, history)
+            for value, history in zip(features, histories, strict=True)
+        ]
+
+
 def build_scorer(checkpoint, device="cpu"):
     loaded = (
         checkpoint
@@ -701,6 +825,7 @@ def build_scorer(checkpoint, device="cpu"):
     cls = {
         "linear": StatelessScorer,
         "mlp": StatelessScorer,
+        "covariance": CovarianceScorer,
         "mingru": MinGRUScorer,
         "local_attention_mingru": LocalAttentionScorer,
     }[loaded.config.architecture]
