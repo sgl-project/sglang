@@ -893,6 +893,58 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
             "rid": "rid-0",
         }
 
+    def test_run_splits_connect_and_read_timeout(self):
+        # An unreachable prefill must fail within the short connect budget; the
+        # read budget still has to cover a full prefix recompute.
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+        )
+
+        mgr = self._new_manager()
+        session = MagicMock()
+        session.post.return_value = SimpleNamespace(status_code=200, text="")
+        mgr._prefill_recompute_sessions.session = session
+        receiver = MagicMock(bootstrap_room=7)
+
+        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
+
+        kwargs = session.post.call_args.kwargs
+        self.assertEqual(
+            kwargs["timeout"],
+            (REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout),
+        )
+        self.assertLess(REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout)
+        # The body must be file-like so it is sent in blocks, each with its
+        # own connect-sized deadline, instead of one sendall deadline for the
+        # whole upload (which would cut short a slow but draining upload of a
+        # long prefix).
+        self.assertTrue(hasattr(kwargs["data"], "read"))
+        self.assertEqual(json.loads(kwargs["data"].read()), self._payload())
+        self.assertEqual(kwargs["headers"]["Content-Type"], "application/json")
+
+    def test_run_connect_budget_never_exceeds_waiting_timeout(self):
+        # SGLANG_DISAGGREGATION_WAITING_TIMEOUT tighter than the connect
+        # default must stay the overall bound: an unreachable prefill may not
+        # hold an executor worker longer than the operator's setting.
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+        )
+
+        mgr = self._new_manager()
+        mgr.waiting_timeout = 3
+        self.assertLess(mgr.waiting_timeout, REBOOTSTRAP_CONNECT_TIMEOUT_S)
+        session = MagicMock()
+        session.post.return_value = SimpleNamespace(status_code=200, text="")
+        mgr._prefill_recompute_sessions.session = session
+        receiver = MagicMock(bootstrap_room=7)
+
+        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
+
+        self.assertEqual(
+            session.post.call_args.kwargs["timeout"],
+            (mgr.waiting_timeout, mgr.waiting_timeout),
+        )
+
 
 class TestDecodePrebuilt(unittest.TestCase):
     def setUp(self):

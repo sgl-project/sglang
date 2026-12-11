@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import io
+import json
 import logging
 import threading
 import time
@@ -117,6 +119,19 @@ from sglang.srt.utils.network import (
 
 logger = logging.getLogger(__name__)
 
+# Connect budget for the retract rebootstrap ``/generate`` POST. The read
+# budget stays at ``waiting_timeout`` because a full prefix recompute is slow,
+# but an unreachable prefill has to surface in seconds, not minutes. The
+# effective budget is ``min(...)``-capped at ``waiting_timeout`` so an operator
+# who sets a tighter ``SGLANG_DISAGGREGATION_WAITING_TIMEOUT`` keeps their
+# bound. On a fresh connection the socket stays at the connect timeout while
+# the request body is sent, and ``sendall`` gives one overall deadline per
+# call, so the body is wrapped in ``BytesIO``: urllib3/http.client then send
+# it in blocks, each block gets its own connect-sized deadline, a slow but
+# draining upload of a long prefix is never cut short, and a prefill that
+# stops reading for this long still fails fast instead of holding an executor
+# worker for the whole waiting timeout.
+REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
@@ -1796,11 +1811,16 @@ class CommonKVManager(BaseKVManager):
         self, kv_receiver: CommonKVReceiver, prefill_url: str, payload: dict
     ) -> None:
         rid = payload.get("rid")
+        connect_timeout = min(REBOOTSTRAP_CONNECT_TIMEOUT_S, self.waiting_timeout)
         try:
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
-                json=payload,
-                timeout=self.waiting_timeout,
+                # A file-like body is sent in blocks, giving each block its own
+                # connect-sized deadline instead of one ``sendall`` deadline
+                # for the whole upload; see REBOOTSTRAP_CONNECT_TIMEOUT_S.
+                data=io.BytesIO(json.dumps(payload).encode()),
+                headers={"Content-Type": "application/json"},
+                timeout=(connect_timeout, self.waiting_timeout),
             )
             if response.status_code >= 400:
                 logger.error(
