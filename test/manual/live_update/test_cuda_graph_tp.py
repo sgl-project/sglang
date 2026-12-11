@@ -1,0 +1,134 @@
+"""Tensor-parallel consistency of live_update.cuda_graph commits through the development rpc.
+
+SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python test/manual/live_update/test_cuda_graph_tp.py \\
+    --model-path Qwen/Qwen3-0.6B --tp-size 4
+
+A canary mismatch on one rank makes every rank recapture (no rank patches), a failure before deciding on one rank
+changes nothing anywhere, an apply failure on one rank makes every other rank undo, and a clean swap patches every
+rank and undoes on every rank.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+
+import sglang as sgl  # noqa: E402
+
+ACT = "sglang.kernels.ops.activation.activation"
+SILU, GELU = f"{ACT}:silu_and_mul", f"{ACT}:gelu_tanh_and_mul"
+SITE = "sglang.srt.layers.activation:silu_and_mul"
+PROMPTS = [f"Question {i}: why is the sky blue? Answer briefly." for i in range(16)]
+ARGS = argparse.Namespace()
+
+
+def _counts(nodes: dict) -> dict:
+    return dict(
+        silu=sum(n for k, n in nodes.items() if "ActivationKindE0" in k),
+        gelu=sum(n for k, n in nodes.items() if "ActivationKindE2" in k),
+    )
+
+
+class TestCudaGraphTensorParallel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.llm = sgl.Engine(
+            model_path=ARGS.model_path,
+            tp_size=ARGS.tp_size,
+            disable_flashinfer_autotune=True,
+        )
+        h = ARGS.intermediate_size // ARGS.tp_size
+        cls.shapes = [[8, 2 * h], [256, 2 * h]]
+        cls.base = cls._gen()
+        cls.silu_nodes = [c["silu"] for c in cls._per_rank()]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.llm.shutdown()
+
+    @classmethod
+    def _gen(cls):
+        params = {"temperature": 0, "max_new_tokens": 16}
+        return [o["text"] for o in cls.llm.generate(PROMPTS, params)]
+
+    @classmethod
+    def _rpc(cls, **kw):
+        path = os.path.join(cls.tmp, "out.json")
+        cls.llm.collective_rpc(
+            "live_update_cuda_graph", out=path, shapes=cls.shapes, **kw
+        )
+        with open(path) as f:
+            return json.load(f)
+
+    @classmethod
+    def _per_rank(cls):
+        r = cls._rpc(op="references", all_ranks=True)
+        return [_counts(nodes) for nodes in r["per_rank"]]
+
+    def _swap(self, **kw):
+        return self._rpc(
+            op="swap", old=SILU, new=GELU, call_site=SITE, pdl_safe=True, **kw
+        )
+
+    def _assert_like_base(self, texts):
+        same = sum(a == b for a, b in zip(texts, self.base))
+        self.assertGreaterEqual(
+            same, len(texts) - 2
+        )  # greedy TP runs vary by a prompt or two
+
+    def _assert_untouched(self):
+        self.assertEqual(
+            self._per_rank(), [dict(silu=n, gelu=0) for n in self.silu_nodes]
+        )
+        self._assert_like_base(self._gen())
+
+    def test_apply_failure_on_one_rank_undoes_every_rank(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._swap(fail_apply_on_rank=ARGS.tp_size - 1)
+        self.assertIn("forced apply failure", str(ctx.exception))
+        self._assert_untouched()
+
+    def test_failure_before_deciding_on_one_rank_changes_nothing(self):
+        with self.assertRaises(
+            RuntimeError
+        ) as ctx:  # and no rank hangs in the plan gather
+            self._swap(fail_decide_on_rank=ARGS.tp_size - 1)
+        self.assertIn("forced probe failure", str(ctx.exception))
+        self._assert_untouched()
+
+    def test_canary_mismatch_on_one_rank_recaptures_on_every_rank(self):
+        r = self._swap(mismatch_on_rank=ARGS.tp_size - 1)
+        self.assertEqual(r["plan"]["action"], "recapture")
+        self.assertFalse(r["applied"])
+        if ARGS.tp_size > 1:  # rank 0's own canary passed; it follows the other rank
+            self.assertIn("another rank recaptures", r["plan"]["reasons"])
+        self._assert_untouched()
+
+    def test_clean_swap_patches_and_undoes_every_rank(self):
+        r = self._swap()
+        try:
+            self.assertEqual(r["plan"]["action"], "patch")
+            self.assertTrue(r["applied"])
+            # GELU nodes can only be live ones; SiLU stays referenced by the pending undo record.
+            self.assertEqual(
+                self._per_rank(), [dict(silu=n, gelu=n) for n in self.silu_nodes]
+            )
+            patched = self._gen()
+            self.assertGreaterEqual(sum(a != b for a, b in zip(patched, self.base)), 12)
+        finally:
+            self._rpc(op="undo")
+        self._assert_untouched()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--model-path", default="Qwen/Qwen3-0.6B")
+    p.add_argument("--tp-size", type=int, default=2)
+    p.add_argument("--intermediate-size", type=int, default=3072)
+    ARGS, rest = p.parse_known_args(namespace=ARGS)
+    unittest.main(argv=[sys.argv[0], *rest], verbosity=2)
