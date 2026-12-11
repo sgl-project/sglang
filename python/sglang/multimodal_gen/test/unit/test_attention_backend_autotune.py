@@ -15,9 +15,11 @@ from sglang.multimodal_gen.runtime.layers.attention import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.layers.attention.measured_choice import Timing
 
 QUERY = torch.zeros(4, 4)
 REFERENCE = torch.ones(2, 2)
+INCUMBENT = "torch_sdpa (current)"
 
 
 class _Impl:
@@ -45,10 +47,14 @@ def _layer(incumbent):
 def stub(monkeypatch):
     """Drive _choose with fixed candidates and fixed timings."""
 
-    def install(candidates: list[tuple[str, _Impl, object]], timings: dict[int, float]):
+    def install(candidates: list[tuple[str, _Impl, object]], timings: dict[str, float]):
         monkeypatch.setattr(autotune, "_candidates", lambda layer: candidates)
         monkeypatch.setattr(
-            autotune, "_timed", lambda impl, args, kwargs: timings[id(impl)]
+            autotune,
+            "time_round",
+            lambda runs, incumbent: {
+                label: Timing(timings[label], timings[label]) for label in runs
+            },
         )
 
     return install
@@ -75,7 +81,7 @@ def test_keeps_the_incumbent_without_a_clear_win(stub):
     incumbent, rival = _Impl(), _Impl()
     stub(
         [("rival", rival, AttentionBackendEnum.FA)],
-        {id(incumbent): 10.0, id(rival): 9.9},  # 1%, under the margin
+        {INCUMBENT: 10.0, "rival": 9.9},  # 1%, under the margin
     )
     assert autotune._choose(_layer(incumbent), (QUERY,), {}) is None
 
@@ -84,7 +90,7 @@ def test_switches_when_a_candidate_wins_by_more_than_the_margin(stub):
     incumbent, rival = _Impl(), _Impl()
     stub(
         [("rival", rival, AttentionBackendEnum.FA)],
-        {id(incumbent): 10.0, id(rival): 8.0},
+        {INCUMBENT: 10.0, "rival": 8.0},
     )
     chosen = autotune._choose(_layer(incumbent), (QUERY,), {})
     assert chosen is not None
@@ -97,7 +103,7 @@ def test_a_faster_candidate_that_disagrees_is_rejected(stub):
     wrong = _Impl(output=REFERENCE * 5)
     stub(
         [("wrong", wrong, AttentionBackendEnum.FA)],
-        {id(incumbent): 10.0, id(wrong): 1.0},
+        {INCUMBENT: 10.0, "wrong": 1.0},
     )
     assert autotune._choose(_layer(incumbent), (QUERY,), {}) is None
 
@@ -110,7 +116,7 @@ def test_a_candidate_that_raises_is_skipped(stub, monkeypatch):
         raise RuntimeError("unsupported here")
 
     broken.forward = explode
-    stub([("broken", broken, AttentionBackendEnum.FA)], {id(incumbent): 10.0})
+    stub([("broken", broken, AttentionBackendEnum.FA)], {INCUMBENT: 10.0})
     assert autotune._choose(_layer(incumbent), (QUERY,), {}) is None
 
 

@@ -970,7 +970,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
 
         # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
         actual_seq_lengths_cpu = None
-        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+        if not _is_npu and get_mm().mm_attention_backend in ("sdpa", "auto"):
             actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
