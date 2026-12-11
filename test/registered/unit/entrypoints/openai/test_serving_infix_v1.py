@@ -165,6 +165,58 @@ class TestInfiXChatEncodingAdapter(CustomTestCase):
         self.assertEqual(processed.prompt_ids, expected)
         self.assertNotIn('"strict"', self.tokenizer.decode(processed.prompt_ids))
 
+    def test_named_tool_choice_filters_prompt_tools(self):
+        chat = _serving(self, self.tokenizer)
+        tools = _tools() + [
+            {
+                "type": "function",
+                "function": {
+                    "name": "other_tool",
+                    "description": "Another tool.",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ]
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hello"}],
+            tools=tools,
+            tool_choice={"type": "function", "function": {"name": "echo"}},
+            chat_template_kwargs={"thinking": True},
+        )
+        processed = chat._process_messages(request, False)
+        wire = [
+            {
+                "role": "system",
+                "content": "",
+                "tools": [_dump_tool(request.tools[0])],
+            },
+            {"role": "user", "content": "hello"},
+        ]
+        expected = self.tokenizer.encode(
+            encoding_infix_v1.encode_messages(wire, thinking_mode="thinking")
+        )
+        prompt = self.tokenizer.decode(processed.prompt_ids)
+        self.assertEqual(processed.prompt_ids, expected)
+        self.assertIn("echo", prompt)
+        self.assertNotIn("other_tool", prompt)
+        self.assertNotIn('"strict"', prompt)
+
+    def test_dump_tool_dict_matches_model(self):
+        payload = _tools()[0]
+        payload["function"]["description"] = None
+        payload["function"]["parameters"]["description"] = None
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hello"}], tools=[payload]
+        )
+        tool = request.tools[0]
+        dumped = _dump_tool(tool.model_dump())
+        self.assertEqual(dumped, _dump_tool(tool))
+        self.assertEqual(list(dumped["function"]), ["name", "parameters"])
+        self.assertNotIn("description", dumped["function"])
+        self.assertIn("description", dumped["function"]["parameters"])
+        self.assertIsNone(dumped["function"]["parameters"]["description"])
+        self.assertNotIn("strict", dumped["function"])
+
     def test_task_prompt_and_continuation(self):
         chat = _serving(self, self.tokenizer)
         task_request = ChatCompletionRequest(

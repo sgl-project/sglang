@@ -17,8 +17,16 @@ _OPENAI_FUNCTION_FIELD_ORDER = ("name", "description", "parameters")
 
 
 def _dump_tool(tool: Any) -> dict[str, Any]:
-    payload = tool.model_dump(exclude_none=True)
-    function = dict(payload.get("function") or {})
+    if isinstance(tool, dict):
+        payload = copy.deepcopy(tool)
+        payload = {key: value for key, value in payload.items() if value is not None}
+    else:
+        payload = tool.model_dump(exclude_none=True)
+    function = {
+        key: value
+        for key, value in (payload.get("function") or {}).items()
+        if value is not None
+    }
     if function.get("strict") is False:
         function.pop("strict")
     ordered = {
@@ -115,9 +123,8 @@ class InfiXChatEncodingAdapter(DeepSeekRecipeChatEncodingAdapter):
         if wire and wire[0]["role"] != "system":
             wire.insert(0, {"role": "system", "content": ""})
 
-        request_tools = request.tools if tools else None
-        if request_tools:
-            wire[0]["tools"] = [_dump_tool(tool) for tool in request_tools]
+        if tools:
+            wire[0]["tools"] = [_dump_tool(tool) for tool in tools]
 
         if request.task is not None:
             encoding_infix_v1.attach_task_to_last_user_message(wire, request.task)
