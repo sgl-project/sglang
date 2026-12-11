@@ -62,6 +62,7 @@ class TestDenseLoRAPrefillGraph(CustomTestCase):
                         lengths, device=device, dtype=torch.int32
                     ),
                     return_logprob=False,
+                    is_prefill_only=False,
                 ),
                 weight_indices=adapters,
                 lora_ranks=ranks,

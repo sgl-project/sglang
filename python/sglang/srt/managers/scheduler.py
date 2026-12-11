@@ -244,7 +244,10 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
-from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
+from sglang.srt.managers.mm_schedule import (
+    clear_mm_embedding_cache,
+    release_held_video_tail,
+)
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
@@ -3768,6 +3771,7 @@ class Scheduler(
                 self._release_mm_inputs(req)
 
     def _release_mm_inputs(self, req: Req) -> None:
+        release_held_video_tail(req.rid)
         if not (mm_inputs := req.multimodal_inputs):
             return
         # For session requests, keep mm_inputs for the next request
