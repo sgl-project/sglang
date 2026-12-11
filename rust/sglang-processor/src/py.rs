@@ -1,5 +1,6 @@
 //! Python's `json.dumps` and `str.strip`, which SGLang's output text and
-//! tool-call arguments go through.
+//! tool-call arguments go through, pydantic's lax `bool`, which its request
+//! models read flags with, and the JSON numbers Python reads unlike serde_json.
 
 use std::collections::HashMap;
 
@@ -485,6 +486,46 @@ pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
 }
 
+/// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.
+#[cfg(any(feature = "openai", feature = "render"))]
+pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
+    let parsed = match value {
+        Value::Bool(value) => Some(*value),
+        Value::Number(number) => match number.as_f64() {
+            Some(0.0) => Some(false),
+            Some(1.0) => Some(true),
+            _ => None,
+        },
+        Value::String(text) => match text.to_lowercase().as_str() {
+            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
+            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    };
+    parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
+}
+
+/// Whether `value` holds a number serde_json reads unlike Python's `json`, so
+/// that [`python_json`] prints it differently: a negative zero, which it also
+/// reads from the integer `-0`, or an integral float past 64 bits, which it
+/// also reads from an integer literal.
+#[cfg(feature = "openai")]
+pub(crate) fn reads_unlike_python(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64()
+                && number.as_f64().is_some_and(|f| {
+                    (f == 0.0 && f.is_sign_negative())
+                        || (f.fract() == 0.0 && f.abs() >= 2f64.powi(63))
+                })
+        }
+        Value::Array(items) => items.iter().any(reads_unlike_python),
+        Value::Object(fields) => fields.values().any(reads_unlike_python),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +576,32 @@ mod tests {
             python_json(&value, true),
             "{\"a\": [1, 2.5, 1e-05, 1e+16, 100.0, null], \"\\u00e9\": \"x\\\"\\n\\ud83d\\ude00\"}"
         );
+    }
+    /// Python reads `-0` and integers past 64 bits as `int`s, which
+    /// serde_json reads as floats; a float it reads alike.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn numbers_python_reads_unlike_serde_json() {
+        let reads_unlike = |text: &str| reads_unlike_python(&serde_json::from_str(text).unwrap());
+        for text in [
+            "-0",
+            "-0.0",
+            "100000000000000000000",
+            "-9223372036854775809",
+            "1e19",
+        ] {
+            assert!(reads_unlike(text), "{text}");
+        }
+        for text in [
+            "0",
+            "0.0",
+            "18446744073709551615",
+            "-9223372036854775808",
+            "1.5",
+            "1e18",
+        ] {
+            assert!(!reads_unlike(text), "{text}");
+        }
+        assert!(reads_unlike(r#"{"a": [{"minimum": -0}]}"#));
     }
 }
