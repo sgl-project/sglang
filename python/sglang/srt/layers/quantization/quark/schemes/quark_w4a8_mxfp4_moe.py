@@ -126,11 +126,9 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             )
         else:
             # Non-shuffled layout (gfx1250 triton moe_gemm_a8w4 path and the
-            # generic non-aiter path). gpt_oss shards by whole mxfp4 blocks, so a
-            # rank's slice can exceed intermediate_size / tp (736 vs 720 at tp=4).
-            intermediate_size_per_partition_after_pad = round_up(
-                intermediate_size_per_partition, OCP_MX_BLOCK_SIZE
-            )
+            # generic non-aiter path): keep buffers unpadded so they match the
+            # HF checkpoint shape exactly.
+            intermediate_size_per_partition_after_pad = intermediate_size_per_partition
             self.hidden_pad = 0
             self.intermediate_pad = 0
 

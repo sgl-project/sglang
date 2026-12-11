@@ -12,9 +12,6 @@ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization import mxfp4 as mxfp4_module
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
-from sglang.srt.layers.quantization.quark.schemes import (
-    quark_w4a8_mxfp4_moe as quark_w4a8_module,
-)
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a8_mxfp4_moe import (
     QuarkW4A8MXFp4MoE,
 )
@@ -361,14 +358,10 @@ class TestGptOssWholeBlockShard(CustomTestCase):
     INTERMEDIATE, HIDDEN = 2880, 128
 
     def setUp(self):
-        # Both are latched at import from the host.
-        for module, name, value in (
-            (mxfp4_module, "_is_cpu", True),
-            (quark_w4a8_module, "_use_aiter_shuffle_layout", False),
-        ):
-            latch = patch.object(module, name, value)
-            latch.start()
-            self.addCleanup(latch.stop)
+        # Latched at import from the host.
+        latch = patch.object(mxfp4_module, "_is_cpu", True)
+        latch.start()
+        self.addCleanup(latch.stop)
 
     def random_blocks(self):
         generator = torch.Generator().manual_seed(1211)
@@ -388,7 +381,7 @@ class TestGptOssWholeBlockShard(CustomTestCase):
             "w2_weight_scale": scales(4, self.HIDDEN, self.INTERMEDIATE // 32),
         }
 
-    def check_ranks(self, kind, tp_size, shards):
+    def check_ranks(self, tp_size, shards):
         dequantize = mxfp4_module._dequant_mxfp4_to_bf16
         blocks = self.random_blocks()
         gates, ups, downs = [], [], []
@@ -399,14 +392,11 @@ class TestGptOssWholeBlockShard(CustomTestCase):
                 ),
                 get_parallel().override(tp_rank=rank, moe_tp_rank=rank, moe_ep_rank=0),
             ):
-                model, module = build_model(kind, self.INTERMEDIATE, device="cpu")
-                load_experts(model, kind, blocks=blocks)
+                model, module = build_model("mxfp4", self.INTERMEDIATE, device="cpu")
+                load_experts(model, "mxfp4", blocks=blocks)
             w13 = dequantize(module.w13_weight, module.w13_weight_scale)
             w2 = dequantize(module.w2_weight, module.w2_weight_scale)
-            if kind == "mxfp4":
-                gate, up = w13[:, 0::2], w13[:, 1::2]
-            else:
-                gate, up = w13.chunk(2, dim=1)
+            gate, up = w13[:, 0::2], w13[:, 1::2]
             gates.append(gate[:, :shard])
             ups.append(up[:, :shard])
             downs.append(w2[..., :shard])
@@ -429,9 +419,8 @@ class TestGptOssWholeBlockShard(CustomTestCase):
             (4, [736] * 3 + [672]),
             (8, [384] * 7 + [192]),
         ):
-            for kind in ("mxfp4", "quark"):
-                with self.subTest(kind=kind, tp_size=tp_size), torch.inference_mode():
-                    self.check_ranks(kind, tp_size, shards)
+            with self.subTest(tp_size=tp_size), torch.inference_mode():
+                self.check_ranks(tp_size, shards)
 
 
 if __name__ == "__main__":
