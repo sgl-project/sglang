@@ -4,7 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
+
+# Larger grids contend with the preceding GEMM tail under PDL and regress on both GB300 and SM107.
+_TABLE_QK_PDL_MAX_M = 48
 
 
 @triton.jit
@@ -31,6 +35,7 @@ def _table_qk_norm_rope_kernel(
     HEADS_PER_PROGRAM: tl.constexpr,
     KV_OUT: tl.constexpr,
     Q_OUT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
@@ -39,14 +44,19 @@ def _table_qk_norm_rope_kernel(
         NHK: tl.constexpr = NH - NHQ
         hv = tl.program_id(1) - NH
         if hv >= 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
             d = tl.arange(0, D)
             v = tl.load(qkv_ptr + t * row_stride + q_size + (NHK + hv) * D + d)
             tl.store(v_out_ptr + (t * NHK + hv) * D + d, v)
+            if USE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
             return
 
     HALF: tl.constexpr = D // 2
     half_ar = tl.arange(0, HALF)[None, :]
     d_ar = tl.arange(0, D)[None, :]
+    # Hoist QKV-independent rotary table and position loads ahead of gdc_wait.
     if MROPE:
         axis = tl.load(axis_map_ptr + half_ar)
         pos = tl.load(pos_ptr + axis * pos_stride + t).to(tl.int64)
@@ -54,6 +64,9 @@ def _table_qk_norm_rope_kernel(
         pos = tl.load(pos_ptr + t).to(tl.int64)
     cos = tl.load(cos_sin_ptr + pos * D + half_ar)
     sin = tl.load(cos_sin_ptr + pos * D + HALF + half_ar)
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     is_q = (heads < NHQ)[:, None]
     # Equal to heads * D, but that form changes Triton's codegen and breaks bit-exactness.
@@ -105,6 +118,8 @@ def _table_qk_norm_rope_kernel(
         row = tl.where(is_q, q_row, row)
     tl.store(row + half_ar, o1.to(tl.bfloat16), mask=mask)
     tl.store(row + HALF + half_ar, o2.to(tl.bfloat16), mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def table_qk_norm_rope_(
@@ -183,6 +198,8 @@ def table_qk_norm_rope_(
         grid = (T, num_heads + num_k_heads)
     else:
         grid = (T, triton.cdiv(num_heads, heads_per_program))
+    use_pdl = is_arch_support_pdl() and T <= _TABLE_QK_PDL_MAX_M
+    pdl = {"USE_PDL": True, "launch_pdl": True} if use_pdl else {}
     _table_qk_norm_rope_kernel[grid](
         qkv,
         q_weight,
@@ -207,4 +224,5 @@ def table_qk_norm_rope_(
         KV_OUT=kv_out is not None,
         Q_OUT=q_out is not None,
         num_warps=num_warps,
+        **pdl,
     )

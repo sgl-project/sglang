@@ -66,7 +66,8 @@ template <
     bool kHasGate,
     bool kSingleGroup,
     bool kExact,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kEarlyTrigger = false>
 // Worth ~5%; unconstrained, ptxas buys registers this kernel does not need.
 __global__ __launch_bounds__(
     kWarpsPerBlock* device::kWarpThreads,
@@ -103,9 +104,20 @@ __global__ __launch_bounds__(
   }
   const auto gate_row = kHasGate ? (static_cast<const T*>(params.gate) + gate_head_offset) : 0;
 
-  PDLWaitPrimary<kUsePDL>();
-
   Storage wv, gv, yv;
+  // Hoist loads independent of the preceding attention output ahead of the wait.
+  // Single-token CTAs (kExact) hoist gate here; grid-stride CTAs load per token below.
+  if constexpr (kHasNorm && kHasWeight) {
+    wv.load(assume_global(params.weight), lane);
+  }
+  if constexpr (kHasGate && kExact) {
+    gv.load(assume_global(gate_row + blockIdx.y * params.gate_stride_token), lane);
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+  if constexpr (kEarlyTrigger) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   for (uint32_t token = blockIdx.y; kExact ? token == blockIdx.y : token < params.num_tokens; token += gridDim.y) {
     Storage xv;
@@ -120,19 +132,17 @@ __global__ __launch_bounds__(
         sum_of_squares = fmaf(v.y, v.y, sum_of_squares);
       }
     }
-    if constexpr (kHasGate) {
+    if constexpr (kHasGate && !kExact) {
       gv.load(assume_global(gate_row + token * params.gate_stride_token), lane);
     }
-    // ---- PDL: Trigger next kernel here to increase overlap
-    PDLTriggerSecondary<kUsePDL>();
+    // ---- PDL: Trigger next kernel here for larger batches to avoid contention
+    if constexpr (!kEarlyTrigger) {
+      PDLTriggerSecondary<kUsePDL>();
+    }
     float rstd = 0.0f;
     if constexpr (kHasNorm) {
       sum_of_squares = warp::reduce_sum<kThreadsPerRow>(sum_of_squares);
       rstd = math::rsqrt(sum_of_squares / static_cast<float>(kHeadDim) + params.eps);
-
-      if constexpr (kHasWeight) {
-        wv.load(assume_global(params.weight), lane);
-      }
     }
 #pragma unroll
     for (int32_t p = 0; p < kPack; ++p) {
@@ -231,26 +241,38 @@ struct NormGateKernel {
   };
   static_assert(kChoices[0][0].vec_bytes != 0, "no norm_gate config covers this head_dim");
 
+  static constexpr uint32_t kEarlyTriggerMaxTokens = 64;
+
   template <NormGateConfig kCfg, bool kExact>
   static void launch(const NormGateParams& params, DLDevice device) {
     using Trait = NormGateTrait<T, kHeadDim, kCfg.vec_bytes>;
     constexpr uint32_t kRowsPerBlock = Trait::kRowsPerWarp * kCfg.warps_per_block;
-    constexpr auto kernel = norm_gate_kernel<
-        T,
-        kHeadDim,
-        kCfg.vec_bytes,
-        kCfg.warps_per_block,
-        kHasNorm,
-        kHasWeight,
-        kHasGate,
-        kSingleGroup,
-        kExact,
-        kUsePDL>;
     // gridDim.y is capped by the hardware limit; the non-exact kernel strides over tokens.
     const uint32_t grid_x = host::div_ceil(kNumHeads, kRowsPerBlock);
     const uint32_t grid_y = std::min(params.num_tokens, kMaxGridY);
-    host::LaunchKernel(dim3(grid_x, grid_y), kCfg.warps_per_block * device::kWarpThreads, device)
-        .enable_pdl(kUsePDL)(kernel, params);
+    const auto launch_kernel = [&]<bool kEarlyTrigger>() {
+      constexpr auto kernel = norm_gate_kernel<
+          T,
+          kHeadDim,
+          kCfg.vec_bytes,
+          kCfg.warps_per_block,
+          kHasNorm,
+          kHasWeight,
+          kHasGate,
+          kSingleGroup,
+          kExact,
+          kUsePDL,
+          kEarlyTrigger>;
+      host::LaunchKernel(dim3(grid_x, grid_y), kCfg.warps_per_block * device::kWarpThreads, device)
+          .enable_pdl(kUsePDL)(kernel, params);
+    };
+    if constexpr (kUsePDL) {
+      if (params.num_tokens <= kEarlyTriggerMaxTokens) {
+        launch_kernel.template operator()<true>();
+        return;
+      }
+    }
+    launch_kernel.template operator()<false>();
   }
 
   template <int kDesired, bool kVec32>

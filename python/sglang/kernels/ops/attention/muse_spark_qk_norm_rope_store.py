@@ -54,10 +54,6 @@ def _qk_rms_norm_fwd_kernel(
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        # ---- PDL: Trigger next kernel here to increase overlap
-        tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < n_rows
@@ -77,6 +73,25 @@ def _qk_rms_norm_fwd_kernel(
     is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
     is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
 
+    # Hoist QKV-independent metadata/table loads ahead of gdc_wait.
+    if HAS_ROPE:
+        pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
+        freq = cols // 2
+        cs_mask = row_mask[:, None] & (cols < D)[None, :]
+        cos = tl.load(
+            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
+        )
+        sin = tl.load(
+            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :],
+            mask=cs_mask,
+            other=0.0,
+        )
+    if HAS_KV_STORE:
+        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
     src = token * stride_qkv + head * D
     raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
     x = raw.to(tl.float32)
@@ -92,15 +107,6 @@ def _qk_rms_norm_fwd_kernel(
             QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
         ).to(tl.float32)
         xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
-        pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-        freq = cols // 2
-        cs_mask = row_mask[:, None] & (cols < D)[None, :]
-        cos = tl.load(
-            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
-        )
-        sin = tl.load(
-            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
-        )
         is_even = (cols % 2 == 0)[None, :]
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
     if FP8_KV_STORE:
@@ -109,7 +115,6 @@ def _qk_rms_norm_fwd_kernel(
         x = tl.where(is_v[:, None], raw.to(tl.float32), x)
         if FP8_KV_STORE:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
-        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
         kv_mask = mask & (loc != 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)

@@ -129,6 +129,46 @@ __global__ void __launch_bounds__(kNumThreads)
   // SM90 launch (kGroup 4): one wave or less starts the next kernel early.
   if constexpr (kGroup == 4)
     if (gridDim.x <= 96) PDLTriggerSecondary<kUsePDL>();
+
+  fp32x2_t gate_a = {1.0f, 1.0f};
+  fp32x2_t gate_b = {1.0f, 1.0f};
+  if constexpr (kGate) {
+    if (!channel_wise) {
+      gate_a.x = gate_a.y = *alpha_ptr;
+      gate_b.x = gate_b.y = *beta_ptr;
+    }
+  }
+
+  // Hoist loads independent of the predecessor's branch output ahead of the wait.
+  if constexpr (kUsePDL) {
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+      const int idx = threadIdx.x + p * kNumThreads;
+#pragma unroll
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+      if constexpr (kPrefetchWeights) {
+        if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
+        if constexpr (kGate) {
+          if (channel_wise) {
+#pragma unroll
+            for (int j = 0; j < kFParts; ++j) {
+              alpha_pf[p][j].load(alpha_ptr, idx * kFParts + j);
+              beta_pf[p][j].load(beta_ptr, idx * kFParts + j);
+            }
+          }
+        }
+      }
+      if constexpr (kPostWeight) {
+        BF16Vec weight_v;
+        weight_v.load(post_weight, idx);
+#pragma unroll
+        for (int q = 0; q < kPairs; ++q)
+          post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
+      }
+    }
+  }
+
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;
@@ -137,27 +177,29 @@ __global__ void __launch_bounds__(kNumThreads)
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
+    if constexpr (!kUsePDL) {
 #pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
-    if constexpr (kPrefetchWeights) {
-      if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
-      if constexpr (kGate) {
-        if (channel_wise) {
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+      if constexpr (kPrefetchWeights) {
+        if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
+        if constexpr (kGate) {
+          if (channel_wise) {
 #pragma unroll
-          for (int j = 0; j < kFParts; ++j) {
-            alpha_pf[p][j].load(alpha_ptr, idx * kFParts + j);
-            beta_pf[p][j].load(beta_ptr, idx * kFParts + j);
+            for (int j = 0; j < kFParts; ++j) {
+              alpha_pf[p][j].load(alpha_ptr, idx * kFParts + j);
+              beta_pf[p][j].load(beta_ptr, idx * kFParts + j);
+            }
           }
         }
       }
-    }
-    if constexpr (kPostWeight) {
-      BF16Vec weight_v;
-      weight_v.load(post_weight, idx);
+      if constexpr (kPostWeight) {
+        BF16Vec weight_v;
+        weight_v.load(post_weight, idx);
 #pragma unroll
-      for (int q = 0; q < kPairs; ++q)
-        post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
+        for (int q = 0; q < kPairs; ++q)
+          post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
+      }
     }
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
@@ -176,14 +218,8 @@ __global__ void __launch_bounds__(kNumThreads)
   sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
   const float post_rstd = math::rsqrt(sum_sq / kHidden + params.post_eps);
 
-  fp32x2_t gate_a = {1.0f, 1.0f};
-  fp32x2_t gate_b = {1.0f, 1.0f};
-  if constexpr (kGate) {
-    if (!channel_wise) {
-      gate_a.x = gate_a.y = *alpha_ptr;
-      gate_b.x = gate_b.y = *beta_ptr;
-    }
-  }
+  // Trigger secondary launch before global stores, matching the cluster path.
+  PDLTriggerSecondary<kUsePDL>();
 
   float pre_sum_sq = 0.0f;
 #pragma unroll
@@ -278,8 +314,6 @@ __global__ void __launch_bounds__(kNumThreads)
         router_v[j].store(router, idx * kFParts + j);
     }
   }
-
-  PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -469,8 +503,6 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
   float branch_sum = 0.0f;
   float residual_sum = 0.0f;
   float cross_sum = 0.0f;
@@ -483,15 +515,15 @@ __global__ void __launch_bounds__(kNumThreads)
       gate_b.x = gate_b.y = *beta_ptr;
     }
   }
+
+  // Hoist loads independent of the predecessor's branch output ahead of the wait.
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
     const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
-    BF16Vec branch_values;
     BF16Vec post_weights;
     F32Vec stream_values[kFParts];
     F32Vec alpha_values[kFParts];
     F32Vec beta_vector[kFParts];
-    branch_values.load(branch, index);
     if constexpr (kPostWeight) post_weights.load(post_weight, index);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[pack].load(pre_weight, index);
@@ -507,26 +539,12 @@ __global__ void __launch_bounds__(kNumThreads)
         }
       }
     }
-
 #pragma unroll
     for (int pair = 0; pair < kPairs; ++pair) {
       const int part = pair / kFPairs;
       const int lane = pair % kFPairs;
-      auto value = cast<fp32x2_t>(branch_values[pair]);
       if constexpr (kPostWeight) {
-        const auto weight = cast<fp32x2_t>(post_weights[pair]);
-        post_w[pack][pair] = weight;
-        if constexpr (kPostNormIsInputScale) {
-          value.x *= weight.x;
-          value.y *= weight.y;
-          value = round_bf16(value);
-        }
-      }
-      auto moment_value = value;
-      if constexpr (!kPostNormIsInputScale && kPostWeight) {
-        const auto weight = post_w[pack][pair];
-        moment_value.x *= weight.x;
-        moment_value.y *= weight.y;
+        post_w[pack][pair] = cast<fp32x2_t>(post_weights[pair]);
       }
       const auto stream_value = stream_values[part][lane];
       auto alpha_value = gate_a;
@@ -541,17 +559,44 @@ __global__ void __launch_bounds__(kNumThreads)
           alpha_value.x * stream_value.x,
           alpha_value.y * stream_value.y,
       };
+      residual_terms[pack][pair] = residual;
+      beta_values[pack][pair] = beta_value;
+      residual_sum = fmaf(residual.x, residual.x, residual_sum);
+      residual_sum = fmaf(residual.y, residual.y, residual_sum);
+    }
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+
+#pragma unroll
+  for (int pack = 0; pack < kPacks; ++pack) {
+    const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
+    BF16Vec branch_values;
+    branch_values.load(branch, index);
+#pragma unroll
+    for (int pair = 0; pair < kPairs; ++pair) {
+      auto value = cast<fp32x2_t>(branch_values[pair]);
+      if constexpr (kPostWeight && kPostNormIsInputScale) {
+        const auto weight = post_w[pack][pair];
+        value.x *= weight.x;
+        value.y *= weight.y;
+        value = round_bf16(value);
+      }
+      auto moment_value = value;
+      if constexpr (!kPostNormIsInputScale && kPostWeight) {
+        const auto weight = post_w[pack][pair];
+        moment_value.x *= weight.x;
+        moment_value.y *= weight.y;
+      }
+      const auto residual = residual_terms[pack][pair];
+      const auto beta_value = beta_values[pack][pair];
       const fp32x2_t scaled_branch = {
           beta_value.x * moment_value.x,
           beta_value.y * moment_value.y,
       };
       values[pack][pair] = value;
-      residual_terms[pack][pair] = residual;
-      beta_values[pack][pair] = beta_value;
       branch_sum = fmaf(value.x, value.x, branch_sum);
       branch_sum = fmaf(value.y, value.y, branch_sum);
-      residual_sum = fmaf(residual.x, residual.x, residual_sum);
-      residual_sum = fmaf(residual.y, residual.y, residual_sum);
       cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
       cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
       scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);

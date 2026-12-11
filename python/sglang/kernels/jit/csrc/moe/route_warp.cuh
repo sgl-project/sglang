@@ -158,7 +158,19 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
       bias = static_cast<const TB*>(p.bias_alt);
     }
   }
+  // Before the wait: routing bias is a static weight, independent of the preceding router GEMM.
+  AlignedVector<TB, VB> bv[L / VB];
+  if constexpr (kBias) {
+#pragma unroll
+    for (uint32_t i = 0; i < L / VB; ++i) {
+      bv[i].load(assume_global(bias + base), i);
+    }
+  }
   PDLWaitPrimary<kUsePDL>();
+  // Keep non-MuseSpark paths without an explicit trigger (see note at kernel end).
+  if constexpr (kMuseSpark) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
   const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
@@ -187,13 +199,6 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
 #pragma unroll
   for (uint32_t i = 0; i < L / V; ++i) {
     xv[i].load(row, i);
-  }
-  AlignedVector<TB, VB> bv[L / VB];
-  if constexpr (kBias) {
-#pragma unroll
-    for (uint32_t i = 0; i < L / VB; ++i) {
-      bv[i].load(assume_global(bias + base), i);
-    }
   }
 
   float val[L];
