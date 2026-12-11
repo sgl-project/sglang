@@ -1564,7 +1564,7 @@ def retire_barrier_post() -> _BarrierHandle:
 
 
 def retiree_local_cleanup() -> None:
-    """CUDA quiesce, deactivate, then tear the backends down, all before sys.exit(0)."""
+    """Device quiesce, deactivate, then tear the backends down, all before sys.exit(0)."""
     current_platform.synchronize()
     current_platform.empty_cache()
     # Last Mooncake call: no tick follows, so nothing broadcasts once we are dropped.
