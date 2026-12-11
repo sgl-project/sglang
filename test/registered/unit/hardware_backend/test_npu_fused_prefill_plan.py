@@ -8,10 +8,10 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 PATH = (
     Path(__file__).resolve().parents[4]
