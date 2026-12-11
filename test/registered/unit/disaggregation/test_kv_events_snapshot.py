@@ -107,75 +107,6 @@ class Index:
         return (self.tiers, self.parents, self.tokens)
 
 
-def random_batches(rng, steps):
-    """Event batches like a radix cache emits: chains that grow and shrink."""
-    live = {}  # block hash -> medium set, as the engine holds it
-    inputs = {}  # block hash -> (parent, tokens)
-    next_hash = iter(range(1, 1 << 30))
-    batches = []
-    for _ in range(steps):
-        events = []
-        for _ in range(rng.randint(1, 4)):
-            roll = rng.random()
-            if roll < 0.55 or not live:
-                parent = rng.choice([None, *live]) if live else None
-                count = rng.randint(1, 3)
-                hashes = [next(next_hash) for _ in range(count)]
-                medium = rng.choice([GPU, GPU, CPU])
-                tokens = [rng.randint(0, 50000) for _ in range(count * 4)]
-                events.append(
-                    BlockStored(
-                        block_hashes=hashes,
-                        parent_block_hash=parent,
-                        token_ids=tokens,
-                        block_size=4,
-                        lora_id=None,
-                        medium=medium,
-                        session_id=rng.choice([None, "s1"]),
-                    )
-                )
-                for i, block_hash in enumerate(hashes):
-                    live[block_hash] = {medium}
-                    inputs[block_hash] = (parent, tokens[i * 4 : (i + 1) * 4])
-                    parent = block_hash
-            elif roll < 0.70:
-                # The same block reaches a second tier, or is stored again.
-                block_hash = rng.choice(list(live))
-                medium = rng.choice([GPU, CPU])
-                parent, tokens = inputs[block_hash]
-                events.append(
-                    BlockStored(
-                        block_hashes=[block_hash],
-                        parent_block_hash=parent,
-                        token_ids=tokens,
-                        block_size=4,
-                        lora_id=None,
-                        medium=medium,
-                    )
-                )
-                live[block_hash].add(medium)
-            elif roll < 0.97:
-                picked = rng.sample(list(live), min(len(live), rng.randint(1, 3)))
-                medium = rng.choice([GPU, CPU, None])
-                events.append(BlockRemoved(block_hashes=picked, medium=medium))
-                for block_hash in picked:
-                    if medium is None:
-                        live[block_hash].clear()
-                    else:
-                        live[block_hash].discard(medium)
-                    if not live[block_hash]:
-                        del live[block_hash]
-            else:
-                events.append(AllBlocksCleared())
-                live.clear()
-        batches.append(KVEventBatch(ts=0.0, events=events, attn_dp_rank=0))
-    return batches
-
-
-def decode(frame):
-    return msgspec.msgpack.decode(frame, type=KVEventBatch)
-
-
 class TestEncodeBatch(CustomTestCase):
     def test_same_bytes_as_encoding_the_batch(self):
         encoder = msgspec.msgpack.Encoder()
@@ -191,11 +122,20 @@ class TestEncodeBatch(CustomTestCase):
             for rank in (None, 3):
                 batch = KVEventBatch(ts=1.5, events=[store] * count, attn_dp_rank=rank)
                 pieces = [encoder.encode(event) for event in batch.events]
-                frame = _encode_batch(encoder, batch.ts, pieces, batch.attn_dp_rank)
+                frame = _encode_batch(
+                    pack=encoder,
+                    ts=batch.ts,
+                    pieces=pieces,
+                    attn_dp_rank=batch.attn_dp_rank,
+                )
                 self.assertEqual(frame, encoder.encode(batch), (count, rank))
                 publisher_id = bytes(range(16))
                 frame = _encode_batch(
-                    encoder, batch.ts, pieces, batch.attn_dp_rank, publisher_id
+                    pack=encoder,
+                    ts=batch.ts,
+                    pieces=pieces,
+                    attn_dp_rank=batch.attn_dp_rank,
+                    publisher_id=publisher_id,
                 )
                 self.assertEqual(
                     frame,
@@ -207,11 +147,14 @@ class TestEncodeBatch(CustomTestCase):
 
 
 class TestKVCacheShadow(CustomTestCase):
-    def _fold(self, shadow, batches):
+    def _fold(self, batches):
+        """A new shadow that folded every event of ``batches``."""
+        shadow = KVCacheShadow()
         encoder = msgspec.msgpack.Encoder()
         for batch in batches:
             for event in batch.events:
-                shadow.apply(event, encoder.encode(event))
+                shadow.apply(event=event, encoded=encoder.encode(event))
+        return shadow
 
     def _export(self, shadow):
         decoder = msgspec.msgpack.Decoder(BlockStored)
@@ -231,12 +174,11 @@ class TestKVCacheShadow(CustomTestCase):
     def test_snapshot_rebuilds_what_the_stream_built(self):
         for seed in range(200):
             rng = random.Random(seed)
-            batches = random_batches(rng, rng.randint(1, 60))
+            batches = random_batches(rng=rng, steps=rng.randint(1, 60))
             followed = Index()
-            shadow = KVCacheShadow()
             for batch in batches:
                 followed.apply(batch.events)
-            self._fold(shadow, batches)
+            shadow = self._fold(batches)
 
             rebuilt = Index()
             stores = self._export(shadow)
@@ -265,35 +207,23 @@ class TestKVCacheShadow(CustomTestCase):
                 medium=GPU,
             )
 
-        shadow = KVCacheShadow()
         events = [store(), store(), BlockRemoved(block_hashes=[7001], medium=GPU)]
-        self._fold(shadow, [KVEventBatch(ts=0.0, events=events)])
+        shadow = self._fold([KVEventBatch(ts=0.0, events=events)])
         counts = {}
         for s in self._export(shadow):
             for block_hash in s.block_hashes:
                 counts[block_hash] = counts.get(block_hash, 0) + 1
         self.assertEqual(counts, {7000: 2, 7001: 1})
-        self._fold(
-            shadow,
-            [
-                KVEventBatch(
-                    ts=0.0,
-                    events=[
-                        BlockRemoved(block_hashes=[7001], medium=GPU),
-                        BlockRemoved(block_hashes=[7000], medium=GPU),
-                    ],
-                )
-            ],
-        )
+        for block_hash in (7001, 7000):
+            removal = BlockRemoved(block_hashes=[block_hash], medium=GPU)
+            shadow.apply(event=removal, encoded=b"")
         self.assertEqual([s.block_hashes for s in self._export(shadow)], [[7000]])
 
     def test_events_of_another_owner_are_left_out(self):
         # A storage backend's residency (ownership "kvcr") rides the same
         # stream; its removal must not take the engine's own copy.
-        shadow = KVCacheShadow()
         page = dict(token_ids=list(range(16)), block_size=16, lora_id=None)
-        self._fold(
-            shadow,
+        shadow = self._fold(
             [
                 KVEventBatch(
                     ts=0.0,
@@ -337,41 +267,41 @@ class TestKVCacheShadow(CustomTestCase):
                 medium=GPU,
             )
 
-        shadow = KVCacheShadow()
         events = [
-            store([1, 2, 3], None),
-            store([3], 2),
+            store(hashes=[1, 2, 3], parent=None),
+            store(hashes=[3], parent=2),
             BlockRemoved(block_hashes=[2], medium=GPU),
             BlockRemoved(block_hashes=[3], medium=GPU),
             BlockRemoved(block_hashes=[3], medium=GPU),
         ]
-        self._fold(shadow, [KVEventBatch(ts=0.0, events=events)])
+        shadow = self._fold([KVEventBatch(ts=0.0, events=events)])
         self.assertEqual([s.block_hashes for s in self._export(shadow)], [[1]])
 
     def test_parent_stored_again_under_a_living_child(self):
-        shadow = KVCacheShadow()
         batch = KVEventBatch(
             ts=0.0,
             events=[
-                self._one_block(1, None),
-                self._one_block(2, 1),
-                self._one_block(3, 2),
+                self._one_block(block_hash=1, parent=None),
+                self._one_block(block_hash=2, parent=1),
+                self._one_block(block_hash=3, parent=2),
                 BlockRemoved(block_hashes=[1], medium=GPU),
-                self._one_block(1, None),
+                self._one_block(block_hash=1, parent=None),
             ],
         )
-        self._fold(shadow, [batch])
+        shadow = self._fold([batch])
         order = [s.block_hashes[0] for s in self._export(shadow)]
         self.assertEqual(order, [1, 2, 3])
 
     def test_runs_left_out_of_an_export_are_logged(self):
         # Each run's parent is in the other: neither can go first.
-        shadow = KVCacheShadow()
-        self._fold(
-            shadow,
+        shadow = self._fold(
             [
                 KVEventBatch(
-                    ts=0.0, events=[self._one_block(1, 2), self._one_block(2, 1)]
+                    ts=0.0,
+                    events=[
+                        self._one_block(block_hash=1, parent=2),
+                        self._one_block(block_hash=2, parent=1),
+                    ],
                 )
             ],
         )
@@ -380,7 +310,6 @@ class TestKVCacheShadow(CustomTestCase):
         self.assertIn("exported 0 of 2", logs.output[0])
 
     def test_enum_medium_and_missing_medium_share_the_device_entry(self):
-        shadow = KVCacheShadow()
         events = [
             BlockStored(
                 block_hashes=[1],
@@ -401,7 +330,7 @@ class TestKVCacheShadow(CustomTestCase):
             BlockRemoved(block_hashes=[1], medium="CPU_PINNED"),
             BlockRemoved(block_hashes=[2], medium=StorageMedium.GPU),
         ]
-        self._fold(shadow, [KVEventBatch(ts=0.0, events=events)])
+        shadow = self._fold([KVEventBatch(ts=0.0, events=events)])
         self.assertEqual(len(shadow), 0)
 
     def test_a_store_stays_one_run_until_a_removal_cuts_it(self):
@@ -415,11 +344,11 @@ class TestKVCacheShadow(CustomTestCase):
             medium=GPU,
         )
         shadow = KVCacheShadow()
-        shadow.apply(store, encoder.encode(store))
+        shadow.apply(event=store, encoded=encoder.encode(store))
         # Untouched, the run is exported as the bytes that were published.
         self.assertEqual(shadow.export(), [encoder.encode(store)])
         # The engine evicts from the tail: the run is trimmed, not split.
-        shadow.apply(BlockRemoved(block_hashes=[5, 4], medium=GPU), b"")
+        shadow.apply(event=BlockRemoved(block_hashes=[5, 4], medium=GPU), encoded=b"")
         self.assertEqual(
             [
                 (s.block_hashes, s.parent_block_hash, s.token_ids)
@@ -428,7 +357,7 @@ class TestKVCacheShadow(CustomTestCase):
             [([1, 2, 3], None, [0, 1, 2, 3, 4, 5])],
         )
         # A removal inside a run splits it; the rest keeps its parent link.
-        shadow.apply(BlockRemoved(block_hashes=[2], medium=GPU), b"")
+        shadow.apply(event=BlockRemoved(block_hashes=[2], medium=GPU), encoded=b"")
         self.assertEqual(
             [
                 (s.block_hashes, s.parent_block_hash, s.token_ids)
@@ -453,16 +382,22 @@ class TestKVCacheShadow(CustomTestCase):
             )
 
         spans = [[(0, 2, "a")], [], [(1, 1, "b")]]
-        published = store([1, 2, 3], None, [1, 2, 3, 4, 5, 6], spans)
+        published = store(
+            hashes=[1, 2, 3], parent=None, tokens=[1, 2, 3, 4, 5, 6], spans=spans
+        )
         shadow = KVCacheShadow()
-        shadow.apply(published, encoder.encode(published))
+        shadow.apply(event=published, encoded=encoder.encode(published))
         # A removal inside the run splits it; each part keeps its own spans.
-        shadow.apply(BlockRemoved(block_hashes=[2], medium=GPU), b"")
+        shadow.apply(event=BlockRemoved(block_hashes=[2], medium=GPU), encoded=b"")
         self.assertEqual(
             shadow.export(),
             [
-                encoder.encode(store([1], None, [1, 2], spans[:1])),
-                encoder.encode(store([3], 2, [5, 6], spans[2:])),
+                encoder.encode(
+                    store(hashes=[1], parent=None, tokens=[1, 2], spans=spans[:1])
+                ),
+                encoder.encode(
+                    store(hashes=[3], parent=2, tokens=[5, 6], spans=spans[2:])
+                ),
             ],
         )
 
@@ -483,10 +418,10 @@ class TestKVCacheShadow(CustomTestCase):
                 request_cache_salt=request_salt,
             )
             shadow = KVCacheShadow()
-            shadow.apply(store, encoder.encode(store))
+            shadow.apply(event=store, encoded=encoder.encode(store))
             expected = msgspec.structs.replace(store, session_id=None)
             self.assertEqual(shadow.export(), [encoder.encode(expected)])
-            shadow.apply(BlockRemoved(block_hashes=[2], medium=GPU), b"")
+            shadow.apply(event=BlockRemoved(block_hashes=[2], medium=GPU), encoded=b"")
             expected = msgspec.structs.replace(
                 expected, block_hashes=[1], token_ids=[1, 2]
             )
@@ -509,23 +444,21 @@ class TestKVCacheShadow(CustomTestCase):
 
         pairs = [(1, 2), (2, 3), (3, 4), (4, 5)]
         shadow = KVCacheShadow()
-        shadow.apply(store([1, 2], pairs), encoder.encode(store([1, 2], pairs)))
-        shadow.apply(BlockRemoved(block_hashes=[2], medium=GPU), b"")
-        self.assertEqual(shadow.export(), [encoder.encode(store([1], pairs[:2]))])
-        shadow.apply(BlockRemoved(block_hashes=[1], medium=GPU), b"")
+        shadow.apply(
+            event=store(hashes=[1, 2], pairs=pairs),
+            encoded=encoder.encode(store(hashes=[1, 2], pairs=pairs)),
+        )
+        shadow.apply(event=BlockRemoved(block_hashes=[2], medium=GPU), encoded=b"")
+        self.assertEqual(
+            shadow.export(), [encoder.encode(store(hashes=[1], pairs=pairs[:2]))]
+        )
+        shadow.apply(event=BlockRemoved(block_hashes=[1], medium=GPU), encoded=b"")
         self.assertEqual(len(shadow), 0)
 
     def test_misaligned_tokens_are_rejected(self):
         shadow = KVCacheShadow()
-        event = BlockStored(
-            block_hashes=[1, 2],
-            parent_block_hash=None,
-            token_ids=[1, 2, 3],
-            block_size=2,
-            lora_id=None,
-        )
         with self.assertRaises(ValueError):
-            shadow.apply(event, b"")
+            shadow.apply(event=misaligned_store(), encoded=b"")
 
 
 class TestSnapshotSocket(CustomTestCase):
@@ -594,24 +527,17 @@ class TestSnapshotSocket(CustomTestCase):
 
     def _first_seq(self, publisher, sub):
         """Publish empty batches until one arrives; its sequence number."""
-        seq, _ = self._first_batch(publisher, sub, [])
+        seq, _ = self._first_batch(publisher=publisher, sub=sub, events=[])
         return seq
 
     def _first_batch(self, publisher, sub, events):
         """Publish batches of ``events`` until one arrives; its sequence
         number and batch."""
-        sub.setsockopt(zmq.RCVTIMEO, 100)
         for _ in range(100):
             publisher.publish(KVEventBatch(ts=0.0, events=events))
-            try:
-                received = self._recv(sub)
-                break
-            except zmq.Again:
-                continue
-        else:
-            self.fail("no live batch arrived")
-        sub.setsockopt(zmq.RCVTIMEO, 5000)
-        return received
+            if sub.poll(100, zmq.POLLIN):
+                return self._recv(sub)
+        self.fail("no live batch arrived")
 
     def _replay(self, start):
         """Payloads the replay socket returns from sequence ``start`` on."""
@@ -627,7 +553,7 @@ class TestSnapshotSocket(CustomTestCase):
     def _live_fixture(self, publisher):
         """Publish the fixture batches; the live payloads a subscriber gets."""
         sub = self._subscribe()
-        first_seq = self._first_seq(publisher, sub)
+        first_seq = self._first_seq(publisher=publisher, sub=sub)
         for frame in FIXTURE_BATCHES:
             publisher.publish(decode(frame))
         return first_seq, [sub.recv_multipart()[2] for _ in FIXTURE_BATCHES]
@@ -693,7 +619,7 @@ class TestSnapshotSocket(CustomTestCase):
         header = msgspec.msgpack.decode(header, type=KVSnapshotHeader)
         self.assertEqual(header.topic, "kv@TestModel")
         sub = self._subscribe()
-        self._first_seq(publisher, sub)
+        self._first_seq(publisher=publisher, sub=sub)
         publisher.publish(decode(FIXTURE_BATCHES[1]))
         topic, _seq, _payload = sub.recv_multipart()
         self.assertEqual(topic.decode(), header.topic)
@@ -728,7 +654,7 @@ class TestSnapshotSocket(CustomTestCase):
         # nothing on the live stream shows it, the cursor does.
         publisher = self._publisher(snapshot_endpoint=self.snapshot)
         sub = self._subscribe()
-        seen = self._first_seq(publisher, sub)
+        seen = self._first_seq(publisher=publisher, sub=sub)
         sub.close(0)
         publisher.publish(decode(FIXTURE_BATCHES[0]))
         publisher._event_queue.join()
@@ -753,10 +679,10 @@ class TestSnapshotSocket(CustomTestCase):
 
     def test_snapshot_then_live_matches_a_subscriber_from_the_start(self):
         rng = random.Random(7)
-        batches = random_batches(rng, 300)
+        batches = random_batches(rng=rng, steps=300)
         publisher = self._publisher(snapshot_endpoint=self.snapshot)
         sub = self._subscribe()
-        first_seq = self._first_seq(publisher, sub)
+        first_seq = self._first_seq(publisher=publisher, sub=sub)
 
         followed = Index()
         for batch in batches[:200]:
@@ -846,14 +772,9 @@ class TestSnapshotSocket(CustomTestCase):
     def test_failed_shadow_answers_unavailable_and_live_goes_on(self):
         publisher = self._publisher(snapshot_endpoint=self.snapshot)
         sub = self._subscribe()
-        bad = BlockStored(
-            block_hashes=[1, 2],
-            parent_block_hash=None,
-            token_ids=[1, 2, 3],
-            block_size=2,
-            lora_id=None,
+        _, batch = self._first_batch(
+            publisher=publisher, sub=sub, events=[misaligned_store()]
         )
-        _, batch = self._first_batch(publisher, sub, [bad])
         self.assertEqual(batch.events[0].block_hashes, [1, 2])
         _cursor, chunks = self._request()
         self.assertIsNone(chunks)
@@ -861,7 +782,7 @@ class TestSnapshotSocket(CustomTestCase):
     def test_requests_at_one_cursor_share_one_export(self):
         publisher = self._publisher(snapshot_endpoint=self.snapshot)
         sub = self._subscribe()
-        self._first_seq(publisher, sub)
+        self._first_seq(publisher=publisher, sub=sub)
         export = publisher._shadow.export
         calls = []
 
@@ -892,7 +813,7 @@ class TestSnapshotSocket(CustomTestCase):
     def test_failed_export_answers_unavailable_and_live_goes_on(self):
         publisher = self._publisher(snapshot_endpoint=self.snapshot)
         sub = self._subscribe()
-        first_seq = self._first_seq(publisher, sub)
+        first_seq = self._first_seq(publisher=publisher, sub=sub)
         calls = []
 
         def export():
@@ -936,7 +857,7 @@ class TestSnapshotBackpressure(CustomTestCase):
                 lora_id=None,
                 medium=GPU,
             )
-            shadow.apply(event, encoder.encode(event))
+            shadow.apply(event=event, encoded=encoder.encode(event))
         # Exercise the real socket setup and snapshot loop on the test thread.
         publisher = ZmqEventPublisher.__new__(ZmqEventPublisher)
         publisher._ctx = self.ctx
@@ -989,6 +910,18 @@ class TestSnapshotBackpressure(CustomTestCase):
         waiting = self._client(b"waiting")
         self._request(waiting)
         return stalled, waiting
+
+    def _serve_past_the_idle_timeout(self, since, rounds):
+        """Serve the socket ``rounds`` times with the clock past the idle
+        timeout counted from ``since``; the warnings logged meanwhile."""
+        module = "sglang.srt.disaggregation.kv_events"
+        # Past the deadline, not at it: rounding at the boundary can fall short.
+        later = since + self.publisher.REPLAY_IDLE_TIMEOUT + 1
+        with patch(f"{module}.time.monotonic", return_value=later):
+            with self.assertLogs(module, "WARNING") as logs:
+                for _ in range(rounds):
+                    self.publisher._service_snapshot()
+        return logs.output
 
     def test_unread_chunks_wait_in_the_publisher_past_the_send_hwm(self):
         # Inproc capacity is the sender HWM + receiver HWM (one); the rest of
@@ -1058,20 +991,12 @@ class TestSnapshotBackpressure(CustomTestCase):
     def test_request_that_waited_too_long_is_dropped(self):
         _stalled, waiting = self._stall_and_wait()
         since = self.publisher._waiting_snapshots[b"waiting"]
-        later = since + self.publisher.REPLAY_IDLE_TIMEOUT + 1
-        with patch(
-            "sglang.srt.disaggregation.kv_events.time.monotonic", return_value=later
-        ):
-            with self.assertLogs(
-                "sglang.srt.disaggregation.kv_events", "WARNING"
-            ) as logs:
-                # One round expires the stalled reply, the next drops the
-                # request that waited as long.
-                self.publisher._service_snapshot()
-                self.publisher._service_snapshot()
+        # One round expires the stalled reply, the next drops the request
+        # that waited as long.
+        logs = self._serve_past_the_idle_timeout(since=since, rounds=2)
         self.assertFalse(self.publisher._pending_snapshots)
         self.assertFalse(self.publisher._waiting_snapshots)
-        self.assertIn("expired waiting", logs.output[-1])
+        self.assertIn("expired waiting", logs[-1])
         self.assertFalse(waiting.poll(100, zmq.POLLIN))
 
     def test_full_waiting_queue_answers_busy(self):
@@ -1112,14 +1037,9 @@ class TestSnapshotBackpressure(CustomTestCase):
         self._request(waiting)
         self.assertEqual(list(self.publisher._pending_snapshots), [b"stalled"])
         state = self.publisher._pending_snapshots[b"stalled"]
-        module = "sglang.srt.disaggregation.kv_events"
-        # Past the deadline, not at it: rounding at the boundary can fall short.
-        expired = state.last_progress + self.publisher.REPLAY_IDLE_TIMEOUT + 1
-        with patch(f"{module}.time.monotonic", return_value=expired):
-            with self.assertLogs(module, "WARNING") as logs:
-                self.publisher._service_snapshot()
+        logs = self._serve_past_the_idle_timeout(since=state.last_progress, rounds=1)
         self.assertNotIn(b"stalled", self.publisher._pending_snapshots)
-        self.assertIn("Snapshot expired", logs.output[0])
+        self.assertIn("Snapshot expired", logs[0])
         self.assertEqual(self._collect(waiting), list(range(self.CHUNKS)))
 
 
@@ -1159,7 +1079,9 @@ class TestSnapshotDescriptor(CustomTestCase):
         base = describe_kv_events_publisher(args)["snapshot_endpoint_port_base"]
         for rank in range(2):
             self.assertEqual(
-                ZmqEventPublisher.offset_endpoint_port("tcp://*:5559", rank),
+                ZmqEventPublisher.offset_endpoint_port(
+                    endpoint="tcp://*:5559", data_parallel_rank=rank
+                ),
                 f"tcp://*:{base + rank}",
             )
 
@@ -1169,19 +1091,102 @@ class TestSnapshotDescriptor(CustomTestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
 
         def publisher(rank, **config):
-            pub = ZmqEventPublisher(rank, endpoint=f"ipc://{tmp}/live", **config)
+            pub = ZmqEventPublisher(
+                attn_dp_rank=rank, endpoint=f"ipc://{tmp}/live", **config
+            )
             atexit.unregister(pub.shutdown)
             self.addCleanup(pub.shutdown)
             return pub.describe_local_source(16)
 
         snap = f"ipc://{tmp}/snap"
         self.assertEqual(
-            publisher(0, snapshot_endpoint=snap)["snapshot_endpoint"], snap
+            publisher(rank=0, snapshot_endpoint=snap)["snapshot_endpoint"], snap
         )
         self.assertEqual(
-            publisher(1, snapshot_endpoint=snap)["snapshot_endpoint"], snap + "_dp1"
+            publisher(rank=1, snapshot_endpoint=snap)["snapshot_endpoint"],
+            snap + "_dp1",
         )
         self.assertNotIn("snapshot_endpoint", publisher(2))
+
+
+def random_batches(rng, steps):
+    """Event batches like a radix cache emits: chains that grow and shrink."""
+    live = {}  # block hash -> medium set, as the engine holds it
+    inputs = {}  # block hash -> (parent, tokens)
+    next_hash = iter(range(1, 1 << 30))
+    batches = []
+    for _ in range(steps):
+        events = []
+        for _ in range(rng.randint(1, 4)):
+            roll = rng.random()
+            if roll < 0.55 or not live:
+                parent = rng.choice([None, *live]) if live else None
+                count = rng.randint(1, 3)
+                hashes = [next(next_hash) for _ in range(count)]
+                medium = rng.choice([GPU, GPU, CPU])
+                tokens = [rng.randint(0, 50000) for _ in range(count * 4)]
+                events.append(
+                    BlockStored(
+                        block_hashes=hashes,
+                        parent_block_hash=parent,
+                        token_ids=tokens,
+                        block_size=4,
+                        lora_id=None,
+                        medium=medium,
+                        session_id=rng.choice([None, "s1"]),
+                    )
+                )
+                for i, block_hash in enumerate(hashes):
+                    live[block_hash] = {medium}
+                    inputs[block_hash] = (parent, tokens[i * 4 : (i + 1) * 4])
+                    parent = block_hash
+            elif roll < 0.70:
+                # The same block reaches a second tier, or is stored again.
+                block_hash = rng.choice(list(live))
+                medium = rng.choice([GPU, CPU])
+                parent, tokens = inputs[block_hash]
+                events.append(
+                    BlockStored(
+                        block_hashes=[block_hash],
+                        parent_block_hash=parent,
+                        token_ids=tokens,
+                        block_size=4,
+                        lora_id=None,
+                        medium=medium,
+                    )
+                )
+                live[block_hash].add(medium)
+            elif roll < 0.97:
+                picked = rng.sample(list(live), min(len(live), rng.randint(1, 3)))
+                medium = rng.choice([GPU, CPU, None])
+                events.append(BlockRemoved(block_hashes=picked, medium=medium))
+                for block_hash in picked:
+                    if medium is None:
+                        live[block_hash].clear()
+                    else:
+                        live[block_hash].discard(medium)
+                    if not live[block_hash]:
+                        del live[block_hash]
+            else:
+                events.append(AllBlocksCleared())
+                live.clear()
+        batches.append(KVEventBatch(ts=0.0, events=events, attn_dp_rank=0))
+    return batches
+
+
+def decode(frame):
+    return msgspec.msgpack.decode(frame, type=KVEventBatch)
+
+
+def misaligned_store():
+    """A store whose tokens do not fill its blocks; the shadow refuses it."""
+    return BlockStored(
+        block_hashes=[1, 2],
+        parent_block_hash=None,
+        token_ids=[1, 2, 3],
+        block_size=2,
+        lora_id=None,
+    )
 
 
 if __name__ == "__main__":

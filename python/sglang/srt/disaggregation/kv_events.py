@@ -566,10 +566,10 @@ class _SnapshotChunks:
             self._frames = (
                 self._pack.encode(header),
                 _encode_batch(
-                    self._pack,
-                    self._ts,
-                    self._pieces[start : start + step],
-                    self._rank,
+                    pack=self._pack,
+                    ts=self._ts,
+                    pieces=self._pieces[start : start + step],
+                    attn_dp_rank=self._rank,
                 ),
             )
         return self._frames
@@ -717,7 +717,7 @@ class KVCacheShadow:
                         if not earlier:
                             del copies[block_hash]
                     if rid is not None:
-                        self._drop(rid, block_hash, key)
+                        self._drop(rid=rid, block_hash=block_hash, key=key)
         elif isinstance(event, AllBlocksCleared):
             self._runs.clear()
             self._where.clear()
@@ -754,7 +754,7 @@ class KVCacheShadow:
                 None if run[5] is None else run[5][i + 1 :],
             ]
             for later in hashes[i + 1 :]:
-                self._move(key, later, rid, rest)
+                self._move(key=key, block_hash=later, old=rid, new=rest)
         del hashes[i:]
         del tokens[i * size :]
         if run[5] is not None:
@@ -763,7 +763,10 @@ class KVCacheShadow:
         if not hashes:
             del self._runs[rid]
 
-    def _encode(self, run: list) -> bytes:
+    def _encode(self, rid: int) -> bytes:
+        """The published bytes of run ``rid``; a run that a removal cut is
+        encoded again, and keeps the bytes in place of its tokens."""
+        run = self._runs[rid]
         if run[2] is None:
             size, lora_id, medium, salt, lora_name, _, request_salt = run[3]
             run[2] = self._pack.encode(
@@ -802,17 +805,17 @@ class KVCacheShadow:
         waiting: dict[int, list[int]] = {}
         out: list[bytes] = []
         for rid, run in self._runs.items():
-            prid = self._parent_run(run[1], run[3][5])
+            prid = self._parent_run(parent=run[1], key=run[3][5])
             if prid is not None and prid != rid and prid not in emitted:
                 waiting.setdefault(prid, []).append(rid)
                 continue
-            out.append(self._encode(run))
+            out.append(self._encode(rid))
             emitted.add(rid)
             if waiting:
                 stack = [rid]
                 while stack:
                     for child in waiting.pop(stack.pop(), ()):
-                        out.append(self._encode(self._runs[child]))
+                        out.append(self._encode(child))
                         emitted.add(child)
                         stack.append(child)
         if len(emitted) != len(self._runs):
@@ -925,7 +928,7 @@ class ZmqEventPublisher(EventPublisher):
             replay_endpoint, self._dp_rank
         )
         self._snapshot_endpoint = self.offset_endpoint_port(
-            snapshot_endpoint, self._dp_rank
+            endpoint=snapshot_endpoint, data_parallel_rank=self._dp_rank
         )
         self._snapshot: Optional[zmq.Socket] = None
         self._local_snapshot_endpoint: Optional[str] = None
@@ -1181,7 +1184,7 @@ class ZmqEventPublisher(EventPublisher):
         if self._shadow is not None:
             try:
                 for event, piece in zip(batch.events, pieces):
-                    self._shadow.apply(event, piece)
+                    self._shadow.apply(event=event, encoded=piece)
             except Exception:
                 logger.exception(
                     "KV snapshot fold failed; snapshots are unavailable until "
@@ -1189,7 +1192,11 @@ class ZmqEventPublisher(EventPublisher):
                 )
                 self._shadow = None
         return _encode_batch(
-            self._pack, batch.ts, pieces, batch.attn_dp_rank, self._publisher_id
+            pack=self._pack,
+            ts=batch.ts,
+            pieces=pieces,
+            attn_dp_rank=batch.attn_dp_rank,
+            publisher_id=self._publisher_id,
         )
 
     def _service_snapshot(self) -> None:
@@ -1210,12 +1217,7 @@ class ZmqEventPublisher(EventPublisher):
                 logger.warning("Snapshot request of %r expired waiting", client_id)
                 continue
             self._start_snapshot(client_id)
-        self._send_pending(
-            self._snapshot,
-            self._pending_snapshots,
-            "Snapshot",
-            self._snapshot_frames,
-        )
+        self._send_pending(what="Snapshot")
 
     def _receive_snapshot_request(self) -> None:
         assert self._snapshot is not None
@@ -1242,7 +1244,9 @@ class ZmqEventPublisher(EventPublisher):
         """Turn a request away while too many wait: one empty chunk marked
         busy, so its subscriber asks again shortly."""
         assert self._snapshot is not None
-        message = self._snapshot_chunks(self._last_seq, SnapshotStatus.BUSY)[0]
+        message = self._snapshot_chunks(
+            cursor=self._last_seq, status=SnapshotStatus.BUSY
+        )[0]
         try:
             self._snapshot.send_multipart(
                 (client_id, b"", *message), flags=zmq.DONTWAIT
@@ -1255,14 +1259,14 @@ class ZmqEventPublisher(EventPublisher):
         # is exactly the one after batch `_last_seq`.
         cursor = self._last_seq
         try:
-            chunks = self._snapshot_chunks(cursor, self._shadow_status())
+            chunks = self._snapshot_chunks(cursor=cursor, status=self._shadow_status())
         except Exception:
             logger.exception(
                 "KV snapshot export failed; snapshots are unavailable until "
                 "the engine restarts"
             )
             self._shadow = None
-            chunks = self._snapshot_chunks(cursor, SnapshotStatus.FAILED)
+            chunks = self._snapshot_chunks(cursor=cursor, status=SnapshotStatus.FAILED)
         self._pending_snapshots[client_id] = _SnapshotState(
             batches=chunks, last_progress=time.monotonic()
         )
@@ -1275,7 +1279,9 @@ class ZmqEventPublisher(EventPublisher):
             format=SNAPSHOT_FORMAT,
             index=0,
             total=0,
-            **self._snapshot_fields(self._last_seq, self._shadow_status()),
+            **self._snapshot_fields(
+                cursor=self._last_seq, status=self._shadow_status()
+            ),
         )
         try:
             self._snapshot.send_multipart(
@@ -1311,11 +1317,11 @@ class ZmqEventPublisher(EventPublisher):
                 self._exported = (cursor, self._shadow.export())
             pieces = self._exported[1]
         return _SnapshotChunks(
-            pieces,
-            self._snapshot_fields(cursor, status),
-            time.time(),
-            self._dp_rank,
-            self._pack,
+            pieces=pieces,
+            fields=self._snapshot_fields(cursor=cursor, status=status),
+            ts=time.time(),
+            rank=self._dp_rank,
+            pack=self._pack,
         )
 
     @staticmethod
@@ -1339,10 +1345,8 @@ class ZmqEventPublisher(EventPublisher):
                 # Its reader has stopped waiting for it.
                 logger.warning("Replay request of %r expired waiting", client_id)
                 continue
-            self._start_replay(client_id, start_seq)
-        self._send_pending(
-            self._replay, self._pending_replays, "Replay", self._replay_frames
-        )
+            self._start_replay(client_id=client_id, start_seq=start_seq)
+        self._send_pending(what="Replay")
 
     def _replay_frames(self, state: _ReplayState) -> tuple[tuple[bytes, ...], bool]:
         if state.batches:
@@ -1350,12 +1354,20 @@ class ZmqEventPublisher(EventPublisher):
             return (self._topic_bytes, seq.to_bytes(8, "big"), payload), False
         return (b"", self.END_SEQ, b""), True
 
-    def _send_pending(self, socket: zmq.Socket, pending, what: str, frames_of) -> None:
+    def _send_pending(self, what: str) -> None:
         """Send queued messages to their requesters, up to the send budget.
 
-        ``frames_of(state)`` gives the next message of a request and whether
-        it is the last one.
+        ``what`` is ``"Replay"`` or ``"Snapshot"``; it picks the socket, the
+        pending requests and ``frames_of(state)``, which gives the next
+        message of a request and whether it is the last one.
         """
+        if what == "Replay":
+            socket, pending = self._replay, self._pending_replays
+            frames_of = self._replay_frames
+        else:
+            socket, pending = self._snapshot, self._pending_snapshots
+            frames_of = self._snapshot_frames
+        assert socket is not None
         budget = self.REPLAY_SEND_BUDGET
         for _ in range(len(pending)):
             if budget == 0:

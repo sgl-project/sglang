@@ -433,6 +433,15 @@ class TestZmqReplayBackpressure(CustomTestCase):
             client.poll(1, zmq.POLLIN)
         self.fail("Replay did not deliver its terminal marker")
 
+    def _close_and_wait_for_release(self, client):
+        """Close ``client`` and serve the replay socket for up to a second,
+        until no replay is pending."""
+        client.close(linger=0)
+        deadline = time.monotonic() + 1
+        while self.publisher._pending_replays and time.monotonic() < deadline:
+            self.publisher._service_replay()
+            time.sleep(0.001)
+
     def test_full_queue_retries_tail_and_pins_requested_history(self):
         batches = [(seq, f"batch-{seq}".encode()) for seq in range(1024)]
         self.publisher._buffer.extend(batches)
@@ -550,11 +559,7 @@ class TestZmqReplayBackpressure(CustomTestCase):
         client = self._client()
         self._request(client)
         self.assertIn(b"reader", self.publisher._pending_replays)
-        client.close(linger=0)
-        deadline = time.monotonic() + 1
-        while self.publisher._pending_replays and time.monotonic() < deadline:
-            self.publisher._service_replay()
-            time.sleep(0.001)
+        self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
 
     def test_repeated_request_from_one_reader_is_ignored(self):
@@ -573,8 +578,8 @@ class TestZmqReplayBackpressure(CustomTestCase):
         stalled = self._client(b"stalled")
         self._request(stalled)
         waiting = self._client(b"waiting")
-        self._request(waiting, start=0)
-        self._request(waiting, start=8)
+        self._request(client=waiting, start=0)
+        self._request(client=waiting, start=8)
         # The first request keeps its place and its start.
         self.assertEqual(list(self.publisher._waiting_replays), [b"waiting"])
         self.assertEqual(self.publisher._waiting_replays[b"waiting"][0], 0)
@@ -617,11 +622,7 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.publisher._buffer.extend((seq, b"data") for seq in range(16))
         client = self._client()
         self._request(client)
-        client.close(linger=0)
-        deadline = time.monotonic() + 1
-        while self.publisher._pending_replays and time.monotonic() < deadline:
-            self.publisher._service_replay()
-            time.sleep(0.001)
+        self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
 
 
