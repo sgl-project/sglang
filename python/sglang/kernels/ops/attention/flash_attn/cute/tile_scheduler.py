@@ -441,7 +441,9 @@ class SingleTileLPTScheduler:
                 SchedulingMode.CLC,
             ), f"Only STATIC and CLC are supported, got {scheduling_mode!r}"
             size_one_kv_head = (
-                args.seqlen_k * (args.headdim + args.headdim_v) * args.element_size
+                cutlass.Int64(args.seqlen_k)
+                * (args.headdim + args.headdim_v)
+                * args.element_size
             )
             size_one_head = size_one_kv_head
             size_l2 = 50 * 1024 * 1024  # 40 MB for K & V
@@ -453,7 +455,7 @@ class SingleTileLPTScheduler:
             swizzle = (
                 1
                 if size_l2 < size_one_head
-                else (1 << log2_floor(size_l2 // size_one_head))
+                else (1 << log2_floor(Int32(size_l2 // size_one_head)))
             )
             # If we're in the last section (called residual), we don't want to divide by
             # swizzle. Instead we want to divide by the remainder.
@@ -690,16 +692,18 @@ class SingleTileLPTBwdScheduler:
         ) -> "SingleTileLPTBwdScheduler.Params":
             size_l2 = 50 * 1024 * 1024
             size_one_qdo_head = (
-                args.seqlen_k * (args.headdim + args.headdim_v) * args.element_size
+                cutlass.Int64(args.seqlen_k)
+                * (args.headdim + args.headdim_v)
+                * args.element_size
             )
-            size_one_dqaccum_head = args.seqlen_k * (args.headdim) * 4
+            size_one_dqaccum_head = cutlass.Int64(args.seqlen_k) * (args.headdim) * 4
             # size_one_dqaccum_head = 0
             size_one_head = size_one_qdo_head + size_one_dqaccum_head
             log2_floor = lambda n: 31 - clz(n)
             swizzle = (
                 1
                 if size_l2 < size_one_head
-                else (1 << log2_floor(size_l2 // size_one_head))
+                else (1 << log2_floor(Int32(size_l2 // size_one_head)))
             )
             # swizzle = 8
             # If we're in the last section (called residual), we don't want to divide by
