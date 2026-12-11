@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
@@ -30,29 +30,52 @@ class TestCFGGating(unittest.TestCase):
             pipeline_config=_PipelineConfig(),
         )
 
-    def _make_batch(self, cfg_gate_step=None):
+    def _make_batch(self, cfg_gate_step=None, refresh_every=0):
         return SimpleNamespace(
             cfg_normalization=0,
             guidance_rescale=0,
             do_classifier_free_guidance=True,
             is_cfg_negative=False,
             sampling_params=SimpleNamespace(
-                cfg_gate_step=cfg_gate_step, quality="lossless"
+                cfg_gate_step=cfg_gate_step,
+                cfg_gate_refresh_every=refresh_every,
+                quality="lossless",
             ),
         )
 
-    def _make_gate_state(self, gate_step=1, model_id=None, delta=None):
+    def _make_gate_state(self, gate_step=1, model_id=None, delta=None, refresh_every=0):
         return {
             "fraction": 0.5,
             "requested": True,
             "active": True,
             "gate_step": gate_step,
+            "refresh_every": refresh_every,
             "delta": delta,
             "model_id": model_id,
             "fresh_uncond": 0,
             "reused": 0,
+            "refreshes": 0,
             "invalidations": 0,
         }
+
+    def _run_steps(self, stage, batch, policy, state, indices):
+        latents = torch.zeros(1)
+        for index in indices:
+            stage._predict_noise_with_cfg(
+                current_model=None,
+                latent_model_input=latents,
+                timestep=torch.tensor(index),
+                batch=batch,
+                timestep_index=index,
+                attn_metadata=None,
+                target_dtype=torch.float32,
+                current_guidance_scale=4.0,
+                cfg_policy=policy,
+                cfg_gate_state=state,
+                server_args=self._make_server_args(),
+                guidance=None,
+                latents=latents,
+            )
 
     def test_reuses_unconditional_residual_after_gate_step(self):
         stage = DenoisingStage.__new__(DenoisingStage)
@@ -111,6 +134,117 @@ class TestCFGGating(unittest.TestCase):
         self.assertEqual(state["fresh_uncond"], 1)
         self.assertEqual(state["reused"], 1)
         self.assertEqual(state["invalidations"], 0)
+
+    def test_periodic_refresh_limits_delta_age(self):
+        stage = DenoisingStage.__new__(DenoisingStage)
+        batch = self._make_batch(refresh_every=2)
+        policy = CFGPolicy().build(batch, {}, {}, {})
+        negative_steps = []
+
+        def fake_predict_noise(**kwargs):
+            if batch.is_cfg_negative:
+                negative_steps.append(int(kwargs["timestep"].item()))
+            return torch.tensor([2.0 if batch.is_cfg_negative else 5.0])
+
+        stage._predict_noise = fake_predict_noise
+        state = self._make_gate_state(gate_step=2, refresh_every=2)
+        self._run_steps(stage, batch, policy, state, range(6))
+
+        # Before the gate: fresh at 0 and 1. At the gate, step 2 refreshes;
+        # step 3 reuses. Steps 4 and 5 repeat the same two-step cadence.
+        self.assertEqual(negative_steps, [0, 1, 2, 4])
+        self.assertEqual(state["fresh_uncond"], 4)
+        self.assertEqual(state["reused"], 2)
+        self.assertEqual(state["refreshes"], 2)
+        self.assertEqual(state["invalidations"], 0)
+
+    def test_refresh_every_one_disables_reuse_after_gate(self):
+        stage = DenoisingStage.__new__(DenoisingStage)
+        batch = self._make_batch(refresh_every=1)
+        policy = CFGPolicy().build(batch, {}, {}, {})
+        calls = []
+
+        def fake_predict_noise(**kwargs):
+            calls.append("neg" if batch.is_cfg_negative else "pos")
+            return torch.tensor([2.0 if batch.is_cfg_negative else 5.0])
+
+        stage._predict_noise = fake_predict_noise
+        state = self._make_gate_state(gate_step=1, refresh_every=1)
+        self._run_steps(stage, batch, policy, state, [0, 1, 2])
+
+        self.assertEqual(calls, ["pos", "neg"] * 3)
+        self.assertEqual(state["fresh_uncond"], 3)
+        self.assertEqual(state["reused"], 0)
+        self.assertEqual(state["refreshes"], 2)
+
+    def test_branch_topology_change_invalidates_cached_delta(self):
+        class TopologyStage(DenoisingStage):
+            def _cfg_branch_topology(self, cfg_policy):
+                return tuple(
+                    tuple(branch.kwargs.get("skip_layers", ()))
+                    for branch in cfg_policy.branches
+                )
+
+        stage = TopologyStage.__new__(TopologyStage)
+        batch = self._make_batch()
+        policy = CFGPolicy().build(batch, {}, {}, {})
+        negative_steps = []
+
+        def fake_predict_noise(**kwargs):
+            if batch.is_cfg_negative:
+                negative_steps.append(int(kwargs["timestep"].item()))
+            return torch.tensor([2.0 if batch.is_cfg_negative else 5.0])
+
+        stage._predict_noise = fake_predict_noise
+        state = self._make_gate_state(gate_step=0)
+        self._run_steps(stage, batch, policy, state, [0, 1])
+        negative_branch = policy.branches[1]
+        changed_negative = CFGBranch(
+            name=negative_branch.name,
+            is_conditional=negative_branch.is_conditional,
+            kwargs={**negative_branch.kwargs, "skip_layers": (22,)},
+        )
+        policy = CFGPolicy(branches=[policy.branches[0], changed_negative])
+        self._run_steps(stage, batch, policy, state, [2, 3])
+
+        self.assertEqual(negative_steps, [0, 2])
+        self.assertEqual(state["reused"], 2)
+        self.assertEqual(state["invalidations"], 1)
+
+    def test_output_shape_change_invalidates_cached_delta(self):
+        stage = DenoisingStage.__new__(DenoisingStage)
+        batch = self._make_batch()
+        policy = CFGPolicy().build(batch, {}, {}, {})
+        calls = []
+
+        def fake_predict_noise(**kwargs):
+            calls.append("neg" if batch.is_cfg_negative else "pos")
+            return torch.ones(2)
+
+        stage._predict_noise = fake_predict_noise
+        state = self._make_gate_state(gate_step=1, delta=(torch.ones(1),))
+
+        stage._predict_noise_with_cfg(
+            current_model=None,
+            latent_model_input=torch.zeros(1),
+            timestep=torch.tensor(1),
+            batch=batch,
+            timestep_index=1,
+            attn_metadata=None,
+            target_dtype=torch.float32,
+            current_guidance_scale=4.0,
+            cfg_policy=policy,
+            cfg_gate_state=state,
+            server_args=self._make_server_args(),
+            guidance=None,
+            latents=torch.zeros(1),
+        )
+
+        self.assertEqual(calls, ["pos", "neg"])
+        self.assertEqual(state["invalidations"], 1)
+        self.assertEqual(state["fresh_uncond"], 1)
+        self.assertEqual(state["reused"], 0)
+        self.assertEqual(state["delta"][0].shape, (2,))
 
     def test_model_switch_invalidates_cached_delta(self):
         stage = DenoisingStage.__new__(DenoisingStage)
@@ -208,6 +342,19 @@ class TestCFGGating(unittest.TestCase):
         state = ctx.extra["cfg_gate_state"]
         self.assertFalse(state["requested"])
         self.assertFalse(state["active"])
+
+    def test_rejects_invalid_refresh_every(self):
+        stage = DenoisingStage.__new__(DenoisingStage)
+        ctx = SimpleNamespace(timesteps=torch.arange(10), extra={}, is_warmup=True)
+        server_args = self._make_server_args()
+
+        for invalid in (-1, 1.5, "2", True):
+            batch = self._make_batch(refresh_every=invalid)
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(
+                    ValueError, "cfg_gate_refresh_every must be"
+                ):
+                    stage._init_cfg_gate_state(ctx, batch, server_args)
 
     def test_rejects_invalid_request_fraction(self):
         stage = DenoisingStage.__new__(DenoisingStage)

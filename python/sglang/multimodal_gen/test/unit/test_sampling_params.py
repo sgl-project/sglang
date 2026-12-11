@@ -437,6 +437,18 @@ class TestSamplingParamsCliArgs(unittest.TestCase):
                 dropped.append(flag)
         self.assertEqual(dropped, [])
 
+    def test_cli_cfg_gate_refresh_every_reaches_request(self):
+        params = SamplingParams(
+            **self._parse_cli_kwargs(["--cfg-gate-refresh-every", "2"])
+        )
+        self.assertEqual(params.cfg_gate_refresh_every, 2)
+
+    def test_rejects_invalid_cfg_gate_refresh_every(self):
+        for invalid in (-1, 1.5, "2", True):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "cfg_gate_refresh_every"):
+                    SamplingParams(cfg_gate_refresh_every=invalid)
+
     def test_get_cli_args_accepts_seed_list(self):
         self.assertEqual(self._parse_cli_kwargs(["--seed", "7"])["seed"], 7)
         self.assertEqual(

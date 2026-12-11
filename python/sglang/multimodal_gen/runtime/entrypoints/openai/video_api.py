@@ -114,6 +114,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "attention_backend_override",
     "cache_dit_params",
     "cfg_gate_step",
+    "cfg_gate_refresh_every",
     "enable_cache_dit",
     "quality",
     "preview_interval",
@@ -284,6 +285,9 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "preview_interval": request_extra_value(request, "preview_interval"),
         "cache_dit_params": request_extra_value(request, "cache_dit_params"),
         "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
+        "cfg_gate_refresh_every": request_extra_value(
+            request, "cfg_gate_refresh_every"
+        ),
         "attention_backend_override": request_extra_value(
             request, "attention_backend_override"
         ),

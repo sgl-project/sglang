@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.realtime_adapter 
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import request_model_kwargs
 from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
     _build_video_sampling_params,
+    _multipart_video_extras,
     create_video,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -69,6 +70,52 @@ def test_video_api_forwards_profiling_options():
     assert kwargs["profile_all_stages"] is False
     assert kwargs["allow_dynamic_batching"] is False
     assert kwargs["quality"] == "high"
+
+
+def test_video_api_forwards_cfg_gate_refresh_every():
+    request = VideoGenerationsRequest(
+        prompt="profile this request",
+        cfg_gate_refresh_every=2,
+    )
+    server_args = SimpleNamespace(
+        backend="auto",
+        model_id=None,
+        model_path="/models/test",
+        pipeline_class_name=None,
+        pipeline_config=object(),
+    )
+
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.entrypoints.openai.video_api."
+            "get_global_server_args",
+            return_value=server_args,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.entrypoints.openai.video_api."
+            "resolve_sampling_params_cls",
+            return_value=SamplingParams,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.entrypoints.openai.video_api."
+            "build_sampling_params",
+            side_effect=lambda request_id, **kwargs: kwargs,
+        ),
+    ):
+        kwargs = _build_video_sampling_params("cfg-refresh-request", request)
+
+    assert kwargs["cfg_gate_refresh_every"] == 2
+
+
+def test_video_multipart_parses_cfg_gate_refresh_every_as_int():
+    extras = _multipart_video_extras(
+        {"cfg_gate_refresh_every": "2"},
+        extra_body=None,
+        extra_params=None,
+        sampling_params_cls=SamplingParams,
+    )
+
+    assert extras["cfg_gate_refresh_every"] == 2
 
 
 def test_ltx25_video_extensions_remain_model_specific():

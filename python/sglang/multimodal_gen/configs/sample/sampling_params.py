@@ -532,6 +532,10 @@ class SamplingParams:
     # fraction of the steps. None = follow the SGLANG_DIFFUSION_CFG_GATE_STEP
     # server default; 1.0 = off for this request.
     cfg_gate_step: float | None = None
+    # Refresh the cached CFG residual every N steps after the gate. 0 keeps the
+    # original behavior (reuse until invalidation); 1 disables reuse after the
+    # gate. Only applies when CFG gating is active.
+    cfg_gate_refresh_every: int = 0
 
     progressive_mode: str = "fullres"
     progressive_levels: int = 1
@@ -870,6 +874,15 @@ class SamplingParams:
 
         self.quality = normalize_quality(self.quality)
         self.lora = normalize_request_lora(self.lora)
+        if (
+            isinstance(self.cfg_gate_refresh_every, bool)
+            or not isinstance(self.cfg_gate_refresh_every, int)
+            or self.cfg_gate_refresh_every < 0
+        ):
+            raise ValueError(
+                "cfg_gate_refresh_every must be a non-negative int, "
+                f"got {self.cfg_gate_refresh_every!r}"
+            )
         if self.vae_decoder not in (None, "full", "light"):
             raise ValueError(
                 f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
@@ -1433,6 +1446,14 @@ class SamplingParams:
         add_argument(
             "--cfg-gate-step",
             type=float,
+        )
+        add_argument(
+            "--cfg-gate-refresh-every",
+            type=int,
+            help=(
+                "Refresh the cached CFG residual every N steps after cfg_gate_step; "
+                "0 (default) reuses until invalidation, 1 disables reuse."
+            ),
         )
         add_argument(
             "--attention-backend-override",
