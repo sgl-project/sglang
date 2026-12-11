@@ -975,6 +975,25 @@ setup_ld_library_path() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+set_diffusion_cache_root() {
+    # The diffusion cache (materialized overlay models alone are ~44 GB each) defaults
+    # to ~/.cache/sgl_diffusion, which lives on the runner's root disk and is not
+    # shared between runners on a host. Keep it under ~/.cache/sglang, which runners
+    # mount from the host's data disk next to the other model caches.
+    if [ -n "${SGLANG_DIFFUSION_CACHE_ROOT:-}" ]; then
+        echo "SGLANG_DIFFUSION_CACHE_ROOT already set: $SGLANG_DIFFUSION_CACHE_ROOT"
+    else
+        export SGLANG_DIFFUSION_CACHE_ROOT="${HOME}/.cache/sglang/sgl_diffusion"
+        echo "export SGLANG_DIFFUSION_CACHE_ROOT=\"$SGLANG_DIFFUSION_CACHE_ROOT\"" >> "$UV_VENV/env.sh"
+        if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT" >> "$GITHUB_ENV" || true
+        fi
+        echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT"
+    fi
+
+    mark_step_done "${FUNCNAME[0]}"
+}
+
 verify_imports() {
     $PIP_CMD list
 
@@ -1075,6 +1094,7 @@ main() {
     install_nccl
     prepare_runner
     setup_ld_library_path
+    set_diffusion_cache_root
     verify_imports
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
         touch "$UV_VENV_COMPLETE_MARKER"

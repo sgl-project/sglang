@@ -626,7 +626,9 @@ def materialize_overlay_model(
     lock_name = (
         f"overlay-materialize::{source_model_id}::{overlay_repo_id}::{overlay_revision}"
     )
-    with get_lock(lock_name).acquire(poll_interval=2):
+    # Lock next to the cache, not in this machine's temp dir: processes in separate
+    # containers can share one cache root, and materializing first deletes final_dir.
+    with get_lock(lock_name, cache_dir=cache_root).acquire(poll_interval=2):
         if _materialized_overlay_cache_complete(
             final_dir, marker_path, verify_diffusers_model_complete_fn
         ):
