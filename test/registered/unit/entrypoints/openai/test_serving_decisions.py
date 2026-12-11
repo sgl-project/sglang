@@ -6,6 +6,7 @@ import json
 import math
 import re
 import string
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -338,7 +339,8 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
                 added_tokens={},
             )
 
-    async def test_questions_yield_to_other_requests(self):
+    async def test_question_encoding_leaves_the_event_loop_free(self):
+        """Other requests run while each question is encoded, so a long prompt never stalls the server."""
         noul = {"type": "noul", "instructions": "x"}
         for route, handler, request in (
             (
@@ -355,28 +357,29 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             with self.subTest(route):
-                events = []
-                encoding_started = asyncio.Event()
+                loop = asyncio.get_running_loop()
+                started = asyncio.Queue()
+                ran = [threading.Event() for _ in range(3)]
                 encode = handler._encode_question
 
-                def recorded(**kwargs):
-                    events.append("encode")
-                    encoding_started.set()
+                def blocking(**kwargs):
+                    index = len([e for e in ran if e.is_set()])
+                    loop.call_soon_threadsafe(started.put_nowait, index)
+                    # Waits for the loop to run another request; on the loop it never could.
+                    if not ran[index].wait(timeout=5):
+                        raise RuntimeError("encoding blocked the event loop")
                     return encode(**kwargs)
 
                 async def other_request():
-                    # Conversion may now yield before question encoding starts.
-                    await encoding_started.wait()
                     for _ in range(3):
-                        events.append("other")
-                        await asyncio.sleep(0)
+                        ran[await started.get()].set()
 
-                handler._encode_question = recorded
+                handler._encode_question = blocking
                 other = asyncio.create_task(other_request())
                 response = await handler.handle_request(request, None)
                 await asyncio.wait_for(other, timeout=5)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(events, ["encode", "other"] * 3)
+                self.assertEqual(response.status_code, 200, response.body)
+                self.assertTrue(all(event.is_set() for event in ran))
 
     async def test_returned_ids_are_the_scored_ids(self):
         manager = ScoringManager(self.tokenizer)

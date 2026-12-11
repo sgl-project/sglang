@@ -511,14 +511,16 @@ def render_text(value: Optional[DecisionText]) -> str:
 async def _encode_all(
     encoded: Iterator[EncodedQuestion],
 ) -> Tuple[List[List[int]], List[List[int]], List[List[ImageData]]]:
-    """Collect prompt and label ids, letting other requests run between questions."""
+    """Collect prompt and label ids, encoding each question off the event loop."""
     prompts, label_token_ids, image_data = [], [], []
-    for prompt_ids, label_ids, images in encoded:
+    # One question at a time, in order: encoders may share state across questions.
+    # Each full-prompt tokenization runs in a worker thread, where the rust
+    # tokenizer releases the GIL, so other requests keep moving meanwhile.
+    while (item := await asyncio.to_thread(next, encoded, None)) is not None:
+        prompt_ids, label_ids, images = item
         prompts.append(prompt_ids)
         label_token_ids.append(label_ids)
         image_data.append(images)
-        # Yield between questions to keep other requests moving.
-        await asyncio.sleep(0)
     return prompts, label_token_ids, image_data
 
 
