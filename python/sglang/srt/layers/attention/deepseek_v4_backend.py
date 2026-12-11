@@ -362,8 +362,8 @@ class LowRatioCompressorOps(Protocol):
 
     Callers select the same ops on every rank. ``project`` can return None to
     use the stock projection. For a combined index-K cache, the fused store
-    returns False before writing to request both stock stores. Returning True
-    or None means the plugin completed both stores.
+    returns True after completing both writes or False before writing to
+    request both stock stores.
     """
 
     def project(self, layer: Any, x: torch.Tensor) -> Optional[torch.Tensor]: ...
@@ -385,7 +385,7 @@ class LowRatioCompressorOps(Protocol):
         kv_score: Optional[torch.Tensor],
         ring_size: int,
         draft_len: int,
-    ) -> Optional[bool]: ...
+    ) -> bool: ...
 
 
 def _low_ratio_source_projections(
@@ -4056,7 +4056,7 @@ class DeepseekV4AttnBackend(
                 ring_size=state.ring_size if state is not None else 1,
                 draft_len=draft_len,
             )
-            if stored is not False:
+            if stored:
                 return
 
         if layer.compress_ratio == 1:

@@ -323,17 +323,21 @@ class TestFusedLowRatioCompress(CustomTestCase):
 
     def test_declined_plugin_store_matches_the_unfused_chain(self):
         class DecliningOps:
+            def __init__(self, result):
+                self.result = result
+
             def project(self, layer, x):
                 return None
 
             def fused_compress_and_index_k(self, **kwargs):
-                return False
+                return self.result
 
         for ratio in (1, 2):
-            with self.subTest(ratio=ratio):
-                self._check_step(
-                    _build(32, ratio, seed=132 + ratio), ratio, DecliningOps()
-                )
+            for result in (False, None):
+                with self.subTest(ratio=ratio, result=result):
+                    self._check_step(
+                        _build(32, ratio, seed=132 + ratio), ratio, DecliningOps(result)
+                    )
 
     def test_pair_state_survives_the_next_decode_step(self):
         t = _build(8, 2, seed=3000)
