@@ -548,6 +548,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.skip_tokenizer_init = get_serving().skip_tokenizer_init
         self.preferred_sampling_params = get_serving().preferred_sampling_params
         self.crash_dump_folder = get_observability().crash_dump_folder
+        # Gen-2 GC here walks every in-flight request's prompt lists and stalls streaming (Dynamo runs this in-process).
+        from sglang.srt.managers.scheduler import start_periodic_gc_freeze
+
+        start_periodic_gc_freeze()
 
         # Init model config
         self.init_model_config()

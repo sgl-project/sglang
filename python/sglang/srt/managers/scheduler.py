@@ -6602,6 +6602,31 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+_periodic_gc_freeze_started = False
+
+
+def start_periodic_gc_freeze() -> None:
+    """SGLANG_GC_FREEZE_INTERVAL_S > 0: freeze the GC every interval, once per process.
+
+    Objects alive for one interval leave the collector's scans, so a full pass walks
+    only recent allocations instead of every in-flight request."""
+    global _periodic_gc_freeze_started
+    if _periodic_gc_freeze_started or (interval_s := envs.SGLANG_GC_FREEZE_INTERVAL_S.get()) <= 0:
+        return
+    _periodic_gc_freeze_started = True
+    import gc
+    import threading
+
+    def _periodic_gc_freeze():
+        while True:
+            time.sleep(interval_s)
+            gc.freeze()
+
+    threading.Thread(
+        target=_periodic_gc_freeze, name="periodic-gc-freeze", daemon=True
+    ).start()
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -6684,20 +6709,7 @@ def run_scheduler_process(
             gc.collect()
             gc.freeze()
             logger.info(f"PERF-PF scheduler GC frozen: {gc.get_freeze_count()} objects")
-        if (gc_freeze_interval_s := envs.SGLANG_GC_FREEZE_INTERVAL_S.get()) > 0:
-            # Objects alive for one interval leave the collector's scans, so a full
-            # pass walks only recent allocations instead of every in-flight request.
-            import gc
-            import threading
-
-            def _periodic_gc_freeze():
-                while True:
-                    time.sleep(gc_freeze_interval_s)
-                    gc.freeze()
-
-            threading.Thread(
-                target=_periodic_gc_freeze, name="periodic-gc-freeze", daemon=True
-            ).start()
+        start_periodic_gc_freeze()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
