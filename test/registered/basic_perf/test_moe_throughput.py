@@ -2,7 +2,7 @@
 
 import unittest
 
-from sglang.benchmark.server_batch import BenchArgs as ServerBatchBenchArgs
+from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.perf_bench_kit import at_least, check_perf
@@ -44,7 +44,7 @@ class TestMoEThroughput(CustomTestCase):
             model,
             DEFAULT_URL_FOR_TEST,
             server_args=ServerArgs(model_path=model),
-            bench_args=ServerBatchBenchArgs(
+            bench_args=ServerBatchArgs(
                 batch_size=(1,),
                 input_len=(256,),
                 output_len=(256,),

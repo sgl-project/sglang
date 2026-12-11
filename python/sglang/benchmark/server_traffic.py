@@ -48,6 +48,15 @@ from sglang.benchmark.goodput import (
     calculate_goodput,
     print_goodput,
 )
+from sglang.benchmark.options import (
+    GSP_ARGUMENT_GROUP,
+    DatasetArgs,
+    LoraArgs,
+    SamplingArgs,
+    ServerEndpointArgs,
+    ServerProfileArgs,
+    argument_group,
+)
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     print_steady_state_metrics,
@@ -2343,28 +2352,13 @@ def _validate_parsed_gsp_args(
         )
 
 
-class LoRAPathAction(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        setattr(namespace, self.dest, [])
-        for lora_name in values:
-            getattr(namespace, self.dest).append(lora_name)
+class _TrafficEndpointArgs(ServerEndpointArgs):
+    BACKENDS = tuple(ASYNC_REQUEST_FUNCS)
 
 
 def cli_main():
     parser = ArgumentParser(description="Benchmark the online serving throughput.")
-    parser.add_argument(
-        "--backend",
-        type=str,
-        choices=list(ASYNC_REQUEST_FUNCS.keys()),
-        default="sglang",
-        help="Must specify a backend, depending on the LLM Inference Engine.",
-    )
-    parser.add_argument(
-        "--base-url",
-        type=str,
-        default=None,
-        help="Server or API base url if not using http host and port.",
-    )
+    _TrafficEndpointArgs.add_cli_args(parser)
     parser.add_argument(
         "--host", type=str, default="0.0.0.0", help="Default host is 0.0.0.0."
     )
@@ -2379,29 +2373,7 @@ def cli_main():
         default=60,
         help="Maximum time in seconds to wait for the server to be ready before benchmarking. Set to 0 to skip. Default: 60.",
     )
-    parser.add_argument(
-        "--dataset-name",
-        type=str,
-        default="sharegpt",
-        choices=[
-            "agentic-trace",
-            "sharegpt",
-            "custom",
-            "openai",
-            "random",
-            "random-ids",
-            "generated-shared-prefix",
-            "mmmu",
-            "image",
-            "mooncake",
-            "longbench_v2",
-            "speed-bench",
-        ],
-        help="Name of the dataset to benchmark on.",
-    )
-    parser.add_argument(
-        "--dataset-path", type=str, default="", help="Path to the dataset."
-    )
+    DatasetArgs.add_cli_args(parser)
     parser.add_argument(
         "--dataset-offset",
         type=int,
@@ -2571,11 +2543,7 @@ def cli_main():
         action="store_true",
         help="Disable streaming mode.",
     )
-    parser.add_argument(
-        "--return-logprob",
-        action="store_true",
-        help="Return logprob.",
-    )
+    SamplingArgs.add_cli_args(parser)
     parser.add_argument(
         "--top-logprobs-num",
         type=int,
@@ -2606,18 +2574,6 @@ def cli_main():
         help="Collect and display cache hit statistics after the benchmark. "
         "Supported with sglang backends (native, oai, oai-chat).",
     )
-    parser.add_argument("--seed", type=int, default=42, help="The random seed.")
-    parser.add_argument(
-        "--disable-ignore-eos",
-        action="store_true",
-        help="Disable ignoring EOS.",
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=0.0,
-        help="Sampling temperature.",
-    )
     parser.add_argument(
         "--top-p",
         type=float,
@@ -2628,20 +2584,10 @@ def cli_main():
         "--extra-request-body",
         metavar='{"key1": "value1", "key2": "value2"}',
         type=str,
-        help="Append given JSON object to the request payload. You can use this to specify"
+        help="Append given JSON object to the request payload. You can use this to specify "
         "additional generate params like sampling params.",
     )
-    parser.add_argument(
-        "--apply-chat-template",
-        action="store_true",
-        help="Apply chat template",
-    )
-    parser.add_argument(
-        "--profile",
-        action="store_true",
-        help="Use Torch Profiler. The endpoint must be launched with "
-        "SGLANG_TORCH_PROFILER_DIR to enable profiler.",
-    )
+    ServerProfileArgs.add_cli_args(parser)
     parser.add_argument(
         "--admin-api-key",
         type=str,
@@ -2664,72 +2610,9 @@ def cli_main():
             "concurrency, which leaves out ramp-up and drain. Must be in (0, 1]."
         ),
     )
-    # TODO unify all these
-    parser.add_argument(
-        "--profile-activities",
-        type=str,
-        nargs="+",
-        default=["CPU", "GPU"],
-        choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU", "MEM"],
-        help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, MEM "
-        "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
-    )
-    parser.add_argument(
-        "--profile-start-step",
-        type=int,
-        default=None,
-        help="Start profiling after this many forward steps. Useful for warmup.",
-    )
-    parser.add_argument(
-        "--profile-steps",
-        type=int,
-        default=None,
-        help="Number of steps to profile. If specified, profiling stops automatically after this many steps.",
-    )
     parser.add_argument("--profile-num-steps", type=int, default=None)
-    parser.add_argument("--profile-by-stage", action="store_true", default=False)
     parser.add_argument("--profile-stages", nargs="+", default=None)
-    parser.add_argument(
-        "--profile-output-dir",
-        type=str,
-        default=None,
-        help="Output directory for profile traces.",
-    )
-    parser.add_argument(
-        "--profile-prefix",
-        type=str,
-        default=None,
-        help="Prefix for profile trace filenames.",
-    )
-    parser.add_argument(
-        "--lora-name",
-        type=str,
-        nargs="*",
-        default=None,
-        action=LoRAPathAction,
-        help="The names of LoRA adapters. You can provide a list of names in the format {name} {name} {name}...",
-    )
-    parser.add_argument(
-        "--lora-request-distribution",
-        type=str,
-        default="uniform",
-        choices=[
-            "uniform",
-            "distinct",
-            "skewed",
-        ],
-        help="What distribution to sample the LoRA adapters specified in --lora-name. Borrowed from the Punica paper. "
-        "'distinct' distribution means selecting a new LoRA adapter for every request. "
-        "'skewed' distribution follows the Zipf distribution, where the number of requests "
-        "to model i specified in --lora-name is α times the number of requests for model i+1, "
-        "where α > 1.",
-    )
-    parser.add_argument(
-        "--lora-zipf-alpha",
-        type=float,
-        default=1.5,
-        help="The parameter to use for the Zipf distribution when --lora-request-distribution='skewed'.",
-    )
+    LoraArgs.add_cli_args(parser)
     parser.add_argument(
         "--prompt-suffix",
         type=str,
@@ -2788,13 +2671,7 @@ def cli_main():
         help="Use integer ids instead of string for inputs. Useful to control prompt lengths accurately",
     )
 
-    group = parser.add_argument_group("generated-shared-prefix dataset arguments")
-    group.add_argument(
-        "--gsp-num-groups",
-        type=int,
-        default=64,
-        help="Number of system prompt groups for generated-shared-prefix dataset",
-    )
+    group = argument_group(parser, GSP_ARGUMENT_GROUP)
     group.add_argument(
         "--gsp-prompts-per-group",
         type=int,
@@ -2802,24 +2679,6 @@ def cli_main():
         help="Number of prompts per system prompt group for generated-shared-prefix dataset",
     )
     group.add_argument(
-        "--gsp-system-prompt-len",
-        type=int,
-        default=2048,
-        help="Target length in tokens for system prompts in generated-shared-prefix dataset",
-    )
-    group.add_argument(
-        "--gsp-question-len",
-        type=int,
-        default=128,
-        help="Target length in tokens for questions in generated-shared-prefix dataset",
-    )
-    group.add_argument(
-        "--gsp-output-len",
-        type=int,
-        default=256,
-        help="Target length in tokens for outputs in generated-shared-prefix dataset",
-    )
-    parser.add_argument(
         "--gsp-range-ratio",
         type=float,
         # WARN: The default 1.0 is for backward compatibility, and is different from the default 0.0 for random dataset
@@ -2905,14 +2764,6 @@ def cli_main():
             "toolagent",
         ],
         help="Underlying workload for the mooncake dataset.",
-    )
-    parser.add_argument(
-        "--fake-prefill",
-        action="store_true",
-        default=False,
-        help="Enable fake prefill mode for decode-only benchmarking. "
-        "Use with a decode server running --disaggregation-transfer-backend fake "
-        "to benchmark pure decode performance without a real prefill node.",
     )
     parser.add_argument(
         "--tag", type=str, default=None, help="The tag to be dumped to output."

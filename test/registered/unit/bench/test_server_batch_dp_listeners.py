@@ -225,7 +225,7 @@ class TestDpListenerSplit(CustomTestCase):
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
-        bench_args = server_batch.BenchArgs(
+        bench_args = server_batch.ServerBatchArgs(
             base_url=base.url,
             batch_size=(BATCH_SIZE,),
             input_len=(INPUT_LEN,),
