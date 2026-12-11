@@ -12,7 +12,7 @@ from test_prefill_memory_budget import (
 )
 
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.capacity import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.speculative.dflash_info_v2 import _add_prealloc_pages
@@ -122,25 +123,24 @@ class TestPrefillBudgetPricesDemands(CustomTestCase):
 
     def test_ignore_eos_admits_only_what_running_requests_leave(self):
         page = self.allocator.page_size
-        # Running requests (tokens left, tokens held), fewest left first.
+
+        def fits(states, paged_input):
+            projection = DecodeProjection(
+                [DecodingRequest(*state) for state in states],
+                paged_input=paged_input,
+                reserve_tokens=1,
+            )
+            return self.budget._decode_peak_fits(
+                projection, request_rows=0, **self.request
+            )
+
+        # Running requests (tokens left, tokens held).
         states = [(4, 16), (8, 16), (20, 8)]
-        self.assertTrue(
-            self.budget.ignore_eos_decode_fits(
-                states, paged_input=2 * page, reserve_tokens=1, **self.request
-            )
-        )
-        self.assertFalse(
-            self.budget.ignore_eos_decode_fits(
-                states, paged_input=1 << 20, reserve_tokens=1, **self.request
-            )
-        )
+        self.assertTrue(fits(states, 2 * page))
+        self.assertFalse(fits(states, 1 << 20))
         # A running request with more left to decode than the pool holds leaves
         # no room for even a small input.
-        self.assertFalse(
-            self.budget.ignore_eos_decode_fits(
-                [(1 << 20, 0)], paged_input=2 * page, reserve_tokens=1, **self.request
-            )
-        )
+        self.assertFalse(fits([(1 << 20, 0)], 2 * page))
 
     def test_largest_chunk_is_the_largest_admitted(self):
         def fits(tokens, now):
