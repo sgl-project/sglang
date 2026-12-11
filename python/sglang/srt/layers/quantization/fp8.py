@@ -2523,6 +2523,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                 layer.w13_weight.is_shuffled = is_shuffled
                 layer.w2_weight.is_shuffled = is_shuffled
+                if is_shuffled:
+                    layer._aiter_gate_up_interleaved = bool(gu_intv)
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,
@@ -4065,10 +4067,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         fused_moe_kwargs = None
         gate_up_interleaved = getattr(layer, "_aiter_gate_up_interleaved", None)
-        if (
-            gate_up_interleaved is not None
-            and (self.moe_runner_config.swiglu_limit or 0.0) > 0
-        ):
+        swiglu_limit = self.moe_runner_config.swiglu_limit or 0.0
+        if gate_up_interleaved is not None and (self.is_fp4_expert or swiglu_limit > 0):
             from aiter.ops.flydsl.moe_common import GateMode
 
             fused_moe_kwargs = {
@@ -4079,6 +4079,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
             }
 
+        fp8_activations = getattr(layer, "fp8_activations", None)
+        if fp8_activations is None:
+            fp8_activations = (
+                _is_shuffle_moe_mxfp4
+                and gate_up_interleaved is True
+                and swiglu_limit == 0.0
+            )
+
         return AiterMoeQuantInfo(
             w13_weight=w13_weight,
             w2_weight=w2_weight,
@@ -4086,12 +4094,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w13_scale=w13_scale,
             w2_scale=w2_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu if _use_aiter else None,
-            swiglu_limit=self.moe_runner_config.swiglu_limit or 0.0,
+            swiglu_limit=swiglu_limit,
             hidden_pad=getattr(layer, "hidden_pad", 0),
             intermediate_pad=getattr(layer, "intermediate_pad", 0),
-            fp8_activations=(
-                self.is_fp4_expert and getattr(layer, "fp8_activations", False)
-            ),
+            fp8_activations=self.is_fp4_expert and fp8_activations,
             fused_moe_kwargs=fused_moe_kwargs,
         )
 
