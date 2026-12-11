@@ -26,7 +26,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use sgl_router::health::circuit_breaker::CircuitBreaker;
-use sgl_router::proxy::Proxy;
+use sgl_router::proxy::{ClosedConnection, Proxy};
 use sgl_router::workers::WireProtocol;
 use tokio::net::TcpListener;
 
@@ -68,6 +68,7 @@ async fn h2c_client_reaches_http2_only_worker() {
         .forward_json_to(
             &url,
             WireProtocol::H2c,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &axum::http::HeaderMap::new(),
@@ -93,6 +94,7 @@ async fn http1_client_cannot_reach_http2_only_worker() {
         .forward_json_to(
             &url,
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &axum::http::HeaderMap::new(),
@@ -161,6 +163,7 @@ async fn h2c_client_streams_sse_from_http2_only_worker() {
         .forward_streaming_to(
             &url,
             WireProtocol::H2c,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &axum::http::HeaderMap::new(),

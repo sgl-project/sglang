@@ -71,7 +71,6 @@ if TYPE_CHECKING:
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cuda = is_cuda()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_musa = is_musa()
 
 
@@ -85,7 +84,18 @@ else:
     _legacy_silu_and_mul = None
 
 
+def _silu_and_mul_clamp(
+    input: torch.Tensor, out: torch.Tensor, gemm1_clamp_limit: float
+) -> torch.Tensor:
+    gate, up = input.chunk(2, dim=-1)
+    gate = torch.nn.functional.silu(gate).clamp(max=gemm1_clamp_limit)
+    up = up.clamp(min=-gemm1_clamp_limit, max=gemm1_clamp_limit)
+    torch.mul(gate, up, out=out)
+    return out
+
+
 _masked_standard_layout_memory_budget_bytes: Optional[int] = None
+_masked_standard_layout_budget_is_all_rank = False
 
 
 @lru_cache(maxsize=1)
@@ -122,30 +132,34 @@ def copy_list_to_gpu_no_ce(arr: List[int]):
 
 def set_masked_standard_layout_memory_budget(
     available_memory_bytes: int,
+    all_rank: bool = False,
 ) -> int:
-    """Cache the masked-layout share of free non-static device memory."""
+    """Cache the masked-layout share of free non-static device memory.
+    ``all_rank`` marks a budget every rank computed from the same value."""
     global _masked_standard_layout_memory_budget_bytes
+    global _masked_standard_layout_budget_is_all_rank
     fraction = envs.SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION.get()
     if not 0.0 < fraction <= 1.0:
         raise ValueError(
             "SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION must be in (0, 1]"
         )
     _masked_standard_layout_memory_budget_bytes = int(available_memory_bytes * fraction)
+    _masked_standard_layout_budget_is_all_rank = all_rank
     return _masked_standard_layout_memory_budget_bytes
 
 
 def _estimate_masked_standard_layout_peak_bytes(
     runner_config: MoeRunnerConfig,
     quant_info: DeepGemmMoeQuantInfo,
-    hidden_states: torch.Tensor,
+    num_rows: int,
+    hidden_size: int,
 ) -> int:
-    padded_m = (hidden_states.shape[0] // 256 + 1) * 256
+    padded_m = (num_rows // 256 + 1) * 256
     activation_dtype = (
         torch.bfloat16
         if quant_info.w13_weight.dtype == torch.bfloat16
         else torch.float8_e4m3fn
     )
-    hidden_size = hidden_states.shape[1]
     gateup_size = quant_info.w13_weight.shape[1]
     gateup_row_bytes = gateup_size * torch.bfloat16.itemsize
     down_output_row_bytes = quant_info.w2_weight.shape[1] * torch.bfloat16.itemsize
@@ -203,11 +217,15 @@ def _masked_activation_unsupported_reason(
     return None
 
 
-def _should_use_masked_standard_layout(
+def _masked_standard_layout_choice(
     runner_config: MoeRunnerConfig,
     quant_info: DeepGemmMoeQuantInfo,
-    hidden_states: torch.Tensor,
-) -> bool:
+    num_rows: int,
+    hidden_size: int,
+    require_all_rank_budget: bool,
+) -> Optional[bool]:
+    """Whether the standard layout of ``num_rows`` rows is masked; None while
+    the auto policy has no budget (or no all-rank one, if required)."""
     # Preserve the Oakhaven WideEP escape hatch while adopting upstream's
     # memory-budget-based auto policy. CUDA graph capture remains masked.
     if (
@@ -235,27 +253,59 @@ def _should_use_masked_standard_layout(
         )
     if mode != "auto":
         return mode == "masked"
-
-    global _masked_standard_layout_memory_budget_bytes
-    if _masked_standard_layout_memory_budget_bytes is None:
-        # Serving sets an all-rank budget before capture. Direct eager callers
-        # fall back to this rank's free memory without querying inside capture.
-        # Import lazily to avoid a module-initialization cycle through
-        # runner_utils -> DeepEP -> MoE -> this module.
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_is_capture_mode,
-        )
-
-        if get_is_capture_mode():
-            return False
-        free_memory, _ = torch.cuda.mem_get_info(hidden_states.device)
-        set_masked_standard_layout_memory_budget(free_memory)
-
+    if _masked_standard_layout_memory_budget_bytes is None or (
+        require_all_rank_budget and not _masked_standard_layout_budget_is_all_rank
+    ):
+        return None
     return (
         _estimate_masked_standard_layout_peak_bytes(
-            runner_config, quant_info, hidden_states
+            runner_config, quant_info, num_rows, hidden_size
         )
         <= _masked_standard_layout_memory_budget_bytes
+    )
+
+
+def rank_uniform_masked_layout_choice(
+    runner_config: MoeRunnerConfig,
+    quant_info: DeepGemmMoeQuantInfo,
+    num_rows: int,
+    hidden_size: int,
+) -> Optional[bool]:
+    """Whether the standard layout of ``num_rows`` rows is masked, as every rank
+    decides it; None until the all-rank memory budget is set."""
+    return _masked_standard_layout_choice(
+        runner_config, quant_info, num_rows, hidden_size, require_all_rank_budget=True
+    )
+
+
+def _should_use_masked_standard_layout(
+    runner_config: MoeRunnerConfig,
+    quant_info: DeepGemmMoeQuantInfo,
+    hidden_states: torch.Tensor,
+) -> bool:
+    num_rows, hidden_size = hidden_states.shape[0], hidden_states.shape[1]
+    masked = _masked_standard_layout_choice(
+        runner_config, quant_info, num_rows, hidden_size, require_all_rank_budget=False
+    )
+    if masked is not None:
+        return masked
+    # Serving sets an all-rank budget before capture. Direct eager callers
+    # fall back to this rank's free memory without querying inside capture.
+    # Import lazily to avoid a module-initialization cycle through
+    # runner_utils -> DeepEP -> MoE -> this module.
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
+
+    if get_is_capture_mode():
+        return False
+    free_memory, _ = torch.cuda.mem_get_info(hidden_states.device)
+    budget = set_masked_standard_layout_memory_budget(free_memory)
+    return (
+        _estimate_masked_standard_layout_peak_bytes(
+            runner_config, quant_info, num_rows, hidden_size
+        )
+        <= budget
     )
 
 
@@ -372,8 +422,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             raise ValueError(
                 "silu_mul_keep_fp32 requires gated SiLU without gemm1_alpha"
             )
-        # SiTU (Kimi K3) is applied outside the GEMMs in python, so it only
-        # needs the masked-gemm activation site to branch (see _run_masked_gemm).
+        # SiTU is applied outside the GEMMs in each activation path.
         assert self.config.activation in ("silu", "situ")
         assert self.config.is_gated
         self.swiglu_limit = self.config.swiglu_limit
@@ -382,6 +431,15 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         self.use_swizzle = (
             get_moe_a2a_backend().is_megamoe() and deep_gemm_sm120.use_swizzle()
         )
+        if (
+            config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is not None
+            and self.swiglu_limit is None
+        ):
+            if config.silu_mul_keep_fp32:
+                raise ValueError("limit-only clamp does not support silu_mul_keep_fp32")
+            if self.use_swizzle:
+                raise ValueError("swizzle is not supported with gemm1_clamp_limit")
 
     def run(
         self,
@@ -548,6 +606,32 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     scale_ue8m0=False,
                 )
                 del down_input
+        elif (
+            self.config.gemm1_alpha is None
+            and self.config.gemm1_clamp_limit is not None
+            and self.swiglu_limit is None
+        ):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_group_quant_fp8,
+            )
+
+            down_input = torch.empty(
+                (all_tokens, N // 2),
+                device=gateup_output.device,
+                dtype=torch.bfloat16,
+            )
+            _silu_and_mul_clamp(
+                gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
+            )
+            down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
+                down_input,
+                scale_block_size,
+                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+            )
+            del gateup_output
+            del down_input
         elif self.use_swizzle or self.config.silu_mul_keep_fp32:
             swiglu_limit_arg: Optional[float] = self.swiglu_limit
             use_contig_swizzle = self.use_swizzle and not running_state.get(
@@ -704,7 +788,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
 
         # Act: (M, N) -> (M, N/2)
-        if not _is_musa:
+        if (
+            not _is_musa
+            or self.config.activation == "situ"
+            or self.config.gemm1_clamp_limit is not None
+        ):
             down_input = torch.empty(
                 (
                     all_tokens,
@@ -713,7 +801,26 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=gateup_output.device,
                 dtype=torch.bfloat16,
             )
-            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            if self.config.activation == "situ":
+                from sglang.kernels.ops.activation import situ_and_mul
+
+                situ_and_mul(
+                    gateup_output,
+                    down_input,
+                    beta=self.config.gemm1_alpha,
+                    linear_beta=self.config.gemm1_clamp_limit,
+                )
+            elif (
+                self.config.activation == "silu"
+                and self.config.gemm1_alpha is None
+                and self.config.gemm1_clamp_limit is not None
+                and self.swiglu_limit is None
+            ):
+                _silu_and_mul_clamp(
+                    gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
+                )
+            else:
+                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
         else:
             down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
         del gateup_output
@@ -991,7 +1098,33 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
 
         # Act
-        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
+        if self.config.activation == "situ":
+            from sglang.kernels.ops.activation import situ_and_mul_masked
+
+            situ_and_mul_masked(
+                gateup_output,
+                down_input,
+                masked_m,
+                beta=self.config.gemm1_alpha,
+                linear_beta=self.config.gemm1_clamp_limit,
+                topk=self.config.top_k,
+                expected_m=expected_m,
+            )
+        else:
+            limit_only = (
+                self.config.activation == "silu"
+                and self.config.gemm1_alpha is None
+                and self.config.gemm1_clamp_limit is not None
+                and self.swiglu_limit is None
+            )
+            silu_and_mul_masked_fwd(
+                gateup_output,
+                down_input,
+                masked_m,
+                gemm1_clamp_limit=(
+                    self.config.gemm1_clamp_limit if limit_only else None
+                ),
+            )
         del gateup_output
 
         # GroupGemm-1
@@ -1038,6 +1171,7 @@ def pre_permute_standard_to_deep_gemm(
         dispatch_output.topk_output,
     )
     topk_weights, topk_ids, _ = topk_output
+    pre_quant = dispatch_output.hidden_states_pre_quant
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
     # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D).
@@ -1053,7 +1187,8 @@ def pre_permute_standard_to_deep_gemm(
     hidden_states_ref = hidden_states
 
     if (
-        deep_gemm_sm120.allows_masked_standard_layout()
+        pre_quant is None
+        and deep_gemm_sm120.allows_masked_standard_layout()
         and _should_use_masked_standard_layout(runner_config, quant_info, hidden_states)
     ):
         output_dtype = (
@@ -1150,15 +1285,18 @@ def pre_permute_standard_to_deep_gemm(
         )
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
-        packed_input_source, packed_input_source_scale = (
-            sglang_per_token_group_quant_fp8(
-                hidden_states,
-                block_k,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+        if pre_quant is not None:
+            packed_input_source, packed_input_source_scale = pre_quant
+        else:
+            packed_input_source, packed_input_source_scale = (
+                sglang_per_token_group_quant_fp8(
+                    hidden_states,
+                    block_k,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
             )
-        )
         # ep_scatter writes every live row and the grouped GEMM's results for
         # the alignment padding are dropped by post_reorder, so the zeroing is
         # dead work -- 174 MB per layer at bs=64. The sibling dispatch path in
@@ -1207,9 +1345,10 @@ def pre_permute_standard_to_deep_gemm(
         expert_alignment=block_e,
         expert_start=expert_start,
     )
-    if packed_input_source is not hidden_states:
+    # A prequantized input is borrowed: a separate shared expert may still read it.
+    if pre_quant is None and packed_input_source is not hidden_states:
         dispose_tensor(packed_input_source)
-    if packed_input_source_scale is not None:
+    if pre_quant is None and packed_input_source_scale is not None:
         dispose_tensor(packed_input_source_scale)
 
     # Preserve the input when a shared expert or its gate may still use it.
@@ -1599,15 +1738,19 @@ def _varlen_deep_gemm_silu_mul_quant(
     if silu_mul_keep_fp32 and gemm1_alpha is not None:
         raise ValueError("silu_mul_keep_fp32 does not support gemm1_alpha")
 
-    # oai-swiglu (gemm1_alpha) stays on the Triton kernel until
-    # per_token_group_quant grows an activation-kind axis. The output_scale dtype picks the schedule: packed
-    # int32 UE8M0 (no follow-up transform; needs G % 4 == 0 and the
-    # num_real_tokens grid bound) when eligible, row-major fp32 otherwise.
-    if gemm1_alpha is not None:
+    # GPT-OSS alpha and post-SiLU clamps share the Triton quantizer. Keep
+    # swiglu_limit on its existing pre-activation clamp path when both limits
+    # are set (some callers add gemm1_clamp_limit after runner construction).
+    post_silu_clamp = (
+        gemm1_alpha is None and gemm1_clamp_limit is not None and swiglu_limit is None
+    )
+    if gemm1_alpha is not None or post_silu_clamp:
         assert swiglu_limit is None, (
             "swiglu_limit and gemm1_alpha are mutually exclusive"
         )
-        assert not swizzle, "swizzle is not supported with gemm1_alpha"
+        assert not swizzle, "swizzle is not supported with alpha or post-SiLU clamp"
+        if post_silu_clamp and silu_mul_keep_fp32:
+            raise ValueError("limit-only clamp does not support silu_mul_keep_fp32")
         from sglang.kernels.ops.moe.ep_moe_kernels import (
             silu_and_mul_masked_post_quant_fwd,
         )
@@ -1634,9 +1777,10 @@ def _varlen_deep_gemm_silu_mul_quant(
             masked_m,
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             gemm1_alpha=gemm1_alpha,
-            gemm1_clamp_limit=gemm1_clamp_limit or 0.0,
+            gemm1_clamp_limit=gemm1_clamp_limit,
             num_real_tokens=num_real_tokens,
             topk=topk,
+            post_silu_clamp=post_silu_clamp,
         )
         if use_packed:
             down_input_scale = down_input_scale.transpose(-1, -2)

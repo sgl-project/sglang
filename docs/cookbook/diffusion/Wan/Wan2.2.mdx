@@ -290,6 +290,22 @@ curl -X POST http://localhost:3000/v1/set_lora -H "Content-Type: application/jso
 
 For `lightx2v/Wan2.2-Distill-Loras` with Wan2.2-I2V-A14B, use `wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors` and `wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors` the same way.
 
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.2-TI2V-5B-Diffusers \
+  --transformer-weights-path QuantStack/Wan2.2-TI2V-5B-GGUF/Wan2.2-TI2V-5B-Q4_K_M.gguf \
+  --height 480 --width 832 \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 480x832, 33 frames: `Q4_K_M` (3.2 GiB) peaks at 14.0 GB, 20.1 dB PSNR against BF16 with the same seed. The two-expert A14B models take one file per expert: `--component-weights-paths.transformer <HighNoise.gguf>` and `--component-weights-paths.transformer_2 <LowNoise.gguf>`.
+
 ## 5. Benchmark
 
 Test Environment:

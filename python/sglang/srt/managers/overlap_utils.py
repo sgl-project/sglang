@@ -244,7 +244,7 @@ class ConfidenceRelay(msgspec.Struct):
         self.confidence_buf = torch.empty(
             (self.req_pool_size, gamma), dtype=torch.float32, device=self.device
         )
-        if _is_cuda:
+        if _is_cuda or _is_npu:
             depth = CONFIDENCE_RELAY_RING_DEPTH
             self.conf_ring = torch.empty(
                 (depth, self.req_pool_size, gamma),
@@ -352,11 +352,9 @@ class FutureMap:
             self.new_seq_lens_buf = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, device=self.device
             )
-        # Pinned host copy of new_seq_lens_buf + private stream for fwd-prepare
-        # D2H pulls (gated only on publish, off the schedule stream). CUDA-only:
-        # recovers occupancy lost to the WAR barrier (also CUDA-only); other
-        # platforms have no barrier and use the plain .cpu() bootstrap path.
-        if _is_cuda:
+        # CUDA and NPU update the pinned seq-lens mirror after publish
+        # on a private D2H stream, independently of the schedule stream.
+        if _is_cuda or _is_npu:
             self.new_seq_lens_cpu_pinned = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, pin_memory=True
             )
@@ -535,9 +533,18 @@ class FutureMap:
     def make_staged_spec_input(self, future_indices: torch.Tensor):
         """Build the relay handle for a request leaving HiSparse staging."""
         self.flush_deferred_relay()
+        if self.spec_algo.is_dspark():
+            from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+            # The prefill already injected the draft KV and published the
+            # lengths; the relay restores the bonus token.
+            spec_input = DFlashDraftInputV2.create_idle_input(self.device)
+            spec_input.future_indices = future_indices
+            return spec_input
         if not (self.spec_algo.is_eagle() or self.spec_algo.is_standalone()):
             raise RuntimeError(
-                "HiSparse staging only supports EAGLE-family speculative inputs."
+                "HiSparse staging only supports EAGLE-family and DSPARK speculative "
+                "inputs."
             )
 
         from sglang.srt.model_executor.forward_mode import CaptureHiddenMode

@@ -24,7 +24,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _storage(*, max_num_reqs=4, pre_alloc_size=0):
@@ -89,6 +89,10 @@ def _finished_turn(storage, session_id):
         finished_len=0,
         swa_branching_seqlen=None,
         lock=None,
+        extra_key=None,
+        cache_salt=None,
+        _user_cache_salt=None,
+        media_prefix_identity=None,
     )
     turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
     assert storage.acquire([turn]) is not None
