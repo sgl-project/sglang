@@ -49,7 +49,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import attention_backends, get_parallel
 from sglang.srt.utils import is_npu, is_xpu
 
 _is_npu = is_npu()
@@ -203,7 +203,10 @@ class BaiChuanAttention(nn.Module):
             )
 
         self.attn_kwargs = {}
-        if self.position_embedding == "ALIBI" and (_is_npu or _is_xpu):
+        if self.position_embedding == "ALIBI" and (
+            _is_npu or (_is_xpu and set(attention_backends()) == {"intel_xpu"})
+        ):
+            # On XPU only intel_xpu reads slopes; triton, the default, takes no extra kwargs.
             self.attn_kwargs["slopes"] = self.alibi_slopes
 
     def forward(

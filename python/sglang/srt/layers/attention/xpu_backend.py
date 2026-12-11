@@ -61,6 +61,7 @@ _DCP_SINKS_MSG = "DCP with attention sinks is not supported on intel_xpu."
 _DCP_SWA_MSG = (
     "DCP with sliding-window layers is not supported on intel_xpu. Drop --dcp-size."
 )
+_DCP_ALIBI_MSG = "DCP with ALiBi slopes is not supported on intel_xpu. Drop --dcp-size."
 
 
 def _dcp_shard_page_table(
@@ -893,6 +894,7 @@ class XPUAttentionBackend(AttentionBackend):
 
         if self.dcp_size > 1:
             assert not is_hybrid_swa, _DCP_SWA_MSG
+            assert slopes is None, _DCP_ALIBI_MSG
             return self._forward_extend_dcp(
                 q, k, v, layer, forward_batch, causal, sinks
             )
@@ -1571,6 +1573,7 @@ class XPUAttentionBackend(AttentionBackend):
 
         if self.dcp_size > 1:
             assert window_size == (-1, -1), _DCP_SWA_MSG
+            assert slopes is None, _DCP_ALIBI_MSG
             return self._forward_decode_dcp(q, layer, sinks)
 
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
