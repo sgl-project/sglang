@@ -370,10 +370,6 @@ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bo
     return all(_dequant_supported(linear) for linear in wkv_linears)
 
 
-def _is_mn_major(scale: torch.Tensor) -> bool:
-    return scale.dim() >= 2 and scale.stride(-2) == 1 and scale.stride(-1) != 1
-
-
 def _build_stacked_wkv_weight(
     *, wkv_linears: list[torch.nn.Module]
 ) -> _StackedWkvWeight:
@@ -417,11 +413,8 @@ def _build_stacked_wkv_weight(
             )
             scale = transform_scale_ue8m0(sf_fp32, mn=weight.shape[0])
             return _StackedWkvWeight(weight=weight, fp8_scale=scale)
-        source_scale = wkv_linears[0].weight_scale_inv
         scale = torch.cat([linear.weight_scale_inv for linear in wkv_linears], dim=0)
-        # torch.cat returns K-major; keep the layout the per-linear GEMM is served with,
-        # since the SM120 CUTLASS blockwise kernel takes K-major scales only.
-        if _is_mn_major(source_scale):
+        if scale.dim() >= 2 and scale.stride(-2) != 1:
             scale = scale.transpose(-2, -1).contiguous().transpose(-2, -1)
         return _StackedWkvWeight(weight=weight, fp8_scale=scale)
     weight = torch.cat(

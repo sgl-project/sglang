@@ -1793,7 +1793,11 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
         assert input.dtype == torch.float8_e4m3fn
         input_2d = input.view(-1, input.shape[-1])
         output = fp8_blockwise_scaled_mm(
-            input_2d, weight.T, input_scale, weight_scale.T, out_dtype=torch.bfloat16
+            input_2d,
+            weight.T,
+            input_scale,
+            weight_scale.contiguous().T,
+            out_dtype=torch.bfloat16,
         )
         if bias is not None:
             output += bias
@@ -1810,13 +1814,17 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
 
     # Quantize into row-padded buffers so the sgl-kernel wrapper's per-call
     # pad_tensor() on mat_a / scales_a short-circuits (saves 2x fill + 2x cat
-    # kernels per GEMM). weight_scale.T is left as a K-major view because the
-    # kernel requires scales_b.stride(0) == 1 and materializes it internally.
+    # kernels per GEMM). The kernel takes scales_b K-major (stride(0) == 1), the
+    # transpose of a row-major weight_scale; stacked DSpark wkv scales are MN-major.
     q_input, x_scale = sglang_per_token_group_quant_fp8_row_padded(
         input_2d, block_size[1]
     )
     output = fp8_blockwise_scaled_mm(
-        q_input, weight.T, x_scale, weight_scale.T, out_dtype=input_2d.dtype
+        q_input,
+        weight.T,
+        x_scale,
+        weight_scale.contiguous().T,
+        out_dtype=input_2d.dtype,
     )
     if output.shape[0] != input_2d.shape[0]:
         # GEMM ran on the row-padded buffer; drop the padding rows.
