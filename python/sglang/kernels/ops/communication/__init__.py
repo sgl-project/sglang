@@ -71,6 +71,7 @@ register_op(
     frozenset({spec.CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}),
 )
 
+register_op("communication.peer_embedding", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("communication.engram_gather_peer", KernelBackend.TRITON)
 
 

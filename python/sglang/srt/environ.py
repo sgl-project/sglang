@@ -1226,6 +1226,10 @@ class Envs:
     # (srt/layers/communication/muse_spark_decode_gathers.py) instead of aiter's custom all-gather (+ the permute copy).
     # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton).
     SGLANG_USE_TLX_DECODE_GATHERS = EnvBool(False)
+    # ROCm Muse Spark: every TP rank keeps its embedding shard in symmetric memory and reads each token's row from its
+    # owner (srt/layers/communication/muse_spark_peer_embedding.py, a Triton peer-load kernel), replacing the
+    # reduce-scatter (sequence-parallel prefill) or all-reduce (decode / verify) of zero-padded local lookups.
+    SGLANG_ROCM_MUSE_PEER_EMBEDDING = EnvBool(False)
     SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
     SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
     # Set by someone bisecting a numerical or performance regression to an

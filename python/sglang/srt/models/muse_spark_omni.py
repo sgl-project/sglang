@@ -303,12 +303,13 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             input_embeds is None
             and is_hip()
             and not is_in_prefill_graph_scope()
-            and self.model.language_model.shards_prefill_embedding(
+            and self.model.language_model.embeds_without_all_reduce(
                 forward_batch, input_ids.shape[0]
             )
         ):
-            # The ROCm decoder reduce-scatters the lookup to its token shard and norms the shard only, instead of the
-            # full-width all-reduce below; each row comes from one vocab shard, so the sums are the same.
+            # The ROCm decoder reads each row from its owner's peer-mapped shard or reduce-scatters the lookup to its
+            # token shard, instead of the full-width all-reduce below; each row comes from one vocab shard, so the
+            # values are the same.
             return super().forward(input_ids, positions, forward_batch)
         if input_embeds is None:
             # Breakable prefill graphs capture the multimodal model's inner

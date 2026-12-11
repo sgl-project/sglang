@@ -73,6 +73,7 @@ from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
+from sglang.srt.layers.communication import muse_spark_peer_embedding
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -2122,12 +2123,20 @@ class MuseSpark1xModel(nn.Module):
                 for layer, pre_norm in zip(self.layers, pre_norms)
             ]
 
-    def shards_prefill_embedding(
+        # Set by post_load_weights (SGLANG_ROCM_MUSE_PEER_EMBEDDING).
+        self.peer_embed = None
+
+    def embeds_without_all_reduce(
         self, forward_batch: ForwardBatch, num_tokens: int
     ) -> bool:
-        """Whether ``forward(input_embeds=None)`` reduce-scatters the vocab-parallel lookup straight to this rank's
-        prefill token shard, so a wrapper should pass ``input_ids`` rather than all-reduced embeddings."""
-        if self._ffn_boundaries is None or self.embed_tokens.tp_size == 1:
+        """Whether ``forward(input_embeds=None)`` embeds ``input_ids`` without the full-width vocab all-reduce (peer
+        table reads, or a reduce-scatter straight to this rank's prefill token shard), so a wrapper should pass
+        ``input_ids`` rather than all-reduced embeddings."""
+        if self.embed_tokens.tp_size == 1:
+            return False
+        if self.peer_embed is not None:
+            return True
+        if self._ffn_boundaries is None:
             return False
         sp = sp_shape(forward_batch, num_tokens, self.config.hidden_size * 2)
         return sp is not None and not sp.verify
@@ -2146,6 +2155,14 @@ class MuseSpark1xModel(nn.Module):
             sp = sp_shape(forward_batch, num_tokens, self.config.hidden_size * 2)
         if input_embeds is not None:
             hidden_states = input_embeds
+        elif self.peer_embed is not None:
+            # Each row read from the rank that owns its vocab shard: this rank's token shard under SP, else every row.
+            ids = input_ids
+            if sp is not None:
+                group = get_parallel().tp_group
+                ids = F.pad(ids, (0, sp.padded - sp.num_tokens), value=-1)
+                ids = ids.tensor_split(group.world_size)[group.rank_in_group]
+            hidden_states = self.peer_embed.lookup(ids)
         elif sp is not None and self.embed_tokens.tp_size > 1:
             # Each token's row comes from one vocab shard: reduce-scatter the local lookups straight to this rank's
             # token shard (the same sums as the all-reduce), so the norm and cast below run on the shard only.
@@ -2794,6 +2811,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         decode_gathers.make_workspace(
             _DECODE_GATHER_MAX_ROWS * int(self.lm_head.weight.shape[0]) * 4
         )
+        decoder = self.model.language_model
+        decoder.peer_embed = muse_spark_peer_embedding.make(decoder.embed_tokens)
         moe_layers = [
             layer.mlp
             for layer in self.model.layers
