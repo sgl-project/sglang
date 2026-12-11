@@ -1485,6 +1485,8 @@ class Envs:
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
     # f_a_proj, g_a_proj (together; b_proj rides along).
     SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
+    # Experimental: glob patterns for BF16 linears to quantize in AutoRound GPTQ models.
+    SGLANG_OPT_AUTOROUND_ONLINE_FP8_LAYERS = EnvTuple(())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
