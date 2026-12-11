@@ -9,8 +9,8 @@ Run it inside the container:
 ```bash
 python3 /workspace/sglang/python/sglang/auto_tune/aiter_comms.py \
   --sglang-dir /sgl-workspace/sglang/python \
-  --qr-quant FP \
-  --output /workspace/sglang/python/sglang/auto_tune/aiter_comms.csv
+  --qr-quant INT4 \
+  --output /workspace/tuner_results/
 ```
 
 Options:
@@ -23,9 +23,11 @@ Options:
 | `--qr-quant` | Regime to ask for, any name: `FP` (default), `FP8`, `INT8`, `INT6`, `INT4`, `INT3`, ... See "Who competes at `--qr-quant`" below. The `regime` column says what each class runs. |
 | `--skip` | Class names to mark as skipped, as a full name or the class name alone. |
 | `--no-default-skips` | Classify the classes in the default skip list as competing. That list is empty, so this changes nothing. |
-| `--output` | CSV file to write. Default `aiter_comms.csv` in the current directory. |
+| `--output` | CSV file to write, or a directory to write `aiter_comms.csv` into; a missing directory is created. Default `aiter_comms.csv` in the current directory. |
 
-The script prints the scan (the communicators of each tree, the QuickReduce regimes and the FlyDSL quantizations), then a table with one row per class, then the number of rows written.
+The script prints the scan (the communicators of each tree with the commit that tree is checked out at, the QuickReduce regimes and the FlyDSL quantizations), then a table with one row per class, then the number of rows written.
+
+**The scanned tree has to be the imported one.** The worker builds a class the way the scanned source declares it, so a class imported from a tree nobody scanned would be timed as something it is not. `unscanned_source` answers whether `aiter` and `sglang` are imported from inside the scanned trees, or at least from a checkout of the same commit. The scan warns when they are not; the worker exits with `the results cannot be guaranteed correct` before it times anything.
 
 The CSV has one row per class, with these columns:
 
@@ -82,11 +84,29 @@ FlyDSL's INT8 is not in this AITER pin, so `INT8` never runs on FlyDSL. `--skip`
 
 ### Skipped by default
 
-No class is left out of a sweep for its name. The tuner runs on more than one architecture, so a class written for another device still competes, and one that fails to open on this machine is reported as a skip for that run. `--skip` is how a run leaves a class out by name. `--no-default-skips` changes nothing while the list is empty.
+No class is left out of a sweep for its name. The tuner runs on more than one architecture, so a class written for another device still competes, and one that fails to open on this machine is reported as a skip for that run. `--skip` is how a run leaves a class out by name.
+
+A class that forwards its all-reduce to parts it holds, like SGLang's `CustomAllReduceV2` (`_inbox`, `_hier_ring`, `_hier`, `_ring`), is a backend: it is the class SGLang runs, and the choice between its parts is part of what is timed. A manager that defines no collective method at all is `not opened`, see the status table. `--no-default-skips` changes nothing while the list is empty.
 
 `QuickAllReduceInt4` competes, which keeps AITER trees that ship no `FlyQuickAllReduce` usable.
 
 Sizes are decided per size. A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
+
+The sizes the shipped eager and graph configs were tuned at (`ar-tune/allreduce_configs_eager.json` and `allreduce_configs_graph.json`, both 27 sizes, each a bf16 tensor):
+
+| bytes | | bytes | | bytes | |
+| --- | --- | --- | --- | --- | --- |
+| 16384 | 16 KiB | 1572864 | 1.5 MiB | 25165824 | 24 MiB |
+| 40960 | 40 KiB | 2097152 | 2 MiB | 33554432 | 32 MiB |
+| 65536 | 64 KiB | 3145728 | 3 MiB | 50331648 | 48 MiB |
+| 98304 | 96 KiB | 4194304 | 4 MiB | 67108864 | 64 MiB |
+| 131072 | 128 KiB | 6291456 | 6 MiB | 100663296 | 96 MiB |
+| 196608 | 192 KiB | 8388608 | 8 MiB | 134217728 | 128 MiB |
+| 262144 | 256 KiB | 12582912 | 12 MiB | 201326592 | 192 MiB |
+| 393216 | 384 KiB | 16777216 | 16 MiB | 268435456 | 256 MiB |
+| 524288 | 512 KiB | | | | |
+| 786432 | 768 KiB | | | | |
+| 1048576 | 1 MiB | | | | |
 
 ## What each file does
 
@@ -94,211 +114,225 @@ The tuner times every all-reduce backend (a communicator class from AITER or SGL
 
 | File | What it does |
 | --- | --- |
-| `aiter_comms.py` | Step 1. Scans the AITER and SGLang source trees (no imports, no GPU) for communicator classes, and decides which ones can compete at the requested `--qr-quant` and with which regime. Runs standalone and writes `aiter_comms.csv`. The other files use it as a library to get the list of backends. |
+| `aiter_comms.py` | Step 1. Scans the AITER and SGLang source trees (no imports, no GPU) for communicator classes, and decides which ones can compete at the requested `--qr-quant` and with which regime. Reports the commit of each tree and whether the image imports that source (`unscanned_source`). Runs standalone and writes `aiter_comms.csv`. The other files use it as a library to get the list of backends. |
 | `aiter_comms.csv` | Output of `aiter_comms.py`, not source. One row per class. Overwritten at every run. |
-| `run_allreduce.py` | The launcher, `python -m sglang.auto_tune.run_allreduce --devices 0,1,2,3,4,5,6,7 --sizes ... --n-iter 2 --n-runs 3`. A plain Python process that starts no server and loads no model. It takes the scanned backends and starts one `torchrun` of `timed_benchmark.py` for every backend, mode and run. In every pass of a run the backends come in a new random order. The `torchrun` repeats its timing round `--n-iter` times back to back. A `torchrun` that hangs or crashes is killed after `--run-timeout` and costs only itself. Failed ones are listed at the end and the exit code is 1. |
-| `timed_benchmark.py` | The worker, started by the launcher under `torchrun`. Times one backend in one mode (`eager` or `graph`) at each message size, on the host and on the device, and keeps every iteration, `--n-iter` times back to back. Rank 0 gathers the frames of all ranks, adds each round to one pandas frame in memory, and writes the CSV once after the last round. It also records how far each backend's output is from a float32 `dist.all_reduce`, and in graph mode how far a replay is from the same calls launched eagerly, so a lossy codec and a graph that reads stale peer memory can both be told apart. |
-| `allreduce_tuner.py` | The plumbing behind the launcher and the worker: the scan options on the command line, opening a scanned class as a backend (setting the QuickReduce environment variable, building the communicator), the timing helpers for both passes (graph capture, the spin kernel and the CUDA events), and the check that every rank agrees. It is a library, not a command. |
-| `raw_results.py` | The layout of the raw results on disk, `<raw dir>/<backend>_<mode>/<backend>_<timestamp>.csv`, and the code that writes and reads those files. Columns: `timestamp`, `it`, `rank`, `size`, `t0`, `t1`, `calls`, `dev_us`, `rel_l2`, `max_abs`, `graph_rel_l2`, `graph_max_abs`. |
-| `run_meta.py` | Records the setup a measurement is valid for (tp size, gfx arch, partition mode, aiter pin, QuickReduce options, FlyDSL schedule) in a `.meta.json` beside every raw CSV, and checks that runs are consistent. A champion is only right for the setup it was measured in. |
-| `summarize_allreduce.py` | `python -m sglang.auto_tune.summarize_allreduce <raw dir> --output-dir out`. Pools the runs (one CSV each) and the iterations in them (told apart by `timestamp`) of each backend and writes `summary_<mode>.csv` (median and p90 per backend and size, `n_runs` CSVs and `n_iter` iterations per CSV pooled) and `champions_<mode>.csv` (the fastest backend per size, with the runner-up and the gain). It times on the device where every row of a mode has a device time, otherwise on the host for that whole mode, and says which in the `basis` column. Lossy backends do not compete unless `--allow-lossy`. A champion must beat the one for the size below by `--min-gain` percent, so neighbouring sizes do not flip on noise. It refuses to pool runs from different setups. |
-| `__init__.py` | Only a comment. Import the submodules directly, for example `python -m sglang.auto_tune.run_allreduce`. |
-| `TODO.md` | What the review of the tuner raised that this branch does not fix, with what the code does today and what is left to decide. Not code. |
+| `all_reduce_tuner.py` | The top-level command, `python -m sglang.auto_tune.all_reduce_tuner --devices 0,1,2,3,4,5,6,7 --sizes ... --n-rounds 3 --output-dir out`. A plain Python process that starts no server and loads no model. It runs `round.py` `--n-rounds` times, each with its own seed (`--seeds`), then, with `--output-dir`, `summary_round.py`. Failed runs are listed at the end and the exit code is 1. |
+| `round.py` | One round, `python -m sglang.auto_tune.round --devices ... --sizes ... --seed 1`: scans for the backends, then for every mode starts one distributed run of `all_reduce_worker.py` per backend, in a random order from `--seed`. A run that hangs or crashes is killed after `--run-timeout` and costs only itself. It also holds what the round, the workers and the summary share: the layout of the raw results on disk (`<raw dir>/<backend>_<mode>/<backend>_<timestamp>.csv`, columns `round`, `iter`, `device`, `size`, `backend`, `mode`, `quant`, `t0`, `t1`, `precision_error`, written with the `csv` module, so the worker needs no pandas), the `.meta.json` beside every CSV (`collect_meta`: tp size, gfx arch, partition mode, aiter pin, QuickReduce options, FlyDSL schedule and the timing parameters including `ingraph_calls`, so a champion is only pooled with measurements of the same setup) and `notes.jsonl` (`add_note`: why a backend has no CSV). It also holds the options the worker, the round and the tuner share, and checks them (`parse_checked`). It does not import torch at module level. |
+| `all_reduce_worker.py` | The worker, one distributed run with one rank per GPU. `main` opens one backend once (`open_backend`), fixes what every size is timed under in a `TimingPlan`, calls `run_backend` for every message size, gathers the rows of all ranks on rank 0 and writes one CSV. `run_backend` is one size on one rank: it checks the precision, warms the backend up and times `--n-iter` calls (eager) or graph replays (graph) in bursts behind a spin kernel (`time_bursts`: the spin kernel, the barriers and the CUDA events). `precision_error` says how far the backend's output is from a float32 `dist.all_reduce` and, in graph mode, how far a replay is from the same calls launched eagerly (the larger of the two), so a lossy codec and a graph that reads stale peer memory can both be told apart. The file also holds graph capture, the check that every rank agrees (`agree`), and the `.pr` bug report (`report_nonfinite`) for a non-finite output, one file per output with the input's seed to regenerate it. |
+| `summary_round.py` | `python -m sglang.auto_tune.summary_round <raw dir> --output-dir out`. The only part that needs pandas. Takes the last arrival of every call, `max(t1) - max(t0)` over the ranks per all-reduce, pools the calls and rounds of each backend and writes `summary_<mode>.csv` (median and p90 per backend and size) and `champions_<mode>.csv` (the best, the second and the third backend per size, with the gain). Lossy backends do not compete unless `--allow-lossy`. It refuses to pool rounds whose meta files differ, and CSVs of an older version. |
+| `__init__.py` | Only a comment. Import the submodules directly, for example `python -m sglang.auto_tune.all_reduce_tuner`. |
+How the files fit together:
 
-### The launcher: `run_allreduce.py`
+```text
+aiter_comms.py  ->  round.py (scan, then one run     ->  all_reduce_worker.py  ->  one raw CSV per run + .meta.json  ->  summary_round.py  ->  champions_<mode>.csv
+ (scan)              per mode and backend)                (time one backend)                                              (last arrival, pool, pick
+                                                                                                                           the best three per size)
+all_reduce_tuner.py = round.py n times with n seeds, then summary_round.py
+```
 
-Run it inside the container, on the GPUs of a node where no server is running:
+### The tuner: `all_reduce_tuner.py` and one round: `round.py`
+
+Run it inside the container, on the GPUs of a node where no server is running. Three rounds of the 27 sizes above in eager mode, then the summary:
 
 ```bash
 cd /workspace/sglang/python
-python3 -m sglang.auto_tune.run_allreduce \
-  --devices 0,1,2,3 \
+python3 -m sglang.auto_tune.all_reduce_tuner \
+  --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
-  --sizes 16384 65536 262144 1048576 4194304 \
+  --sizes 16384 40960 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
   --modes eager \
-  --n-iter 100 \
-  --n-runs 3 \
-  --raw-results-dir /workspace/raw_results_tp4_eager
+  --n-rounds 3 \
+  --raw-results-dir /workspace/raw_results_tp8_eager \
+  --output-dir /workspace/tune_out_tp8_eager
 ```
 
-Then summarize:
+Both modes on GPUs 4 to 7, with more calls per size and longer bursts, summarized later by hand:
 
 ```bash
-python3 -m sglang.auto_tune.summarize_allreduce /workspace/raw_results --output-dir /workspace/tune_out
+python3 -m sglang.auto_tune.all_reduce_tuner \
+  --devices 4,5,6,7 \
+  --sizes 16384 65536 262144 1048576 4194304 16777216 \
+  --n-rounds 5 --seeds 1 2 3 4 5 --n-iter 80 --burst 4 --spin-time 1000 \
+  --raw-results-dir /workspace/raw_results_tp4
+
+python3 -m sglang.auto_tune.summary_round /workspace/raw_results_tp4 --output-dir /workspace/tune_out_tp4
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--devices`, `--gpus` | The GPUs to time on, as a comma list, for example `0,1,2,3,4,5,6,7`. The launcher sets `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` to it for every job, so the group size is the length of the list and rank `i` runs on the `i`-th listed GPU. Default: `HIP_VISIBLE_DEVICES`, else `CUDA_VISIBLE_DEVICES`, else every GPU of the node. To time on GPUs 4 to 7 pass `--devices 4,5,6,7`. |
+| `--devices`, `--gpus` | The GPUs to time on, as a comma list, for example `0,1,2,3,4,5,6,7`. The launcher sets `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` to it for every run, so the group size is the length of the list and rank `i` runs on the `i`-th listed GPU. Default: `HIP_VISIBLE_DEVICES`, else `CUDA_VISIBLE_DEVICES`, else every GPU of the node. |
 | `--tp`, `--tp-size` | Optional. Use only the first `--tp` GPUs of the device list, for example `--tp 4` with the default list times on GPUs 0 to 3. Without it the whole list is used. |
 | `--sizes` | Message sizes in bytes, each timed as a bf16 tensor, so each must be even. Required. |
 | `--modes` | `eager`, `graph`, or both (default both). |
-| `--n-iter` | How many times a backend's whole timing round (every size) is repeated back to back inside its `torchrun`, before the next backend. The rounds are kept in memory and written as one CSV. Default 1. |
-| `--n-runs` (alias `--runs`) | How many times the run is repeated, each pass with a new random order of the backends. Default 3. |
-| `--seed` | Seed of the random orders, to repeat a schedule. Default random; the launcher prints the seed it used. |
-| `--no-device-time` | Time every call only on the host, skipping the device pass of the worker. |
-| `--qr-quant`, `--skip`, `--no-default-skips`, `--aiter-dir`, `--sglang-dir`, `--scandir` | The scan options of Step 1. The launcher runs the same scan itself, so `aiter_comms.py` does not need to be run first, and `aiter_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above: a class runs `FP` when it does not declare the regime, and is left out when it has no lossless default. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
-| `--run-timeout` | Seconds one `torchrun`, which times all `--n-iter` rounds of a backend, may take before it is killed with its workers. Raise it with `--n-iter`. Default 900, `0` waits forever. |
+| `--n-rounds` | How many times every backend is timed, each pass with a new random order of the backends. Default 3. |
+| `--seeds` | One seed per round, to repeat a schedule. Default random; the launcher prints the seeds it used. `round.py` takes one `--seed` and a `--round` index instead of `--n-rounds`. |
+| `--n-iter` | Timed calls (eager) or replays (graph) per size and round, the first of every burst included. Default 40. |
+| `--burst` | Calls queued back to back behind one spin kernel. The first of each burst is dropped, so at least 2. Default 2. |
+| `--spin-time` | Microseconds of the spin kernel. Default 500. |
+| `--calibration-time` | Milliseconds the process spends once, before the first size, measuring how fast the spin clock of its GPU ticks, so that `--spin-time` can be given in microseconds. Default 10. |
+| `--warmup` | Untimed calls or replays per size before the timed ones. Default 20. |
+| `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph. Default 10. |
+| `--qr-quant`, `--skip`, `--no-default-skips`, `--aiter-dir`, `--sglang-dir`, `--scandir` | The scan options of Step 1. The launcher runs the same scan itself, so `aiter_comms.py` does not need to be run first, and `aiter_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
 | `--raw-results-dir` | Where the raw CSVs go. Default `raw_results`. |
+| `--output-dir` | Summarize the raw results here once the rounds are done. Default: print the summary command instead. |
+| `--allow-lossy` | With `--output-dir`: let lossy backends compete for the champion. |
+| `--run-timeout` | Seconds one run, which times every size of one backend, may take before it is killed with its workers. Default 900, `0` waits forever. |
+| `--timeout` | Seconds a worker may make no progress before every rank writes its stack. Default 20, `0` turns it off. |
 
-The launcher prints the scan first, then `[i/N] run R <mode>, n iteration(s): <backend>` for every `torchrun`.
+The launcher prints the scan first, then `[i/N] round R <mode>: <backend>` for every run.
 
-**The schedule.** One `torchrun` times one backend in one mode at all `--sizes`, and repeats that round `--n-iter` times. It is the unit that can hang or fail.
+**The schedule.** One run is `python -m torch.distributed.run --standalone --nproc_per_node=<GPUs> -m sglang.auto_tune.all_reduce_worker`: it times one backend in one mode at all `--sizes` and writes one CSV. It is the unit that can hang or fail.
 
-- A **run** has one pass per mode. In a pass the backends come in a random permutation, and each backend gets one `torchrun`, in which its `--n-iter` rounds follow each other back to back before the next backend starts.
-- `--n-runs` repeats the run. Every pass takes a new permutation, so a backend never always follows the same neighbour and clock speed, heat or leftover buffers are spread over different neighbours.
+- A **round** has one pass per mode. In a pass the backends come in a random permutation (`random.sample`, seeded by the seed of the round), and each backend gets one run.
+- `--n-rounds` repeats the round. Every pass takes a new permutation, so a backend never always follows the same neighbour, and clock speed, heat or leftover buffers are spread over different neighbours. The `round` column of the CSV says which round wrote it.
 
-With backends A, B, C, `--n-iter 2`, `--n-runs 2` and mode `eager`, the launcher could start:
+With backends A, B, C, `--n-rounds 2` and mode `eager`, the launcher could start:
 
-| Run | Pass order (random) | Rounds in order |
-| --- | --- | --- |
-| 1 | B C A | B B C C A A |
-| 2 | A C B | A A C C B B |
+| Round | Pass order (random) |
+| --- | --- |
+| 1 | B C A |
+| 2 | A C B |
 
-Each letter pair is one `torchrun`. A run finishes all its modes before the next run starts.
+Each letter is one run. A round finishes all its modes before the next round starts. The total number of runs is `backends x modes x n_rounds`, for example 16 x 2 x 3 = 96. The summary pools all rounds of a backend and mode.
 
-**How many times a backend runs.** `n_runs x n_iter` rounds per mode, and the same again in the other mode. With `--n-iter 2 --n-runs 3` each backend is timed 6 times in `eager` and 6 times in `graph`, 12 in all, in `n_runs x modes` = 6 `torchrun`s. The total number of `torchrun`s is `backends x modes x n_runs`, for example 16 x 2 x 3 = 96. The summary pools all rounds of a backend and mode.
+**Skipped is not failed.** A backend that cannot run in this setup is skipped: its run prints `[<backend>] skipped: could not be opened here, <why>` and exits 0. The reason is the exception it raised while opening (for example `DpxHierAllReduce requires pairs`), or that it reported itself unavailable or disabled (for example PyMscclpp without the `mscclpp` module, or a custom all-reduce at a world size it does not support). A backend that declines every `--sizes` value prints `skipped: it declined every size` and also exits 0. Neither writes a CSV, so it simply does not compete. Both are notes in `notes.jsonl`.
 
-**What is written.** Nothing is written per round. Rank 0 of the `torchrun` adds the rows of every round to one pandas frame in memory, and when the last round is done it writes one CSV `<raw dir>/<backend>_<mode>/<backend>_<timestamp>.csv`, with one `.meta.json` beside it. If a round raises, the rounds that finished are still written. A `torchrun` that is killed by `--run-timeout` writes nothing, because the rows were only in memory.
+**Timeout.** If a run hangs or crashes, `--run-timeout` kills it and its workers, and it writes nothing. The launcher records the failure as a note, goes on with the next run, and lists the failed ones at the end with exit code 1.
 
-The frame has a `timestamp` column (local time, `YYYY-MM-DDTHH:MM:SS.mmm`) that is the same on all rows of one round and tells the rounds of the CSV apart, because the call number `it` restarts at 0 in every round. The file name carries the time the CSV was written. A CSV from before this column existed counts as one round. In `summary_<mode>.csv`, `n_runs` counts CSVs and `n_iter` the rounds in them.
+### The worker: `all_reduce_worker.py`
 
-**Skipped is not failed.** A backend that cannot run in this setup is skipped: its `torchrun` prints `[<backend>] skipped: could not be opened here, <why>` and exits 0. The reason is the exception it raised while opening (for example `DpxHierAllReduce requires pairs`), or that it reported itself unavailable or disabled (for example PyMscclpp without the `mscclpp` module, or a custom all-reduce at a world size it does not support). A backend that declines every `--sizes` value prints `skipped: it declined every size` and also exits 0. Neither writes a CSV, so it simply does not compete.
-
-**Timeout.** If a `torchrun` hangs or crashes, `--run-timeout` kills it and its workers. The launcher records the failure, goes on with the next `torchrun`, and lists the failed ones at the end with exit code 1.
-
-### The worker: `timed_benchmark.py`
-
-One `torchrun` of the worker times one backend in one mode. The launcher starts it, and it also runs by hand:
+One run of the worker times one backend in one mode. The launcher starts it, and it also runs by hand:
 
 ```bash
-torchrun --nproc_per_node=8 -m sglang.auto_tune.timed_benchmark \
+python -m torch.distributed.run --standalone --nproc_per_node=8 -m sglang.auto_tune.all_reduce_worker \
   --reduce-backend aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce \
-  --mode graph --sizes 32768 1048576 --raw-results-dir raw_results
+  --mode graph --sizes 32768 1048576 --n-iter 40 --burst 2 --spin-time 500 \
+  --raw-results-dir raw_results
 ```
 
-`--nproc_per_node` is one process per GPU: each rank binds `cuda:LOCAL_RANK`, and `torchrun` defaults it to 1, which would time an all-reduce against no peer.
+`--nproc_per_node` is one process per GPU: each rank binds `cuda:LOCAL_RANK`, and it defaults to 1, which would time an all-reduce against no peer.
 
 **The flow of one process.** Every rank runs this, in step. A step that is a collective is marked, because a rank that skips it leaves the others waiting.
 
 ```mermaid
 flowchart TD
-    start(["torchrun starts one process per GPU"]) --> args["parse_args"]
-    args --> init["init_dist: bind cuda:LOCAL_RANK, arm StackWatchdog, join the NCCL group"]
-    init --> open["make the gloo cpu group, open only --reduce-backend through the scan"]
-    open --> opened{"opened on this rank?"}
-    opened -- "no" --> skipmsg["rank 0 prints skipped and why, exit 0, no CSV"]
+    start(["torch.distributed.run starts one process per GPU"]) --> args["parse_args"]
+    args --> source["unscanned_source: does this image import the trees the scan reads? else exit"]
+    source --> init["bind cuda:LOCAL_RANK, arm StackWatchdog, join the NCCL group"]
+    init --> open["make the gloo cpu group, scan, open_backend: open only --reduce-backend"]
+    open --> facts["read_facts: every attribute of the communicator the timing needs, read once"]
+    facts --> opened{"opened on this rank?"}
+    opened -- "no" --> skipmsg["rank 0 prints skipped and why, notes it, exit 0, no CSV"]
     opened -- "yes" --> prep["backend.prepare sizes"]
-    prep --> bench
-
-    subgraph rounds["run_rounds: --n-iter rounds, back to back"]
-        bench["bench_impl: one round, every size, see the next chart"] --> gather["gather_iterations: every rank's frame to rank 0"]
-        gather --> empty{"merged frame empty? rank 0 broadcasts the answer"}
-        empty -- "no" --> keep["rank 0 stamps the round with a timestamp and keeps it in memory"]
-        keep -- "more rounds" --> bench
-    end
-
-    empty -- "yes, every rank stops" --> write
-    keep -- "last round done" --> write["finally, rank 0: RawResults.write and RunMeta.collect, one CSV and its .meta.json"]
-    write --> close["barrier, backend.close, destroy_process_group, StackWatchdog.close"]
+    prep --> bench["time_size for every size, see the next chart"]
+    bench --> gather["collective: all_gather_object, every rank's rows to rank 0"]
+    gather --> rank0{"rank 0?"}
+    rank0 -- "no" --> close
+    rank0 -- "yes" --> rows{"any rows?"}
+    rows -- "no" --> declined["print declined every size, note it, no CSV"]
+    rows -- "yes" --> write["collect_meta, then write_results: one CSV and its .meta.json"]
+    write --> close["barrier, backend.close, destroy_process_group, watchdog.close"]
+    declined --> close
     skipmsg --> close
 ```
 
-**The flow of one size.** This is the body of `bench_impl`, with the work in `SizeTiming.run`.
+**The flow of one size.** This is `time_size`, with the work in `run_backend`.
 
 ```mermaid
 flowchart TD
-    size["next size: allocate inp, barrier"] --> chk["_check_backend, then _agree: does every rank accept the tensor?"]
+    size["next size: barrier"] --> chk["backend.check on an empty tensor, then collective agree: does every rank accept it?"]
     chk --> ok{"all ranks accept?"}
     ok -- "no" --> declined["rank 0 prints skipped, no rows for this size"]
-    ok -- "yes" --> acc["measure_accuracy: backend on a clone against a float32 dist.all_reduce, gives rel_l2 and max_abs"]
+    ok -- "yes" --> acc["run_backend: eager_error, the backend on a clone against a float32 dist.all_reduce"]
     acc --> mode{"--mode"}
-    mode -- "graph" --> cap["_capture_graph: eager warmup, capture --ingraph-calls calls inside backend.capture, barrier"]
-    cap --> rep["_replay warmup, then graph_vs_eager_error: a replay against the same calls launched eagerly, gives graph_rel_l2 and graph_max_abs"]
+    mode -- "graph" --> cap["capture_graph: eager warmup, capture --ingraph-calls calls inside backend.capture, barrier"]
+    cap --> rep["--warmup replays, then graph_error: a replay against the same calls launched eagerly; precision_error is the larger error"]
     rep --> rung["run = graph.replay"]
-    mode -- "eager" --> warm["--warmup eager calls, barrier"]
+    mode -- "eager" --> warm["--warmup eager calls"]
     warm --> rune["run = step"]
-    rung --> host
-    rune --> host["host_times: per iteration, barrier, synchronize, t0, run, synchronize, t1, barrier"]
-    host --> dev["device_times: the queue-filled pass, see the next chart, skipped by --no-device-time"]
-    dev --> frame["one frame per rank: it, rank, size, t0, t1, calls, dev_us and the accuracy columns"]
-    frame --> agree{"_agree: did no rank raise?"}
-    agree -- "yes" --> append["append the frame to the round"]
+    rung --> bursts
+    rune --> bursts["time_bursts: --n-iter calls of run in bursts of --burst, see the next chart"]
+    bursts --> rows["this rank's rows: one per kept call, with t0, t1 and the precision_error of the size"]
+    rows --> agree{"collective agree: did no rank raise?"}
+    agree -- "yes" --> append["keep the rows"]
     agree -- "no" --> dropped["rank 0 prints dropped, no rows for this size"]
-    append --> next["del inp, _reclaim_size_cache, barrier"]
+    append --> next["empty the allocator cache, barrier"]
     dropped --> next
     declined --> nextsize(["next size"])
     next --> nextsize
 ```
 
-**The flow of the device pass.** This is `SizeTiming.device_times` and `time_device`.
+**The flow of the timed calls.** This is `time_bursts` in `all_reduce_worker.py`.
 
 ```mermaid
 flowchart TD
-    d0["dispatch_us: median host time of 20 run calls, nothing synchronized"] --> d1["_agree_max: the slowest rank's dispatch, so every rank spins for the same time"]
-    d1 --> d2["spin_us = max of 500 us and 4 x 10 x dispatch, in cycles by spin_cycles_per_us, measured once per process"]
-    d2 --> d3["barrier"]
-    d3 --> burst["per burst of 10: queue the spin kernel torch.cuda._sleep"]
-    burst --> calls["10 times: start event, run, end event. The host queues them while the GPU spins"]
-    calls --> late{"did queueing take more than 80 percent of the spin?"}
-    late -- "yes" --> warn["count the burst as late, warn once at the end"]
-    late -- "no" --> bar
-    warn --> bar["barrier: every event of the burst has completed"]
-    bar --> more{"more bursts?"}
-    more -- "yes" --> burst
-    more -- "no" --> out["dev_us = event span in microseconds per call, empty for the first call of each burst"]
+    b0["next burst of --burst calls: make the anchor, start and end events"] --> b1["barrier: synchronize, then meet the other ranks, so the queue is empty"]
+    b1 --> b2["host = perf_counter, then record the anchor event"]
+    b2 --> b3["queue the spin kernel torch.cuda._sleep of --spin-time"]
+    b3 --> b4["per call: record start, run, record end. The host queues them while the GPU spins"]
+    b4 --> b5["barrier: every event of the burst has completed"]
+    b5 --> b6["drop the first call; for the others t0 = host + anchor to start, t1 = host + anchor to end"]
+    b6 --> more{"more calls?"}
+    more -- "yes" --> b0
+    more -- "no" --> out(["the kept calls as iter, t0, t1"])
 ```
 
-**The loops.** Three nest, and each repeats something different:
+The loop in code:
 
-```text
-main                                  one process per GPU, under torchrun
-├ StackWatchdog                       armed in init_dist, beaten at every barrier, closed at the end
-└ TimedBenchmark.run_rounds           --n-iter rounds, back to back
-  └ bench_impl                        one round: every size, once
-    └ per size                        --sizes, in the order given; a size that raises is dropped on every rank
-      ├ allocate inp, _check_backend and _agree
-      ├ SizeTiming.run                accuracy checks, warmup or graph capture, then the two passes
-      │ ├ host_times                  --iters-small for sizes <= 1MB, else --iters-large
-      │ │ └ per iteration             barrier, synchronize, t0, run(), synchronize, t1, barrier
-      │ └ device_times                the same count again, unless --no-device-time
-      │   └ per burst of 10           spin kernel, then 10 x (event, run(), event), barrier
-      └ _agree on success, then del inp and _reclaim_size_cache
+```python
+for begin in range(0, n_iter, burst):
+    barrier()                                    # synchronize and meet: the queue is empty
+    host = time.perf_counter()
+    anchor.record()
+    torch.cuda._sleep(spin_cycles)               # keeps the GPU busy while the host queues the burst
+    for start, end in zip(starts, ends):
+        start.record()
+        run()                                    # eager: one call; graph: one replay of --ingraph-calls calls
+        end.record()
+    barrier()                                    # every event of the burst has completed
+    for i in range(1, count):                    # the first call of every burst is dropped
+        t0 = host + anchor.elapsed_time(starts[i]) / 1e3
+        t1 = host + anchor.elapsed_time(ends[i]) / 1e3
 ```
 
-- An **iteration** is one launched call (eager) or one replay of `--ingraph-calls` calls (graph), and one row per rank. Everything around it is already in place: the same input tensor, the warm backend, the captured graph, and the accuracy numbers of the size copied onto every row. The iterations of a size measure call-to-call jitter in one state.
-- A **size** allocates its tensor once, agrees with every rank that the backend accepts it, measures accuracy once, and warms up or captures once. A size any rank declines, or that raises on any rank between two collectives, is dropped on all of them and has no rows.
-- A **round** is `bench_impl`: the whole size sweep with all of that done again, including a new input tensor, a new capture, a new accuracy measurement, and `_reclaim_size_cache()` between sizes. Rounds therefore sample different setups, not only more calls in one setup, which matters because these backends are sensitive to buffer addresses and IPC state. Visiting every size once per round also spreads clock and heat drift over all the sizes instead of over the ones that would otherwise run last.
+**Why it is timed this way.**
 
-**The two passes.** Each size is timed twice, because neither number alone measures a call.
+- The **events** are GPU timestamps: `record()` puts a marker in the stream and the GPU writes the time when it reaches it. So `t1 - t0` is the device time of the call's kernels, not the Python call or a synchronize.
+- The **spin kernel** keeps the GPU busy while the host queues the burst, so no launch gap falls between the start event and the kernels.
+- The **first call of every burst is dropped**. The ranks leave the barrier microseconds apart, so their spins end apart and the first all-reduce waits for the last rank. The calls queued behind it do not. With the default `--burst 2` half of the `--n-iter` calls are kept.
+- **`t0` and `t1` are on the host clock.** Events of different GPUs share no clock, but the ranks of a node share `perf_counter`. Each burst reads it right before its anchor event, on an empty queue, and places the events by their distance from the anchor. The anchor error is a few microseconds, the same for every call of a rank's burst, and the summary takes `max(t1) - max(t0)` over the ranks, the last arrival, so most of it cancels.
 
-- The **host pass** writes `t0` and `t1`, `time.perf_counter()` seconds with the device synchronized at both, so `t1 - t0` holds the Python call, the launch, the kernel including the wait for the slowest peer, and the synchronize. That synchronize does not shrink with the message, so below roughly 20 microseconds every backend reports the same number and the small sizes cannot be told apart.
-- The **device pass** writes `dev_us` from CUDA events. A spin kernel (`torch.cuda._sleep`, long enough to cover the measured dispatch cost of a whole burst, and the same length on every rank) keeps the GPU busy while the host queues ten calls behind it, so each event pair spans only that call's kernels, with no launch gap and no synchronize inside it. The first call of each burst has no entry: the ranks leave the barrier microseconds apart, so that call waits for the last of them and the ones queued behind it do not. If queueing a burst took most of the spin, the worker warns that the spin was too short.
+The worker averages nothing; `summary_round` does.
 
-`dev_us` is not `t1 - t0` minus the dispatch cost. The event span starts when the device reaches the start event, not when the host returned from `step()`, and a host that waits on a full launch queue pays time that is in the dispatch but not in the device work, so that subtraction is wrong in both directions.
-
-The worker averages nothing; `summarize_allreduce` does, and it prefers `dev_us` when every row of a mode has one.
-
-**Per-call options.** The launcher forwards each of these, and by hand they default as below.
+**Worker options.** The launcher forwards each of these, and by hand they default as below.
 
 | Option | Meaning |
 | --- | --- |
 | `--reduce-backend` | Full class name of the communicator to time, as the scan names it. Required. |
 | `--mode` | `eager` (default) times each launched call. `graph` times each replay of a captured graph. |
-| `--iters-small` | Timed iterations for sizes <= 1MB. Default 50. |
-| `--iters-large` | Timed iterations for sizes > 1MB. Default 20. |
-| `--warmup` | Warmup calls (eager) or replays (graph) per size, before the timed iterations. Default 20. |
-| `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph, so the launch and synchronize costs of the host pass are shared over them. Default 10. The `calls` column says which it was. |
-| `--no-device-time` | Skip the device pass. `dev_us` is then empty and the summary falls back to the host times for that whole mode. |
+| `--sizes` | Message sizes in bytes. Default 32 KiB to 256 MiB, doubling. |
+| `--n-iter` | Timed calls or replays per size, the first of every burst included. Default 40. |
+| `--burst` | Calls queued behind one spin kernel, at least 2. Default 2. |
+| `--spin-time` | Microseconds of the spin kernel. Default 500. |
+| `--calibration-time` | Milliseconds the process spends once, before the first size, measuring how fast the spin clock of its GPU ticks, so that `--spin-time` can be given in microseconds. Default 10. |
+| `--warmup` | Warmup calls (eager) or replays (graph) per size, before the timed ones. Default 20. |
+| `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph. Default 10. It goes to the meta file, and the summary divides a graph replay by it. |
+| `--round` | The launcher's round, written to every row. Default 0. |
 | `--no-default-skips` | Time the classes in the default skip list too. The list is empty, so this changes nothing. |
-| `--timeout` | Seconds the worker may make no progress before every rank writes its stack and rank 0 prints the tails. Default 20, `0` turns it off. The worker beats a watchdog every time the ranks meet, so a dump means it is stuck, not that it is slow. The dumps go to `ALLREDUCE_TUNE_STACK_DIR`, default `/tmp/ar-tune-stacks`. |
+| `--timeout` | Seconds the worker may make no progress before every rank writes its stack and rank 0 prints the tails. Default 20, `0` turns it off. The worker beats a watchdog every time the ranks meet, so a dump means it is stuck, not that it is slow. The dumps go to `--stack-dir`, which defaults to `<raw results dir>/stacks`. |
 
-**After each round.** `gather_iterations` all-gathers every rank's frame onto rank 0, which stamps it with the time the round ended and keeps it in memory. If the gathered frame is empty, rank 0 broadcasts that and every rank leaves the loop together. `TimedBenchmark.write` runs in a `finally`, so the rounds that finished are written even when a later one raises.
+### The summary: `summary_round.py`
 
-How the files fit together:
-
-```text
-aiter_comms.py  ->  run_allreduce.py  ->  timed_benchmark.py  ->  one raw CSV per pass + .meta.json  ->  summarize_allreduce.py  ->  champions_<mode>.csv
- (scan)              (launch, torchrun per    (time one backend,      (raw_results.py,          (pool, compare, pick
-                      backend/mode/run)       uses allreduce_tuner)   run_meta.py)               the champion per size)
+```bash
+python3 -m sglang.auto_tune.summary_round /workspace/raw_results --output-dir /workspace/tune_out
+python3 -m sglang.auto_tune.summary_round /workspace/raw_results --output-dir /workspace/tune_out_lossy --allow-lossy
 ```
+
+For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. A rank that started early only waited for the others, and that wait is not the backend's. `summary_<mode>.csv` has the median and the p90 of that over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, and `lossy`. `champions_<mode>.csv` has per size the `champion`, the `runner_up` and the `third`, their timings, `gain_pct` and the setup of the meta files.
+
+| Option | Meaning |
+| --- | --- |
+| `--output-dir` | Where `summary_<mode>.csv`, `champions_<mode>.csv` and `notes.csv` go. Default the current directory. |
+| `--max-precision-error` | A backend whose `precision_error`, the relative L2 error against a float32 all-reduce or between its graph and its eager calls, is above this is lossy. Default 0.02. |
+| `--allow-lossy` | Let lossy backends compete for the champion. |
+It stops when the meta files of the rounds differ (another setup, or other timing parameters), naming what differs, and when a CSV lacks a column, which is a CSV of an older version of the worker.
