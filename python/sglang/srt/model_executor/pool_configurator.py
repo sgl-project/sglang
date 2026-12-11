@@ -443,10 +443,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
         if _charges_dflash_draft_kv_per_token(kvc):
             from sglang.srt.speculative.dflash_utils import (
+                is_dmtp_draft_config,
                 scale_kv_cell_size_per_token_for_dflash,
             )
 
             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
+            target_layer_cell_size = self._cell_size // max(int(num_layers), 1)
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
@@ -462,6 +464,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+            draft_model_config = kvc.spec_aux_config.draft_model_config
+            if (
+                kvc.spec_algorithm.is_dflash()
+                and draft_model_config is not None
+                and is_dmtp_draft_config(draft_model_config.hf_config)
+            ):
+                self._cell_size += target_layer_cell_size
 
     def _compute_cell_size(
         self,
