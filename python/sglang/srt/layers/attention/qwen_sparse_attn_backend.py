@@ -75,6 +75,15 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
+_npu_qsa_logical_to_physical = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.indexer import (
+            qsa_logical_to_physical as _npu_qsa_logical_to_physical,
+        )
+    except ImportError:
+        pass
+
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
 # works: FA3 only needs a contiguous last dim.
@@ -1608,10 +1617,52 @@ class QwenSparseAttnBackend(AttentionBackend):
         logical_indices: torch.Tensor,
         metadata: QwenSparseAttnMetadata,
         row_slice: Optional[slice] = None,
+        *,
+        query_positions: Optional[torch.Tensor] = None,
+        dense_prefix_limit: int = 0,
+        block_compress_ratio: int = 1,
     ) -> torch.Tensor:
         sequence_ids = metadata.token_to_batch_idx
         if row_slice is not None:
             sequence_ids = sequence_ids[row_slice]
+        if (
+            _is_npu
+            and _npu_qsa_logical_to_physical is not None
+            and logical_indices.device.type == "npu"
+        ):
+            if sequence_ids.numel() != logical_indices.shape[0]:
+                raise ValueError("QSA top-k rows do not match query rows")
+            if metadata.is_cuda_graph:
+                if (
+                    metadata.req_to_token is None
+                    or metadata.row_req_pool_indices is None
+                ):
+                    raise RuntimeError(
+                        "QSA graph fallback requires the live request-to-token mapping"
+                    )
+                table = metadata.req_to_token
+                req_pool = metadata.row_req_pool_indices
+            else:
+                table = metadata.token_slot_table
+                req_pool = None
+            if table.dtype in (torch.int32, torch.int64) and table.numel() > 0:
+                extra_kwargs = {}
+                if (
+                    query_positions is not None
+                    or dense_prefix_limit > 0
+                    or block_compress_ratio > 1
+                ):
+                    extra_kwargs["query_positions"] = query_positions
+                    extra_kwargs["dense_prefix_limit"] = dense_prefix_limit
+                    extra_kwargs["block_compress_ratio"] = block_compress_ratio
+                return _npu_qsa_logical_to_physical(
+                    logical_indices,
+                    sequence_ids,
+                    metadata.sequence_lengths,
+                    table,
+                    row_req_pool_indices=req_pool,
+                    **extra_kwargs,
+                )
         sequence_ids = sequence_ids.long()
         if sequence_ids.numel() != logical_indices.shape[0]:
             raise ValueError("QSA top-k rows do not match query rows")
@@ -1815,10 +1866,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                     q = F.pad(q, (0, 0, 0, 0, 0, padded_rows - num_valid_rows))
                 q = qsa_all_to_all(q.contiguous(), layout.attention_splits)
 
+            pool = self.token_to_kv_pool
+            qpos = None
+            dense_limit = 0
+            if _is_npu and layout is None and forward_batch.positions is not None:
+                pos = forward_batch.positions
+                if pos.ndim == 2:
+                    pos = pos[0]
+                pos = pos.flatten()
+                if pos.numel() >= topk_indices.shape[0]:
+                    qpos = pos[: topk_indices.shape[0]].to(torch.int32)
+                    dense_limit = int(getattr(pool, "qsa_token_topk", 0) or 0)
+
             slots = self._logical_to_physical(
                 topk_indices,
                 metadata,
                 layout.attention_slice if layout is not None else None,
+                query_positions=qpos,
+                dense_prefix_limit=dense_limit,
             )
             if layout is not None:
                 local_rows = layout.num_kv_groups * layout.rows_per_rank
@@ -1829,7 +1894,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 # Preserve the per-rank head shape for each SFA invocation.
                 q = q.view(-1, local_rows, *q.shape[1:])
 
-            pool = self.token_to_kv_pool
             if _is_npu:
                 attention = _npu_sparse_attention
             else:
@@ -2382,15 +2446,46 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.layer_router.read(layer.layer_id).key()
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
-        topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
-            slots = self._logical_to_physical(topk_indices, metadata)
+            qpos = None
+            dense_limit = 0
+            if (
+                _is_npu
+                and metadata.indexer_metadata is not None
+                and metadata.indexer_metadata.decode_logical_positions is not None
+                and not self.should_reuse_mtp_sparse_indices(forward_batch)
+            ):
+                qpos = metadata.indexer_metadata.decode_logical_positions
+                dense_limit = int(getattr(pool, "qsa_token_topk", 0) or 0)
+            if (
+                _is_npu
+                and _npu_qsa_logical_to_physical is not None
+                and self._uses_block_indices(topk_indices)
+                and qpos is not None
+            ):
+                slots = self._logical_to_physical(
+                    topk_indices,
+                    metadata,
+                    query_positions=qpos,
+                    dense_prefix_limit=dense_limit,
+                    block_compress_ratio=self.compress_ratio,
+                )
+            else:
+                topk_indices = self._expand_block_indices(topk_indices, metadata)
+                slots = self._logical_to_physical(
+                    topk_indices,
+                    metadata,
+                    query_positions=qpos,
+                    dense_prefix_limit=dense_limit,
+                )
             if _is_npu:
                 attention = _npu_sparse_attention
             else:
                 attention = qsa_sparse_attention
             output = attention(q, k_buffer, v_buffer, slots, layer.scaling)
             return output.reshape(q.shape[0], -1)
+
+        topk_indices = self._expand_block_indices(topk_indices, metadata)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
         trtllm_decode = _resolve_trtllm_sparse_decode()
