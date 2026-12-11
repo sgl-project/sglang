@@ -104,6 +104,8 @@ class WarmRestartCoordinator:
         watchdog_factory: Callable[[Sequence[Any], Sequence[str]], Any],
         set_global_state_fn: Callable[[Any, Any, dict[str, Any]], None],
         server_up_status: Any,
+        refresh_weight_daemon_fn: Optional[Callable[[str, int], None]] = None,
+        rebuild_http_handlers_fn: Optional[Callable[[Any, Any], None]] = None,
         kill_fn: Callable[[int, int], None] = os.kill,
         reap_fn: Optional[Callable[[int], None]] = None,
     ) -> None:
@@ -114,6 +116,8 @@ class WarmRestartCoordinator:
         self._watchdog_factory = watchdog_factory
         self._set_global_state_fn = set_global_state_fn
         self._server_up_status = server_up_status
+        self._refresh_weight_daemon_fn = refresh_weight_daemon_fn
+        self._rebuild_http_handlers_fn = rebuild_http_handlers_fn
         self._kill_fn = kill_fn
         self._reap_fn = reap_fn
 
@@ -153,11 +157,24 @@ class WarmRestartCoordinator:
             candidate_weight_digest=weight_digest,
             reload_weights=reload_weights,
         )
+        # Allocate next worker generation and publish env BEFORE refreshing daemon or spawning workers!
+        next_gen = self._handles.generation + 1
+        os.environ["SGLANG_LIVE_UPDATE_GEN"] = str(next_gen)
+        os.environ["SGLANG_LIVE_UPDATE_WEIGHT_DIGEST"] = weight_digest
+        os.environ["SGLANG_LIVE_UPDATE_WEIGHT_GEN"] = str(wc_gen)
+        if not reuse_wc and self._refresh_weight_daemon_fn is not None:
+            self._refresh_weight_daemon_fn(weight_digest, wc_gen)
+
         sargs = self._handles.server_args
         new_port_args = self._port_args_factory(sargs)
         sched_res, sched_procs = self._launch_schedulers_fn(
             sargs, new_port_args, self._handles.run_scheduler_process_fn
         )
+        # Track the replacement scheduler immediately so even a detokenizer-launch error
+        # cleans up the newly launched scheduler PIDs rather than targeting old PIDs twice!
+        self._handles.scheduler_result = sched_res
+        self._handles.generation = next_gen
+
         detok_procs, detok_names = self._launch_detokenizers_fn(
             server_args=sargs,
             port_args=new_port_args,
@@ -179,11 +196,14 @@ class WarmRestartCoordinator:
         new_wd = self._watchdog_factory(all_procs, all_names)
         new_wd.start()
         new_tm._subprocess_watchdog = new_wd
-        new_tm.server_status = self._server_up_status
-
-        self._handles.scheduler_result = sched_res
         self._handles.watchdog = new_wd
-        self._handles.generation += 1
+
+        # Rebuild HTTP app.state serving handlers (e.g. openai_serving_chat) bound to the new
+        # TokenizerManager BEFORE publishing ServerStatus.Up so no handler retains the dead manager!
+        if self._rebuild_http_handlers_fn is not None:
+            self._rebuild_http_handlers_fn(new_tm, new_tpl)
+
+        new_tm.server_status = self._server_up_status
         self._set_global_state_fn(new_tm, new_tpl, sched_res.scheduler_infos[0])
         return {
             "generation": self._handles.generation,
