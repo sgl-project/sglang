@@ -581,7 +581,9 @@ def _build_deepswe_eval_pod(
         volumes=[
             k8s.V1Volume(
                 name="dind-storage",
-                empty_dir=k8s.V1EmptyDirVolumeSource(size_limit="50Gi"),
+                # One task image plus build layers per in-flight trial; the full
+                # DeepSWE run keeps several of them around.
+                empty_dir=k8s.V1EmptyDirVolumeSource(size_limit="200Gi"),
             ),
             share_volume,
         ],

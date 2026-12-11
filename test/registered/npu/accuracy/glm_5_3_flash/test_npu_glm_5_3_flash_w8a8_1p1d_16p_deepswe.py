@@ -1,9 +1,12 @@
-"""Run the SuperJSON DeepSWE task against the GLM-5.3-Flash W8A8 A3 service.
-
-"""
+"""Run the full DeepSWE dataset against the GLM-5.3-Flash W8A8 A3 service."""
 
 import json
+import os
 import unittest
+
+# A full DeepSWE run (all tasks, 5 concurrent) outlives the 4h default of the
+# eval pod; size it for the whole queue (longest wave: 5400s agent + verifier).
+os.environ.setdefault("DEEPSWE_EVAL_RUN_TIMEOUT", str(36 * 3600))
 
 from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
     TestNpuAccuracyMultiNodePdSepTestCaseBase,
@@ -238,15 +241,14 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
 class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
     TestNpuAccuracyMultiNodePdSepTestCaseBase
 ):
-    """Run one SuperJSON trial on the amd64 eval pod against the PD service."""
+    """Score the whole DeepSWE dataset on the amd64 eval pod against the PD service."""
 
     datasets = ["deep_swe"]
     dataset_args = {
         "deep_swe": {
-            # This snapshot matches the task checksum in CI run 48282094841.
+            # Pinned dataset snapshot so scores stay comparable across runs.
             "dataset_revision": "4d1ec85eb2309655e910ce13318fe69b789ee643",
             "extra_params": {
-                "task_ids": ["superjson-error-stack-serialization"],
                 "pier_agent_kwargs": {
                     "model_class": "litellm",
                     "provider": "openai",
@@ -254,11 +256,11 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
             },
         },
     }
-    eval_batch_size = 1
-    limit = 1
+    # Five trials in flight; each trial builds and runs its own Docker env.
+    eval_batch_size = 5
     timeout = 7200
     max_retries = 1
-    # Keep the original smoke test behavior. Read the trial reward for the score.
+    # Full-dataset baseline; recalibrate from the first complete run.
     accuracy = 0.634
 
     @classmethod
