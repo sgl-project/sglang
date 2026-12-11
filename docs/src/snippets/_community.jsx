@@ -1,5 +1,5 @@
-// Community notes: reader tips for a cookbook page, shown as their own section
-// next to Deployment and Playground. A page opts in by adding the section:
+// Community notes: reader tips for a cookbook page, shown as a collapsible panel
+// in its own section at the bottom of the page. A page opts in by adding:
 //
 //   ## Community notes
 //
@@ -78,6 +78,7 @@ export const CommunityNotes = () => {
   const [me, setMe] = useState(null);
   // {page, notes}, or {page, failed: true} when the service did not answer.
   const [notesState, setNotesState] = useState(null);
+  const [open, setOpen] = useState(false); // collapsed by default: the section sits at the page bottom
   const [scope, setScope] = useState("setup"); // setup | page
   const [sort, setSort] = useState("top"); // top | new
   const [expanded, setExpanded] = useState({});
@@ -316,20 +317,24 @@ export const CommunityNotes = () => {
     );
   }
   const setupTags = Object.values(recipe.tags);
+  const share = () => { setOpen(true); openForm(null); };
+  // A bordered panel: a header that toggles it, then (open) the filters, the
+  // form and a list that scrolls inside a fixed height instead of growing the page.
   return (
-    <div style={{ color: text }}>
-      <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
-        {toggle("setup", scope, setScope, `This setup (${forSetup.length})`)}
-        {toggle("page", scope, setScope, `Whole page (${notes.length})`)}
-        <span style={{ width: "8px" }} />
-        {toggle("top", sort, setSort, "Top")}
-        {toggle("new", sort, setSort, "New")}
+    <div style={{ border: `1px solid ${line}`, borderRadius: "8px", color: text, background: isDark ? "#0b1220" : "#fafafa" }}>
+      <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", padding: "10px 14px" }}>
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
+          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: text, fontSize: "14px", display: "inline-flex", gap: "6px", alignItems: "center" }}>
+          <span style={{ display: "inline-block", width: "12px" }}>{open ? "▾" : "▸"}</span>
+          <strong>{notes.length ? `${notes.length} ${notes.length === 1 ? "note" : "notes"}` : "No notes yet"}</strong>
+          {notes.length > 0 && <span style={{ color: muted, fontSize: "13px" }}>· {forSetup.length} for your Deployment setup</span>}
+        </button>
         <span style={{ flex: 1 }} />
         {me ? (
           <>
             <span style={{ fontSize: "12px", color: muted }}>@{me.login}</span>
             {me.canPost !== false && !form && (
-              <button type="button" style={{ ...button, ...active }} onClick={() => openForm(null)}>Share a note</button>
+              <button type="button" style={{ ...button, ...active }} onClick={share}>Share a note</button>
             )}
             <button type="button" style={button} onClick={signOut}>Sign out</button>
           </>
@@ -337,17 +342,30 @@ export const CommunityNotes = () => {
           <button type="button" style={button} onClick={signIn}>Sign in with GitHub to share a note</button>
         )}
       </div>
-      {scope === "setup" && setupTags.length > 0 && (
-        <div style={{ fontSize: "12px", color: muted, marginTop: "8px" }}>
-          Setup from Deployment: {setupTags.map((v) => <span key={v} style={chip}>{v}</span>)}
-        </div>
-      )}
-      {error && <div style={{ color: danger, fontSize: "12px", marginTop: "6px" }}>{error}</div>}
-      {form && renderForm()}
-      {shown.map(renderNote)}
-      {!shown.length && (
-        <div style={{ fontSize: "13px", color: muted, padding: "12px 0" }}>
-          {scope === "setup" && notes.length ? "No notes for this setup yet; see the whole page." : "No notes yet. Be the first to share one."}
+      {error && <div style={{ color: danger, fontSize: "12px", padding: "0 14px 8px" }}>{error}</div>}
+      {open && (
+        <div style={{ borderTop: `1px solid ${line}`, padding: "10px 14px 14px" }}>
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+            {toggle("setup", scope, setScope, `This setup (${forSetup.length})`)}
+            {toggle("page", scope, setScope, `Whole page (${notes.length})`)}
+            <span style={{ width: "8px" }} />
+            {toggle("top", sort, setSort, "Top")}
+            {toggle("new", sort, setSort, "New")}
+          </div>
+          {scope === "setup" && setupTags.length > 0 && (
+            <div style={{ fontSize: "12px", color: muted, marginTop: "8px" }}>
+              Setup selected in Deployment: {setupTags.map((v) => <span key={v} style={chip}>{v}</span>)}
+            </div>
+          )}
+          {form && renderForm()}
+          <div style={{ maxHeight: "480px", overflowY: "auto", marginTop: "2px", paddingRight: "4px" }}>
+            {shown.map(renderNote)}
+            {!shown.length && (
+              <div style={{ fontSize: "13px", color: muted, padding: "12px 0" }}>
+                {scope === "setup" && notes.length ? "No notes for this setup yet; see the whole page." : "No notes yet. Be the first to share one."}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
