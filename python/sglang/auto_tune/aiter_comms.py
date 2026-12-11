@@ -68,6 +68,7 @@ def _sources(root: Path, scandirs: Sequence[str]) -> Tuple[Path, ...]:
             sources.append(candidate)
     return tuple(dict.fromkeys(sources))
 
+
 _COMM_METHODS = {
     "all_reduce",
     "allreduce",
@@ -80,12 +81,18 @@ _QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
 # The environment variable a QuickReduce module reads to pick its regime
 # (``AITER_QUICK_REDUCE_QUANTIZATION`` in AITER, ``ROCM_...`` in SGLang).
 _QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
-# Class names the scan may find and this tuner must not time. Empty: a class
-# stays in the competition unless a run passes it to ``--skip``. That flag is
-# how a class is left out when it is obsolete on the AITER pin under test, or
-# when its accuracy is not acceptable. QuickAllReduceInt4 therefore still
-# competes, which keeps AITER trees that have no FlyQuickAllReduce usable.
-_SKIP: frozenset[str] = frozenset()
+# Classes the scan finds that a sweep does not time, and why. They are left
+# out of every run unless it passes ``--no-default-skips``, which puts them
+# back in the competition. ``--skip`` adds to this list and is how a class is
+# left out for a reason this one does not cover, such as being obsolete on
+# the AITER pin under test, or an accuracy that is not acceptable.
+# QuickAllReduceInt4 is deliberately not here: it still competes, which keeps
+# AITER trees that have no FlyQuickAllReduce usable.
+DEFAULT_SKIP: Dict[str, str] = {
+    "CustomAllReduceV2": "hangs the torchrun on most runs, which costs the sweep a --run-timeout each time",
+    "HpuCommunicator": "Habana Gaudi, not a GPU this tuner runs on",
+    "XpuCommunicator": "Intel XPU, not a GPU this tuner runs on",
+}
 
 
 @dataclass(frozen=True)
@@ -235,14 +242,26 @@ def _entry_matches(qualname: str, entry: str) -> bool:
     return entry == qualname or ("." not in entry and entry == short)
 
 
-def _is_skipped(qualname: str, extra: Sequence[str] = ()) -> bool:
-    """Whether ``qualname`` is in ``_SKIP`` or in a ``--skip`` list."""
-    return any(_entry_matches(qualname, entry) for entry in (*_SKIP, *extra))
+def skip_reason(
+    qualname: str, extra: Sequence[str] = (), default_skips: bool = True
+) -> Optional[str]:
+    """Why this class is left out of the timing, or None when it competes.
+
+    A ``--skip`` entry wins over a default one, so that a run that names a
+    class itself reads as its own decision. ``default_skips`` False drops
+    ``DEFAULT_SKIP`` and leaves only what the run named.
+    """
+    if any(_entry_matches(qualname, entry) for entry in extra):
+        return "named in --skip"
+    if not default_skips:
+        return None
+    return next(
+        (why for entry, why in DEFAULT_SKIP.items() if _entry_matches(qualname, entry)),
+        None,
+    )
 
 
-def unmatched_skips(
-    found: Sequence[str], extra: Sequence[str]
-) -> Tuple[str, ...]:
+def unmatched_skips(found: Sequence[str], extra: Sequence[str]) -> Tuple[str, ...]:
     """``--skip`` entries that matched no scanned class name."""
     return tuple(
         entry
@@ -277,13 +296,14 @@ def backend_plan(
     ignore_scr_max_size: bool = False,
     qr_cast_bf16_to_fp16: bool = True,
     skip: Sequence[str] = (),
-) -> Tuple[Dict[str, OpenerSpec], Tuple[str, ...], Tuple[str, ...]]:
+    default_skips: bool = True,
+) -> Tuple[Dict[str, OpenerSpec], Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]:
     """One opener per scanned class this tuner can call.
 
     The key is the full class name the scan returned. ``params`` carries
     that name and the methods the scan saw. It does not include the process
-    group or the device. The second item is classes that are not opened:
-    no collective to call, or a name in ``_SKIP`` or ``skip``. The third item
+    group or the device. The second item is classes that are not opened,
+    each with why: no collective to call, or ``skip_reason``. The third item
     is classes that offer regimes but not ``quant`` and run their lossless
     default ``FP``. The fourth item is classes that offer regimes but not
     ``quant`` and whose only regimes are lossy, so they are left out.
@@ -295,8 +315,9 @@ def backend_plan(
     left_out: List[str] = []
     skipped: List[str] = []
     for item in _scanned(scan, sglang):
-        if _is_skipped(item.qualname, skip):
-            skipped.append(f"{item.qualname} (skipped)")
+        why = skip_reason(item.qualname, skip, default_skips)
+        if why is not None:
+            skipped.append(f"{item.qualname} (skipped: {why})")
             continue
         if not _call_methods(item):
             skipped.append(item.qualname)
@@ -315,9 +336,7 @@ def backend_plan(
                 f"runs its default {regime})"
             )
         lift_cap = (
-            ignore_acr_max_size
-            if item.qualname in aiter_names
-            else ignore_scr_max_size
+            ignore_acr_max_size if item.qualname in aiter_names else ignore_scr_max_size
         )
         plan[item.qualname] = {
             "opener": "scanned",
@@ -348,9 +367,7 @@ def format_scan(scan: AiterScan, sglang: SglangScan, quant: str) -> str:
     lines: List[str] = []
     lines.extend(_list_block("Aiter", scan.root, scan.comms, scan.error))
     if scan.root and not scan.error:
-        lines.append(
-            "QuickReduce regimes: " + (", ".join(scan.qr_regimes) or "(none)")
-        )
+        lines.append("QuickReduce regimes: " + (", ".join(scan.qr_regimes) or "(none)"))
         lines.append(
             "FlyDSL quantizations: " + (", ".join(scan.fly_quants) or "(none)")
         )
@@ -521,10 +538,27 @@ def _fly_quantizations(node: ast.Assign) -> Sequence[str]:
 
 
 CSV_COLUMNS = (
-    "source", "class", "qualname", "methods", "quant_suffix", "status", "regime", "invoked_by", "reason"
+    "source",
+    "class",
+    "qualname",
+    "methods",
+    "quant_suffix",
+    "status",
+    "regime",
+    "invoked_by",
+    "reason",
 )
 # The printed table leaves out ``qualname``: the CSV keeps it, the screen does not need it.
-TABLE_COLUMNS = ("source", "class", "status", "regime", "invoked_by", "quant_suffix", "methods", "reason")
+TABLE_COLUMNS = (
+    "source",
+    "class",
+    "status",
+    "regime",
+    "invoked_by",
+    "quant_suffix",
+    "methods",
+    "reason",
+)
 
 
 def _regime_of(item: FoundComm, quant: str) -> Tuple[str, str]:
@@ -549,39 +583,50 @@ def format_table(rows: Sequence[Dict[str, str]]) -> str:
         column: max([len(column)] + [len(row[column]) for row in rows])
         for column in TABLE_COLUMNS
     }
-    lines = ["  ".join(column.ljust(widths[column]) for column in TABLE_COLUMNS).rstrip()]
+    lines = [
+        "  ".join(column.ljust(widths[column]) for column in TABLE_COLUMNS).rstrip()
+    ]
     lines.append("  ".join("-" * widths[column] for column in TABLE_COLUMNS))
     for row in rows:
         lines.append(
-            "  ".join(row[column].ljust(widths[column]) for column in TABLE_COLUMNS).rstrip()
+            "  ".join(
+                row[column].ljust(widths[column]) for column in TABLE_COLUMNS
+            ).rstrip()
         )
     return "\n".join(lines)
 
 
 def classification_rows(
-    scan: AiterScan, sglang: SglangScan, quant: str, skip: Sequence[str] = ()
+    scan: AiterScan,
+    sglang: SglangScan,
+    quant: str,
+    skip: Sequence[str] = (),
+    default_skips: bool = True,
 ) -> List[Dict[str, str]]:
     """One row per scanned class: whether the tuner plans to open it at ``quant``, and at which regime.
 
     ``status`` is ``planned`` (the class has a collective method to call; the scan reads source
-    only, so it does not know the class can be constructed), ``skipped`` (named in ``skip``) or
-    ``not opened`` (no collective method to call). ``regime`` is filled for planned classes:
+    only, so it does not know the class can be constructed), ``skipped`` (``skip_reason`` says
+    why) or ``not opened`` (no collective method to call). ``regime`` is filled for planned classes:
     ``quant`` where the class offers it, ``FP`` where it offers regimes but not ``quant`` and has
     ``FP`` (``reason`` says so), ``default`` for a plain all-reduce. A class with regimes but no
     ``FP`` is ``left out``. ``invoked_by`` says how the regime is selected.
     """
-    plan, skipped, defaulted, left_out = backend_plan(scan, sglang, quant, skip=skip)
+    plan, _skipped, defaulted, left_out = backend_plan(
+        scan, sglang, quant, skip=skip, default_skips=default_skips
+    )
     defaulted_why = dict(entry[:-1].split(" (", 1) for entry in defaulted)
     left_out_why = dict(entry[:-1].split(" (", 1) for entry in left_out)
     rows: List[Dict[str, str]] = []
     for item in _scanned(scan, sglang):
         qualname = item.qualname
         regime, invoked_by = "", ""
+        skipped_why = skip_reason(qualname, skip, default_skips)
         if qualname in plan:
             status, reason = "planned", defaulted_why.get(qualname, "")
             regime, invoked_by = _regime_of(item, quant)
-        elif f"{qualname} (skipped)" in skipped:
-            status, reason = "skipped", "named in --skip"
+        elif skipped_why is not None:
+            status, reason = "skipped", skipped_why
         elif qualname in left_out_why:
             status, reason = "left out", left_out_why[qualname]
         else:
@@ -611,7 +656,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="List the communicator classes found in the AITER and SGLang source trees as CSV."
     )
-    parser.add_argument("--aiter-dir", default=DEFAULT_AITER_DIR, help="AITER tree. Default %(default)s.")
+    parser.add_argument(
+        "--aiter-dir",
+        default=DEFAULT_AITER_DIR,
+        help="AITER tree. Default %(default)s.",
+    )
     parser.add_argument(
         "--sglang-dir",
         default=DEFAULT_SGLANG_DIR,
@@ -623,7 +672,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="append",
         default=[],
         metavar="PATH",
-        help="Directories or files to parse; replaces the defaults: " + ", ".join(DEFAULT_SCAN_DIRS) + ".",
+        help="Directories or files to parse; replaces the defaults: "
+        + ", ".join(DEFAULT_SCAN_DIRS)
+        + ".",
     )
     parser.add_argument(
         "--qr-quant",
@@ -638,7 +689,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         metavar="CLASS",
         help="Class names to mark as skipped, as in the tuner.",
     )
-    parser.add_argument("--output", default="aiter_comms.csv", help="CSV file to write. Default %(default)s.")
+    parser.add_argument(
+        "--no-default-skips",
+        dest="default_skips",
+        action="store_false",
+        help="Classify the classes the tuner leaves out by default as the tuner would with this flag: "
+        + "; ".join(f"{name} ({why})" for name, why in DEFAULT_SKIP.items())
+        + ".",
+    )
+    parser.add_argument(
+        "--output",
+        default="aiter_comms.csv",
+        help="CSV file to write. Default %(default)s.",
+    )
     args = parser.parse_args(argv)
 
     scandirs = [path for group in args.scandir for path in group]
@@ -647,17 +710,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sglang = scan_sglang(args.sglang_dir, scandirs)
     print(format_scan(scan, sglang, args.qr_quant))
 
-    rows = classification_rows(scan, sglang, args.qr_quant, skip)
+    rows = classification_rows(scan, sglang, args.qr_quant, skip, args.default_skips)
     with open(args.output, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
     print(format_table(rows))
     planned = sum(row["status"] == "planned" for row in rows)
-    print(f"{len(rows)} classes ({planned} planned at {args.qr_quant}) written to {args.output}")
+    print(
+        f"{len(rows)} classes ({planned} planned at {args.qr_quant}) written to {args.output}"
+    )
     unknown = unmatched_skips([row["qualname"] for row in rows], skip)
     if unknown:
-        print("Skip names matched no scanned class: " + ", ".join(unknown), file=sys.stderr)
+        print(
+            "Skip names matched no scanned class: " + ", ".join(unknown),
+            file=sys.stderr,
+        )
     return 0 if rows else 1
 
 

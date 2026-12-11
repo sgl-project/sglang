@@ -22,17 +22,23 @@ BACKEND = "pkg.Comm"
 
 
 def frame(value):
-    return pd.DataFrame({"it": [0, 1], "rank": [0, 0], "size": [1024, 1024], "t0": [1.0, 2.0], "t1": [1.0 + value, 2.0 + value],
-                         "calls": [1, 1], "rel_l2": [0.0, 0.0], "max_abs": [0.0, 0.0]})  # fmt: skip
+    return pd.DataFrame({"it": [0, 1], "rank": [0, 0], "size": [1024, 1024],
+                         "t0": [1.0, 2.0], "t1": [1.0 + value, 2.0 + value], "calls": [1, 1],
+                         "dev_us": [None, value * 1e6], "rel_l2": [0.0, 0.0], "max_abs": [0.0, 0.0],
+                         "graph_rel_l2": [None, None], "graph_max_abs": [None, None]})  # fmt: skip
 
 
-@unittest.skipIf(importlib.util.find_spec("torch") is None, "timed_benchmark imports torch")
+@unittest.skipIf(
+    importlib.util.find_spec("torch") is None, "timed_benchmark imports torch"
+)
 class RoundsTest(unittest.TestCase):
     def run_rounds(self, tmp, n_iter, rounds):
         """Run ``n_iter`` rounds; ``rounds`` is the list of what each bench_impl call returns or raises."""
-        clock = itertools.count()  # the mocked rounds are instant, real ones end seconds apart
-        args = argparse.Namespace(reduce_backend=BACKEND, mode="eager", sizes=[1024], warmup=0, iters_small=1, iters_large=1,
-                                  ingraph_calls=1, n_iter=n_iter, raw_results_dir=tmp)  # fmt: skip
+        # The mocked rounds are instant, real ones end seconds apart.
+        clock = itertools.count()
+        args = argparse.Namespace(reduce_backend=BACKEND, mode="eager", sizes=[1024], warmup=0,
+                                  iters_small=1, iters_large=1, ingraph_calls=1, n_iter=n_iter,
+                                  raw_results_dir=tmp, device_time=True)  # fmt: skip
         with mock.patch.object(worker, "bench_impl", side_effect=rounds) as bench, \
              mock.patch.object(worker, "gather_iterations", side_effect=lambda local, group: local), \
              mock.patch.object(worker.dist, "get_rank", return_value=0), \
@@ -50,22 +56,30 @@ class RoundsTest(unittest.TestCase):
 
     def test_the_rounds_are_one_frame_written_once_with_a_timestamp_per_round(self):
         with tempfile.TemporaryDirectory() as tmp:
-            calls, writes, files, _ = self.run_rounds(tmp, 3, [frame(1.0), frame(2.0), frame(3.0)])
+            calls, writes, files, _ = self.run_rounds(
+                tmp, 3, [frame(1.0), frame(2.0), frame(3.0)]
+            )
             self.assertEqual((calls, writes, len(files)), (3, 1, 1))
             csv = pd.read_csv(files[0][2])
             self.assertEqual(len(csv), 3 * 2)
             self.assertEqual(csv["timestamp"].nunique(), 3)
             self.assertEqual(RawResults.read_meta(files[0][2]), {"tp_size": "2"})
-            self.assertEqual(list(Path(tmp).iterdir()), [files[0][2].parent])  # no staging files
+            self.assertEqual(
+                list(Path(tmp).iterdir()), [files[0][2].parent]
+            )  # no staging files
 
     def test_a_backend_that_declines_every_size_writes_nothing_and_stops_at_once(self):
         with tempfile.TemporaryDirectory() as tmp:
-            calls, writes, files, _ = self.run_rounds(tmp, 3, [frame(1.0).iloc[0:0]] * 3)
+            calls, writes, files, _ = self.run_rounds(
+                tmp, 3, [frame(1.0).iloc[0:0]] * 3
+            )
             self.assertEqual((calls, writes, files), (1, 0, []))
 
     def test_a_round_that_raises_still_writes_the_finished_rounds(self):
         with tempfile.TemporaryDirectory() as tmp:
-            calls, writes, files, error = self.run_rounds(tmp, 3, [frame(1.0), RuntimeError("boom")])
+            calls, writes, files, error = self.run_rounds(
+                tmp, 3, [frame(1.0), RuntimeError("boom")]
+            )
             self.assertIsNotNone(error)
             self.assertEqual((calls, writes, len(files)), (2, 1, 1))
             self.assertEqual(len(pd.read_csv(files[0][2])), 2)
