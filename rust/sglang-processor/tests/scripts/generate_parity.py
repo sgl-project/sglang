@@ -98,6 +98,7 @@ def serving_chat(
     server._reasoning_detector = None
     server.is_gpt_oss = server.is_gemma4 = False
     server.is_minimax_m3 = config.get("model_type") == "minimax_m3_vl"
+    server.is_gigachat4 = config.get("model_type") == "gigachat4"
     server.chat_encoding_spec = chat_encoding.resolve_chat_encoding_spec(
         hf_config=hf_config,
         tokenizer=tokenizer,

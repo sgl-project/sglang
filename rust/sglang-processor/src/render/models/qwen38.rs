@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use super::glm53::valid_documents;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, normalize_tools, pydantic_bool, split_continuation,
+    continues_final_message, engine_message, normalize_tools, split_continuation,
 };
+use crate::py::pydantic_bool;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -161,7 +162,7 @@ pub(super) fn template_args(
 
 /// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
 /// the named tool for a named `tool_choice`, and none for `"none"`.
-pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, RenderError> {
     let choice = &request["tool_choice"];
     let Some(tools) = request["tools"]
         .as_array()
@@ -186,7 +187,7 @@ pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, Stri
             }
             Ok(dump)
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, RenderError>>()?;
     if choice.is_object() {
         tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
     }
@@ -402,5 +403,55 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|(prompt, _)| prompt.into_text())),
         }
+    }
+
+    /// Buried `$defs` render hoisted to the schema's root; a schema whose hoist
+    /// only Python can tell is declined, and the fallback renders it unhoisted.
+    #[test]
+    fn tool_schemas_render_hoisted() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(
+            "{#- <function= <parameter= preserve_thinking Reasoning effort is set to -#}",
+            "{%- for tool in tools %}{{ tool.function.parameters | tojson }}\n{% endfor -%}",
+            "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n",
+            "{%- endfor -%}"
+        )}))
+        .unwrap();
+        let render = |parameters: serde_json::Value| {
+            let body = json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+            });
+            let request = serde_json::from_value(body.clone()).unwrap();
+            let args = TemplateArgs::new(&body, &HashMap::new());
+            let text = |rendered: Result<(dynamo_renderer::RenderedPrompt, String), _>| {
+                rendered.map(|(prompt, _)| prompt.into_text().lines().next().unwrap().to_owned())
+            };
+            (
+                text(formatter.render_request(body.clone(), &HashMap::new())),
+                text(formatter.render_template(&request, &args)).unwrap(),
+            )
+        };
+        let (prompt, fallback) = render(json!({
+            "properties": {"x": {"$defs": {"A": {"type": "string"}}, "$ref": "#/$defs/A"}}
+        }));
+        let hoisted = r##"{"properties": {"x": {"$defs": {"A": {"type": "string"}}, "$ref": "#/$defs/A"}}, "$defs": {"A": {"type": "string"}}}"##;
+        assert_eq!(prompt.unwrap(), hoisted);
+        assert_eq!(fallback, hoisted);
+        let (prompt, fallback) = render(json!({
+            "anyOf": [{"$defs": {"A": {"type": "string"}}}],
+            "items": {"$ref": "#/anyOf/\u{0663}"}
+        }));
+        assert!(matches!(
+            prompt,
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+        assert_eq!(
+            fallback,
+            concat!(
+                r##"{"anyOf": [{"$defs": {"A": {"type": "string"}}}], "items": {"$ref": "#/anyOf/"##,
+                "\u{0663}\"}}"
+            )
+        );
     }
 }
