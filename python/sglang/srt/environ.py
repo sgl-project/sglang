@@ -1529,6 +1529,7 @@ class Envs:
     # autotuning runs, whose profiles already size small batches. A forward that
     # exceeds it on any EP rank, or extends on any DP rank, uses the main one.
     SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK = EnvInt(0)
+    SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH = EnvBool(False)
     # Opt-in in-kernel FC2 top-k reduce (cross-rank REDG atomic-add) for the
     # cutedsl mega kernels (NVFP4 W4A4 / W4A16 and MXFP8). Permits in-kernel
     # reduction; FlashInfer's tuning profile may still select external reduction.
