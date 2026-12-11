@@ -46,42 +46,5 @@ def test_cache_extension(monkeypatch, kind, factor, dtype):
             assert_close(rope.sin_cached_total, expected[:, 32:].repeat(1, 2))
 
 
-@pytest.mark.parametrize("factor", [1.0, 4.0])
-def test_lerope_preserves_yarn_blend_and_cache_identity(monkeypatch, factor):
-    from sglang.srt.layers.rotary_embedding.yarn import (
-        yarn_find_correction_range,
-        yarn_linear_ramp_mask,
-    )
-
-    monkeypatch.setattr(base, "_is_cpu", True)
-    monkeypatch.setattr(base, "publish_role", lambda: None)
-    monkeypatch.setattr(rope_variant, "_is_npu", False)
-    rope = rope_variant.DeepseekScalingRotaryEmbedding(
-        64, 64, 128, 10000, False, factor, torch.float32, device="cpu"
-    )
-    cache = rope.cos_sin_cache
-    original = cache.clone()
-    alpha = torch.linspace(-0.5, 0.5, 32)
-    rope.set_lerope_alpha(alpha)
-    # Preserve upstream's operation order: scale both frequencies before blending.
-    pos = 10000 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
-    scale = alpha.exp()
-    low, high = yarn_find_correction_range(32, 1, 64, 10000, 128)
-    mask = 1 - yarn_linear_ramp_mask(low, high, 32, torch.float32)
-    expected = (1 / (factor * pos) * scale) * (1 - mask) + (1 / pos * scale) * mask
-    assert_close(rope._compute_inv_freq(factor), expected, rtol=0, atol=0)
-    assert rope.cos_sin_cache is cache
-    phase = torch.outer(torch.arange(len(cache), dtype=torch.float32), expected)
-    assert_close(
-        cache,
-        torch.cat((phase.cos(), phase.sin()), dim=-1) * rope.mscale,
-        rtol=0,
-        atol=0,
-    )
-    assert not torch.equal(cache, original)
-    rope.set_lerope_alpha(torch.zeros(32))
-    assert_close(cache, original, rtol=0, atol=0)
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

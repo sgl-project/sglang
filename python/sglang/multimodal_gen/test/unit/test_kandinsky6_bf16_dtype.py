@@ -161,6 +161,14 @@ def test_qk_norm_exact_output_and_parameter_storage(dtype, width, eps):
     torch.testing.assert_close(norm.weight, reference.weight, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qk_norm_worker_keeps_exact_fused_path():
+    native = pytest.importorskip("torch.backends.python_native")
+    with native.operations_disabled("_fused_rms_norm"):
+        assert Kandinsky6QKNorm(128)._fuse_weight
+        test_qk_norm_exact_output_and_parameter_storage(torch.bfloat16, 128, 1e-5)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_qk_norm_autograd_preserves_native_math(device):
     if device == "cuda" and not torch.cuda.is_available():
