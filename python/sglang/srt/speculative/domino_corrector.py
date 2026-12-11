@@ -487,17 +487,12 @@ class TransformerCorrector(nn.Module):
             and cached.hidden_size == hidden_size
             and cached.wide.dtype == dtype
         ):
-            if not capturing:
-                self.refresh_derived_weights()
             return cached.wide
         wide = weight[:, :hidden_size].to(dtype)
         # A copy made during capture holds data only after replay: cache eager copies only.
         if not capturing:
             self._wide_head_cache = _WideHead(
-                weight=weight,
-                hidden_size=hidden_size,
-                wide=wide,
-                version=_tensor_version(weight),
+                weight=weight, hidden_size=hidden_size, wide=wide
             )
             self._direct_weight_update_error = (
                 "Direct weight updates skip post_load_weights, which refreshes the "
@@ -506,16 +501,12 @@ class TransformerCorrector(nn.Module):
         return wide
 
     def refresh_derived_weights(self) -> None:
-        """Rewrite the cached wide head in place after its weight changed (the draft's
-        ``post_load_weights``); a weight without a version counter is always copied."""
+        """Rewrite the cached wide head in place from its weight; the draft's
+        ``post_load_weights`` calls it after every load. Unconditional: loaders write
+        through ``param.data``, which does not move the weight's version counter."""
         cached = self._wide_head_cache
-        if cached is None:
-            return
-        version = _tensor_version(cached.weight)
-        if version is not None and version == cached.version:
-            return
-        cached.wide.copy_(cached.weight[:, : cached.hidden_size])
-        cached.version = version
+        if cached is not None:
+            cached.wide.copy_(cached.weight[:, : cached.hidden_size])
 
     def _propose_in_one_launch(
         self,
@@ -704,21 +695,12 @@ def _rollout_kernel_decides(
     return reason is None
 
 
-def _tensor_version(tensor: torch.Tensor) -> Optional[int]:
-    """The in-place version counter; None for an inference tensor, which has none."""
-    try:
-        return tensor._version
-    except RuntimeError:
-        return None
-
-
-class _WideHead(msgspec.Struct, kw_only=True):
+class _WideHead(msgspec.Struct, frozen=True, kw_only=True):
     """``TransformerCorrector._wide_head``'s cached copy and the weight it mirrors."""
 
     weight: torch.Tensor
     hidden_size: int
     wide: torch.Tensor
-    version: Optional[int]
 
 
 class _OneLaunchInputs(msgspec.Struct, frozen=True, kw_only=True):

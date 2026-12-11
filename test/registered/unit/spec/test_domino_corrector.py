@@ -265,8 +265,8 @@ class TestWideHead(unittest.TestCase):
         self.assertIs(model._wide_head(weight, 6, torch.float32), wide)
         # direct updates skip post_load_weights, so they are refused once a copy exists
         self.assertIsNotNone(model._direct_weight_update_error)
-        with torch.no_grad():
-            weight.mul_(2)
+        # loaders write through .data, which leaves the version counter unchanged
+        weight.data.mul_(2)
         # what a loader's post_load_weights does; captured graphs keep reading ``wide``
         model.refresh_derived_weights()
         torch.testing.assert_close(wide, weight[:, :6].float())
