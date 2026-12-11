@@ -18,7 +18,7 @@ from sglang.srt.utils.device import is_pin_memory_available
 logger = logging.getLogger(__name__)
 
 # Above glibc's 32 MiB mmap threshold every pageable copy target is fresh memory,
-# which the driver faults in on one thread; above it, stage through pinned memory.
+# which the driver faults in on one thread; such targets go through pinned memory.
 _STAGING_BYTES = 32 << 20
 # Measured on a 32 MiB chunk: eight threads already copy faster than an
 # 80-thread torch intra-op pool, at a thirtieth of its CPU time.
@@ -37,22 +37,38 @@ class _PinnedStaging(threading.local):
 _staging = _PinnedStaging()
 
 
-def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
-    """Same values as ``tensor.cpu()``; staged copies come back contiguous."""
+def copy_to_host(
+    tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Same values as ``tensor.cpu()``; staged copies come back contiguous.
+
+    ``out``, a contiguous CPU tensor of the same shape and dtype, receives the
+    copy and is returned.
+    """
+    if out is not None and (
+        out.device.type != "cpu"
+        or not out.is_contiguous()
+        or out.shape != tensor.shape
+        or out.dtype != tensor.dtype
+    ):
+        raise ValueError("out must be a contiguous CPU tensor shaped like tensor")
+    # A slice of a larger `out` is as fresh as the whole buffer.
+    target_bytes = tensor.nbytes if out is None else out.untyped_storage().nbytes()
     if (
         tensor.device.type != "cuda"
         # Measured on NVIDIA GPUs only.
         or torch.version.cuda is None
-        or tensor.nbytes <= _STAGING_BYTES
+        or target_bytes <= _STAGING_BYTES
         # Measured: one thread copies no faster than tensor.cpu().
         or _workers.get()[1] == 1
     ):
-        return tensor.cpu()
+        return tensor.cpu() if out is None else out.copy_(tensor)
     staging = _pinned_staging()
     if staging is None:
-        return tensor.cpu()
+        return tensor.cpu() if out is None else out.copy_(tensor)
     src = tensor.contiguous().view(-1).view(torch.uint8)
-    out = torch.empty(tensor.shape, dtype=tensor.dtype)
+    if out is None:
+        out = torch.empty(tensor.shape, dtype=tensor.dtype)
     out_bytes = out.view(-1).view(torch.uint8)
     for start in range(0, src.numel(), _STAGING_BYTES):
         end = min(start + _STAGING_BYTES, src.numel())

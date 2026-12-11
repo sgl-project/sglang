@@ -88,6 +88,29 @@ class TestCopyToHost(CustomTestCase):
                 self._assert_same_bytes(copy_to_host(gpu), gpu.cpu())
 
     @_nvidia_only
+    def test_chunks_land_at_their_rows_of_one_host_buffer(self):
+        """A video's chunks are copied into consecutive row slices of one host
+        buffer, at offsets that do not align with the staging chunk."""
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                rows = torch.randn(37, 24).to(dtype).cuda()
+                out = torch.empty(rows.shape, dtype=dtype)
+                for start, end in ((0, 5), (5, 18), (18, 37)):
+                    copy_to_host(rows[start:end], out=out[start:end])
+                self._assert_same_bytes(out, rows.cpu())
+
+    def test_out_must_be_a_contiguous_host_tensor_shaped_like_the_source(self):
+        source = torch.zeros(4, 6, device="cuda")
+        for name, out in {
+            "on the GPU": torch.zeros(4, 6, device="cuda"),
+            "non-contiguous": torch.zeros(6, 4).t(),
+            "another shape": torch.zeros(4, 5),
+            "another dtype": torch.zeros(4, 6, dtype=torch.float16),
+        }.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                copy_to_host(source, out=out)
+
+    @_nvidia_only
     def test_worker_start_failure_copies_inline_and_never_writes_later(self):
         """A worker that cannot start must not fail the copy or leave a job that writes later."""
         pool = _ThreadStartFails()

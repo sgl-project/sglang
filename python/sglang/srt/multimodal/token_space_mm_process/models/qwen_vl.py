@@ -1,4 +1,5 @@
 import re
+import threading
 from dataclasses import replace
 from types import MappingProxyType
 
@@ -16,9 +17,12 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     VIDEO_MAX_PIXELS,
     VIDEO_MIN_PIXELS,
     VIDEO_TOTAL_PIXELS,
-    preprocess_qwen3_vl_video_sync,
     preprocess_video_sync,
+    qwen3_vl_video_gpu_chunk_frames,
+    qwen3_vl_video_gpu_chunks,
     qwen3_vl_video_pixel_limits,
+    resize_qwen3_vl_video_frames,
+    sample_qwen3_vl_video,
 )
 from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
@@ -27,6 +31,7 @@ from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
 from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 _ITEM_VIDEO_LAYOUT_KEYS = frozenset(
@@ -213,7 +218,15 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     # Adapted from the video steps of sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor._process_mm_data_uncached;
     # per item, calling the video processor directly and adding HF's per-grid seconds.
     def process_video(
-        self, video, processor, preprocess_kwargs, video_metadata=None, **kwargs
+        self,
+        video,
+        processor,
+        preprocess_kwargs,
+        video_metadata=None,
+        *,
+        features_to_host=False,
+        pixel_values_dtype=None,
+        **kwargs,
     ):
         if kwargs.pop("use_audio_in_video", False) or preprocess_kwargs.get(
             "use_audio_in_video", False
@@ -263,6 +276,8 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 item_video_config,
                 processor_kwargs,
                 image_factor=image_factor,
+                features_to_host=features_to_host,
+                pixel_values_dtype=pixel_values_dtype,
             )
         frames, metadata = preprocess_video_sync(
             video,
@@ -379,14 +394,23 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         return options
 
     def _process_qwen3_vl_video(
-        self, video, processor, item_video_config, processor_kwargs, *, image_factor
+        self,
+        video,
+        processor,
+        item_video_config,
+        processor_kwargs,
+        *,
+        image_factor,
+        features_to_host,
+        pixel_values_dtype,
     ):
         video_processor = processor.video_processor
-        frames, metadata = preprocess_qwen3_vl_video_sync(
+        retry = self.retry_on_cpu_after_gpu_oom
+        frames, metadata, size = sample_qwen3_vl_video(
             video,
             image_factor=image_factor,
             video_config=item_video_config,
-            retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
+            retry_on_cpu_after_gpu_oom=retry,
         )
         processor_kwargs = {
             key: value
@@ -396,6 +420,30 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         # The frames are final: no second sampling or resize in the HF processor.
         processor_kwargs.update(
             do_sample_frames=False, do_resize=False, return_metadata=True
+        )
+        chunk_frames = len(frames)
+        if features_to_host and _runs_on_cuda(frames, processor_kwargs.get("device")):
+            chunk_frames = qwen3_vl_video_gpu_chunk_frames(
+                num_frames=len(frames),
+                source_size=tuple(frames.shape[-2:]),
+                target_size=size,
+                temporal_patch_size=processor_kwargs.get(
+                    "temporal_patch_size", video_processor.temporal_patch_size
+                ),
+            )
+        if chunk_frames < len(frames):
+            return _process_video_to_host_in_chunks(
+                video_processor,
+                frames=frames,
+                size=size,
+                metadata=metadata,
+                processor_kwargs=processor_kwargs,
+                chunk_frames=chunk_frames,
+                pixel_values_dtype=pixel_values_dtype,
+                retry_on_cpu=retry,
+            )
+        frames = resize_qwen3_vl_video_frames(
+            frames, size, retry_on_cpu_after_gpu_oom=retry
         )
         return retry_on_cpu_after_gpu_oom(
             lambda: dict(
@@ -408,9 +456,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                     **{**processor_kwargs, "device": "cpu"},
                 )
             ),
-            device=processor_kwargs.get("device")
-            if self.retry_on_cpu_after_gpu_oom
-            else None,
+            device=processor_kwargs.get("device") if retry else None,
             what="Qwen3-VL video processing",
         )
 
@@ -658,3 +704,145 @@ def _frame_timestamps(*, frame_indices, fps, temporal_patch_size):
         (timestamps[start] + timestamps[start + temporal_patch_size - 1]) / 2
         for start in range(0, len(timestamps), temporal_patch_size)
     ]
+
+
+def _runs_on_cuda(frames, device) -> bool:
+    return frames.is_cuda or (
+        device is not None and torch.device(device).type == "cuda"
+    )
+
+
+def _process_video_to_host_in_chunks(
+    video_processor,
+    *,
+    frames,
+    size,
+    metadata,
+    processor_kwargs,
+    chunk_frames,
+    pixel_values_dtype,
+    retry_on_cpu,
+):
+    """The video processor's output for all frames, at most `chunk_frames` per call.
+
+    Each chunk is resized, processed and copied to its rows on the host; a
+    chunk's copy runs while the GPU works on the next one, so the GPU holds one
+    chunk's working set and the previous chunk's rows, not the video's.
+    Chunks hold whole temporal patches and no step mixes frames, so unless a
+    chunk falls back to the CPU the rows equal those of one call over the whole
+    video; a CPU resize need not match the GPU one bit for bit.
+    """
+    num_frames = len(frames)
+    device = frames.device if frames.is_cuda else processor_kwargs["device"]
+    kwargs = processor_kwargs
+    temporal_patch_size = kwargs.get(
+        "temporal_patch_size", video_processor.temporal_patch_size
+    )
+    pixel_values = None
+    grid_t = 0
+    pending_copy = None
+    for start, end in qwen3_vl_video_gpu_chunks(
+        num_frames=num_frames,
+        max_chunk_frames=chunk_frames,
+        temporal_patch_size=temporal_patch_size,
+    ):
+
+        def run():
+            chunk = frames[start:end]
+            return _process_video_chunk(
+                video_processor,
+                frames=chunk if device is not None else chunk.cpu(),
+                size=size,
+                metadata=metadata,
+                processor_kwargs=kwargs,
+                pixel_values_dtype=pixel_values_dtype,
+            )
+
+        def run_on_cpu():
+            nonlocal kwargs, device
+            # The rest of the video stays on the CPU too, instead of another
+            # GPU attempt per chunk.
+            kwargs = {**processor_kwargs, "device": "cpu"}
+            device = None
+            return run()
+
+        output = retry_on_cpu_after_gpu_oom(
+            run,
+            run_on_cpu,
+            device=str(device) if retry_on_cpu and device is not None else None,
+            what="Qwen3-VL video processing",
+        )
+        chunk_grid_t, grid_h, grid_w = output["video_grid_thw"][0].tolist()
+        chunk_values = output.pop("pixel_values_videos")
+        if pixel_values is None:
+            num_patches = -(-num_frames // temporal_patch_size) * grid_h * grid_w
+            pixel_values = torch.empty(
+                (num_patches, chunk_values.shape[1]), dtype=chunk_values.dtype
+            )
+        if pending_copy is not None:
+            pending_copy.run()
+        row = grid_t * grid_h * grid_w
+        pending_copy = _ChunkHostCopy(
+            values=chunk_values, out=pixel_values[row : row + len(chunk_values)]
+        )
+        grid_t += chunk_grid_t
+        del chunk_values
+    pending_copy.run()
+    output["pixel_values_videos"] = pixel_values
+    output["video_grid_thw"] = torch.tensor(
+        [[grid_t, grid_h, grid_w]], dtype=output["video_grid_thw"].dtype
+    )
+    return output
+
+
+class _ChunkCopyStreams(threading.local):
+    def __init__(self):
+        self.by_device = {}
+
+
+_chunk_copy_streams = _ChunkCopyStreams()
+
+
+class _ChunkHostCopy:
+    """A chunk's host copy, on a side stream once the chunk's GPU work is done,
+    so that the GPU work queued after it runs meanwhile."""
+
+    def __init__(self, *, values, out):
+        self._values, self._out = values, out
+        self._ready = None
+        if values.is_cuda:
+            self._ready = torch.cuda.Event()
+            self._ready.record(torch.cuda.current_stream(values.device))
+
+    def run(self) -> None:
+        if self._ready is None:
+            copy_to_host(self._values, out=self._out)
+            return
+        streams = _chunk_copy_streams.by_device
+        stream = streams.get(self._values.device)
+        if stream is None:
+            stream = streams[self._values.device] = torch.cuda.Stream(
+                self._values.device
+            )
+        stream.wait_event(self._ready)
+        # copy_to_host returns once the rows are on the host, so the values may
+        # be freed on their own stream afterwards.
+        with torch.cuda.stream(stream):
+            copy_to_host(self._values, out=self._out)
+
+
+def _process_video_chunk(
+    video_processor, *, frames, size, metadata, processor_kwargs, pixel_values_dtype
+):
+    output = dict(
+        video_processor(
+            [resize_qwen3_vl_video_frames(frames, size)],
+            video_metadata=[metadata],
+            **processor_kwargs,
+        )
+    )
+    values = output["pixel_values_videos"]
+    # On the GPU, as the caller would cast the whole tensor before its host copy.
+    if pixel_values_dtype is not None and values.dtype == torch.float32:
+        output["pixel_values_videos"] = values.to(pixel_values_dtype)
+    return output

@@ -8,10 +8,10 @@ import torch
 import torchvision
 from torchvision.transforms import InterpolationMode
 
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.serving_preprocessing import (
     retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -324,6 +324,26 @@ def preprocess_qwen3_vl_video_sync(
     These models take frames that qwen-vl-utils already sampled and resized;
     ``image_factor`` is the patch size times the spatial merge size.
     """
+    frames, video_metadata, size = sample_qwen3_vl_video(
+        vr,
+        image_factor=image_factor,
+        video_config=video_config,
+        retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
+    )
+    video = resize_qwen3_vl_video_frames(
+        frames, size, retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom
+    )
+    return video, video_metadata
+
+
+def sample_qwen3_vl_video(
+    vr: VideoDecoderWrapper,
+    *,
+    image_factor: int,
+    video_config: dict,
+    retry_on_cpu_after_gpu_oom: bool = False,
+) -> tuple[torch.Tensor, dict, tuple[int, int]]:
+    """Sampled TCHW uint8 frames, their metadata, and the (height, width) to resize them to."""
     total_frames, video_fps = len(vr), vr.avg_fps
     nframes = smart_nframes(
         video_config, total_frames=total_frames, video_fps=video_fps
@@ -358,23 +378,74 @@ def preprocess_qwen3_vl_video_sync(
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
-    video = _resize_frames(
-        video,
-        [resized_height, resized_width],
-        retry_on_cpu_after_gpu_oom,
-        interpolation=InterpolationMode.BICUBIC,
-        antialias=True,
-    )
-    video = retry_preprocess_on_cpu(
-        lambda: video.float(),
-        lambda: video.cpu().float(),
-        device=str(video.device) if retry_on_cpu_after_gpu_oom else None,
-        what=f"Video float cast {tuple(video.shape)}",
-    )
     video_metadata = {
         "fps": video_fps,
         "frames_indices": indices,
         "total_num_frames": total_frames,
         "video_backend": "torchcodec",
     }
-    return video, video_metadata
+    return video, video_metadata, (resized_height, resized_width)
+
+
+def resize_qwen3_vl_video_frames(
+    frames: torch.Tensor,
+    size: tuple[int, int],
+    *,
+    retry_on_cpu_after_gpu_oom: bool = False,
+) -> torch.Tensor:
+    """Resize TCHW uint8 frames to float as qwen-vl-utils does, each frame on its own."""
+    video = _resize_frames(
+        frames,
+        list(size),
+        retry_on_cpu_after_gpu_oom,
+        interpolation=InterpolationMode.BICUBIC,
+        antialias=True,
+    )
+    return retry_preprocess_on_cpu(
+        lambda: video.float(),
+        lambda: video.cpu().float(),
+        device=str(video.device) if retry_on_cpu_after_gpu_oom else None,
+        what=f"Video float cast {tuple(video.shape)}",
+    )
+
+
+# GPU memory one resize-and-normalize call may take beyond the decoded frames;
+# the same as _PREPROCESS_GPU_BUDGET_BYTES for images in processors/qwen_vl.py.
+_GPU_VIDEO_CHUNK_BUDGET_BYTES = 512 << 20
+
+
+def qwen3_vl_video_gpu_chunk_frames(
+    *,
+    num_frames: int,
+    source_size: tuple[int, int],
+    target_size: tuple[int, int],
+    temporal_patch_size: int,
+) -> int:
+    """Most frames to resize and normalize on the GPU in one call, in whole temporal patches."""
+    source_pixels = source_size[0] * source_size[1]
+    target_pixels = target_size[0] * target_size[1]
+    # Measured with torchvision 0.29 and Qwen3VLVideoProcessor: four float32 RGB
+    # copies of the target frame, or the antialias pass's buffer when downscaling.
+    bytes_per_frame = 16 * max(3 * target_pixels, source_pixels)
+    frames = _GPU_VIDEO_CHUNK_BUDGET_BYTES // bytes_per_frame
+    frames = max(
+        temporal_patch_size, frames // temporal_patch_size * temporal_patch_size
+    )
+    return min(frames, num_frames)
+
+
+def qwen3_vl_video_gpu_chunks(
+    *, num_frames: int, max_chunk_frames: int, temporal_patch_size: int
+) -> list[tuple[int, int]]:
+    """Frame ranges for the fewest calls of at most `max_chunk_frames`.
+
+    Every range but the last starts and ends on a temporal patch, and the
+    ranges' patch counts differ by at most one, so no call is a small tail.
+    """
+    patches = -(-num_frames // temporal_patch_size)
+    calls = -(-num_frames // max_chunk_frames)
+    bounds = [
+        min(num_frames, index * patches // calls * temporal_patch_size)
+        for index in range(calls + 1)
+    ]
+    return list(zip(bounds, bounds[1:]))

@@ -7,8 +7,10 @@ device has to come from what the worker was handed.
 """
 
 import asyncio
+import gc
 import unittest
 import weakref
+from concurrent.futures import Future
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -16,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 import torch
 from transformers import PreTrainedTokenizerFast, Qwen2VLConfig, Qwen3VLConfig
 
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -466,12 +469,18 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
         # Only the isinstance gate reads the item; the prepare call is patched out.
         video = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
         frames = torch.zeros((2, 3, 8, 8))
+        resized = torch.ones((2, 3, 8, 8))
         metadata = {"fps": 24.0, "frames_indices": [0, 1]}
-        with patch(
-            "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
-            ".preprocess_qwen3_vl_video_sync",
-            return_value=(frames, metadata),
-        ) as prepare:
+        qwen_vl = "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
+        with (
+            patch(
+                f"{qwen_vl}.sample_qwen3_vl_video",
+                return_value=(frames, metadata, (8, 8)),
+            ) as prepare,
+            patch(
+                f"{qwen_vl}.resize_qwen3_vl_video_frames", return_value=resized
+            ) as resize,
+        ):
             output = self._qwen_strategy(Qwen3VLConfig()).process_video(
                 video,
                 SimpleNamespace(video_processor=_VideoProcessor()),
@@ -479,10 +488,107 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
                 device="cuda:0",
             )
         self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(resize.call_count, 1)
         self.assertEqual(calls, ["cuda:0", "cpu"])
-        self.assertIs(frames_seen[0], frames)
-        self.assertIs(frames_seen[1], frames)
+        self.assertIs(frames_seen[0], resized)
+        self.assertIs(frames_seen[1], resized)
         self.assertEqual(output, {"pixel_values_videos": torch.zeros(1)})
+
+    def test_qwen3_video_chunks_only_gpu_work_bound_for_the_host(self):
+        """Chunks bound the GPU working set of features headed to the host; features
+        kept on the device or hashed first, and CPU preprocessing, keep one call."""
+        calls = []
+
+        class _ValidVideoKwargs:
+            device: str
+
+        class _VideoProcessor:
+            valid_kwargs = _ValidVideoKwargs
+            patch_size = 16
+            merge_size = 2
+            temporal_patch_size = 2
+
+            def __call__(self, videos, video_metadata=None, **kwargs):
+                calls.append(len(videos[0]))
+                grid_t = -(-len(videos[0]) // 2)
+                return {
+                    "pixel_values_videos": torch.zeros((grid_t * 4, 3)),
+                    "video_grid_thw": torch.tensor([[grid_t, 2, 2]]),
+                }
+
+        video = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
+        frames = torch.zeros((6, 3, 8, 8), dtype=torch.uint8)
+        metadata = {"fps": 24.0, "frames_indices": list(range(6))}
+        qwen_vl = "sglang.srt.multimodal.token_space_mm_process.models.qwen_vl"
+        for features_to_host, device, expected in (
+            (True, "cuda:0", [2, 2, 2]),
+            (False, "cuda:0", [6]),
+            (True, "cpu", [6]),
+        ):
+            calls.clear()
+            with (
+                self.subTest(features_to_host=features_to_host, device=device),
+                patch(
+                    f"{qwen_vl}.sample_qwen3_vl_video",
+                    return_value=(frames, metadata, (8, 8)),
+                ),
+                patch(
+                    f"{qwen_vl}.resize_qwen3_vl_video_frames",
+                    side_effect=lambda frames, size, **kwargs: frames,
+                ),
+                patch(f"{qwen_vl}.qwen3_vl_video_gpu_chunk_frames", return_value=2),
+            ):
+                output = self._qwen_strategy(Qwen3VLConfig()).process_video(
+                    video,
+                    SimpleNamespace(video_processor=_VideoProcessor()),
+                    {},
+                    device=device,
+                    features_to_host=features_to_host,
+                )
+            self.assertEqual(calls, expected)
+            self.assertEqual(output["video_grid_thw"].tolist(), [[3, 2, 2]])
+            self.assertEqual(output["pixel_values_videos"].shape, (12, 3))
+
+    def test_items_go_to_the_host_unless_kept_on_device_or_hashed_first(self):
+        """The processor tells each item whether its features go to the host, which
+        turns on chunked video preprocessing, and the dtype to cast them to."""
+        processor = TokenSpaceProcessor.for_strategy(TokenSpaceProcessStrategy)(
+            None,
+            PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
+            processor_config=MultimodalProcessorConfig(mm_processor_worker_num=1),
+        )
+        self.addCleanup(processor.shutdown)
+        processor._pixel_values_dtype = torch.bfloat16
+        for keep_on_device, hash_first, to_host in (
+            (False, False, True),
+            (True, False, False),
+            (False, True, False),
+        ):
+            processor.keep_mm_features_on_device = keep_on_device
+            processor.precompute_hash_before_cpu_transfer = hash_first
+            with (
+                self.subTest(keep_on_device=keep_on_device, hash_first=hash_first),
+                patch.object(
+                    processor.strategy,
+                    "resolve_media_options",
+                    return_value={Modality.VIDEO: {}},
+                ),
+                patch.object(
+                    processor.strategy, "process_item", return_value={}
+                ) as process_item,
+            ):
+                processor._process_item(
+                    modality=Modality.VIDEO,
+                    item="clip.mp4",
+                    preprocess_kwargs={},
+                    request_options={},
+                    item_kwargs={},
+                    processor=None,
+                )
+            self.assertIs(process_item.call_args.kwargs["features_to_host"], to_host)
+            self.assertIs(
+                process_item.call_args.kwargs["pixel_values_dtype"], torch.bfloat16
+            )
 
     def test_retry_disabled_propagates_the_oom(self):
         """Without the strategy flag the OOM fails the item, as before #54445."""
@@ -575,6 +681,35 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
         )
         self.assertEqual(released_at_empty_cache, [True])
         self.assertEqual(calls, ["cuda:0", "cpu"])
+
+    def test_failed_attempt_in_a_reference_cycle_is_released_before_the_cpu_retry(
+        self,
+    ):
+        """A video decode thread's future holds its exception, whose traceback
+        holds the frame that holds the future: refcounting never frees that
+        cycle, so the failed attempt's GPU frames stayed allocated after the OOM."""
+        held = []
+
+        def run():
+            frames = torch.empty(4)
+            held.append(weakref.ref(frames))
+            future = Future()
+            try:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            except torch.cuda.OutOfMemoryError as error:
+                future.set_exception(error)
+                raise
+
+        released_at_empty_cache = []
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with _gpu_placement(
+            empty_cache=lambda: released_at_empty_cache.append(held[0]() is None)
+        ):
+            retry_on_cpu_after_gpu_oom(
+                run, lambda: None, device="cuda:0", what="Video preprocessing"
+            )
+        self.assertEqual(released_at_empty_cache, [True])
 
     def test_non_cuda_accelerator_oom_retries_on_cpu(self):
         """An XPU or NPU out-of-memory error must reach the CPU retry, and the

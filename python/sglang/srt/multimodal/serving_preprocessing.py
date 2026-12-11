@@ -1,6 +1,7 @@
 """Where serving runs media preprocessing, and how many tokens an image takes."""
 
 import logging
+import traceback
 from typing import Callable, List, Optional, TypeVar
 
 import torch
@@ -46,6 +47,9 @@ def retry_on_cpu_after_gpu_oom(
     except RuntimeError as error:
         if not is_cuda_out_of_memory(error):
             raise
+        # Its frames may also sit in a reference cycle, as a decode thread's
+        # future holds its own traceback; only their locals hold the tensors.
+        traceback.clear_frames(error.__traceback__)
     # Retried outside the except block: its traceback keeps the failed
     # attempt's GPU tensors alive, which empty_cache could not release.
     logger.warning("%s ran out of GPU memory on %s; retrying on CPU", what, device)
