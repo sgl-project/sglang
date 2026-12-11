@@ -1,3 +1,4 @@
+import inspect
 from functools import lru_cache
 from typing import Optional
 
@@ -26,12 +27,81 @@ from sglang.srt.utils.aiter import use_aiter
 _use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+
+def _is_npu_tensors(*tensors: torch.Tensor) -> bool:
+    if not tensors:
+        return False
+    dev = tensors[0].device
+    if dev.type != "npu":
+        return False
+    return all(t.device == dev for t in tensors[1:])
+
+
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
 _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+
+
+@lru_cache(None)
+def _npu_hc_combine_supports_norm() -> bool:
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+        return "norm_weight" in inspect.signature(hc_combine).parameters
+    except Exception:
+        return False
+
+
+@lru_cache(None)
+def _npu_norm_supports_general_shapes() -> bool:
+    try:
+        from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
+
+        return bool(getattr(grouped_gemma_rmsnorm, "SUPPORTS_GENERAL_SHAPES", False))
+    except Exception:
+        return False
+
+
+@lru_cache(None)
+def _npu_hc_mix_supports_general_shapes() -> bool:
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import hc_mix
+
+        return bool(getattr(hc_mix, "SUPPORTS_GENERAL_SHAPES", False))
+    except Exception:
+        return False
+
+
+@lru_cache(None)
+def _npu_hc_combine_supports_general_shapes() -> bool:
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+        return bool(getattr(hc_combine, "SUPPORTS_GENERAL_SHAPES", False))
+    except Exception:
+        return False
+
+
+@lru_cache(None)
+def _npu_hc_fused_down_supported() -> bool:
+    if not _is_npu:
+        return False
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import hc_combine, hc_mix
+
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        return (
+            not is_npu_arch35()
+            and "return_extra_rows" in inspect.signature(hc_mix).parameters
+            and "precomputed_gates" in inspect.signature(hc_combine).parameters
+        )
+    except Exception:
+        return False
 
 
 @lru_cache(None)
@@ -74,14 +144,36 @@ class GroupedGemmaRMSNorm(nn.Module):
         param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if _is_npu:
-            from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-
-            return grouped_gemma_rmsnorm(
-                x, self.weight, self.group_size, self.variance_epsilon
-            )
+        effective_group_size = (
+            self.group_size if self.group_size is not None else x.shape[-1]
+        )
         if (
-            self._jit_group_size is not None
+            _is_npu
+            and _is_npu_tensors(x, self.weight)
+            and x.ndim == 2
+            and effective_group_size > 0
+            and x.shape[1] > 0
+            and x.shape[1] % effective_group_size == 0
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+            and (
+                _npu_norm_supports_general_shapes()
+                or (effective_group_size == 2560 and x.shape[1] == 10240)
+            )
+        ):
+            try:
+                from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
+            except ImportError:
+                grouped_gemma_rmsnorm = None
+            if grouped_gemma_rmsnorm is not None:
+                return grouped_gemma_rmsnorm(
+                    x, self.weight, effective_group_size, self.variance_epsilon
+                )
+        if (
+            not _is_npu
+            and self._jit_group_size is not None
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
@@ -191,6 +283,7 @@ class GatedResidual(nn.Module):
         self._fused_hc_weight_key = None
 
         self._gate_stream = None
+        self._npu_fused_down_cache = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -221,6 +314,17 @@ class GatedResidual(nn.Module):
                 self._gate_stream = _hc_gate_stream(torch.cuda.current_device())
         else:
             self.block_inject_weight = None
+
+        if use_mix and use_combine:
+            self.input_mix_weight_down.weight.weight_loader = (
+                self._make_npu_fused_down_weight_loader()
+            )
+            self.block_inject_weight.weight.weight_loader = (
+                self._make_npu_fused_down_weight_loader()
+            )
+            self.register_load_state_dict_post_hook(
+                lambda module, _incompatible: module._sync_npu_fused_down_cache()
+            )
 
         def _mix_compute(
             hyper_input_normed: torch.Tensor,
@@ -321,6 +425,110 @@ class GatedResidual(nn.Module):
         # The fused combine never reads the normed slot.
         return mixed_input, (hyper_input, hyper_input, inject_logits)
 
+    def _make_npu_fused_down_weight_loader(self):
+        def _loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+            assert param.size() == loaded_weight.size()
+            param.data.copy_(loaded_weight)
+            self._sync_npu_fused_down_cache()
+
+        return _loader
+
+    @staticmethod
+    def _npu_fused_down_cache_key(down: torch.Tensor, bw: torch.Tensor) -> tuple:
+        return (
+            down.data_ptr(),
+            bw.data_ptr(),
+            down._version,
+            bw._version,
+            down.shape,
+            bw.shape,
+            down.dtype,
+            bw.dtype,
+            down.device,
+            bw.device,
+        )
+
+    def _sync_npu_fused_down_cache(self) -> None:
+        cached = self._npu_fused_down_cache
+        if cached is None:
+            return
+        down_mod = getattr(self, "input_mix_weight_down", None)
+        inject_mod = getattr(self, "block_inject_weight", None)
+        if down_mod is None or inject_mod is None:
+            self._npu_fused_down_cache = None
+            return
+        down = down_mod.weight
+        bw = inject_mod.weight
+        if (
+            down.dtype != torch.bfloat16
+            or bw.dtype != torch.bfloat16
+            or down.device != bw.device
+            or not down.is_contiguous()
+            or not bw.is_contiguous()
+            or down.ndim != 2
+            or bw.ndim != 2
+            or down.shape[1] != bw.shape[1]
+            or bw.shape[0] != self.hc_count
+        ):
+            self._npu_fused_down_cache = None
+            return
+        total_rows = down.shape[0] + bw.shape[0]
+        padded_rows = total_rows + ((16 - (total_rows % 16)) % 16)
+        fused = cached[1]
+        if (
+            fused.shape == (padded_rows, down.shape[1])
+            and fused.dtype == down.dtype
+            and fused.device == down.device
+        ):
+            with torch.no_grad():
+                fused[: down.shape[0]].copy_(down)
+                fused[down.shape[0] : total_rows].copy_(bw)
+                if padded_rows > total_rows:
+                    fused[total_rows:].zero_()
+            self._npu_fused_down_cache = (
+                self._npu_fused_down_cache_key(down, bw),
+                fused,
+            )
+        else:
+            self._npu_fused_down_cache = None
+
+    def _get_npu_fused_down_weight(self) -> Optional[torch.Tensor]:
+        down_mod = getattr(self, "input_mix_weight_down", None)
+        inject_mod = getattr(self, "block_inject_weight", None)
+        if not _npu_hc_fused_down_supported() or down_mod is None or inject_mod is None:
+            return None
+        down = down_mod.weight
+        bw = inject_mod.weight
+        if (
+            down.dtype != torch.bfloat16
+            or bw.dtype != torch.bfloat16
+            or down.device != bw.device
+            or not down.is_contiguous()
+            or not bw.is_contiguous()
+            or down.ndim != 2
+            or bw.ndim != 2
+            or down.shape[1] != bw.shape[1]
+            or bw.shape[0] != self.hc_count
+        ):
+            return None
+        key = self._npu_fused_down_cache_key(down, bw)
+        cached = self._npu_fused_down_cache
+        if cached is not None:
+            if cached[0] == key:
+                return cached[1]
+            self._sync_npu_fused_down_cache()
+            cached = self._npu_fused_down_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        total_rows = down.shape[0] + bw.shape[0]
+        pad = (16 - (total_rows % 16)) % 16
+        parts = [down, bw]
+        if pad > 0:
+            parts.append(down.new_zeros((pad, down.shape[1])))
+        fused = torch.cat(parts, dim=0).contiguous()
+        self._npu_fused_down_cache = (key, fused)
+        return fused
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -354,18 +562,66 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if _is_npu:
-            from sgl_kernel_npu.operators.hyper_conn import hc_mix
-
-            mixed_input = hc_mix(
+        mixed_input = None
+        partials = None
+        if (
+            _is_npu
+            and _is_npu_tensors(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
                 self.input_mix_weight_up.weight,
-                self.hc_count,
-                self.hidden_size,
-            ).to(self.params_dtype)
+            )
+            and self.hc_count >= 1
+            and self.hidden_size >= 1
+            and hyper_input_normed.ndim == 2
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.input_mix_weight_down.weight.dtype == torch.bfloat16
+            and self.input_mix_weight_up.weight.dtype == torch.bfloat16
+            and hyper_input_normed.is_contiguous()
+            and self.input_mix_weight_down.weight.is_contiguous()
+            and self.input_mix_weight_up.weight.is_contiguous()
+            and (
+                _npu_hc_mix_supports_general_shapes()
+                or (
+                    self.hc_count == 4
+                    and self.hidden_size == 2560
+                    and self.input_mix_weight_down.weight.shape[0] == 320
+                )
+            )
+        ):
+            try:
+                from sgl_kernel_npu.operators.hyper_conn import hc_mix
+            except ImportError:
+                hc_mix = None
+            if hc_mix is not None:
+                fused_down = (
+                    self._get_npu_fused_down_weight()
+                    if hyper_input_normed.shape[0] >= 8
+                    else None
+                )
+                if fused_down is not None:
+                    mixed_input, partials = hc_mix(
+                        hyper_input_normed,
+                        fused_down,
+                        self.input_mix_weight_up.weight,
+                        self.hc_count,
+                        self.hidden_size,
+                        return_extra_rows=self.hc_count,
+                    )
+                    mixed_input = mixed_input.to(self.params_dtype)
+                else:
+                    mixed_input = hc_mix(
+                        hyper_input_normed,
+                        self.input_mix_weight_down.weight,
+                        self.input_mix_weight_up.weight,
+                        self.hc_count,
+                        self.hidden_size,
+                    ).to(self.params_dtype)
+        if mixed_input is not None:
+            pass
         elif (
-            self._jit_mix_ok
+            not _is_npu
+            and self._jit_mix_ok
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and hyper_input_normed.shape[0] <= 24
@@ -386,7 +642,9 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        elif flydsl_hc_mix_supported(hyper_input_normed, self._flydsl_mix_ok()):
+        elif not _is_npu and flydsl_hc_mix_supported(
+            hyper_input_normed, self._flydsl_mix_ok()
+        ):
             from aiter.ops.flydsl.hc_mix import hc_mix, pack_hc_weights
 
             down = self.input_mix_weight_down.weight
@@ -398,7 +656,7 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
-        elif fused_hc_mix_supported(
+        elif not _is_npu and fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
@@ -436,10 +694,10 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        partials = None
         stream = self._gate_stream
         if (
-            stream is not None
+            not _is_npu
+            and stream is not None
             and hyper_input.shape[0] == 1
             and hyper_input.dtype == torch.bfloat16
             and not torch.compiler.is_compiling()
@@ -478,7 +736,8 @@ class GatedResidual(nn.Module):
             )
             return out, (sumsq if next_norm is not None else None)
         if (
-            partials is not None
+            not _is_npu
+            and partials is not None
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -499,6 +758,60 @@ class GatedResidual(nn.Module):
                 next_norm.variance_epsilon,
             )
         hyper_input_normed = residuals[1]
+        if (
+            _is_npu
+            and next_norm is not None
+            and self.block_inject_weight is not None
+            and hyper_input_normed is not None
+            and self.hc_count >= 1
+            and self.hidden_size >= 1
+            and block_output.ndim == 2
+            and block_output.shape[0] > 0
+            and hyper_input.ndim == 2
+            and hyper_input_normed.ndim == 2
+            and _is_npu_tensors(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+            )
+            and self.params_dtype == torch.bfloat16
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.shape == (self.hc_count * self.hidden_size,)
+            and next_norm.weight.dtype == torch.bfloat16
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and next_norm.weight.is_contiguous()
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
+            and self.block_inject_weight.weight.is_contiguous()
+            and _npu_hc_combine_supports_norm()
+            and (
+                _npu_hc_combine_supports_general_shapes()
+                or (self.hc_count == 4 and self.hidden_size == 2560)
+            )
+        ):
+            from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+            combine_kwargs = dict(
+                norm_weight=next_norm.weight,
+                norm_eps=next_norm.variance_epsilon,
+            )
+            if partials is not None and _npu_hc_fused_down_supported():
+                combine_kwargs["precomputed_gates"] = partials
+            return hc_combine(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+                **combine_kwargs,
+            )
         if (
             _is_hip
             and partials is None
@@ -533,7 +846,7 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
-        if partials is not None:
+        if not _is_npu and partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
             )
@@ -547,20 +860,54 @@ class GatedResidual(nn.Module):
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
 
-        if _is_npu:
-            from sgl_kernel_npu.operators.hyper_conn import hc_combine
-
-            return hc_combine(
+        if (
+            _is_npu
+            and self.block_inject_weight is not None
+            and self.hc_count >= 1
+            and self.hidden_size >= 1
+            and block_output.ndim == 2
+            and hyper_input.ndim == 2
+            and hyper_input_normed.ndim == 2
+            and _is_npu_tensors(
                 block_output,
                 hyper_input,
                 hyper_input_normed,
                 self.block_inject_weight.weight,
-                self.hc_count,
-                self.hidden_size,
-            ).to(self.params_dtype)
+            )
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
+            and self.block_inject_weight.weight.is_contiguous()
+            and (
+                _npu_hc_combine_supports_general_shapes()
+                or (self.hc_count == 4 and self.hidden_size == 2560)
+            )
+        ):
+            try:
+                from sgl_kernel_npu.operators.hyper_conn import hc_combine
+            except ImportError:
+                hc_combine = None
+            if hc_combine is not None:
+                combine_kwargs = {}
+                if partials is not None and _npu_hc_fused_down_supported():
+                    combine_kwargs["precomputed_gates"] = partials
+                return hc_combine(
+                    block_output,
+                    hyper_input,
+                    hyper_input_normed,
+                    self.block_inject_weight.weight,
+                    self.hc_count,
+                    self.hidden_size,
+                    **combine_kwargs,
+                ).to(self.params_dtype)
 
         if (
-            self._jit_combine_ok
+            not _is_npu
+            and self._jit_combine_ok
             and block_output.is_cuda
             and block_output.dtype in (torch.bfloat16, torch.float16)
             and hyper_input.dtype == block_output.dtype

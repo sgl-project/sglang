@@ -66,16 +66,16 @@ def can_fuse_qwen4_short_conv_state(
     """Return whether decode state movement can use the exact fused kernel."""
 
     return (
-        state.is_cuda
+        (state.is_cuda or state.device.type == "npu")
         and state.dtype in (torch.bfloat16, torch.float16)
         and state.dim() == 3
         and state.is_contiguous()
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
-        and state_indices.is_cuda
+        and (state_indices.is_cuda or state_indices.device.type == "npu")
         and state_indices.dtype == torch.long
         and state_indices.dim() == 1
         and state_indices.is_contiguous()
-        and x.is_cuda
+        and (x.is_cuda or x.device.type == "npu")
         and x.dtype == state.dtype
         and x.dim() == 2
         and x.is_contiguous()
@@ -92,6 +92,20 @@ def fused_qwen4_short_conv_state(
 
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
+    if state.device.type == "npu":
+        # On Ascend NPU, Triton 2D strided-width loads/stores (STATE_LEN=9) lower
+        # to scalar gather loops (~1.6 ms at B=32); native ACLNN index_select +
+        # cat + index_copy_ is ~10x faster and preserves slot 0 immutability.
+        old = state.index_select(0, state_indices)
+        conv_input = torch.cat([old, x.unsqueeze(-1)], dim=-1)
+        if x.shape[0]:
+            next_state = torch.where(
+                (state_indices != 0).view(-1, 1, 1),
+                conv_input[:, :, 1:],
+                old,
+            )
+            state.index_copy_(0, state_indices, next_state)
+        return conv_input
     state_len = state.shape[2]
     conv_input = torch.empty(
         (x.shape[0], x.shape[1], state_len + 1),

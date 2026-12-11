@@ -137,6 +137,14 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_npu = is_npu()
+_npu_fused_gate_sigmoid_mul_add = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.activation import (
+            fused_gate_sigmoid_mul_add as _npu_fused_gate_sigmoid_mul_add,
+        )
+    except ImportError:
+        pass
 _use_aiter = use_aiter()
 
 
@@ -884,10 +892,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 
+        use_npu_fused_gate = (
+            _is_npu
+            and _npu_fused_gate_sigmoid_mul_add is not None
+            and self.shared_expert_gate is not None
+            and getattr(self.shared_expert_gate, "bias", None) is None
+        )
         use_fused_gate = (
             self.shared_expert_gate is not None
             and not use_intel_amx_backend(self.shared_expert_gate)
-            and not is_npu()
+            and (not _is_npu or use_npu_fused_gate)
         )
 
         if hidden_states.shape[0] == 0:
@@ -940,7 +954,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         if shared_output is not None:
             if use_fused_gate:
-                fused_gate_sigmoid_mul_add(
+                gate_add_fn = (
+                    _npu_fused_gate_sigmoid_mul_add
+                    if use_npu_fused_gate
+                    else fused_gate_sigmoid_mul_add
+                )
+                gate_add_fn(
                     hidden_states,
                     self.shared_expert_gate.weight.squeeze(),
                     shared_output,
