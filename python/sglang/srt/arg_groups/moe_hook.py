@@ -47,16 +47,22 @@ def _flashinfer_a2a_topology_is_supported(
     ep_size: int,
     attn_dp_size: int,
     attn_dp_enabled: bool,
+    attn_cp_size: int,
     enable_layernorm_sp: bool,
 ) -> bool:
     """Return whether FlashInfer A2A has a rank-uniform source geometry.
 
-    The ordinary path obtains that geometry from DP attention. Muse prefill
-    sequence parallelism instead assigns one uniform sequence shard to every
-    TP/EP rank, so its dedicated dispatch/combine lifecycle can safely use the
-    same TP4/EP4 or TP8/EP8 process group without enabling DP attention.
+    The ordinary path obtains that geometry from DP attention. With attention
+    TP > 1 inside DP attention, each EP source sends
+    ``ceil(max DP group tokens / attn_tp_size)`` rows, which is rank-uniform as
+    well; attention CP would add sources the dispatcher does not count. Muse
+    prefill sequence parallelism instead assigns one uniform sequence shard to
+    every TP/EP rank, so its dedicated dispatch/combine lifecycle can safely use
+    the same TP4/EP4 or TP8/EP8 process group without enabling DP attention.
     """
     if attn_dp_enabled and attn_dp_size == tp_size:
+        return True
+    if attn_dp_size > 1 and attn_cp_size == 1:
         return True
     return (
         architecture == "MuseSparkForConditionalGeneration"
@@ -622,11 +628,12 @@ def handle_a2a_moe(server_args: Any):
             ep_size=view.ep_size,
             attn_dp_size=cfg.attn_dp_size,
             attn_dp_enabled=attn_dp_enabled_of(cfg),
+            attn_cp_size=view.attn_cp_size,
             enable_layernorm_sp=view.enable_layernorm_sp,
         ), (
-            "Flashinfer MoE A2A requires --attn-dp-size equal to --tp-size, "
-            "except for Muse Spark TP4/EP4 or TP8/EP8 prefill "
-            "sequence parallelism."
+            "Flashinfer MoE A2A requires DP attention (--attn-dp-size > 1) "
+            "without attention CP, except for Muse Spark TP4/EP4 or TP8/EP8 "
+            "prefill sequence parallelism."
         )
         if cfg.deepep_mode != "auto":
             logger.warning("--deepep-mode is ignored for Flashinfer MoE A2A")
