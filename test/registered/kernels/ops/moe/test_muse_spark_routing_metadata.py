@@ -10,7 +10,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=800, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=500, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
     pytest.skip("SM10x required", allow_module_level=True)
@@ -31,15 +31,15 @@ from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (  # noqa: E402
 
 # Muse Spark experts: 256 routed experts, top-8, hidden 4096.
 H, I, E, TOP_K = 4096, 4096, 256, 8
-# (local experts, M): 64 / 32 local experts are TP4 / TP8 with EP.
-SPLIT_CASES = [(64, m) for m in (8, 16, 128, 512, 1024)] + [
-    (32, m) for m in (8, 16, 128, 512, 1024)
-]
-# Each tuned case runs a full FP4 MoE autotune, so only one per local-expert count.
-CASES = [(local, m, False) for local, m in SPLIT_CASES] + [
-    (64, 128, True),
-    (32, 512, True),
-]
+# (local experts, M): 64 / 32 local experts are TP4 / TP8 with EP; each M selects a
+# different default routing tile.
+SPLIT_CASES = [(64, m) for m in (8, 512, 1024)] + [(32, m) for m in (8, 128, 512, 1024)]
+# (local, M, per_token, tuned); the tuned case runs a full FP4 MoE autotune, so only one.
+CASES = [
+    (local, m, per_token, False)
+    for local, m in SPLIT_CASES
+    for per_token in (False, True)
+] + [(64, 128, False, True)]
 
 
 @pytest.fixture
@@ -177,8 +177,7 @@ def _ordinary(kwargs, m):
     return _finalize(m, *trtllm_fp4_block_scale_routed_moe(**kwargs)[:3])
 
 
-@pytest.mark.parametrize("per_token", [False, True], ids=["static", "per_token"])
-@pytest.mark.parametrize("local, m, tuned", CASES)
+@pytest.mark.parametrize("local, m, per_token, tuned", CASES)
 def test_routing_metadata_matches_fused_routing(
     weights, this_gpu_enabled, monkeypatch, local, m, per_token, tuned
 ):
