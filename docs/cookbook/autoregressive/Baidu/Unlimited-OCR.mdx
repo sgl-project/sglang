@@ -69,7 +69,7 @@ The SGLang integration loads the standalone Unlimited-OCR architecture with SAM 
 
 ## 2. Configuration Tips
 
-- **Attention backend**: use `--attention-backend fa3 --page-size 1`. The prefill-aware SWA page table is built with token-level locations, so page size 1 is required.
+- **Attention backend**: use `--attention-backend fa3 --page-size 1`. The prefill-aware SWA page table is built with token-level locations, so page size 1 is required. For Ascend A3, see [4. Ascend A3 (NPU)](#ascend-a3).
 - **Radix cache**: keep `--disable-radix-cache` for batch OCR over different documents. If your workload repeatedly asks about the same image and prompt, remove this flag to allow prefix reuse through `PureSWARadixCache`.
 - **Long OCR generations**: keep the default prefill-aware SWA path enabled. It retains prompt and image KV while still applying a sliding window to generated text.
 - **Custom logit processor**: keep `--enable-custom-logit-processor` in the launch command.
@@ -153,3 +153,50 @@ Use lower modes to reduce prefill cost for simple images, and use `gundam` for h
     </tr>
   </tbody>
 </table>
+
+<a id="ascend-a3" />
+
+## 4. Ascend A3 (NPU)
+
+Unlimited-OCR runs on Atlas 800I A3 with the `ascend` attention backend. The validated deployment is TP1 on one A3 die; the [two-die expert-parallel deployment](#ascend-a3-ep2) below spreads the 64 routed experts across two dies.
+
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to start an A3 container with the NPU devices and driver mounts. The SGLang build must contain [PR #49522](https://github.com/sgl-project/sglang/pull/49522); build from source if the image predates it. Mount the checkpoint directory and point `--model-path` at that mounted path.
+
+```bash Command
+python -m sglang.launch_server \
+  --model-path baidu/Unlimited-OCR \
+  --device npu \
+  --attention-backend ascend \
+  --page-size 128 \
+  --context-length 32768 \
+  --mem-fraction-static 0.8 \
+  --enable-custom-logit-processor \
+  --disable-radix-cache \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+- **Page size**: `--page-size 128` is the validated value.
+- **Scheduling**: keep overlap scheduling enabled, with graph capture and chunked prefill at their defaults.
+- **Radix cache**: keep `--disable-radix-cache` for batch OCR over different documents.
+- **Scope**: data parallelism was not validated on this path.
+
+<a id="ascend-a3-ep2" />
+
+### 4.1 Two dies with expert parallelism
+
+The language backbone has 64 routed experts. To spread them across two A3 dies, set `--tp-size 2 --ep-size 2` and pick an expert-communication backend:
+
+```bash Command
+export HCCL_BUFFSIZE=512
+python -m sglang.launch_server \
+  --model-path baidu/Unlimited-OCR \
+  --device npu --attention-backend ascend \
+  --tp-size 2 --ep-size 2 --moe-a2a-backend deepep \
+  --page-size 128 --context-length 32768 \
+  --mem-fraction-static 0.8 \
+  --enable-custom-logit-processor --disable-radix-cache
+```
+
+- **`HCCL_BUFFSIZE`**: the DeepEP dispatch kernel needs about 221 MB at batch size 139. The 200 MB default fails with `aclnnCamMoeDispatchNormal ... Failed to execute tiling function`; 512 MB is enough.
+- **Backends**: `deepep` and `ascend_ops` both work. `ascend_fuseep` requires an int8-quantized checkpoint: its `fuseep_mode=2` default rejects these bf16 weights (`does not support BF16 (unquantized) weights`), and `fuseep_mode=1` fails at the first fused-MoE op because the kernel expects quantized weight types.
