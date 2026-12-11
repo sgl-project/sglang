@@ -479,6 +479,33 @@ def _slice_streaming_output_meta_info(
         meta_info[key] = meta_info[key][last_output_offset:]
 
 
+def _decode_logprob_token_texts(tokenizer, token_ids: List[int]) -> List[str]:
+    """Decode each logprob token id to its own text.
+
+    Some (remote-code) tokenizers raise for ids they cannot map, e.g. padded-vocab
+    or reserved ids that show up in top-k logprobs. This runs inside handle_loop,
+    where an exception kills the whole server, so on failure decode per id and
+    use "" for the ids that still fail.
+    """
+    # In transformers v5, batch_decode([1, 2, 3]) concatenates all tokens
+    # into one string. Wrap each ID in its own list so they decode separately.
+    ids = [[idx] for idx in token_ids]
+    try:
+        return tokenizer.batch_decode(ids)
+    except Exception:
+        texts, failed = [], []
+        for one in ids:
+            try:
+                texts.append(tokenizer.decode(one))
+            except Exception:
+                texts.append("")
+                failed.append(one[0])
+        logger.warning(
+            f"Could not detokenize logprob token ids {failed}; using empty text."
+        )
+        return texts
+
+
 def _build_flat_top_logprobs_fields(
     side: str,
     top_logprobs_val: List[Optional[List[float]]],
@@ -4381,10 +4408,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             ]
         else:
             assert self.tokenizer is not None
-            # In transformers v5, batch_decode([1, 2, 3]) concatenates all tokens
-            # into one string. Wrap each ID in its own list so they decode separately.
-            token_texts = self.tokenizer.batch_decode(
-                [[idx] for idx in token_logprobs_idx]
+            token_texts = _decode_logprob_token_texts(
+                self.tokenizer, token_logprobs_idx
             )
             return list(zip(token_logprobs_val, token_logprobs_idx, token_texts))
 
