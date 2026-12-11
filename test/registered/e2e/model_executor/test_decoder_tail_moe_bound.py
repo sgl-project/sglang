@@ -233,6 +233,169 @@ class TestDecoderTailMoeBound(CustomTestCase):
                     self.assertEqual(parent.num_token_non_padded.item(), 27)
             self.assertEqual(len(captures), 1)
 
+    def test_no_gather_dp_tail_capture_and_eager_preserve_absent_dp_counts(self):
+        """With MegaMoE + DP LM head + moe_dense_tp_size=1, capture batches have
+        global_num_tokens_gpu=None; tail entry/exit must preserve absent gather
+        metadata while clamping and restoring local MoE valid-row bounds."""
+        for rank, dp_rows, expected_local in (
+            (1, [8, 8, 8, 8], 8),
+            (1, [8, 4, 0, 8], 4),
+            (2, [8, 4, 0, 8], 0),
+        ):
+            with (
+                self.subTest(rank=rank, dp_rows=dp_rows),
+                get_parallel().override(
+                    attn_dp_size=4,
+                    attn_dp_rank=rank,
+                    attn_cp_size=1,
+                    attn_tp_size=1,
+                    attn_tp_rank=0,
+                    tp_size=4,
+                    tp_rank=rank,
+                ),
+                patch_communicator(
+                    "is_moe_input_scattered_across_dp_ranks", return_value=True
+                ),
+                patch.object(
+                    moe_utils,
+                    "is_moe_input_scattered_across_dp_ranks",
+                    return_value=True,
+                ),
+                patch_communicator("is_enable_moe_cp_allgather", return_value=False),
+            ):
+                parent = _batch()
+                parent.attn_tp_sequence_sharded = False
+                parent.global_num_tokens_cpu = None
+                parent.global_num_tokens_gpu = None
+                parent.global_num_tokens_padded_cpu = None
+                parent.global_dp_buffer_len = None
+                orig_local = parent.num_token_non_padded
+                orig_global = parent.global_num_token_non_padded
+
+                tail = DecoderReplayTail(
+                    model=SimpleNamespace(
+                        late_layer_vl_routing=False,
+                        moe_a2a_backend=SimpleNamespace(is_none=lambda: False),
+                    ),
+                    layer_ids=range(1),
+                    row_step=8,
+                    max_rows=16,
+                )
+                seen_in_body = []
+
+                def layer_stack(state, *, forward_batch, **kwargs):
+                    seen_in_body.append(
+                        (
+                            forward_batch.global_num_tokens_gpu,
+                            forward_batch.global_num_token_non_padded_cpu,
+                            int(forward_batch.global_num_token_non_padded.item()),
+                        )
+                    )
+                    return (
+                        _counter_rows(state.streams.shape[0], forward_batch),
+                        None,
+                        [],
+                    )
+
+                with (
+                    forward_context(
+                        ForwardContext(attn_backend=None), forward_batch=parent
+                    ),
+                    patch.object(tail, "_layer_stack", side_effect=layer_stack),
+                    patch.object(
+                        tail, "_break_context", side_effect=lambda batch: nullcontext()
+                    ),
+                ):
+                    live = max(expected_local, 1)
+                    value, pre, aux = tail._run_layers_eagerly(
+                        state=HcState(torch.zeros(live, 1, 1, device="cuda")),
+                        positions=torch.arange(live, device="cuda"),
+                        input_ids=torch.arange(live, device="cuda"),
+                        input_ids_global=None,
+                        forward_batch=parent,
+                        capture_dspark=False,
+                        dp_rows=dp_rows,
+                    )
+                    self.assertIsNone(pre)
+                    self.assertEqual(aux, [])
+                    self.assertEqual(len(seen_in_body), 1)
+                    self.assertIsNone(seen_in_body[0][0])
+                    self.assertEqual(seen_in_body[0][1], expected_local)
+                    self.assertEqual(seen_in_body[0][2], expected_local)
+                    self.assertIsNone(parent.global_num_tokens_gpu)
+                    self.assertIs(parent.num_token_non_padded, orig_local)
+                    self.assertIs(parent.global_num_token_non_padded, orig_global)
+                    self.assertEqual(parent.global_num_token_non_padded_cpu, 97)
+                    self.assertEqual(value.shape, (live, 3))
+                    expected_out = torch.stack(
+                        [
+                            torch.full(
+                                (live,), expected_local, dtype=torch.int32, device="cuda"
+                            ),
+                            torch.full(
+                                (live,), expected_local, dtype=torch.int32, device="cuda"
+                            ),
+                            (torch.arange(live, device="cuda") < expected_local).to(
+                                torch.int32
+                            ),
+                        ],
+                        dim=1,
+                    )
+                    torch.testing.assert_close(value, expected_out)
+
+                # Also verify real CUDA graph capture + replay on uniform no-gather counts.
+                if len(set(dp_rows)) == 1:
+                    stream = torch.cuda.Stream()
+                    state_buf = HcState(torch.zeros(live, 1, 1, device="cuda"))
+                    pos_buf = torch.arange(live, device="cuda")
+                    ids_buf = torch.arange(live, device="cuda")
+
+                    def graph_layer_stack(state, *, forward_batch, **kwargs):
+                        return (
+                            _counter_rows(state.streams.shape[0], forward_batch),
+                            None,
+                            [],
+                        )
+
+                    with (
+                        forward_context(
+                            ForwardContext(attn_backend=None), forward_batch=parent
+                        ),
+                        patch.object(tail, "_layer_stack", side_effect=graph_layer_stack),
+                        patch.object(
+                            tail, "_break_context", side_effect=lambda batch: nullcontext()
+                        ),
+                    ):
+                        stream.wait_stream(torch.cuda.current_stream())
+                        with torch.cuda.stream(stream):
+                            tail._run_layers_eagerly(
+                                state=state_buf,
+                                positions=pos_buf,
+                                input_ids=ids_buf,
+                                input_ids_global=None,
+                                forward_batch=parent,
+                                capture_dspark=False,
+                                dp_rows=dp_rows,
+                            )
+                        torch.cuda.current_stream().wait_stream(stream)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=stream):
+                            g_val, _, _ = tail._run_layers_eagerly(
+                                state=state_buf,
+                                positions=pos_buf,
+                                input_ids=ids_buf,
+                                input_ids_global=None,
+                                forward_batch=parent,
+                                capture_dspark=False,
+                                dp_rows=dp_rows,
+                            )
+                        torch.cuda.current_stream().wait_stream(stream)
+                        graph.replay()
+                        torch.cuda.synchronize()
+                        torch.testing.assert_close(g_val, expected_out)
+                        self.assertIsNone(parent.global_num_tokens_gpu)
+                        self.assertEqual(parent.global_num_token_non_padded_cpu, 97)
+
 
 if __name__ == "__main__":
     unittest.main()
