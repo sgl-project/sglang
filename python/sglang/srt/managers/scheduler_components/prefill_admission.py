@@ -53,7 +53,6 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
-    Tuple,
     Union,
 )
 
@@ -75,6 +74,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -177,15 +177,6 @@ class _PrefillPlan(msgspec.Struct, frozen=True):
     total_tokens: int
     state_slots: int
     admission: _PrefillAdmission
-
-
-class _IgnoreEosPlan(msgspec.Struct, frozen=True):
-    """An ignore-EOS prefill `add_one_req` would run, with the decode states
-    its check ran with (`PrefillAdder.req_states` once it is admitted)."""
-
-    chunk_limit: Optional[int]
-    extend_len: int
-    req_states: List[Tuple[float, int]]
 
 
 class _Refused(msgspec.Struct, frozen=True):
@@ -328,7 +319,6 @@ class PrefillAdder:
             num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
 
-        self.req_states = None
         self.can_run_list = []
         self.preempt_list = []
         # Preempted requests whose release found no way to resume them; the
@@ -343,6 +333,9 @@ class PrefillAdder:
         # hit loaded, and recomputed (None without a host hit).
         self._approved_plan = None
         self._approved_recompute_plan = None
+        # `_decode_bound`'s share of the running batch, read once a pass.
+        self._running_decode_tokens: Optional[float] = None
+        self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
@@ -449,6 +442,14 @@ class PrefillAdder:
             * ratio,
         )
 
+    def _admitted_decode_tokens(self, req: Req) -> int:
+        """The decode the total budget charges a request admitted whole, or a
+        chunked one once its rest is committed: clipped, or a beam group's
+        slots."""
+        return beam_decode_budget(
+            req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        )
+
     @property
     def rem_total_tokens(self):
         return self.memory_budget.remaining_total
@@ -458,10 +459,10 @@ class PrefillAdder:
         return self.memory_budget.remaining_current
 
     def _swa_new_tokens(self, req: Req) -> int:
-        """Tokens a request may still decode, for SWA headroom sizing. Mirrors
-        the remaining-then-clip order of add_one_req's max_new: clip-then-subtract
-        would zero out a request that has already generated >= CLIP tokens but
-        still has a long decode ahead, under-reserving its window."""
+        """Tokens a request may still decode, for SWA headroom sizing.
+        Remaining, then clipped: clip-then-subtract would zero out a request
+        that has already generated >= CLIP tokens but still has a long decode
+        ahead, under-reserving its window."""
         return beam_decode_budget(
             req,
             min(
@@ -483,24 +484,37 @@ class PrefillAdder:
         host_hit_tokens: int = 0,
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
-        whole-request budget may admit at a smaller limit than ``chunk_limit``."""
-        return self.memory_budget.check_prefill(
-            extend_input_len=extend_input_len,
-            total_tokens=total_tokens,
-            state_slots=state_slots,
-            request_rows=self._request_rows_for_req(req),
-            max_new_tokens=self._swa_new_tokens(req),
-            input_tokens=len(req.full_untruncated_fill_ids),
-            chunk_limit=chunk_limit,
-            window_host_hit_lengths=window_host_hit_lengths,
-            chunk_align=chunk_align,
-            host_hit_tokens=host_hit_tokens,
-            held_state_slots=(
-                self.memory_budget.request_held_state_slots(req)
-                if self.memory_budget.has_state_slots
-                else 0
-            ),
-        )
+        whole-request budget may admit at a smaller limit than ``chunk_limit``.
+        A request of an exact length (`_exact_length`) on a budget that
+        `projects_decodes` runs the exact decodes to their ends, fewest left
+        first, instead of charging them all at once."""
+
+        def check(decode_projection):
+            return self.memory_budget.check_prefill(
+                extend_input_len=extend_input_len,
+                total_tokens=total_tokens,
+                state_slots=state_slots,
+                request_rows=self._request_rows_for_req(req),
+                max_new_tokens=self._swa_new_tokens(req),
+                input_tokens=len(req.full_untruncated_fill_ids),
+                chunk_limit=chunk_limit,
+                window_host_hit_lengths=window_host_hit_lengths,
+                chunk_align=chunk_align,
+                host_hit_tokens=host_hit_tokens,
+                held_state_slots=(
+                    self.memory_budget.request_held_state_slots(req)
+                    if self.memory_budget.has_state_slots
+                    else 0
+                ),
+                decode_projection=decode_projection,
+            )
+
+        if not (self._exact_length(req) and self.memory_budget.projects_decodes):
+            return check(None)
+        # Charging every decode at once bounds the projection's peak from above:
+        # what the bound admits, the projection admits at the same limit.
+        admitted, limit = check(self._decode_bound(req))
+        return (admitted, limit) if admitted else check(self._decode_projection(req))
 
     def _refused(self) -> AddReqResult:
         """A request the memory budget refused: it waits for memory, or is
@@ -640,12 +654,9 @@ class PrefillAdder:
         compute_charge = (
             raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
         ) + replay_len
-        if is_cp_sharded_padded():
-            extend_input_len = get_cp_sharded_padded_allocation_tokens(
-                raw_extend_input_len, prefix_tokens=prefix_len
-            )
-        else:
-            extend_input_len = rounded_extend_input_len
+        extend_input_len = self._storage_tokens(
+            raw_extend_input_len, prefix_tokens=prefix_len
+        )
 
         self.memory_budget.reserve(
             0 if reuses_kv else extend_input_len,
@@ -816,24 +827,6 @@ class PrefillAdder:
             )
 
         return trunc_len
-
-    def _add_dllm_req(self, req: Req):
-        prefix_len = req.prefix_len
-        trunc_len = self._get_dllm_extend_len(req, prefix_len)
-        req.extend_end = prefix_len + trunc_len
-
-        self.can_run_list.append(req)
-
-        self._update_prefill_budget(
-            prefix_len,
-            trunc_len,
-            0,
-            req.retracted_stain,
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
-            replay_len=self._replay_len(req, prefix_len),
-        )
-        self._account_prefill_cache_admission(req, prefix_len)
 
     def _kv_shard_reserve_scratch(self, prefix_len: int, extend_len: int) -> bool:
         """Reserve scratch or return False to defer; no-op when sharding is off.
@@ -1058,13 +1051,7 @@ class PrefillAdder:
         self._update_prefill_budget(
             prefix_tokens,
             req.extend_len,
-            (
-                beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                )
-                if not truncated
-                else 0
-            ),
+            (self._admitted_decode_tokens(req) if not truncated else 0),
             req.retracted_stain,
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
@@ -1075,11 +1062,7 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
             unfinished_input_len=cand_extend_input_len - new_len,
             deferred_max_new_tokens=(
-                beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                )
-                if truncated
-                else 0
+                self._admitted_decode_tokens(req) if truncated else 0
             ),
             admitted_chunk_limit=_rem_tokens,
             # Under a chunk cap, requests are admitted after a chunk cut short;
@@ -1107,231 +1090,128 @@ class PrefillAdder:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
 
-    def _check_ignore_eos_memory(
-        self, req: Req, *, truncation_align_size: Optional[int]
-    ) -> Tuple[Optional[AddReqResult], int, Optional[int]]:
-        """The budget's checks of one ignore-EOS admission: the refusal if any,
-        the paged input, and the chunk limit the request runs and commits at."""
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+    def _decode_projection(self, req: Req) -> DecodeProjection:
+        running, admitted = self._running_reqs(), [*self.can_run_list, req]
+        # Paths are read fresh for each candidate: an earlier candidate's
+        # match may have split a node on a running path.
+        return DecodeProjection(
+            requests=self._decoding_requests([*running, *admitted]),
+            paged_input=self._paged_input(req),
+            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            upfront_tokens=self._estimated_tokens(running, running=True)
+            + self._estimated_tokens(admitted, running=False),
+            headroom=self._decode_headroom,
+        )
+
+    def _decode_bound(self, req: Req) -> DecodeProjection:
+        running_tokens = self._running_decode_tokens
+        if running_tokens is None or self._leaving:
+            running = self._running_reqs()
+            running_tokens = self._exact_tokens(running) + self._estimated_tokens(
+                running, running=True
+            )
+            if not self._leaving:
+                self._running_decode_tokens = running_tokens
+        admitted = [*self.can_run_list, req]
+        return DecodeProjection.at_once(
+            running_tokens
+            + self._exact_tokens(admitted)
+            + self._estimated_tokens(admitted, running=False),
+            paged_input=self._paged_input(req),
+            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            headroom=self._decode_headroom,
+        )
+
+    def _paged_input(self, req: Req) -> int:
+        """Rows the admitted prompts still allocate: ``req``'s whole prompt,
+        its overhead and slot reserve, and each admitted chunk's rest."""
+        rests = sum(
+            self._storage_tokens(rest, prefix_tokens=r.extend_end)
+            for r in self.can_run_list
+            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
+        )
+        prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        return (
+            self._storage_tokens(prompt_tokens, prefix_tokens=0)
+            + self.per_req_token_overhead
+            + self._request_slot_reserve_for_req(req)
+            + rests
+        )
+
+    def _storage_tokens(self, tokens: int, *, prefix_tokens: int) -> int:
         if is_cp_sharded_padded():
             # One physical page on each rank reserves a complete logical group.
-            storage_input_len = get_cp_sharded_padded_allocation_tokens(
-                cand_extend_input_len, prefix_tokens=0
+            return get_cp_sharded_padded_allocation_tokens(
+                tokens, prefix_tokens=prefix_tokens
             )
-        else:
-            storage_input_len = self.ceil_paged_tokens(cand_extend_input_len)
-        paged_input = storage_input_len + self.per_req_token_overhead
-        request_slot_reserve = self._request_slot_reserve_for_req(req)
-        paged_input += request_slot_reserve
-        max_new = min(
-            max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
-            CLIP_MAX_NEW_TOKENS,
-        )
-        chunk_limit = self.rem_chunk_tokens
-        if self.memory_budget.admits_whole_requests:
-            can_admit, chunk_limit = self._check_prefill_budget(
-                req,
-                extend_input_len=cand_extend_input_len,
-                total_tokens=(
-                    cand_extend_input_len
-                    + max_new
-                    + self.per_req_token_overhead
-                    + request_slot_reserve
-                ),
-                state_slots=self._state_slots_for_req(req),
-                window_host_hit_lengths={},
-                chunk_limit=self.rem_chunk_tokens,
-                chunk_align=truncation_align_size,
+        return self.ceil_paged_tokens(tokens)
+
+    def _running_reqs(self) -> List[Req]:
+        # A finished request still in the batch has freed its KV (see
+        # `preempt_to_schedule`).
+        if self.running_batch is None:
+            return []
+        return [
+            r
+            for r in self.running_batch.reqs
+            if not r.finished() and r not in self._leaving
+        ]
+
+    def _exact_length(self, req: Req) -> bool:
+        """Whether ``req`` decodes exactly its ``max_new_tokens``, one token a
+        step: a beam group's rows grow and finish as a group."""
+        return req.sampling_params.ignore_eos and req.beam_group is None
+
+    def _tokens_left(self, req: Req) -> int:
+        return req.sampling_params.max_new_tokens - len(req.output_ids)
+
+    def _exact_tokens(self, reqs: List[Req]) -> float:
+        """What the exact-length ``reqs`` decode to their ends, with the
+        reserve of each."""
+        tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
+        return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
+
+    def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
+        """What the other ``reqs`` may decode, as the total budget charges
+        them: a running request at the decode ratio, an admitted one whole."""
+        return sum(
+            (
+                self._get_running_request_total_token_offset(r)
+                if running
+                else self._admitted_decode_tokens(r)
             )
-            if not can_admit:
-                return self._refused(), paged_input, chunk_limit
-        if (
-            req.bidir_prefix_len >= 0
-            and chunk_limit is not None
-            and cand_extend_input_len > chunk_limit
-            and self._cuts_bidir_prompt(
-                req=req,
-                cut=req.prefix_len
-                + self.floor_chunked_tokens(
-                    trunc_len=chunk_limit, remaining=cand_extend_input_len
-                ),
+            for r in reqs
+            if not self._exact_length(r)
+        )
+
+    def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
+        """Only input prefixes are shared: the tree prefix is the lock's path;
+        the rest of the prompt and the output are the request's own."""
+        shares_prefixes = self.tree_cache.supports_prefix_sharing()
+        paths = (
+            self.tree_cache.path_token_lens([r.last_node for r in reqs])
+            if shares_prefixes
+            else [()] * len(reqs)
+        )
+        requests = []
+        for r, path in zip(reqs, paths, strict=True):
+            # With sharing, the tree owns [0, cache_protected_len); a prefix the
+            # lock path does not show (a session's) is held by its owner.
+            tree_tokens = (
+                max(sum(tokens for _, tokens in path), r.kv.cache_protected_len)
+                if shares_prefixes
+                else 0
             )
-        ):
-            return AddReqResult.OTHER, paged_input, chunk_limit
-        fits = self.memory_budget.can_allocate_prefill(
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
-            paged_input=paged_input,
-            extend_input_len=cand_extend_input_len,
-            max_new_tokens=self._swa_new_tokens(req),
-            chunk_limit=self.rem_chunk_tokens,
-            admitted_chunk_limit=chunk_limit,
-            cached_tokens=req.prefix_len,
-        )
-        refusal = None if fits else AddReqResult.NO_TOKEN
-        return refusal, paged_input, chunk_limit
-
-    def _ignore_eos_state(self, req: Req) -> Optional[Tuple[float, int]]:
-        """A request's (tokens left, tokens held) for the fixed-length decode
-        check; None when it has nothing left to decode."""
-        new_token_ratio = (
-            1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
-        )
-        tokens_left = req.sampling_params.max_new_tokens * new_token_ratio - len(
-            req.output_ids
-        )
-        if tokens_left <= 0:
-            return None
-        return tokens_left, len(req.origin_input_ids) + len(req.output_ids)
-
-    def _ignore_eos_decodes_fit(
-        self,
-        req: Req,
-        req_states: Sequence[Tuple[float, int]],
-        *,
-        paged_input: int,
-        chunk_limit: Optional[int],
-    ) -> bool:
-        # Window pools skip it: they admit a prompt in chunks it cannot hold whole,
-        # which this check, charging the whole prompt now, would refuse forever.
-        return self.is_hybrid_swa or self.memory_budget.ignore_eos_decode_fits(
-            req_states,
-            paged_input=paged_input,
-            reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
-            extend_input_len=len(req.full_untruncated_fill_ids) - req.prefix_len,
-            max_new_tokens=self._swa_new_tokens(req),
-            chunk_limit=chunk_limit,
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
-            cached_tokens=req.prefix_len,
-        )
-
-    def _ignore_eos_states(self, req: Req) -> List[Tuple[float, int]]:
-        """The decode states the fixed-length check runs with ``req`` admitted,
-        fewest tokens left first: the pass's cached ones (`req_states`), or,
-        while preemption checks a release, those of the requests that stay."""
-        if self.req_states is not None and not self._leaving:
-            states = list(self.req_states)
-            state = self._ignore_eos_state(req)
-            if state is not None:
-                i = 0
-                for i in range(len(states)):
-                    if state[0] <= states[i][0]:
-                        break
-                states.insert(i, state)
-            return states
-        running = (
-            []
-            if self.running_batch is None
-            else [r for r in self.running_batch.reqs if r not in self._leaving]
-        )
-        states = map(self._ignore_eos_state, [req, *running, *self.can_run_list])
-        return sorted((s for s in states if s is not None), key=lambda s: s[0])
-
-    def _plan_ignore_eos(
-        self,
-        req: Req,
-        *,
-        has_chunked_req: bool,
-        truncation_align_size: Optional[int],
-    ) -> _IgnoreEosPlan | _Refused:
-        refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
-            req, truncation_align_size=truncation_align_size
-        )
-        if refusal is not None:
-            return _Refused(refusal)
-        req_states = self._ignore_eos_states(req)
-        if not self._ignore_eos_decodes_fit(
-            req, req_states, paged_input=paged_input, chunk_limit=chunk_limit
-        ):
-            return _Refused(AddReqResult.NO_TOKEN)
-        extend_len = self._select_ignore_eos_extend(
-            req, chunk_limit, has_chunked_req=has_chunked_req
-        )
-        if isinstance(extend_len, AddReqResult):
-            return _Refused(extend_len)
-        return _IgnoreEosPlan(chunk_limit, extend_len, req_states)
-
-    def _run_ignore_eos(self, req: Req, plan: _IgnoreEosPlan):
-        self.req_states = plan.req_states
-        chunk_limit, extend_len = plan.chunk_limit, plan.extend_len
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        if self.dllm_config is not None:
-            self._add_dllm_req(req)
-        elif extend_len == cand_extend_input_len:
-            # Non-chunked prefill — the whole sequence is committed this iter.
-            if not self._kv_shard_reserve_scratch(
-                prefix_len=req.prefix_len,
-                extend_len=cand_extend_input_len,
-            ):
-                return AddReqResult.OTHER
-            req.extend_end = len(req.full_untruncated_fill_ids)
-            self.can_run_list.append(req)
-            self._update_prefill_budget(
-                0,
-                req.extend_len,
-                min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
-                req.retracted_stain,
-                state_slots=self._state_slots_for_req(req),
-                request_rows=self._request_rows_for_req(req),
-                request_slot_reserve=self._request_slot_reserve_for_req(req),
-                admitted_chunk_limit=chunk_limit,
-                cached_tokens=req.prefix_len,
+            requests.append(
+                DecodingRequest(
+                    tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
+                    private_tokens=len(r.origin_input_ids)
+                    + len(r.output_ids)
+                    - tree_tokens,
+                    prefix_path=path,
+                )
             )
-        else:
-            # Chunked prefill
-            # A streaming session lends its prefix even with the radix cache disabled.
-            if not self._kv_shard_reserve_scratch(
-                prefix_len=req.prefix_len, extend_len=extend_len
-            ):
-                return AddReqResult.OTHER
-
-            req.extend_end = req.prefix_len + extend_len
-            self.can_run_list.append(req)
-            self.new_chunked_req = req
-            self._update_prefill_budget(
-                0,
-                extend_len,
-                0,
-                req.retracted_stain,
-                state_slots=self._state_slots_for_req(req),
-                request_rows=self._request_rows_for_req(req),
-                request_slot_reserve=self._request_slot_reserve_for_req(
-                    req, extend_input_len=extend_len
-                ),
-                # A budget that admitted the whole request commits the rest.
-                unfinished_input_len=cand_extend_input_len - extend_len,
-                deferred_max_new_tokens=min(
-                    req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-                ),
-                admitted_chunk_limit=chunk_limit,
-                cached_tokens=req.prefix_len,
-            )
-
-        return self.budget_state()
-
-    def _select_ignore_eos_extend(
-        self, req: Req, chunk_limit: Optional[int], *, has_chunked_req: bool
-    ) -> int | AddReqResult:
-        """The extend length one ignore-EOS admission runs this pass, or the
-        refusal its compute budgets give."""
-        extend_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        if self.dllm_config is not None:
-            if self.rem_dllm_tokens <= 0:
-                return AddReqResult.OTHER
-        elif chunk_limit is not None and extend_len > chunk_limit:
-            if chunk_limit <= 0:
-                return AddReqResult.OTHER
-            if has_chunked_req:
-                # Only one unfinished chunked request can be tracked; a capped
-                # continuation leaves chunk budget to spare.
-                return AddReqResult.OTHER
-            extend_len = self.floor_chunked_tokens(chunk_limit, extend_len)
-            if extend_len <= 0:
-                return AddReqResult.OTHER
-        if (tile_stop := self._check_prefill_tile_budget(extend_len)) is not None:
-            return tile_stop
-        return extend_len
+        return requests
 
     def _prefill_delayer_allows(self, *, leaving: int = 0) -> bool:
         """Ask the prefill delayer, if any, to let this pass prefill, as it
@@ -1398,8 +1278,6 @@ class PrefillAdder:
             if not self._prefill_delayer_allows():
                 return AddReqResult.OTHER
 
-            if isinstance(plan, _IgnoreEosPlan):
-                return self._run_ignore_eos(req, plan)
             total_tokens, state_slots = plan.total_tokens, plan.state_slots
             admission = plan.admission
             if not self.memory_budget.prepare_state_slots(state_slots):
@@ -1560,7 +1438,7 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
         recompute: bool = False,
         held_locks: Optional[ExitStack] = None,
-    ) -> _PrefillPlan | _IgnoreEosPlan | _Refused:
+    ) -> _PrefillPlan | _Refused:
         """What `add_one_req` runs for ``req``, chosen without committing
         anything. Preemption asks this same check while it credits the
         requests it would release (`_as_if_released`). With ``recompute``,
@@ -1571,13 +1449,6 @@ class PrefillAdder:
 
         if self.chunked_req_waits:
             return _Refused(AddReqResult.NO_TOKEN)
-
-        if self._prices_ignore_eos_decodes(req):
-            return self._plan_ignore_eos(
-                req,
-                has_chunked_req=has_chunked_req,
-                truncation_align_size=truncation_align_size,
-            )
 
         total_tokens, state_slots = self._prefill_charge(req)
         if not self.memory_budget.state_slots_fit(state_slots):
@@ -1621,9 +1492,6 @@ class PrefillAdder:
     def _at_prefill_request_limit(self) -> bool:
         limit = self.prefill_max_requests
         return limit is not None and len(self.can_run_list) >= limit
-
-    def _prices_ignore_eos_decodes(self, req: Req) -> bool:
-        return req.sampling_params.ignore_eos and self.tree_cache.disable
 
     def _prefill_charge(self, req: Req) -> tuple[int, int]:
         """The total tokens and state slots `add_one_req` prices ``req`` at."""
@@ -1800,11 +1668,7 @@ class PrefillAdder:
                 else 0
             ),
             deferred_max_new_tokens=(
-                beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                )
-                if admission.is_chunked
-                else 0
+                self._admitted_decode_tokens(req) if admission.is_chunked else 0
             ),
             admitted_chunk_limit=admission.chunk_limit,
         )
@@ -1922,7 +1786,7 @@ class PrefillAdder:
     def _as_if_released(self, leaving: Sequence[Req]):
         """Answer admission questions as if the running ``leaving`` requests
         had been released: the budget gives back what releasing them frees
-        (`ChainPrefillBudget.released_by`), and the ignore-EOS check leaves
+        (`ChainPrefillBudget.released_by`), and the decode projection leaves
         their decodes out."""
         budget = self.memory_budget
         with budget.crediting_release(budget.released_by(leaving)):
@@ -2084,7 +1948,7 @@ class PrefillAdder:
             return plans[count] is not None
 
         counts = range(max(min_victims, 1), len(candidates) + 1)
-        if self._prices_ignore_eos_decodes(req):
+        if self._exact_length(req) and self.memory_budget.projects_decodes:
             # A decode that stays is credited with the KV it frees on finishing,
             # so releasing more can admit less.
             count = next(filter(admits_after_releasing, counts), None)
@@ -2146,5 +2010,4 @@ class PrefillAdder:
                 )
                 self.preempt_aborted.append(running_req)
         batch.filter_batch(keep_indices=keep_indices)
-        # The cached ignore-EOS states count the victims.
-        self.req_states = None
+        self._running_decode_tokens = None
