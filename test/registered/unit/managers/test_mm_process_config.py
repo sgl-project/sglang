@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 import unittest
@@ -37,6 +38,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        skip_mm_pool=False,
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
         from sglang.srt.multimodal.processors.base_processor import (
@@ -84,6 +86,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 server_args=server_args,
                 _processor=mock_hf_processor,
                 transport_mode=None,
+                skip_mm_pool=skip_mm_pool,
             )
         if proc.mm_processor_executor is not None:
             self.addCleanup(proc.mm_processor_executor.shutdown)
@@ -116,13 +119,51 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
     def test_gpu_preprocessing_path_stays_at_one_worker(self):
         """A fast image processor submits to the device the scheduler serves
         from, so a second worker there only contends for it: flat on H200 and
-        9.30 -> 4.02 req/s on GB300 for full-page images."""
+        9.30 -> 4.02 req/s on GB300 for full-page images. A single worker still
+        runs on a dedicated executor thread so it does not block the event loop."""
         from transformers import BaseImageProcessor
 
         with self._patch_platform(cuda_alike=True, device_type="cuda"):
             proc = self._make_processor(
                 {}, image_processor=MagicMock(spec=BaseImageProcessor)
             )
+        self.assertEqual(proc.mm_processor_worker_num, 1)
+        self.assertIsNotNone(proc.mm_processor_executor)
+        self.assertEqual(proc.mm_processor_executor._executor._max_workers, 1)
+
+    def test_single_worker_executor_does_not_block_event_loop(self):
+        """With mm_processor_worker_num=1, preprocessing runs off the event loop."""
+        proc = self._make_processor({}, mm_processor_worker_num=1)
+        self.assertEqual(proc.mm_processor_worker_num, 1)
+        self.assertIsNotNone(proc.mm_processor_executor)
+
+        main_thread = threading.current_thread()
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        worker_threads = []
+
+        def slow_preprocess(*, processor):
+            worker_threads.append(threading.current_thread())
+            worker_started.set()
+            if not release_worker.wait(timeout=5):
+                raise TimeoutError("event loop was blocked by slow_preprocess")
+            return processor
+
+        async def run():
+            task = asyncio.create_task(proc._run_mm_processor(slow_preprocess))
+            # Yield until the worker thread starts; this only progresses if the
+            # event loop is not blocked by slow_preprocess.
+            while not worker_started.is_set():
+                await asyncio.sleep(0.005)
+            release_worker.set()
+            await task
+
+        asyncio.run(run())
+        self.assertEqual(len(worker_threads), 1)
+        self.assertNotEqual(worker_threads[0], main_thread)
+
+    def test_skip_mm_pool_keeps_processor_inline(self):
+        proc = self._make_processor({}, skip_mm_pool=True)
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
 

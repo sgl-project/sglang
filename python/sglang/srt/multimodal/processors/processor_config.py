@@ -18,3 +18,6 @@ class MultimodalProcessorConfig(msgspec.Struct, frozen=True, kw_only=True):
     allowed_local_media_paths: Optional[list[str]] = None
     # Keep preprocessed features on the GPU; serving sets it for GPU transports.
     keep_mm_features_on_device: bool = False
+    # Run preprocessing synchronously on the caller's thread instead of using
+    # MultimodalProcessorExecutor (e.g. when skip_mm_pool=True).
+    run_mm_processor_inline: bool = False
