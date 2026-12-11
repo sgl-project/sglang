@@ -104,6 +104,7 @@ ATTENTION_BACKEND_CHOICES = [
     "cutedsl_mla",
     "trtllm_mha",
     "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops), Hopper (SM90) only, requires --page-size 64
+    "zenmargin",  # ZenMargin (https://github.com/wrencanfly/ZenMargin), two-limb NVFP4 KV cache, SM120 only, page size 64
     "minicpm_flashattn",
     "minicpm_flashinfer",
     # AMD specific
