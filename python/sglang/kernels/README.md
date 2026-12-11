@@ -22,6 +22,8 @@ sglang/kernels/
   numerics.py    # shared numerics helpers for bit-exact Triton kernels
   arch/          # current_arch(): cached facts about the local GPU (CUDA,
                  # HIP or a base DeviceArch), shared by kernels and srt
+  mono/          # building blocks of the ROCm multi-rank launches (peer
+                 # buffers, flags and tags, wave plans, inline-asm ops)
   ops/
     <group>/     # one subpackage per operator group (see list below)
   jit/           # shared JIT build/runtime infra: utils/ (incl. the Helion and

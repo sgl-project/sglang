@@ -323,10 +323,15 @@ def _rel_verify_split(
     ext_len = tl.load(qo_indptr + b + 1).to(tl.int32) - q_start
     kv_start = tl.load(kv_indptr + b).to(tl.int32)
     prefix = tl.load(kv_indptr + b + 1).to(tl.int32) - kv_start
+    # The splits cover only the keys some query can see: a window layer's prefix
+    # starts at the first query's window edge.
+    lo = 0
+    if WINDOW >= 0:
+        lo = tl.maximum(prefix - WINDOW, 0) // BN * BN
     chunk = tl.maximum(
-        tl.cdiv(tl.cdiv(prefix, SPLITS), MIN_CHUNK) * MIN_CHUNK, MIN_CHUNK
+        tl.cdiv(tl.cdiv(prefix - lo, SPLITS), MIN_CHUNK) * MIN_CHUNK, MIN_CHUNK
     )
-    s0 = split * chunk
+    s0 = lo + split * chunk
     s1 = tl.minimum(s0 + chunk, prefix)
 
     r = tl.arange(0, BM)
@@ -525,10 +530,13 @@ def rel_verify_attention(
     bm = max(16, triton.next_power_of_2(group * lp))
     batch = qo_indptr.shape[0] - 1
     # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
-    # prefixes at small batch want more splits and wider key tiles.
-    small = window < 0 and batch * kv_heads <= 4
+    # prefixes at small batch want more splits and wider key tiles; so do long
+    # windows (the DSpark drafts' 32K).
+    small = batch * kv_heads <= 4 and (window < 0 or window >= 8192)
     splits = 128 if small else 32
-    block_n = 64 if small else 32
+    # 64-key tiles with a window do not compile on gfx950 (LLVM iota_range
+    # assertion in make_amdgcn); window layers keep 32-key tiles.
+    block_n = 64 if small and window < 0 else 32
     kb = k_buf.view(-1, page_size, kv_heads, d)
     vb = v_buf.view(-1, page_size, kv_heads, d)
     mid_o = torch.empty(
