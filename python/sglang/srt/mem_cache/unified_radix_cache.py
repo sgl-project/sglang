@@ -918,10 +918,13 @@ class UnifiedRadixCache(BasePrefixCache):
             step = self.tree_core.begin_insert(params)
             while True:
                 self._apply_cache_actions(step.actions)
-                if step.result is not None:
+                result = step.result
+                if result is not None:
                     # Walk actions flow through the steps; the result is action-free.
-                    assert not step.result.cache_actions
-                    return step.result
+                    assert not result.cache_actions
+                    if self.linker is not None and not result.rotation_tail_declined:
+                        self.linker.publish_inserted_kv(result.last_device_node)
+                    return result
                 step = self.tree_core.resume_insert()
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
@@ -5420,6 +5423,8 @@ class UnifiedRadixCache(BasePrefixCache):
         writes late-layer window KV only for an extend's tail rows, so a matched
         prefix may lack it; a streaming turn borrowing its own record has it.
         """
+        if not self.supports_prefix_sharing():
+            return 0
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )
@@ -5798,6 +5803,21 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def path_device_indices(self, node: NodeId) -> torch.Tensor:
         return self.tree_core.collect_full_device_indices(node, self.root_node_handle())
+
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
+        paths: list[tuple[tuple[Any, int], ...]] = [() for _ in nodes]
+        # A session's virtual node shows no path: its slot holds the prefix.
+        shown = [
+            i
+            for i, node in enumerate(nodes)
+            if node is not None and not is_virtual_node(node)
+        ]
+        infos = self.tree_core.collect_path_info([nodes[i] for i in shown])
+        for i, path in zip(shown, infos):
+            paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
+        return paths
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""
