@@ -1302,42 +1302,73 @@ class Qwen4ThinkingTestCase(CustomTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn(b"Conflicting thinking settings for Qwen4", response.body)
 
-    def test_reasoning_summary_only_keeps_server_default_effort(self):
-        """ResponseReasoningParam defaults effort='medium', so reasoning={'summary': 'auto'}
-        must not override the server's default reasoning_effort."""
+    WEATHER_TOOLS = [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        }
+    ]
+    UNFINISHED_WEATHER_CALL = (
+        "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+    )
+
+    def _stream_store_request(self, *, request_id=None, with_tools=True):
+        kwargs = {
+            "model": "x",
+            "input": "weather?",
+            "store": True,
+            "stream": True,
+        }
+        if with_tools:
+            kwargs["tools"] = self.WEATHER_TOOLS
+        if request_id is not None:
+            kwargs["request_id"] = request_id
+        return ResponsesRequest(**kwargs)
+
+    async def _run_non_harmony_stream(self, request, gen):
+        return [
+            ev
+            async for ev in self.serving._responses_stream_generator_non_harmony(
+                request,
+                {},
+                gen,
+                "x",
+                self.tokenizer,
+                RequestResponseMetadata(request_id=request.request_id),
+                created_time=0,
+                require_reasoning=False,
+            )
+        ]
+
+    def test_reasoning_summary_only_effort_forwarding(self):
+        """Qwen4 keeps server default effort when reasoning omits effort, while
+        non-Qwen4 opt-in models retain Pydantic's default effort='medium'."""
         self.serving.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        for reasoning, expected in (
+            ({"summary": "auto"}, "low"),
+            ({"effort": "medium", "summary": "auto"}, "high"),
+        ):
+            with self.subTest(qwen4=True, reasoning=reasoning):
+                req = ResponsesRequest.model_validate(
+                    {
+                        "model": "x",
+                        "input": "hi",
+                        "store": False,
+                        "reasoning": reasoning,
+                    }
+                )
+                asyncio.run(self.serving._make_request(req, None, self.tokenizer))
+                self.assertEqual(
+                    self.tokenizer.apply_chat_template.call_args.kwargs[
+                        "reasoning_effort"
+                    ],
+                    expected,
+                )
 
-        summary_only = ResponsesRequest.model_validate(
-            {
-                "model": "x",
-                "input": "hi",
-                "store": False,
-                "reasoning": {"summary": "auto"},
-            }
-        )
-        asyncio.run(self.serving._make_request(summary_only, None, self.tokenizer))
-        self.assertEqual(
-            self.tokenizer.apply_chat_template.call_args.kwargs["reasoning_effort"],
-            "low",
-        )
-
-        explicit_medium = ResponsesRequest.model_validate(
-            {
-                "model": "x",
-                "input": "hi",
-                "store": False,
-                "reasoning": {"effort": "medium", "summary": "auto"},
-            }
-        )
-        asyncio.run(self.serving._make_request(explicit_medium, None, self.tokenizer))
-        self.assertEqual(
-            self.tokenizer.apply_chat_template.call_args.kwargs["reasoning_effort"],
-            "high",
-        )
-
-    def test_reasoning_summary_only_preserves_non_qwen4_default_effort(self):
-        """Non-Qwen4 models keep Pydantic's default effort='medium' when reasoning
-        specifies only summary, so opt-in thinking models stay enabled."""
         tm = MockTokenizerManager()
         tm.server_args.reasoning_parser = None
         template_manager = MockTemplateManager()
@@ -1345,8 +1376,7 @@ class Qwen4ThinkingTestCase(CustomTestCase):
         non_qwen4 = OpenAIServingResponses(tm, template_manager)
         self.assertFalse(non_qwen4.uses_qwen4_thinking_kwargs)
         tm.tokenizer.apply_chat_template.return_value = "rendered"
-
-        summary_only = ResponsesRequest.model_validate(
+        req = ResponsesRequest.model_validate(
             {
                 "model": "x",
                 "input": "hi",
@@ -1354,36 +1384,21 @@ class Qwen4ThinkingTestCase(CustomTestCase):
                 "reasoning": {"summary": "auto"},
             }
         )
-        asyncio.run(non_qwen4._make_request(summary_only, None, tm.tokenizer))
-        rendered = tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertTrue(rendered.get("enable_thinking"))
+        asyncio.run(non_qwen4._make_request(req, None, tm.tokenizer))
+        self.assertTrue(
+            tm.tokenizer.apply_chat_template.call_args.kwargs.get("enable_thinking")
+        )
 
     def test_streamed_tool_call_parse_error_persists_failed_response_in_store(self):
         """A streamed response.failed with store=True must be retrievable from response_store."""
         self.serving.enable_response_store = True
         self.serving.tool_call_parser = "qwen4"
         self.serving.reasoning_parser = None
-        request = ResponsesRequest(
-            model="x",
-            input="weather?",
-            store=True,
-            stream=True,
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                    },
-                }
-            ],
-        )
-        unfinished = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+        request = self._stream_store_request()
 
         async def result_gen():
             yield {
-                "text": unfinished,
+                "text": self.UNFINISHED_WEATHER_CALL,
                 "meta_info": {
                     "id": request.request_id,
                     "prompt_tokens": 5,
@@ -1393,21 +1408,10 @@ class Qwen4ThinkingTestCase(CustomTestCase):
             }
 
         async def run():
-            events = [
-                ev
-                async for ev in self.serving._responses_stream_generator_non_harmony(
-                    request,
-                    {},
-                    result_gen(),
-                    "x",
-                    self.tokenizer,
-                    RequestResponseMetadata(request_id=request.request_id),
-                    created_time=0,
-                    require_reasoning=False,
-                )
-            ]
-            stored = await self.serving.retrieve_responses(request.request_id)
-            return event_payloads(events), stored
+            events = await self._run_non_harmony_stream(request, result_gen())
+            return event_payloads(events), await self.serving.retrieve_responses(
+                request.request_id
+            )
 
         payloads, stored = asyncio.run(run())
         self.assertEqual(payloads[-1]["type"], "response.failed")
@@ -1421,8 +1425,7 @@ class Qwen4ThinkingTestCase(CustomTestCase):
     def test_duplicate_request_id_stream_failure_preserves_live_background_response(
         self,
     ):
-        """A streaming retry rejected for duplicate request_id must not overwrite an
-        existing live background response in response_store."""
+        """A duplicate-ID streaming retry must not overwrite a live background response."""
         self.serving.enable_response_store = True
         self.serving.tool_call_parser = "qwen4"
         self.serving.reasoning_parser = None
@@ -1440,13 +1443,8 @@ class Qwen4ThinkingTestCase(CustomTestCase):
             usage=None,
         )
         self.serving.response_store[bg_request.request_id] = live_response
-
-        retry_request = ResponsesRequest(
-            model="x",
-            input="first",
-            store=True,
-            stream=True,
-            request_id=bg_request.request_id,
+        retry_request = self._stream_store_request(
+            request_id=bg_request.request_id, with_tools=False
         )
 
         async def duplicate_id_gen():
@@ -1454,21 +1452,12 @@ class Qwen4ThinkingTestCase(CustomTestCase):
             yield  # pragma: no cover
 
         async def run():
-            events = [
-                ev
-                async for ev in self.serving._responses_stream_generator_non_harmony(
-                    retry_request,
-                    {},
-                    duplicate_id_gen(),
-                    "x",
-                    self.tokenizer,
-                    RequestResponseMetadata(request_id=retry_request.request_id),
-                    created_time=0,
-                    require_reasoning=False,
-                )
-            ]
-            stored = await self.serving.retrieve_responses(bg_request.request_id)
-            return event_payloads(events), stored
+            events = await self._run_non_harmony_stream(
+                retry_request, duplicate_id_gen()
+            )
+            return event_payloads(events), await self.serving.retrieve_responses(
+                bg_request.request_id
+            )
 
         payloads, stored = asyncio.run(run())
         self.assertEqual(payloads[-1]["type"], "response.failed")
@@ -1479,46 +1468,24 @@ class Qwen4ThinkingTestCase(CustomTestCase):
     def test_duplicate_request_id_retry_cannot_claim_live_foreground_stream_store_slot(
         self,
     ):
-        """A duplicate-ID retry failing while a live store=True foreground stream is
-        still running must not claim response_store before the original stream finishes."""
+        """A duplicate-ID retry failing first must not claim an active foreground stream's slot."""
         self.serving.enable_response_store = True
         self.serving.tool_call_parser = "qwen4"
         self.serving.reasoning_parser = None
 
-        orig_request = ResponsesRequest(
-            model="x",
-            input="weather?",
-            store=True,
-            stream=True,
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                    },
-                }
-            ],
+        orig_request = self._stream_store_request()
+        retry_request = self._stream_store_request(
+            request_id=orig_request.request_id, with_tools=False
         )
-        retry_request = ResponsesRequest(
-            model="x",
-            input="weather?",
-            store=True,
-            stream=True,
-            request_id=orig_request.request_id,
-        )
-        unfinished = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
 
         async def run():
-            started = asyncio.Event()
-            release = asyncio.Event()
+            started, release = asyncio.Event(), asyncio.Event()
 
             async def orig_gen():
                 started.set()
                 await release.wait()
                 yield {
-                    "text": unfinished,
+                    "text": self.UNFINISHED_WEATHER_CALL,
                     "meta_info": {
                         "id": orig_request.request_id,
                         "prompt_tokens": 5,
@@ -1531,38 +1498,14 @@ class Qwen4ThinkingTestCase(CustomTestCase):
                 raise ValueError(f"Duplicate request id {orig_request.request_id}")
                 yield  # pragma: no cover
 
-            async def consume_orig():
-                return [
-                    ev
-                    async for ev in self.serving._responses_stream_generator_non_harmony(
-                        orig_request,
-                        {},
-                        orig_gen(),
-                        "x",
-                        self.tokenizer,
-                        RequestResponseMetadata(request_id=orig_request.request_id),
-                        created_time=0,
-                        require_reasoning=False,
-                    )
-                ]
-
-            orig_task = asyncio.create_task(consume_orig())
+            orig_task = asyncio.create_task(
+                self._run_non_harmony_stream(orig_request, orig_gen())
+            )
             await started.wait()
 
-            retry_events = [
-                ev
-                async for ev in self.serving._responses_stream_generator_non_harmony(
-                    retry_request,
-                    {},
-                    duplicate_id_gen(),
-                    "x",
-                    self.tokenizer,
-                    RequestResponseMetadata(request_id=retry_request.request_id),
-                    created_time=0,
-                    require_reasoning=False,
-                )
-            ]
-            # Retry failed first, but must NOT have claimed the unoccupied store slot.
+            retry_events = await self._run_non_harmony_stream(
+                retry_request, duplicate_id_gen()
+            )
             self.assertNotIn(orig_request.request_id, self.serving.response_store)
 
             release.set()

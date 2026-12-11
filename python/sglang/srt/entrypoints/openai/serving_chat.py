@@ -514,38 +514,27 @@ def _is_qwen4_effort_off(effort: Any) -> bool:
 
 
 def _find_token_subsequence(seq: list[int], sub: list[int], start: int = 0) -> int:
-    sub_len = len(sub)
+    first, sub_len = sub[0], len(sub)
     if sub_len == 1:
-        target = sub[0]
-        for idx in range(start, len(seq)):
-            if seq[idx] == target:
-                return idx
-        return -1
-    limit = len(seq) - sub_len + 1
-    first = sub[0]
-    for idx in range(start, limit):
+        try:
+            return seq.index(first, start)
+        except ValueError:
+            return -1
+    for idx in range(start, len(seq) - sub_len + 1):
         if seq[idx] == first and seq[idx : idx + sub_len] == sub:
             return idx
     return -1
 
 
 def _rfind_token_subsequence(seq: list[int], sub: list[int]) -> int:
-    sub_len = len(sub)
-    if sub_len == 1:
-        target = sub[0]
-        for idx in range(len(seq) - 1, -1, -1):
-            if seq[idx] == target:
-                return idx
-        return -1
-    first = sub[0]
+    first, sub_len = sub[0], len(sub)
     for idx in range(len(seq) - sub_len, -1, -1):
-        if seq[idx] == first and seq[idx : idx + sub_len] == sub:
+        if seq[idx] == first and (sub_len == 1 or seq[idx : idx + sub_len] == sub):
             return idx
     return -1
 
 
 def _resolve_structural_token_ids(tokenizer: Any, token: str) -> list[int] | None:
-    """Resolve a control token to its token ID sequence without decoding text."""
     unk_id = getattr(tokenizer, "unk_token_id", None)
     convert = getattr(tokenizer, "convert_tokens_to_ids", None)
     if callable(convert):
@@ -553,25 +542,26 @@ def _resolve_structural_token_ids(tokenizer: Any, token: str) -> list[int] | Non
         if type(tid) is int and tid >= 0 and tid != unk_id:
             return [tid]
     encode = getattr(tokenizer, "encode", None)
-    if callable(encode):
+    if not callable(encode):
+        return None
+    try:
+        ids = encode(token, add_special_tokens=False)
+    except TypeError:
         try:
-            ids = encode(token, add_special_tokens=False)
-        except TypeError:
-            try:
-                ids = encode(token)
-            except Exception:
-                return None
+            ids = encode(token)
         except Exception:
             return None
-        if hasattr(ids, "tolist"):
-            ids = ids.tolist()
-        if (
-            isinstance(ids, list)
-            and ids
-            and all(type(tid) is int and tid >= 0 for tid in ids)
-            and ids != [unk_id]
-        ):
-            return ids
+    except Exception:
+        return None
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if (
+        isinstance(ids, list)
+        and ids
+        and ids != [unk_id]
+        and all(type(tid) is int and tid >= 0 for tid in ids)
+    ):
+        return ids
     return None
 
 
@@ -1408,25 +1398,20 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         return _QWEN4_THINK_START_TOKEN, _QWEN4_THINK_END_TOKEN
 
-    def _inline_think_end_token(self) -> str:
-        return self._inline_think_tokens()[1]
-
     def _qwen4_inline_thinking_enabled(self, request: ChatCompletionRequest) -> bool:
         ctk = request.chat_template_kwargs or {}
-        enable = ctk.get("enable_thinking")
-        if enable is not None:
-            return bool(enable)
-        effort = ctk.get("reasoning_effort")
-        if effort is not None:
-            return not _is_qwen4_effort_off(effort)
-        if request.reasoning_effort is not None:
-            return not _is_qwen4_effort_off(request.reasoning_effort)
-        default_enable = self.default_chat_template_kwargs.get("enable_thinking")
-        if default_enable is not None:
-            return bool(default_enable)
-        default_effort = self.default_chat_template_kwargs.get("reasoning_effort")
-        if default_effort is not None:
-            return not _is_qwen4_effort_off(default_effort)
+        for enable, effort in (
+            (ctk.get("enable_thinking"), ctk.get("reasoning_effort")),
+            (None, request.reasoning_effort),
+            (
+                self.default_chat_template_kwargs.get("enable_thinking"),
+                self.default_chat_template_kwargs.get("reasoning_effort"),
+            ),
+        ):
+            if enable is not None:
+                return bool(enable)
+            if effort is not None:
+                return not _is_qwen4_effort_off(effort)
         return True
 
     def _prompt_ids_open_inline_reasoning(
@@ -1438,12 +1423,8 @@ class OpenAIServingChat(OpenAIServingBase):
         fallback_prompt: str = "",
     ) -> bool:
         """Infer in token-ID space whether a prompt leaves generation inside <think>."""
-        if not prompt_ids:
-            return _prompt_text_opens_inline_reasoning(
-                fallback_prompt, start_token, end_token
-            )
         tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
-        if tokenizer is None:
+        if not prompt_ids or tokenizer is None:
             return _prompt_text_opens_inline_reasoning(
                 fallback_prompt, start_token, end_token
             )
@@ -1454,19 +1435,17 @@ class OpenAIServingChat(OpenAIServingBase):
             turn_start = 0
             for boundary_tok in ("<|im_start|>", "<|im_end|>"):
                 boundary_seq = _resolve_structural_token_ids(tokenizer, boundary_tok)
-                if (
-                    boundary_seq is not None
-                    and boundary_seq != start_seq
-                    and boundary_seq != end_seq
+                if boundary_seq is not None and boundary_seq not in (
+                    start_seq,
+                    end_seq,
                 ):
                     pos = _rfind_token_subsequence(prompt_ids, boundary_seq)
                     if pos != -1:
                         turn_start = max(turn_start, pos + len(boundary_seq))
             first_start = _find_token_subsequence(prompt_ids, start_seq, turn_start)
-            if first_start == -1:
-                return False
             return (
-                _find_token_subsequence(
+                first_start != -1
+                and _find_token_subsequence(
                     prompt_ids, end_seq, first_start + len(start_seq)
                 )
                 == -1
@@ -1487,15 +1466,6 @@ class OpenAIServingChat(OpenAIServingBase):
             _prompt_text_opens_inline_reasoning(decoded, start_token, end_token)
             if isinstance(decoded, str)
             else False
-        )
-
-    def _result_opens_inline_reasoning(self, result: MessageProcessingResult) -> bool:
-        start_token, end_token = self._inline_think_tokens()
-        return self._prompt_ids_open_inline_reasoning(
-            result.prompt_ids,
-            start_token,
-            end_token,
-            fallback_prompt=result.prompt if isinstance(result.prompt, str) else "",
         )
 
     def _starts_in_inline_reasoning(
@@ -1522,21 +1492,15 @@ class OpenAIServingChat(OpenAIServingBase):
             return self._prompt_ids_open_inline_reasoning(
                 request.input_ids, start_token, end_token
             )
-        if self.reasoning_parser:
-            force_reasoning = (
-                self.template_manager.force_reasoning
-                or self._get_reasoning_from_request(request)
+        force_reasoning = self.template_manager.force_reasoning or (
+            self._get_reasoning_from_request(request)
+            if self.reasoning_parser
+            else (
+                self.template_manager.chat_template_name is None
+                and self._qwen4_inline_thinking_enabled(request)
             )
-        elif self.template_manager.chat_template_name is not None:
-            force_reasoning = self.template_manager.force_reasoning
-        else:
-            force_reasoning = (
-                self.template_manager.force_reasoning
-                or self._qwen4_inline_thinking_enabled(request)
-            )
-        if not force_reasoning:
-            return False
-        return not (
+        )
+        return force_reasoning and not (
             request.continue_final_message
             and request.messages
             and request.messages[-1].role == "assistant"
@@ -2322,7 +2286,6 @@ class OpenAIServingChat(OpenAIServingBase):
         thinking_mode = self._get_reasoning_from_request(request)
         effective_tools = self._effective_tools(request)
 
-        # Prepare tool definitions for template rendering first.
         tools = None
         if effective_tools and request.tool_choice != "none":
             request.skip_special_tokens = False
@@ -2354,12 +2317,16 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             result = self._apply_conversation_template(request, is_multimodal)
 
-        # Resolve once from the rendered prompt whether generation starts inside
-        # <think>, so XGrammar (when --reasoning-parser is omitted) and inline
-        # output parsing share one source of truth.
+        # Share one prompt-derived state across XGrammar and inline output parsing.
         prompt_opens_reasoning = False
         if self.uses_qwen4_thinking_kwargs:
-            prompt_opens_reasoning = self._result_opens_inline_reasoning(result)
+            start_token, end_token = self._inline_think_tokens()
+            prompt_opens_reasoning = self._prompt_ids_open_inline_reasoning(
+                result.prompt_ids,
+                start_token,
+                end_token,
+                fallback_prompt=result.prompt if isinstance(result.prompt, str) else "",
+            )
             request._inline_reasoning_open = prompt_opens_reasoning
 
         # SGLang's ReasonerGrammarBackend owns the reasoning prefix
@@ -3207,7 +3174,7 @@ class OpenAIServingChat(OpenAIServingBase):
             if tool_call_parsing_active and self._starts_in_inline_reasoning(
                 request, tool_call_parsing=True
             ):
-                end_token = self._inline_think_end_token()
+                end_token = self._inline_think_tokens()[1]
                 inline_think_splitters = {
                     i: _InlineThinkSplitter(end_token, True) for i in range(request.n)
                 }
@@ -3740,7 +3707,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         status_code=500,
                     )
             elif self._starts_in_inline_reasoning(request):
-                head, sep, tail = text.partition(self._inline_think_end_token())
+                head, sep, tail = text.partition(self._inline_think_tokens()[1])
                 if sep:
                     inline_reasoning_prefix = head + sep
                     text = tail
