@@ -4065,6 +4065,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
             # `DFlashSparseVerify.eligible`).
             logits_output.next_token_logits = None
+            logits_output.clear_logits_layout()
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
                 accept=accept, layout=layout if run_compact else None

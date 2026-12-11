@@ -134,6 +134,130 @@ class TestLogitsLayout(CustomTestCase):
             self.assertIs(out_full.next_token_logits, full)
             self.assertIsNone(out_full.next_token_logits_layout)
 
+    def test_deferred_gather_and_local_argmax_respect_valid_vocab_size(self):
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
+            lp.valid_vocab_size = 13
+
+            # Plain finish_deferred_gather masks padded columns [13:16].
+            lp.final_logit_softcapping = None
+            lp._logits_gatherer = lambda x: torch.ones((2, 16), dtype=torch.bfloat16)
+            got_plain = lp.finish_deferred_gather(
+                torch.ones((2, 8), dtype=torch.bfloat16)
+            )
+            self.assertEqual(got_plain.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(got_plain[:, :13]).all().item())
+            self.assertTrue(torch.isneginf(got_plain[:, 13:]).all().item())
+
+            # Softcap-fused finish_deferred_gather also masks [13:16].
+            lp.final_logit_softcapping = 20.0
+            fake_tp = _FakeGroup(
+                [torch.ones((2, 8)), torch.ones((2, 8))], rank_in_group=1
+            )
+            with (
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.get_parallel",
+                    return_value=SimpleNamespace(tp_group=fake_tp),
+                ),
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.gathered_softcap_logits",
+                    side_effect=lambda g, sc, out: out.fill_(1.5),
+                ),
+            ):
+                got_sc = lp.finish_deferred_gather(torch.ones((2, 8)))
+            self.assertTrue(torch.equal(got_sc[:, :13], torch.full((2, 13), 1.5)))
+            self.assertTrue(torch.isneginf(got_sc[:, 13:]).all().item())
+
+            # deferred_local_argmax bounds valid_width by valid_vocab_size (13 - 8 = 5).
+            seen = {}
+
+            def fake_argmax(logits, softcap, valid_width, col_offset):
+                seen["valid_width"] = valid_width
+                seen["col_offset"] = col_offset
+                return torch.zeros((logits.shape[0], 2), dtype=torch.float32)
+
+            with (
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.get_parallel",
+                    return_value=SimpleNamespace(tp_group=fake_tp),
+                ),
+                mock.patch(
+                    "sglang.srt.layers.logits_processor.softcap_row_argmax",
+                    side_effect=fake_argmax,
+                ),
+            ):
+                lp.deferred_local_argmax(torch.ones((2, 8)))
+            self.assertEqual(seen, {"valid_width": 5, "col_offset": 8})
+
+    def test_to_full_edge_cases_and_sparse_verify_valid_vocab_guard(self):
+        from sglang.srt.distributed.device_communicators.vocab_exchange import (
+            gather_full_logits,
+        )
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+        from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
+
+        # Already-full logits with stale vocab layout do not double-gather or re-softcap.
+        already_full = torch.full((2, 10), 2.5, dtype=torch.float32)
+        stale_layout = LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=VocabSlice(start=0, valid=5, vocab_size=10),
+            softcap=20.0,
+            valid_vocab_size=8,
+        )
+        got = stale_layout.to_full(
+            already_full,
+            group=SimpleNamespace(
+                all_gather_into_tensor=mock.Mock(
+                    side_effect=AssertionError("must not re-gather full logits")
+                )
+            ),
+        )
+        self.assertTrue(torch.equal(got[:, :8], torch.full((2, 8), 2.5)))
+        self.assertTrue(torch.isneginf(got[:, 8:]).all().item())
+        # Original buffer was not mutated in place.
+        self.assertTrue(torch.equal(already_full, torch.full((2, 10), 2.5)))
+
+        # softcap=0.0 is treated as disabled in gather_full_logits (no div-by-zero NaN).
+        s0, s1 = torch.ones((2, 5)), torch.full((2, 5), 2.0)
+        gathered = gather_full_logits(
+            s0,
+            VocabSlice(start=0, valid=5, vocab_size=10),
+            _FakeGroup([s0, s1]),
+            softcap=0.0,
+        )
+        self.assertTrue(torch.isfinite(gathered).all().item())
+        self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
+
+        # distinct_batches=True fails loudly on to_full instead of invalid all-gather.
+        vp_layout = LogitsLayout(
+            kind="vocab",
+            group="lm_head_vp",
+            distinct_batches=True,
+            vocab=VocabSlice(start=0, valid=5, vocab_size=10),
+        )
+        with self.assertRaises(NotImplementedError):
+            vp_layout.to_full(s0, group=_FakeGroup([s0, s1]))
+
+        # DFlashSparseVerify rejects padded valid_vocab_size < vocab_size.
+        fake_lm_head = object.__new__(VocabParallelEmbedding)
+        fake_lm_head.num_embeddings_per_partition = 8
+        fake_lp = SimpleNamespace(
+            vocab_size=16, valid_vocab_size=14, final_logit_softcapping=20.0
+        )
+        with mock.patch(
+            "sglang.srt.speculative.dflash_sparse_verify.is_cuda", return_value=True
+        ):
+            self.assertIsNone(
+                DFlashSparseVerify.create(
+                    logits_processor=fake_lp,
+                    tp_size=2,
+                    has_selector=True,
+                    block_verification=False,
+                    lm_head=fake_lm_head,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

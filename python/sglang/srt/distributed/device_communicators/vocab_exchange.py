@@ -114,7 +114,12 @@ def gather_full_logits(
 ) -> torch.Tensor:
     """The FP32 ``[rows, vocab_size]`` logits the stock verify builds: all-gather,
     slice to the vocabulary, cast, and optional softcap."""
-    vocab_size = shard if isinstance(shard, int) else shard.vocab_size
+    vocab_size = (
+        shard
+        if isinstance(shard, int) and not isinstance(shard, bool)
+        else shard.vocab_size
+    )
+    softcap = softcap if softcap else None
     tp, rows = tp_group.world_size, logits.shape[0]
     if rows == 0:
         return logits.new_empty((0, vocab_size), dtype=torch.float32)
