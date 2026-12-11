@@ -197,11 +197,12 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_context_parallelism,
         handle_data_parallelism,
         handle_decode_context_parallelism,
+        handle_dense_dwdp,
         handle_dwdp,
         handle_elastic_ep,
         handle_eplb_and_dispatch,
         handle_expert_distribution_metrics,
-        handle_kda_dwdp,
+        handle_lm_head_vp,
         handle_shared_experts_tp,
     )
 
@@ -345,7 +346,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_moe_kernel_config, server_args)
     run_hook(handle_a2a_moe, server_args)
     run_hook(handle_shared_experts_tp, server_args)
-    run_hook(handle_kda_dwdp, server_args)
+    run_hook(handle_lm_head_vp, server_args)
+    run_hook(handle_dense_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
     run_hook(handle_elastic_ep, server_args)
@@ -429,5 +431,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+
+    # Reads the final speculative, overlap, offload and parallel settings.
+    from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
+
+    run_hook(validate_training_free_loop, server_args)
 
     server_args._resolution_finished = True

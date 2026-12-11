@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.base.conn import BaseKVManager, StateType
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -53,26 +53,150 @@ class TestDecodeQueueCleanup(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def test_a_request_stops_waiting_when_prefill_info_never_arrives(self):
+    def test_each_request_stops_waiting_on_its_own_15th_try(self):
+        """A dead prefill fails a waiting request on that request's 15th try, a
+        second apart; one that arrives during the outage keeps its own 15."""
+        addr = "127.0.0.1:11500"
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._max_ensure_retries = 1
-        queue._ensure_retry_interval = 0
-        queue._ensure_retry_count = {"127.0.0.1:11500": 0}
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 1.0
         queue._ensure_last_attempt_time = {}
         queue.kv_manager = MagicMock()
         queue.kv_manager.try_ensure_parallel_info.return_value = False
+        queue.kv_manager.has_parallel_info.return_value = False
+        clock = SimpleNamespace(now=0.0)
 
-        waiting = SimpleNamespace(
+        def waiting(rid):
+            return DecodeRequest(
+                req=SimpleNamespace(rid=rid),
+                kv_receiver=MagicMock(),
+                awaiting_prefill_dp_rank=True,
+            )
+
+        def poll_at(second, *reqs):
+            clock.now = float(second)
+            self.assertEqual(queue._ensure_prefill_info({addr: list(reqs)}), {})
+
+        early, late = waiting("early"), waiting("late")
+        with patch(
+            "sglang.srt.disaggregation.decode.time",
+            SimpleNamespace(monotonic=lambda: clock.now),
+        ):
+            for second in range(10):
+                poll_at(second, early)
+            for second in range(10, 14):
+                poll_at(second, early, late)
+            early.kv_receiver.abort.assert_not_called()
+            poll_at(14, early, late)
+            early.kv_receiver.abort.assert_called_once()
+            self.assertFalse(early.awaiting_prefill_dp_rank)
+            # Still throttled for the request that waits on.
+            self.assertIn(addr, queue._ensure_last_attempt_time)
+            for second in range(15, 24):
+                poll_at(second, late)
+            late.kv_receiver.abort.assert_not_called()
+            poll_at(24, late)
+        late.kv_receiver.abort.assert_called_once()
+        self.assertFalse(late.awaiting_prefill_dp_rank)
+        # The last waiter left: the address keeps no state.
+        self.assertEqual(queue._ensure_last_attempt_time, {})
+
+    def test_a_landed_background_lookup_is_taken_on_the_next_pass(self):
+        """A backend whose lookup runs in the background says when it lands;
+        the queue then asks at once instead of after the retry interval."""
+
+        class BackgroundLookup:
+            landed = False
+
+            def try_ensure_parallel_info(self, bootstrap_addr):
+                return self.landed
+
+            def has_parallel_info(self, bootstrap_addr):
+                return self.landed
+
+        addr = "127.0.0.1:11500"
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 3600
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = BackgroundLookup()
+        waiting = DecodeRequest(
             req=SimpleNamespace(rid="waiting"),
             kv_receiver=MagicMock(),
             awaiting_prefill_dp_rank=True,
         )
 
-        ready = queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
+        self.assertEqual(queue._ensure_prefill_info({addr: [waiting]}), {})
+        self.assertEqual(queue._ensure_prefill_info({addr: [waiting]}), {})
+        # Not landed: the interval still holds the second try back.
+        self.assertEqual(waiting.prefill_info_attempts, 1)
+        queue._ensure_last_attempt_time[addr] -= queue._ensure_retry_interval
+        self.assertEqual(queue._ensure_prefill_info({addr: [waiting]}), {})
+        self.assertEqual(waiting.prefill_info_attempts, 2)
+        queue.kv_manager.landed = True
+        self.assertEqual(
+            queue._ensure_prefill_info({addr: [waiting]}), {addr: [waiting]}
+        )
+        self.assertEqual(queue._ensure_last_attempt_time, {})
 
-        self.assertEqual(ready, {})
-        waiting.kv_receiver.abort.assert_called_once()
-        self.assertFalse(waiting.awaiting_prefill_dp_rank)
+    def test_a_request_after_others_left_gets_all_its_attempts(self):
+        """Attempts count per request: a request that arrives after earlier ones
+        to the address failed 14 times and left, under the same rid, is not
+        aborted while the recovered prefill's lookup lands."""
+        addr = "127.0.0.1:11500"
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 0
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = MagicMock()
+        queue.kv_manager.has_parallel_info.return_value = False
+
+        def waiting():
+            return DecodeRequest(
+                req=SimpleNamespace(rid="r"),
+                kv_receiver=MagicMock(),
+                awaiting_prefill_dp_rank=True,
+            )
+
+        gone = waiting()
+        queue.kv_manager.try_ensure_parallel_info.return_value = False
+        for _ in range(14):
+            queue._ensure_prefill_info({addr: [gone]})
+        gone.kv_receiver.abort.assert_not_called()
+
+        later = waiting()
+        # The prefill is back: the first poll starts its lookup, the next finds it.
+        queue.kv_manager.try_ensure_parallel_info.side_effect = [False, True]
+        self.assertEqual(queue._ensure_prefill_info({addr: [later]}), {})
+        self.assertEqual(queue._ensure_prefill_info({addr: [later]}), {addr: [later]})
+        later.kv_receiver.abort.assert_not_called()
+
+    def test_a_waiting_lookup_is_tried_once_per_interval(self):
+        """A backend whose call waits (Mooncake, NIXL) has no background
+        lookup to report, so the queue keeps asking once per retry interval."""
+
+        class WaitingLookup(BaseKVManager):
+            tries = 0
+
+            def __init__(self):
+                pass
+
+            def register_to_bootstrap(self):
+                pass
+
+            def try_ensure_parallel_info(self, bootstrap_addr):
+                self.tries += 1
+                return False
+
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._max_ensure_retries = 15
+        queue._ensure_retry_interval = 3600
+        queue._ensure_last_attempt_time = {}
+        queue.kv_manager = WaitingLookup()
+        waiting = DecodeRequest(req=SimpleNamespace(rid="waiting"), kv_receiver=None)
+        for _ in range(3):
+            queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
+        self.assertEqual(queue.kv_manager.tries, 1)
 
 
 class TestHeldDestinationPublication(CustomTestCase):
