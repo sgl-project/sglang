@@ -3651,7 +3651,9 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
     def test_rejects_fp4_kv_cache(self):
         for kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
             with self.subTest(kv_cache_dtype=kv_cache_dtype):
-                with self.assertRaisesRegex(ValueError, "nvfp4.*fp4_mx_block16"):
+                with self.assertRaisesRegex(
+                    ValueError, f"kv-cache-dtype={kv_cache_dtype}.*FP4 pool"
+                ):
                     self._validate_prefill_only_args(kv_cache_dtype=kv_cache_dtype)
 
     def test_rejects_platform_registered_kv_cache_dtype(self):
