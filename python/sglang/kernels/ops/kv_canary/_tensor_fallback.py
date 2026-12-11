@@ -149,6 +149,32 @@ def launch_plan_entries_tensor_fallback(
         output[:total_verify].copy_(values.to(output.dtype))
 
 
+def _gather_words(
+    *,
+    tensor_u8: torch.Tensor,
+    rows: torch.Tensor,
+    col_start: torch.Tensor,
+    read_bytes: int,
+) -> torch.Tensor:
+    """[n, read_bytes // 8] little-endian int64 words of each slot's leading read_bytes.
+
+    RealKvSource keeps read_bytes, num_bytes_per_token and the row stride 16-byte aligned, so an
+    int64 view addresses the same words with an index 8x smaller than a per-byte gather; only a
+    view whose storage offset is not 8-byte aligned takes the byte path.
+    """
+    try:
+        tensor_i64 = tensor_u8.view(torch.int64)
+    except RuntimeError:
+        tensor_i64 = None
+    if tensor_i64 is not None:
+        cols = (col_start // 8).unsqueeze(1) + torch.arange(
+            read_bytes // 8, device=rows.device
+        )
+        return tensor_i64[rows.unsqueeze(1), cols]
+    cols = col_start.unsqueeze(1) + torch.arange(read_bytes, device=rows.device)
+    return tensor_u8[rows.unsqueeze(1), cols].contiguous().view(torch.int64)
+
+
 def _real_kv_hash(
     *,
     slots: torch.Tensor,
@@ -173,16 +199,11 @@ def _real_kv_hash(
         source_slots = slots.to(source.tensor.device)
         rows = source_slots // source.page_size
         col_start = (source_slots % source.page_size) * source.num_bytes_per_token
-        cols = col_start.unsqueeze(1) + torch.arange(read_bytes, device=rows.device)
         # A per-layer view keeps unit stride in its last dim, so the bytes are gathered in place.
         tensor_u8 = source.tensor.detach().view(torch.uint8)
-        # read_bytes is a multiple of 16, so the little-endian words need no padding.
-        words = (
-            tensor_u8[rows.unsqueeze(1), cols]
-            .contiguous()
-            .view(torch.int64)
-            .to(slots.device)
-        )
+        words = _gather_words(
+            tensor_u8=tensor_u8, rows=rows, col_start=col_start, read_bytes=read_bytes
+        ).to(slots.device)
         source_hash = torch.zeros_like(slots)
         for word_idx in range(words.shape[1]):
             source_hash = _splitmix64(source_hash ^ words[:, word_idx])
@@ -316,6 +337,76 @@ class _WriteChain(NamedTuple):
     violation_rows: list[list[int]]
 
 
+class _WriteHostInputs(NamedTuple):
+    chain_position_assert: int
+    num_valid_reqs: int
+    offsets: list[int]
+    seeds: list[int]
+    seed_fields: list[list[int]]
+    slots: list[int]
+    tokens: list[int]
+    positions: list[int]
+    expected_tokens: list[int]
+    expected_positions: list[int]
+
+
+def _copy_write_inputs_to_host(
+    *,
+    buf_i64: torch.Tensor,
+    enable_chain_position_assert: torch.Tensor,
+    plan: WritePlan,
+    out_cache_loc: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    expected_input_tokens: torch.Tensor | None,
+    expected_input_positions: torch.Tensor | None,
+) -> _WriteHostInputs:
+    """One blocking D2H read for every input the host fold needs.
+
+    Sizes are capacity-bound so nothing waits on num_valid first; rows past it, and anchored
+    seeds, gather slot 0, which the fold never reads.
+    """
+    num_valid = plan.write_num_valid_reqs[:1].to(torch.int64)
+    seeds = plan.write_seed_slot_indices.to(torch.int64)
+    in_use = torch.arange(seeds.shape[0], device=seeds.device) < num_valid
+    seed_fields = buf_i64[
+        torch.where(in_use & (seeds >= 0), seeds, 0), : consts.CANARY_FIELDS_PER_SLOT
+    ]
+    parts = [
+        enable_chain_position_assert[:1],
+        num_valid,
+        plan.write_offsets,
+        seeds,
+        seed_fields,
+        out_cache_loc,
+        input_ids,
+        positions,
+    ]
+    if expected_input_tokens is not None and expected_input_positions is not None:
+        parts += [expected_input_tokens, expected_input_positions]
+    flat = torch.cat([part.reshape(-1).to(torch.int64) for part in parts]).tolist()
+
+    values: list[list[int]] = []
+    start = 0
+    for part in parts:
+        values.append(flat[start : start + part.numel()])
+        start += part.numel()
+    fields = values[4]
+    width = consts.CANARY_FIELDS_PER_SLOT
+    return _WriteHostInputs(
+        chain_position_assert=values[0][0],
+        num_valid_reqs=values[1][0],
+        offsets=values[2],
+        seeds=values[3],
+        seed_fields=[fields[i : i + width] for i in range(0, len(fields), width)],
+        slots=values[5],
+        tokens=values[6],
+        positions=values[7],
+        expected_tokens=values[8] if len(values) > 8 else [],
+        expected_positions=values[9] if len(values) > 9 else [],
+    )
+
+
 def launch_canary_write_kernel_tensor_fallback(
     *,
     context: VerifyOrWriteContext,
@@ -332,19 +423,28 @@ def launch_canary_write_kernel_tensor_fallback(
     The per-request chain hash is inherently sequential, so it is folded with host ints over one bulk copy of the launch's inputs; the slot stores and real-KV fingerprints run on device.
     """
     buf_i64 = _canary_fields(context.canary_buf)
-    chain_position_assert = int(context.enable_chain_position_assert[0]) != 0
     context.kernel_run_counter.add_(1)
 
-    active_reqs = max(
-        0,
-        min(
-            int(plan.write_num_valid_reqs[0]),
-            int(plan.write_seed_slot_indices.shape[0]),
-        ),
+    with_expected = (
+        enable_write_input_assert
+        and expected_input_tokens is not None
+        and expected_input_positions is not None
     )
+    host = _copy_write_inputs_to_host(
+        buf_i64=buf_i64,
+        enable_chain_position_assert=context.enable_chain_position_assert,
+        plan=plan,
+        out_cache_loc=out_cache_loc,
+        input_ids=input_ids,
+        positions=positions,
+        expected_input_tokens=expected_input_tokens if with_expected else None,
+        expected_input_positions=expected_input_positions if with_expected else None,
+    )
+    chain_position_assert = host.chain_position_assert != 0
+    active_reqs = max(0, min(host.num_valid_reqs, len(host.seeds)))
     if active_reqs <= 0:
         return
-    offsets = plan.write_offsets[: active_reqs + 1].tolist()
+    offsets = host.offsets[: active_reqs + 1]
     total_entries = offsets[active_reqs]
     if total_entries <= 0:
         return
@@ -358,26 +458,19 @@ def launch_canary_write_kernel_tensor_fallback(
             "kv-canary: expected input tensors must be None when enable_write_input_assert=False"
         )
 
-    seeds = plan.write_seed_slot_indices[:active_reqs].to(torch.int64)
     chain = _fold_write_chain(
         kernel_kind=int(context.kernel_kind),
         offsets=offsets,
-        seeds=seeds.tolist(),
-        seed_fields=buf_i64[
-            seeds.clamp(min=0), : consts.CANARY_FIELDS_PER_SLOT
-        ].tolist(),
-        slots=out_cache_loc[:total_entries].tolist(),
-        tokens=input_ids[:total_entries].tolist(),
-        positions=positions[:total_entries].tolist(),
+        seeds=host.seeds[:active_reqs],
+        seed_fields=host.seed_fields[:active_reqs],
+        slots=host.slots[:total_entries],
+        tokens=host.tokens[:total_entries],
+        positions=host.positions[:total_entries],
         expected_tokens=(
-            expected_input_tokens[:total_entries].tolist()
-            if enable_write_input_assert
-            else None
+            host.expected_tokens[:total_entries] if with_expected else None
         ),
         expected_positions=(
-            expected_input_positions[:total_entries].tolist()
-            if enable_write_input_assert
-            else None
+            host.expected_positions[:total_entries] if with_expected else None
         ),
         chain_position_assert=chain_position_assert,
     )

@@ -98,11 +98,22 @@ def _random_sources(
 ) -> tuple[RealKvSource, ...]:
     if mode == consts.RealKvHashMode.NONE:
         return ()
+
+    def make_tensor(page: int) -> torch.Tensor:
+        width = page * 32
+        base = torch.randint(
+            -1000, 1000, (_NUM_SLOTS // page, width + 8), dtype=torch.int16
+        ).to(device)
+        layout = rng.choice(["holed", "strided", "unaligned"])
+        if layout == "holed":
+            return base
+        # A 4-byte storage offset cannot be viewed as int64, so it takes the byte-gather path.
+        offset = 2 if layout == "unaligned" else 0
+        return base[:, offset : offset + width]
+
     return tuple(
         RealKvSource(
-            tensor=torch.randint(
-                -1000, 1000, (_NUM_SLOTS // page, page * 32), dtype=torch.int16
-            ).to(device),
+            tensor=make_tensor(page),
             page_size=page,
             num_bytes_per_token=64,
             read_bytes=rng.choice([16, 48, 64]),
