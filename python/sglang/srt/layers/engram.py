@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import errno
+import fcntl
 import functools
 import glob
 import json
@@ -730,26 +731,108 @@ def _unmap_pages(t: torch.Tensor) -> None:
 _page_cache_dropped = False
 
 
+# A file with less than this share of its pages cached is left alone: another rank
+# (or server) on this node already emptied it, and re-advising it only repeats a
+# full page-cache walk for the few pages it cannot drop.
+_RESIDENT_SKIP_FRACTION = 0.01
+
+
+@functools.cache
+def _mincore_libc() -> ctypes.CDLL:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_long,
+    )
+    libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+    libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+    return libc
+
+
+def _resident_bytes(fd: int, size: int) -> Optional[int]:
+    """Bytes of this file currently in the page cache, via mincore; None if unknown.
+
+    Mapping the file only reserves address space; mincore reads the page-cache
+    state without faulting anything in, so this costs milliseconds per file.
+    """
+    if size == 0:
+        return 0
+    try:
+        libc = _mincore_libc()
+    except (OSError, AttributeError):
+        return None
+    addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    if addr is None or addr == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        page = mmap.PAGESIZE
+        vec = (ctypes.c_ubyte * ((size + page - 1) // page))()
+        if libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec) != 0:
+            return None
+        resident = int(np.count_nonzero(np.frombuffer(vec, dtype=np.uint8) & 1))
+        return min(size, resident * page)
+    finally:
+        libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(size))
+
+
+def _drop_page_cache_of(model_path: str) -> tuple[int, int]:
+    """posix_fadvise(DONTNEED) on the cached checkpoint files under ``model_path``.
+
+    Every TP rank of every server on a node runs this against the same files. Run
+    concurrently, the invalidations contend on the same page-cache and LRU locks
+    and on the kernel-global lru_add_drain_all(), which turned a ~1 minute drop
+    into 5-19 minutes with 8 ranks per node. So the drop is serialized node-wide
+    with flock() on the model directory (the inode is shared even across
+    containers that mount the same cache), and files whose pages are already gone
+    are skipped. Only the first rank pays for the drop; the rest only check.
+
+    Returns (files advised, bytes of page cache they held).
+    """
+    lock_fd = None
+    try:
+        lock_fd = os.open(model_path, os.O_RDONLY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except OSError:
+        # No lock (unusual filesystem): drop without serializing, as before.
+        if lock_fd is not None:
+            os.close(lock_fd)
+        lock_fd = None
+    files, nbytes = 0, 0
+    try:
+        for f in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
+            try:
+                fd = os.open(f, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                size = os.fstat(fd).st_size
+                resident = _resident_bytes(fd, size)
+                if resident is not None and resident <= size * _RESIDENT_SKIP_FRACTION:
+                    continue
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                files += 1
+                nbytes += size if resident is None else resident
+            finally:
+                os.close(fd)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)  # Releases the flock.
+    return files, nbytes
+
+
 def drop_checkpoint_page_cache() -> tuple[int, int]:
-    """posix_fadvise(DONTNEED) on the checkpoint files; returns (files, bytes)."""
+    """Drop the page cache of the checkpoint files; returns (files, bytes) dropped."""
     try:
         model_path = get_model().model_path
     except (ValueError, AttributeError):
         # No published runtime context (unit tests, offline tools): nothing to drop.
         return 0, 0
-    files, nbytes = 0, 0
-    for f in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
-        try:
-            fd = os.open(f, os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            nbytes += os.fstat(fd).st_size
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            files += 1
-        finally:
-            os.close(fd)
-    return files, nbytes
+    return _drop_page_cache_of(model_path)
 
 
 def _drop_page_cache_once(reason: str) -> None:
@@ -759,9 +842,9 @@ def _drop_page_cache_once(reason: str) -> None:
     _page_cache_dropped = True
     files, nbytes = drop_checkpoint_page_cache()
     logger.info(
-        "engram host table: dropped the page cache of %d checkpoint files (%.0f GiB) %s",
-        files,
+        "engram host table: dropped %.0f GiB of page cache from %d checkpoint files %s",
         nbytes / 2**30,
+        files,
         reason,
     )
 
