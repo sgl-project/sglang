@@ -12,6 +12,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.glm47_moe_detector import (
+    _needs_argument_context,
+    get_argument_type,
+)
 from sglang.srt.function_call.utils import get_schema_properties
 
 logger = logging.getLogger(__name__)
@@ -170,6 +174,7 @@ class HunyuanDetector(BaseFormatDetector):
         self._streaming_tool_name: Optional[str] = None
         self._completed_args: Dict[str, Any] = {}
         self._streamed_json_len: int = 0
+        self._buffer_union_args = False
 
     # ------------------------------------------------------------------
     # Type-normalization helpers
@@ -271,7 +276,10 @@ class HunyuanDetector(BaseFormatDetector):
         """Unified value parser: bool → int → number → json (array/obj) → string."""
         arg_schema = HunyuanDetector._get_arg_schema(function_name, arg_key, tools)
         types = HunyuanDetector._get_types(arg_schema)
+        return HunyuanDetector._convert_value(value, types)
 
+    @staticmethod
+    def _convert_value(value: str, types: Set[str]) -> Any:
         if "boolean" in types:
             r = HunyuanDetector._try_parse_bool(value)
             if r is not None:
@@ -299,6 +307,36 @@ class HunyuanDetector(BaseFormatDetector):
         return HunyuanDetector._deserialize(value)
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _needs_oneof_context(name: str, tools: List[Tool]) -> bool:
+        return any(
+            tool.function.name == name
+            and isinstance(tool.function.parameters, dict)
+            and "oneOf" in tool.function.parameters
+            and _needs_argument_context(tool.function.parameters)
+            for tool in tools
+        )
+
+    def _parse_pairs(self, text: str, name: str, tools: List[Tool]) -> Dict[str, Any]:
+        pairs = {k.strip(): v for k, v in self.func_args_regex.findall(text)}
+        if not self._needs_oneof_context(name, tools):
+            return {
+                key: self._parse_value(raw, name, key, tools)
+                for key, raw in pairs.items()
+            }
+
+        # Resolve unambiguous siblings first, even if the discriminator comes last.
+        known = {}
+        for key, raw in pairs.items():
+            kind = get_argument_type(name, key, tools)
+            if kind:
+                known[key] = self._convert_value(raw, {kind})
+        result = {}
+        for key, raw in pairs.items():
+            kind = get_argument_type(name, key, tools, known)
+            result[key] = self._convert_value(raw, {kind}) if kind else raw
+        return result
+
     # Non-streaming
     # ------------------------------------------------------------------
 
@@ -325,10 +363,7 @@ class HunyuanDetector(BaseFormatDetector):
                     )
                     continue
 
-                arg_dict: Dict[str, Any] = {}
-                for key, value in self.func_args_regex.findall(function_args):
-                    key = key.strip()
-                    arg_dict[key] = self._parse_value(value, function_name, key, tools)
+                arg_dict = self._parse_pairs(function_args, function_name, tools)
 
                 calls.append(
                     ToolCallItem(
@@ -429,6 +464,7 @@ class HunyuanDetector(BaseFormatDetector):
                     )
 
                 self._streaming_tool_name = tool_name
+                self._buffer_union_args = self._needs_oneof_context(tool_name, tools)
                 self.current_tool_id += 1
                 while len(self.streamed_args_for_tool) <= self.current_tool_id:
                     self.streamed_args_for_tool.append("")
@@ -461,6 +497,15 @@ class HunyuanDetector(BaseFormatDetector):
             args_text = self._buffer[:end_idx]
         else:
             args_text = self._buffer
+
+        if self._buffer_union_args:
+            # A later discriminator can change the JSON type of an earlier field.
+            if not is_complete:
+                return []
+            self._completed_args = self._parse_pairs(
+                args_text, self._streaming_tool_name, tools
+            )
+            args_text = ""
 
         # 1. Absorb closed <arg_key>..<arg_value> pairs.
         last_closed_end = 0
