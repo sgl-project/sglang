@@ -267,6 +267,44 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+def _gdn_packed_decode_value_tile(
+    B: int,
+    HV: int,
+    K: int,
+    V: int,
+    qkv_dim: int,
+    mixed_qkv: torch.Tensor,
+    initial_state: torch.Tensor,
+) -> int:
+    """V rows each program of the packed GDN decode updates."""
+    if is_cuda() and K == 128 and V == 128:
+        cap = torch.cuda.get_device_capability(mixed_qkv.device)
+        # On SM80 (A100, 108 SMs), BV=32 underfills the GPU at small B*HV and
+        # uses high register counts per warp; narrower single-warp V tiles are
+        # bit-identical to BV=32 for both fp32 and bf16 states.
+        if (
+            cap == (8, 0)
+            and B > 0
+            and initial_state.dtype in (torch.float32, torch.bfloat16)
+        ):
+            if B * HV <= 128:
+                return 4
+            return 8 if initial_state.dtype == torch.float32 else 16
+        # Single-token TP4 decode otherwise launches only 48 CTAs and uses over
+        # 200 registers per thread. Smaller value tiles expose 192 independent
+        # CTAs without changing the recurrence or its one-warp K reductions.
+        if (
+            cap[0] == 10
+            and B == 1
+            and qkv_dim == 2560
+            and mixed_qkv.dtype == torch.bfloat16
+            and initial_state.dtype == torch.float32
+            and HV == 12
+        ):
+            return 8
+    return min(triton.next_power_of_2(V), 32)
+
+
 def fused_recurrent_gated_delta_rule_packed_decode(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -360,19 +398,15 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    # Single-token TP4 decode otherwise launches only 48 CTAs and uses over
-    # 200 registers per thread. Smaller value tiles expose 192 independent
-    # CTAs without changing the recurrence or its one-warp K reductions.
-    use_small_value_tile = (
-        is_cuda()
-        and B == 1
-        and qkv_dim == 2560
-        and mixed_qkv.dtype == torch.bfloat16
-        and initial_state.dtype == torch.float32
-        and (HV, V, K) == (12, 128, 128)
-        and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
+    BV = _gdn_packed_decode_value_tile(
+        B=B,
+        HV=HV,
+        K=K,
+        V=V,
+        qkv_dim=qkv_dim,
+        mixed_qkv=mixed_qkv,
+        initial_state=initial_state,
     )
-    BV = min(triton.next_power_of_2(V), 8 if use_small_value_tile else 32)
     num_stages = 3
     num_warps = 1
 
