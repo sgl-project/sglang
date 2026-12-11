@@ -281,16 +281,27 @@ def sp_reduce_scatter(
         and full.dtype == torch.bfloat16
         and full.numel() // world % 8 == 0
     ):
-        # The expert output staged into the TLX workspace (one local copy) for the pulled reduce-scatter.
+        # The expert output staged into the TLX workspace (one local copy, unless the experts already wrote it
+        # there: sp_reduce_scatter_input) for the pulled reduce-scatter.
         staged = _workspace_view(full.shape, full)
         if staged is not None:
             from sglang.kernels.ops.communication import tlx as tlx_comm
 
-            staged.copy_(full)
+            if staged.data_ptr() != full.data_ptr():
+                staged.copy_(full)
             tlx_comm.reduce_scatter(staged, _tlx_ws, out)
             return out
     group.reduce_scatter_tensor(out, full.contiguous())
     return out
+
+
+def sp_reduce_scatter_input(rows: int, width: int, like: torch.Tensor) -> torch.Tensor | None:
+    """A [rows, width] BF16 buffer at the view ``sp_reduce_scatter`` stages its TLX input in, for a producer to write
+    the partial sums into directly; None when the TLX reduce-scatter would not take it."""
+    world = get_parallel().tp_group.world_size
+    if _tlx_ws is None or like.dtype != torch.bfloat16 or rows * width // world % 8:
+        return None
+    return _workspace_view((rows, width), like)
 
 
 def sp_gather_routed(

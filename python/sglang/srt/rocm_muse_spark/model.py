@@ -126,6 +126,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     sp_gather_routed_mx,
     sp_push_target,
     sp_reduce_scatter,
+    sp_reduce_scatter_input,
     sp_reduce_scatter_pushed,
     sp_shape,
     sp_shard,
@@ -268,8 +269,10 @@ def _run_tlx_moe(
     local_expert_start: int,
     post_expert_norm: nn.Module | None,
     quantized: bool,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """BF16 experts through the vendored ``tlx.ops.moe``; None (after a one-time warning) when unsupported."""
+    """BF16 experts through the vendored ``tlx.ops.moe``, into ``out`` when given; None (after a one-time warning)
+    when unsupported."""
     from sglang.kernels.ops.moe.tlx import moe_supported
 
     weight, gain, has_norm = _post_expert_norm_args(post_expert_norm)
@@ -295,7 +298,7 @@ def _run_tlx_moe(
             post_norm_weight=weight,
             post_norm_eps=float(post_expert_norm.eps) if has_norm else 0.0,
             post_norm_gain=gain,
-            out=None,
+            out=out,
         )
     _warn_tlx_moe_fallback(reason)
     return None
@@ -311,7 +314,9 @@ def _run_fused_moe(
     post_expert_norm: nn.Module | None,
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """``out``: a [T, H] BF16 buffer the TLX experts write into; the other backends return a new tensor."""
     if _moe_backend() == "tlx":
         out = _run_tlx_moe(
             hidden_states=hidden_states,
@@ -322,6 +327,7 @@ def _run_fused_moe(
             local_expert_start=local_expert_start,
             post_expert_norm=post_expert_norm,
             quantized=w13_scale is not None or w2_scale is not None,
+            out=out,
         )
         if out is not None:
             return out
@@ -1034,7 +1040,9 @@ class MuseSpark1xNativeExperts(nn.Module):
         topk_ids: torch.Tensor,
         local_expert_start: int,
         post_expert_norm: nn.Module | None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """``out``: an optional [T, H] destination the fused TLX path writes into (others return a new tensor)."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         if _want_fused_moe():
@@ -1046,6 +1054,7 @@ class MuseSpark1xNativeExperts(nn.Module):
                 self.w2_weight,
                 int(local_expert_start),
                 post_expert_norm,
+                out=out,
             )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             return self._forward_capturable(
@@ -1469,6 +1478,19 @@ class MuseSpark1xMoE(nn.Module):
             quantized,
             routed_mx,
             push,
+            # Prefill SP: the expert sums land where the TLX reduce-scatter reads them, saving its staging copy.
+            out=(
+                sp_reduce_scatter_input(
+                    expert_input.shape[0],
+                    self.experts.expert_hidden_size,
+                    expert_input,
+                )
+                if sp is not None
+                and not sp.verify
+                and push is None
+                and expert_input is not None
+                else None
+            ),
         )
         if push is not None and mxfp4_moe.finalize_pushed():
             output = sp_reduce_scatter_pushed(
@@ -1589,10 +1611,12 @@ class MuseSpark1xMoE(nn.Module):
         quantized=None,
         routed_mx=None,
         push=None,
+        out=None,
     ):
         """This rank's experts over all given rows; per-token partial sums before the TP reduction. ``routed_mx``:
         the gathered packed rows (``sp_gather_routed_mx(mx=True)``) in place of ``expert_input``; ``push``: the
-        gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``)."""
+        gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``); ``out``: a destination the
+        BF16 TLX experts write into (the other paths return a new tensor)."""
         if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is not None:
             norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
             assert has_norm and norm_weight is not None
@@ -1656,6 +1680,7 @@ class MuseSpark1xMoE(nn.Module):
             topk_ids,
             self.local_expert_start,
             self.post_expert_norm,
+            out=out,
         )
 
     def unpool(self, output: torch.Tensor, prefill_fp8: bool = False) -> torch.Tensor:
