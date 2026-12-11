@@ -5,6 +5,8 @@ other kernel could take stay on the default. Timing is stubbed so the rules, not
 the GPU, are under test.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -251,3 +253,7 @@ def test_auto_measures_against_the_platform_default(monkeypatch):
     assert vision._default_backend("auto") == "triton_attn"
     assert vision._default_backend(None) == "triton_attn"
     assert vision._default_backend("sdpa") == "sdpa"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
