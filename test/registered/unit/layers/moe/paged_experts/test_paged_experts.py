@@ -841,6 +841,7 @@ class TestSizing(CustomTestCase):
             ),
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
+            ple_slot_state_bytes_per_slot=0,
             _calculate_mamba_ratio=lambda: 2,
             model_config=SimpleNamespace(context_len=context_length or 4096),
         )
@@ -883,6 +884,7 @@ class TestSizing(CustomTestCase):
             _mamba2_replayssm_spec=lambda: False,
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
+            ple_slot_state_bytes_per_slot=0,
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
         )
@@ -967,6 +969,7 @@ class TestSizing(CustomTestCase):
             hybrid_kda_config=None,
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
+            ple_slot_state_bytes_per_slot=0,
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
             allocate_intermediate_ssm=True,
@@ -979,6 +982,14 @@ class TestSizing(CustomTestCase):
         # real one so the test pins the production formula, not a mock.
         fake._spec_intermediate_bytes = MethodType(
             kvc_mod.KVCacheConfigurator._spec_intermediate_bytes, fake
+        )
+        # The PLE side-state price is read through the same real helpers; this
+        # fake config is not Qwen4-Exp, so they price zero.
+        fake._get_ple_req_pool_kwargs = MethodType(
+            kvc_mod.KVCacheConfigurator._get_ple_req_pool_kwargs, fake
+        )
+        fake._ple_slot_state_bytes = MethodType(
+            kvc_mod.KVCacheConfigurator._ple_slot_state_bytes, fake
         )
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(enable_linear_replayssm_spec=False)
