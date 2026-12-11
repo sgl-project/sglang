@@ -10,7 +10,6 @@ from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.entrypoints.engine import Engine
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.kits.score_model_snapshot import download_score_model
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -24,8 +23,9 @@ register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-small")
 ANCHOR = "<|object_ref_start|>"
 
 
-def _engine_args(enable_mis):
+def _engine_args(revision, enable_mis):
     return dict(
+        revision=revision,
         dtype="bfloat16",
         enable_mis=enable_mis,
         attention_backend="flashinfer",
@@ -42,9 +42,9 @@ def _engine_args(enable_mis):
     )
 
 
-def _server_args(enable_mis):
+def _server_args(revision, enable_mis):
     args = []
-    for key, value in _engine_args(enable_mis).items():
+    for key, value in _engine_args(revision, enable_mis).items():
         if value is not False:
             args.append("--" + key.replace("_", "-"))
             if value is not True:
@@ -56,9 +56,8 @@ class Qwen35ScoreAPIMixin:
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.model = download_score_model(cls.model_id, cls.revision)
         cls.tokenizer = AutoTokenizer.from_pretrained(
-            cls.model, trust_remote_code=False
+            cls.model, revision=cls.revision, trust_remote_code=False
         )
         cls.labels = []
         for label in (" yes", " no", " maybe"):
@@ -75,7 +74,7 @@ class Qwen35ScoreAPIMixin:
             return cls.tokenizer.encode(text, add_special_tokens=False)
 
         cat = encode("cat")
-        assert len(cat) == 1, f"{cls.model_id}: expected 'cat' to be a single token"
+        assert len(cat) == 1, f"{cls.model}: expected 'cat' to be a single token"
         anchor_query = encode("Judge whether each passage describes an animal: ")
         candidates = [
             encode(f"Candidate A: a cat.{ANCHOR}"),
@@ -122,6 +121,7 @@ class Qwen35ScoreAPIMixin:
         # compute reference log-probabilities in FP32.
         hf, loading = Qwen3_5ForConditionalGeneration.from_pretrained(
             cls.model,
+            revision=cls.revision,
             dtype=torch.bfloat16,
             attn_implementation="eager",
             trust_remote_code=False,
@@ -233,7 +233,9 @@ class Qwen35ScoreAPIMixin:
         return {"scores": result.scores, "token_logprobs": result.token_logprobs}
 
     def _check_engine(self, enable_mis):
-        engine = Engine(model_path=self.model, **_engine_args(enable_mis))
+        engine = Engine(
+            model_path=self.model, **_engine_args(self.revision, enable_mis)
+        )
         try:
             for index, (case, references) in enumerate(
                 self._cases_with_references(enable_mis)
@@ -358,7 +360,7 @@ class Qwen35ScoreAPIMixin:
             self.model,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=_server_args(enable_mis),
+            other_args=_server_args(self.revision, enable_mis),
         )
         try:
 
@@ -430,12 +432,12 @@ class Qwen35ScoreAPIMixin:
 
 
 class TestQwen35_4BScoreAPI(Qwen35ScoreAPIMixin, CustomTestCase):
-    model_id = "Qwen/Qwen3.5-4B"
+    model = "Qwen/Qwen3.5-4B"
     revision = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
 
 
 class TestQwen35_08BScoreAPI(Qwen35ScoreAPIMixin, CustomTestCase):
-    model_id = "Qwen/Qwen3.5-0.8B"
+    model = "Qwen/Qwen3.5-0.8B"
     revision = "2fc06364715b967f1860aea9cf38778875588b17"
 
 
