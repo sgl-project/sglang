@@ -6,6 +6,11 @@ from typing import List, NamedTuple, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.stream_management import (
+    INDEXER_WEIGHT_STREAM,
+    get_indexer_weight_stream,
+    use_npu_stream,
+)
 from sglang.srt.layers.attention.dsa.dsa_token_shard import get_dsa_token_shard_plan
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     cumulative,
@@ -33,9 +38,6 @@ if is_npu():
     )
     from sgl_kernel_npu.operators.quant import dynamic_quant
     from sgl_kernel_npu.operators.rope import rotary_mul
-
-    from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
-
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
 
@@ -322,6 +324,16 @@ class DSANPUIndexerMixin:
         # Share logical token indices with the next attention, like ordinary DSA.
         return indices.squeeze(1)
 
+    def _project_indexer_weights_npu(self, x: torch.Tensor):
+        x = x.view(-1, self.hidden_size)
+        if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+            with use_npu_stream(INDEXER_WEIGHT_STREAM) as indexer_weight_stream:
+                weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
+                weights_event = indexer_weight_stream.record_event()
+            return x, weights, indexer_weight_stream, weights_event
+        weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
+        return x, weights, None, None
+
     def forward_npu(
         self,
         x: torch.Tensor,
@@ -390,16 +402,9 @@ class DSANPUIndexerMixin:
             # skip_rope (index_rope_dim == 0, e.g. Kimi K3.1): the indexer
             # q/k carry no rope part at all, so skip the rope split/apply
             # entirely; q is all-nope and k needs no rotation.
-            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-                indexer_weight_stream = get_indexer_weight_stream()
-                indexer_weight_stream.wait_stream(torch.npu.current_stream())
-                with torch.npu.stream(indexer_weight_stream):
-                    x = x.view(-1, self.hidden_size)
-                    weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights_event = indexer_weight_stream.record_event()
-            else:
-                x = x.view(-1, self.hidden_size)
-                weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
+            x, weights, indexer_weight_stream, weights_event = (
+                self._project_indexer_weights_npu(x)
+            )
 
             q_lora = (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
             q = self.wq_b(q_lora)[0]  # [bs, 1536] @ [1536, 64 * 128] = [bs, 64 * 128]
@@ -463,16 +468,9 @@ class DSANPUIndexerMixin:
                 )  # [rows, n, d]
                 q = torch.cat([q_pe, q_nope], dim=-1)
 
-            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-                indexer_weight_stream = get_indexer_weight_stream()
-                indexer_weight_stream.wait_stream(torch.npu.current_stream())
-                with torch.npu.stream(indexer_weight_stream):
-                    x = x.view(-1, self.hidden_size)
-                    weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights_event = indexer_weight_stream.record_event()
-            else:
-                x = x.view(-1, self.hidden_size)
-                weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
+            x, weights, indexer_weight_stream, weights_event = (
+                self._project_indexer_weights_npu(x)
+            )
 
             k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
             k = self.k_norm(k_proj)
@@ -491,16 +489,9 @@ class DSANPUIndexerMixin:
             k = torch.cat([k_pe, k_nope.unsqueeze(1)], dim=-1)  # [bs, 1, 128]
 
         else:
-            if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-                indexer_weight_stream = get_indexer_weight_stream()
-                indexer_weight_stream.wait_stream(torch.npu.current_stream())
-                with torch.npu.stream(indexer_weight_stream):
-                    x = x.view(-1, self.hidden_size)
-                    weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights_event = indexer_weight_stream.record_event()
-            else:
-                x = x.view(-1, self.hidden_size)
-                weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
+            x, weights, indexer_weight_stream, weights_event = (
+                self._project_indexer_weights_npu(x)
+            )
 
             q_lora = (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
             q = self.wq_b(q_lora)[0]  # [bs, 1536] @ [1536, 64 * 128] = [bs, 64 * 128]
@@ -654,7 +645,7 @@ class DSANPUIndexerMixin:
             forward_stream.wait_event(q_rope_event)
             # LIM relies on the caller to keep auxiliary-stream inputs alive.
             q.record_stream(forward_stream if use_fused_lim else self.alt_stream)
-        if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+        if weights_event is not None:
             forward_stream = torch.npu.current_stream()
             forward_stream.wait_event(weights_event)
             weights.record_stream(

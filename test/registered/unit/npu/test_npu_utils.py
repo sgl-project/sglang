@@ -10,6 +10,9 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.hardware_backend.npu import utils as utils_mod
+from sglang.srt.hardware_backend.npu.stream_management import (
+    clear_npu_streams_for_test,
+)
 from sglang.srt.hardware_backend.npu.utils import (
     NPUACLFormat,
     _call_once,
@@ -510,42 +513,55 @@ class TestNpuFormatCast(CustomTestCase):
 
 
 class TestStreams(CustomTestCase):
+    def setUp(self):
+        clear_npu_streams_for_test()
+
     def tearDown(self):
-        set_share_stream(None)
+        clear_npu_streams_for_test()
 
     def test_get_set_share_stream(self):
-        self.assertIsNone(get_share_stream())
-        stream = object()
-        set_share_stream(stream)
-        self.assertIs(get_share_stream(), stream)
+        fake = SimpleNamespace(current_device=lambda: 0)
+        with patch.object(torch, "npu", fake, create=True):
+            self.assertIsNone(get_share_stream())
+            stream = object()
+            set_share_stream(stream)
+            self.assertIs(get_share_stream(), stream)
 
     def test_wait_share_stream_is_noop_without_stream(self):
-        fake = SimpleNamespace(current_stream=MagicMock())
-        with patch.object(torch, "get_device_module", MagicMock(return_value=fake)):
+        fake = SimpleNamespace(
+            current_device=lambda: 0,
+            current_stream=MagicMock(),
+        )
+        with patch.object(torch, "npu", fake, create=True):
             wait_share_stream()
         fake.current_stream.assert_not_called()
 
     def test_wait_share_stream_waits(self):
         current = MagicMock()
-        fake = SimpleNamespace(current_stream=MagicMock(return_value=current))
+        fake = SimpleNamespace(
+            current_device=lambda: 0,
+            current_stream=MagicMock(return_value=current),
+        )
         stream = SimpleNamespace(wait_stream=MagicMock())
-        set_share_stream(stream)
-        with patch.object(torch, "get_device_module", MagicMock(return_value=fake)):
+        with patch.object(torch, "npu", fake, create=True):
+            set_share_stream(stream)
             wait_share_stream()
         current.wait_stream.assert_called_once_with(stream)
 
     def test_indexer_weight_stream_is_cached(self):
-        saved = utils_mod.indexer_weight_stream
-        utils_mod.indexer_weight_stream = None
+        clear_npu_streams_for_test()
         stream = object()
-        fake_npu = SimpleNamespace(Stream=MagicMock(return_value=stream))
+        fake_npu = SimpleNamespace(
+            Stream=MagicMock(return_value=stream),
+            current_device=lambda: 0,
+        )
         try:
             with patch.object(torch, "npu", fake_npu, create=True):
                 self.assertIs(get_indexer_weight_stream(), stream)
                 self.assertIs(get_indexer_weight_stream(), stream)
             fake_npu.Stream.assert_called_once()
         finally:
-            utils_mod.indexer_weight_stream = saved
+            clear_npu_streams_for_test()
 
 
 class _FakeStreamContext:
@@ -561,21 +577,25 @@ class _FakeStreamContext:
 
 
 class TestProcessExpert(CustomTestCase):
+    def setUp(self):
+        clear_npu_streams_for_test()
+
     def tearDown(self):
-        set_share_stream(None)
+        clear_npu_streams_for_test()
 
     def test_process_shared_expert_creates_stream(self):
         stream = SimpleNamespace(wait_stream=MagicMock())
         module = SimpleNamespace(
+            current_device=lambda: 0,
             current_stream=MagicMock(return_value="cur"),
             Stream=MagicMock(return_value=stream),
             stream=MagicMock(),
         )
         module.stream.return_value = _FakeStreamContext(module)
-        with patch.object(torch, "get_device_module", MagicMock(return_value=module)):
+        with patch.object(torch, "npu", module, create=True):
             out = process_shared_expert(torch.zeros(2), lambda x: "shared")
+            self.assertIs(get_share_stream(), stream)
         self.assertEqual(out, "shared")
-        self.assertIs(get_share_stream(), stream)
         stream.wait_stream.assert_called_once_with("cur")
         module.stream.assert_called_once_with(stream)
         self.assertTrue(module.entered)
@@ -583,13 +603,14 @@ class TestProcessExpert(CustomTestCase):
     def test_reuses_existing_streams(self):
         stream = SimpleNamespace(wait_stream=MagicMock())
         module = SimpleNamespace(
+            current_device=lambda: 0,
             current_stream=MagicMock(return_value="cur"),
             Stream=MagicMock(),
             stream=MagicMock(),
         )
         module.stream.return_value = _FakeStreamContext(module)
-        set_share_stream(stream)
-        with patch.object(torch, "get_device_module", MagicMock(return_value=module)):
+        with patch.object(torch, "npu", module, create=True):
+            set_share_stream(stream)
             process_shared_expert(torch.zeros(2), lambda x: "s")
         # No new streams are allocated once one is cached.
         module.Stream.assert_not_called()

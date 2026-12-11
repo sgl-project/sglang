@@ -139,6 +139,12 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.stream_management import (
+        shared_expert_on_independent_stream,
+        wait_share_stream,
+    )
+
 
 def get_num_shared_experts(config: PretrainedConfig) -> int:
     n_shared_experts = getattr(config, "n_shared_experts", None)
@@ -630,7 +636,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
 
         enable_dual_stream = (
-            is_npu()
+            _is_npu
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             and forward_batch.forward_mode.is_cuda_graph()
         )
@@ -649,11 +655,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             # router_logits: (num_tokens, n_experts)
             router_logits, _ = self.gate(hidden_states)
             if enable_dual_stream:
-                from sglang.srt.hardware_backend.npu.cmo import (
-                    shared_expert_on_independent_stream,
-                    wait_share_stream,
-                )
-
                 shared_output = shared_expert_on_independent_stream(
                     hidden_states.clone(), self._forward_shared_experts
                 )
