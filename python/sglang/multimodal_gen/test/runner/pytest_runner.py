@@ -197,15 +197,16 @@ def _summary_has_retryable_failure(summary_lines: list[str]) -> bool:
 
 
 def _is_consistency_failure(full_output: str) -> bool:
-    summary_lines = _extract_short_test_summary(full_output)
-    for line in summary_lines:
-        if "Consistency check failed for" in line or "GT not found for" in line:
-            return True
-
-    return (
-        "Consistency check failed for " in full_output
-        or "GT not found for " in full_output
-        or "--- MISSING GROUND TRUTH DETECTED ---" in full_output
+    output = full_output.lower()
+    return any(
+        marker in output
+        for marker in (
+            "[consistency]",
+            "[audio consistency]",
+            "consistency check failed for ",
+            "gt not found for ",
+            "--- missing ground truth detected ---",
+        )
     )
 
 
