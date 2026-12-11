@@ -24,6 +24,7 @@ from sglang.srt.speculative.dflash_utils import is_dense_head_weight
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 _is_gfx95 = is_hip() and is_gfx95_supported()
+_TRITON_LMHEAD = envs.SGLANG_ROCM_MUSE_TRITON_LMHEAD.get()
 
 
 def _gfx1250_try_gfx95():
@@ -67,6 +68,16 @@ def _project_candidate_logits(
             w = weight[:num_org]
             if applies(h.contiguous(), w):
                 return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
+        if _is_gfx95 and _TRITON_LMHEAD and h.dim() == 2:
+            # gfx950: the split-K GEMV beats hipBLASLt's pick at decode widths (0.82x at 8 rows, BF16 out).
+            from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+                gfx950_applies,
+                gfx950_lmhead,
+            )
+
+            w = weight[:num_org]
+            if gfx950_applies(h.contiguous(), w):
+                return gfx950_lmhead(h.contiguous(), w, out_dtype=weight.dtype)
         # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
         backend = get_bf16_gemm_backend()
         if (

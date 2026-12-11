@@ -132,6 +132,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,17 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         x = hidden_states.to(lm_head.weight.dtype)
         from sglang.srt.layers.logits_processor import _gfx1250_lmhead_applies
 
+        if _TRITON_LMHEAD:
+            from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+                gfx950_applies,
+                gfx950_lmhead,
+            )
+
+            if gfx950_applies(x, lm_head.weight):
+                logits = gfx950_lmhead(x, lm_head.weight, out_dtype=output_dtype)
+                if embedding_bias is not None:
+                    logits = logits + embedding_bias
+                return logits
         if x.is_contiguous() and _gfx1250_lmhead_applies(x, lm_head.weight):
             # gfx1250: hipBLASLt's FP32-output head is slow at decode widths; split-K Triton head
             from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import lmhead_fp32
@@ -176,6 +188,10 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
 
 
 _FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
+# gfx950 only: gfx1250 has its own split-K head configs (_gfx1250_lmhead_applies).
+_TRITON_LMHEAD = (
+    envs.SGLANG_ROCM_MUSE_TRITON_LMHEAD.get() and is_hip() and is_gfx95_supported()
+)
 
 
 def _is_rocm() -> bool:

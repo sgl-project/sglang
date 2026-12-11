@@ -106,6 +106,39 @@ def applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     )
 
 
+# gfx950: (BM-bucket) -> (BN, BK, SK, warps, stages, BM), MI355X, [25256, 8192] per TP8 rank, CUDA-graph timed
+# (tlx_ports/blas/tune_splitk.py): vs hipBLASLt torch.mm 0.83x at 8 rows, 0.89x at 16, parity at 32 and 64 (FP32 out);
+# 0.82x at 8 rows with BF16 out, 0.65x for [8, 8192] x [1280, 8192]^T.
+GFX950_CONFIGS = {
+    16: (64, 128, 8, 4, 2, 16),
+    32: (128, 128, 1, 4, 2, 32),
+    64: (128, 128, 1, 8, 2, 64),
+}
+
+
+def gfx950_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """Whether ``gfx950_lmhead`` serves ``x @ w.T``: BF16, row-major, 1-64 rows, K a multiple of the config's split."""
+    if not (
+        x.dim() == 2
+        and 0 < x.shape[0] <= 64
+        and x.dtype == w.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and w.stride(1) == 1
+        and w.stride(0) == w.shape[1]
+        and x.shape[1] == w.shape[1]
+    ):
+        return False
+    bn, bk, sk = GFX950_CONFIGS[_bm(x.shape[0])][:3]
+    return x.shape[1] % (bk * sk) == 0
+
+
+def gfx950_lmhead(
+    x: torch.Tensor, w: torch.Tensor, out_dtype=torch.float32
+) -> torch.Tensor:
+    """``x @ w.T`` with FP32 accumulate on gfx950, stored as ``out_dtype``; the caller checks ``gfx950_applies``."""
+    return lmhead_fp32(x, w, cfg=GFX950_CONFIGS[_bm(x.shape[0])], out_dtype=out_dtype)
+
+
 def wide_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     """Rows above ``MAX_M`` that ``lmhead_fp32`` serves with an FP32 output (BF16 operands only)."""
     return (
