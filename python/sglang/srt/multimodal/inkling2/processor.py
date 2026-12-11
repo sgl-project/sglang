@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import Mapping
 
 import torch
-
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
@@ -13,6 +12,7 @@ from sglang.srt.multimodal.media_io import ImageData, download_remote_media
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+from sglang.srt.runtime_context import get_mm, get_serving
 
 
 class Inkling2Processor:
@@ -68,12 +68,29 @@ def build_encoder_inputs(images, modality: Modality) -> EncoderPreprocessOutput:
     )
 
 
+# --mm-image-encode-threads when unset. With several tokenizer workers the workers
+# already encode requests in parallel, and 8 threads in each measured slower, so the
+# default is sequential there.
+_AUTO_ENCODE_THREADS = 8
+
+
+def resolve_encode_threads(requested: int | None, tokenizer_workers: int) -> int:
+    if requested is not None:
+        return requested
+    return _AUTO_ENCODE_THREADS if tokenizer_workers <= 1 else 1
+
+
 class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
     gpu_image_decode = False
     prefer_tokenized_input = True
+    # --mm-image-encode-threads, read in __init__; 0 (sequential) without a server.
+    image_encode_threads = 0
 
     def __init__(self, hf_config, server_args, processor, *args, **kwargs):
         super().__init__(hf_config, server_args, processor, *args, **kwargs)
+        self.image_encode_threads = resolve_encode_threads(
+            get_mm().mm_image_encode_threads, int(get_serving().tokenizer_worker_num)
+        )
         if hf_config.vision_config is None:
             raise ValueError("Inkling2 image requests require vision_config")
         self.image_processor = processor.image_processor
@@ -87,7 +104,8 @@ class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
                 f"Image placeholder count {count} does not match image count {len(images)}"
             )
         features = self.image_processor.preprocess(
-            [_resolve_image(image) for image in images]
+            [_resolve_image(image) for image in images],
+            encode_threads=self.image_encode_threads,
         )
         items = []
         output = []

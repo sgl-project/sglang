@@ -98,6 +98,14 @@ class Mm(msgspec.Struct):
         "the model-specific default. SGLANG_IO_WORKERS remains supported as an "
         "environment override when this argument is 0.",
     ] = 0
+    mm_image_encode_threads: A[
+        Optional[int],
+        "Inkling-2 only: number of threads, per tokenizer process, that decode and "
+        "patchify the images of a request in parallel, capped at the CPUs available "
+        "to the process. 0 or 1 encodes the images one after the other. Unset (auto) "
+        "uses 8 with one tokenizer worker and 1 with --tokenizer-worker-num > 1, "
+        "where the workers already encode requests in parallel.",
+    ] = None
     allowed_media_domains: A[
         List[str],
         "Restrict client-supplied HTTP(S) image, video, and audio URLs to these "
