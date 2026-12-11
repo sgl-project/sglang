@@ -198,7 +198,8 @@ class DeepseekMLAForwardMixin:
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
     _dcp_v_weights: Optional[torch.Tensor] = None
-    # Deferred BMM+attention fusion for q_lora_rank=None layers.
+    # Deferred BMM+attention fusion for q_lora_rank=None layers; only these
+    # prepare through prepare_q_latent_and_absorb_without_q_lora.
     fuse_bmm_without_q_lora = False
 
     def _prepare_dcp_v_weights(self, group):
@@ -750,7 +751,7 @@ class DeepseekMLAForwardMixin:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
-        else:
+        elif self.fuse_bmm_without_q_lora:
             (
                 q,
                 latent_cache,
@@ -768,6 +769,16 @@ class DeepseekMLAForwardMixin:
                 q_replicate_active=q_replicate_active,
                 prev_topk_indices=prev_topk_indices,
                 fuse_bmm_attention=fuse_bmm_attention,
+            )
+        else:
+            q, latent_cache, k_nope, topk_indices = (
+                self.prepare_q_latent_without_q_lora(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    q_replicate_active=q_replicate_active,
+                    prev_topk_indices=prev_topk_indices,
+                )
             )
 
         if q_nope is None:
