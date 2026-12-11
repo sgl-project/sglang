@@ -27,9 +27,9 @@ Method status annotations:
 import enum
 import random
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from functools import cached_property
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -220,6 +220,29 @@ class DeviceMixin:
     def get_available_memory(self, device_id: int = 0) -> tuple[int, int]:
         """[Planned] Return ``(free_bytes, total_bytes)``."""
         raise NotImplementedError
+
+    def memory_history(
+        self, *, max_entries: int | None = None
+    ) -> AbstractContextManager[Callable[[str], None]] | None:
+        """Return a lazy allocator-history context with a snapshot writer.
+
+        Entering starts recording, exiting stops it. Return None if unsupported.
+        """
+        return None
+
+    @staticmethod
+    @contextmanager
+    def _record_allocator_history(
+        memory, max_entries: int | None
+    ) -> Iterator[Callable[[str], None]]:
+        if max_entries is None:
+            memory._record_memory_history()
+        else:
+            memory._record_memory_history(max_entries=max_entries)
+        try:
+            yield memory._dump_snapshot
+        finally:
+            memory._record_memory_history(enabled=None)
 
     # ---- Distributed ----
 

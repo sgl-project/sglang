@@ -22,6 +22,9 @@ class MluDeviceMixin(DeviceMixin):
     device_name: str = "mlu"
     device_type: str = "mlu"
 
+    def memory_history(self, *, max_entries: int | None = None):
+        return self._record_allocator_history(torch.mlu.memory, max_entries)
+
     def get_device_total_memory(self, device_id: int = 0) -> int:
         return int(torch.mlu.get_device_properties(device_id).total_memory)
 
@@ -105,3 +108,15 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
 
     def get_torch_profiler_activity(self):
         return torch.profiler.ProfilerActivity.MLU
+
+    def get_graph_capture_profile_config(self):
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig(
+            qualify_runner_name=True,
+            snapshot="memory-{runner_name}-TP-{tp_rank}.pickle",
+            snapshot_in_trace_dir=True,
+            device_time_key="mlu_time_total",
+        )

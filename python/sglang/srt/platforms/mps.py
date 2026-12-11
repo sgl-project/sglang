@@ -81,3 +81,40 @@ class MpsSRTPlatform(MpsDeviceMixin, SRTPlatform):
 
     def get_default_attention_backend(self) -> str:
         return "torch_native"
+
+    def get_torch_profiler_activity_str(self) -> str:
+        return "MPS"
+
+    def get_torch_profiler_activity(self):
+        # PyTorch has no Metal profiler activity. The factory handles this alias.
+        return torch.profiler.ProfilerActivity.CUDA
+
+    def create_torch_profiler(
+        self, *, activities, output_dir: str, graph_capture: bool, **options
+    ):
+        from sglang.srt.hardware_backend.mlx.profiler import create_metal_torch_profiler
+
+        accelerator_activity = self.get_torch_profiler_activity()
+        if accelerator_activity not in activities:
+            return super().create_torch_profiler(
+                activities=activities,
+                output_dir=output_dir,
+                graph_capture=graph_capture,
+                **options,
+            )
+
+        cpu_activities = [
+            activity for activity in activities if activity != accelerator_activity
+        ]
+        if not cpu_activities:
+            return create_metal_torch_profiler()
+        return create_metal_torch_profiler(
+            lambda: torch.profiler.profile(activities=cpu_activities, **options)
+        )
+
+    def get_graph_capture_profile_config(self):
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig(supports_per_shape=False)
