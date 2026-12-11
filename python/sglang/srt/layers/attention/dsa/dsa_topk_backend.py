@@ -24,10 +24,6 @@ class TopkTransformMethod(IntEnum):
     RAGGED = auto()
 
 
-def select_dsa_topk_v2(backend: str | None, enable_v2: bool) -> bool:
-    return backend == DSATopKBackend.SGL_KERNEL.value and enable_v2
-
-
 class DSATopKBackend(Enum):
     SGL_KERNEL = "sgl-kernel"
     TORCH = "torch"
@@ -54,9 +50,7 @@ class DSATopKBackend(Enum):
         return self == DSATopKBackend.FLASHINFER
 
     def should_use_topk_v2(self) -> bool:
-        if not self.is_sgl_kernel():
-            return False
-        return select_dsa_topk_v2(self.value, envs.SGLANG_OPT_USE_TOPK_V2.get())
+        return self.is_sgl_kernel() and envs.SGLANG_OPT_USE_TOPK_V2.get()
 
     def topk_func(
         self,
@@ -549,8 +543,7 @@ def dsa_topk_jit_prewarm_builders(inputs) -> list:
     if get_spec().speculative_algorithm is not None:
         backends.add(get_spec().speculative_dsa_topk_backend)
     if not is_deepseek_dsa(inputs.model_config.hf_config) or not any(
-        select_dsa_topk_v2(backend, envs.SGLANG_OPT_USE_TOPK_V2.get())
-        for backend in backends
+        DSATopKBackend(backend).should_use_topk_v2() for backend in backends
     ):
         return []
     from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module

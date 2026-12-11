@@ -84,9 +84,40 @@ class TestDsaTopkJitPrewarmProvider(unittest.TestCase):
                 mock.patch.object(
                     dsa_topk_backend.envs.SGLANG_OPT_USE_TOPK_V2, "get"
                 ) as get_topk_v2,
+                mock.patch.object(
+                    backend, "is_sgl_kernel", wraps=backend.is_sgl_kernel
+                ) as is_sgl_kernel,
             ):
                 self.assertFalse(backend.should_use_topk_v2())
+                is_sgl_kernel.assert_called_once_with()
                 get_topk_v2.assert_not_called()
+
+    def test_runtime_checks_sgl_backend_once(self):
+        backend = dsa_topk_backend.DSATopKBackend.SGL_KERNEL
+        backend_value = backend.value
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                mock.patch.object(
+                    backend, "is_sgl_kernel", wraps=backend.is_sgl_kernel
+                ) as is_sgl_kernel,
+                mock.patch.object(
+                    type(backend),
+                    "value",
+                    new_callable=mock.PropertyMock,
+                    return_value=backend_value,
+                    create=True,
+                ) as get_backend_value,
+                mock.patch.object(
+                    dsa_topk_backend.envs.SGLANG_OPT_USE_TOPK_V2,
+                    "get",
+                    return_value=enabled,
+                ) as get_topk_v2,
+            ):
+                self.assertIs(backend.should_use_topk_v2(), enabled)
+                is_sgl_kernel.assert_called_once_with()
+                get_backend_value.assert_not_called()
+                get_topk_v2.assert_called_once_with()
 
     def test_provider_matches_runtime_topk_v2_selection(self):
         for target in dsa_topk_backend.DSATopKBackend:
