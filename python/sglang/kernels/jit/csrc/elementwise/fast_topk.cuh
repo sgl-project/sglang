@@ -357,10 +357,12 @@ SGL_DEVICE void write_selected(
   __shared__ int s_warp_sums[kNumWarps];
   if (thr.marked) {
     // Thread t holds bitmap word t. Only the warps that hold live words scan them, rounded
-    // up to whole 64-lane HIP waves; one barrier publishes the warp totals.
+    // up to whole hardware warps (a 64-lane HIP wave is two scan warps); one barrier
+    // publishes the warp totals.
     extern __shared__ int s_word_before[];
     const int num_words = (length + 31) / 32;
-    const int num_scan_warps = 2 * ((num_words + 63) / 64);
+    constexpr int kWidth = device::warp::kFullWidth;
+    const int num_scan_warps = (num_words + kWidth - 1) / kWidth * (kWidth / 32);
     const uint32_t lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int word = threadIdx.x;
@@ -389,14 +391,15 @@ SGL_DEVICE void write_selected(
       return;
     }
     // Short rows select densely: spread the writes over all threads. Entry idx lies in
-    // word idx / 32 of warp k = idx / 1024, after the totals of warps 0..k-1.
-    int warp_base = 0;
-    for (int idx = threadIdx.x, k = 0; idx < length; idx += kThreadsPerBlock, ++k) {
+    // word idx / 32 of scan warp idx / 1024; a dense row spans at most scan warps 0 and 1.
+    static_assert(kThreadsPerBlock == 32 * 32, "a dense row spans scan warps 0 and 1");
+    for (int idx = threadIdx.x; idx < length; idx += kThreadsPerBlock) {
       const int w = idx >> 5;
       const uint32_t bit = 1u << (idx & 31);
       const uint32_t w_sel = s_selected_bits[w];
       const uint32_t w_tie = s_tie_bits[w];
       if ((w_sel | w_tie) & bit) {
+        const int warp_base = idx < 32 * 32 ? 0 : s_warp_sums[0];
         const int w_before = warp_base + s_word_before[w];
         const int s_rank = (w_before >> 16) + __popc(w_sel & (bit - 1));
         const int t_rank = (w_before & 0xFFFF) + __popc(w_tie & (bit - 1));
@@ -408,7 +411,6 @@ SGL_DEVICE void write_selected(
         }
         if (pos < kTopK) indice[pos] = idx;
       }
-      warp_base += s_warp_sums[k];
     }
     return;
   }
