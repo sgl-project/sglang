@@ -283,6 +283,76 @@ def test_gdn_chunk_cutedsl_pool_mode_matches_dense(state_dtype: torch.dtype):
     assert torch.equal(pool[untouched], pool_before[untouched])
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_correlated_long_sequence_stable(state_dtype: torch.dtype):
+    """Regression test: correlated keys over many chunks with small decay and
+    high beta caused BF16 Newton-Schulz to cancel catastrophically and explode
+    the recurrence state to Inf/NaN. FP32 forward substitution keeps the
+    4,096-token (64-chunk) recurrence finite and close to the FP32 reference."""
+    torch.manual_seed(7)
+    seq_len = 4096
+    num_k_heads, num_v_heads = 4, 8
+    head_k_dim, head_v_dim = 128, 128
+    dtype = torch.bfloat16
+
+    base_k = torch.randn(1, 1, num_k_heads, head_k_dim, device="cuda")
+    k = F.normalize(
+        base_k + 0.15 * torch.randn(1, seq_len, num_k_heads, head_k_dim, device="cuda"),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    q = F.normalize(
+        torch.randn(1, seq_len, num_k_heads, head_k_dim, device="cuda"),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    v = (
+        torch.randn(1, seq_len, num_v_heads, head_v_dim, device="cuda", dtype=dtype)
+        * 0.5
+    )
+    # Slow decay and high beta (worst case for triangular inverse stability).
+    g = -torch.rand(1, seq_len, num_v_heads, device="cuda", dtype=torch.float32) * 0.04
+    beta = 0.85 + 0.12 * torch.rand(
+        1, seq_len, num_v_heads, device="cuda", dtype=torch.float32
+    )
+    h0 = torch.zeros(
+        1, num_v_heads, head_v_dim, head_k_dim, device="cuda", dtype=state_dtype
+    )
+    cu_seqlens = torch.tensor([0, seq_len], device="cuda", dtype=torch.int32)
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, seq_len)
+
+    ref_o, ref_state = fused_recurrent_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0.to(torch.float32),
+        output_final_state=True,
+        cu_seqlens=cu_seqlens.to(torch.int64),
+        use_qk_l2norm_in_kernel=False,
+    )
+    actual_o, actual_state = chunk_gated_delta_rule_cutedsl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0.clone(),
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(actual_o).all()
+    assert torch.isfinite(actual_state).all()
+    assert (actual_o.float() - ref_o.float()).abs().mean().item() < 5e-3
+    assert (
+        actual_state.float() - ref_state.to(actual_state.dtype).float()
+    ).abs().mean().item() < 1e-2
+
+
 if __name__ == "__main__":
     import sys
 
