@@ -64,6 +64,7 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "sin_cache",
     "inv_freq",
     "freqs_cis",
+    "axis_map",
     "expert_mask_gpu",
 )
 

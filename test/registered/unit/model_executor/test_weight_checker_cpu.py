@@ -65,6 +65,11 @@ class TestRawChecksumWithoutCuda(CustomTestCase):
                 scalar = torch.tensor([1.5])
                 model.register_buffer("layer_scalar", scalar)
                 model.register_buffer("cos_sin_cache", torch.ones(2), persistent=False)
+                model.register_buffer(
+                    "axis_map",
+                    torch.tensor([0, 1], dtype=torch.int32),
+                    persistent=False,
+                )
                 with published_topology():
                     checker = WeightChecker(get_model=lambda: model)
                     result = checker.handle(
