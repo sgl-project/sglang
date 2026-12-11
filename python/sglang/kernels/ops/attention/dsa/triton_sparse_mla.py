@@ -1464,6 +1464,7 @@ def _triton_sparse_mla_fwd_splitk(
     decode_tuned: bool = False,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    natural_lse: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K path for short sequences.
 
@@ -1571,7 +1572,7 @@ def _triton_sparse_mla_fwd_splitk(
                 KV_SCALED=kv_scaled,
                 lse_out_ptr=lse,
                 STORE_LSE=return_lse,
-                NATURAL_LSE=True,
+                NATURAL_LSE=natural_lse,
                 num_warps=fused_num_warps,
                 num_stages=2,
             )
@@ -1707,7 +1708,7 @@ def _triton_sparse_mla_fwd_splitk(
             BLOCK_K=BLOCK_K,
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
-            NATURAL_LSE=True,
+            NATURAL_LSE=natural_lse,
             num_warps=4,
         )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
@@ -1718,9 +1719,9 @@ def _triton_sparse_mla_fwd_splitk(
 # ---------------------------------------------------------------------------
 
 
-# 16..512 verify rows take the gfx950 HIP split-K (faster on MI355X); fewer stay on Triton split-K
-_HIP_SPLIT_MIN_ROWS = 16
-_HIP_SPLIT_MAX_ROWS = 512
+# 1..1024 verify rows take the gfx950 HIP split-K (faster on MI355X)
+_HIP_SPLIT_MIN_ROWS = 1
+_HIP_SPLIT_MAX_ROWS = 1024
 
 
 def triton_sparse_mla_fwd(
@@ -1734,6 +1735,8 @@ def triton_sparse_mla_fwd(
     max_topk_length: int | None = None,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    natural_lse: bool = True,
+    dcp_remap: tuple[torch.Tensor, torch.Tensor, int, int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Unified sparse MLA forward. Auto-selects single-pass vs split-K.
 
@@ -1760,7 +1763,8 @@ def triton_sparse_mla_fwd(
         kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1]
     )
     use_topk_length = (
-        optimize_gfx950_fp8
+        dcp_remap is None
+        and optimize_gfx950_fp8
         and topk >= 2048
         and topk % 128 == 0
         and max_topk_length is not None
@@ -1785,10 +1789,12 @@ def triton_sparse_mla_fwd(
                 use_topk_length=True,
                 return_lse=return_lse,
                 bf16_dot=bf16_dot,
+                natural_lse=natural_lse,
             )
     # The decode plan was measured on the FP8-dot, output-only path.
     decode_fp8_64h = (
-        not return_lse
+        dcp_remap is None
+        and not return_lse
         and not bf16_dot
         and _is_gfx950_decode_fp8_64h(kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1])
     )
@@ -1815,7 +1821,7 @@ def triton_sparse_mla_fwd(
         )
 
         if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
-            return sparse_mla_split_gfx950(
+            res = sparse_mla_split_gfx950(
                 q_nope,
                 q_rope,
                 kv,
@@ -1824,17 +1830,36 @@ def triton_sparse_mla_fwd(
                 sparse_mla_decode_splits(seq),
                 d_v=d_v,
                 return_lse=return_lse,
+                dcp_remap=dcp_remap,
             )
-    if base_ctas > num_cu and is_gfx95_supported():
+            if return_lse and not natural_lse:
+                out_s, lse_s = res
+                return out_s, lse_s * _LOG2E
+            return res
+    if (base_ctas > num_cu or dcp_remap is not None) and is_gfx95_supported():
         from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
             sparse_mla_prefill_gfx950,
             supports_sparse_mla_prefill_gfx950,
         )
 
         if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
-            return sparse_mla_prefill_gfx950(
-                q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
+            res = sparse_mla_prefill_gfx950(
+                q_nope,
+                q_rope,
+                kv,
+                indices,
+                sm_scale,
+                d_v,
+                return_lse=return_lse,
+                dcp_remap=dcp_remap,
             )
+            if return_lse and not natural_lse:
+                out_s, lse_s = res
+                return out_s, lse_s * _LOG2E
+            return res
+        assert dcp_remap is None, (
+            "dcp_remap requires sparse_mla_prefill_gfx950 support"
+        )
         print_info_once(
             "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at "
             "most 16 heads; long prefill stays on Triton"
@@ -1854,8 +1879,9 @@ def triton_sparse_mla_fwd(
                     kv_splits=1,
                     return_lse=return_lse,
                     bf16_dot=bf16_dot,
+                    natural_lse=natural_lse,
                 )
-        return _triton_sparse_mla_fwd_single(
+        res = _triton_sparse_mla_fwd_single(
             q_nope,
             q_rope,
             kv,
@@ -1865,6 +1891,10 @@ def triton_sparse_mla_fwd(
             return_lse=return_lse,
             bf16_dot=bf16_dot,
         )
+        if return_lse and not natural_lse:
+            out_s, lse_s = res
+            return out_s, lse_s * _LOG2E
+        return res
     kv_splits = min(
         _kv_splits_heuristic(
             seq, H, BLOCK_H, target_wg_per_cu=1.0, max_kv_splits=max_kv_splits
@@ -1890,4 +1920,5 @@ def triton_sparse_mla_fwd(
         kv_splits,
         return_lse=return_lse,
         bf16_dot=bf16_dot,
+        natural_lse=natural_lse,
     )
