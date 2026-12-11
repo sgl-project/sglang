@@ -3,11 +3,60 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_fused_mhc
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+    @mock.patch.object(deepseek_v4_fused_mhc, "_is_gfx1250_supported", False)
+    @mock.patch.object(deepseek_v4_fused_mhc, "_is_hip", True)
+    def test_hip_disables_the_tilelang_fused_boundary(self):
+        # Regression (gfx942 GLM-5.3-Flash nightly): TileLang's HIP codegen
+        # cannot lower tl.get_lane_idx, so mhc_fused_post_pre_fma_tilelang raises
+        # "Unresolved call Op(tl.get_lane_idx)" during decode graph capture. The
+        # TileLang flags default on, so before the fix every HIP arch without an
+        # aiter or Triton fused kernel opted into a kernel that cannot compile.
+        with (
+            envs.SGLANG_OPT_FUSE_MHC_POST_PRE.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(True),
+            override_platform(is_sm120=False),
+        ):
+            self.assertFalse(deepseek_v4_fused_mhc._is_fused_mhc_post_pre_enabled())
+
+    @mock.patch.object(deepseek_v4_fused_mhc, "is_gfx942_supported", return_value=False)
+    @mock.patch.object(deepseek_v4_fused_mhc, "is_gfx95_supported", return_value=False)
+    @mock.patch.object(deepseek_v4_fused_mhc, "_is_gfx1250_supported", False)
+    @mock.patch.object(deepseek_v4_fused_mhc, "_is_hip", True)
+    def test_cross_layer_fusion_off_without_a_hip_fused_kernel(
+        self, _mock_gfx95, _mock_gfx942
+    ):
+        # Without the aiter arches (gfx95/gfx942) a HIP device has no fused
+        # kernel (the Triton one is gfx95/gfx1250 only), so the boundary must
+        # stay unwired and the layer run the unfused hc_post + hc_pre sequence,
+        # which falls back to torch on HIP.
+        with (
+            envs.SGLANG_OPT_FUSE_MHC_POST_PRE.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(True),
+            override_platform(is_sm120=False),
+        ):
+            self.assertFalse(deepseek_v4_fused_mhc.is_cross_layer_mhc_fusion_enabled())
+
+    @mock.patch.object(deepseek_v4_fused_mhc, "_is_gfx1250_supported", True)
+    @mock.patch.object(deepseek_v4_fused_mhc, "_is_hip", True)
+    def test_gfx1250_keeps_fusion_ahead_of_the_hip_guard(self):
+        # gfx1250 routes the boundary through the Triton mhc_post_pre for all
+        # sizes, so its opt-in must be evaluated before the HIP guard.
+        with (
+            envs.SGLANG_OPT_FUSE_MHC_POST_PRE.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.override(False),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(False),
+        ):
+            self.assertTrue(deepseek_v4_fused_mhc._is_fused_mhc_post_pre_enabled())
 
 
 class TestAmdFusedMhcBufferCache(CustomTestCase):
