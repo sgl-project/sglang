@@ -31,6 +31,7 @@ from sglang.srt.utils import get_compiler_backend, is_cuda_alike
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
+    from sglang.srt.layers.moe.kt_adaptive_placement import PlacementEngine
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
         StandardDispatchOutput,
@@ -185,6 +186,17 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         self.gi_max_polls = envs.SGLANG_KT_GPU_INITIATED_MAX_POLLS.get()
         self.gi_mailbox: Optional[int] = None
 
+        # Adaptive placement: the CPU holds every expert and a process-wide engine moves
+        # experts in and out of the GPU slots (layers/moe/kt_adaptive_placement.py).
+        self.placement_enabled = envs.SGLANG_ENABLE_KT_ADAPTIVE_PLACEMENT.get()
+        if self.placement_enabled and self.gi_max_tokens > 0:
+            raise ValueError(
+                "SGLANG_ENABLE_KT_ADAPTIVE_PLACEMENT changes the slot tables from the host "
+                "every forward, which a recorded GPU-initiated step would skip; unset "
+                "SGLANG_KT_GPU_INITIATED_MAX_TOKENS"
+            )
+        self.placement: Optional[PlacementEngine] = None
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -239,13 +251,18 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # 2. Initialize KT wrapper for CPU experts
         # CPU experts: num_gpu_experts to num_experts-1
         if self.tp_rank == 0:
+            # True for the experts the GPU computes. With adaptive placement the CPU holds
+            # every expert and is handed -1 for the pairs the GPU computes.
+            gpu_experts_mask = torch.zeros(num_experts, dtype=torch.bool)
+            if not self.placement_enabled:
+                gpu_experts_mask[: self.num_gpu_experts] = True
             self.wrapper = KTMoEWrapper(
                 layer_idx=self.kt_config.layer_idx,
                 num_experts=num_experts,
                 num_experts_per_tok=num_experts_per_tok,
                 hidden_size=hidden_size,
                 moe_intermediate_size=intermediate_size_full,
-                num_gpu_experts=self.num_gpu_experts,
+                gpu_experts_mask=gpu_experts_mask,
                 cpuinfer_threads=self.kt_config.cpuinfer_threads,
                 threadpool_count=self.kt_config.threadpool_count,
                 weight_path=self.kt_config.weight_path,
@@ -279,6 +296,41 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 .contiguous()
             )
             self.wrapper.load_weights(physical_to_logical_map_cpu)
+
+        # Every TP rank holds its shard of the GPU slots and its own slot tables.
+        if self.placement_enabled:
+            self.placement = self._register_placement(layer)
+
+    def _register_placement(self, layer: torch.nn.Module) -> "PlacementEngine":
+        from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+        from sglang.srt.layers.moe.kt_adaptive_placement import get_engine
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        if not isinstance(self.gpu_method, UnquantizedFusedMoEMethod):
+            raise ValueError(
+                "KT adaptive placement copies unquantized expert weights into the GPU slots; "
+                f"the GPU experts use {type(self.gpu_method).__name__}"
+            )
+        if layer.moe_ep_size != 1:
+            raise ValueError("KT adaptive placement does not support --ep-size > 1")
+        physical_to_logical = (
+            get_global_expert_location_metadata()
+            .physical_to_logical_map_cpu[self.kt_config.layer_idx]
+            .tolist()
+        )
+        if physical_to_logical != list(range(len(physical_to_logical))):
+            raise ValueError(
+                "KT adaptive placement needs the trivial expert location "
+                "(no --init-expert-location)"
+            )
+        engine = get_engine(model_dir=self.kt_config.weight_path)
+        engine.register_layer(
+            layer=self.kt_config.layer_idx,
+            w13=layer.w13_weight.data,
+            w2=layer.w2_weight.data,
+            num_experts=self.global_num_experts,
+        )
+        return engine
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"
@@ -381,7 +433,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 hidden_states=self._forward_gpu_initiated(layer, dispatch_output)
             )
 
-        if is_in_breakable_cuda_graph() and not self.host_callbacks_capturable:
+        # The placement engine's routing is host work too, so it also needs the eager break.
+        if is_in_breakable_cuda_graph() and (
+            not self.host_callbacks_capturable or self.placement is not None
+        ):
             assert (
                 dispatch_output.hidden_states_scale is None
                 and dispatch_output.hidden_states_pre_quant is None
@@ -429,14 +484,28 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
 
-        # Step 1: Submit CPU expert computation (non-blocking)
-        if self.tp_rank == 0:
-            self.submit(layer, dispatch_output)
+        if self.placement is not None:
+            # One read of the layer's slot table gives both sides their ids: GPU slot ids,
+            # and expert ids for the CPU, each -1 where the other side computes the pair.
+            masked_topk_ids, cpu_topk_ids = self.placement.route(
+                self.kt_config.layer_idx, topk_output.topk_ids
+            )
+            if self.tp_rank == 0:
+                self.submit(
+                    layer,
+                    dispatch_output._replace(
+                        topk_output=topk_output._replace(topk_ids=cpu_topk_ids)
+                    ),
+                )
+        else:
+            # Step 1: Submit CPU expert computation (non-blocking)
+            if self.tp_rank == 0:
+                self.submit(layer, dispatch_output)
 
-        # Step 2: Prepare GPU computation by masking CPU expert IDs
-        # CPU expert IDs (>= num_gpu_experts) are set to -1 so GPU kernel skips them
-        topk_ids = topk_output.topk_ids
-        masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
+            # Step 2: Prepare GPU computation by masking CPU expert IDs
+            # CPU expert IDs (>= num_gpu_experts) are set to -1 so GPU kernel skips them
+            topk_ids = topk_output.topk_ids
+            masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
 
         # Create modified dispatch output for GPU computation
         masked_topk_output = topk_output._replace(topk_ids=masked_topk_ids)

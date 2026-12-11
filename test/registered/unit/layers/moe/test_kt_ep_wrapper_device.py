@@ -3,7 +3,8 @@
 On XPU the stream handed to kt-kernel is the stream's sycl::queue, and inside a breakable graph
 the hybrid MoE step runs as an eager break, because XPU graphs cannot record its host callbacks.
 With SGLANG_KT_GPU_INITIATED_MAX_TOKENS set, small XPU steps hand the CPU experts over through
-kt-kernel's mailbox instead, which records into any graph.
+kt-kernel's mailbox instead, which records into any graph. With adaptive placement kt-kernel
+holds every expert and both sides take their ids from the placement engine.
 """
 
 import sys
@@ -36,6 +37,8 @@ def _method(host_callbacks_capturable: bool):
     method.gi_max_tokens = 0
     method.gi_max_polls = 1000
     method.gi_mailbox = None
+    method.placement_enabled = False
+    method.placement = None
     return method
 
 
@@ -120,11 +123,87 @@ class TestKTBreakableGraph(CustomTestCase):
         method._run_eager_into.assert_not_called()
         method._forward_hybrid.assert_called_once()
 
+    def test_adaptive_placement_breaks_even_where_host_callbacks_are_captured(self):
+        """A captured step would replay the slot tables of capture time; the engine's routing
+        must run eagerly at every replay on every platform."""
+        method = _method(host_callbacks_capturable=True)
+        method.placement = MagicMock()
+        self._apply(method, in_breakable_graph=True)
+        method._forward_hybrid.assert_not_called()
+        method._run_eager_into.assert_called_once()
+
     def test_no_break_outside_a_breakable_graph(self):
         method = _method(host_callbacks_capturable=False)
         self._apply(method, in_breakable_graph=False)
         method._run_eager_into.assert_not_called()
         method._forward_hybrid.assert_called_once()
+
+
+class TestKTAdaptivePlacementHooks(CustomTestCase):
+    def test_each_side_gets_its_ids_from_the_engine(self):
+        """The CPU must get the engine's CPU ids, not the routed ids (it would compute the GPU's
+        pairs again), and the GPU its slot ids; the routed ids stay as they are."""
+        method = _method(host_callbacks_capturable=False)
+        method.kt_config = SimpleNamespace(layer_idx=5)
+        routed = torch.tensor([[0, 3], [1, 2], [3, 0]])
+        dispatch = _dispatch_output(tokens=3, hidden=8, top_k=2)
+        dispatch = dispatch._replace(
+            topk_output=dispatch.topk_output._replace(topk_ids=routed)
+        )
+        gpu_ids = torch.tensor([[1, -1], [-1, 0], [-1, 1]])
+        cpu_ids = torch.tensor([[-1, 3], [1, -1], [3, -1]])
+        method.placement = MagicMock()
+        method.placement.route.return_value = (gpu_ids, cpu_ids)
+        method.wrapper = MagicMock()
+        method.wrapper.sync_forward.side_effect = lambda x, stream: torch.zeros_like(x)
+        gpu_seen = []
+
+        def gpu_apply(layer, d):
+            gpu_seen.append(d.topk_output.topk_ids)
+            return SimpleNamespace(hidden_states=torch.zeros_like(d.hidden_states))
+
+        method.gpu_method = SimpleNamespace(apply=gpu_apply)
+        with patch.object(kt_ep_wrapper, "_current_stream_handle", return_value=0):
+            method._forward_hybrid(None, dispatch)
+        self.assertEqual(method.placement.route.call_args.args[0], 5)
+        self.assertIs(method.placement.route.call_args.args[1], routed)
+        self.assertIs(method.wrapper.submit_forward.call_args.args[1], cpu_ids)
+        self.assertEqual(gpu_seen, [gpu_ids])
+        self.assertEqual(routed.tolist(), [[0, 3], [1, 2], [3, 0]])
+
+    def test_kt_kernel_holds_every_expert_with_adaptive_placement(self):
+        """kt-kernel skips the experts its mask marks as the GPU's; the engine routes any expert
+        to the CPU, so with it the mask must be all false."""
+        cases = ((False, [True, True, False, False]), (True, [False] * 4))
+        for placement_enabled, expected in cases:
+            with self.subTest(placement_enabled=placement_enabled):
+                method = _method(host_callbacks_capturable=False)
+                method.placement_enabled = placement_enabled
+                method.num_gpu_experts = 2
+                method.gpu_method = MagicMock()
+                method.kt_config = SimpleNamespace(
+                    layer_idx=0,
+                    max_deferred_experts_per_token=None,
+                    num_layers=None,
+                    cpuinfer_threads=1,
+                    threadpool_count=1,
+                    weight_path="ckpt",
+                    chunked_prefill_size=8,
+                    method="BF16",
+                )
+                layer = SimpleNamespace(
+                    top_k=2, intermediate_size_per_partition=4, moe_tp_size=1
+                )
+                with patch.object(kt_ep_wrapper, "KTMoEWrapper", create=True) as kt:
+                    method.create_weights(
+                        layer,
+                        num_experts=4,
+                        hidden_size=8,
+                        intermediate_size_per_partition=4,
+                        params_dtype=torch.bfloat16,
+                    )
+                mask = kt.call_args.kwargs["gpu_experts_mask"]
+                self.assertEqual(mask.tolist(), expected)
 
 
 def _fake_tensor(device: str, dtype: torch.dtype, tokens: int, hidden: int = 8):
