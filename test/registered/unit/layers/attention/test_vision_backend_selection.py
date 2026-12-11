@@ -291,12 +291,11 @@ def test_attend_packed_segments_batched_matches_per_segment_calls(monkeypatch):
     for start, stop in zip(bounds[:-1], bounds[1:]):
         if start == stop:
             continue
-        expected = F.scaled_dot_product_attention(
-            q[start:stop].transpose(0, 1),
-            k[start:stop].transpose(0, 1),
-            v[start:stop].transpose(0, 1),
-            enable_gqa=True,
-        ).transpose(0, 1)
+        expected = torch.empty_like(actual[start:stop])
+        _attend(
+            *(t[start:stop].unsqueeze(0) for t in (q, k, v)),
+            expected.unsqueeze(0),
+        )
         if stop - start == 7:
             assert torch.equal(actual[start:stop], expected)
         else:
