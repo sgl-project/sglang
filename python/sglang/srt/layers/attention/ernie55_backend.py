@@ -136,6 +136,11 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
             ks, ke = k_range
             lengths = lengths.masked_fill(~keep, 0)
             k_range = (ks, torch.where(keep, ke, ks))
+        if k_range is not None:
+            # The key range ends where the lengths do: append_window_to_topk adds the
+            # window, so a window key the indexer picked would be attended twice.
+            ks, ke = k_range
+            k_range = (ks, ks + _topk_lengths(ke - ks, self.window))
         return dataclasses.replace(
             metadata,
             attn_metadata=dataclasses.replace(
