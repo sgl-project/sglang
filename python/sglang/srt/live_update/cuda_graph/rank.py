@@ -52,7 +52,11 @@ class GraphAwareKernelAdapter(Protocol):
         self, previous: Sequence[KernelBuild], builds: Sequence[KernelBuild]
     ) -> Optional[list[KernelSwap]]:
         """The swaps that switching from ``previous`` to ``builds`` amounts to in captured graphs, or None when
-        the builds do not map one kernel to one kernel with the same arguments."""
+        the builds do not map one kernel to one kernel with the same arguments.
+
+        To avoid recapturing when an edit also touches a thin Python wrapper owned by this adapter, set
+        ``covered_functions`` on the swap and verify the old/new wrappers with ``probe.verify_swap``.
+        """
 
 
 @runtime_checkable

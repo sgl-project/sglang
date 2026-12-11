@@ -33,7 +33,11 @@ import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver, registry
-from sglang.srt.live_update.cuda_graph.probe import canary, probe, swap_from_probes
+from sglang.srt.live_update.cuda_graph.probe import (
+    probe,
+    swap_from_probes,
+    verify_swap,
+)
 from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
@@ -114,11 +118,21 @@ def _decide(step: GraphStep, p: dict, inputs: Callable[[], dict]) -> GraphPlan:
 
 
 def _kernel_plan(p: dict) -> Plan:
-    """The live-update plan of an edit that changes only a kernel source."""
+    """The live-update plan of an edit that changes a kernel source (and optionally changed Python functions)."""
+    fns = tuple(
+        FunctionPlan(
+            function=f["function"],
+            level=Level.MODEL_FORWARD,
+            stages={Stage(s): () for s in f["stages"]},
+        )
+        for f in p.get("functions", ())
+    )
+    source = p.get("source", "jit_kernel/csrc/elementwise/activation.cuh")
     return Plan(
         level=Level.MODEL_FORWARD,
         rerun=(Stage.GRAPHS,),
-        kernel_paths=(p.get("source", "jit_kernel/csrc/elementwise/activation.cuh"),),
+        kernel_paths=(source,) if source else (),
+        functions=fns,
     )
 
 
@@ -167,6 +181,7 @@ def _swap(step: GraphStep, p: dict) -> dict:
     collective kernel is probed only at ``shapes`` and never canaried: the planner recaptures it."""
     launch = _launch_override(p)
     infer = bool(p.get("infer_launch", False))
+    covered = tuple(p.get("covered_functions", ()))
 
     def inputs() -> dict:
         if _rank() == p.get("fail_decide_on_rank", -1):
@@ -178,6 +193,7 @@ def _swap(step: GraphStep, p: dict) -> dict:
             launch=launch,
             infer_launch=infer,
             pdl_safe=p.get("pdl_safe", False),
+            covered_functions=covered,
         )
         if is_collective(swap.old.name) or is_collective(swap.new.name):
             # The planner recaptures; never launch one rank's copy of a collective alone.
@@ -192,13 +208,16 @@ def _swap(step: GraphStep, p: dict) -> dict:
                 launch=launch,
                 infer_launch=infer,
                 pdl_safe=p.get("pdl_safe", False),
+                covered_functions=covered,
             )
             olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
             labels = [f"{r}x{c}" for r, c in q["shapes"]]
-            mismatches = canary(olds, news, launch=swap.launch, labels=labels)
+            swap = verify_swap(swap, olds, news, labels=labels)
             if _rank() == p.get("mismatch_on_rank", -1):
-                mismatches += ("forced (mismatch_on_rank)",)
-            swap = msgspec.structs.replace(swap, mismatches=mismatches)
+                swap = msgspec.structs.replace(
+                    swap,
+                    mismatches=swap.mismatches + ("forced (mismatch_on_rank)",),
+                )
         return dict(swaps=[swap], compact=p.get("compact", False))
 
     gp = _decide(step, p, inputs)

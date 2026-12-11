@@ -19,6 +19,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     canary,
     probe,
     swap_from_probes,
+    verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
@@ -30,7 +31,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     TopologyEdit,
 )
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater  # noqa: E402
-from sglang.srt.live_update.plan import Level, Plan  # noqa: E402
+from sglang.srt.live_update.plan import FunctionPlan, Level, Plan  # noqa: E402
 from sglang.srt.live_update.recorder import Stage  # noqa: E402
 
 H, ROWS, K = 3072, 64, 1024
@@ -214,6 +215,56 @@ class TestCudaGraphUpdater(unittest.TestCase):
         )
         self.assertEqual(mismatches, ("abi_mismatch",))
         self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_verify_swap_allows_covered_wrapper_to_patch(self):
+        wrapper = "kernels/ops/activation/activation.py::silu_and_mul"
+        layer = "srt/layers/activation.py::SiluAndMul.forward_cuda"
+        wrap_fn = FunctionPlan(
+            function=wrapper,
+            level=Level.MODEL_FORWARD,
+            stages={Stage.FWD: (), Stage.GRAPHS: ()},
+        )
+        layer_fn = FunctionPlan(
+            function=layer,
+            level=Level.MODEL_FORWARD,
+            stages={Stage.FWD: (), Stage.GRAPHS: ()},
+        )
+        plan_wrapper = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=(wrap_fn,),
+        )
+        unverified = swap_from_probes(
+            _calls(silu_and_mul),
+            _calls(gelu_tanh_and_mul),
+            pdl_safe=True,
+            covered_functions=(wrapper,),
+        )
+        self.assertIs(
+            self.upd.plan(plan=plan_wrapper, swaps=[unverified]).action,
+            GraphAction.RECAPTURE,
+        )
+        verified = verify_swap(unverified, *_paired(silu_and_mul, gelu_tanh_and_mul))
+        gp = self.upd.plan(plan=plan_wrapper, swaps=[verified])
+        self.assertIs(gp.action, GraphAction.PATCH, gp.reasons)
+        receipt = self.upd.apply(gp)
+        try:
+            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
+        finally:
+            self.upd.undo(receipt)
+        self.assertTrue(torch.equal(self._run(), self.base))
+        # An uncovered layer edit still forces RECAPTURE even with the verified swap.
+        plan_mixed = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            kernel_paths=("activation.cuh",),
+            functions=(wrap_fn, layer_fn),
+        )
+        self.assertIs(
+            self.upd.plan(plan=plan_mixed, swaps=[verified]).action,
+            GraphAction.RECAPTURE,
+        )
 
     def test_failed_verify_undoes_the_apply(self):
         def fail(gp):
