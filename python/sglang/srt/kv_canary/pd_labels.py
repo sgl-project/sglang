@@ -13,15 +13,14 @@ from __future__ import annotations
 from typing import Tuple
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.environ import envs
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.mem_cache.kv.decl import Region
 from sglang.srt.mem_cache.static_kv_storage import LabelStateEntry
 
-# Names the label rows a band registers: head and tail rows for K, then for V.
-# Change it whenever what a peer writes into them changes.
-_LABEL_FORMAT = "kv_canary.v1"
+# Names the label rows a band registers: one row per slot, which the head
+# stamps and the tail seals. Change it whenever what a peer writes changes.
+_LABEL_FORMAT = "kv_canary.v2"
 
 _BAND_STATE_TYPES = {
     PoolKind.FULL: StateType.KV_CANARY,
@@ -31,7 +30,7 @@ _BAND_STATE_TYPES = {
 
 def label_wire_key(config: CanaryConfig) -> str:
     """The label format, and the bytes the fingerprint covers."""
-    halves = "kv" if envs.SGLANG_KV_CANARY_ENABLE_MHA_V.get() else "k"
+    halves = "kv" if config.fold_v_into_fingerprint else "k"
     mode = config.real_kv_hash_mode.name.lower()
     return f"{_LABEL_FORMAT}.{mode}.{halves}"
 
@@ -51,11 +50,9 @@ def label_state_entries(
 
 
 def _label_region(group: CanaryBufferGroup, *, page_size: int) -> Region:
-    buffers = [group.k_head, group.k_tail]
-    if group.has_v_half:
-        buffers += [group.v_head, group.v_tail]
+    labels = group.labels
     return Region(
-        ptrs=tuple(buffer.data_ptr() for buffer in buffers),
-        lens=tuple(buffer.nbytes for buffer in buffers),
-        item_lens=tuple(buffer[0].nbytes * page_size for buffer in buffers),
+        ptrs=(labels.data_ptr(),),
+        lens=(labels.nbytes,),
+        item_lens=(labels[0].nbytes * page_size,),
     )

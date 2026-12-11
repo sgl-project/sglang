@@ -63,6 +63,7 @@ def attach_canary_buffers(
         pool=pool,
         device=device,
         read_bytes=read_bytes,
+        fold_v=config.fold_v_into_fingerprint,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
     logger.info(

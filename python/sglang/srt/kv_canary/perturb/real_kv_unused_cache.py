@@ -65,7 +65,7 @@ def run(
     if group is None:
         logger.info(
             "kv_canary perturb real_kv_unused_cache: skipped because no target group with "
-            "real_kv_sources_k matched target_group_kind=%s",
+            "real_kv_sources matched target_group_kind=%s",
             config.target_group_kind,
         )
         return
@@ -81,8 +81,8 @@ def run(
             group.kind.name,
         )
         return
-    source_pick = int(torch.randint(0, len(group.real_kv_sources_k), (1,)).item())
-    source = group.real_kv_sources_k[source_pick]
+    source_pick = int(torch.randint(0, len(group.real_kv_sources), (1,)).item())
+    source = group.real_kv_sources[source_pick]
     flip_result = flip_first_byte_in_source(
         group=group,
         source=source,

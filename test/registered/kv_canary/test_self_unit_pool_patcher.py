@@ -17,7 +17,6 @@ from sglang.kernels.ops.kv_canary.verify import (
     launch_canary_verify_kernel,
 )
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.environ import envs
 from sglang.srt.kv_canary.buffer_group import PoolKind
 from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
@@ -45,23 +44,26 @@ class PoolPatcherHelper:
 
 
 class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
-    def test_canary_buffer_group_allocate_full_only(self):
-        """Verify MHA pools allocate only full canary buffers."""
-        pool = make_mha_pool(self.device, num_slots=16, dim=8, layer_num=2)
-        groups_tuple = attach_canary_buffers(
-            pool=pool,
-            config=self.config,
-            device=self.device,
-            kv_token_id_vs_position_offset=0,
-        )
-        groups = {g.kind: g for g in groups_tuple}
-        self.assertEqual(set(groups.keys()), {PoolKind.FULL})
-        group = groups[PoolKind.FULL]
-        self.assertEqual(group.k_head.shape, (16, CANARY_SLOT_BYTES))
-        self.assertEqual(group.k_tail.shape, (16, CANARY_SLOT_BYTES))
-        self.assertIsNotNone(group.v_head)
-        self.assertIsNotNone(group.v_tail)
-        self.assertEqual(group.v_head.shape, (16, CANARY_SLOT_BYTES))
+    def test_an_mha_pool_gets_one_label_per_slot_over_its_k_or_kv_rows(self):
+        """One label row per slot; its fingerprint covers the first layer's K
+        rows, and its V rows too when they are folded in."""
+        config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
+        for fold_v in (False, True):
+            with self.subTest(fold_v=fold_v):
+                pool = make_mha_pool(self.device, num_slots=16, dim=8, layer_num=2)
+                (group,) = attach_canary_buffers(
+                    pool=pool,
+                    config=dataclasses.replace(config, fold_v_into_fingerprint=fold_v),
+                    device=self.device,
+                    kv_token_id_vs_position_offset=0,
+                )
+                self.assertIs(group.kind, PoolKind.FULL)
+                self.assertEqual(group.labels.shape, (16, CANARY_SLOT_BYTES))
+                rows = [pool.k_buffer[0]] + ([pool.v_buffer[0]] if fold_v else [])
+                self.assertEqual(
+                    [source.tensor.data_ptr() for source in group.real_kv_sources],
+                    [buffer.data_ptr() for buffer in rows],
+                )
 
     def test_canary_buffer_group_allocate_full_and_swa(self):
         """Verify SWA pools allocate full and SWA canary buffers."""
@@ -74,8 +76,8 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
         )
         groups = {g.kind: g for g in groups_tuple}
         self.assertEqual(set(groups.keys()), {PoolKind.FULL, PoolKind.SWA})
-        self.assertEqual(groups[PoolKind.FULL].k_head.shape[0], 16)
-        self.assertEqual(groups[PoolKind.SWA].k_head.shape[0], 8)
+        self.assertEqual(groups[PoolKind.FULL].labels.shape[0], 16)
+        self.assertEqual(groups[PoolKind.SWA].labels.shape[0], 8)
         self.assertIsNotNone(groups[PoolKind.SWA].swa_index_lut)
         self.assertIsNone(groups[PoolKind.FULL].swa_index_lut)
 
@@ -107,7 +109,7 @@ class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
             launch_canary_verify_kernel(
                 context=VerifyOrWriteContext(
                     canary_buf=canary_buf,
-                    kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                    kernel_kind=CanaryLaunchTag.HEAD_FULL,
                     violation_ring=violation_ring,
                     violation_write_index=violation_write_index,
                     slot_run_counter=slot_run_counter,
@@ -156,7 +158,7 @@ class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
             buffers = _label_buffers(group)
             self.assertEqual(entry.region.ptrs, tuple(b.data_ptr() for b in buffers))
             # An item is one page of label rows, as a payload names pages.
-            self.assertEqual(entry.region.item_lens, (4 * CANARY_SLOT_BYTES,) * 4)
+            self.assertEqual(entry.region.item_lens, (4 * CANARY_SLOT_BYTES,))
             self.assertEqual(entry.wire_key, "fmt")
 
     def test_the_storage_registers_them_and_keeps_them_across_tables(self):
@@ -181,9 +183,10 @@ class TestPdLabelEntries(PoolPatcherHelper, CustomTestCase):
         keys = set()
         for mode in RealKvHashMode:
             for fold_v in (False, True):
-                config = dataclasses.replace(self.config, real_kv_hash_mode=mode)
-                with envs.SGLANG_KV_CANARY_ENABLE_MHA_V.override(fold_v):
-                    keys.add(label_wire_key(config))
+                config = dataclasses.replace(
+                    self.config, real_kv_hash_mode=mode, fold_v_into_fingerprint=fold_v
+                )
+                keys.add(label_wire_key(config))
         self.assertEqual(len(keys), len(RealKvHashMode) * 2)
 
 
@@ -192,7 +195,7 @@ def _request_table():
 
 
 def _label_buffers(group) -> tuple[torch.Tensor, ...]:
-    return (group.k_head, group.k_tail, group.v_head, group.v_tail)
+    return (group.labels,)
 
 
 def _fill_labels(group, slots: torch.Tensor, *, seed: int) -> list[torch.Tensor]:
@@ -376,7 +379,7 @@ class TestCanaryBufferBudget(PoolPatcherHelper, CustomTestCase):
         )
         group = {g.kind: g for g in groups_tuple}[PoolKind.FULL]
 
-        slot_stride_bytes = group.k_head.stride(0) * group.k_head.element_size()
+        slot_stride_bytes = group.labels.stride(0) * group.labels.element_size()
         self.assertLessEqual(slot_stride_bytes, CANARY_SLOT_BYTES)
 
         real_kv_per_token_bytes = (

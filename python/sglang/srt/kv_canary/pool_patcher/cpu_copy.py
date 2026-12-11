@@ -55,8 +55,7 @@ def _layer_entries(kv_cache_cpu: Any, sub_pool: object) -> list:
 
 
 def _label_buffers(group: CanaryBufferGroup) -> tuple[torch.Tensor, ...]:
-    buffers = (group.k_head, group.k_tail, group.v_head, group.v_tail)
-    return tuple(buffer for buffer in buffers if buffer is not None)
+    return (group.labels,)
 
 
 def _copy_rows(

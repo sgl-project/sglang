@@ -42,6 +42,7 @@ from sglang.test.kernels.kv_canary._canary_helpers import (
 from sglang.test.kernels.kv_canary._differential import (
     _run_both_verify,
     _run_both_write,
+    run_verify_diff,
     run_write_diff,
 )
 from sglang.test.kernels.kv_canary._fixtures import (
@@ -90,6 +91,7 @@ def _run_write(
     ) = None,
     real_kv_hash_mode: consts.RealKvHashMode = consts.RealKvHashMode.NONE,
     assert_equal: bool = True,
+    seal: bool = False,
 ) -> tuple[FakeViolationLog, FakeViolationLog]:
     """Shared scaffold: build write plan + pseudo tensors and call ``run_write_diff``.
 
@@ -147,6 +149,7 @@ def _run_write(
         expected_input_positions=expected_input_positions,
         real_kv_hash_mode=real_kv_hash_mode,
         assert_equal=assert_equal,
+        seal=seal,
         **extra_kwargs,
     )
 
@@ -263,7 +266,7 @@ class TestSeedSlot:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=cuda_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=verify_log.ring,
                 violation_write_index=verify_log.write_index,
                 slot_run_counter=verify_log.slot_run_counter,
@@ -558,7 +561,7 @@ class TestMockMode:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=cuda_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=verify_log.ring,
                 violation_write_index=verify_log.write_index,
                 slot_run_counter=verify_log.slot_run_counter,
@@ -974,7 +977,7 @@ class TestRealKvHash:
             launch_canary_write_kernel(
                 context=VerifyOrWriteContext(
                     canary_buf=buf,
-                    kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                    kernel_kind=CanaryLaunchTag.HEAD_FULL,
                     violation_ring=log.ring,
                     violation_write_index=log.write_index,
                     slot_run_counter=log.slot_run_counter,
@@ -1120,7 +1123,7 @@ class TestMisc:
         log = FakeViolationLog.allocate(capacity=2, device=_DEVICE)
         context = VerifyOrWriteContext(
             canary_buf=canary_buf,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log.ring,
             violation_write_index=log.write_index,
             slot_run_counter=log.slot_run_counter,
@@ -1132,7 +1135,7 @@ class TestMisc:
         module = _RecordingWriteModule()
 
         with patch.object(
-            write_module, "_jit_canary_write_module", lambda paged: module
+            write_module, "_jit_canary_write_module", lambda paged, seal: module
         ):
             launch_canary_write_kernel(
                 context=context,
@@ -1221,6 +1224,85 @@ _LABEL_OFFSETS = {
     "token_major": (336, 432, 624),
     "layer_major": (288, 512, 576),
 }
+
+
+class TestSealPass:
+    """The head stamps a new row's identity; the tail seals it: it checks the
+    row still carries that identity, then stores only its fingerprint. Both
+    share one label row per slot."""
+
+    _IDS, _POS, _LOC = [11, 12, 13], [0, 1, 2], [3, 5, 9]
+
+    def _write(self, buf_pair, *, sources=None, seal=False):
+        return _run_write(
+            buf_pair=buf_pair,
+            input_ids=self._IDS,
+            positions=self._POS,
+            out_cache_loc=self._LOC,
+            real_kv_sources_pair=(
+                None if sources is None else (sources, clone_real_kv_sources(sources))
+            ),
+            real_kv_hash_mode=(
+                consts.RealKvHashMode.NONE
+                if sources is None
+                else consts.RealKvHashMode.ALL
+            ),
+            seal=seal,
+        )
+
+    def test_a_stamp_and_its_seal_leave_the_label_one_write_leaves(self) -> None:
+        sources = make_real_kv_sources(count=2, device=_DEVICE)
+        two_passes = _make_default_buf_pair()
+        self._write(two_passes)
+        cuda_log, _ = self._write(two_passes, sources=sources, seal=True)
+        assert int(cuda_log.write_index.item()) == 0
+        one_pass = _make_default_buf_pair()
+        self._write(one_pass, sources=sources)
+        assert torch.equal(two_passes[0], one_pass[0])
+
+    def test_a_seal_reports_a_row_overwritten_since_its_stamp(self) -> None:
+        """Another chain's head landing on a stamped row between the passes."""
+        buf_pair = _make_default_buf_pair()
+        self._write(buf_pair)
+        for buf in buf_pair:
+            buf.view(torch.int64)[5, consts.CANARY_FIELD_TOKEN] = 99
+        cuda_log, _ = self._write(
+            buf_pair, sources=make_real_kv_sources(count=1, device=_DEVICE), seal=True
+        )
+        assert int(cuda_log.write_index.item()) == 1
+        row = cuda_log.ring[0].tolist()
+        assert row[consts.VIOLATION_FIELD_SLOT_IDX] == 5
+        assert_only_bits_set(
+            row[consts.VIOLATION_FIELD_FAIL_REASON_BITS],
+            int(consts.FailReason.VERIFY_TOKEN_MISMATCH),
+        )
+
+    def test_the_head_checks_identity_not_an_unsealed_fingerprint(self) -> None:
+        buf_pair = _make_default_buf_pair()
+        self._write(buf_pair)
+        sources = make_real_kv_sources(count=1, device=_DEVICE)
+        plan_pair = make_verify_plan_pair(
+            slot_indices=self._LOC,
+            positions=self._POS,
+            prev_slot_indices=[-1, 3, 5],
+            device=_DEVICE,
+        )
+
+        def violations(check_fingerprint: bool) -> int:
+            cuda_log, _ = run_verify_diff(
+                buf_pair=buf_pair,
+                plan_pair=plan_pair,
+                real_kv_sources_pair=(sources, clone_real_kv_sources(sources)),
+                real_kv_hash_mode=consts.RealKvHashMode.ALL,
+                check_fingerprint=check_fingerprint,
+            )
+            return int(cuda_log.write_index.item())
+
+        assert violations(check_fingerprint=True) == len(self._LOC)
+        assert violations(check_fingerprint=False) == 0
+        for buf in buf_pair:
+            buf.view(torch.int64)[9, consts.CANARY_FIELD_POSITION] = 7
+        assert violations(check_fingerprint=False) == 1
 
 
 def _arena(placement: str) -> torch.Tensor:

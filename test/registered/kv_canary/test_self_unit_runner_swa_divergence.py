@@ -102,13 +102,13 @@ class TestSwaDivergenceReporter(CustomTestCase):
         for forward_idx in range(3):
             stats.observe_after_invoke_plan(
                 group=make_buffer_group(
-                    device=DEFAULT_DEVICE, kind=PoolKind.FULL, has_v=False, num_slots=1
+                    device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1
                 ),
                 verify_plan=_make_verify_plan(10),
             )
             stats.observe_after_invoke_plan(
                 group=make_buffer_group(
-                    device=DEFAULT_DEVICE, kind=PoolKind.SWA, has_v=False, num_slots=1
+                    device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1
                 ),
                 verify_plan=_make_verify_plan(3),
             )
@@ -121,13 +121,13 @@ class TestSwaDivergenceReporter(CustomTestCase):
         # the staged future hangs onto it. forward_ct is now 4.
         stats.observe_after_invoke_plan(
             group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.FULL, has_v=False, num_slots=1
+                device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1
             ),
             verify_plan=_make_verify_plan(10),
         )
         stats.observe_after_invoke_plan(
             group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.SWA, has_v=False, num_slots=1
+                device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1
             ),
             verify_plan=_make_verify_plan(3),
         )
@@ -196,7 +196,6 @@ class TestSwaDivergenceReporter(CustomTestCase):
                     group=make_buffer_group(
                         device=DEFAULT_DEVICE,
                         kind=PoolKind.FULL,
-                        has_v=False,
                         num_slots=1,
                     ),
                     verify_plan=_make_verify_plan(7),
@@ -205,7 +204,6 @@ class TestSwaDivergenceReporter(CustomTestCase):
                     group=make_buffer_group(
                         device=DEFAULT_DEVICE,
                         kind=PoolKind.SWA,
-                        has_v=False,
                         num_slots=1,
                     ),
                     verify_plan=_make_verify_plan(2),
@@ -405,13 +403,13 @@ class TestSwaDivergenceReporterWithCompute(CustomTestCase):
         )
         stats.observe_after_invoke_plan(
             group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.FULL, has_v=False, num_slots=1
+                device=DEFAULT_DEVICE, kind=PoolKind.FULL, num_slots=1
             ),
             verify_plan=_make_verify_plan(11),
         )
         stats.observe_after_invoke_plan(
             group=make_buffer_group(
-                device=DEFAULT_DEVICE, kind=PoolKind.SWA, has_v=False, num_slots=1
+                device=DEFAULT_DEVICE, kind=PoolKind.SWA, num_slots=1
             ),
             verify_plan=_make_verify_plan(3),
         )
