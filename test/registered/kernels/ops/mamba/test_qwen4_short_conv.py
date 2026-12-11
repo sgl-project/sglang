@@ -12,6 +12,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
 )
 from sglang.kernels.ops.mamba.qwen4_short_conv import (
     can_fuse_qwen4_varlen_conv,
+    fused_qwen4_short_conv_state,
     fused_qwen4_varlen_conv,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -283,6 +284,41 @@ class TestQwen4ShortConv(CustomTestCase):
             torch.cat(outputs).float(), one_output.float(), rtol=0.02, atol=0.05
         )
         self.assertTrue(torch.equal(chunk_state, one_state))
+
+    def test_strided_state_slots_match_packed_slots(self):
+        """Unified memory keeps each conv state slot inside a wider entry: the
+        prefill and decode kernels step slots by their stride, bit for bit."""
+        lengths, slots = [1, 2, 8, 9, 0], [7, 2, 9, 4, 0]
+        x, weight, initial_state = _inputs(
+            sum(lengths), 257, 12, kernel_size=3, dilation=4, seed=5
+        )
+        meta = _metadata(lengths, slots)
+        slot_numel = initial_state[0].numel()
+        arena = torch.full(
+            (initial_state.shape[0], slot_numel + 64),
+            float("nan"),
+            dtype=initial_state.dtype,
+            device="cuda",
+        )
+        strided = arena[:, :slot_numel].view(initial_state.shape)
+        strided.copy_(initial_state)
+        packed = initial_state.clone()
+
+        outputs = [
+            fused_qwen4_varlen_conv(x, weight, state, meta[3], *meta[:3], dilation=4)
+            for state in (packed, strided)
+        ]
+        self.assertTrue(torch.equal(outputs[1], outputs[0]))
+        self.assertTrue(torch.equal(strided, packed))
+
+        decode_x = x[: len(slots)]
+        conv_inputs = [
+            fused_qwen4_short_conv_state(state, meta[3], decode_x)
+            for state in (packed, strided)
+        ]
+        self.assertTrue(torch.equal(conv_inputs[1], conv_inputs[0]))
+        self.assertTrue(torch.equal(strided, packed))
+        self.assertTrue(arena[:, slot_numel:].isnan().all())
 
     def test_writeback_skips_empty_rows_and_dummy_slot_zero(self):
         x, weight, initial_state = _inputs(2, 65, 8, kernel_size=3, dilation=4, seed=4)
