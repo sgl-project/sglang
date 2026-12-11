@@ -445,7 +445,7 @@ class TransformersFusedMoE(nn.Module):
                     )
                 except TypeError:
                     weight_loader(param, loaded_weight)
-                loaded.add(name)
+                loaded.add(mapped_name)
                 matched = True
                 break
             if not matched:
@@ -459,7 +459,7 @@ class TransformersFusedMoE(nn.Module):
                         weight_loader(param, loaded_weight)
                     except TypeError:
                         default_weight_loader(param, loaded_weight)
-                    loaded.add(name)
+                    loaded.add(direct_name)
                 else:
                     logger.warning(
                         "MoE weight '%s' in layer '%s' could not be matched to any "

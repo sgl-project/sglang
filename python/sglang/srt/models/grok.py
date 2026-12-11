@@ -59,6 +59,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import mark_model_weights_checked
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import is_cpu, is_npu
 
@@ -889,6 +890,7 @@ class Grok1ForCausalLM(nn.Module):
                 raise ValueError(
                     f"load_weights failed because it did not hit any names. {all_names=} {hit_names=}"
                 )
+            mark_model_weights_checked(self)
 
         return hit_names
 

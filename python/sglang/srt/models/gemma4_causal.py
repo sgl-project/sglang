@@ -75,6 +75,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbedding
 from sglang.srt.runtime_context import (
     get_exec,
@@ -1655,26 +1656,36 @@ class Gemma4ForCausalLM(PreTrainedModel):
                         weight_loader(param, loaded_weight)
                         loaded_params.add(name)
         unloaded_params = params_dict.keys() - loaded_params
+        param_names = set(dict(self.named_parameters()).keys())
+        unloaded_param_names = [p for p in unloaded_params if p in param_names]
         if unloaded_params:
-            param_names = set(dict(self.named_parameters()).keys())
-            buckets = {
-                logging.WARNING: (
-                    "Some weights are not initialized from checkpoints",
-                    lambda p: p in param_names,
+            for level, (msg, pred) in (
+                (
+                    logging.INFO,
+                    (
+                        "Persistent buffers not in checkpoint (using default init)",
+                        lambda p: (
+                            p not in param_names and p not in non_persistent_buffers
+                        ),
+                    ),
                 ),
-                logging.INFO: (
-                    "Persistent buffers not in checkpoint (using default init)",
-                    lambda p: p not in param_names and p not in non_persistent_buffers,
+                (
+                    logging.DEBUG,
+                    (
+                        "Non-persistent buffers not in checkpoint (expected)",
+                        lambda p: p in non_persistent_buffers,
+                    ),
                 ),
-                logging.DEBUG: (
-                    "Non-persistent buffers not in checkpoint (expected)",
-                    lambda p: p in non_persistent_buffers,
-                ),
-            }
-            for level, (msg, pred) in buckets.items():
+            ):
                 names = sorted(p for p in unloaded_params if pred(p))
                 if names:
                     logger.log(level, "%s: %s", msg, names)
+        handle_unloaded_weights(
+            unloaded_param_names,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
         return loaded_params
 
     def _shard_weight(

@@ -18,6 +18,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.step3p5 import Step3p5DecoderLayer, Step3p5ForCausalLM
 
 logger = logging.getLogger(__name__)
@@ -285,12 +286,13 @@ class Step3p5MTP(Step3p5ForCausalLM):
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
         params_need_to_load = set(params_dict.keys())
-        if params_need_to_load != loaded_params:
-            missing_params = list(params_need_to_load - loaded_params)
-            param_name_example = missing_params[0]
-            raise RuntimeError(
-                f"Some parameters like {param_name_example} are not in the checkpoint and will falsely use random initialization"
-            )
+        missing_params = params_need_to_load - loaded_params
+        handle_unloaded_weights(
+            missing_params,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
         return loaded_params
 
     def _rewrite_spec_layer_name(self, spec_layer: Optional[int], name: str) -> str:

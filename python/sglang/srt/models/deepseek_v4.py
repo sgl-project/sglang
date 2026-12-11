@@ -185,6 +185,7 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
 )
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -6076,10 +6077,12 @@ class DeepseekV4ForCausalLM(
                 for skipped_checking_pattern in skipped_checking_patterns
             )
         }
-        if unloaded_params:
-            logger.warning(
-                f"Some weights are not initialized from checkpoints: {unloaded_params}"
-            )
+        handle_unloaded_weights(
+            unloaded_params,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 

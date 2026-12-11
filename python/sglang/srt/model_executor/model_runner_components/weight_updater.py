@@ -29,6 +29,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     get_pp_stage_load_group,
 )
+from sglang.srt.model_loader.weight_validation import allow_partial_weight_load
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
@@ -253,7 +254,13 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
+            partial_ctx = (
+                allow_partial_weight_load()
+                if weight_name_filter is not None
+                else contextlib.nullcontext()
+            )
+            with partial_ctx:
+                loader.load_weights_and_postprocess(model, iter, target_device)
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
@@ -384,7 +391,8 @@ class WeightUpdater:
         if error is not None:
             return False, error
         try:
-            self.get_model().load_weights(named_tensors)
+            with allow_partial_weight_load():
+                self.get_model().load_weights(named_tensors)
         except Exception as e:
             error_msg = (
                 f"Failed to update parameter online: {e}. "
@@ -444,7 +452,8 @@ class WeightUpdater:
             custom_loader = dynamic_import(load_format)
             custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
-            self.get_model().load_weights(named_tensors)
+            with allow_partial_weight_load():
+                self.get_model().load_weights(named_tensors)
         else:
             raise NotImplementedError(f"Unknown load_format={load_format}")
         return True, "Success"
@@ -477,7 +486,8 @@ class WeightUpdater:
         reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        with allow_partial_weight_load():
+            self.get_model().load_weights(reconstructed_tensors)
 
         return True, "Success"
 

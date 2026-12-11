@@ -76,6 +76,7 @@ def granitemoe_load_split_experts(
     weights: Iterable[tuple[str, torch.Tensor]],
     expert_params_mapping: list[tuple[str, str, int, str]],
     params_dict: dict[str, torch.nn.Parameter],
+    loaded_params: Optional[set[str]] = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Load split quantized experts, yielding the tensors it does not claim."""
     for name, loaded_weight in weights:
@@ -98,6 +99,8 @@ def granitemoe_load_split_experts(
             shard_id=shard_id,
             expert_id=expert_id,
         )
+        if loaded_params is not None:
+            loaded_params.add(mapped_name)
 
 
 class GraniteMoeMoE(nn.Module):

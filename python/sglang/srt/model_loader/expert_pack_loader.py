@@ -41,6 +41,7 @@ from sglang.srt.model_loader.loader import (
     device_loading_context,
 )
 from sglang.srt.model_loader.utils import set_default_torch_dtype
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -275,12 +276,13 @@ class ExpertPackModelLoader(BaseModelLoader):
                     )
                 expected_params = {name for name, _ in model.named_parameters()}
                 missing_params = sorted(expected_params - set(loaded_params))
-                if missing_params:
-                    preview = ", ".join(missing_params[:16])
-                    raise RuntimeError(
-                        "Kimi-K3 GGUF did not initialize all model parameters: "
-                        f"missing={len(missing_params)} [{preview}]"
-                    )
+                handle_unloaded_weights(
+                    missing_params,
+                    model=model,
+                    message_prefix="Kimi-K3 GGUF did not initialize all model parameters",
+                    log=logger,
+                    max_display=16,
+                )
                 logger.info(
                     "Kimi-K3 parameter coverage complete: loaded=%d expected=%d",
                     len(set(loaded_params) & expected_params),

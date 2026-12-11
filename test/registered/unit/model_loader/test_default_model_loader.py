@@ -715,5 +715,252 @@ class TestGGUFConfigIsolation(CustomTestCase):
             )
 
 
+class TestStrictWeightLoadValidation(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.environ import envs
+
+        envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.clear()
+        self.addCleanup(envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.clear)
+
+    def _make_two_param_model(self, *, return_loaded=True):
+        class _TwoParamModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight_a = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                self.weight_b = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+
+            def load_weights(self, weights):
+                params = dict(self.named_parameters())
+                loaded = set()
+                for name, tensor in weights:
+                    params[name].data.copy_(tensor)
+                    loaded.add(name)
+                return loaded if return_loaded else None
+
+        return _TwoParamModel()
+
+    def test_default_strict_env_raises_and_false_downgrades_to_warning(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
+
+        self.assertTrue(envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.get())
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Some weights are not initialized from checkpoints.*missing\.weight.*"
+            r"SGLANG_ENABLE_STRICT_WEIGHT_LOAD=false",
+        ):
+            handle_unloaded_weights({"missing.weight"})
+
+        with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+            with self.assertLogs(
+                "sglang.srt.model_loader.weight_validation", level="WARNING"
+            ) as logs:
+                handle_unloaded_weights({"missing.weight"})
+        self.assertTrue(
+            any("missing.weight" in line for line in logs.output), logs.output
+        )
+
+    def test_loader_fallback_validates_returned_loaded_params(self):
+        from sglang.srt.environ import envs
+
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            model = self._make_two_param_model()
+            with self.assertRaisesRegex(RuntimeError, "weight_b"):
+                DefaultModelLoader.load_weights_only(
+                    model, [("weight_a", torch.ones(2))], torch.device("cpu")
+                )
+
+            model = self._make_two_param_model()
+            with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+                with self.assertLogs(
+                    "sglang.srt.model_loader.weight_validation", level="WARNING"
+                ) as logs:
+                    DefaultModelLoader.load_weights_only(
+                        model, [("weight_a", torch.ones(2))], torch.device("cpu")
+                    )
+            self.assertTrue(
+                any("weight_b" in line for line in logs.output), logs.output
+            )
+
+            model = self._make_two_param_model()
+            DefaultModelLoader.load_weights_only(
+                model,
+                [("weight_a", torch.ones(2)), ("weight_b", torch.ones(2))],
+                torch.device("cpu"),
+            )
+
+            # Models returning None must not raise under the loader fallback.
+            none_model = self._make_two_param_model(return_loaded=False)
+            DefaultModelLoader.load_weights_only(
+                none_model, [("weight_a", torch.ones(2))], torch.device("cpu")
+            )
+
+    def test_loader_fallback_skips_expected_non_checkpoint_params_and_draft_shared(
+        self,
+    ):
+        from sglang.srt.model_loader.weight_validation import (
+            weight_load_validation_scope,
+        )
+
+        class _QuantAndTiedModel(torch.nn.Module):
+            def __init__(self, *, tie_head: bool):
+                super().__init__()
+                self.quant_config = SimpleNamespace(
+                    is_checkpoint_fp8_serialized=False,
+                    get_name=lambda: "fp8",
+                )
+                self.embed_tokens = torch.nn.Linear(2, 2, bias=False)
+                if tie_head:
+                    self.lm_head = self.embed_tokens
+                else:
+                    self.lm_head = torch.nn.Linear(2, 2, bias=False)
+                self.k_scale = torch.nn.Parameter(torch.tensor(-1.0))
+                self.k_scale._skip_weight_check = True
+                self.w13_blockscale_swizzled = torch.nn.Parameter(torch.empty(1))
+                self.w13_weight_scale_inv = torch.nn.Parameter(torch.ones(1))
+                self.w13_weight_scale1 = torch.nn.Parameter(torch.ones(1))
+
+            def load_weights(self, weights):
+                loaded = set()
+                params = dict(self.named_parameters(remove_duplicate=False))
+                for name, tensor in weights:
+                    params[name].data.copy_(tensor)
+                    loaded.add(name)
+                return loaded
+
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            tied_model = _QuantAndTiedModel(tie_head=True)
+            # Only one alias ("lm_head.weight") is recorded; the tied
+            # embed_tokens.weight shares identity and must count as loaded.
+            DefaultModelLoader.load_weights_only(
+                tied_model, [("lm_head.weight", torch.ones(2, 2))], torch.device("cpu")
+            )
+
+            untied_model = _QuantAndTiedModel(tie_head=False)
+            with self.assertRaisesRegex(RuntimeError, "lm_head.weight"):
+                DefaultModelLoader.load_weights_only(
+                    untied_model,
+                    [("embed_tokens.weight", torch.ones(2, 2))],
+                    torch.device("cpu"),
+                )
+
+            draft_model = _QuantAndTiedModel(tie_head=False)
+            with weight_load_validation_scope(is_draft_model=True):
+                DefaultModelLoader.load_weights_only(
+                    draft_model, [], torch.device("cpu")
+                )
+
+    def test_self_checked_model_and_partial_update_context_suppress_fallback(self):
+        from sglang.srt.model_loader.weight_validation import (
+            allow_partial_weight_load,
+            handle_unloaded_weights,
+        )
+
+        class _CustomSkipModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                self.lm_head = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+
+            def load_weights(self, weights):
+                loaded = set()
+                for name, tensor in weights:
+                    if name == "weight":
+                        self.weight.data.copy_(tensor)
+                        loaded.add(name)
+                unloaded = {n for n, _ in self.named_parameters()} - loaded
+                unloaded.discard("lm_head")
+                handle_unloaded_weights(unloaded, model=self)
+                return loaded
+
+        with patch.object(loader_mod, "is_cuda_alike", return_value=False):
+            custom = _CustomSkipModel()
+            DefaultModelLoader.load_weights_only(
+                custom, [("weight", torch.ones(2))], torch.device("cpu")
+            )
+
+            partial_model = self._make_two_param_model()
+            with allow_partial_weight_load():
+                DefaultModelLoader.load_weights_only(
+                    partial_model, [("weight_a", torch.ones(2))], torch.device("cpu")
+                )
+
+    def test_mamba2_and_gemma4_unloaded_checks_follow_strict_env(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.models.gemma4_causal import Gemma4ForCausalLM
+        from sglang.srt.models.mamba2 import Mamba2ForCausalLM
+
+        mamba = Mamba2ForCausalLM.__new__(Mamba2ForCausalLM)
+        torch.nn.Module.__init__(mamba)
+        mamba.model = torch.nn.Module()
+        mamba.model.norm = torch.nn.Module()
+        mamba.model.norm.weight = torch.nn.Parameter(
+            torch.zeros(4), requires_grad=False
+        )
+        mamba.lm_head = torch.nn.Module()
+        mamba.lm_head.weight = torch.nn.Parameter(
+            torch.zeros(2, 4), requires_grad=False
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "lm_head.weight"):
+            mamba.load_weights([("model.norm.weight", torch.ones(4))])
+
+        with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+            with self.assertLogs("sglang.srt.models.mamba2", level="WARNING") as logs:
+                mamba.load_weights([("model.norm.weight", torch.ones(4))])
+        self.assertTrue(
+            any("lm_head.weight" in line for line in logs.output), logs.output
+        )
+
+        gemma = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
+        torch.nn.Module.__init__(gemma)
+        gemma.config = SimpleNamespace(
+            tie_word_embeddings=False,
+            num_experts=0,
+            layer_types=[],
+        )
+        gemma.pp_group = SimpleNamespace(
+            world_size=1, is_first_rank=True, is_last_rank=True
+        )
+        gemma.model = torch.nn.Module()
+        gemma.model.start_layer = 0
+        gemma.model.end_layer = 0
+        gemma.model.norm = torch.nn.Module()
+        gemma.model.norm.weight = torch.nn.Parameter(
+            torch.zeros(4), requires_grad=False
+        )
+        gemma.model.register_buffer("persistent_buf", torch.zeros(2), persistent=True)
+        gemma.model.register_buffer("ephemeral_buf", torch.zeros(2), persistent=False)
+        gemma.lm_head = torch.nn.Module()
+        gemma.lm_head.weight = torch.nn.Parameter(
+            torch.zeros(2, 4), requires_grad=False
+        )
+
+        # Unloaded buffers alone must not trigger strict failure.
+        gemma.load_weights(
+            [
+                ("model.norm.weight", torch.ones(4)),
+                ("lm_head.weight", torch.ones(2, 4)),
+            ]
+        )
+
+        # Missing a real parameter must raise under default strict mode and warn
+        # when disabled.
+        with self.assertRaisesRegex(
+            RuntimeError, r"Some weights are not initialized from checkpoints.*lm_head"
+        ):
+            gemma.load_weights([("model.norm.weight", torch.ones(4))])
+
+        with envs.SGLANG_ENABLE_STRICT_WEIGHT_LOAD.override(False):
+            with self.assertLogs(
+                "sglang.srt.models.gemma4_causal", level="WARNING"
+            ) as logs:
+                gemma.load_weights([("model.norm.weight", torch.ones(4))])
+        self.assertTrue(
+            any("lm_head.weight" in line for line in logs.output), logs.output
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

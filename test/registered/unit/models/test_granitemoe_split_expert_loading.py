@@ -173,6 +173,30 @@ class TestGraniteMoeLoadSplitExperts(CustomTestCase):
             _run(weights)
         self.assertIn("unmatched MoE expert tensor", str(ctx.exception))
 
+    def test_loaded_params_records_mapped_expert_targets(self):
+        weights = [
+            (f"{PREFIX}.experts.0.gate_proj.weight", torch.zeros(2)),
+            (f"{PREFIX}.experts.1.down_proj.weight", torch.zeros(2)),
+        ]
+        loaded_params = set()
+        calls = []
+        passed = list(
+            granitemoe_load_split_experts(
+                weights,
+                expert_params_mapping=_mapping(),
+                params_dict=_AutoParams(calls),
+                loaded_params=loaded_params,
+            )
+        )
+        self.assertEqual(passed, [])
+        self.assertEqual(
+            loaded_params,
+            {
+                f"{PREFIX}.experts.w13_weight",
+                f"{PREFIX}.experts.w2_weight",
+            },
+        )
+
 
 class TestIsPackedExpert(CustomTestCase):
     """A false positive here silently reintroduces the dropped-expert bug:

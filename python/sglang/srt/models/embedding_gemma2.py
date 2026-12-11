@@ -49,6 +49,7 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.gemma4_audio import Gemma4AudioEncoder
 from sglang.srt.models.gemma4_causal import Gemma4MLP
 from sglang.srt.models.gemma4_mm import (
@@ -906,10 +907,14 @@ class EmbeddingGemma2Model(nn.Module):
                 if not k.startswith(("audio_tower.", "embed_audio."))
             }
         unloaded = expected_params - loaded_params
-        if unloaded:
-            logger.warning(
-                f"EmbeddingGemma2Model: {len(unloaded)} expected parameters were not loaded: {sorted(unloaded)[:10]}"
-            )
+        handle_unloaded_weights(
+            unloaded,
+            model=self,
+            params_dict=params_dict,
+            message_prefix="EmbeddingGemma2Model: expected parameters were not loaded",
+            log=logger,
+            max_display=10,
+        )
 
         # Materialize non-persistent / meta buffers
         target_device = self.language_model.device
