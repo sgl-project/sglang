@@ -272,7 +272,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}.torch.cuda.current_stream", return_value=main),
         patch(f"{_TP}.torch.cuda.Stream", return_value=MagicMock(name="copy")),
     ):
-        state.init(SimpleNamespace(device_group=object()))
+        state.init(SimpleNamespace(device_group=object(), cpu_group=object()))
         state.next_slot(8, torch.bfloat16)
         state.publish_and_wait()
 
@@ -312,6 +312,52 @@ def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
         with pytest.raises(RuntimeError, match="nvml failed"):
             resolve(0)
     assert nvml.nvmlInit.call_count == nvml.nvmlShutdown.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "alloc_error,peer_oom",
+    [
+        (torch.AcceleratorError("CUDA error: out of memory"), False),
+        (None, True),
+        (RuntimeError("illegal memory access"), False),
+    ],
+)
+def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
+    state = TpPeerPartials()
+    state.cpu_group, state.copy_stream = object(), MagicMock()
+    fp16 = (object(), object(), object())
+    state.buffers[torch.float16] = fp16
+    shared = torch.zeros(2, 8, dtype=torch.bfloat16)
+    peer = torch.zeros(2, 8, dtype=torch.bfloat16)
+
+    def all_reduce(tensor, op=None, group=None):
+        assert tensor.device.type == "cpu" and group is state.cpu_group
+        assert op == torch.distributed.ReduceOp.MIN
+        if peer_oom:
+            tensor.zero_()
+
+    with (
+        patch(f"{_TP}.torch.cuda.synchronize"),
+        patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce),
+        patch(f"{_TP}.ipc_shareable_zeros", return_value=shared),
+        patch(f"{_TP}._open_peer", return_value=peer),
+        patch(f"{_TP}.torch.empty", side_effect=alloc_error, return_value=object()),
+    ):
+        if type(alloc_error) is RuntimeError:
+            with pytest.raises(RuntimeError, match="illegal memory access"):
+                state.next_slot(8, torch.bfloat16)
+            return
+        mine, theirs = state.next_slot(8, torch.bfloat16)
+
+    bf16 = state.buffers[torch.bfloat16]
+    assert state.copy_stream is None and state.buffers[torch.float16] == fp16[1:]
+    assert len(bf16) == 2 and bf16[0] is shared and bf16[1] is peer
+    assert (mine.data_ptr(), theirs.data_ptr()) == (
+        shared[1].data_ptr(),
+        peer[1].data_ptr(),
+    )
+    empty_cache.assert_called_once()
 
 
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():

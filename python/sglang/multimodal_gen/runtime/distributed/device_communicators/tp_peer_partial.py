@@ -40,6 +40,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.device_errors import is_out_of_memory_error
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ def _peer_signal_delivered(memops, group, rank: int) -> bool:
 class TpPeerPartials:
     def __init__(self):
         self.group = None
+        self.cpu_group = None
         self.rank = None
         self.memops = None
         # non-None on PCIe pairs: push chunks to the peer over the copy engine
@@ -201,6 +203,7 @@ class TpPeerPartials:
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
         self.group = group
+        self.cpu_group = tp_group.cpu_group
         if not isinstance(current_platform, NonNvmlCudaPlatform):
             try:
                 physical_devices = sorted(
@@ -255,17 +258,32 @@ class TpPeerPartials:
         """
         entry = self.buffers.get(dtype)
         if entry is None or entry[0].shape[1] < numel:
-            # queued kernels may still read the old mappings
+            # queued kernels and copy-engine pushes may still read the old mappings
             torch.cuda.synchronize()
             self.buffers.pop(dtype, None)
             del entry
             shared = ipc_shareable_zeros(2, numel, dtype=dtype)
             peer = _open_peer(shared, self.group, self.rank)
-            entry = (
-                (torch.empty(2, numel, dtype=dtype, device="cuda"), shared, peer)
-                if self.copy_stream is not None
-                else (shared, peer)
-            )
+            mine = None
+            if self.copy_stream is not None:
+                try:
+                    mine = torch.empty(2, numel, dtype=dtype, device="cuda")
+                except RuntimeError as e:
+                    if not is_out_of_memory_error(e):
+                        raise
+                    logger.warning(
+                        "TP peer partials push staging OOM (%s); falling back to pull buffers",
+                        e,
+                    )
+                # CPU group avoids a second CUDA allocation when agreeing after OOM.
+                agreed = torch.tensor([int(mine is not None)], dtype=torch.int32)
+                dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
+                if not agreed.item():
+                    mine = None
+                    self.copy_stream = None
+                    self.buffers = {dt: buf[1:] for dt, buf in self.buffers.items()}
+                    torch.cuda.empty_cache()
+            entry = (mine, shared, peer) if mine is not None else (shared, peer)
             self.buffers[dtype] = entry
         self.calls += 1
         slot = self.calls & 1
