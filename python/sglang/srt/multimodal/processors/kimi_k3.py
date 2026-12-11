@@ -67,6 +67,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -673,7 +674,7 @@ class KimiK3ImageProcessor(
             feature=feature, namespace=artifact_key
         )
         if not self.keep_mm_features_on_device and feature.device.type != "cpu":
-            feature = feature.cpu()
+            feature = copy_to_host(feature)
         return KimiK3ImagePreprocessArtifact(
             content_digest=content_digest,
             artifact_key=artifact_key,
@@ -721,7 +722,7 @@ class KimiK3ImageProcessor(
                 config.fixed_output_tokens,
             )
             grid_thw = _grid_thw_from_resize_config(resize_config, config.patch_size)
-            feature = to_chw_uint8(image, resize_config).cpu().contiguous()
+            feature = copy_to_host(to_chw_uint8(image, resize_config)).contiguous()
             artifacts[index] = self._make_artifact(
                 content_digest=entry.content_digest,
                 artifact_key=entry.artifact_key,

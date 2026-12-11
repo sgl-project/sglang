@@ -657,22 +657,21 @@ processes the whole prompt.
 ### Sliding-window draft KV rings with FA3 and NIXL
 
 On NVIDIA CUDA, a DFlash draft whose layers all use sliding-window attention
-can reuse a per-request KV ring instead of retaining its full history. The
-target KV cache still retains full history. To use the ring with FA3 and NIXL
-PD, set this variable on **both prefill and decode servers**:
+reuses a per-request KV ring instead of retaining its full history. The
+target KV cache still retains full history. The ring is on by default wherever
+it fits and falls back to the full draft history elsewhere; set
+`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0` to turn it off, or `=1` to fail at
+startup when it cannot be used.
 
-```bash
-export SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1
-```
-
-Use `--speculative-draft-attention-backend fa3` and
-`--disaggregation-transfer-backend nixl` on both servers. The ring transfers
+Under PD, each server resolves the ring on its own, so both must resolve it the
+same way: use the same draft and draft attention backend (for example
+`--speculative-draft-attention-backend fa3` with
+`--disaggregation-transfer-backend nixl`) on both servers. The ring transfers
 draft KV rows and their window floor independently of target prefix-cache hits.
 MHA drafts require matching prefill/decode attention TP sizes and do not support
-attention DP, CP, or DCP. Do not combine the ring with
-`--speculative-draft-window-size`, unified memory, or host KV receive. The ring
-remains opt-in and uses the existing draft-ring allocation and
-request-generation lifecycle.
+attention DP or DCP; CP is supported only on a CP-TP group-sharing PD prefill,
+whose draft runs plain TP. Do not combine the ring with
+`--speculative-draft-window-size`, unified memory, or host KV receive.
 
 ### DFlash and DFlash2 with DP attention
 
@@ -704,6 +703,53 @@ Each attention-DP group runs its draft within the local attention-TP group.
 Draft execution stays eager; eligible target verify batches can use CUDA graphs.
 The scheduler separates prefill and verify rounds across DP ranks. Keep the
 experimental `SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION` setting disabled.
+
+### DSpark with DP attention and DeepEP
+
+On NVIDIA Hopper (SM90), DSpark can use attention DP with DeepEP when the draft
+model declares DeepEP support, as native Ling DSpark drafts do. This is validated
+with a native Ling DSpark draft on H200 with TP8 / attention DP8 / EP8 and the
+DeepGEMM MoE runner. Other drafts keep `--moe-a2a-backend none`, `megamoe`, or
+`mori`, and startup rejects DeepEP for them. Other GPUs also reject DeepEP here. On
+Blackwell, the validated native Ling DSpark DP setup uses
+`--moe-a2a-backend none --moe-runner-backend triton`; Bailing MoE layers with
+128x128 block-FP8 experts whose per-rank width is not a multiple of 512, as in this
+Ling target, reject the DeepGEMM runner at startup.
+
+Use `--enable-dp-lm-head` and `SGLANG_RAGGED_VERIFY_MODE=static`.
+DP combined with context parallelism is not supported. If you set
+`--speculative-moe-a2a-backend`, it must match the target backend.
+
+For example, on 8x H200 with TP8 / attention DP8 / EP8, replace `TARGET_MODEL` and
+`MATCHING_DSPARK_DRAFT` with local checkpoint directories or Hugging Face model IDs:
+
+```bash Command
+SGLANG_RAGGED_VERIFY_MODE=static \
+SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0 \
+python3 -m sglang.launch_server \
+    --model-path TARGET_MODEL \
+    --speculative-algorithm DSPARK \
+    --speculative-draft-model-path MATCHING_DSPARK_DRAFT \
+    --tp-size 8 --ep-size 8 --attn-dp-size 8 \
+    --enable-dp-lm-head \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --moe-runner-backend deep_gemm \
+    --disable-shared-experts-fusion
+```
+
+Keep the draft quantization consistent with its checkpoint. A native Ling DSpark
+draft is unquantized by default; for other unquantized drafts paired with a
+quantized target, set
+`--speculative-draft-model-quantization unquant` explicitly.
+DeepEP `auto` can use decode CUDA graphs on eligible batches. DeepEP `normal`
+disables CUDA graphs and runs eagerly. Keep experimental
+`SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION` disabled with DP DeepEP; this
+combination schedules prefill and verify rounds separately.
+
+Native Ling DSpark drafts share the target embedding and LM head and cache absorbed
+MLA weights. Restart the server to change their weights; online updates to the target,
+draft, or both are rejected before loading begins. An FP32 draft-head setting applies
+only to unquantized heads; quantized heads retain their quantization method and scales.
 
 ### LiLiCorr: reranked DFlash drafts
 
