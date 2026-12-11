@@ -31,6 +31,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
+    is_in_prefill_graph_scope,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
@@ -41,7 +42,7 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_disagg, get_forward, get_mm, get_parallel
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +299,17 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             and self.model.language_model.hopper_kernels
         ):
             input_embeds = _sp_embed_rows(self.model.language_model, input_ids)
+        if (
+            input_embeds is None
+            and is_hip()
+            and not is_in_prefill_graph_scope()
+            and self.model.language_model.shards_prefill_embedding(
+                forward_batch, input_ids.shape[0]
+            )
+        ):
+            # The ROCm decoder reduce-scatters the lookup to its token shard and norms the shard only, instead of the
+            # full-width all-reduce below; each row comes from one vocab shard, so the sums are the same.
+            return super().forward(input_ids, positions, forward_batch)
         if input_embeds is None:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager

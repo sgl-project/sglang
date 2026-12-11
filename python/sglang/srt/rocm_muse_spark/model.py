@@ -2110,6 +2110,16 @@ class MuseSpark1xModel(nn.Module):
                 for layer, pre_norm in zip(self.layers, pre_norms)
             ]
 
+    def shards_prefill_embedding(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        """Whether ``forward(input_embeds=None)`` reduce-scatters the vocab-parallel lookup straight to this rank's
+        prefill token shard, so a wrapper should pass ``input_ids`` rather than all-reduced embeddings."""
+        if self._ffn_boundaries is None or self.embed_tokens.tp_size == 1:
+            return False
+        sp = sp_shape(forward_batch, num_tokens, self.config.hidden_size * 2)
+        return sp is not None and not sp.verify
+
     def forward(
         self,
         input_ids: torch.Tensor,
