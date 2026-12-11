@@ -646,6 +646,16 @@ one candidate pool shared by the block, sized by
 pool; `0` scores the full vocabulary and proposes the top pick for every
 request.
 
+`SGLANG_DOMINO_FUSED_ROLLOUT=1` runs the rollout's dense steps in fewer, fused
+kernel launches. It applies to draft batches of at most 64 requests and a
+corrector `d_model` that is a power of two from 64 to 256, or to 512 on GPUs with
+at least 136 KB of shared memory per block (such as MI350X and MI355X); other
+shapes keep the default path. It also reads the context window from its ring in
+place, keeps the candidate pool's output rows in BF16, and skips the work whose
+result a draft never reads. It is off by default because the fused steps sum in
+a different order, so the draft's proposals are not bit-identical to the default
+path. The target still verifies every token.
+
 The context window holds only target states that a prefill computed. After a
 prefix-cache hit it starts with the first newly computed token. Under PD
 disaggregation the prefill server sends each request's window to the decode

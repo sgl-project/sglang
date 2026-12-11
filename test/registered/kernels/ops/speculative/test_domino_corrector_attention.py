@@ -1,23 +1,29 @@
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from sglang.kernels.ops.speculative.domino_corrector import (
     corrector_context_attention,
+    corrector_context_attention_ring,
     corrector_draw,
     corrector_history_attention,
+    fused_rollout_context_tile,
 )
 from sglang.srt.speculative.domino_corrector import (
+    CorrectorContext,
     CorrectorSampling,
     _context_attention,
     _draw,
     _history_attention,
     _rope_tables,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# backend-specific: on ROCm the fused rollout reads the ring with 64-row tiles
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 HEADS, HEAD_DIM = 4, 64
 WIDTH = HEADS * HEAD_DIM
@@ -94,6 +100,65 @@ def test_context_attention_matches_reference(dtype, bs, window):
         _assert_matches(out, ref)
         if bs > 1:
             assert out[1].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("window", [256, 40])
+@pytest.mark.parametrize("streams", [1, 2])
+def test_context_attention_reads_the_ring_as_its_gather(window, streams):
+    """Reading CorrectorContext.kv in place must equal attending to its gather,
+    bit for bit: same rows, same masked rows, same tile order."""
+    bs, layers, rows = 5, 2, 9
+    gen = torch.Generator(device="cuda").manual_seed(window * 10 + streams)
+    corrector = SimpleNamespace(
+        context_window=window,
+        blocks=[
+            SimpleNamespace(
+                cross_kv=SimpleNamespace(
+                    weight=_randn((2 * WIDTH, 8), torch.bfloat16, gen)
+                )
+            )
+        ]
+        * layers,
+    )
+    pool = SimpleNamespace(maybe_get_custom_mem_pool=lambda: None)
+    context = CorrectorContext(corrector, pool=pool, req_pool_rows=rows)
+    context.kv.copy_(_randn(context.kv.shape, torch.bfloat16, gen))
+    req = torch.tensor([3, 0, 8, 5, 1], device="cuda")
+    anchors = torch.tensor([5000, 17, 3, window, 1234], device="cuda")
+    # floors: the whole window, part of it, none of it
+    context.ring.min_pos[req] = torch.tensor(
+        [0, 10, 4, 0, 1234], dtype=context.ring.min_pos.dtype, device="cuda"
+    )
+    offsets = torch.arange(-window, 0, device="cuda")
+    cos, sin = _rope_tables(offsets, HEAD_DIM, torch.float32)
+    cos = cos[:, : HEAD_DIM // 2].contiguous()
+    sin = sin[:, : HEAD_DIM // 2].contiguous()
+    gathered, valid = context.gather(req, anchors)
+    for layer in range(layers):
+        query = _randn((bs, streams, WIDTH), torch.bfloat16, gen) * HEAD_DIM**-0.5
+        ring_out = corrector_context_attention_ring(
+            query,
+            context.kv,
+            req,
+            anchors,
+            context.ring.min_pos,
+            cos,
+            sin,
+            window=window,
+            layer=layer,
+            heads=HEADS,
+        )
+        ref = corrector_context_attention(
+            query,
+            gathered,
+            valid.to(torch.uint8),
+            cos,
+            sin,
+            layer=layer,
+            heads=HEADS,
+            tile=fused_rollout_context_tile(window),
+        )
+        assert torch.equal(ring_out, ref)
 
 
 @pytest.mark.parametrize("bs,pool", [(1, 2048), (5, 2048), (33, 100), (4, 1), (0, 64)])
