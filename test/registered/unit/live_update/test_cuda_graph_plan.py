@@ -11,6 +11,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     LaunchOverride,
     TopologyEdit,
+    is_collective,
 )
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import Stage
@@ -118,6 +119,47 @@ class TestCudaGraphPlan(CustomTestCase):
             gp.edits, (TopologyEdit(kind=EditKind.SERIALIZE_INPUTS, kernel=GELU),)
         )
         self.assertFalse(gp.compact)
+
+    def test_collective_kernel_swap_recaptures(self):
+        ar = KernelRef(name="ncclDevKernel_AllReduce_Sum_bf16_RING_LL", func=3)
+        inventory = GraphInventory(graphs=4, kernel_nodes={ar.name: 56})
+        for swap in (
+            KernelSwap(old=ar, new=GELU, launcher_unchanged=True, pdl_safe=True),
+            KernelSwap(
+                old=SILU,
+                new=KernelRef(name="cross_device_reduce_1stage<bf16>", func=4),
+                launcher_unchanged=True,
+                pdl_safe=True,
+            ),
+        ):
+            inv = inventory if swap.old is ar else INVENTORY
+            gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[swap])
+            self.assertIs(gp.action, GraphAction.RECAPTURE)
+            self.assertIn("collective", gp.reasons[0])
+
+    def test_edits_follow_the_kernels_the_graphs_launch(self):
+        def plan(kernel, inventory=INVENTORY):
+            edit = TopologyEdit(kind=EditKind.DUPLICATE, kernel=kernel)
+            return plan_graph_update(
+                plan=_kernel_plan(), inventory=inventory, swaps=[], edits=[edit]
+            )
+
+        self.assertIs(plan(SILU).action, GraphAction.REINSTANTIATE)
+        self.assertIs(plan(GELU).action, GraphAction.KEEP)  # no graph launches it
+        ar = KernelRef(name="allreduce_fusion_kernel_oneshot_lamport", func=5)
+        inventory = GraphInventory(graphs=4, kernel_nodes={ar.name: 28})
+        self.assertIs(plan(ar, inventory).action, GraphAction.RECAPTURE)
+
+    def test_collective_names(self):
+        for name in (
+            "ncclDevKernel_AllReduce_Sum_bf16_RING_LL",
+            "_ZN4vllm25cross_device_reduce_1stageI13__nv_bfloat16Li4EEEvPNS_8RankDataE",
+            "allreduce_fusion_kernel_oneshot_lamport",
+            "_ZN6sglang10custom_ar14all_reduce_kernel",
+        ):
+            self.assertTrue(is_collective(name), name)
+        for name in (SILU.name, "rmsnorm_kernel", "fused_qknorm_half_warp"):
+            self.assertFalse(is_collective(name), name)
 
     def test_untrusted_templates_recapture(self):
         inventory = GraphInventory(

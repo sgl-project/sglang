@@ -15,6 +15,7 @@ Each step is one commit through live_update.cuda_graph.rpc on an idle engine, fo
 import argparse
 import json
 import os
+import time
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -34,6 +35,11 @@ def main():
     p.add_argument("--model-path", default="Qwen/Qwen3-0.6B")
     p.add_argument("--intermediate-size", type=int, default=3072)
     p.add_argument("--tp-size", type=int, default=1)
+    p.add_argument(
+        "--engine-kwargs",
+        default="{}",
+        help="more sgl.Engine arguments as JSON, e.g. '{\"pp_size\": 2}'",
+    )
     p.add_argument("--out-dir", default="/tmp/live_update_cuda_graph_demo")
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
@@ -43,6 +49,7 @@ def main():
         model_path=args.model_path,
         tp_size=args.tp_size,
         disable_flashinfer_autotune=True,
+        **json.loads(args.engine_kwargs),
     )
     log = {}
 
@@ -54,7 +61,17 @@ def main():
 
     def rpc(name, **kw):
         path = os.path.join(args.out_dir, f"{name}.json")
-        llm.collective_rpc("live_update_cuda_graph", out=path, shapes=shapes, **kw)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                llm.collective_rpc(
+                    "live_update_cuda_graph", out=path, shapes=shapes, **kw
+                )
+                break
+            except RuntimeError as exc:
+                if "not idle" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         with open(path) as f:
             log[name] = json.load(f)
         return log[name]

@@ -23,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphPlan,
     KernelSwap,
     TopologyEdit,
+    is_collective,
 )
 from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
@@ -58,7 +59,24 @@ def plan_graph_update(
             )
 
     kept_swaps: list[KernelSwap] = []
-    kept_edits = list(edits)
+    kept_edits: list[TopologyEdit] = []
+    for edit in edits:
+        name = edit.kernel.name
+        n = inventory.kernel_nodes.get(name, 0)
+        if n == 0:
+            votes.append((GraphAction.KEEP, f"no graph launches {name}"))
+        elif is_collective(name):
+            votes.append(
+                (
+                    GraphAction.RECAPTURE,
+                    f"{name} is a collective kernel: every rank must change it together",
+                )
+            )
+        else:
+            kept_edits.append(edit)
+            votes.append(
+                (GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}")
+            )
     if plan.kernel_paths:
         if swaps is None:
             votes.append(
@@ -71,6 +89,15 @@ def plan_graph_update(
             n = inventory.kernel_nodes.get(swap.old.name, 0)
             if n == 0:
                 votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
+                continue
+            if is_collective(swap.old.name) or is_collective(swap.new.name):
+                votes.append(
+                    (
+                        GraphAction.RECAPTURE,
+                        f"{swap.old.name} -> {swap.new.name} is a collective kernel: every rank must "
+                        "change it together",
+                    )
+                )
                 continue
             if swap.mismatches:
                 votes.append(
@@ -109,8 +136,6 @@ def plan_graph_update(
                         f"{n} nodes of {swap.old.name} -> {swap.new.name}",
                     )
                 )
-    if edits:
-        votes.append((GraphAction.REINSTANTIATE, f"{len(edits)} topology edits"))
     if (kept_swaps or kept_edits) and inventory.unpatchable:
         votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
     if not votes:
