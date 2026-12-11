@@ -140,6 +140,7 @@ from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
@@ -5069,12 +5070,16 @@ class DeepseekV4ForCausalLM(
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
+                vp_group = lm_head_vp_group()
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
                     quant_config=quant_config,
                     prefix=add_prefix("lm_head", prefix),
-                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                    use_attn_tp_group=(
+                        get_parallel().enable_dp_lm_head if vp_group is None else False
+                    ),
+                    tp_group=vp_group,
                 )
         else:
             self.lm_head = PPMissingLayer()

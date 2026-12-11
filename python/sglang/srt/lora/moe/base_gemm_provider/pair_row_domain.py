@@ -62,6 +62,9 @@ class PairRowDomainProvider(MoeBaseProvider):
             top_k=top_k,
         )
 
+    def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
+        return (num_tokens * top_k,)
+
     def gateup_out_shape(self, row_state: PairRowState) -> tuple[int, ...]:
         return (row_state.num_pairs, self.gate_up_slices * self.intermediate_size)
 

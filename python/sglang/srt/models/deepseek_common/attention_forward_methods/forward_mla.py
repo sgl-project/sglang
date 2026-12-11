@@ -116,6 +116,13 @@ def bcg_dcp_extend_kv_gather(
     if is_in_prefill_graph_scope():
         forward_batch = get_forward_batch()
     metadata = forward_batch.attn_dcp_metadata
+    if metadata.dcp_kv_buffer is None:
+        shape = token_to_kv_pool.get_kv_buffer_shape()[0]
+        metadata.dcp_kv_buffer = torch.empty(
+            (forward_batch.seq_lens_sum, *shape[1:]),
+            dtype=token_to_kv_pool.dtype,
+            device=k_nope.device,
+        )
     if metadata.dcp_extend_prefix_lens_sum == 0:
         # No prefix KV on any DCP rank: skip the collective. The buffer holds the
         # real tokens; a replayed k_nope/k_pe is padded to the bucket.
