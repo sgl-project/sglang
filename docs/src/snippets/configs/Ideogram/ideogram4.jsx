@@ -60,7 +60,7 @@ export const config = (() => {
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
     if (s.checkpoint?.startsWith("dev46") && ["xeon", "arc_b"].includes(s.hw))
-      errors.push("Choose a GPU for the Ideogram 4.6 dev recipes.");
+      errors.push("Choose an NVIDIA GPU or MI350X for the Ideogram 4.6 dev recipes.");
     if (s.mode === "edit" && !s.checkpoint?.startsWith("dev46"))
       errors.push("Ordered multi-image editing requires an Ideogram 4.6 dev checkpoint.");
     if (s.checkpoint === "fast")
