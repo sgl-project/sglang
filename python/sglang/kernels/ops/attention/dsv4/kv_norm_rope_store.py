@@ -16,7 +16,6 @@ def _kv_norm_rope_fp8_store(
     EPS: tl.constexpr,
     SX: tl.constexpr,
     SF: tl.constexpr,
-    CACHE_ROWS: tl.constexpr,
 ):
     row = tl.program_id(0)
     base = row.to(tl.int64) * SX
@@ -41,8 +40,10 @@ def _kv_norm_rope_fp8_store(
     im = even * s + odd * c
 
     slot = tl.load(LOC + row).to(tl.int64)
-    # Preserve PyTorch indexed assignment's negative-index interpretation.
-    slot = tl.where(slot < 0, slot + CACHE_ROWS, slot)
+    # A negative slot (e.g. an uncommitted DSpark row) has no write target;
+    # skip it as the FlashMLA store does.
+    if slot < 0:
+        return
     dst = CACHE + slot * 512
     # The old path materializes BF16/FP16 before torch's FP8 conversion.
     # Keep that rounding boundary without writing the intermediate to HBM.
@@ -65,8 +66,9 @@ def fused_k_norm_rope_uniform_fp8(
 ) -> None:
     """Store norm+RoPE KV as unit-scale E4M3, without modifying ``kv``.
 
-    ``loc`` addresses contiguous 512-byte rows in the uniform-FP8 pool.
-    Active rows must have valid, distinct destinations, as with index_put.
+    ``loc`` addresses contiguous 512-byte rows in the uniform-FP8 pool. Rows
+    with a negative ``loc`` are skipped; the others must have valid, distinct
+    destinations, as with index_put.
     """
     assert kv.ndim == 2 and kv.shape[1] == 512 and kv.stride(1) == 1
     assert kv.dtype in (torch.bfloat16, torch.float16, torch.float32)
@@ -94,6 +96,5 @@ def fused_k_norm_rope_uniform_fp8(
         EPS=eps,
         SX=kv.stride(0),
         SF=freqs_cis.stride(0) * 2,
-        CACHE_ROWS=cache.numel() // 512,
         num_warps=4,
     )
