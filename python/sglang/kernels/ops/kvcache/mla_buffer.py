@@ -15,6 +15,15 @@ from sglang.kernels.ops.kvcache.paged_rows import (
 from sglang.srt.runtime_context import get_parallel
 
 
+def _paged_launch_args(kv_buffer: torch.Tensor, dcp_world_size: int = 1):
+    """A latent buffer's row stride and the ``PAGE_SIZE`` / ``PAGE_STRIDE``
+    kernel arguments that `paged_row_offset` addresses its rows with."""
+    page_size, page_stride, row_stride = paged_rows(kv_buffer).kernel_args()
+    if page_size > 1:
+        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+    return row_stride, {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
+
+
 @triton.jit
 def set_mla_kv_buffer_kernel(
     kv_buffer_ptr,
@@ -248,10 +257,7 @@ def _set_mla_kv_buffer_impl(
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     n_loc = loc.numel()
     nope_dim = cache_k_nope.shape[-1]
-    page_size, page_stride, row_stride = paged_rows(kv_buffer).kernel_args()
-    if page_size > 1:
-        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
-    page_kwargs = {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer, dcp_world_size)
 
     if not has_rope:
         BLOCK = triton.next_power_of_2(nope_dim)
@@ -380,6 +386,7 @@ def set_mla_kv_buffer_cast_triton(
     """Scatter bf16 rows into a lower-precision buffer (raw fp8), casting on
     store: one kernel instead of a cast per input plus the copy."""
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer, dcp_world_size)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     set_mla_kv_buffer_kernel[(loc.numel(), 1)](
         kv_buffer,
@@ -387,7 +394,7 @@ def set_mla_kv_buffer_cast_triton(
         cache_k_rope,
         loc,
         reserved_skip_index,
-        kv_buffer.stride(0),
+        row_stride,
         cache_k_nope.stride(0),
         cache_k_rope.stride(0),
         nope_dim,
@@ -395,6 +402,7 @@ def set_mla_kv_buffer_cast_triton(
         BLOCK=triton.next_power_of_2(nope_dim + rope_dim),
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
+        **page_kwargs,
         **pdl_kwargs,
     )
 
@@ -415,6 +423,8 @@ def set_mla_kv_buffer_fp8_quant_kernel(
     DCP_RANK: tl.constexpr = 0,
     DCP_WORLD_SIZE: tl.constexpr = 1,
     USE_GDC: tl.constexpr = False,
+    PAGE_SIZE: tl.constexpr = 1,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     """Fuse BF16/FP16->FP8 cast with paged KV write."""
     pid_loc = tl.program_id(0)
@@ -432,7 +442,11 @@ def set_mla_kv_buffer_fp8_quant_kernel(
     is_valid = (loc != reserved_skip_index) & (loc % DCP_WORLD_SIZE == DCP_RANK)
     safe_loc = tl.where(is_valid, loc, 0)
     safe_loc = safe_loc // DCP_WORLD_SIZE
-    dst_ptr = kv_buffer_fp8_ptr + safe_loc * buffer_stride + offs
+    dst_ptr = (
+        kv_buffer_fp8_ptr
+        + paged_row_offset(safe_loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE)
+        + offs
+    )
 
     if base + BLOCK <= nope_dim:
         src = tl.load(
@@ -486,6 +500,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
     are written, at row ``loc // dcp_world_size``.
     """
     kv_buffer_fp8 = kv_buffer.view(fp8_dtype)
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer_fp8, dcp_world_size)
 
     nope_dim = cache_k_nope.shape[-1]
     rope_dim = cache_k_rope.shape[-1]
@@ -502,7 +517,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
         cache_k_rope,
         loc,
         reserved_skip_index,
-        kv_buffer_fp8.stride(0),
+        row_stride,
         cache_k_nope.stride(0),
         cache_k_rope.stride(0),
         nope_dim,
@@ -510,6 +525,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
         BLOCK=BLOCK,
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
+        **page_kwargs,
         **pdl_kwargs,
     )
 
@@ -599,10 +615,14 @@ def get_mla_kv_buffer_kernel(
     rope_stride: tl.constexpr,
     nope_dim: tl.constexpr,
     rope_dim: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = 1,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     pid_loc = tl.program_id(0)
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    loc_src_ptr = kv_buffer_ptr + loc * buffer_stride
+    loc_src_ptr = kv_buffer_ptr + paged_row_offset(
+        loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE
+    )
 
     nope_offs = tl.arange(0, nope_dim)
     nope_src_ptr = loc_src_ptr + nope_offs
@@ -630,10 +650,14 @@ def get_mla_kv_buffer_kernel_norope(
     buffer_stride: tl.constexpr,
     nope_stride: tl.constexpr,
     nope_dim: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = 1,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     pid_loc = tl.program_id(0)
     loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
-    loc_src_ptr = kv_buffer_ptr + loc * buffer_stride
+    loc_src_ptr = kv_buffer_ptr + paged_row_offset(
+        loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE
+    )
 
     nope_offs = tl.arange(0, nope_dim)
     nope_src = tl.load(loc_src_ptr + nope_offs)
@@ -653,6 +677,7 @@ def get_mla_kv_buffer_triton(
     nope_dim = cache_k_nope.shape[-1]  # 512
     n_loc = loc.numel()
     grid = (n_loc,)
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer)
 
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     if not has_rope:
@@ -660,9 +685,10 @@ def get_mla_kv_buffer_triton(
             kv_buffer,
             cache_k_nope,
             loc,
-            kv_buffer.stride(0),
+            row_stride,
             cache_k_nope.stride(0),
             nope_dim,
+            **page_kwargs,
         )
         return
 
@@ -672,9 +698,10 @@ def get_mla_kv_buffer_triton(
         cache_k_nope,
         cache_k_rope,
         loc,
-        kv_buffer.stride(0),
+        row_stride,
         cache_k_nope.stride(0),
         cache_k_rope.stride(0),
         nope_dim,
         rope_dim,
+        **page_kwargs,
     )

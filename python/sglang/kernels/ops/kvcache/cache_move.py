@@ -20,13 +20,17 @@ def set_kv_buffer_prefix_valid_tiled(
     commit_len_ptr,
     src_k_row_stride,
     src_v_row_stride,
-    dst_k_row_stride,
-    dst_v_row_stride,
+    dst_k_page_stride,
+    dst_v_page_stride,
     block_size,
     ROW_BYTES: tl.constexpr,
     BYTES_PER_TILE: tl.constexpr,
+    # Token loc's head h lands at (loc // PAGE) * page_stride
+    # + (loc % PAGE) * TOKEN_STRIDE + h * HEAD_STRIDE, in bytes.
     PAGE: tl.constexpr = 1,
+    TOKEN_STRIDE: tl.constexpr = 0,
     HEAD_BYTES: tl.constexpr = 1,
+    HEAD_STRIDE: tl.constexpr = 1,
 ):
     bid = tl.program_id(0)
     row = tl.program_id(1)
@@ -49,18 +53,17 @@ def set_kv_buffer_prefix_valid_tiled(
     dst_k_ptr = tl.cast(dst_k_ptr, tl.pointer_type(tl.uint8))
     dst_v_ptr = tl.cast(dst_v_ptr, tl.pointer_type(tl.uint8))
 
-    # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
     dst_off = (
-        (byte_off // HEAD_BYTES) * (PAGE * HEAD_BYTES)
+        (byte_off // HEAD_BYTES) * HEAD_STRIDE
         + byte_off % HEAD_BYTES
-        + (loc % PAGE) * HEAD_BYTES
+        + (loc % PAGE) * TOKEN_STRIDE
     )
     loc = loc // PAGE
 
     src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + byte_off
     src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + byte_off
-    dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
-    dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
+    dst_k_row_ptr = dst_k_ptr + loc * dst_k_page_stride + dst_off
+    dst_v_row_ptr = dst_v_ptr + loc * dst_v_page_stride + dst_off
 
     k_val = tl.load(src_k_row_ptr, mask=mask_byte, other=0)
     v_val = tl.load(src_v_row_ptr, mask=mask_byte, other=0)
@@ -99,16 +102,19 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     v_scale,
     src_k_row_stride,
     src_v_row_stride,
-    dst_k_row_stride,
-    dst_v_row_stride,
+    dst_k_page_stride,
+    dst_v_page_stride,
     block_size,
     ROW_ELEMS: tl.constexpr,
     ELEMS_PER_TILE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     K_SCALE_IS_TENSOR: tl.constexpr = False,
     V_SCALE_IS_TENSOR: tl.constexpr = False,
+    # As set_kv_buffer_prefix_valid_tiled's address, in elements.
     PAGE: tl.constexpr = 1,
+    TOKEN_STRIDE: tl.constexpr = 0,
     HEAD_ELEMS: tl.constexpr = 1,
+    HEAD_STRIDE: tl.constexpr = 1,
 ):
     bid = tl.program_id(0)
     row = tl.program_id(1)
@@ -125,18 +131,17 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     loc = tl.load(loc_2d_ptr + bid * block_size + row).to(tl.int64)
     src_row = bid * block_size + row
 
-    # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
     dst_off = (
-        (elem_off // HEAD_ELEMS) * (PAGE * HEAD_ELEMS)
+        (elem_off // HEAD_ELEMS) * HEAD_STRIDE
         + elem_off % HEAD_ELEMS
-        + (loc % PAGE) * HEAD_ELEMS
+        + (loc % PAGE) * TOKEN_STRIDE
     )
     loc = loc // PAGE
 
     src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + elem_off
     src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + elem_off
-    dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
-    dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
+    dst_k_row_ptr = dst_k_ptr + loc * dst_k_page_stride + dst_off
+    dst_v_row_ptr = dst_v_ptr + loc * dst_v_page_stride + dst_off
 
     # Tensor division rounds the divisor first and uses correctly rounded division.
     k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0).to(tl.float32)

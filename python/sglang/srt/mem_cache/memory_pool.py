@@ -58,7 +58,11 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
 )
-from sglang.kernels.ops.kvcache.paged_rows import row_index
+from sglang.kernels.ops.kvcache.paged_rows import (
+    kernel_page_size,
+    page_and_row_stride,
+    row_index,
+)
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
@@ -335,6 +339,25 @@ def _set_kv_buffer_impl(
         v_cache[v_rows] = v
 
 
+def _prefix_valid_dst_address(k_cache: torch.Tensor, v_cache: torch.Tensor):
+    """Where the prefix-valid kernels store into ``[slots, heads, dim]`` or
+    ``[pages, page_size, heads, dim]`` rows, in elements: ``PAGE``, the K and V
+    page strides, and the token and head strides K and V share."""
+    page = kernel_page_size(k_cache, v_cache)
+    k_page_stride, k_token_stride = page_and_row_stride(k_cache, page)
+    v_page_stride, v_token_stride = page_and_row_stride(v_cache, page)
+    head_stride = k_cache.stride(-2)
+    if (page > 1 and k_token_stride != v_token_stride) or (
+        k_cache.shape[-2] > 1 and v_cache.stride(-2) != head_stride
+    ):
+        raise NotImplementedError(
+            "prefix-valid commit stores K and V rows laid out alike; got strides "
+            f"{k_cache.stride()} and {v_cache.stride()}"
+        )
+    token_stride = k_token_stride if page > 1 else 0
+    return page, k_page_stride, v_page_stride, token_stride, head_stride
+
+
 def _set_kv_buffer_prefix_valid_impl(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -344,8 +367,6 @@ def _set_kv_buffer_prefix_valid_impl(
     commit_lens: torch.Tensor,
     row_dim: int,
     store_dtype: torch.dtype,
-    page_size: int = 1,
-    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -378,6 +399,10 @@ def _set_kv_buffer_prefix_valid_impl(
         int(loc_2d.shape[1]),
         triton.cdiv(row_bytes, bytes_per_tile),
     )
+    page, k_page_stride, v_page_stride, token_stride, head_stride = (
+        _prefix_valid_dst_address(k_cache, v_cache)
+    )
+    itemsize = k_cache.element_size()
 
     set_kv_buffer_prefix_valid_tiled[grid](
         k,
@@ -388,13 +413,15 @@ def _set_kv_buffer_prefix_valid_impl(
         commit_lens,
         int(k.stride(0) * k.element_size()),
         int(v.stride(0) * v.element_size()),
-        int(k_cache.stride(0) * k_cache.element_size()),
-        int(v_cache.stride(0) * v_cache.element_size()),
+        k_page_stride * itemsize,
+        v_page_stride * itemsize,
         int(loc_2d.shape[1]),
         ROW_BYTES=row_bytes,
         BYTES_PER_TILE=bytes_per_tile,
-        PAGE=page_size,
-        HEAD_BYTES=head_dim * store_dtype.itemsize,
+        PAGE=page,
+        TOKEN_STRIDE=token_stride * itemsize,
+        HEAD_BYTES=k_cache.shape[-1] * itemsize,
+        HEAD_STRIDE=head_stride * itemsize,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -412,8 +439,6 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
     row_dim: int,
     k_scale_is_tensor: bool = False,
     v_scale_is_tensor: bool = False,
-    page_size: int = 1,
-    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -444,6 +469,9 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         int(loc_2d.shape[1]),
         triton.cdiv(row_dim, elems_per_tile),
     )
+    page, k_page_stride, v_page_stride, token_stride, head_stride = (
+        _prefix_valid_dst_address(k_cache, v_cache)
+    )
     set_kv_buffer_prefix_valid_tiled_fp8[grid](
         k,
         v,
@@ -455,16 +483,18 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         v_scale,
         int(k.stride(0)),
         int(v.stride(0)),
-        int(k_cache.stride(0)),
-        int(v_cache.stride(0)),
+        k_page_stride,
+        v_page_stride,
         int(loc_2d.shape[1]),
         ROW_ELEMS=row_dim,
         ELEMS_PER_TILE=elems_per_tile,
         FP8_MAX=torch.finfo(k_cache.dtype).max,
         K_SCALE_IS_TENSOR=k_scale_is_tensor,
         V_SCALE_IS_TENSOR=v_scale_is_tensor,
-        PAGE=page_size,
-        HEAD_ELEMS=head_dim,
+        PAGE=page,
+        TOKEN_STRIDE=token_stride,
+        HEAD_ELEMS=k_cache.shape[-1],
+        HEAD_STRIDE=head_stride,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -2499,7 +2529,11 @@ def _set_mha_kv_buffer_prefix_valid(
             f"head_dim={pool.head_dim} v_head_dim={pool.v_head_dim}."
         )
 
-    page_size = pool.page_size if pool.use_hnd else 1  # HND: address rows by page.
+    k_rows = pool.k_buffer[layer_id - pool.start_layer]
+    v_rows = pool.v_buffer[layer_id - pool.start_layer]
+    if pool.use_hnd:
+        # [pages, heads, page_size, dim] -> [pages, page_size, heads, dim]
+        k_rows, v_rows = k_rows.transpose(1, 2), v_rows.transpose(1, 2)
 
     # No scale: the eager fallback below is a plain saturating cast, which the fused kernel does
     # bit-exactly at scale 1.0 (one launch instead of five per layer), where it can store FP8.
@@ -2532,8 +2566,8 @@ def _set_mha_kv_buffer_prefix_valid(
         _set_kv_buffer_prefix_valid_impl_fp8(
             cache_k,
             cache_v,
-            pool.k_buffer[layer_id - pool.start_layer].view(pool.dtype),
-            pool.v_buffer[layer_id - pool.start_layer].view(pool.dtype),
+            k_rows.view(pool.dtype),
+            v_rows.view(pool.dtype),
             fused_k_scale,
             fused_v_scale,
             loc_2d,
@@ -2541,8 +2575,6 @@ def _set_mha_kv_buffer_prefix_valid(
             row_dim=pool.row_dim,
             k_scale_is_tensor=isinstance(k_scale, torch.Tensor) and k_scale.is_cuda,
             v_scale_is_tensor=isinstance(v_scale, torch.Tensor) and v_scale.is_cuda,
-            page_size=page_size,
-            head_dim=pool.head_dim,
         )
         return
 
@@ -2569,14 +2601,12 @@ def _set_mha_kv_buffer_prefix_valid(
     _set_kv_buffer_prefix_valid_impl(
         cache_k,
         cache_v,
-        pool.k_buffer[layer_id - pool.start_layer],
-        pool.v_buffer[layer_id - pool.start_layer],
+        k_rows,
+        v_rows,
         loc_2d,
         commit_lens,
         row_dim=pool.row_dim,
         store_dtype=pool.store_dtype,
-        page_size=page_size,
-        head_dim=pool.head_dim,
     )
 
 
