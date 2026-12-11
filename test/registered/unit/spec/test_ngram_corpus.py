@@ -17,7 +17,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_xpu_ci(
     est_time=20,
     suite="extra-test-1-gpu-xpu",
-    disabled="XPU image lacks apache-tvm-ffi (NgramCorpus JIT dependency)",
 )
 
 
