@@ -60,6 +60,7 @@ from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
@@ -166,10 +167,6 @@ def _keep(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _to_cpu(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor.cpu()
-
-
 def _chunk_by_byte_budget(
     costs: list[int], budget: int
 ) -> list[tuple[list[int], bool]]:
@@ -214,6 +211,7 @@ async def preprocess_video(
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+    pixel_values_in_model_dtype = True
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
@@ -693,7 +691,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return_tensors="pt",
             **kwargs,
         )
-        features = self._get_processor_output_value(result, "pixel_values")
+        features = self._cast_pixel_values(
+            self._get_processor_output_value(result, "pixel_values")
+        )
         image_grid_thw = self._get_processor_output_value(result, "image_grid_thw")
         return features, image_grid_thw
 
@@ -786,7 +786,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         f, g = self._run_image_processor(
                             processor, chunk, image_kwargs, processor_device
                         )
-                        f, g = self._split_per_image(f, g, len(chunk), _to_cpu)
+                        f, g = self._split_per_image(f, g, len(chunk), copy_to_host)
                     done = True
                 except RuntimeError as e:
                     if not is_cuda_out_of_memory(e):
@@ -842,7 +842,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             and not self.precompute_hash_before_cpu_transfer
         ):
-            return features.cpu()
+            return copy_to_host(features)
         return features
 
     def prepare_artifact_batch(
