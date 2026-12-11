@@ -122,6 +122,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     SPShape,
     prepare_ulysses,
     sp_gather,
+    sp_routing_staging,
     sp_gather_routed,
     sp_gather_routed_mx,
     sp_push_target,
@@ -1363,12 +1364,26 @@ class MuseSpark1xMoE(nn.Module):
             and self.uses_a4w4(sp.padded, target_verify)
             and mxfp4_moe.GFX1250_SP_MX_GATHER
         )
+        # SP prefill without the routed-MX gather: the router writes its top-k into the TLX workspace, where their
+        # gathers (first below) pull them without a staging copy.
+        routing_out = (
+            sp_routing_staging(hidden_states.shape[0], self.top_k)
+            if sp is not None
+            and not sp.verify
+            and not (
+                self.uses_a4w4(sp.padded, target_verify)
+                and getattr(self.experts, "gfx1250_a8w4", None) is not None
+                and mxfp4_moe.GFX1250_SP_MX_GATHER
+            )
+            else None
+        )
         topk_scores, topk_ids, expert_input, quantized = self.route(
             hidden_states,
             quantize_a4=quantize_a4,
             x_fp8=x_fp8,
             prefill_fp8=prefill_fp8,
             defer_norm=defer_norm,
+            routing_out=routing_out,
         )
         rows = topk_ids.shape[0] if sp is None else sp.padded
         use_a4w4 = self.uses_a4w4(rows, target_verify)
@@ -1418,6 +1433,9 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 expert_input = None
             else:
+                # The routing first: the router may have written it into the workspace the row gathers stage in.
+                topk_ids = sp_gather(topk_ids, rows)
+                topk_scores = sp_gather(topk_scores, rows)
                 if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is None:
                     # Row-local MXFP4: gather the shards' FP4 data and scales, not BF16 rows.
                     a1, a1s = mxfp4_moe.quantize_rows(expert_input)
@@ -1428,8 +1446,6 @@ class MuseSpark1xMoE(nn.Module):
                     expert_input = None
                 else:
                     expert_input = sp_gather(expert_input, rows)
-                topk_ids = sp_gather(topk_ids, rows)
-                topk_scores = sp_gather(topk_scores, rows)
             if self.expert_load is not None and not counted:
                 ids = topk_ids.view(-1)
                 self.expert_load.index_add_(
@@ -1531,10 +1547,12 @@ class MuseSpark1xMoE(nn.Module):
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_fp8: bool = False,
         defer_norm: bool = False,
+        routing_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         """Router top-k, the expert input (pooler + pre-expert norm) of these rows and, when ``quantize_a4`` and
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
-        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it)."""
+        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it).
+        ``routing_out``: (scores, ids) buffers the Triton router writes into when it runs (a hint: use the result)."""
         if (
             router_pooler.SHARED_ROUTER_POOLER
             and _USE_ROUTER_GEMV
@@ -1557,9 +1575,12 @@ class MuseSpark1xMoE(nn.Module):
                 self, hidden_states, quant_out=quant_out, x_fp8=x_fp8
             )
         router_logits = self._router_logits(hidden_states)
-        topk_scores, topk_ids = self._routing_op().forward(
-            None, router_logits, self.top_k, True
-        )
+        op = self._routing_op()
+        op.topk_out = routing_out
+        try:
+            topk_scores, topk_ids = op.forward(None, router_logits, self.top_k, True)
+        finally:
+            op.topk_out = None
         expert_input = (
             _dense_linear(
                 hidden_states,

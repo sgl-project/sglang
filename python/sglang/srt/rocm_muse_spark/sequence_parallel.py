@@ -148,11 +148,14 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
         and nbytes % 16 == 0
         and nbytes <= envs.SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES.get()
     ):
-        staged = _workspace_view(shard.shape, shard)
+        # A shard a producer already wrote into the workspace (sp_routing_staging) is gathered in place.
+        in_place = _tlx_ws.offset(shard) is not None and _tlx_ws.offset(shard) % 16 == 0
+        staged = shard if in_place else _workspace_view(shard.shape, shard)
         if staged is not None:
             from sglang.kernels.ops.communication import tlx as tlx_comm
 
-            staged.copy_(shard)
+            if not in_place:
+                staged.copy_(shard)
             tlx_comm.all_gather(staged, _tlx_ws, out)
             return out[:rows]
     if _tlx_push_ws is not None and nbytes <= _TLX_PUSH_SLOT_BYTES:
@@ -209,6 +212,25 @@ def _push_plane():
 
 
 _PUSH_TARGET = None
+
+
+def sp_routing_staging(rows: int, topk: int):
+    """(scores FP32, ids int32), each [rows, topk], in the TLX workspace (ids from byte 0, scores after them) for the
+    prefill router to write, so their ``sp_gather`` pulls them in place; None when the TLX gathers would not take
+    them. The two gathers must run before anything else stages into the workspace."""
+    nbytes = rows * topk * 4
+    if (
+        _tlx_ws is None
+        or nbytes % 16
+        or nbytes > envs.SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES.get()
+    ):
+        return None
+    like = torch.empty(0, dtype=torch.int32, device=_tlx_ws.device)
+    ids = _workspace_view((rows, topk), like)
+    scores = _workspace_view((rows, topk), like.float(), offset=nbytes)
+    if ids is None or scores is None:
+        return None
+    return scores, ids
 
 
 def sp_push_target(rows: int, row_bytes: int):
