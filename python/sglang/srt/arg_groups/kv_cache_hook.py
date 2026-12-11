@@ -875,6 +875,16 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             )
 
 
+# MLA backends that build their DCP block table through the unified pool's
+# virtual->physical page gather (create_mla_kv_page_table_for_dcp), so they
+# speak the two-stage widened-id contract. This is the unified-memory subset of
+# DCP-decode-capable backends; membership is intersected with the single
+# capability determination in _validate_unified_memory_dcp.
+_UNIFIED_MEMORY_DCP_V2P_TRANSLATORS = frozenset(
+    {"flashinfer", "trtllm_mla", "cutedsl_mla"}
+)
+
+
 def _validate_unified_memory_dcp(server_args: Any) -> None:
     """Gate --enable-unified-memory + --dcp-size > 1 to the audited path.
 
@@ -905,8 +915,20 @@ def _validate_unified_memory_dcp(server_args: Any) -> None:
     )
     # The trtllm_mla family builds its DCP block table through the pool's v2p
     # gather (create_mla_kv_page_table_for_dcp), so it speaks the same
-    # two-stage contract as flashinfer.
-    dcp_allowed = {"flashinfer", "trtllm_mla", "cutedsl_mla"}
+    # two-stage contract as flashinfer. Derive the allow-list from the single
+    # capability determination (attention_execution.backend_supports_dcp_decode)
+    # so a backend can never be allow-listed here while the execution-width
+    # planner says it runs DCP decode at width 1 (the silently-wrong-output
+    # mismatch the attention_hook startup guard refuses for non-unified pools).
+    from sglang.srt.configs.attention_execution import backend_supports_dcp_decode
+
+    dcp_allowed = {
+        b
+        for b in _UNIFIED_MEMORY_DCP_V2P_TRANSLATORS
+        if backend_supports_dcp_decode(
+            b, model_config_of(server_args), dcp_size=cfg.dcp_size
+        )
+    }
     backends = set(attention_backends_of(resolved_view(server_args)))
     backends.discard(None)
     assert backends <= dcp_allowed, (

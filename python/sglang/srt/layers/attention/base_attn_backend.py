@@ -130,6 +130,17 @@ class AttentionBackend(ABC):
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
     supports_dcp_target_verify: bool = False
+    # Whether this backend implements DCP *decode* for non-MLA (GQA/MHA)
+    # attention: it translates the DCP-widened logical read ids back to the
+    # rank-local physical shard, masks KV writes to the tokens this rank owns
+    # (loc // dcp_size + owner mask), and merges attention across ranks. A
+    # backend that leaves this False runs decode at execution width 1
+    # (configs.attention_execution.attention_dcp_size) while the KV pool is
+    # still widened to dcp_size logical ids per stored row, so it reads
+    # wrong/uninitialized rows and emits silently wrong output. MLA backends
+    # carry DCP through the MLA arch path (mla_attention_dcp_size) instead and
+    # are not gated by this flag. Only triton sets it today.
+    supports_dcp_decode: bool = False
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.
     folds_encoder_swa_replay: bool = False

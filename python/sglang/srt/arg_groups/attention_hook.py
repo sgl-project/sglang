@@ -55,6 +55,55 @@ logger = logging.getLogger(__name__)
 XPU_DECODE_MAX_Q_GROUP_SIZE = 16
 
 
+def _check_dcp_decode_capability(server_args: Any, model_config: Any) -> None:
+    """Refuse --dcp-size > 1 when a resolved full-attention backend has no DCP
+    decode path. Generalizes the Qwen compressed-QSA guard to any backend.
+
+    The KV pool/allocator widens to attn_dcp_size logical ids per stored row
+    (kv_cache_configurator.logical_token_capacity), but a backend without DCP
+    decode runs at execution width 1 (attention_execution.attention_dcp_size)
+    and reads the raw widened req_to_token rows without translating them or
+    masking writes to the rank-local shard. Both widths now read the same
+    determination (backend_supports_dcp_decode), so this fails before the pool
+    is widened or weights are loaded. Observed on Qwen compressed-QSA, whose
+    full-attention layers always run QwenSparseAttnBackend: greedy canary flips
+    run-to-run (391/400/391/400/391), gsm8k scores 0.0, 64K needle misses, with
+    no error and "normal" health/throughput.
+
+    A model whose registry factory substitutes a non-DCP backend under a
+    DCP-capable string (e.g. QwenSparseAttnBackend under --attention-backend
+    triton) is caught by the instantiated-backend check in
+    model_runner_components.attention_backend_setup._require_dcp_decode, which
+    reads the capability off the actual backend object.
+    """
+    from sglang.srt.configs.attention_execution import backend_supports_dcp_decode
+
+    cfg = resolved_view(server_args)
+    if cfg.dcp_size <= 1:
+        return
+    # Platforms with their own DCP decode contract (XPU/NPU/ROCm aiter) validate
+    # it separately (_check_xpu_dcp, ascend/aiter backends); this guard covers
+    # the CUDA triton/MLA execution-width model where attention_dcp_size is
+    # authoritative.
+    if not get_platform().is_cuda:
+        return
+    for backend in attention_backends_of(cfg):
+        if backend is None:
+            continue
+        if not backend_supports_dcp_decode(
+            backend, model_config, dcp_size=cfg.dcp_size
+        ):
+            raise ValueError(
+                f"--dcp-size > 1 is not supported for attention backend "
+                f"{backend!r}: it has no DCP decode path (read-id translation, "
+                f"rank-local masked KV write, cross-rank merge), while the KV "
+                f"pool is widened by dcp_size. This produces silently wrong, "
+                f"nondeterministic outputs. Drop --dcp-size, or use a backend "
+                f"that implements DCP decode (triton for GQA/MHA, or an MLA "
+                f"backend)."
+            )
+
+
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     from sglang.srt.configs.model_config import is_qwen3_5
 
@@ -281,6 +330,11 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     # Needs the final prefill and decode backends.
     run_post_process_pass(server_args, _hybrid_swa_memory_backend_disable)
+
+    # Refuse DCP decode on backends that don't implement it, before the KV pool
+    # is widened and the server silently emits wrong tokens. Needs the final
+    # prefill/decode backends resolved above.
+    _check_dcp_decode_capability(server_args, model_config)
 
     # XPU platforms backends
     if cfg.dcp_size > 1 and get_platform().is_xpu:
