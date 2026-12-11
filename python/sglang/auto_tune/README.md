@@ -69,7 +69,12 @@ The classes with regimes today:
 | --- | --- | --- | --- |
 | AITER `QuickAllReduce` | `FP`, `FP8`, `INT6`, `INT4`, `INT3` | `FP` | `quick_all_reduce() with AITER_QUICK_REDUCE_QUANTIZATION=<regime>` |
 | SGLang `QuickAllReduce` | `FP`, `INT8`, `INT6`, `INT4` | `FP` | `quick_all_reduce() with ROCM_QUICK_REDUCE_QUANTIZATION=<regime>` |
-| `FlyQuickAllReduce`, `QuickAllReduceInt4` | `INT4` only | `INT4` | `allreduce() of the built-in INT4 codec` |
+| `FlyDSLQuickAllReduce`, `QuickAllReduceInt4` | `INT4` only | `INT4` | `allreduce() of the built-in INT4 codec` |
+
+A FlyDSL class declares its regime as the default of its `quantization` constructor parameter, so the tuner reads it
+from the source instead of knowing the class by name, and builds the class at that default. The FlyDSL path is also
+opt-in: a class built while `AITER_FLY_AR` is not `1` disables itself, so the worker sets it while it constructs one
+and puts the previous value back. A champion that wins there needs the same variable set on the server.
 
 All other classes (`CudaCommunicator`, `CustomAllreduce`, `PyNcclCommunicator`, ...) have no regimes.
 
@@ -88,7 +93,7 @@ No class is left out of a sweep for its name. The tuner runs on more than one ar
 
 A class that forwards its all-reduce to parts it holds, like SGLang's `CustomAllReduceV2` (`_inbox`, `_hier_ring`, `_hier`, `_ring`), is a backend: it is the class SGLang runs, and the choice between its parts is part of what is timed. A manager that defines no collective method at all is `not opened`, see the status table. `--no-default-skips` changes nothing while the list is empty.
 
-`QuickAllReduceInt4` competes, which keeps AITER trees that ship no `FlyQuickAllReduce` usable.
+`QuickAllReduceInt4` competes, which keeps AITER trees that ship no `FlyDSLQuickAllReduce` usable.
 
 Sizes are decided per size. A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
 
@@ -107,6 +112,16 @@ The sizes the shipped eager and graph configs were tuned at (`ar-tune/allreduce_
 | 524288 | 512 KiB | | | | |
 | 786432 | 768 KiB | | | | |
 | 1048576 | 1 MiB | | | | |
+
+### Past the size cap
+
+A custom all-reduce declines a message above its cap, and the cap is a configuration value, not a hardware limit: SGLang's `_MAX_CAR_SIZE` is 8 MiB, 16 MiB or 128 MiB depending on the architecture, and AITER reads `AITER_CUSTOM_AR_MAX_SIZE`. Above it `should_custom_ar` returns False and the server falls back to NCCL. Most of the sizes in the table above are past the 8 MiB cap.
+
+`--ignore-acr-max-size` (AITER) and `--ignore-scr-max-size` (SGLang) time those sizes anyway, and both default to `1`. Without them a sweep records "declined" for the class at every size past the cap and cannot answer the question that is usually being asked, which is whether the cap should be raised. They also keep the comparison honest: lifting one side only would give that class rows at sizes where the other has none, so the champion there would be decided by the flag rather than by speed. Pass `0` to a flag to stop that class at its cap.
+
+Nothing is faked. The oversized tensor goes through the call the class itself provides for the case, `_all_reduce_impl` in SGLang and `all_reduce(registered_input=...)` in AITER, which on HIP chunks the input through the registered buffer. The tuner does not predict which oversized sizes fit, because that would mean restating the class's buffer layout here: it calls the class, and a size the buffer cannot take is reported as a drop for that size with the exception that raised.
+
+A champion that won past the cap is only usable if the server's cap is raised too, since otherwise the server never takes that path.
 
 ## What each file does
 
@@ -142,11 +157,13 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --sizes 16384 40960 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
   --modes eager \
   --n-rounds 3 \
+  --n-iter 64 \
+  --allow-lossy \
   --raw-results-dir /workspace/raw_results_tp8_eager \
   --output-dir /workspace/tune_out_tp8_eager
 ```
 
-Both modes on GPUs 4 to 7, with more calls per size and longer bursts, summarized later by hand:
+
 
 ```bash
 python3 -m sglang.auto_tune.all_reduce_tuner \
@@ -173,6 +190,7 @@ python3 -m sglang.auto_tune.summary_round /workspace/raw_results_tp4 --output-di
 | `--warmup` | Untimed calls or replays per size before the timed ones. Default 20. |
 | `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph. Default 10. |
 | `--qr-quant`, `--skip`, `--no-default-skips`, `--aiter-dir`, `--sglang-dir`, `--scandir` | The scan options of Step 1. The launcher runs the same scan itself, so `aiter_comms.py` does not need to be run first, and `aiter_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
+| `--ignore-acr-max-size`, `--ignore-scr-max-size` | Time a custom all-reduce past its cap, see "Past the size cap" above. Both default `1`. |
 | `--raw-results-dir` | Where the raw CSVs go. Default `raw_results`. |
 | `--output-dir` | Summarize the raw results here once the rounds are done. Default: print the summary command instead. |
 | `--allow-lossy` | With `--output-dir`: let lossy backends compete for the champion. |
@@ -195,7 +213,7 @@ With backends A, B, C, `--n-rounds 2` and mode `eager`, the launcher could start
 
 Each letter is one run. A round finishes all its modes before the next round starts. The total number of runs is `backends x modes x n_rounds`, for example 16 x 2 x 3 = 96. The summary pools all rounds of a backend and mode.
 
-**Skipped is not failed.** A backend that cannot run in this setup is skipped: its run prints `[<backend>] skipped: could not be opened here, <why>` and exits 0. The reason is the exception it raised while opening (for example `DpxHierAllReduce requires pairs`), or that it reported itself unavailable or disabled (for example PyMscclpp without the `mscclpp` module, or a custom all-reduce at a world size it does not support). A backend that declines every `--sizes` value prints `skipped: it declined every size` and also exits 0. Neither writes a CSV, so it simply does not compete. Both are notes in `notes.jsonl`.
+**Skipped is not failed.** A backend that cannot run in this setup is skipped: its run prints `[<backend>] skipped: could not be opened here, <why>` and exits 0. The reason is the exception it raised while opening (for example `DpxHierAllReduce requires pairs`), or that it reported itself unavailable or disabled (for example PyMscclpp without the `mscclpp` module, or a custom all-reduce at a world size it does not support). A class that reports both is judged by `available`: `disabled` is the state the server turns on and off per call through `change_state`, which PyNccl and PyMscclpp leave True after a successful build, so the worker times their calls inside that scope. A backend that declines every `--sizes` value prints `skipped: it declined every size` and also exits 0. Neither writes a CSV, so it simply does not compete. Both are notes in `notes.jsonl`.
 
 **Timeout.** If a run hangs or crashes, `--run-timeout` kills it and its workers, and it writes nothing. The launcher records the failure as a note, goes on with the next run, and lists the failed ones at the end with exit code 1.
 
@@ -328,11 +346,11 @@ python3 -m sglang.auto_tune.summary_round /workspace/raw_results --output-dir /w
 python3 -m sglang.auto_tune.summary_round /workspace/raw_results --output-dir /workspace/tune_out_lossy --allow-lossy
 ```
 
-For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. A rank that started early only waited for the others, and that wait is not the backend's. `summary_<mode>.csv` has the median and the p90 of that over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, and `lossy`. `champions_<mode>.csv` has per size the `champion`, the `runner_up` and the `third`, their timings, `gain_pct` and the setup of the meta files.
+For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. A rank that started early only waited for the others, and that wait is not the backend's. `summary_<mode>.csv` has the median and the p90 of that over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, and `lossy`. `champions_<mode>.csv` has per size the `champion`, the `runner_up` and the `third`, their timings, `gain_pct` and the setup of the meta files. A lossy backend, such as a QuickReduce class swept at `--qr-quant INT4`, is left out of that table, but it is printed under it with the sizes it ran, its worst `precision_error`, how many sizes it beat the champion at and by how much at its best one, so the filter never hides a win. Pass `--allow-lossy` to let it compete instead.
 
 | Option | Meaning |
 | --- | --- |
 | `--output-dir` | Where `summary_<mode>.csv`, `champions_<mode>.csv` and `notes.csv` go. Default the current directory. |
 | `--max-precision-error` | A backend whose `precision_error`, the relative L2 error against a float32 all-reduce or between its graph and its eager calls, is above this is lossy. Default 0.02. |
-| `--allow-lossy` | Let lossy backends compete for the champion. |
+| `--allow-lossy` | Let lossy backends compete for the champion. Without it they are only reported under the table. |
 It stops when the meta files of the rounds differ (another setup, or other timing parameters), naming what differs, and when a CSV lacks a column, which is a CSV of an older version of the worker.

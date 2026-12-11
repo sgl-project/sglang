@@ -173,6 +173,19 @@ class RunBackendTest(CustomTestCase):
         report.assert_called_once()
         self.assertEqual(report.call_args.args[3], "eager")
 
+    def test_a_backend_that_reduces_into_its_input_is_timed_on_a_copy_of_it(self):
+        seen = []
+
+        def in_place(tensor):
+            seen.append(float(tensor.view(-1)[0]))
+            tensor.mul_(2)
+            return tensor
+
+        self.run_backend(backend(call=in_place), n_warmup=2)
+        # Every call saw the same input: without a copy of its own, each would have read the one before it doubled.
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(set(seen)), 1)
+
     def test_a_call_that_returns_nothing_raises_naming_the_backend(self):
         with self.assertRaises(RuntimeError) as raised:
             self.run_backend(backend(call=lambda tensor: None))
@@ -339,10 +352,8 @@ class ReadFactsTest(CustomTestCase):
             return tensor
 
     class Declared:
-        _SUPPORTED_DTYPES = (torch.bfloat16,)
         min_bytes = 4096
         disabled = False
-        fully_connected = True
 
         def preload(self, payload_range):
             pass
@@ -353,7 +364,6 @@ class ReadFactsTest(CustomTestCase):
     def test_a_class_that_declares_nothing_gets_the_values_its_caller_assumes(self):
         facts = worker.read_facts(self.Bare())
         self.assertEqual(facts.min_bytes, 0)
-        self.assertEqual(facts.supported_dtypes[0], torch.float32)
         self.assertEqual((facts.disabled, facts.available, facts.device), (None,) * 3)
         self.assertEqual(
             (facts.has_preload, facts.has_custom_ar_check, facts.tracks_capturing),
@@ -375,11 +385,17 @@ class ReadFactsTest(CustomTestCase):
 
     def test_a_class_that_declares_them_is_read_and_not_defaulted(self):
         facts = worker.read_facts(self.Declared())
-        self.assertEqual(facts.supported_dtypes, (torch.bfloat16,))
         self.assertEqual(facts.min_bytes, 4096)
-        self.assertEqual((facts.disabled, facts.fully_connected), (False, True))
+        self.assertIs(facts.disabled, False)
         self.assertTrue(facts.has_preload)
         self.assertFalse(facts.has_plain_all_reduce)
+
+    def test_only_a_class_that_keeps_a_state_scope_has_one_to_enter(self):
+        self.assertIsNone(worker.read_facts(self.Bare()).enable)
+        enable = worker.read_facts(OpenBackendTest.StateComm(None, None)).enable
+        self.assertIsNotNone(enable)
+        with enable():
+            pass
 
 
 class PcieBackendTest(CustomTestCase):
@@ -412,15 +428,157 @@ class PcieBackendTest(CustomTestCase):
         self.assertIn("should_pcie_ipc_ar", why)
 
 
+class FlyBackendTest(CustomTestCase):
+    """The FlyDSL class allocates its own output, so the opener passes the buffer through untouched."""
+
+    class Comm:
+        def __init__(self, accepts=True):
+            self.accepts = accepts
+            self.offered = []
+
+        def should_fly_ar(self, tensor):
+            self.offered.append(tuple(tensor.shape))
+            return self.accepts
+
+        def fly_ar(self, tensor):
+            return tensor * 2
+
+    def test_the_buffer_is_offered_and_reduced_as_it_came_in(self):
+        comm = self.Comm()
+        opened = worker._fly_backend(comm)
+        inp = torch.ones(8)
+        self.assertIsNone(opened.check(inp))
+        self.assertEqual(comm.offered, [(8,)])
+        self.assertTrue(torch.equal(opened.call(inp), inp * 2))
+
+    def test_a_declined_size_names_the_check_that_declined_it(self):
+        why = worker._fly_backend(self.Comm(accepts=False)).check(torch.ones(8))
+        self.assertIn("should_fly_ar", why)
+
+
+class QuantBackendTest(CustomTestCase):
+    """The quantized class offers no predicate, so only the floor it declares itself keeps a size out."""
+
+    class Comm:
+        min_bytes = 64
+
+        def __init__(self):
+            self.preloaded = None
+
+        def preload(self, payload_range):
+            self.preloaded = payload_range
+
+        def allreduce(self, inp, out):
+            out.copy_(inp * 2)
+
+    def open(self):
+        comm = self.Comm()
+        return comm, worker._quant_backend(comm, worker.read_facts(comm))
+
+    def test_a_size_under_the_declared_floor_is_skipped_and_the_dtype_is_left_to_the_call(
+        self,
+    ):
+        _, opened = self.open()
+        why = opened.check(torch.ones(16, dtype=torch.bfloat16))
+        self.assertEqual(why, "32B is below the 64B floor the class declares")
+        self.assertIsNone(opened.check(torch.ones(32, dtype=torch.bfloat16)))
+        self.assertIsNone(opened.check(torch.ones(16, dtype=torch.float32)))
+
+    def test_the_output_is_a_fresh_tensor_and_the_input_is_left_alone(self):
+        _, opened = self.open()
+        inp = torch.ones(32, dtype=torch.bfloat16)
+        out = opened.call(inp)
+        self.assertTrue(torch.equal(out, inp * 2))
+        self.assertTrue(torch.equal(inp, torch.ones_like(inp)))
+
+    def test_preload_covers_the_sizes_that_clear_the_floor(self):
+        comm, opened = self.open()
+        with mock.patch.object(torch.cuda, "synchronize"):
+            opened.prepare([32, 64, 4096])
+        self.assertEqual(comm.preloaded, (64, 4096))
+
+
+class CustomBackendTest(CustomTestCase):
+    """Past its cap the class decides twice: about the tensor, and about a 16B head of it that no cap can reject."""
+
+    class Comm:
+        def __init__(self, cap, pool=1024):
+            self.cap = cap
+            self.buffer = torch.empty(pool, dtype=torch.uint8)
+            self.asked = []
+
+        def should_custom_ar(self, tensor):
+            nbytes = tensor.numel() * tensor.element_size()
+            self.asked.append(nbytes)
+            return tensor.dtype is torch.bfloat16 and nbytes <= self.cap
+
+        def custom_all_reduce(self, tensor):
+            return tensor
+
+        def _all_reduce_impl(self, tensor, registered):
+            return tensor * 2
+
+    def open(self, cap, lift_cap, pool=1024):
+        comm = self.Comm(cap, pool)
+        return comm, worker._custom_backend(comm, worker.read_facts(comm), lift_cap)
+
+    def test_a_size_within_the_cap_is_asked_once_and_runs_the_capped_call(self):
+        comm, opened = self.open(cap=64, lift_cap=True)
+        inp = torch.ones(8, dtype=torch.bfloat16)
+        self.assertIsNone(opened.check(inp))
+        self.assertEqual(comm.asked, [16])
+        self.assertTrue(torch.equal(opened.call(inp), inp))
+
+    def test_a_size_past_the_cap_is_skipped_unless_the_cap_is_lifted(self):
+        _, opened = self.open(cap=16, lift_cap=False)
+        why = opened.check(torch.ones(16, dtype=torch.bfloat16))
+        self.assertEqual(why, "32B of torch.bfloat16 was declined by should_custom_ar")
+
+    def test_a_lifted_cap_runs_the_past_cap_call_when_only_the_size_was_in_the_way(
+        self,
+    ):
+        comm, opened = self.open(cap=16, lift_cap=True)
+        inp = torch.ones(16, dtype=torch.bfloat16)
+        self.assertIsNone(opened.check(inp))
+        self.assertEqual(comm.asked, [32, 16])
+        self.assertTrue(torch.equal(opened.call(inp), inp * 2))
+
+    def test_a_payload_larger_than_the_pool_is_kept_out_because_it_would_segfault(self):
+        _, opened = self.open(cap=16, lift_cap=True, pool=32)
+        why = opened.check(torch.ones(32, dtype=torch.bfloat16))
+        self.assertEqual(
+            why, "64B does not fit the 32B pool a past-cap call copies through"
+        )
+
+    def test_a_lifted_cap_still_skips_what_was_declined_for_another_reason(self):
+        _, opened = self.open(cap=16, lift_cap=True)
+        why = opened.check(torch.ones(8, dtype=torch.float32))
+        self.assertTrue(
+            why.endswith("declined by should_custom_ar, and not for its size")
+        )
+
+
 class OpenBackendTest(CustomTestCase):
     """The class the scan named is imported, built and wrapped by the collective it offers."""
 
+    # The two spellings of each setting. The scan reports the pair the class's own module reads.
+    QR_ENV = (
+        "ROCM_QUICK_REDUCE_QUANTIZATION",
+        "AITER_QUICK_REDUCE_QUANTIZATION",
+        "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16",
+        "AITER_QUICK_REDUCE_CAST_BF16_TO_FP16",
+    )
+    # Every variable an opener may set, so a test can show which ones it left alone.
+    ENV = (*QR_ENV, "AITER_FLY_AR")
+
     class Comm:
-        seen_env = None
+        seen_env: dict = {}
         disabled = False
 
         def __init__(self, group, device):
-            type(self).seen_env = os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION")
+            type(self).seen_env = {
+                name: os.environ.get(name) for name in OpenBackendTest.ENV
+            }
 
         def all_reduce(self, tensor):
             return tensor
@@ -431,11 +589,41 @@ class OpenBackendTest(CustomTestCase):
         def should_quick_allreduce(self, tensor):
             return True
 
-    def open(self, methods, disabled=False, quant="INT6", agreed=True):
+        def should_fly_ar(self, tensor):
+            return True
+
+        def fly_ar(self, tensor):
+            return tensor
+
+    class StateComm:
+        """The PyMscclpp shape: ``available`` says it was built, ``disabled`` stays True until a scope turns the
+        collective on, and until then its own check declines every tensor and its call returns None."""
+
+        available = True
+        disabled = True
+
+        def __init__(self, group, device):
+            pass
+
+        @contextlib.contextmanager
+        def change_state(self, enable):
+            self.disabled = not enable
+            try:
+                yield
+            finally:
+                self.disabled = True
+
+        def should_mscclpp_allreduce(self, tensor):
+            return not self.disabled
+
+        def all_reduce(self, tensor):
+            return None if self.disabled else tensor * 2
+
+    def open(self, methods, disabled=False, quant="INT6", agreed=True, read=("ROCM_QUICK_REDUCE_QUANTIZATION", "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"), comm=None):  # fmt: skip
         params = {"qualname": "fake.Comm", "methods": methods, "quant_suffix": "", "quant": quant, "lift_cap": False,
-                  "cast_bf16_to_fp16": True}  # fmt: skip
+                  "cast_bf16_to_fp16": True, "quant_env": read[0], "cast_env": read[1]}  # fmt: skip
         self.Comm.disabled = disabled
-        module = mock.Mock(Comm=self.Comm)
+        module = mock.Mock(Comm=comm or self.Comm)
         with mock.patch.object(worker.importlib, "import_module", return_value=module), \
              mock.patch.object(worker, "agree", side_effect=lambda ok, group: ok and agreed):  # fmt: skip
             return worker.open_backend(params, None, torch.device("cpu"), "mesh")
@@ -456,6 +644,20 @@ class OpenBackendTest(CustomTestCase):
         self.assertIsNone(opened)
         self.assertEqual(why, "it reports disabled=True here")
 
+    def test_a_class_that_is_ready_but_off_until_a_scope_is_opened_and_timed_inside_it(
+        self,
+    ):
+        opened, why = self.open(("all_reduce",), comm=self.StateComm)
+        self.assertEqual(why, "")
+        # Outside the scope its check declines and its call returns None: ``disabled`` is a state, not a verdict.
+        self.assertIsNone(opened.check(torch.ones(4)))
+        self.assertTrue(torch.equal(opened.call(torch.ones(4)), torch.full((4,), 2.0)))
+
+    def test_a_class_that_reports_available_false_is_not_opened(self):
+        with mock.patch.object(self.StateComm, "available", False):
+            opened, why = self.open(("all_reduce",), comm=self.StateComm)
+        self.assertEqual((opened, why), (None, "it reports available=False here"))
+
     def test_a_class_another_rank_could_not_open_is_not_opened_here_either(self):
         opened, why = self.open(("all_reduce",), agreed=False)
         self.assertEqual((opened, why), (None, "another rank could not open it"))
@@ -467,11 +669,58 @@ class OpenBackendTest(CustomTestCase):
 
     def test_the_quick_reduce_regime_is_set_while_it_is_built_and_put_back_after(self):
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ROCM_QUICK_REDUCE_QUANTIZATION", None)
+            for name in self.ENV:
+                os.environ.pop(name, None)
             opened, _ = self.open(("quick_all_reduce",), quant="INT6")
-            self.assertEqual(self.Comm.seen_env, "INT6")
-            self.assertNotIn("ROCM_QUICK_REDUCE_QUANTIZATION", os.environ)
+            self.assertEqual(
+                self.Comm.seen_env["ROCM_QUICK_REDUCE_QUANTIZATION"], "INT6"
+            )
+            for name in self.ENV:
+                self.assertNotIn(name, os.environ)
         self.assertEqual(opened.name, "fake.Comm")
+
+    def test_the_names_the_scan_read_are_the_ones_set_and_the_other_spelling_is_left(
+        self,
+    ):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in self.ENV:
+                os.environ.pop(name, None)
+            self.open(
+                ("quick_all_reduce",),
+                quant="INT4",
+                read=(
+                    "AITER_QUICK_REDUCE_QUANTIZATION",
+                    "AITER_QUICK_REDUCE_CAST_BF16_TO_FP16",
+                ),
+            )
+        self.assertEqual(
+            self.Comm.seen_env,
+            {
+                "AITER_QUICK_REDUCE_QUANTIZATION": "INT4",
+                "AITER_QUICK_REDUCE_CAST_BF16_TO_FP16": "1",
+                "ROCM_QUICK_REDUCE_QUANTIZATION": None,
+                "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": None,
+                "AITER_FLY_AR": None,
+            },
+        )
+
+    def test_the_flydsl_path_is_opted_in_while_it_is_built_and_put_back_after(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in self.ENV:
+                os.environ.pop(name, None)
+            opened, why = self.open(("fly_ar",))
+            self.assertEqual((why, opened.name), ("", "fake.Comm"))
+            # Opted in while it was built, and the regime variables of another class left alone.
+            self.assertEqual(self.Comm.seen_env["AITER_FLY_AR"], "1")
+            self.assertEqual(set(self.Comm.seen_env[name] for name in self.QR_ENV), {None})  # fmt: skip
+            self.assertNotIn("AITER_FLY_AR", os.environ)
+
+    def test_a_class_whose_module_reads_no_variable_is_built_without_setting_any(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in self.ENV:
+                os.environ.pop(name, None)
+            self.open(("quick_all_reduce",), read=("", ""))
+        self.assertEqual(set(self.Comm.seen_env.values()), {None})
 
 
 class RelativeErrorTest(CustomTestCase):

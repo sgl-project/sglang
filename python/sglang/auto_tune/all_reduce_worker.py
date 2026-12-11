@@ -51,6 +51,7 @@ from typing import (
     Sequence,
     TextIO,
     Tuple,
+    TypeVar,
     cast,
 )
 
@@ -77,6 +78,9 @@ from sglang.auto_tune.round import (
 # ---------------------------------------------------------------------------
 
 
+_Answer = TypeVar("_Answer")
+
+
 class CommFacts(msgspec.Struct, frozen=True):
     """What one constructed communicator offers, read once.
 
@@ -84,18 +88,19 @@ class CommFacts(msgspec.Struct, frozen=True):
     and some not. Every field here is always set, so the code that opens and times a backend reads a field instead of
     asking an object it does not own whether it has an attribute.
 
-    ``supported_dtypes`` is what the kernel accepts, ``min_bytes`` the size it starts at, and ``disabled`` and
-    ``available`` are what the class reports about itself, or None when it reports neither. The ``has_`` fields say
-    which optional method the class brings; ``tracks_capturing`` says it keeps a ``_IS_CAPTURING`` flag, whose value
-    changes when ``capture`` is entered and so is read at call time, not here.
+    ``min_bytes`` is the size the kernel starts at, ``staging_bytes`` the IPC pool a call that bypasses the class's
+    own size check copies through, and ``disabled`` and ``available`` are what the class reports about itself, or
+    None when it reports neither. ``enable`` is the scope that turns the collective on for a class that keeps one,
+    else None. The ``has_`` fields say which optional method the class brings;
+    ``tracks_capturing`` says it keeps a ``_IS_CAPTURING`` flag, whose value changes when ``capture`` is entered and
+    so is read at call time, not here.
     """
 
-    supported_dtypes: Tuple[torch.dtype, ...]
     min_bytes: int
+    staging_bytes: int
     device: Optional[torch.device]
     disabled: Optional[bool]
     available: Optional[bool]
-    fully_connected: bool
     tms_cudagraph: bool
     register_for_capturing: bool
     tracks_capturing: bool
@@ -103,8 +108,10 @@ class CommFacts(msgspec.Struct, frozen=True):
     has_plain_all_reduce: bool
     has_preload: bool
     has_symm_mem_check: bool
+    has_mscclpp_check: bool
     has_custom_ar_check: bool
     capture: Callable[[], ContextManager[None]]
+    enable: Optional[Callable[[], ContextManager[None]]]
     close: Callable[[], None]
 
 
@@ -112,24 +119,26 @@ def read_facts(comm: Any) -> CommFacts:
     """Read what the worker needs from a communicator it did not write, once, before anything is timed.
 
     The only place that inspects a communicator rather than calling it. A class that declares none of a name gets the
-    value the caller would behave as if it had: the dtypes a custom all-reduce accepts, no size floor, no capture
-    context of its own, nothing to close. Reading them here, and before the first call, keeps that decision out of the
-    timed path and out of every opener.
+    value the caller would behave as if it had: no size floor, no capture context of its own, nothing to close.
+    Reading them here, and before the first call, keeps that decision out of the timed path and out of every opener.
     """
     # Two names for the same teardown, and a workspace nobody tears down keeps its IPC buffers mapped.
     teardown: Callable[[], None] = getattr(
         comm, "close", getattr(comm, "destroy", lambda: None)
     )
+    # The pool a call past the class's own size check copies through: the IPC buffer it allocated, measured, or
+    # the size it was built with when that buffer is not a tensor this process can measure.
+    pool = getattr(comm, "buffer", None)
     return CommFacts(
-        supported_dtypes=tuple(
-            getattr(comm, "_SUPPORTED_DTYPES", None)
-            or (torch.float32, torch.float16, torch.bfloat16)
-        ),
         min_bytes=int(getattr(comm, "min_bytes", 0)),
+        staging_bytes=(
+            pool.numel() * pool.element_size()
+            if isinstance(pool, torch.Tensor)
+            else int(getattr(comm, "max_size", 0))
+        ),
         device=getattr(comm, "device", None),
         disabled=getattr(comm, "disabled", None),
         available=getattr(comm, "available", None),
-        fully_connected=bool(getattr(comm, "fully_connected", False)),
         tms_cudagraph=bool(getattr(comm, "tms_cudagraph", False)),
         register_for_capturing=bool(
             getattr(comm, "enable_register_for_capturing", False)
@@ -139,8 +148,16 @@ def read_facts(comm: Any) -> CommFacts:
         has_plain_all_reduce=hasattr(comm, "all_reduce"),
         has_preload=hasattr(comm, "preload"),
         has_symm_mem_check=hasattr(comm, "should_torch_symm_mem_allreduce"),
+        has_mscclpp_check=hasattr(comm, "should_mscclpp_allreduce"),
         has_custom_ar_check=hasattr(comm, "should_custom_ar"),
         capture=getattr(comm, "capture", contextlib.nullcontext),
+        # A class whose collective stays off until a scope turns it on, PyNccl and PyMscclpp: the server enters that
+        # scope around the call, so the worker times the call inside it.
+        enable=(
+            (lambda: comm.change_state(enable=True))
+            if hasattr(comm, "change_state")
+            else None
+        ),
         close=teardown,
     )
 
@@ -172,32 +189,16 @@ def agree(ok: bool, group: ProcessGroup) -> bool:
     return bool(flag.item())
 
 
-def _shape_reason(
-    tensor: torch.Tensor, supported_dtypes: Sequence[torch.dtype]
-) -> Optional[str]:
-    """Why this tensor's dtype or layout is not one the kernel can run."""
-    if tensor.dtype not in supported_dtypes:
-        return f"dtype {tensor.dtype} is not supported"
+def _declined(tensor: torch.Tensor, predicate: str, detail: str = "") -> str:
+    """Why a size is not timed: the class's own predicate turned this tensor down."""
     nbytes = tensor.numel() * tensor.element_size()
-    if nbytes % 16 != 0:
-        return f"{nbytes}B is not a multiple of 16"
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
-        is_weak_contiguous,
-    )
-
-    if not is_weak_contiguous(tensor):
-        return "tensor is not contiguous"
-    return None
+    return f"{nbytes}B of {tensor.dtype} was declined by {predicate}{detail}"
 
 
 class _CustomComm(Protocol):
-    """What the custom all-reduce opener calls. ``_all_reduce_impl``, ``all_reduce`` and the topology attributes
-    belong to one class family each, and ``CommFacts`` says which."""
+    """What the custom all-reduce opener calls. ``_all_reduce_impl`` and ``all_reduce`` belong to one class family
+    each, and ``CommFacts`` says which."""
 
-    world_size: int
-    max_size: int
-    full_nvlink: bool
-    use_amd_deterministic_impl: bool
     _IS_CAPTURING: bool
 
     def should_custom_ar(self, tensor: torch.Tensor) -> bool: ...
@@ -237,20 +238,26 @@ class _PcieComm(Protocol):
     def pcie_ipc_all_reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]: ...
 
 
+class _FlyComm(Protocol):
+    """What the FlyDSL opener calls."""
+
+    def should_fly_ar(self, tensor: torch.Tensor) -> bool: ...
+
+    def fly_ar(self, tensor: torch.Tensor) -> Optional[torch.Tensor]: ...
+
+
 class _OutplaceComm(Protocol):
     """What the out-of-place opener calls."""
-
-    def change_state(self, enable: bool) -> ContextManager[None]: ...
 
     def outplace_all_reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]: ...
 
 
 class _PlainComm(Protocol):
-    """What the plain opener calls. Both checks are optional, see ``CommFacts``."""
-
-    dtype: torch.dtype
+    """What the plain opener calls. Every check is optional, see ``CommFacts``."""
 
     def should_torch_symm_mem_allreduce(self, tensor: torch.Tensor) -> bool: ...
+
+    def should_mscclpp_allreduce(self, tensor: torch.Tensor) -> bool: ...
 
     def should_custom_ar(self, tensor: torch.Tensor) -> bool: ...
 
@@ -275,14 +282,6 @@ def _custom_ar_call(
     return comm.all_reduce(
         tensor, registered_input=capturing and facts.register_for_capturing
     )
-
-
-def _sglang_topology_ok(comm: _CustomComm) -> bool:
-    from sglang.srt.utils import is_hip
-
-    if not is_hip():
-        return comm.world_size == 2 or comm.full_nvlink
-    return bool(comm.use_amd_deterministic_impl or comm.full_nvlink)
 
 
 def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
@@ -353,33 +352,31 @@ def _construct(
 
 
 def _custom_backend(comm: _CustomComm, facts: CommFacts, lift_cap: bool) -> Backend:
-    """A custom all-reduce: ``should_custom_ar`` decides, and with ``lift_cap`` a size past its cap still runs."""
-    has_past = facts.has_past_cap_impl or facts.has_plain_all_reduce
-    lift_cap = lift_cap and has_past
-    aiter_past = facts.has_plain_all_reduce and not facts.has_past_cap_impl
-    supported = facts.supported_dtypes
-    past_cap_limit = 0
-    if has_past:
-        past_cap_limit = int(comm.max_size) // 2 if aiter_past else int(comm.max_size)
+    """A custom all-reduce: ``should_custom_ar`` decides, and with ``lift_cap`` a size past its cap still runs.
+
+    Past the cap the payload is copied through the IPC pool the class allocated, and a payload larger than that
+    pool is written out of bounds: a segfault, which no ``except`` turns into a skip, so it is kept out here. AITER's
+    plain ``all_reduce`` holds both stages of its two-stage path in that pool, so it takes half.
+    """
+    lift_cap = lift_cap and (facts.has_past_cap_impl or facts.has_plain_all_reduce)
+    two_stage = facts.has_plain_all_reduce and not facts.has_past_cap_impl
+    pool = facts.staging_bytes // 2 if two_stage else facts.staging_bytes
     past_cap: Dict[int, bool] = {}
 
     def check(tensor: torch.Tensor) -> Optional[str]:
-        if has_past:
-            reason = _shape_reason(tensor, supported)
-            if reason:
-                return reason
-            if not aiter_past and not _sglang_topology_ok(comm):
-                return "not supported on this link topology"
         nbytes = tensor.numel() * tensor.element_size()
         if comm.should_custom_ar(tensor):
             past_cap[nbytes] = False
             return None
         if not lift_cap:
-            return f"{nbytes}B was declined by should_custom_ar"
-        if aiter_past and not (comm.world_size == 2 or facts.fully_connected):
-            return "not supported on this link topology"
-        if nbytes > past_cap_limit:
-            return f"{nbytes}B does not fit the {past_cap_limit}B buffer"
+            return _declined(tensor, "should_custom_ar")
+        # Everything should_custom_ar weighs except the size holds for a 16B head of the same tensor, which has its
+        # dtype and its strides and fits any cap. One it declines was turned down for a reason lifting the cap
+        # does not touch.
+        if not comm.should_custom_ar(tensor[: 16 // tensor.element_size()]):
+            return _declined(tensor, "should_custom_ar", ", and not for its size")
+        if nbytes > pool:
+            return f"{nbytes}B does not fit the {pool}B pool a past-cap call copies through"
         past_cap[nbytes] = True
         return None
 
@@ -396,15 +393,17 @@ def _quick_backend(comm: _QuickComm, facts: CommFacts) -> Backend:
     def check(tensor: torch.Tensor) -> Optional[str]:
         if comm.should_quick_allreduce(tensor):
             return None
-        reason = _shape_reason(tensor, facts.supported_dtypes)
-        nbytes = tensor.numel() * tensor.element_size()
-        return reason or f"{nbytes}B is outside the QuickReduce size window"
+        return _declined(tensor, "should_quick_allreduce")
 
     return Backend(check=check, call=comm.quick_all_reduce)
 
 
 def _quant_backend(comm: _QuantComm, facts: CommFacts) -> Backend:
-    """A FlyDSL-style quantized all-reduce: bf16 only, from ``min_bytes`` up, output into a fresh tensor."""
+    """A FlyDSL-style quantized all-reduce, from its own ``min_bytes`` up, output into a fresh tensor.
+
+    The class offers no predicate to ask, so a tensor it cannot take is found out by calling it: what that costs is
+    one reported drop for that size, and what guessing costs is a rule of theirs restated here and later wrong.
+    """
     floor = facts.min_bytes
 
     def prepare(sizes: List[int]) -> None:
@@ -417,13 +416,9 @@ def _quant_backend(comm: _QuantComm, facts: CommFacts) -> Backend:
         torch.cuda.synchronize(facts.device)
 
     def check(tensor: torch.Tensor) -> Optional[str]:
-        if tensor.dtype != torch.bfloat16:
-            return "quant allreduce supports bf16"
-        if not tensor.is_contiguous():
-            return "quant allreduce requires a contiguous tensor"
         nbytes = tensor.numel() * tensor.element_size()
         if nbytes < floor:
-            return f"{nbytes}B is below the {floor}B floor"
+            return f"{nbytes}B is below the {floor}B floor the class declares"
         return None
 
     def call(tensor: torch.Tensor) -> torch.Tensor:
@@ -440,8 +435,7 @@ def _pcie_backend(comm: _PcieComm) -> Backend:
     def check(tensor: torch.Tensor) -> Optional[str]:
         if comm.should_pcie_ipc_ar(tensor.view(1, -1)):
             return None
-        nbytes = tensor.numel() * tensor.element_size()
-        return f"{nbytes}B was declined by should_pcie_ipc_ar"
+        return _declined(tensor, "should_pcie_ipc_ar")
 
     def call(tensor: torch.Tensor) -> Optional[torch.Tensor]:
         out = comm.pcie_ipc_all_reduce(tensor.view(1, -1))
@@ -450,27 +444,51 @@ def _pcie_backend(comm: _PcieComm) -> Backend:
     return Backend(check=check, call=call)
 
 
-def _outplace_backend(comm: _OutplaceComm) -> Backend:
-    """A communicator that all-reduces out of place once its state is enabled."""
+def _fly_backend(comm: _FlyComm) -> Backend:
+    """A FlyDSL schedule, which allocates its own output and runs the regime it was built at."""
 
-    def call(tensor: torch.Tensor) -> Optional[torch.Tensor]:
-        with comm.change_state(enable=True):
-            return comm.outplace_all_reduce(tensor)
+    def check(tensor: torch.Tensor) -> Optional[str]:
+        if comm.should_fly_ar(tensor):
+            return None
+        return _declined(tensor, "should_fly_ar")
 
-    return Backend(check=lambda tensor: None, call=call)
+    return Backend(check=check, call=comm.fly_ar)
+
+
+def _in_scope(
+    call: Callable[[torch.Tensor], _Answer],
+    enable: Callable[[], ContextManager[None]],
+) -> Callable[[torch.Tensor], _Answer]:
+    """``call`` made inside the scope that turns the collective on.
+
+    Both the check and the call need it: while the state is off, ``PyMscclppCommunicator`` declines every tensor and
+    its ``all_reduce`` returns None, the way ``GroupCoordinator`` only reaches it inside ``graph_capture``.
+    """
+
+    def inside(tensor: torch.Tensor) -> _Answer:
+        with enable():
+            return call(tensor)
+
+    return inside
 
 
 def _plain_backend(comm: _PlainComm, facts: CommFacts) -> Backend:
-    """A communicator with a plain ``all_reduce``, and perhaps a check of its own."""
+    """A communicator with a plain ``all_reduce``, and perhaps a check of its own.
+
+    The checks are the ones ``GroupCoordinator._resolve_outplace_all_reduce_method`` puts in front of the same call.
+    """
 
     def check(tensor: torch.Tensor) -> Optional[str]:
         if facts.has_symm_mem_check:
             if comm.should_torch_symm_mem_allreduce(tensor):
                 return None
-            return _shape_reason(tensor, (comm.dtype,)) or "tensor was declined"
+            return _declined(tensor, "should_torch_symm_mem_allreduce")
+        if facts.has_mscclpp_check:
+            if comm.should_mscclpp_allreduce(tensor):
+                return None
+            return _declined(tensor, "should_mscclpp_allreduce")
         if facts.has_custom_ar_check and not comm.should_custom_ar(tensor):
-            nbytes = tensor.numel() * tensor.element_size()
-            return f"{nbytes}B was declined by should_custom_ar"
+            return _declined(tensor, "should_custom_ar")
         return None
 
     return Backend(check=check, call=comm.all_reduce)
@@ -491,12 +509,20 @@ def _pick_collective(
         backend = _custom_backend(cast(_CustomComm, comm), facts, params["lift_cap"])
     elif "pcie_ipc_all_reduce" in methods:
         backend = _pcie_backend(cast(_PcieComm, comm))
+    elif "fly_ar" in methods:
+        backend = _fly_backend(cast(_FlyComm, comm))
     elif "outplace_all_reduce" in methods:
-        backend = _outplace_backend(cast(_OutplaceComm, comm))
+        backend = Backend(
+            check=lambda tensor: None,
+            call=cast(_OutplaceComm, comm).outplace_all_reduce,
+        )
     elif "all_reduce" in methods:
         backend = _plain_backend(cast(_PlainComm, comm), facts)
     else:
         return None
+    if facts.enable is not None:
+        backend.check = _in_scope(backend.check, facts.enable)
+        backend.call = _in_scope(backend.call, facts.enable)
     backend.name = params["qualname"]
     backend.capture = facts.capture
     backend.close = facts.close
@@ -511,33 +537,43 @@ def open_backend(
 ) -> Tuple[Optional[Backend], str]:
     """Build the class the scan named. (backend, "") or (None, why it cannot run here).
 
-    Collective: every rank takes the same branch, so a class one rank cannot open is closed on all of them. A
-    QuickReduce class takes its regime from environment variables its module reads when it is first imported, so they
-    are set before the import and put back after the class is built: opening one backend does not decide how the next
-    one runs. The collective to call on what was built is ``_pick_collective``.
+    Collective: every rank takes the same branch, so a class one rank cannot open is closed on all of them. A class
+    the environment configures is built with its variables set and they are put back afterwards, so opening one
+    backend does not decide how the next one runs. A QuickReduce class reads its regime and its bf16 cast when its
+    module is first imported, so they are set before the import, and a FlyDSL class reads its opt-in while it is
+    constructed. The collective to call on what was built is ``_pick_collective``.
     """
     qualname = params["qualname"]
     methods = set(params["methods"])
-    quant_suffix = params["quant_suffix"]
-    env_names = (
-        "ROCM_QUICK_REDUCE_QUANTIZATION",
-        "AITER_QUICK_REDUCE_QUANTIZATION",
-        "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16",
-    )
+    # The QuickReduce names come from the scan, which read them out of the class's own module: AITER and SGLang
+    # spell them differently and each ignores the other's spelling.
+    settings: Dict[str, str] = {}
+    if "quick_all_reduce" in methods and not params["quant_suffix"]:
+        settings = {
+            params["quant_env"]: params["quant"],
+            params["cast_env"]: "1" if params["cast_bf16_to_fp16"] else "0",
+        }
+    elif "fly_ar" in methods:
+        # ``aiter.ops.flydsl.allreduce_policy.enabled()`` reads AITER_FLY_AR and only "1" opts in, so a FlyDSL class
+        # built without it disables itself and is never timed.
+        settings = {"AITER_FLY_AR": "1"}
+    settings.pop("", None)
     previous: Optional[Dict[str, Optional[str]]] = None
     comm: Optional[Any] = None
     facts: Optional[CommFacts] = None
     why = ""
     try:
-        if "quick_all_reduce" in methods and not quant_suffix:
-            previous = {name: os.environ.get(name) for name in env_names}
-            os.environ[env_names[2]] = "1" if params["cast_bf16_to_fp16"] else "0"
-            os.environ[env_names[0]] = os.environ[env_names[1]] = params["quant"]
+        if settings:
+            previous = {name: os.environ.get(name) for name in settings}
+            os.environ.update(settings)
         module_name, _, class_name = qualname.rpartition(".")
         cls = getattr(importlib.import_module(module_name), class_name)
         comm = _construct(cls, group, device, algorithm)
         facts = read_facts(comm)
-        if "outplace_all_reduce" in methods and "custom_all_reduce" not in methods:
+        # ``available`` is what a class that has one says about itself, and it is the flag to read: a class that
+        # keeps both leaves ``disabled`` True after a successful build, because the server turns the collective on
+        # per call (``change_state``) rather than for good.
+        if facts.available is not None:
             if not facts.available:
                 why = "it reports available=False here"
         elif facts.disabled:
@@ -779,15 +815,19 @@ def _call_checked(backend: Backend, tensor: torch.Tensor) -> torch.Tensor:
 
 def eager_error(
     backend: Backend, inp: torch.Tensor, group: ProcessGroup
-) -> Tuple[float, str]:
-    """(relative error, where it is not finite) of one call of ``backend`` against a float32 ``dist.all_reduce``.
+) -> Tuple[float, str, bool]:
+    """(relative error, where it is not finite, whether it reduced into its input) of one call of ``backend``,
+    against a float32 ``dist.all_reduce``.
 
     A collective: every rank calls it for the same sizes. The call gets a copy, because some backends reduce in place,
-    so ``inp`` is as it was.
+    so ``inp`` is as it was, and whether it did is what the copy also answers.
     """
     reference = inp.float()
     dist.all_reduce(reference)
-    return _relative_error(_call_checked(backend, inp.clone()), reference)
+    given = inp.clone()
+    out = _call_checked(backend, given)
+    error, bad = _relative_error(out, reference)
+    return error, bad, out.data_ptr() == given.data_ptr()
 
 
 def graph_error(
@@ -805,13 +845,12 @@ def graph_error(
     address that was not published yet reads stale memory and still returns finite numbers. Both sides here run the
     same ``ingraph_calls`` calls on the same input ``source``, so the loss of the codec itself cancels out and what is
     left is the registration. It is a collective: every rank runs it. The last thing it does is refill ``inp`` with
-    ``source``, so the timed calls that follow never read what the check left there: the output of an in-place backend,
-    which is not finite when the backend failed.
+    ``source``, so the timed calls that follow read the input both sides were checked on.
     """
     inp.copy_(source)
     for _ in range(ingraph_calls):
         out = step()
-    # A copy, because an in-place backend's output is ``inp`` itself.
+    # A copy, because the next call may write the buffer this output lives in again.
     expected = out.float().clone()
     barrier()
     inp.copy_(source)
@@ -832,7 +871,6 @@ def _visible_device(local_rank: int) -> str:
     return devices[local_rank] if local_rank < len(devices) else str(local_rank)
 
 
-@torch.inference_mode()
 class TimingPlan(msgspec.Struct, frozen=True):
     """What every size is timed under, fixed before the first one is.
 
@@ -852,6 +890,7 @@ class TimingPlan(msgspec.Struct, frozen=True):
     raw_dir: str
 
 
+@torch.inference_mode()
 def run_backend(
     timing: TimingPlan,
     backend: Backend,
@@ -871,11 +910,14 @@ def run_backend(
     rank = dist.get_rank()
     seed = _input_seed(rank, size, "timed")
     inp = _random_input(size // 2, device, seed)
+    error, bad, in_place = eager_error(backend, inp, group)
 
     def step() -> torch.Tensor:
-        return _call_checked(backend, inp)
+        # What is timed is one out-of-place all-reduce, the call a server makes. A backend that reduces into its
+        # input is given a copy, the way ``GroupCoordinator._all_reduce_out_place`` clones for PyMscclpp and for its
+        # own in-place fallback, so that copy is counted where the server pays it.
+        return _call_checked(backend, inp.clone() if in_place else inp)
 
-    error, bad = eager_error(backend, inp, group)
     if bad:
         report_nonfinite(
             timing.raw_dir, backend.name, timing.mode, "eager", inp, seed, bad

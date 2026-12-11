@@ -122,6 +122,87 @@ class ForwardingClassTest(CustomTestCase):
         self.assertEqual(row["status"], "planned")
 
 
+class QuickReduceEnvironmentTest(CustomTestCase):
+    """A QuickReduce module is built under the variables it reads itself, which the scan takes from its source."""
+
+    SOURCE = (
+        "import os\n"
+        "class QuickAllReduce:\n"
+        "    def __init__(self, group, device):\n"
+        "        self.level = os.environ.get('AITER_QUICK_REDUCE_QUANTIZATION', 'NONE')\n"
+        "        self.cast = os.environ.get('AITER_QUICK_REDUCE_CAST_BF16_TO_FP16', '1')\n"
+        "    def quick_all_reduce(self, inp):\n"
+        "        return inp\n"
+    )
+
+    def params(self, source):
+        with tempfile.TemporaryDirectory() as tmp:
+            comms = Path(tmp) / "sglang" / "comms"
+            comms.mkdir(parents=True)
+            (comms / "qr.py").write_text(source)
+            sglang = scan_sglang(tmp, ["sglang/comms"])
+        plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
+        (spec,) = plan.values()
+        return spec["params"]
+
+    def test_both_variable_names_come_from_the_module_that_reads_them(self):
+        params = self.params(self.SOURCE)
+        self.assertEqual(params["quant_env"], "AITER_QUICK_REDUCE_QUANTIZATION")
+        self.assertEqual(params["cast_env"], "AITER_QUICK_REDUCE_CAST_BF16_TO_FP16")
+
+    def test_a_module_that_names_neither_variable_leaves_both_empty(self):
+        params = self.params(self.SOURCE.replace("AITER_QUICK_REDUCE", "SOMETHING"))
+        self.assertEqual((params["quant_env"], params["cast_env"]), ("", ""))
+
+
+class ConstructorRegimeTest(CustomTestCase):
+    """A FlyDSL class names no regime and carries no quant suffix: it is built at the one its constructor defaults
+    to, so that is the regime it competes at, and it is lossy."""
+
+    SOURCE = (
+        "class FlyDSLQuickAllReduce:\n"
+        "    def __init__(self, group, device, *, quantization: str | None = 'INT4'):\n"
+        "        self.disabled = True\n"
+        "    def should_fly_ar(self, inp) -> bool:\n"
+        "        return True\n"
+        "    def fly_ar(self, inp, *, out=None):\n"
+        "        return out\n"
+        "class PlainCommunicator:\n"
+        "    def __init__(self, group, device, *, quantization=None):\n"
+        "        pass\n"
+        "    def all_reduce(self, inp):\n"
+        "        return inp\n"
+    )
+
+    def scan(self, tmp):
+        comms = Path(tmp) / "sglang" / "comms"
+        comms.mkdir(parents=True)
+        (comms / "flydsl.py").write_text(self.SOURCE)
+        return scan_sglang(tmp, ["sglang/comms"])
+
+    def plan_at(self, quant):
+        with tempfile.TemporaryDirectory() as tmp:
+            sglang = self.scan(tmp)
+        return backend_plan(AiterScan(None, (), (), (), ()), sglang, quant)
+
+    def test_the_constructor_default_is_the_regime_it_runs(self):
+        plan, _, _, left_out = self.plan_at("INT4")
+        (name,) = [key for key in plan if key.endswith("FlyDSLQuickAllReduce")]
+        self.assertEqual(plan[name]["params"]["quant"], "INT4")
+        self.assertEqual(plan[name]["params"]["methods"], ("fly_ar",))
+        self.assertEqual(left_out, ())
+
+    def test_a_lossless_sweep_leaves_it_out_and_keeps_the_plain_class(self):
+        plan, _, _, left_out = self.plan_at("FP")
+        self.assertEqual([key.split(".")[-1] for key in plan], ["PlainCommunicator"])
+        self.assertIn("FlyDSLQuickAllReduce", left_out[0])
+
+    def test_a_quantization_that_defaults_to_none_declares_no_regime(self):
+        plan, _, _, _ = self.plan_at("FP")
+        (name,) = [key for key in plan if key.endswith("PlainCommunicator")]
+        self.assertEqual(plan[name]["params"]["quant"], "FP")
+
+
 class ImportedSourceTest(CustomTestCase):
     """The worker reads a class's attributes as the scanned source declares them, so the import must be that source."""
 

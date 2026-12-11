@@ -70,6 +70,25 @@ class CommandTest(CustomTestCase):
              "--n-iter": "6", "--burst": "3", "--spin-time": "750", "--qr-quant": "INT4"},
         )  # fmt: skip
 
+    def test_both_caps_are_lifted_by_default_so_the_two_classes_meet_at_every_size(
+        self,
+    ):
+        args = self.parse()
+        self.assertEqual(
+            (args.ignore_acr_max_size, args.ignore_scr_max_size), (True, True)
+        )
+        command = round_._benchmark_command(args, 0, "eager", "pkg.Comm", 4)
+        self.assertEqual(self.value(command, "--ignore-acr-max-size"), "1")
+        self.assertEqual(self.value(command, "--ignore-scr-max-size"), "1")
+        off = self.parse("--ignore-scr-max-size", "0")
+        self.assertEqual(
+            self.value(
+                round_._benchmark_command(off, 0, "eager", "pkg.Comm", 4),
+                "--ignore-scr-max-size",
+            ),
+            "0",
+        )
+
     def test_the_defaults_the_sweep_turns_off_are_passed_on_and_nothing_is_passed_otherwise(
         self,
     ):
