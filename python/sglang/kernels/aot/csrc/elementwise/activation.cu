@@ -83,6 +83,8 @@ __device__ __forceinline__ T gelu_tanh(const T& x) {
 }
 
 void silu_and_mul(at::Tensor& out, at::Tensor& input) {
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return;
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
@@ -105,6 +107,8 @@ void silu_and_mul(at::Tensor& out, at::Tensor& input) {
 }
 
 void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return;
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
@@ -127,6 +131,8 @@ void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
 }
 
 void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return;
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
@@ -151,6 +157,8 @@ void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
 
 #if USE_ROCM
 void gelu_quick(at::Tensor& out, const at::Tensor& input) {
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return;
   int d = input.size(-1);
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
