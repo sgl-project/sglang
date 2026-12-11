@@ -321,6 +321,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -344,7 +345,7 @@ class ExecKernel(msgspec.Struct):
     bf16_gemm_backend: A[
         str,
         Arg(
-            help="Choose the backend for unquantized BF16 GEMM operations. Options: 'auto' (default; selects 'cutedsl' on SM10x GPUs, except deterministic inference selects 'torch'; otherwise uses cuBLAS via torch.nn.functional.linear), 'cutedsl' (SGLang JIT CuTe DSL TGV BF16 GEMM on SM10x; bias-free M <= 16 uses FlashInfer's autotuned CuTe DSL mm_bf16 except on SM107 or with --disable-flashinfer-autotune, other shapes dispatch between the allowlisted low-M Split-K kernel, the CuTe DSL kernel, and cuBLAS), 'gemv', 'torch' (always uses cuBLAS via torch.nn.functional.linear).",
+            help="Choose the backend for unquantized BF16 GEMM operations. Options: 'auto' (default; selects 'cutedsl' on SM10x GPUs, except deterministic inference selects 'torch'; on SM12x without deterministic inference, BF16 projections of at most 32 rows with at least 2048 output columns, the FP32-output LM head and the DSpark draft vocab projection at up to 32 rows use the SM12x GEMVs; otherwise uses cuBLAS via torch.nn.functional.linear), 'cutedsl' (SGLang JIT CuTe DSL TGV BF16 GEMM on SM10x; bias-free M <= 16 uses FlashInfer's autotuned CuTe DSL mm_bf16 except on SM107 or with --disable-flashinfer-autotune, other shapes dispatch between the allowlisted low-M Split-K kernel, the CuTe DSL kernel, and cuBLAS), 'gemv', 'torch' (always uses cuBLAS via torch.nn.functional.linear).",
             cli_name="--bf16-gemm-backend",
             choices=["auto", "cutedsl", "gemv", "torch"],
         ),
@@ -521,8 +522,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fp4_indexer: A[
         bool,
         "Store the DSA indexer keys in MXFP4 and score them with AITER's FP4 MQA-logits kernels "
-        "(Kimi-K3.1 on gfx950 with DCP): the row-group kernel in decode and target verify, the "
-        "prefill kernel over the DCP-gathered keys in prefill.",
+        "(Kimi-K3.1 on gfx950 at DCP1 or with DCP-sharded keys): the row-group kernel in "
+        "decode, target verify and (at DCP1) draft extend v2, the prefill kernel over "
+        "gathered keys in prefill.",
+    ] = False
+    enable_flashindexer: A[
+        bool,
+        "Use FlashIndexer head selection in the DSA indexer: a learned gate keeps the top-8 heads per token on prefill. Needs a checkpoint with the FlashIndexer gate weights (ERNIE 5.5). Default keeps all heads.",
     ] = False
     enable_dsa_fused_indexer: A[
         Optional[bool],
@@ -560,6 +566,17 @@ class ExecMamba(msgspec.Struct):
         doc="Whether the hybrid-mamba radix cache keeps its extra state "
         "buffer: the radix cache is on and the strategy asks for one.",
     )
+    enable_mamba_decode_tracking = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.mamba_decode_tracking_of",
+        doc="Whether decode records reusable Mamba checkpoints.",
+    )
+    disable_mamba_decode_tracking: A[
+        bool,
+        Arg(
+            help="Skip decode checkpoint tracking. The caller owns prompt checkpoint publication.",
+            no_cli=True,
+        ),
+    ] = False
     decode_state_free_radix = Derived(
         fn="sglang.srt.arg_groups.model_override_base.decode_state_free_radix_of",
         doc="Whether a PD decode server's radix cache holds FULL KV only and "
@@ -713,7 +730,7 @@ class ExecMamba(msgspec.Struct):
     # of the same length. Linear-chain (topk <= 1) only.
     enable_linear_replayssm_spec: A[
         bool,
-        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models, linear-chain (--speculative-eagle-topk in {None, 1}) only.",
+        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models and Nemotron-H Mamba2 layers (with --mamba-backend flashinfer), linear-chain (--speculative-eagle-topk in {None, 1}) only.",
     ] = False
 
 
@@ -885,9 +902,11 @@ class ExecComm(msgspec.Struct):
             "redistribution; rs and rsv permit fixed-size and variable-size "
             "reduce-scatter respectively; rs+rsv permits both (RSv first). "
             "Unsupported paths fall back to ar. The option applies to the FFN "
-            "stages of decoders built with stage boundaries, where auto resolves "
-            "the model default; other models ignore it. Required attention and "
-            "MoE collectives and all-reduce fusion are unaffected.",
+            "stages of decoders built with stage boundaries and DeepSeek-V4 "
+            "synchronous MoE DP returns. Auto resolves the model default; V4 "
+            "preserves SGLANG_DP_USE_REDUCE_SCATTER defaults. Other models ignore "
+            "it. Required attention, MoE and TBO collectives and all-reduce "
+            "fusion are unaffected.",
             resolvable=True,
         ),
     ] = "auto"
@@ -905,8 +924,8 @@ class ExecComm(msgspec.Struct):
             help=(
                 "Enable FlashInfer allreduce fusion and choose backend. "
                 "Requires SM90 or SM10X NVIDIA GPUs. "
-                "When unspecified, supported MiMo configurations use cutedsl; "
-                "other supported models use auto. "
+                "When unspecified, it can be enabled automatically only on "
+                "SM10X for supported models; on SM90, fusion is opt-in. "
                 "'auto': choose mnnvl on Blackwell (SM100/SM103) systems "
                 "(single- and multi-node) and trtllm on SM90 single-node systems. "
                 "'trtllm': available on single-node systems only. "
@@ -960,6 +979,10 @@ class ExecMoe(msgspec.Struct):
     is_ep_scale_joiner = Derived(
         fn="sglang.srt.arg_groups.model_override_base.ep_scale_joiner_of",
         doc="Whether it is a scale-up joiner specifically.",
+    )
+    is_ep_offset_joiner = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.ep_offset_joiner_of",
+        doc="Whether it takes a specific global rank (scale, or recover at offset > 0).",
     )
     enable_fused_moe_sum_all_reduce: A[
         bool,
@@ -1023,6 +1046,12 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    # Recorded from the raw input: a backend resolved from auto, the
+    # quantization or a model default leaves it False.
+    _moe_runner_backend_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
+    ] = None
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "
@@ -1087,7 +1116,8 @@ class ExecMoe(msgspec.Struct):
         (
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
-            'for example {"prefill":"alltoallv","decode":"low_latency"}.'
+            'for example {"prefill":"alltoallv","decode":"fused_op"}. '
+            "Either phase can select fused_op to use MegaMoE."
         ),
     ] = None
     elastic_ep_backend: A[
@@ -1121,6 +1151,19 @@ class ExecMoe(msgspec.Struct):
     elastic_ep_scale_timeout: A[
         float, "Timeout in seconds for a pending elastic EP scale operation."
     ] = 600
+    elastic_ep_retiree_lifecycle: A[
+        Literal["self_exit", "external"],
+        "Who ends a retired rank's process. 'self_exit' exits it once local cleanup "
+        "finishes. 'external' parks it instead, so an orchestrator can terminate it "
+        "after /is_scaling_elastic_ep reports the survivors committed.",
+    ] = "self_exit"
+    elastic_ep_reuse_cuda_graph: A[
+        bool,
+        "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
+        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
+        "captured at, and the transport masks the retired ranks. A scale-up "
+        "still recaptures.",
+    ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
     ] = False
@@ -1286,10 +1329,18 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu, 'replication' none|per_node|group_shards, 'lookup' "
+            "'placement' gpu|cpu (device memory or host memory; on NPU, "
+            "cpu uses the MemFabric host pool by default), 'replication' "
+            "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
-            "'group_store'. "
+            "'group_store'. NPU host offload also accepts 'pool' with "
+            "'store_url', 'world_size', 'contribute' (boolean), and optional "
+            "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
+            "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
+            "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
+            "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

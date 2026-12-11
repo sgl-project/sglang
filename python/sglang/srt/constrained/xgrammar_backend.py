@@ -61,6 +61,8 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 
 logger = logging.getLogger(__name__)
 MAX_ROLLBACK_TOKENS = 200
+# Older xgrammar releases (e.g. the 0.1.33 pinned for Intel XPU) cannot compile Lark.
+_XGRAMMAR_SUPPORTS_LARK = hasattr(GrammarCompiler, "compile_lark")
 
 
 def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
@@ -129,8 +131,12 @@ class XGrammarGrammar(BaseGrammarObject):
                 self.accepted_tokens.append(token)
 
     def rollback(self, k: int):
+        if k < 0:
+            raise ValueError(f"rollback count must be non-negative, got {k}")
+        if k == 0:
+            return
         self.matcher.rollback(k)
-        self.accepted_tokens = self.accepted_tokens[:-k]
+        del self.accepted_tokens[-k:]
 
     def try_accept_tokens(self, tokens: List[int]) -> bool:
         if self.is_terminated():
@@ -222,6 +228,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 # Not supported tokenizer
                 raise TokenizerNotSupportedError(
                     f"Tokenizer type {type(tokenizer).__name__} is not supported by XGrammar"
+                )
+            if get_bitmask_shape(1, tokenizer_info.vocab_size) != get_bitmask_shape(
+                1, vocab_size
+            ):
+                raise TokenizerNotSupportedError(
+                    f"Tokenizer type {type(tokenizer).__name__} registers "
+                    f"{tokenizer_info.vocab_size} tokens with XGrammar but the model "
+                    f"has {vocab_size}; grammar bitmasks would not match"
                 )
         else:
             # Create TokenizerInfo with model's EOS tokens as the authoritative stop tokens
@@ -401,10 +415,24 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
         try:
             ctx = self.grammar_compiler.compile_grammar(key_string)
-        except RuntimeError as e:
-            logger.error(f"Hit invalid ebnf: {key_string=}, {e=}")
-            return InvalidGrammarObject(str(e))
-        return self._from_context(ctx, key_string, GrammarStats(dispatch_type="ebnf"))
+            dispatch_type = "ebnf"
+        except RuntimeError as ebnf_error:
+            if not _XGRAMMAR_SUPPORTS_LARK:
+                logger.error(f"Hit invalid ebnf: {key_string=}, {ebnf_error=}")
+                return InvalidGrammarObject(str(ebnf_error))
+            try:
+                ctx = self.grammar_compiler.compile_lark(key_string)
+                dispatch_type = "lark"
+            except RuntimeError as lark_error:
+                error_message = (
+                    f"Failed to compile grammar as EBNF ({ebnf_error}) "
+                    f"or Lark ({lark_error})"
+                )
+                logger.error(f"Hit invalid grammar: {key_string=}, {error_message}")
+                return InvalidGrammarObject(error_message)
+        return self._from_context(
+            ctx, key_string, GrammarStats(dispatch_type=dispatch_type)
+        )
 
     def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
         try:
