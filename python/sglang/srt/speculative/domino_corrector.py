@@ -222,7 +222,8 @@ class TransformerCorrector(nn.Module):
         # corrector_rollout's stacked weights, and whether it serves a rollout shape
         self._kernel_weight_cache: dict = {}
         self._kernel_serves_cache: dict = {}
-        self._wide_head_cache: Optional[tuple] = None
+        self._wide_head_cache: Optional[_WideHead] = None
+        self._direct_weight_update_error: Optional[str] = None
 
     def project_context(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project committed target context to [..., layers, 2 * d_model]."""
@@ -476,20 +477,45 @@ class TransformerCorrector(nn.Module):
         )
 
     def _wide_head(self, weight: torch.Tensor, hidden_size: int, dtype: torch.dtype):
-        """``weight[:, :hidden_size]`` in ``dtype``, cached per weight version."""
-        try:
-            version = weight._version
-        except RuntimeError:  # an inference tensor has no version counter
-            version = None
-        key = (weight.data_ptr(), version, hidden_size, dtype)
+        """``weight[:, :hidden_size]`` in ``dtype``. Captured graphs read the cached copy,
+        so a weight update rewrites it in place (``refresh_derived_weights``)."""
+        capturing = weight.is_cuda and torch.cuda.is_current_stream_capturing()
         cached = self._wide_head_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        if (
+            cached is not None
+            and cached.weight is weight
+            and cached.hidden_size == hidden_size
+            and cached.wide.dtype == dtype
+        ):
+            if not capturing:
+                self.refresh_derived_weights()
+            return cached.wide
         wide = weight[:, :hidden_size].to(dtype)
         # A copy made during capture holds data only after replay: cache eager copies only.
-        if not (wide.is_cuda and torch.cuda.is_current_stream_capturing()):
-            self._wide_head_cache = (key, wide)
+        if not capturing:
+            self._wide_head_cache = _WideHead(
+                weight=weight,
+                hidden_size=hidden_size,
+                wide=wide,
+                version=_tensor_version(weight),
+            )
+            self._direct_weight_update_error = (
+                "Direct weight updates skip post_load_weights, which refreshes the "
+                "Domino corrector's wide head copy that captured draft graphs read."
+            )
         return wide
+
+    def refresh_derived_weights(self) -> None:
+        """Rewrite the cached wide head in place after its weight changed (the draft's
+        ``post_load_weights``); a weight without a version counter is always copied."""
+        cached = self._wide_head_cache
+        if cached is None:
+            return
+        version = _tensor_version(cached.weight)
+        if version is not None and version == cached.version:
+            return
+        cached.wide.copy_(cached.weight[:, : cached.hidden_size])
+        cached.version = version
 
     def _propose_in_one_launch(
         self,
@@ -676,6 +702,23 @@ def _rollout_kernel_decides(
         else:
             logger.warning("DFLASH corrector rollout: per-op reference, %s", reason)
     return reason is None
+
+
+def _tensor_version(tensor: torch.Tensor) -> Optional[int]:
+    """The in-place version counter; None for an inference tensor, which has none."""
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
+
+
+class _WideHead(msgspec.Struct, kw_only=True):
+    """``TransformerCorrector._wide_head``'s cached copy and the weight it mirrors."""
+
+    weight: torch.Tensor
+    hidden_size: int
+    wide: torch.Tensor
+    version: Optional[int]
 
 
 class _OneLaunchInputs(msgspec.Struct, frozen=True, kw_only=True):
@@ -966,7 +1009,7 @@ class CorrectorDraftSampler:
         # capture_head_hook's stream and outputs; kept alive because captured graphs read them.
         self._side: Optional[torch.cuda.Stream] = None
         self._early: Optional[tuple] = None
-        self._early_kept: list = []
+        self._early_kept: dict = {}  # per captured batch size; a recapture replaces it
         device, slots = lm_head.weight.device, block_size - 1
         self._force_greedy = ForceGreedy(device)
         # Read by the worker after a replay; the address is baked into the graph.
@@ -1145,7 +1188,7 @@ class CorrectorDraftSampler:
                 forward_batch.req_pool_indices, anchor_positions
             )
             self._early = (context_kv, valid, valid.to(torch.uint8))
-        self._early_kept.append(self._early)
+        self._early_kept[bs] = self._early
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         """Draft graph tail hook. The request slots and positions it reads are the
