@@ -729,6 +729,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             seq_lens_sum = seq_lens_sum + (bs - raw_bs) * self.seq_len_fill_value
         fb_view = SimpleNamespace(
             batch_size=bs,
+            num_padding=bs - raw_bs,
             forward_mode=self.forward_mode,
             ragged_verify_layout=None,
             input_ids=getattr(forward_batch, "input_ids", None),
