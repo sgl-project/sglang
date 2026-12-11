@@ -2812,10 +2812,9 @@ class UnifiedRadixCache(BasePrefixCache):
         start_owner=None,
     ):
         """Allocate host slots and queue a single-node or batched D->H backup."""
-        allow_reclaim = node_ids is None or len(node_ids) == 1
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
-        if allow_reclaim and (
+        if (
             anchor_entry.host_pool.shared_allocation_domain is None
             or anchor_entry.host_evict_fn is None
         ):
@@ -2832,8 +2831,6 @@ class UnifiedRadixCache(BasePrefixCache):
         optional_kwargs = {}
         if node_ids is not None:
             optional_kwargs["node_ids"] = node_ids
-        if not allow_reclaim:
-            optional_kwargs["allow_reclaim"] = False
         if start_owner is not None:
             optional_kwargs["start_owner"] = start_owner
         # Defer submission so the next flush can merge pending node backups.
