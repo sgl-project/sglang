@@ -213,8 +213,11 @@ def get_default_hidden_dim(
         config, "head_dim", config.hidden_size // config.num_attention_heads
     )
     if module_name == "qkv_proj":
+        num_kv_heads = getattr(config, "num_key_value_heads", None)
+        if num_kv_heads is None:
+            num_kv_heads = config.num_attention_heads
         return config.hidden_size, head_dim * (
-            config.num_attention_heads + config.num_key_value_heads * 2
+            config.num_attention_heads + 2 * num_kv_heads
         )
     elif module_name == "o_proj":
         o_head_dim = getattr(config, "v_head_dim", None) or head_dim
