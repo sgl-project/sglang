@@ -557,7 +557,7 @@ def compute_dflash_correct_drafts_and_bonus(
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}.")
 
-    if candidates.is_cuda:
+    if candidates.is_cuda or candidates.device.type == "npu":
         num_correct_drafts = torch.empty(
             bs, dtype=torch.int32, device=candidates.device
         )
@@ -621,6 +621,72 @@ def _dflash_grouped_conv_kernel(
     tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
 
 
+@triton.jit
+def _dflash_grouped_conv_npu_kernel(
+    hidden_ptr,
+    delta_ptr,
+    base_ptr,
+    out_ptr,
+    num_rows,
+    num_programs,
+    hidden_row_stride,
+    delta_row_stride,
+    delta_tap_stride,
+    base_tap_stride,
+    out_row_stride,
+    block_size,
+    TAPS: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    """Persistent 2D-group kernel tailored for Ascend AIV cores.
+
+    Avoids per-element integer division (``cols // GROUP_SIZE``) and bounds the
+    grid to the available AIV cores so small/medium draft batches do not incur
+    heavy grid-launch overhead.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    g_tiles = tl.cdiv(NUM_GROUPS, BLOCK_G)
+    total_tiles = num_rows * g_tiles
+    g_offs = tl.arange(0, BLOCK_G)
+    c_offs = tl.arange(0, GROUP_SIZE)
+    for tile_id in range(pid, total_tiles, num_programs):
+        row = tile_id // g_tiles
+        g_tile = tile_id % g_tiles
+        g_idx = g_tile * BLOCK_G + g_offs
+        g_mask = g_idx < NUM_GROUPS
+        cols = g_idx[:, None] * GROUP_SIZE + c_offs[None, :]
+        mask_2d = g_mask[:, None]
+        position = row % block_size
+        delta_row = delta_ptr + row * delta_row_stride + g_idx
+
+        x = tl.load(hidden_ptr + row * hidden_row_stride + cols, mask=mask_2d).to(
+            tl.float32
+        )
+        b0 = tl.load(base_ptr + cols, mask=mask_2d).to(tl.float32)
+        d0 = tl.load(delta_row, mask=g_mask, other=0.0).to(tl.float32)
+        out = (b0 + d0[:, None]) * x
+        for tap in tl.static_range(1, TAPS):
+            bt = tl.load(base_ptr + tap * base_tap_stride + cols, mask=mask_2d).to(
+                tl.float32
+            )
+            dt = tl.load(
+                delta_row + tap * delta_tap_stride, mask=g_mask, other=0.0
+            ).to(tl.float32)
+            shifted = tl.load(
+                hidden_ptr + (row - tap) * hidden_row_stride + cols,
+                mask=mask_2d & (position >= tap),
+                other=0.0,
+            ).to(tl.float32)
+            out = out + (bt + dt[:, None]) * shifted
+        tl.store(
+            out_ptr + row * out_row_stride + cols,
+            out.to(out_ptr.dtype.element_ty),
+            mask=mask_2d,
+        )
+
+
 def dflash_grouped_conv(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
@@ -637,6 +703,36 @@ def dflash_grouped_conv(
     assert base.stride(1) == 1 and delta.shape[1] == taps
     out = torch.empty_like(hidden_states)
     if num_tokens == 0:
+        return out
+    if (
+        hidden_states.device.type == "npu"
+        and group_size > 0
+        and (group_size & (group_size - 1)) == 0
+        and group_size <= 64
+        and hidden_size % group_size == 0
+    ):
+        num_groups = hidden_size // group_size
+        block_g = min(128, triton.next_power_of_2(num_groups))
+        g_tiles = triton.cdiv(num_groups, block_g)
+        num_programs = min(48, num_tokens * g_tiles)
+        _dflash_grouped_conv_npu_kernel[(num_programs,)](
+            hidden_states,
+            delta,
+            base,
+            out,
+            num_tokens,
+            num_programs,
+            hidden_states.stride(0),
+            delta.stride(0),
+            delta.stride(1),
+            base.stride(0),
+            out.stride(0),
+            block_size,
+            TAPS=taps,
+            NUM_GROUPS=num_groups,
+            GROUP_SIZE=group_size,
+            BLOCK_G=block_g,
+        )
         return out
     BLOCK = 1024
     grid = (num_tokens, triton.cdiv(hidden_size, BLOCK))

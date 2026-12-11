@@ -1408,6 +1408,10 @@ class Envs:
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
+    # Control ModelSlim QuaRot coordinate adaptation for unrotated DFlash/DFlash2
+    # drafts on Ascend NPU: "auto" enables it when the target is ModelSlim QuaRot
+    # (is_rot_used=True) and the draft is unrotated; "1"/"true" forces it; "0"/"false" disables it.
+    SGLANG_NPU_DFLASH_QUAROT = EnvStr("auto")
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps
