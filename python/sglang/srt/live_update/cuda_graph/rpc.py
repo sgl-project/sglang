@@ -41,6 +41,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     LaunchOverride,
     TopologyEdit,
+    is_collective,
 )
 from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
 from sglang.srt.live_update.recorder import Stage
@@ -151,24 +152,33 @@ def _commit(
 
 def _swap(step: GraphStep, p: dict) -> dict:
     """Swap ``old`` for ``new``. Unless ``canary`` is false, the launchers are also compared at ``canary_rows``
-    and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE."""
+    and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE. A
+    collective kernel is probed only at ``shapes`` and never canaried: the planner recaptures it."""
     launch = LaunchOverride(block=tuple(p["block"])) if p.get("block") else None
 
     def inputs() -> dict:
         if _rank() == p.get("fail_decide_on_rank", -1):
             raise RuntimeError("forced probe failure (fail_decide_on_rank)")
-        cols = p.get("shapes", [[8, 6144]])[0][1]
-        extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
-        if not p.get("canary", True):
-            extra = []
-        q = dict(p, shapes=p.get("shapes", [[8, 6144]]) + extra)
+        shapes = p.get("shapes", [[8, 6144]])
         swap = swap_from_probes(
-            _calls(p["old"], q),
-            _calls(p["new"], q),
+            _calls(p["old"], p),
+            _calls(p["new"], p),
             launch=launch,
             pdl_safe=p.get("pdl_safe", False),
         )
-        if extra:
+        if is_collective(swap.old.name) or is_collective(swap.new.name):
+            # The planner recaptures; never launch one rank's copy of a collective alone.
+            return dict(swaps=[swap], compact=p.get("compact", False))
+        if p.get("canary", True):
+            cols = shapes[0][1]
+            extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
+            q = dict(p, shapes=shapes + extra)
+            swap = swap_from_probes(
+                _calls(p["old"], q),
+                _calls(p["new"], q),
+                launch=launch,
+                pdl_safe=p.get("pdl_safe", False),
+            )
             olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
             labels = [f"{r}x{c}" for r, c in q["shapes"]]
             mismatches = canary(olds, news, launch=launch, labels=labels)

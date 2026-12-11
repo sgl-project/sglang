@@ -41,6 +41,11 @@ def main():
     p.add_argument("--model-path", default="Qwen/Qwen3-0.6B")
     p.add_argument("--intermediate-size", type=int, default=3072)
     p.add_argument("--tp-size", type=int, default=1)
+    p.add_argument(
+        "--engine-kwargs",
+        default="{}",
+        help="more sgl.Engine arguments as JSON, e.g. '{\"pp_size\": 2}'",
+    )
     p.add_argument("--cycles", type=int, default=3)
     p.add_argument("--out-dir", default="/tmp/live_update_cuda_graph_newso")
     args = p.parse_args()
@@ -58,14 +63,26 @@ def main():
         model_path=args.model_path,
         tp_size=args.tp_size,
         disable_flashinfer_autotune=True,
+        **json.loads(args.engine_kwargs),
     )
     log, step = {}, [0]
 
     def rpc(name, **kw):
         step[0] += 1
         path = os.path.join(args.out_dir, f"{step[0]:02d}_{name}.json")
+        deadline = time.monotonic() + 5.0
         t = time.perf_counter()
-        llm.collective_rpc("live_update_cuda_graph", out=path, shapes=shapes, **kw)
+        while True:
+            try:
+                llm.collective_rpc(
+                    "live_update_cuda_graph", out=path, shapes=shapes, **kw
+                )
+                break
+            except RuntimeError as exc:
+                if "not idle" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+                t = time.perf_counter()
         with open(path) as f:
             r = json.load(f)
         if isinstance(r, dict):

@@ -26,6 +26,34 @@ class GraphAction(str, enum.Enum):
 
 ORDER = tuple(GraphAction)
 
+# Kernels that talk to other ranks. Changing one on some ranks but not others, or launching one rank's copy alone
+# (the canary), can hang every rank, so a commit that touches one recaptures. Matched in the lowercased name.
+COLLECTIVE_MARKERS = (
+    "nccl",
+    "allreduce",
+    "all_reduce",
+    "allgather",
+    "all_gather",
+    "reducescatter",
+    "reduce_scatter",
+    "alltoall",
+    "all_to_all",
+    "custom_ar",
+    "cross_device",
+    "symm_mem",
+    "lamport",
+    "mnnvl",
+    "deepep",
+    "deep_ep",
+    "nvshmem",
+)
+
+
+def is_collective(name: str) -> bool:
+    """Whether a kernel named ``name`` likely synchronizes with other ranks (conservative: by name)."""
+    lowered = name.lower()
+    return any(marker in lowered for marker in COLLECTIVE_MARKERS)
+
 
 class KernelRef(msgspec.Struct, frozen=True, kw_only=True):
     """One kernel function loaded in this process."""
