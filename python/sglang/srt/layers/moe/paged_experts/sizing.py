@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.runtime_context import (
     get_context,
+    get_disagg,
     get_mm,
     get_model,
     get_schedule,
@@ -75,9 +76,18 @@ def static_budget_bytes(kv_configurator, pre_model_load_memory: float) -> int:
     gc.collect()
     free_gb = get_available_gpu_memory(kv_configurator.device, kv_configurator.gpu_id)
     slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+    disagg = get_disagg()
     mm_gb = mm_runtime_reservation_gb(
         is_multimodal=kv_configurator.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
+        disaggregation_mode=disagg.disaggregation_mode,
+        language_only=disagg.language_only,
+        enable_pd_role_switch=disagg.enable_pd_role_switch,
+        model_architectures=getattr(
+            getattr(kv_configurator.model_config, "hf_config", None),
+            "architectures",
+            None,
+        ),
     )
     return int((free_gb - slack_gb - mm_gb) * _GIB)
 
