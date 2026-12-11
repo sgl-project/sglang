@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
+import torch
+
 from sglang.srt.environ import envs, exportable_env_vars
 from sglang.srt.managers.io_struct import (
     GetInternalStateReq,
@@ -76,9 +78,10 @@ class SchedulerInternalStateController:
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
+        model_runner = scheduler.tp_worker.model_runner
         draft_worker = scheduler.draft_worker
         state["memory_usage"] = build_memory_usage(
-            weight_gb=scheduler.tp_worker.model_runner.weight_load_mem_usage,
+            weight_gb=model_runner.weight_load_mem_usage,
             kv_cache_gb=scheduler.token_to_kv_pool_allocator.get_kvcache().mem_usage,
             startup_available_gb=scheduler.startup_available_gpu_memory_gb,
             token_capacity=scheduler.max_total_num_tokens,
@@ -89,6 +92,11 @@ class SchedulerInternalStateController:
                 None if draft_worker is None else draft_worker.graph_memory_usage
             ),
         )
+        if model_runner.device == "cuda":
+            state["memory_usage"].update(
+                torch_allocated_bytes=torch.cuda.memory_allocated(model_runner.gpu_id),
+                torch_reserved_bytes=torch.cuda.memory_reserved(model_runner.gpu_id),
+            )
 
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
         # PD role switch: report this instance's role and the decode CUDA graph
