@@ -1,5 +1,7 @@
 """w4a16_expert_routing must match the stable-argsort torch routing it replaces."""
 
+import sys
+
 import pytest
 import torch
 
@@ -47,3 +49,7 @@ def test_matches_torch_routing(num_experts, num_tokens, top_k, ids_dtype):
     expected = _torch_routing(topk_ids, topk_weights, num_experts)
     for name, a, b in zip(("combine", "gather", "gammas", "counts"), got, expected):
         assert torch.equal(a, b), name
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
