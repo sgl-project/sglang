@@ -9,6 +9,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
+import errno
 import os
 import shutil
 import tempfile
@@ -643,6 +644,29 @@ class TestCapEviction(FastFileTestBase):
         self.assertTrue(os.path.exists(b._page_path(b._get_suffixed_key("a"))))
         self.assertEqual(b._evictor.snapshot()["entries"], 1)
         self.assertTrue(torch.all(b.get("a", _t(100)) == 4))
+
+    def test_failed_close_after_write_closes_once_and_cleans_up(self):
+        """A close() error after a successful write (NFS writeback) must fail the
+        write cleanly: no second close, no leftover staging file, no accounting."""
+        b = self.make_backend(max_size="200")
+        real_close = os.close
+        closed_fds = []
+
+        def close_then_fail_once(fd):
+            closed_fds.append(fd)
+            real_close(fd)
+            if len(closed_fds) == 1:
+                raise OSError(errno.EDQUOT, "injected writeback error")
+
+        with mock.patch.object(os, "close", side_effect=close_then_fail_once):
+            self.assertFalse(b.set("a", _t(100)))
+
+        self.assertEqual(len(closed_fds), 1)
+        page_path = b._page_path(b._get_suffixed_key("a"))
+        page_dir = os.path.dirname(page_path)
+        self.assertEqual(os.listdir(page_dir), [])
+        self.assertEqual(b._evictor.snapshot()["entries"], 0)
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 0)
 
     def test_pending_reservation_blocks_eviction_and_competing_admission(self):
         b = self.make_backend(max_size="100")
