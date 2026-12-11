@@ -104,10 +104,16 @@ class TestOneCallPlatformGate(CustomTestCase):
         self.addCleanup(dspark_accept.top_p_one_call.cache_clear)
 
     def test_on_for_nvidia_resolved_once(self):
-        with mock.patch.object(dspark_accept, "is_cuda", return_value=True) as nv:
+        with (
+            mock.patch.object(dspark_accept, "is_cuda", return_value=True) as nv,
+            mock.patch.object(
+                top_p_probs, "air_top_p_headers_available", return_value=True
+            ) as headers,
+        ):
             for _ in range(5):
                 self.assertTrue(dspark_accept.top_p_one_call())
         nv.assert_called_once_with()
+        headers.assert_called_once_with()
 
     def test_off_elsewhere_without_a_warning(self):
         with (

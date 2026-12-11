@@ -117,11 +117,25 @@ logger = logging.getLogger(__name__)
 def top_p_one_call() -> bool:
     """Whether a top-p accept row takes softmax, threshold and renorm from the one-call
     kernel (``build_speculative_verify_target_probs(one_call_top_p=...)``). The kernel
-    is built against FlashInfer's CUDA sources, so this is the NVIDIA platform; the
-    per-batch checks (top-p only rows, FP32 contiguous logits) stay with the caller.
-    Resolved once per process. The accept and the simulated-acceptance bonus both take
-    it from here, so a row's bonus is drawn from the kept set the accept used."""
-    return is_cuda()
+    is built against FlashInfer's CUDA sources, so this is the NVIDIA platform with a
+    FlashInfer that ships the AIR top-p header; the per-batch checks (top-p only rows,
+    FP32 contiguous logits) stay with the caller. Resolved once per process. The
+    accept, the simulated-acceptance bonus and the startup prewarm all take it from
+    here, so a row's bonus is drawn from the kept set the accept used, and a worker
+    without the header never tries to build the module."""
+    if not is_cuda():
+        return False
+    from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+        air_top_p_headers_available,
+    )
+
+    if not air_top_p_headers_available():
+        logger.info(
+            "DSpark top-p accept: FlashInfer's AIR top-p header is not installed; "
+            "top-p rows use the separate softmax and renorm."
+        )
+        return False
+    return True
 
 
 def prewarm_top_p_accept() -> None:

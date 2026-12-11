@@ -12,6 +12,7 @@ top-p only, on row-contiguous FP32 logits (``dspark_accept.top_p_one_call`` and
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +34,24 @@ def _jit_module() -> Module:
             ("workspace_bytes", "DSparkTopPProbsKernel::workspace_bytes"),
         ],
         extra_dependencies=["flashinfer"],
+    )
+
+
+_AIR_TOP_P_HEADER = "flashinfer/air_top_p.cuh"
+
+
+def air_top_p_headers_available() -> bool:
+    """Whether the installed FlashInfer ships the AIR top-p header the kernel module
+    includes, looked up on the include paths the JIT build would use. Some FlashInfer
+    installs carry no CUDA sources; there the module cannot be built."""
+    from sglang.kernels.jit.utils.deps import get_flashinfer_include_paths
+
+    try:
+        include_paths = get_flashinfer_include_paths()
+    except RuntimeError:
+        return False
+    return any(
+        os.path.isfile(os.path.join(path, _AIR_TOP_P_HEADER)) for path in include_paths
     )
 
 
