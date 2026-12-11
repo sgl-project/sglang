@@ -117,12 +117,13 @@ rm -rf "$UV_VENV"
                     GITHUB_ENV=f"{tmp}/env",
                     GITHUB_PATH=f"{tmp}/path",
                     RUNNER_TEMP=tmp,
-                    CU_VERSION="cu130",  # inherited from the pre-upgrade CI image
                     # Never let a failing test touch the runner's real /opt venv.
                     USE_VENV="1",
                     SGLANG_BUILD_RUST_EXTS="none",
                     SGLANG_RUST_BUILD_MODE="never",
                 )
+                # exercise the installer default independently of the host's CUDA setting
+                env.pop("CU_VERSION", None)
                 result = subprocess.run(
                     ["bash", "-eu", "-c", script, "test", extra],
                     cwd=tmp,
@@ -132,11 +133,19 @@ rm -rf "$UV_VENV"
                     check=True,
                 )
                 self.assertIn(f"RESULT={expected}", result.stdout)
-                job_env = Path(env["GITHUB_ENV"]).read_text()
-                self.assertIn("CU_VERSION=cu134\n", job_env)
-                self.assertIn(f"SGLANG_CI_VENV_PATH={tmp}/sglang-ci-", job_env)
+                job_env = dict(
+                    line.split("=", 1)
+                    for line in Path(env["GITHUB_ENV"]).read_text().splitlines()
+                )
+                self.assertEqual(job_env["CU_VERSION"], "cu134")
+                self.assertEqual(job_env["USE_VENV"], "1")
+                self.assertRegex(job_env["VIRTUAL_ENV"], r"^/tmp/sglang-ci-[^/]+$")
+                self.assertEqual(job_env["SGLANG_CI_VENV_PATH"], job_env["VIRTUAL_ENV"])
                 if extra == "diffusion":
-                    self.assertIn("SGLANG_BUILD_RUST_EXTS=none", job_env)
+                    self.assertEqual(job_env["SGLANG_BUILD_RUST_EXTS"], "none")
+                    self.assertEqual(job_env["SGLANG_RUST_BUILD_MODE"], "never")
+                else:
+                    self.assertEqual(job_env["SGLANG_RUST_BUILD_MODE"], "auto")
 
 
 if __name__ == "__main__":
