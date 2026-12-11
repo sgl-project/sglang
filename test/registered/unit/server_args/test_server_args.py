@@ -398,6 +398,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
+                    # The hook only defaults these when unset, and either one set by
+                    # the caller's shell would turn post-capture sizing off.
+                    os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
                     draft.mkdir()
@@ -431,6 +435,12 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                             return_value=183000,
                         ),
+                        # The CUDA default prefill graph; it probes torch, and the CPU
+                        # suite has no device.
+                        patch(
+                            "sglang.srt.model_executor.cuda_graph_config.default_prefill_backend",
+                            return_value=Backend.BREAKABLE,
+                        ),
                     ):
                         args = ServerArgs(
                             model_path=str(target),
@@ -451,9 +461,13 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             if platform == "blackwell"
                             else "marlin",
                         )
-                        self.assertEqual(
+                        # handle_mem_fraction_static under post-capture sizing (the
+                        # hook enables it): the 1536 MiB floor plus TP4 slack, then the
+                        # fixed 8 GiB VLM reserve, on the patched 183000 MiB device.
+                        self.assertAlmostEqual(
                             resolution_result(args, "mem_fraction_static"),
-                            0.8 if platform == "blackwell" else 0.85,
+                            round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
+                            - 8 * 1024 / 183000,
                         )
                         self.assertEqual(
                             resolution_result(
@@ -5725,6 +5739,11 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 args.enable_unified_memory = True
                 self.assertFalse(post_capture_kv_sizing_planned(args))
             args.disaggregation_mode = "null"
+            self.assertTrue(post_capture_kv_sizing_planned(args))
+            args.cuda_graph_config.decode.max_bs = 8
+            args.max_running_requests = 9
+            self.assertFalse(post_capture_kv_sizing_planned(args))
+            args.max_running_requests = 8
             self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):

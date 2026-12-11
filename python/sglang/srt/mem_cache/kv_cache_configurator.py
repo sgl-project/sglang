@@ -1014,6 +1014,13 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+        if self.post_capture_kv_active and not token_to_kv_pool.post_capture_active:
+            # The fraction was chosen for post-capture sizing; a pool that
+            # allocates its whole size now would exhaust the device before capture.
+            raise ValueError(
+                "Post-capture KV sizing is planned, but the "
+                f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
+            )
 
         budget = self.sparse_kv_budget_plan
         if budget is not None and not self.is_draft_worker:
@@ -2851,6 +2858,12 @@ class KVCacheConfigurator:
         skip_kv_layers = dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
+        if self.post_capture_kv_active:
+            if PoolCls is not dsa_pool_class:
+                raise ValueError(
+                    f"Post-capture KV sizing does not support {PoolCls.__name__}."
+                )
+            pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2965,6 +2978,13 @@ class KVCacheConfigurator:
             mla_pool_class = PageInterleaveMLATokenToKVPool
             mla_pool_kwargs["shard_spec"] = self.kv_shard_spec
             mla_pool_kwargs["shard_group"] = self.kv_shard_group
+        if self.post_capture_kv_active:
+            if mla_pool_class is not MLATokenToKVPool:
+                raise ValueError(
+                    "Post-capture KV sizing does not support "
+                    f"{mla_pool_class.__name__}."
+                )
+            mla_pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3644,19 +3664,22 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        mamba_slack_raise_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
-            slack_gb = max(
+            raised_slack_gb = max(
                 slack_gb,
                 pre_capture_activation_reserve_mb(
                     get_device_memory_capacity(self.device)
                 )
                 / 1024,
             )
+            mamba_slack_raise_gb = raised_slack_gb - slack_gb
+            slack_gb = raised_slack_gb
         mm_reservation_gb = mm_runtime_reservation_gb(
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
@@ -3664,6 +3687,8 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+            # The KV pool is backed after capture; keep the slack in its bound.
+            rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= draft_kv_ring_gb
 
@@ -3760,6 +3785,20 @@ class KVCacheConfigurator:
 
         return token_capacity
 
+    def _post_capture_decode_graph_max_bs(self) -> Optional[int]:
+        """Largest captured decode batch when post-capture sizing relies on it.
+
+        Post-capture sizing keeps no eager activation headroom, so an unset
+        running limit must not exceed the captured decode batch sizes."""
+        if not self.post_capture_kv_active:
+            return None
+        if get_disagg().disaggregation_mode == "prefill":
+            return None
+        decode_config = get_exec().graph.cuda_graph_config.decode
+        if decode_config.backend == Backend.DISABLED or not decode_config.max_bs:
+            return None
+        return int(decode_config.max_bs)
+
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
@@ -3776,6 +3815,15 @@ class KVCacheConfigurator:
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
+            decode_graph_max_bs = self._post_capture_decode_graph_max_bs()
+            if decode_graph_max_bs is not None and decode_graph_max_bs < max_num_reqs:
+                logger.info(
+                    "Post-capture KV sizing: capping max_running_requests %d -> %d "
+                    "(decode CUDA graph max_bs)",
+                    max_num_reqs,
+                    decode_graph_max_bs,
+                )
+                max_num_reqs = decode_graph_max_bs
 
         capped_by_mamba = False
         if self.mambaish_config is not None:

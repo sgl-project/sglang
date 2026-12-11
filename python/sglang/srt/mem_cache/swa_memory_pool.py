@@ -183,6 +183,10 @@ class SWAKVPool(BaseSWAKVPool):
             + self.swa_kv_pool.post_capture_backed_bytes
         )
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
+        self.swa_kv_pool.ensure_backed_tokens(num_tokens)
+
     def finalize_backing(self, config) -> None:
         """Back both sub-pools to their post-capture final sizes and record them."""
         self.full_kv_pool._finalize_backing_tokens(config.full_max_total_num_tokens)

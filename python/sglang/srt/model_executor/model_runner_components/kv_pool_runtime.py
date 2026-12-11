@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
 
-from sglang.srt.arg_groups.overrides import post_capture_kv_sizing_planned
+from sglang.srt.arg_groups.overrides import (
+    caller_supplied,
+    post_capture_kv_sizing_plan,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
@@ -31,6 +37,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Covers what the worst-shape replays miss: fragmentation, lazy buffers, overlap.
+POST_CAPTURE_FIXED_MARGIN_GB = 2.0
+
+
+def allocator_expandable_segments() -> bool:
+    conf = ",".join(
+        os.environ.get(name, "")
+        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
+    return "expandable_segments:True" in conf
+
 
 def is_post_capture_kv_active(
     *,
@@ -48,7 +65,7 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
-    return post_capture_kv_sizing_planned(server_args) and current_platform.is_cuda()
+    return post_capture_kv_sizing_plan(server_args) and current_platform.is_cuda()
 
 
 class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
@@ -57,6 +74,12 @@ class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
     swa_max_total_num_tokens: Optional[int]
     unified_memory_pool_bytes: Optional[int]
     capped_max_running_requests: Optional[int]
+
+
+def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
+    if not any(isinstance(module, Indexer) for module in model_runner.model.modules()):
+        return 0
+    return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
 
 
 def compute_post_capture_kv_resize(
@@ -76,9 +99,20 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    headroom_gb = model_runner.pre_model_load_memory * (
-        1 - model_runner.mem_fraction_static
-    )
+    if caller_supplied(model_runner.server_args, "mem_fraction_static"):
+        headroom_gb = model_runner.pre_model_load_memory * (
+            1 - model_runner.mem_fraction_static
+        )
+        headroom_source = "--mem-fraction-static"
+    else:
+        # The free reading above empties the cache first, so the replays' blocks
+        # are back in it; keep their size plus a fixed margin for the rest.
+        headroom_gb = (
+            model_runner.post_capture_transient_bytes / (1 << 30)
+            + POST_CAPTURE_FIXED_MARGIN_GB
+        )
+        headroom_source = "measured transient + fixed margin"
+    base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
     decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
     running_requests = int(model_runner.max_running_requests or decode_max_bs or 1)
@@ -94,7 +128,18 @@ def compute_post_capture_kv_resize(
             decode_max_bs,
             running_requests,
         )
-    if eager_decode_gap or mambaish_config(model_runner.model_config) is not None:
+    # Breakable prefill graphs replay any request count
+    # (PrefillCudaGraphRunner.can_run_graph), so a mamba-like model's prefill
+    # does not fall back to eager and the measured worst-shape transient covers
+    # it; Full prefill graphs have fixed request slots that batches can exceed.
+    # A PD decode worker runs no prefill forward: transferred requests enter as
+    # PREBUILT batches and retracted ones restore their KV from the host.
+    mamba_prefill_eager_tail = (
+        mambaish_config(model_runner.model_config) is not None
+        and get_disagg().disaggregation_mode != "decode"
+        and get_exec().graph.cuda_graph_config.prefill.backend != Backend.BREAKABLE
+    )
+    if eager_decode_gap or mamba_prefill_eager_tail:
         prefill_max_requests = get_schedule().prefill_max_requests
         request_slots = get_exec().graph.cuda_graph_config.prefill.full_prefill_max_req
         # Every prefill batch fits a captured bucket when batches are capped at the
@@ -115,12 +160,36 @@ def compute_post_capture_kv_resize(
                 )
                 / 1024,
             )
+    if model_runner.post_capture_unreplayable_shapes:
+        # A worst shape that cannot replay a graph runs eagerly when served.
+        headroom_gb = max(
+            headroom_gb,
+            pre_capture_activation_reserve_mb(
+                get_device_memory_capacity(model_runner.device)
+            )
+            / 1024,
+        )
     if not graph_pool_borrow_enabled():
         # Borrowing serves the sampling temporaries out of idle graph storage;
         # without it they need real headroom the KV pool must not claim.
         headroom_gb = max(
             headroom_gb,
             model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
+        )
+    logger.info(
+        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from %s)",
+        headroom_gb,
+        base_headroom_gb,
+        headroom_source,
+    )
+    if not allocator_expandable_segments():
+        logger.info(
+            "Post-capture KV sizing: expandable_segments is off, so the caching "
+            "allocator may keep about one extend step of freed blocks cached "
+            "while serving. A larger headroom does not avoid that; it only "
+            "shrinks the KV pool. Consider "
+            "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (not compatible "
+            "with Mooncake over EFA or with CUDA IPC sharing of the weight cache)."
         )
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,
@@ -135,6 +204,16 @@ def compute_post_capture_kv_resize(
         ),
         default=0,
     )
+    # The DSA indexer scores query rows against the whole prefix into an fp32
+    # logits scratch that lives outside every pool and graph. Its row chunking
+    # caps the scratch at mqa_logits_static_budget_bytes; the worst-shape replay
+    # runs a short context and does not reach that cap, so reserve it here.
+    indexer_logits_bytes = _dsa_indexer_logits_reserve_bytes(model_runner)
+    if indexer_logits_bytes:
+        logger.info(
+            "Post-capture KV sizing: DSA indexer logits reserve %.2f GB",
+            indexer_logits_bytes / (1 << 30),
+        )
     # Drafts take the target's token count; the target cell already charges their
     # bytes. A draft that aliases the target pool is finalized once, as the target.
     owners = {id(pool.backing_owner)}
@@ -152,6 +231,7 @@ def compute_post_capture_kv_resize(
         + pool.post_capture_backed_bytes
         + sum(draft_pool.post_capture_backed_bytes for draft_pool in draft_pools)
         - canary_workspace_bytes
+        - indexer_logits_bytes
     )
     config = model_runner.kv_cache_configurator.config_from_budget(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
