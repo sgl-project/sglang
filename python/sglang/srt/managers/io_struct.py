@@ -2639,6 +2639,46 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class LiveUpdateReqInput(BaseReq, kw_only=True):
+    phase: Literal["check", "prepare", "commit", "rollback", "restart", "status"] = (
+        "check"
+    )
+    base_digest: str = ""
+    target_digest: str = ""
+    tx_id: str = ""
+    # Relative path under the sglang package -> UTF-8 file text, or None to delete.
+    files: Optional[Dict[str, Optional[str]]] = None
+    deadline_s: float = 120.0
+
+
+class LiveUpdateReqOutput(BaseReq, kw_only=True):
+    success: bool = False
+    message: str = ""
+    tx_id: str = ""
+    error_code: str = ""
+    tree_digest: str = ""
+    level: str = ""
+    reload_weights: bool = False
+    invalidate_graph_archive: bool = False
+    plan: Optional[Dict[str, Any]] = None
+    status: Optional[Dict[str, Any]] = None
+    seconds: Dict[str, float] = {}
+
+
+class LiveUpdateWorkerReqInput(BaseReq, kw_only=True):
+    tx_id: str = ""
+    step: str = "quiesce"
+    old_files: Dict[str, Optional[str]] = {}
+    files: Dict[str, Optional[str]] = {}
+    plan_payload: Optional[Dict[str, Any]] = None
+    kernel_builds_payload: List[Dict[str, Any]] = []
+
+
+class LiveUpdateWorkerReqOutput(BaseReq, kw_only=True):
+    # Named RankStepReply payloads all-gathered across TP ranks onto TP rank 0.
+    replies: List[Dict[str, Any]] = []
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False

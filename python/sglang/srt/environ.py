@@ -1052,6 +1052,11 @@ class Envs:
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
+
+    # ===================================================================
+    # Live code update (#55337)
+    # ===================================================================
+    SGLANG_LIVE_UPDATE_RECORD_DIR = EnvStr(None)
     MOONCAKE_TE_META_DATA_SERVER = EnvStr("P2PHANDSHAKE")
     MOONCAKE_GLOBAL_SEGMENT_SIZE = EnvStr("4gb")
     MOONCAKE_PROTOCOL = EnvStr("rdma")

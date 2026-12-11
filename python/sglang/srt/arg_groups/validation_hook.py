@@ -7,6 +7,8 @@ import json
 import logging
 import math
 import os
+import re
+import sys
 from typing import Any, Collection, Dict, List, Optional
 
 from sglang.srt.arg_groups.arg_utils import (
@@ -152,6 +154,7 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
+    "enable_live_update",
 )
 
 
@@ -246,6 +249,77 @@ def validate_response_store(server_args: Any) -> None:
 
 def validate_uocr_document_config(server_args: Any) -> None:
     UocrDocumentConfig.from_args(resolving_view(server_args))
+
+
+def validate_live_update(server_args: Any) -> None:
+    """Refuse --enable-live-update on configurations outside its first-version scope."""
+    cfg = resolving_view(server_args)
+    if not cfg.enable_live_update:
+        return
+
+    unsupported: List[str] = []
+    if sys.version_info < (3, 12):
+        unsupported.append(
+            "Python older than 3.12 (the stage recorder needs sys.monitoring)"
+        )
+    if not cfg.admin_api_key:
+        unsupported.append("missing --admin-api-key")
+    platform = get_platform()
+    if not platform.is_cuda or platform.is_hip:
+        unsupported.append("non-NVIDIA-CUDA platform")
+    if cfg.device is not None and not re.fullmatch(r"cuda(?::\d+)?", str(cfg.device)):
+        unsupported.append(f"non-CUDA device (--device {cfg.device})")
+    if cfg.encoder_only:
+        unsupported.append("encoder-only server (--encoder-only)")
+    if "unlimited_ocr_v2" in (
+        cfg.attention_backend,
+        cfg.prefill_attention_backend,
+        cfg.decode_attention_backend,
+    ):
+        unsupported.append("Unlimited-OCR v2 attention backend")
+    if cfg.nnodes > 1:
+        unsupported.append(f"multi-node launches (--nnodes {cfg.nnodes})")
+    if cfg.pp_size > 1:
+        unsupported.append(f"pipeline parallelism (--pp-size {cfg.pp_size})")
+    if cfg.dp_size > 1 or attn_dp_enabled_of(cfg):
+        unsupported.append("data parallelism (--dp-size or attention DP)")
+    if cfg.dcp_size > 1:
+        unsupported.append(f"decode context parallelism (--dcp-size {cfg.dcp_size})")
+    if cfg.disaggregation_mode != "null":
+        unsupported.append("PD disaggregation (--disaggregation-mode)")
+    if cfg.speculative_algorithm is not None:
+        unsupported.append("speculative decoding (--speculative-algorithm)")
+    if cfg.enable_lora or cfg.lora_paths:
+        unsupported.append("LoRA (--enable-lora or --lora-paths)")
+    if cfg.enable_hierarchical_cache:
+        unsupported.append("hierarchical KV cache (--enable-hierarchical-cache)")
+    if cfg.enable_unified_memory:
+        unsupported.append("unified memory (--enable-unified-memory)")
+    if cfg.enable_eplb:
+        unsupported.append("EPLB (--enable-eplb)")
+    if cfg.elastic_ep_backend is not None:
+        unsupported.append("elastic EP (--elastic-ep-backend)")
+    if cfg.enable_nvidia_megakernel or cfg.enable_amd_monokernel:
+        unsupported.append("megakernel / monokernel plugins")
+    if cfg.enable_torch_compile:
+        unsupported.append("torch.compile (--enable-torch-compile)")
+    if cfg.startup_weight_load_mode == "overlap":
+        unsupported.append(
+            "overlap startup weight load (--startup-weight-load-mode overlap)"
+        )
+    if cfg.tokenizer_worker_num > 1 or cfg.detokenizer_worker_num > 1:
+        unsupported.append("multiple tokenizer or detokenizer workers")
+    if cfg.use_ray:
+        unsupported.append("Ray backend (--use-ray)")
+    if cfg.grpc_mode:
+        unsupported.append("gRPC mode (--grpc-mode)")
+
+    if unsupported:
+        raise ValueError(
+            "--enable-live-update does not support: "
+            + ", ".join(unsupported)
+            + ". Remove these options or drop --enable-live-update."
+        )
 
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
