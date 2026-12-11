@@ -417,6 +417,9 @@ def test_cutedsl_masked_rejects_gemm1_clamp_without_per_token_scale():
 
 def test_deepep_ll_pre_permute_accepts_default_per_token_scale():
     """Regression: 7-field DeepEPLLDispatchOutput must not break other LL consumers."""
+    from sglang.srt.hardware_backend.sail.moe.permute import (
+        pre_permute_deepep_ll_to_deep_gemm as sail_pre_permute_ll,
+    )
     from sglang.srt.layers.moe.moe_runner.ascend import pre_permute_deepep_ll_to_ascend
     from sglang.srt.layers.moe.moe_runner.deep_gemm import (
         pre_permute_deepep_ll_to_deep_gemm,
@@ -444,6 +447,13 @@ def test_deepep_ll_pre_permute_accepts_default_per_token_scale():
     )
     assert asc_in.expert_tokens.dtype == torch.int64
     assert asc_state["topk_weights"] is dispatch.topk_weights
+
+    sail_state = {}
+    sail_in = sail_pre_permute_ll(
+        dispatch, SimpleNamespace(), MoeRunnerConfig(), sail_state
+    )
+    assert sail_in.expected_m == 2 and sail_in.masked_m is dispatch.masked_m
+    assert sail_state["topk_ids"] is dispatch.topk_ids
 
     w4_method = W4AFp8MoEMethod(W4AFp8Config())
     with pytest.raises(RuntimeError, match="requires FP8 dispatcher output"):
