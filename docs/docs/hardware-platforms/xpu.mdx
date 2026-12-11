@@ -192,6 +192,8 @@ them:
 - Multimodal Gemma 3 together with `--page-size 1`, which loses the
   bidirectional image-block mask. Gemma 4 takes `triton` on XPU regardless.
 - `--page-size 1` together with CUDA graph capture.
+- A `--page-size` other than 1, 64 or 128, or a per-rank `--chunked-prefill-size`
+  that is not a multiple of the page size (128 when `--page-size` is unset).
 - `--enable-unified-memory` or `--enable-page-major-kv-layout`.
 - Grok's attention temperature scaling.
 

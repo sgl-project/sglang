@@ -926,7 +926,9 @@ class XPUAttentionBackend(AttentionBackend):
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
-            kwargs["sinks"] = sinks
+            # sgl_kernel reads the sink buffer as q's dtype, so a bf16 sink
+            # under fp16 q would be reinterpreted rather than converted.
+            kwargs["sinks"] = sinks.to(q.dtype)
 
         # Get the appropriate page table based on whether we're using local attention
         if use_local_attn:
@@ -1572,7 +1574,9 @@ class XPUAttentionBackend(AttentionBackend):
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
-            kwargs["sinks"] = sinks
+            # sgl_kernel reads the sink buffer as q's dtype, so a bf16 sink
+            # under fp16 q would be reinterpreted rather than converted.
+            kwargs["sinks"] = sinks.to(q.dtype)
 
         k_descale, v_descale = None, None
         # only use kv scaling if: 1) fp8 kv is explicitly enabled, 2) RadixAttention

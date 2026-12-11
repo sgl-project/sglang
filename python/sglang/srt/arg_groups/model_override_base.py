@@ -416,6 +416,9 @@ _INTEL_XPU_SINK_HEAD_SIZE = 64
 # "logit soft-cap is only compiled for head_dim 128 and 256", so the soft-cap
 # variants are a subset of the head sizes above, on every page size.
 _INTEL_XPU_SOFT_CAP_HEAD_SIZES = (128, 256)
+# _intel_xpu_page_constraint rewrites any other MHA page size, None included, to 128.
+_INTEL_XPU_MHA_PAGE_SIZES = (1, 64, 128)
+_INTEL_XPU_FALLBACK_PAGE_SIZE = 128
 
 # grok.py caps attention logits at 30.0 when attn_logit_softcapping is absent;
 # gemma2.py and flashattention_backend's has_softcap read an absent key as no
@@ -634,6 +637,16 @@ def _intel_xpu_max_gqa_group(cfg: Any, model_config) -> Optional[int]:
     return max(groups)
 
 
+def _intel_xpu_chunk_fits_page(cfg: Any) -> bool:
+    # check_server_args asserts this divisibility on the per-rank chunk that
+    # handle_data_parallelism derives after this pass.
+    chunk = cfg.chunked_prefill_size
+    if chunk is None or chunk <= 0 or cfg.disaggregation_mode == "decode":
+        return True
+    page_size = cfg.page_size or _INTEL_XPU_FALLBACK_PAGE_SIZE
+    return (chunk // cfg.attn_dp_size) % page_size == 0
+
+
 def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
 
@@ -670,6 +683,11 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     if _needs_xai_temperature_scaling(model_config):
         return False
     if _intel_xpu_page_major_kv_layout(cfg):
+        return False
+    # An explicit page size the kernels lack would be rewritten to 128.
+    if cfg.page_size is not None and cfg.page_size not in _INTEL_XPU_MHA_PAGE_SIZES:
+        return False
+    if not _intel_xpu_chunk_fits_page(cfg):
         return False
     gqa_group = _intel_xpu_max_gqa_group(cfg, model_config)
     if gqa_group is None or gqa_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
