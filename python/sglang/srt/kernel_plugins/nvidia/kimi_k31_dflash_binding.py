@@ -216,6 +216,17 @@ class RoundVerify:
         stage edits the logits, else the model's logits and the batch's info. A round
         a runtime serves has no grammar or custom logit processor (``RoundSampling``),
         so it needs no host tree or grammar barrier."""
+        # Out-of-tree runtimes written against finish_deferred_gather may overwrite
+        # next_token_logits directly without calling replace_next_token_logits.
+        layout = logits_output.next_token_logits_layout
+        if (
+            layout is not None
+            and layout.kind == "vocab"
+            and layout.vocab is not None
+            and logits_output.next_token_logits is not None
+            and logits_output.next_token_logits.shape[-1] >= layout.vocab.vocab_size
+        ):
+            logits_output.replace_next_token_logits(logits_output.next_token_logits)
         return self._step.adjust(logits_output, host_tree=None, barrier=None)
 
 

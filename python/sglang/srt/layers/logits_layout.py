@@ -34,7 +34,6 @@ class LogitsLayout(msgspec.Struct, frozen=True):
 
     kind: LayoutKind
     group: str = "tp"  # "tp" | "attn_tp" | "lm_head_vp"
-    distinct_batches: bool = False
     vocab: Optional[VocabSlice] = None
     softcap: Optional[float] = None
     valid_vocab_size: Optional[int] = None
@@ -81,19 +80,6 @@ class LogitsLayout(msgspec.Struct, frozen=True):
             return self._mask_invalid_columns(out, clone_on_write=aliased)
         if self.kind == "vocab":
             assert self.vocab is not None
-            if self.distinct_batches:
-                raise NotImplementedError(
-                    "LogitsLayout.to_full does not support distinct_batches=True; "
-                    "use vocab_exchange.row_all_to_all."
-                )
-            # Guard against out-of-tree callers that already materialized full
-            # logits (e.g. via finish_deferred_gather) without clearing the layout.
-            if logits.shape[-1] >= self.vocab.vocab_size:
-                out = logits if raw_num_tokens is None else logits[:raw_num_tokens]
-                out = out[..., : self.vocab.vocab_size]
-                aliased = out.dtype == torch.float32
-                out = out if aliased else out.float()
-                return self._mask_invalid_columns(out, clone_on_write=aliased)
             pg = self.process_group() if group is None else group
             full = gather_full_logits(logits, self.vocab, pg, softcap=self.softcap)
             if raw_num_tokens is not None:

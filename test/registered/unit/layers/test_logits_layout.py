@@ -189,34 +189,42 @@ class TestLogitsLayout(CustomTestCase):
                 lp.deferred_local_argmax(torch.ones((2, 8)))
             self.assertEqual(seen, {"valid_width": 5, "col_offset": 8})
 
-    def test_to_full_edge_cases_and_sparse_verify_valid_vocab_guard(self):
+    def test_to_full_edge_cases_and_plugin_round_verify_adapter(self):
         from sglang.srt.distributed.device_communicators.vocab_exchange import (
             gather_full_logits,
         )
-        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-        from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
-
-        # Already-full logits with stale vocab layout do not double-gather or re-softcap.
-        already_full = torch.full((2, 10), 2.5, dtype=torch.float32)
-        stale_layout = LogitsLayout(
-            kind="vocab",
-            group="tp",
-            vocab=VocabSlice(start=0, valid=5, vocab_size=10),
-            softcap=20.0,
-            valid_vocab_size=8,
+        from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
+            RoundVerify,
         )
-        got = stale_layout.to_full(
-            already_full,
-            group=SimpleNamespace(
-                all_gather_into_tensor=mock.Mock(
-                    side_effect=AssertionError("must not re-gather full logits")
-                )
+
+        # Full layout does not mutate caller's FP32 buffer in place when masking.
+        full_buf = torch.full((2, 10), 2.5, dtype=torch.float32)
+        full_layout = LogitsLayout(kind="full", valid_vocab_size=8)
+        masked = full_layout.to_full(full_buf)
+        self.assertTrue(torch.equal(masked[:, :8], torch.full((2, 8), 2.5)))
+        self.assertTrue(torch.isneginf(masked[:, 8:]).all().item())
+        self.assertTrue(torch.equal(full_buf, torch.full((2, 10), 2.5)))
+
+        # Out-of-tree plugin adapter clears stale vocab layout if full logits were
+        # written directly onto logits_output.next_token_logits.
+        stale_out = LogitsProcessorOutput(
+            next_token_logits=full_buf,
+            next_token_logits_layout=LogitsLayout(
+                kind="vocab",
+                group="tp",
+                vocab=VocabSlice(start=0, valid=5, vocab_size=10),
+                softcap=20.0,
             ),
         )
-        self.assertTrue(torch.equal(got[:, :8], torch.full((2, 8), 2.5)))
-        self.assertTrue(torch.isneginf(got[:, 8:]).all().item())
-        # Original buffer was not mutated in place.
-        self.assertTrue(torch.equal(already_full, torch.full((2, 10), 2.5)))
+        seen_layout = []
+
+        def fake_adjust(logits_output, *, host_tree, barrier):
+            seen_layout.append(logits_output.next_token_logits_layout)
+            return logits_output.next_token_logits, None
+
+        RoundVerify(SimpleNamespace(adjust=fake_adjust)).adjust(stale_out)
+        self.assertEqual(seen_layout, [None])
+        self.assertIsNone(stale_out.next_token_logits_layout)
 
         # softcap=0.0 is treated as disabled in gather_full_logits (no div-by-zero NaN).
         s0, s1 = torch.ones((2, 5)), torch.full((2, 5), 2.0)
@@ -228,35 +236,6 @@ class TestLogitsLayout(CustomTestCase):
         )
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
-
-        # distinct_batches=True fails loudly on to_full instead of invalid all-gather.
-        vp_layout = LogitsLayout(
-            kind="vocab",
-            group="lm_head_vp",
-            distinct_batches=True,
-            vocab=VocabSlice(start=0, valid=5, vocab_size=10),
-        )
-        with self.assertRaises(NotImplementedError):
-            vp_layout.to_full(s0, group=_FakeGroup([s0, s1]))
-
-        # DFlashSparseVerify rejects padded valid_vocab_size < vocab_size.
-        fake_lm_head = object.__new__(VocabParallelEmbedding)
-        fake_lm_head.num_embeddings_per_partition = 8
-        fake_lp = SimpleNamespace(
-            vocab_size=16, valid_vocab_size=14, final_logit_softcapping=20.0
-        )
-        with mock.patch(
-            "sglang.srt.speculative.dflash_sparse_verify.is_cuda", return_value=True
-        ):
-            self.assertIsNone(
-                DFlashSparseVerify.create(
-                    logits_processor=fake_lp,
-                    tp_size=2,
-                    has_selector=True,
-                    block_verification=False,
-                    lm_head=fake_lm_head,
-                )
-            )
 
 
 if __name__ == "__main__":

@@ -347,9 +347,14 @@ class LogitsProcessorOutput:
             return logits[:raw_num_tokens]
         return layout.trim_to_batch(logits, raw_num_tokens)
 
-    def clear_logits_layout(self) -> None:
-        """Clear non-full layout metadata once full logits are installed."""
-        self.next_token_logits_layout = None
+    def replace_next_token_logits(
+        self,
+        logits: Optional[torch.Tensor],
+        layout: Optional[LogitsLayout] = None,
+    ) -> None:
+        """Atomically update ``next_token_logits`` and its layout metadata."""
+        self.next_token_logits = logits
+        self.next_token_logits_layout = layout
 
     def materialize_logits(
         self, raw_num_tokens: Optional[int] = None
@@ -358,10 +363,11 @@ class LogitsProcessorOutput:
         layout = self.next_token_logits_layout
         if self.next_token_logits is not None:
             if layout is not None:
-                self.next_token_logits = layout.to_full(
-                    self.next_token_logits, raw_num_tokens=raw_num_tokens
+                self.replace_next_token_logits(
+                    layout.to_full(
+                        self.next_token_logits, raw_num_tokens=raw_num_tokens
+                    )
                 )
-                self.clear_logits_layout()
             elif raw_num_tokens is not None:
                 self.next_token_logits = self.next_token_logits[:raw_num_tokens]
         return self.next_token_logits
@@ -708,7 +714,7 @@ class LogitsProcessor(nn.Module):
         )
         if (
             self.final_logit_softcapping is not None
-            and self.final_logit_softcapping < 0
+            and self.final_logit_softcapping <= 0
         ):
             self.final_logit_softcapping = None
 
@@ -1033,12 +1039,7 @@ class LogitsProcessor(nn.Module):
             return None
         indices = lm_head.shard_indices
         start = indices.org_vocab_start_index
-        valid_limit = (
-            self.valid_vocab_size
-            if self.valid_vocab_size is not None
-            else self.vocab_size
-        )
-        valid = max(0, min(indices.num_org_elements, valid_limit - start))
+        valid = self._shard_valid_width(start, indices.num_org_elements)
         return VocabSlice(
             start=start,
             valid=valid,
@@ -1470,21 +1471,30 @@ class LogitsProcessor(nn.Module):
             is_extend_in_batch=get_is_extend_in_batch(),
         )
 
+    @property
+    def valid_vocab_limit(self) -> int:
+        """Number of valid (non-padded) vocabulary columns."""
+        return (
+            self.vocab_size if self.valid_vocab_size is None else self.valid_vocab_size
+        )
+
+    def _shard_valid_width(self, start: int, shard_width: int) -> int:
+        """Valid (non-padded) columns within ``[start, start + shard_width)``."""
+        return max(0, min(shard_width, self.valid_vocab_limit - start))
+
     def _deferred_vocab_layout(self, logits: torch.Tensor) -> LogitsLayout:
         group = get_parallel().tp_group
         shard_width = logits.shape[-1]
         start = group.rank_in_group * shard_width
-        valid_limit = (
-            self.valid_vocab_size
-            if self.valid_vocab_size is not None
-            else self.vocab_size
-        )
-        valid = max(0, min(shard_width, valid_limit - start))
         return LogitsLayout(
             kind="vocab",
             group="tp",
-            vocab=VocabSlice(start=start, valid=valid, vocab_size=self.vocab_size),
-            softcap=self.final_logit_softcapping or None,
+            vocab=VocabSlice(
+                start=start,
+                valid=self._shard_valid_width(start, shard_width),
+                vocab_size=self.vocab_size,
+            ),
+            softcap=self.final_logit_softcapping,
             valid_vocab_size=self.valid_vocab_size,
         )
 
@@ -1743,12 +1753,7 @@ class LogitsProcessor(nn.Module):
         group = get_parallel().tp_group
         shard_width = logits.shape[1]
         col_offset = group.rank_in_group * shard_width
-        valid_limit = (
-            self.valid_vocab_size
-            if self.valid_vocab_size is not None
-            else self.vocab_size
-        )
-        valid_width = max(0, min(shard_width, valid_limit - col_offset))
+        valid_width = self._shard_valid_width(col_offset, shard_width)
         return softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
