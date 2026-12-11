@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.common.messages import (
     WireError,
     WireStagingReq,
     WireStagingRsp,
+    WireTransfer,
     WireWatermark,
 )
 from sglang.srt.disaggregation.common.negotiation import (
@@ -1006,6 +1007,40 @@ class CommonKVManager(BaseKVManager):
                 handle(parsed)
             except WireError as e:
                 logger.error("Dropping a PD control message: %s", e)
+
+    def drop_from_unregistered(self, body) -> None:
+        """Drops an hv1 message from a decode rank this prefill has no REGISTER
+        from; a TRANSFER also fails its room, which no transfer can serve."""
+        if not isinstance(body, WireTransfer):
+            logger.warning(
+                "Dropping %s from unregistered decode rank %s:%s",
+                type(body).__name__,
+                body.host,
+                body.port,
+            )
+            return
+        room = body.room
+        reason = f"Prefill has no registration from decode rank {body.host}:{body.port}"
+        logger.error("Failing room %s: %s", room, reason)
+        target = (body.host, body.port)
+        targets = self._room_notify_targets(room)
+        if target not in targets:
+            targets.append(target)
+        if (
+            self.conclude_failure(
+                bootstrap_room=room,
+                failure_reason=reason,
+                targets=targets,
+            )
+            is None
+        ):
+            self.transfer_infos.pop(room, None)
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
 
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""

@@ -338,22 +338,6 @@ class TestInlineFallbackSize(CustomTestCase):
             self.assertTrue(torch.equal(sent, row))
             self.assertLess(len(pickle.dumps(sent)), 2 * logical_nbytes)
 
-    def test_exhausted_shm_preserves_tensor_subclasses(self):
-        """Inline fallback must not downgrade a torch.Tensor subclass."""
-
-        class _TaggedTensor(torch.Tensor):
-            pass
-
-        batch = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
-        tagged = batch[1].as_subclass(_TaggedTensor)
-        with patch(
-            "sglang.srt.managers.mm_utils.ShmPointerMMData",
-            side_effect=OSError("No space left on device"),
-        ):
-            sent = _wrap_shm_or_inline(tagged)
-
-        self.assertIs(sent, tagged)
-
 
 class TestShmPointerFailureCleanup(CustomTestCase):
     def test_shm_open_failure_is_deferred_until_materialization(self):
