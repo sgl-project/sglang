@@ -450,8 +450,6 @@ TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 
 STEP_MAX_US = 2_000_000
-# Pause windows kept for prefill busy accounting.
-PAUSE_WINDOWS_MAX = 1024
 
 # Min wall-clock between load publishes on the spinning paths of on_idle (the
 # stalled no-batch path and the fully-idle path). Both spin without sleeping,
