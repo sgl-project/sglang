@@ -1267,6 +1267,8 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    # Vision attention, position embedding and rotary are per temporal patch.
+    encodes_video_frame_groups_independently = True
 
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
@@ -1389,6 +1391,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+    def video_embedding_bytes_per_token(self) -> int:
+        # The weights' element size; a quantized tower can only make this an underestimate.
+        return self.visual.out_hidden_size * self.visual.dtype.itemsize
 
     # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
     def get_num_deepstack_embeddings(self) -> int:

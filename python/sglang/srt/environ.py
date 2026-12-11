@@ -2103,6 +2103,12 @@ class Envs:
     # Multimodal processing
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+    # A video above this many tokens whose embedding the cache cannot hold is encoded frame
+    # group by frame group, only the groups a chunk touches; unset is the chunk size, <= 0 off.
+    SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
+    # Vision patches (by grid) one per-item encoder call packs, in whole items;
+    # a larger item, or one without a grid, runs alone. Unset means no limit.
+    SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)

@@ -17,6 +17,9 @@ import torch
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+)
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -428,6 +431,255 @@ def test_multimodal_mask_matches_broadcast_compare(n_ids, n_placeholders, ids_dt
     broadcast = (input_ids.unsqueeze(-1) == placeholders).any(-1).unsqueeze(-1)
     assert torch.equal(mask, broadcast)
     assert torch.equal(mask, torch.isin(input_ids, placeholders).unsqueeze(-1))
+
+
+# A long video: frame groups of GROUP_ROWS patch rows (4 patches per token), each
+# preceded by a two-token timestamp, as Qwen3-VL lays them out.
+GROUPS = 6
+GROUP_ROWS = 16
+GROUP_TOKENS = GROUP_ROWS // 4
+VIDEO_OFFSETS = [(2 + 6 * k, 5 + 6 * k) for k in range(GROUPS)]
+VIDEO_LEN = 2 + 6 * GROUPS
+VIDEO_CHUNKS = [(p, min(8, VIDEO_LEN - p)) for p in range(0, VIDEO_LEN, 8)]
+
+
+class _FrameGroupEncoder:
+    """Rows map to tokens locally, so any frame-group split is exact."""
+
+    encodes_video_frame_groups_independently = True
+
+    def __init__(self):
+        self.call_rows = []
+
+    def video_embedding_bytes_per_token(self):
+        return HIDDEN * 4
+
+    def get_video_feature(self, items):
+        self.call_rows.append(sum(item.feature.shape[0] for item in items))
+        return torch.cat(
+            [item.feature.reshape(-1, 4, HIDDEN).sum(dim=1) for item in items]
+        )
+
+
+def _make_video():
+    gen = torch.Generator().manual_seed(7)
+    return MultimodalDataItem(
+        modality=Modality.VIDEO,
+        hash=4242,
+        feature=torch.randn(GROUPS * GROUP_ROWS, HIDDEN, generator=gen),
+        offsets=list(VIDEO_OFFSETS),
+        model_specific_data={"video_grid_thw": torch.tensor([[GROUPS, 4, 4]])},
+    )
+
+
+def _expected_chunk(video, prefix_len, extend_len):
+    tokens = video.feature.reshape(-1, 4, HIDDEN).sum(dim=1)
+    rows = [
+        tokens[k * GROUP_TOKENS + (pos - start)]
+        for k, (start, end) in enumerate(VIDEO_OFFSETS)
+        for pos in range(start, end + 1)
+        if prefix_len <= pos < prefix_len + extend_len
+    ]
+    return torch.stack(rows) if rows else None
+
+
+def _run_video_chunks(encoder, video):
+    outs = []
+    for prefix_len, extend_len in VIDEO_CHUNKS:
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder.get_video_feature,
+            [video],
+            [0, 1],
+            [prefix_len],
+            [extend_len],
+            [VIDEO_OFFSETS],
+            torch.zeros(extend_len, dtype=torch.long),
+        )
+        outs.append(chunk)
+    return outs
+
+
+# The whole video's embedding takes 1536 bytes, a frame group's 256.
+@pytest.mark.parametrize("per_request", [False, True])
+@pytest.mark.parametrize("cache_bytes", [0, 1024])
+def test_long_video_encodes_only_the_frame_groups_each_chunk_touches(
+    monkeypatch, per_request, cache_bytes
+):
+    """A video longer than a chunk whose embedding the cache rejects must not be
+    re-encoded whole for every chunk."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    mm_schedule.init_mm_embedding_cache(cache_bytes)
+    encoder = _FrameGroupEncoder()
+    video = _make_video()
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_video_chunks(encoder, video)
+
+    _assert_chunks_equal(outs, [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS])
+    # A chunk of 8 tokens touches at most three frame groups.
+    assert max(encoder.call_rows) <= 3 * GROUP_ROWS
+    straddling = 0 if cache_bytes else len(VIDEO_CHUNKS) - 1
+    assert sum(encoder.call_rows) <= (GROUPS + straddling) * GROUP_ROWS
+
+
+def test_video_the_cache_can_hold_is_encoded_whole_once():
+    """Past the token threshold, a video whose embedding the cache holds is encoded
+    once and read from the cache by later chunks; groups would only add calls."""
+    mm_schedule.init_mm_embedding_cache(1536)
+    encoder = _FrameGroupEncoder()
+    video = _make_video()
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_video_chunks(encoder, video)
+
+    _assert_chunks_equal(outs, [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS])
+    assert encoder.call_rows == [GROUPS * GROUP_ROWS]
+
+
+def test_video_within_the_threshold_keeps_the_whole_video_call():
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    encoder = _FrameGroupEncoder()
+    video = _make_video()
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(
+        GROUPS * GROUP_TOKENS
+    ):
+        outs = _run_video_chunks(encoder, video)
+
+    _assert_chunks_equal(outs, [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS])
+    assert encoder.call_rows == [GROUPS * GROUP_ROWS]
+
+
+def test_encoder_calls_stay_within_the_patch_cap():
+    mm_schedule.init_mm_embedding_cache(0)
+    encoder = _FrameGroupEncoder()
+    video = _make_video()
+    with (
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(
+            2 * GROUP_ROWS + 1
+        ),
+    ):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder.get_video_feature,
+            [video],
+            [0, 1],
+            [0],
+            [VIDEO_LEN],
+            [VIDEO_OFFSETS],
+            torch.zeros(VIDEO_LEN, dtype=torch.long),
+        )
+
+    assert torch.equal(chunk, _expected_chunk(video, 0, VIDEO_LEN))
+    assert encoder.call_rows == [2 * GROUP_ROWS] * (GROUPS // 2)
+
+
+class _DeferredFeature:
+    """Stands in for a transport proxy that only the encoding rank reconstructs."""
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+
+class _DeferringFrameGroupEncoder(_FrameGroupEncoder):
+    """Reconstructs a deferred feature in place on first use, as the model does."""
+
+    def get_video_feature(self, items):
+        for item in items:
+            if isinstance(item.feature, _DeferredFeature):
+                item.feature = item.feature.tensor
+        return super().get_video_feature(items)
+
+
+def test_video_deferred_to_the_encoding_rank_keeps_one_path_across_chunks():
+    """A deferred feature is a proxy in chunk 1 and a tensor after it, on one rank
+    only; the split must not follow it, or ranks and chunks disagree."""
+    mm_schedule.init_mm_embedding_cache(0)
+    encoder = _DeferringFrameGroupEncoder()
+    video = _make_video()
+    expected = [_expected_chunk(video, p, n) for p, n in VIDEO_CHUNKS]
+    # A deferred item arrives hashed; its proxy cannot be hashed.
+    video.set_pad_value()
+    video.feature = _DeferredFeature(video.feature)
+    video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_video_chunks(encoder, video)
+
+    _assert_chunks_equal(outs, expected)
+    # Uncached, every chunk encodes the whole video; none of them splits it.
+    assert encoder.call_rows == [GROUPS * GROUP_ROWS] * len(VIDEO_CHUNKS)
+
+
+def test_split_and_packs_do_not_depend_on_whether_a_feature_is_materialized():
+    """Ranks hold the same items with features materialized on some only; any
+    difference in calls would desynchronize the encoder's collectives."""
+    mm_schedule.init_mm_embedding_cache(0)
+    tensor = torch.zeros(GROUPS * GROUP_ROWS, HIDDEN)
+    # Two images per call fit the cap.
+    images = [
+        MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=100 + k,
+            feature=torch.zeros(GROUP_ROWS, HIDDEN),
+            offsets=[(k * 8, k * 8 + 3)],
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 4, 4]])},
+        )
+        for k in range(4)
+    ]
+    plans = []
+    for materialized in (True, False):
+        video = _make_video()
+        video.feature = tensor if materialized else _DeferredFeature(tensor)
+        video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+        for image in images:
+            image.feature = (
+                image.feature
+                if materialized
+                else _DeferredFeature(torch.zeros(GROUP_ROWS, HIDDEN))
+            )
+        calls = []
+
+        def encode(items):
+            calls.append(len(items))
+            return [torch.zeros(GROUP_TOKENS, HIDDEN) for _ in items]
+
+        with (
+            mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+            mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(
+                2 * GROUP_ROWS
+            ),
+        ):
+            split = mm_schedule._split_long_videos(
+                _FrameGroupEncoder().get_video_feature, [video]
+            )
+            mm_schedule._encode_items_in_packs(
+                encode, images, [GROUP_TOKENS] * len(images), torch.device("cpu")
+            )
+        assert len(split) == 1 and split[0] is video
+        plans.append(calls)
+
+    assert plans == [[2, 2], [2, 2]]
+
+
+def test_split_threshold_defaults_to_the_chunk_size_and_turns_off_at_zero():
+    override = get_context().override_server_args(tp_size=1, chunked_prefill_size=8)
+    override.install()
+    try:
+        assert mm_schedule._video_split_min_tokens() == 8
+        with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(0):
+            assert mm_schedule._video_split_min_tokens() is None
+    finally:
+        override.restore()
+    override = get_context().override_server_args(tp_size=1, chunked_prefill_size=-1)
+    override.install()
+    try:
+        assert mm_schedule._video_split_min_tokens() is None
+    finally:
+        override.restore()
+
+
+def test_uneven_frame_group_spans_keep_the_whole_video():
+    video = _make_video()
+    start, end = video.offsets[-1]
+    video.offsets[-1] = (start, end + 1)
+    assert mm_schedule._video_frame_groups(video) is None
 
 
 if __name__ == "__main__":
