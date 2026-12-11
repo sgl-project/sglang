@@ -16,6 +16,7 @@ def _embedding_lora_a_kernel(
     vocab_size,
     rank,
     num_loras,
+    num_extra_tokens,
     # Strides
     w_stride_0,  # stride for lora index
     w_stride_1,  # stride for rank
@@ -43,55 +44,65 @@ def _embedding_lora_a_kernel(
     batch_id = tl.program_id(axis=1)
     token_idx = tl.program_id(axis=0)
 
-    w_index = tl.load(weight_indices + batch_id)
+    # int64 casts keep negative / huge indices from wrapping onto valid rows.
+    w_index = tl.load(weight_indices + batch_id).to(tl.int64)
+    # Negative adapter slot means "no adapter": the output row stays zero.
+    if w_index < 0:
+        return
     rank_val = tl.load(lora_ranks + w_index)
 
     # If rank is 0, skip
     if rank_val == 0:
         return
 
-    seg_start = tl.load(seg_indptr + batch_id)
+    seg_start = tl.load(seg_indptr + batch_id).to(tl.int64)
     seg_len = tl.load(seg_lens + batch_id)
 
     # Check if this token is within the segment
     if token_idx >= seg_len:
         return
 
-    # Load the token ID
-    token_id = tl.load(input_ids + seg_start + token_idx)
+    # Load the token ID (int64: ids may exceed the int32 range)
+    token_id = tl.load(input_ids + seg_start + token_idx).to(tl.int64)
+
+    # OOV / multimodal placeholder (>= vocab_size) or sentinel (< 0) ids must
+    # never index the weight table. Clamping to vocab_size - 1 would silently
+    # alias the last vocab token's LoRA weights onto them; instead they
+    # contribute exact 0.0, matching the base VocabParallelEmbedding.
+    is_base_token = (token_id >= 0) & (token_id < vocab_size)
+    safe_base_id = tl.where(is_base_token, token_id, 0)
+    is_extra_token = token_id >= vocab_size
+    extra_token_id = token_id - vocab_size
+    valid_extra = is_extra_token & (extra_token_id < num_extra_tokens)
+    safe_extra_id = tl.where(valid_extra, extra_token_id, 0)
 
     # Process in chunks of BLOCK_RANK dimensions
     num_blocks = tl.cdiv(rank_val, BLOCK_RANK)
 
     for block_id in range(num_blocks):
-        rank_offset = tl.arange(0, BLOCK_RANK) + block_id * BLOCK_RANK
+        rank_offset = (tl.arange(0, BLOCK_RANK) + block_id * BLOCK_RANK).to(tl.int64)
         rank_mask = rank_offset < rank_val
-
-        # Check if this is an extra token
-        is_extra_token = token_id >= vocab_size
 
         if HAS_EXTRA_EMBEDDINGS and is_extra_token:
             # Use extra embeddings
-            extra_token_id = token_id - vocab_size
             extra_emb_ptr = (
                 extra_embeddings
                 + w_index * extra_emb_stride_0
-                + extra_token_id * extra_emb_stride_1
+                + safe_extra_id * extra_emb_stride_1
                 + rank_offset * extra_emb_stride_2
             )
-            emb_values = tl.load(extra_emb_ptr, mask=rank_mask, other=0.0)
+            emb_values = tl.load(extra_emb_ptr, mask=rank_mask & valid_extra, other=0.0)
         else:
             # Use regular LoRA A weights
             # weights shape: (num_loras, rank, vocab_size)
             # We need to load weights[w_index, rank_offset, token_id]
-            token_id_clamped = tl.minimum(token_id, vocab_size - 1)
             weight_ptr = (
                 weights
                 + w_index * w_stride_0
                 + rank_offset * w_stride_1
-                + token_id_clamped * w_stride_2
+                + safe_base_id * w_stride_2
             )
-            emb_values = tl.load(weight_ptr, mask=rank_mask, other=0.0)
+            emb_values = tl.load(weight_ptr, mask=rank_mask & is_base_token, other=0.0)
 
         # Write to output
         output_ptr = (
@@ -138,12 +149,14 @@ def embedding_lora_a_fwd(
 
     if has_extra_embeddings:
         assert extra_embeddings.is_contiguous()
+        num_extra_tokens = extra_embeddings.shape[-2]
         extra_emb_stride = (
             extra_embeddings.stride(0),
             extra_embeddings.stride(1),
             extra_embeddings.stride(2),
         )
     else:
+        num_extra_tokens = 0
         # Create dummy tensor to satisfy Triton
         extra_embeddings = torch.empty(
             (1, 1, 1), device=input_ids.device, dtype=weights.dtype
@@ -157,6 +170,8 @@ def embedding_lora_a_fwd(
     )
 
     output = torch.zeros((S, rank), device=input_ids.device, dtype=weights.dtype)
+    if S == 0:
+        return output
 
     _embedding_lora_a_kernel[grid](
         input_ids,
@@ -166,6 +181,7 @@ def embedding_lora_a_fwd(
         vocab_size,
         rank,
         num_loras,
+        num_extra_tokens,
         weights.stride(0),
         weights.stride(1),
         weights.stride(2),
@@ -195,6 +211,7 @@ def _embedding_lora_a_tokens_kernel(
     lora_ranks,
     vocab_size,
     rank,
+    num_extra_tokens,
     w_stride_0,
     w_stride_1,
     w_stride_2,
@@ -208,24 +225,35 @@ def _embedding_lora_a_tokens_kernel(
 ):
     """One program per token; zero inactive rows and columns beyond live rank."""
     token = tl.program_id(axis=0)
-    slot = tl.load(token_lora_mapping + token)
-    has_adapter = slot >= 0
-    w_index = tl.where(has_adapter, slot, 0)
-    rank_val = tl.where(has_adapter, tl.load(lora_ranks + w_index), 0)
-    token_id = tl.load(input_ids + token)
+    # int64 cast keeps negative / huge slots from wrapping onto valid adapters.
+    slot = tl.load(token_lora_mapping + token).to(tl.int64)
+    # Negative slot = no adapter: the caller pre-zeroes the output row.
+    if slot < 0:
+        return
+    w_index = slot
+    rank_val = tl.load(lora_ranks + w_index)
+    if rank_val == 0:
+        return
+    token_id = tl.load(input_ids + token).to(tl.int64)
+    # OOV / placeholder ids (>= vocab_size) and sentinels (< 0) must never
+    # index the weight table: they produce exact zeros instead of aliasing the
+    # last vocab token via a clamp.
     is_extra_token = token_id >= vocab_size
-    token_id_clamped = tl.minimum(token_id, vocab_size - 1)
+    is_base_token = (token_id >= 0) & (token_id < vocab_size)
+    safe_base_id = tl.where(is_base_token, token_id, 0)
     extra_token_id = tl.maximum(token_id - vocab_size, 0)
+    valid_extra = is_extra_token & (extra_token_id < num_extra_tokens)
+    safe_extra_id = tl.where(valid_extra, extra_token_id, 0)
     for block_id in range(tl.cdiv(rank, BLOCK_RANK)):
-        rank_offset = tl.arange(0, BLOCK_RANK) + block_id * BLOCK_RANK
+        rank_offset = (tl.arange(0, BLOCK_RANK) + block_id * BLOCK_RANK).to(tl.int64)
         live = rank_offset < rank_val
         if HAS_EXTRA_EMBEDDINGS and is_extra_token:
             emb_values = tl.load(
                 extra_embeddings
                 + w_index * extra_emb_stride_0
-                + extra_token_id * extra_emb_stride_1
+                + safe_extra_id * extra_emb_stride_1
                 + rank_offset * extra_emb_stride_2,
-                mask=live,
+                mask=live & valid_extra,
                 other=0.0,
             )
         else:
@@ -233,8 +261,8 @@ def _embedding_lora_a_tokens_kernel(
                 weights
                 + w_index * w_stride_0
                 + rank_offset * w_stride_1
-                + token_id_clamped * w_stride_2,
-                mask=live,
+                + safe_base_id * w_stride_2,
+                mask=live & is_base_token,
                 other=0.0,
             )
         tl.store(
@@ -264,11 +292,15 @@ def embedding_lora_a_tokens_fwd(
     has_extra = extra_embeddings is not None
     if has_extra:
         assert extra_embeddings.is_contiguous()
+        num_extra_tokens = extra_embeddings.shape[-2]
         extra_emb_stride = tuple(extra_embeddings.stride())
     else:
+        num_extra_tokens = 0
         extra_embeddings = weights
         extra_emb_stride = (1, 1, 1)
-    output = torch.empty((S, rank), device=input_ids.device, dtype=weights.dtype)
+    # Zeroed: inactive slots (negative in the token->slot map) and invalid token
+    # ids early-return from the kernel, so rows must start as exact 0.0.
+    output = torch.zeros((S, rank), device=input_ids.device, dtype=weights.dtype)
     if S == 0:
         return output
     _embedding_lora_a_tokens_kernel[(S,)](
@@ -280,6 +312,7 @@ def embedding_lora_a_tokens_fwd(
         lora_ranks,
         vocab_size,
         rank,
+        num_extra_tokens,
         weights.stride(0),
         weights.stride(1),
         weights.stride(2),
