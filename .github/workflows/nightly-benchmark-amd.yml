@@ -48,7 +48,7 @@ on:
         required: false
         default: 'none'
         type: choice
-        options: [none, all, tp8-c1, tp8-c2, tp8-c4, tp4-c4, tp4-c8, tp4-c10, tp4-c12, tp4-c14, tp4-c16, tp4-dcp4-c16, tp4-dcp4-c24, tp4-dcp4-c40, tp4-dcp4-c48]
+        options: [none, all, tp4-c4, tp4-c8, tp4-c10, tp4-c12, tp4-c14, tp4-c16, tp4-dcp4-c16, tp4-dcp4-c24, tp4-dcp4-c40, tp4-dcp4-c48, tp8-c1, tp8-c2]
       minimax_m31_flash_point:
         description: 'MiniMax-M3.1-Flash DSpark point to run (none: skip the curve)'
         required: false
@@ -60,7 +60,7 @@ on:
         required: false
         default: 'none'
         type: choice
-        options: [none, all, tp8-c6, tp8-c10, tp8-c28, tp4-c28, tp4-c36, tp4-c40]
+        options: [none, all, tp8-c1, tp8-c4, tp8-c7, tp8-c17, tp8-c28, tp8-c32, tp4-c24, tp4-c28, tp4-c36, tp4-c48, tp4-c58]
       kimi_k31_pro_point:
         description: 'Kimi-K3.1-Pro MXFP4 DFlash point to run (none: skip the curve)'
         required: false
@@ -286,8 +286,8 @@ jobs:
           overwrite: true
 
   # ============================================================================
-  # GLM-5.2 MXFP4 with EAGLE MTP: both ends of each of the row's three arms (TP8
-  # on GPU KV, TP4 with HiCache host-DRAM offload, TP4 with DCP4), 6 points of
+  # GLM-5.2 MXFP4 with EAGLE MTP: the row's three arms (TP8 on GPU KV, TP4 with
+  # HiCache host-DRAM offload, TP4 with DCP4), 5 points of
   # 1.6-2.3 h each. The row's middle points are left out to keep the nightly
   # within the partition's day; dispatch runs any of them. The model must
   # already be in each perf-bench node's HF cache (see the test).
@@ -300,7 +300,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        point: ${{ fromJson(inputs.glm52_mxfp4_point && inputs.glm52_mxfp4_point != 'all' && format('["{0}"]', inputs.glm52_mxfp4_point) || '["tp8-c1", "tp8-c4", "tp4-c4", "tp4-c16", "tp4-dcp4-c16", "tp4-dcp4-c48"]') }}
+        point: ${{ fromJson(inputs.glm52_mxfp4_point && inputs.glm52_mxfp4_point != 'all' && format('["{0}"]', inputs.glm52_mxfp4_point) || '["tp8-c1", "tp4-c4", "tp4-c16", "tp4-dcp4-c16", "tp4-dcp4-c48"]') }}
     runs-on: linux-sglang-mi35x-perf-bench
     timeout-minutes: 610
     steps:
@@ -489,9 +489,8 @@ jobs:
 
   # ============================================================================
   # Muse Spark Open 816B MXFP4 with DFlash2: the whole row, both arms (TP8/EP8 on
-  # GPU KV, TP4/EP4 with HiCache host-DRAM offload), 6 points. The test pins its
-  # own InferenceX commit. The model and the draft must already be in each
-  # perf-bench node's HF cache (see the test).
+  # GPU KV, TP4/EP4 with HiCache host-DRAM offload), 11 points. The model and
+  # the draft must already be in each perf-bench node's HF cache (see the test).
   # SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D only changes how MoE weights are
   # loaded, as every MI35x nightly model load sets it.
   # ============================================================================
@@ -501,7 +500,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        point: ${{ fromJson(inputs.muse_spark_point && inputs.muse_spark_point != 'all' && format('["{0}"]', inputs.muse_spark_point) || '["tp8-c6", "tp8-c10", "tp8-c28", "tp4-c28", "tp4-c36", "tp4-c40"]') }}
+        point: ${{ fromJson(inputs.muse_spark_point && inputs.muse_spark_point != 'all' && format('["{0}"]', inputs.muse_spark_point) || '["tp8-c1", "tp8-c4", "tp8-c7", "tp8-c17", "tp8-c28", "tp8-c32", "tp4-c24", "tp4-c28", "tp4-c36", "tp4-c48", "tp4-c58"]') }}
     runs-on: linux-sglang-mi35x-perf-bench
     timeout-minutes: 610
     steps:
