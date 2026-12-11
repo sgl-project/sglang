@@ -106,6 +106,80 @@ class TestMoeWNA16QzerosShardUnderEP(CustomTestCase):
                     self.assertFalse(_load_qzeros(layer, weight, expert_id=0).any())
 
 
+def _pack_int32(values, bits):
+    per_word = 32 // bits
+    words = values.to(torch.int64).view(values.shape[0], -1, per_word)
+    packed = (words << (torch.arange(per_word) * bits)).sum(-1)
+    return torch.where(packed >= 2**31, packed - 2**32, packed).to(torch.int32)
+
+
+def _gptq_zero_layer(bits, checkpoint_format=None):
+    quant_config = SimpleNamespace(
+        has_zp=True,
+        linear_quant_method="gptq",
+        weight_bits=bits,
+        full_config={"checkpoint_format": checkpoint_format},
+    )
+    return SimpleNamespace(
+        quant_config=quant_config,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        intermediate_size_per_partition=INTERMEDIATE,
+        group_size_div_factor=1,
+        layer_id=0,
+        num_local_experts=1,
+        _map_global_expert_id_to_local_expert_id=lambda e: 0 if e == 0 else -1,
+    )
+
+
+def _loaded_gate_up_zeros(bits, stored, checkpoint_format=None):
+    """Load gate (w1) and up (w3) GPTQ qzeros, return the stored zero points."""
+    layer = _gptq_zero_layer(bits, checkpoint_format)
+    per_byte = 8 // bits
+    param = torch.nn.Parameter(
+        torch.zeros(
+            1, 2 * INTERMEDIATE // per_byte, HIDDEN // GROUP, dtype=torch.uint8
+        ),
+        requires_grad=False,
+    )
+    loader = MoeWNA16Method.get_weight_loader(layer, Mock())
+    for shard_id, values in zip(("w1", "w3"), stored):
+        loader(param, _pack_int32(values, bits), "experts.w13_qzeros", shard_id, 0)
+    if bits == 8:
+        return param.data[0].T
+    data = param.data[0]
+    return torch.stack([data & 0xF, data >> 4], dim=1).reshape(-1, data.shape[1]).T
+
+
+class TestMoeWNA16GptqZeroPoints(CustomTestCase):
+    def _stored(self, bits):
+        torch.manual_seed(0)
+        stored = torch.randint(0, 2**bits, (2, HIDDEN // GROUP, INTERMEDIATE))
+        stored[:, :, 0::2] = 2**bits - 1
+        stored[:, :, 1::4] = 2**bits - 2
+        return stored
+
+    def test_v1_zero_point_wraps_without_carry(self):
+        stored = self._stored(4)
+        with _topology(tp_size=1, ep_size=1, world_rank=0):
+            loaded = _loaded_gate_up_zeros(4, stored)
+        expected = torch.cat(list((stored + 1) & 0xF), dim=1)
+        self.assertTrue(torch.equal(loaded.to(torch.int64), expected))
+
+    def test_gptq_v2_zero_points_keep_their_value(self):
+        stored = self._stored(4)
+        with _topology(tp_size=1, ep_size=1, world_rank=0):
+            loaded = _loaded_gate_up_zeros(4, stored, "gptq_v2")
+        self.assertTrue(torch.equal(loaded.to(torch.int64), torch.cat(list(stored), 1)))
+
+    def test_8bit_zero_points_fill_both_gate_and_up(self):
+        stored = self._stored(8)
+        with _topology(tp_size=1, ep_size=1, world_rank=0):
+            loaded = _loaded_gate_up_zeros(8, stored)
+        expected = torch.cat(list((stored + 1) & 0xFF), dim=1)
+        self.assertTrue(torch.equal(loaded.to(torch.int64), expected))
+
+
 class TestMoeWNA16AwqWithoutDeviceCapability(CustomTestCase):
     def test_awq_reports_unsupported_device(self):
         """moe_wna16 + AWQ on a device without a compute capability is rejected with
@@ -118,6 +192,7 @@ class TestMoeWNA16AwqWithoutDeviceCapability(CustomTestCase):
         }
         with (
             patch.object(moe_wna16, "get_device_capability", return_value=(None, None)),
+            patch.object(moe_wna16, "is_xpu", return_value=False),
             self.assertRaisesRegex(ValueError, "not supported for the current GPU"),
         ):
             MoeWNA16Config.from_config(config)
