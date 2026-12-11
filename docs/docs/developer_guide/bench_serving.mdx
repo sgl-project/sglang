@@ -240,6 +240,7 @@ Printed after each run:
 - Total token throughput (tok/s) - includes both text and vision tokens
 - Total input text tokens and Total input vision tokens - per-modality breakdown
 - Concurrency: aggregate time of all requests divided by wall time
+- Client Queue Time (ms): mean/median/p99/max wait between a request's arrival and its dispatch, i.e. the time spent waiting for a `--max-concurrency` permit. TTFT, E2E and ITL start at dispatch and do not include it
 - End-to-End Latency (ms): mean/median/std/p99 per-request total latency
 - Time to First Token (TTFT, ms): mean/median/std/p99 for streaming mode
 - Inter-Token Latency (ITL, ms): mean/median/std/p95/p99/max between tokens
@@ -259,13 +260,15 @@ python3 -m sglang.benchmark.serving \
   --goodput ttft:500 tpot:50 e2el:20000
 ```
 
-Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2el` (end-to-end latency). A request is good if it succeeded and met every listed SLO; a single-token response has a TPOT of 0. The run then also prints:
+Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2el` (end-to-end latency), `queue_time` (client-side wait for a `--max-concurrency` permit). A request is good if it succeeded and met every listed SLO; a single-token response has a TPOT of 0. The run then also prints:
 
 - Request goodput (req/s): good requests per second
 - SLO attainment (%): good requests over all requests sent, so failed requests count as misses
 - One attainment line per listed SLO, which shows which SLO is the binding one
 
 Sweeping `--request-rate` and reading goodput gives the highest rate the deployment sustains within its SLOs: throughput keeps rising or flattens under overload, goodput peaks and then falls.
+
+`ttft`, `tpot` and `e2el` are measured from dispatch, after the client acquires a `--max-concurrency` permit, so they exclude the wait for that permit. When the cap binds, the run lasts longer than the offered rate implies while those three SLOs stay flat. Read the `Client Queue Time` section to see the wait, and add `queue_time` to `--goodput` to hold it to an SLO. For an open-loop rate sweep, leave `--max-concurrency` unset or set it at or above `--num-prompts` so it cannot bind.
 
 ### JSONL output format
 
@@ -275,12 +278,14 @@ When `--output-file` is set, one JSON object is appended per run. Base fields:
 - Duration and totals: completed, total_input_tokens, total_output_tokens, retokenized totals
 - Throughputs and latency statistics as printed in the console
 - `accept_length` when available (sglang)
+- `mean_queue_time_ms`, `median_queue_time_ms`, `p99_queue_time_ms`, `max_queue_time_ms`: client-side wait between arrival and dispatch, near zero when `--max-concurrency` does not bind
 - `goodput_slos_ms`, `request_goodput`, `slo_attainment`, `slo_attainment_by_metric` when `--goodput` is given
 
 With `--output-details`, an extended object also includes arrays:
 
 - `input_lens`, `output_lens`
 - `ttfts`, `itls` (per request: ITL arrays)
+- `queue_times` (per request: seconds between arrival and dispatch, `null` when unrecorded)
 - `generated_texts`, `errors`
 
 ### End-to-end examples

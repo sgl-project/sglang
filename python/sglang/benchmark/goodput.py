@@ -9,7 +9,7 @@ import msgspec
 if TYPE_CHECKING:
     from sglang.benchmark.serving import RequestFuncOutput
 
-GOODPUT_SLO_METRICS = ("ttft", "tpot", "e2el")
+GOODPUT_SLO_METRICS = ("ttft", "tpot", "e2el", "queue_time")
 
 
 class GoodputMetrics(msgspec.Struct, frozen=True):
@@ -37,6 +37,10 @@ def calculate_goodput(
             "ttft": output.ttft * 1000,
             "tpot": tpot * 1000,
             "e2el": output.latency * 1000,
+            # Opt-in SLO on client-side queueing (arrival -> dispatch), which the
+            # three dispatch-referenced SLOs above cannot see. Their definitions
+            # are unchanged; 0.0 when no arrival time was recorded.
+            "queue_time": (output.queue_time or 0.0) * 1000,
         }
         met = [name for name, slo in goodput_slos.items() if observed_ms[name] <= slo]
         for name in met:
