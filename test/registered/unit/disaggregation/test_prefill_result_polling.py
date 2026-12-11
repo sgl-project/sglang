@@ -803,7 +803,6 @@ class TestPrefillResultPolling(CustomTestCase):
                     def run_batch(self, batch):
                         end = int(batch.forward_iter)
                         req.extend_end = end
-                        req.unstashed_chunk = True
                         dst = (
                             self.chunked_reqs
                             if end < 12
@@ -886,7 +885,6 @@ class TestPrefillResultPolling(CustomTestCase):
                     def run_batch(self, batch):
                         if req in batch.reqs:
                             req.extend_end = batch.forward_iter
-                            req.unstashed_chunk = True
                             if req.owner_list is not self.chunked_reqs:
                                 move([req], self.chunked_reqs)
                             batch.chunked_req = req
@@ -1398,7 +1396,6 @@ class TestIntermediateChunkSend(CustomTestCase):
                 prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
             )
             scheduler.chunked_req = req
-            req.unstashed_chunk = True
             scheduler.checkpoint_disagg_prefill = Mock()
             scheduler.check_bootstrap = lambda req: True
             with (
@@ -1715,7 +1712,6 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         )
         req.kv.set_row_len(end)
         req.extend_end = end
-        req.unstashed_chunk = True
         still_chunking = end < input_len
         dst = self.chunked_reqs if still_chunking else self.prefill_launched_reqs
         if req.owner_list is not dst:

@@ -13,7 +13,6 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policies.planner import ChunkedReqPlan
 from sglang.srt.managers.scheduler_components.prefill_admission import (
-    ChunkedReqOutcome,
     PrefillAdder,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -268,10 +267,7 @@ class _AdderCase(CustomTestCase):
         if adder.new_chunked_req is not req:
             return True
         for _ in range(prompt):
-            outcome = self._adder(allocator).admit_chunked_req(
-                req, ChunkedReqPlan(limit=None)
-            )
-            if outcome is ChunkedReqOutcome.LAST_CHUNK:
+            if self._adder(allocator).add_chunked_req(req, ChunkedReqPlan()) is None:
                 self._write_chunk(allocator, req, held)
                 return True
             if req.extend_end <= req.prefix_len:
@@ -330,10 +326,12 @@ class TestAdmission(_AdderCase):
         if self.adder.new_chunked_req is not req:
             return True
         for _ in range(len(req.full_untruncated_fill_ids)):
-            outcome = self._adder(allocator, chunk=chunk).admit_chunked_req(
-                req, ChunkedReqPlan(limit=None)
-            )
-            if outcome is ChunkedReqOutcome.LAST_CHUNK:
+            if (
+                self._adder(allocator, chunk=chunk).add_chunked_req(
+                    req, ChunkedReqPlan()
+                )
+                is None
+            ):
                 self._write_chunk(allocator, req, held)
                 return True
             if req.extend_end <= req.prefix_len:

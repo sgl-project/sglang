@@ -88,9 +88,6 @@ from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indi
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    ChunkedReqOutcome,
-)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -945,15 +942,15 @@ class SchedulerDisaggregationPrefillMixin:
                 # pending and the post-forward check resolves it.
                 self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
 
-    def has_bootstrapped_waiting_chunk(self: Scheduler) -> bool:
-        """A bootstrapped request between two chunks whose next chunk found no
-        memory in the last admission pass."""
+    def has_bootstrapped_parked_chunk(self: Scheduler) -> bool:
+        """A bootstrapped request between two chunks that got no chunk in the
+        last admission pass: its extend_end stays at prefix_len."""
         req = self.chunked_req
         return (
             req is not None
-            and req.chunked_outcome is ChunkedReqOutcome.WAITED
             and not req.pending_bootstrap
             and not is_aborted(req)
+            and req.extend_end == req.prefix_len
         )
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
@@ -1713,12 +1710,13 @@ class SchedulerDisaggregationPrefillMixin:
                     and self.prefill_admission_no_token
                 ):
                     # Admission refused a request for lack of KV. A bootstrapped
-                    # one holds its decode reservation while parked KV keeps it
-                    # out: one parked request yields per refused pass.
+                    # one, waiting or a chunked prefill that waited or was
+                    # skipped, holds its decode reservation while parked KV
+                    # keeps it out: one parked request yields per refused pass.
                     self.prefill_admission_no_token = False
                     if (
                         self.has_bootstrapped_waiting_req()
-                        or self.has_bootstrapped_waiting_chunk()
+                        or self.has_bootstrapped_parked_chunk()
                     ):
                         self.optimistic_release_and_requeue(req)
                 continue
@@ -2033,10 +2031,11 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             if not hold_chunk:
-                computed = req.unstashed_chunk
+                # A parked chunk (add_chunked_req found no budget) leaves extend_end
+                # at prefix_len: it computed no new KV to checkpoint or send.
+                computed = req.extend_end > req.prefix_len
                 if computed:
                     self.checkpoint_disagg_prefill(req)
-                    req.unstashed_chunk = False
 
                 if not self.check_bootstrap(req):
                     # A failed bootstrap released the request, emptying the slot.

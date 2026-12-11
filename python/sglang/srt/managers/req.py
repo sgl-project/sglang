@@ -90,9 +90,6 @@ from sglang.srt.utils.weight_versions import (
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
-    from sglang.srt.managers.scheduler_components.prefill_admission import (
-        ChunkedReqOutcome,
-    )
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
@@ -397,11 +394,6 @@ class Req(ReqDllmMixin):
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
-        # The last admission pass's ruling on it as the unfinished chunked request.
-        self.chunked_outcome: Optional[ChunkedReqOutcome] = None
-        # A chunk that leaves it unfinished was admitted; its KV is not
-        # checkpointed yet.
-        self.unstashed_chunk = False
         self.dllm_initialized: bool = False
 
         self.session = session
@@ -1548,8 +1540,6 @@ class Req(ReqDllmMixin):
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
-        self.chunked_outcome = None
-        self.unstashed_chunk = False
         self.is_retracted = True
         self.retracted_stain = True
         self.input_token_logprobs = None

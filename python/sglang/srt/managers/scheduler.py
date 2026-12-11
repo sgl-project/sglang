@@ -338,7 +338,6 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
-    ChunkedReqOutcome,
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
@@ -4691,7 +4690,7 @@ class Scheduler(
             for reqs in [
                 *(b.reqs for b in inflight_batches if b is not None),
                 # A chunked request that ran no chunk in the last pass is in no
-                # batch, whether it waited for memory or the planner parked it.
+                # batch, whether it waited for memory or the planner skipped it.
                 self.chunked_reqs,
             ]:
                 for req in reqs:
@@ -4984,12 +4983,13 @@ class Scheduler(
             # only finished requests to running_batch.
             reqs_to_exclude.add(self.chunked_req)
 
+            # A parked chunk (add_chunked_req found no budget) leaves extend_end
+            # at prefix_len: it computed no new KV, so nothing to stash.
             if (
                 not self.chunked_req.pp_linker_verdict_pending
-                and self.chunked_req.unstashed_chunk
+                and self.chunked_req.extend_end > self.chunked_req.prefix_len
             ):
                 self.stash_chunked_request(self.chunked_req)
-                self.chunked_req.unstashed_chunk = False
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
@@ -5414,8 +5414,8 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            outcome = adder.admit_chunked_req(resumed_req, plan)
-            if outcome is ChunkedReqOutcome.LAST_CHUNK:
+            if adder.add_chunked_req(resumed_req, plan) is None:
+                # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
         if self.enable_lora:
@@ -5454,12 +5454,13 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
-        # A chunk that found no budget in this pass waits: admit no one ahead of
-        # it. One the planner parked has its rest reserved and lets others in.
+        # A parked chunk found no budget in this pass: admit no one ahead of it.
+        # One the planner skipped has its rest reserved and lets others in.
         chunk_waits = adder.chunked_req_waits
         if (
-            self.disaggregation_mode == DisaggregationMode.PREFILL
-            and self.has_bootstrapped_waiting_chunk()
+            chunk_waits
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.has_bootstrapped_parked_chunk()
         ):
             # No KV for the next chunk of a bootstrapped request: refused as well.
             self.prefill_admission_no_token = True
@@ -5668,7 +5669,7 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
-        # Only a chunk that ran is in this batch; a waiting or parked one is not.
+        # Only a chunked request that runs a chunk is in this batch.
         batch_chunked_req = (
             self.chunked_req if self.chunked_req in can_run_set else None
         )

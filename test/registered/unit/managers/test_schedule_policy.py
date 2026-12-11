@@ -8,7 +8,7 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.planner import (
-    FORCED_PARK_MAX_IN_A_ROW,
+    FORCED_SKIP_MAX_IN_A_ROW,
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
@@ -325,7 +325,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
             return planner.plan_chunked_req(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
-            ).limit
+            ).cap
 
         for works in ([512, 1024], [257], [3840]):
             with self.subTest(ranked_ahead=works):
@@ -361,29 +361,29 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             )
 
 
-class TestForcedChunkPark(_ServerArgsTestCase):
-    def parks(self, planner, passes):
+class TestForcedChunkSkip(_ServerArgsTestCase):
+    def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))
         return [
-            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0).park
+            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0).skip
             for _ in range(passes)
         ]
 
-    def test_forced_parks_agree_across_ranks_and_end(self):
-        """Every rank draws the same passes, and a request parked
-        FORCED_PARK_MAX_IN_A_ROW passes in a row runs in the next."""
+    def test_forced_skips_agree_across_ranks_and_end(self):
+        """Every rank draws the same passes, and a request skipped
+        FORCED_SKIP_MAX_IN_A_ROW passes in a row runs in the next."""
         for prob in (0.5, 1.0):
             with (
                 self.subTest(prob=prob),
-                envs.SGLANG_TEST_FORCE_PARK_CHUNK_PROB.override(prob),
+                envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.override(prob),
             ):
-                parks = self.parks(_make_planner("fcfs"), 64)
-                self.assertEqual(parks, self.parks(_make_planner("fcfs"), 64))
-                self.assertIn(True, parks)
+                skips = self.skips(_make_planner("fcfs"), 64)
+                self.assertEqual(skips, self.skips(_make_planner("fcfs"), 64))
+                self.assertIn(True, skips)
                 runs = [
-                    len(list(g)) for parked, g in itertools.groupby(parks) if parked
+                    len(list(g)) for skipped, g in itertools.groupby(skips) if skipped
                 ]
-                self.assertLessEqual(max(runs), FORCED_PARK_MAX_IN_A_ROW)
+                self.assertLessEqual(max(runs), FORCED_SKIP_MAX_IN_A_ROW)
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):

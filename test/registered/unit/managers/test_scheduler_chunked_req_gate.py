@@ -36,7 +36,6 @@ def _make_req(
     fill_ids: list,
     prefix_len: int,
     fill_len: int,
-    unstashed_chunk: bool,
 ) -> Req:
     req = Req.__new__(Req)
     req.rid = "test-req"
@@ -45,7 +44,6 @@ def _make_req(
     req.full_untruncated_fill_ids = array("q", fill_ids)
     req.prefix_len = prefix_len
     req.extend_end = fill_len
-    req.unstashed_chunk = unstashed_chunk
     req.host_hit_length = 0
     req.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
     req.skip_radix_cache_insert = False
@@ -117,14 +115,14 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
 
 
 class TestStashGatePreservesPrefix(CustomTestCase):
-    """The stash gate advances prefix_len iff a chunk ran and is not stashed
-    yet, and only once; a waiting chunk must be left untouched."""
+    """The stash gate advances prefix_len iff `fill_len > prefix_len`, i.e. the
+    chunk computed new KV; a parked chunk must be left untouched."""
 
     POOL_IDX = 4
     INITIAL_PREFIX_LEN = 8  # what was really cached last iter
     POST_RESET_FILL_LEN = 32  # length after init_next_round_input rebuilds
 
-    def _build(self, *, fill_len: int, unstashed_chunk: bool):
+    def _build(self, *, fill_len: int):
         enter_scope(self, published_topology())
         cache = _make_tree_cache()
         req = _make_req(
@@ -132,15 +130,14 @@ class TestStashGatePreservesPrefix(CustomTestCase):
             fill_ids=list(range(self.POST_RESET_FILL_LEN)),
             prefix_len=self.INITIAL_PREFIX_LEN,
             fill_len=fill_len,
-            unstashed_chunk=unstashed_chunk,
         )
         s = _scheduler_for_get_next_batch(tree_cache=cache, chunked_req=req)
         return s, req
 
-    def test_waiting_chunked_req_keeps_its_prefix(self):
-        # A waiting chunk computed no new KV, so the gate must skip stash
-        # and leave the prefix intact.
-        s, req = self._build(fill_len=self.INITIAL_PREFIX_LEN, unstashed_chunk=False)
+    def test_parked_chunked_req_keeps_its_prefix(self):
+        # A parked chunk has fill_len == prefix_len: no new KV was computed,
+        # so the gate must skip stash and leave the prefix intact.
+        s, req = self._build(fill_len=self.INITIAL_PREFIX_LEN)
 
         Scheduler.get_next_batch_to_run(
             s, running_batch=s.running_batch, last_batch=s.last_batch
@@ -150,14 +147,13 @@ class TestStashGatePreservesPrefix(CustomTestCase):
         s.tree_cache.checkpoint.assert_not_called()
 
     def test_scheduled_chunked_req_advances_prefix_via_real_stash(self):
-        # Symmetric guard against over-gating: a chunk that ran is stashed and
-        # advances prefix_len, once even if no pass decides it in between.
-        s, req = self._build(fill_len=self.POST_RESET_FILL_LEN, unstashed_chunk=True)
+        # Symmetric guard against over-gating: when fill_len has advanced past
+        # the cached prefix, stash must run and advance prefix_len.
+        s, req = self._build(fill_len=self.POST_RESET_FILL_LEN)
 
-        for _ in range(2):
-            Scheduler.get_next_batch_to_run(
-                s, running_batch=s.running_batch, last_batch=s.last_batch
-            )
+        Scheduler.get_next_batch_to_run(
+            s, running_batch=s.running_batch, last_batch=s.last_batch
+        )
 
         self.assertEqual(req.prefix_len, self.POST_RESET_FILL_LEN)
         s.tree_cache.checkpoint.assert_called_once_with(

@@ -150,15 +150,6 @@ class AddReqResult(Enum):
     UNSCHEDULABLE = auto()
 
 
-class ChunkedReqOutcome(Enum):
-    """An admission pass's ruling on the unfinished chunked request."""
-
-    RAN = auto()  # Its next chunk runs and more remain
-    LAST_CHUNK = auto()  # Its last chunk runs; it leaves the chunked queue
-    WAITED = auto()  # No budget for its next chunk (`chunked_req_waits`)
-    PARKED = auto()  # The planner parked it, its rest reserved
-
-
 @dataclass(frozen=True, slots=True)
 class _PrefillAdmission:
     prefix_len: int
@@ -273,7 +264,6 @@ class PrefillAdder:
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
-        self.chunked_req_limit: Optional[int] = None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -304,8 +294,11 @@ class PrefillAdder:
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
-        # The unfinished chunked request this pass ruled on (`admit_chunked_req`).
-        self.resumed_chunked_req: Optional[Req] = None
+        # The unfinished chunked request could not run this pass; only one is
+        # tracked, and others would take its room, so none is admitted.
+        self.chunked_req_waits = False
+        # The unfinished chunked request the planner skipped this pass.
+        self.skipped_chunked_req: Optional[Req] = None
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -418,28 +411,12 @@ class PrefillAdder:
         )
 
     @property
-    def chunked_req_waits(self) -> bool:
-        """The unfinished chunked request could not run this pass; only one is
-        tracked, and others would take its room, so none is admitted."""
-        req = self.resumed_chunked_req
-        return req is not None and req.chunked_outcome is ChunkedReqOutcome.WAITED
-
-    @property
-    def parked_chunked_prefill(self) -> Optional[Req]:
-        """The unfinished chunked request the planner parked this pass: it runs
-        no chunk but keeps its rest reserved, and admission stays open."""
-        req = self.resumed_chunked_req
-        if req is not None and req.chunked_outcome is ChunkedReqOutcome.PARKED:
-            return req
-        return None
-
-    @property
     def counted_reqs(self) -> List[Req]:
-        """The requests this pass counts toward request rows and adapters: those
-        it runs, and the chunked request the planner parked, which keeps its own."""
-        if self.parked_chunked_prefill is None:
+        """The requests this pass counts toward request rows, adapters and the
+        decode projection: those it runs, and a skipped chunked request."""
+        if self.skipped_chunked_req is None:
             return self.can_run_list
-        return [*self.can_run_list, self.parked_chunked_prefill]
+        return [*self.can_run_list, self.skipped_chunked_req]
 
     @property
     def rem_total_tokens(self):
@@ -936,29 +913,22 @@ class PrefillAdder:
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
     @capacity_decision
-    def admit_chunked_req(self, req: Req, plan: ChunkedReqPlan) -> ChunkedReqOutcome:
-        """Rule on the unfinished chunked request under the planner's plan:
-        park it, or add its next chunk. One that WAITED closes this pass."""
-        if plan.park:
-            self._park_chunked_prefill(req)
-            outcome = ChunkedReqOutcome.PARKED
-        else:
-            self.chunked_req_limit = plan.limit
-            if self._add_chunked_req(req) is None:
-                outcome = ChunkedReqOutcome.LAST_CHUNK
-            elif any(r is req for r in self.can_run_list):
-                outcome = ChunkedReqOutcome.RAN
-                req.unstashed_chunk = True
-            else:
-                outcome = ChunkedReqOutcome.WAITED
-        req.chunked_outcome = outcome
-        self.resumed_chunked_req = req
-        return outcome
+    def add_chunked_req(self, req: Req, plan: ChunkedReqPlan):
+        """Add the unfinished chunked request's next chunk; returns it while it is
+        unfinished. Returned but not added, it waits and closes this pass, unless
+        the planner skipped it."""
+        if plan.skip:
+            self._reserve_chunked_rest(req)
+            self.skipped_chunked_req = req
+            return req
+        result = self._add_chunked_req(req, plan.cap)
+        if result is req and not any(r is req for r in self.can_run_list):
+            self.chunked_req_waits = True
+        return result
 
-    def _park_chunked_prefill(self, req: Req) -> None:
-        """Hold the unfinished chunked request out of this pass. It runs no
-        chunk, but its rest and decode are reserved as a capped chunk's are, so
-        the requests admitted after it cannot take the KV its later chunks need."""
+    def _reserve_chunked_rest(self, req: Req) -> None:
+        """Reserve a skipped chunked request's unfinished rest and decode, so
+        the requests admitted after it cannot take the KV it still needs."""
         self._update_prefill_budget(
             0,
             0,
@@ -974,7 +944,7 @@ class PrefillAdder:
             commit_unfinished=True,
         )
 
-    def _add_chunked_req(self, req: Req):
+    def _add_chunked_req(self, req: Req, cap: Optional[int]):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -1008,9 +978,9 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
-        if self.chunked_req_limit is not None:
-            assert self.chunked_req_limit > 0
-            limit = self.chunked_req_limit
+        if cap is not None:
+            assert cap > 0
+            limit = cap
             if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
                 # A cut below the grid waits: the room kept for shorter
                 # requests must leave the continuation one grid unit.
@@ -1088,7 +1058,7 @@ class PrefillAdder:
             admitted_chunk_limit=_rem_tokens,
             # Under a chunk cap, requests are admitted after a chunk cut short;
             # holding its rest and decode keeps them off the KV later passes need.
-            commit_unfinished=truncated and self.chunked_req_limit is not None,
+            commit_unfinished=truncated and cap is not None,
         )
 
         # Return if chunked prefill not finished
@@ -1112,7 +1082,7 @@ class PrefillAdder:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
 
     def _decode_projection(self, req: Req) -> DecodeProjection:
-        running, admitted = self._running_reqs(), [*self.can_run_list, req]
+        running, admitted = self._running_reqs(), [*self.counted_reqs, req]
         # Paths are read fresh for each candidate: an earlier candidate's
         # match may have split a node on a running path.
         return DecodeProjection(
@@ -1130,7 +1100,7 @@ class PrefillAdder:
             self._running_decode_tokens = self._exact_tokens(
                 running
             ) + self._estimated_tokens(running, running=True)
-        admitted = [*self.can_run_list, req]
+        admitted = [*self.counted_reqs, req]
         return DecodeProjection.at_once(
             self._running_decode_tokens
             + self._exact_tokens(admitted)
@@ -1142,10 +1112,11 @@ class PrefillAdder:
 
     def _paged_input(self, req: Req) -> int:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
-        its overhead and slot reserve, and each admitted chunk's rest."""
+        its overhead and slot reserve, and each admitted or skipped chunk's
+        rest."""
         rests = sum(
             self._storage_tokens(rest, prefix_tokens=r.extend_end)
-            for r in self.can_run_list
+            for r in self.counted_reqs
             if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
         )
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -1229,11 +1200,11 @@ class PrefillAdder:
 
     def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
         # Running work, admitted prefills (including continuing chunks), a
-        # parked chunked prefill and KV awaiting a decode transfer can release
+        # skipped chunked request and KV awaiting a decode transfer can release
         # capacity. Only idle budget failures should force recomputation.
         if (
             self.can_run_list
-            or self.parked_chunked_prefill is not None
+            or self.skipped_chunked_req is not None
             or (self.running_batch is not None and self.running_batch.reqs)
             or self.kv_awaiting_transfer
         ):
@@ -1519,7 +1490,7 @@ class PrefillAdder:
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
             if has_chunked_req:
                 # Only one unfinished chunked request can be tracked; a
-                # continuation cut short by memory, or parked, leaves chunk
+                # continuation cut short by memory, or skipped, leaves chunk
                 # budget to spare.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
@@ -1593,7 +1564,6 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
-            req.unstashed_chunk = True
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,

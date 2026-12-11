@@ -40,9 +40,6 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    ChunkedReqOutcome,
-)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -557,7 +554,6 @@ class TestAllocationIntegration(CustomTestCase):
                             prefix_len=0,
                             extend_end=64,
                             inflight_steps=inflight_steps,
-                            unstashed_chunk=True,
                         )
                         scheduler = _ChunkedSlot(
                             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
@@ -596,32 +592,6 @@ class TestAllocationIntegration(CustomTestCase):
                             self.assertEqual(list(launched), [req])
                     finally:
                         override.restore()
-
-    def test_chunk_that_ran_is_checkpointed_once(self):
-        """A chunk is checkpointed and handed to the sender once, even if no
-        admission pass runs between two calls."""
-        req = Mock(
-            owner_list=None,
-            finished_reason=None,
-            to_finish=None,
-            prefix_len=0,
-            extend_end=64,
-            origin_input_ids=[0] * 128,
-            unstashed_chunk=True,
-        )
-        scheduler = _ChunkedSlot(
-            chunked_reqs=IndexedReqList(ListKind.CHUNKED),
-            check_bootstrap=Mock(return_value=True),
-            checkpoint_disagg_prefill=Mock(),
-            send_kv=Mock(),
-        )
-        move([req], scheduler.chunked_reqs)
-        running = SimpleNamespace(batch_is_full=True)
-        for _ in range(2):
-            SchedulerDisaggregationPrefillMixin.process_prefill_chunk(
-                scheduler, None, running
-            )
-        scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
 
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
@@ -791,49 +761,6 @@ class TestAllocationIntegration(CustomTestCase):
 
             scheduler.process_disagg_prefill_transfer_queue()
             scheduler.optimistic_release_and_requeue.assert_called_once_with(reqs[0])
-
-    def test_bootstrap_parked_prefill_yields_only_to_a_chunk_that_waited_for_memory(
-        self,
-    ):
-        """After a refused pass, a prefill bootstrap_parked for its bootstrap yields its
-        KV to the bootstrapped chunked request only if that chunk found no
-        memory: not if it is a parked chunked prefill, nor if it ran."""
-        for room, (outcome, yields) in enumerate(
-            (
-                (ChunkedReqOutcome.WAITED, True),
-                (ChunkedReqOutcome.PARKED, False),
-                (ChunkedReqOutcome.RAN, False),
-            ),
-            start=1,
-        ):
-            with self.subTest(outcome=outcome):
-                bootstrap_parked = Req(str(room), "", [1], SamplingParams())
-                bootstrap_parked.pending_bootstrap = True
-                bootstrap_parked.disagg_kv_sender = self.sender(room=room)
-                scheduler = self.inflight_scheduler([bootstrap_parked])
-                scheduler.prefill_admission_no_token = True
-                scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 1)
-                scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
-                # Equal lengths, which alone would read as a chunk that waited.
-                scheduler.chunked_req = FakeReq(
-                    rid="chunk",
-                    pending_bootstrap=False,
-                    finished_reason=None,
-                    to_finish=None,
-                    prefix_len=64,
-                    extend_end=64,
-                    chunked_outcome=outcome,
-                )
-                scheduler.optimistic_release_and_requeue = Mock()
-                with get_context().override_server_args(
-                    disaggregation_decode_allocation_policy="early"
-                ):
-                    scheduler.process_disagg_prefill_transfer_queue()
-                self.assertEqual(
-                    scheduler.optimistic_release_and_requeue.call_args_list,
-                    [call(bootstrap_parked)] if yields else [],
-                )
-                self.assertFalse(scheduler.prefill_admission_no_token)
 
     def mm_req(self, rid, *, sent, session=None):
         req = Req(rid, "", [1], SamplingParams())

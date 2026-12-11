@@ -255,8 +255,8 @@ class TestRunningTimeout(CustomTestCase):
         self.assertEqual([a.rid for a in aborts], ["stale"])
 
     def test_chunked_req_outside_any_batch_times_out(self):
-        """A chunked request that waits for memory pass after pass leaves every
-        batch; it still times out."""
+        """A chunked request that waits for memory or is skipped pass after pass
+        leaves every batch; it still times out."""
         stale = _req("stale", forward_entry=time.perf_counter() - 10)
         s = _scheduler([])
         move([stale], s.chunked_reqs)

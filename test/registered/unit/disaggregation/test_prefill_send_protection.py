@@ -196,7 +196,6 @@ def _drive(
         )
         req.kv.set_row_len(end)
         req.extend_end = end
-        req.unstashed_chunk = True
         if unpublished:
             scheduler.checkpoint_disagg_prefill(req)
         elif end < len(tokens):

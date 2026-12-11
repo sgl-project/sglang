@@ -51,13 +51,13 @@ class TestMixedChunkedPrefillNoRadixCache(TestMixedChunkedPrefill):
     ]
 
 
-class TestMixedChunkedPrefillParked(TestMixedChunkedPrefill):
-    """The unfinished chunked prefill is parked at random passes, running no
+class TestMixedChunkedPrefillSkipped(TestMixedChunkedPrefill):
+    """The unfinished chunked prefill is skipped at random passes, running no
     chunk while other requests are admitted, and resumes later."""
 
     @classmethod
     def setUpClass(cls):
-        with envs.SGLANG_TEST_FORCE_PARK_CHUNK_PROB.override(0.5):
+        with envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.override(0.5):
             super().setUpClass()
 
 

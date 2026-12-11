@@ -247,7 +247,7 @@ class TestUniboostChunkLimit(UniboostTestBase):
         with patch.object(PrefillAdder, "_replay_len", return_value=0):
             return planner.plan_chunked_req(
                 chunked, waiting_queue, 8192, 16, processed_tokens=0
-            ).limit
+            ).cap
 
     def test_reserves_budget_for_requests_ranked_ahead(self):
         self.assertEqual(
