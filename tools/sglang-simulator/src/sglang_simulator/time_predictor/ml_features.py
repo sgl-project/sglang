@@ -73,3 +73,34 @@ def extract_ml_features(
         int(all(value == 1 for value in extend_lengths)),
         int(any(value > 1 for value in extend_lengths)),
     ]
+
+
+STEP_FEATURE_NAMES = (
+    *ML_FEATURE_NAMES,
+    "attn_dp_size",
+    "active_ranks",
+    "max_rank_tokens",
+    "max_rank_attn_flops",
+    "max_rank_batch_size",
+)
+
+
+def extract_step_features(
+    rank_lengths: Sequence[tuple[Sequence[int], Sequence[int]]],
+) -> list[float]:
+    """Global token work for the shared MoE plus the busiest attention replica."""
+    extend, past = [], []
+    tokens, flops, sizes = [], [], []
+    for exts, pasts in rank_lengths:
+        extend.extend(exts)
+        past.extend(pasts)
+        tokens.append(sum(exts))
+        flops.append(sum(e * (p + e / 2) for e, p in zip(exts, pasts, strict=True)))
+        sizes.append(len(exts))
+    return extract_ml_features(extend, past) + [
+        len(sizes),
+        sum(size > 0 for size in sizes),
+        max(tokens),
+        max(flops),
+        max(sizes),
+    ]

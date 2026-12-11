@@ -711,6 +711,17 @@ class MultimodalInputs:
             ).to(device=device, dtype=torch.int64)
         return self.mrope_position_delta_device_cache
 
+    @staticmethod
+    def fit_mrope_positions(positions: torch.Tensor, length: int) -> torch.Tensor:
+        """``positions`` cut to ``length`` tokens, or extended to it with text
+        positions after its last."""
+        positions = positions[:, :length]
+        start = positions.max() + 1 if positions.numel() else 0
+        text = torch.arange(
+            length - positions.shape[1], dtype=positions.dtype, device=positions.device
+        ).expand(3, -1)
+        return torch.cat([positions, text + start], dim=1)
+
     def release_features(self):
         """Release feature tensors to free GPU memory."""
         for item in self.mm_items:

@@ -40,6 +40,11 @@ on:
 # Workflow-level env is NOT inherited from the caller in reusable workflows (verified by CI test).
 # The github context (including github.event_name) IS inherited from the caller.
 env:
+  # Trial branch: each job installs into its own /tmp venv, removed by the cleanup step.
+  USE_VENV: "1"
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
   NCCL_NVLS_ENABLE: "0"
   SGLANG_CUDA_COREDUMP: "1"
@@ -144,6 +149,10 @@ jobs:
           fi
           cd test/
           python3 run_suite.py --hw cuda --suite "base-b-kernel-$SUITE" "${suite_args[@]}" $CONTINUE_ON_ERROR_FLAG
+
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
 
       - name: Upload kernel benchmark records
         if: ${{ always() && matrix.kernel_bench }}
