@@ -267,6 +267,9 @@ class SchedulerWeightUpdaterManager:
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
                 return error
+            # a stage that holds no draft has no draft runner to reject below
+            if self._draft_update_error is not None:
+                return self._draft_update_error
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -419,13 +422,6 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        if (
-            "draft" in _parse_runner_selector(recv_req.selector)
-            and self._draft_update_error is not None
-        ):
-            return BeginWeightUpdateReqOutput(
-                success=False, message=self._draft_update_error
-            )
         if error := self._weight_update_error("begin_weight_update", recv_req.selector):
             return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
@@ -479,10 +475,10 @@ class SchedulerWeightUpdaterManager:
         runners = self._select_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("plugin_weight_update")
-            if rejection is not None:
-                return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        if error := self._weight_update_error(
+            "plugin_weight_update", recv_req.selector
+        ):
+            return PluginWeightUpdateReqOutput(success=False, message=error)
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,

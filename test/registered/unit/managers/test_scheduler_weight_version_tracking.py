@@ -405,14 +405,13 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
 
-    def test_pp_stage_without_draft_rejects_a_repacked_draft_session(self):
-        """PP2: a stage holding no draft must not accept a session the draft's stage rejects."""
+    def _pp_stage_without_repacked_draft(self, target):
+        """PP2 stage 0: no draft worker here; the last stage's draft is QuACK-repacked."""
         updater_module = "sglang.srt.managers.scheduler_components.weight_updater"
 
         def last_stage_draft_repacked(flag, op, group):
             flag.fill_(1)
 
-        target = _runner()
         with (
             patch(
                 f"{updater_module}.get_device",
@@ -430,24 +429,91 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
                 "torch.distributed.all_reduce", side_effect=last_stage_draft_repacked
             ) as all_reduce,
         ):
-            # stage 0: the draft worker holds no runner here
             manager = self._build_manager(target, None, has_speculative_draft=True)
         self.assertEqual(all_reduce.call_args.kwargs["group"], "pp")
-        with patch(
-            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
-            return_value=False,
-        ):
-            rejected = manager.begin_weight_update(
-                BeginWeightUpdateReqInput(selector="all")
-            )
-            self.assertFalse(rejected.success)
-            self.assertIn("SGLANG_USE_QUACK_W4A16", rejected.message)
-            target.weight_updater.begin_weight_update.assert_not_called()
-            # the bf16 target alone stays updatable on every stage
-            accepted = manager.begin_weight_update(
-                BeginWeightUpdateReqInput(selector="target")
-            )
+        return manager
+
+    def test_pp_stage_without_draft_rejects_a_repacked_draft_session(self):
+        """PP2: a stage holding no draft must not accept a session the draft's stage rejects."""
+        target = _runner()
+        manager = self._pp_stage_without_repacked_draft(target)
+        rejected = manager.begin_weight_update(
+            BeginWeightUpdateReqInput(selector="all")
+        )
+        self.assertFalse(rejected.success)
+        self.assertIn("SGLANG_USE_QUACK_W4A16", rejected.message)
+        target.weight_updater.begin_weight_update.assert_not_called()
+        # the bf16 target alone stays updatable on every stage
+        accepted = manager.begin_weight_update(
+            BeginWeightUpdateReqInput(selector="target")
+        )
         self.assertTrue(accepted.success)
+
+    def test_pp_stage_without_draft_rejects_every_update_selecting_a_repacked_draft(
+        self,
+    ):
+        """PP2: the session-less paths and a per-request selector reach the draft too;
+        stage 0 must reject them before it writes the target, as the draft's stage does."""
+        handlers = {"ici": lambda *, context, payload: [("w", object())]}
+        platform = patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
+            SimpleNamespace(get_weight_update_handlers=lambda: handlers),
+        )
+        platform.start()
+        self.addCleanup(platform.stop)
+        # path -> (needs a session, call, the target write it must not reach)
+        calls = {
+            "disk": (
+                False,
+                lambda m, selector: m.update_weights_from_disk(_request()),
+                "update_weights_from_disk",
+            ),
+            "ipc": (
+                False,
+                lambda m, selector: m.update_weights_from_ipc(_request()),
+                "update_weights_from_ipc",
+            ),
+            "tensor": (
+                True,
+                lambda m, selector: m.update_weights_from_tensor(
+                    _request(selector=selector)
+                ),
+                "update_weights_from_tensor",
+            ),
+            "distributed": (
+                True,
+                lambda m, selector: m.update_weights_from_distributed(
+                    _request(selector=selector)
+                ),
+                "receive_weights_from_distributed",
+            ),
+            "plugin": (
+                True,
+                lambda m, selector: m.plugin_weight_update(
+                    PluginWeightUpdateReqInput(handler="ici", selector=selector)
+                ),
+                "load_weights_from_distributed",
+            ),
+        }
+        for path, (session, call, write) in calls.items():
+            with self.subTest(path=path):
+                target = _runner()
+                manager = self._pp_stage_without_repacked_draft(target)
+                if session:
+                    # a target-only session is accepted; each request selects again
+                    manager._session = _WeightUpdateSession(selector="target")
+                self.recorded.clear()
+
+                rejected = call(manager, "all")
+
+                self.assertFalse(rejected.success)
+                self.assertIn("SGLANG_USE_QUACK_W4A16", rejected.message)
+                getattr(target.weight_updater, write).assert_not_called()
+                self.assertEqual(self.recorded, [])
+                if session:
+                    # the bf16 target alone stays updatable on every stage
+                    self.assertTrue(call(manager, "target").success)
+                    getattr(target.weight_updater, write).assert_called_once()
 
     def test_shared_draft_weights_reject_updates_before_target_mutation(self):
         for selector in ("all", "target", "draft"):
