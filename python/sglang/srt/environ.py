@@ -931,6 +931,10 @@ class Envs:
     # Distributed and model-parallel runtime
     # ===================================================================
     SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS = EnvBool(False)
+    # Internal: the launcher's GPU id for a process pinned by
+    # SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS, which sees its GPU as 0. Set by
+    # maybe_reindex_device_id around spawn; users should not set it.
+    SGLANG_ASSIGNED_GPU_ID = EnvInt(None)
     # Trust the driver's P2P report instead of probing each peer in a subprocess.
     SGLANG_SKIP_P2P_CHECK = EnvBool(False)
     # Launch on node_rank >= 1 blocks until its schedulers exit; False returns

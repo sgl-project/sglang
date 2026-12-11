@@ -1498,7 +1498,12 @@ def maybe_reindex_device_id(gpu_id: int) -> Iterator[int]:
         yield gpu_id
         return
 
-    with current_platform.reindex_device_id(gpu_id) as reindexed_device_id:
+    # The child sees its GPU as 0; record the launcher's id so per-GPU maps
+    # (--disaggregation-ib-device) keep the keys they have without the env var.
+    with (
+        envs.SGLANG_ASSIGNED_GPU_ID.override(gpu_id),
+        current_platform.reindex_device_id(gpu_id) as reindexed_device_id,
+    ):
         yield reindexed_device_id
 
 

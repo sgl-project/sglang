@@ -88,6 +88,10 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
     2. New format: {0: "ib0, ib1", 1: "ib2, ib3", 2: "ib4"}
     3. JSON file: path to a JSON file containing the mapping
 
+    Mapping keys are the launcher's GPU ids. With
+    SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS every process sees its GPU as 0, so the
+    lookup uses the id maybe_reindex_device_id recorded for it instead.
+
     Args:
         ib_device_str: The original IB device string or path to JSON file
         gpu_id: The GPU ID to get devices for
@@ -101,6 +105,11 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 
     if isinstance(parsed_config, str):
         return parsed_config
+
+    if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get():
+        assigned_gpu_id = envs.SGLANG_ASSIGNED_GPU_ID.get()
+        if assigned_gpu_id is not None:
+            gpu_id = assigned_gpu_id
 
     if gpu_id in parsed_config:
         return parsed_config[gpu_id]
