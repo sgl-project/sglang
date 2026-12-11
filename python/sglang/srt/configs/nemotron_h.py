@@ -18,6 +18,7 @@
 """NemotronH model configuration"""
 
 import copy
+import inspect
 from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
@@ -542,6 +543,13 @@ class NemotronHConfig(PretrainedConfig):
         return self.n_routed_experts
 
 
+# The count a checkpoint gets when it declares none, read from the base class
+# so the two cannot drift apart.
+_N_ROUTED_EXPERTS_DEFAULT = (
+    inspect.signature(NemotronHConfig.__init__).parameters["n_routed_experts"].default
+)
+
+
 class NemotronHPuzzleConfig(NemotronHConfig):
     model_type = "nemotron_h_puzzle"
     has_no_defaults_at_init = True
@@ -554,12 +562,32 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        # The base class always sets the class default 8; a checkpoint that
-        # declares no top-level count has to stay distinguishable from one that
-        # declares 8, because no count at either level is an error.
         self.n_routed_experts = kwargs.get("n_routed_experts")
         self.block_configs = block_configs
         self.mtp_block_configs = mtp_block_configs
+
+    @property
+    def n_routed_experts(self) -> int:
+        """The count the checkpoint declares, else the base class default.
+
+        Readers of the public attribute (LoRA, elastic expert backup) keep
+        seeing what they see on a config that has no Puzzle layout, and an
+        undeclared count stays distinguishable from a declared 8 because no
+        count at either level is an error.
+        """
+        count = self._declared_n_routed_experts
+        return _N_ROUTED_EXPERTS_DEFAULT if count is None else count
+
+    @n_routed_experts.setter
+    def n_routed_experts(self, count: int | None) -> None:
+        self._declared_n_routed_experts = count
+
+    def to_dict(self) -> dict[str, Any]:
+        config = super().to_dict()
+        # config.json carries the declared count under the public name, null
+        # when the checkpoint declares none, and never the storage name.
+        config["n_routed_experts"] = config.pop("_declared_n_routed_experts")
+        return config
 
     def get_nemotron_h_config_for_layer(self, layer_idx: int) -> NemotronHConfig:
         layer_config = copy.copy(self)
@@ -584,7 +612,7 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         """A block key overrides the top-level count; null or missing falls back to it."""
         count = block.get("n_routed_experts")
         if count is None:
-            count = self.n_routed_experts
+            count = self._declared_n_routed_experts
         if count is None:
             block_list = (
                 "mtp_block_configs"

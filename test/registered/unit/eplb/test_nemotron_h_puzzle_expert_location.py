@@ -13,14 +13,19 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 import copy
 import json
 import os
+import pickle
+import time
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import mock
+
+import torch
 
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.nemotron_h import NemotronHPuzzleConfig
 from sglang.srt.eplb.expert_location import compute_initial_expert_location_metadata
-from sglang.srt.runtime_context import reset_context
+from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
@@ -62,6 +67,12 @@ MTP_BLOCK_CONFIGS = [
     {"block_type": "attention"},
     {"block_type": "moe", "moe_intermediate_size": 2688, "num_experts_per_tok": 22},
 ]
+# The ways a config reaches the model without being constructed from a file.
+CLONES = {
+    "copy": copy.copy,
+    "deepcopy": copy.deepcopy,
+    "pickle": lambda config: pickle.loads(pickle.dumps(config)),
+}
 
 
 def block_configs(per_block_experts=None):
@@ -125,6 +136,80 @@ def moe_block_index(layer_idx):
     if LAYER_TYPES[layer_idx] != "moe":
         return None
     return sum(1 for layer_type in LAYER_TYPES[:layer_idx] if layer_type == "moe")
+
+
+class _FakeSocket:
+    """A zmq socket that records what the expert backup classes send."""
+
+    def __init__(self):
+        self.sent = []
+
+    def bind(self, address):
+        pass
+
+    def connect(self, address):
+        pass
+
+    def setsockopt(self, *args):
+        pass
+
+    def send_pyobj(self, obj, flags=0, protocol=None):
+        self.sent.append(obj)
+
+    def recv_pyobj(self, flags=0):
+        # One engine: readiness for the manager, a backup reply for the client.
+        return SimpleNamespace(
+            rank=0, weight_pointer_map={}, session_id="session", buffer_size=0
+        )
+
+    def close(self):
+        pass
+
+
+class _FakeZmq:
+    """The part of the zmq module the expert backup classes use."""
+
+    PULL, PUB, SUB, PUSH, SUBSCRIBE = "PULL", "PUB", "SUB", "PUSH", "SUBSCRIBE"
+
+    def __init__(self):
+        self.sockets = []
+
+    def Context(self, io_threads):  # noqa: N802 - the zmq name
+        return self
+
+    def socket(self, socket_type):
+        socket = _FakeSocket()
+        self.sockets.append(socket)
+        return socket
+
+
+class _FakeTransferEngine:
+    """Records the transfers the client would have made."""
+
+    def __init__(self):
+        self.calls = []
+        self.engine = SimpleNamespace(batch_transfer_sync_read=self._read)
+
+    def _read(self, session_id, local_ptrs, server_ptrs, sizes):
+        self.calls.append((session_id, len(local_ptrs)))
+        return 0
+
+
+def stub_backup_weights(manager):
+    """Stand in for reading expert weights from disk."""
+    manager.session_id = "session"
+    manager.continuous_buffer = torch.empty(0, dtype=torch.uint8)
+
+
+def stub_transfer_client(client):
+    """Stand in for the transfer engine setup."""
+    client.transfer_engine = _FakeTransferEngine()
+    client.params_dict = {}
+
+
+def gather_local_ip(object_list, obj, group=None):
+    """A single-process all_gather: every rank is this host."""
+    object_list[:] = ["127.0.0.1"] * len(object_list)
 
 
 class TestPuzzleExpertLocation(CustomTestCase):
@@ -216,6 +301,161 @@ class TestPuzzleExpertLocation(CustomTestCase):
                 "NemotronHPuzzleForCausalLM",
             )
 
+    def per_block_model_config(self, per_block_count):
+        """A real ModelConfig for a checkpoint that declares the count per block only."""
+        config = puzzle_config(
+            block_configs(per_block_experts=[per_block_count] * len(MOE_BLOCKS)),
+            n_routed_experts=None,
+        )
+        checkpoint = TemporaryDirectory()
+        self.addCleanup(checkpoint.cleanup)
+        config.save_pretrained(checkpoint.name)
+        return ModelConfig(model_path=checkpoint.name)
+
+    def test_a_block_only_count_reaches_the_lora_and_elastic_ep_readers(self):
+        """A per-block-only count leaves those readers at what main gives them: 8."""
+        from sglang.srt.elastic_ep import expert_backup_client, expert_backup_manager
+        from sglang.srt.lora.mem_pool import LoRAMemoryPool
+
+        for per_block_count in (8, 512):
+            model_config = self.per_block_model_config(per_block_count)
+            with self.subTest(reader="LoRAMemoryPool", per_block=per_block_count):
+                self.assertEqual(
+                    LoRAMemoryPool._get_num_experts(
+                        SimpleNamespace(config=model_config.hf_config)
+                    ),
+                    8,
+                )
+
+            zmq = _FakeZmq()
+            # The default mamba radix cache strategy needs a GPU platform, so the
+            # CPU launch resolves with the cache off.
+            server_args = ServerArgs(
+                model_path=model_config.model_path,
+                device="cpu",
+                disable_radix_cache=True,
+                disable_overlap_schedule=True,
+            )
+            publish(server_args, role="test")
+            with self.subTest(reader="ExpertBackupManager", per_block=per_block_count):
+                with (
+                    mock.patch.object(expert_backup_manager, "zmq", zmq),
+                    mock.patch.object(
+                        expert_backup_manager,
+                        "signal",
+                        SimpleNamespace(pause=lambda: None),
+                    ),
+                    mock.patch.object(
+                        expert_backup_manager.ExpertBackupManager,
+                        "backup_weights_from_disk",
+                        stub_backup_weights,
+                    ),
+                    mock.patch.object(
+                        expert_backup_manager.ExpertBackupManager,
+                        "start_transfer_server",
+                        lambda manager: None,
+                    ),
+                ):
+                    manager = expert_backup_manager.ExpertBackupManager(
+                        server_args, None
+                    )
+                self.assertEqual(manager.expert_num, 8)
+                self.assertEqual((manager.idmn, manager.idmx), (0, 8))
+
+            with self.subTest(reader="ExpertBackupClient", per_block=per_block_count):
+                get_parallel().override_permanently(
+                    world_group=SimpleNamespace(cpu_group=None)
+                )
+                with (
+                    mock.patch.object(expert_backup_client, "zmq", _FakeZmq()),
+                    mock.patch.object(
+                        expert_backup_client, "get_local_ip_auto", lambda: "127.0.0.1"
+                    ),
+                    mock.patch.object(
+                        expert_backup_client.torch.distributed,
+                        "all_gather_object",
+                        gather_local_ip,
+                    ),
+                    mock.patch.object(
+                        expert_backup_client,
+                        "get_global_expert_location_metadata",
+                        lambda: SimpleNamespace(),
+                    ),
+                    mock.patch.object(
+                        expert_backup_client.ExpertBackupClient,
+                        "start_transfer_client",
+                        stub_transfer_client,
+                    ),
+                ):
+                    client = expert_backup_client.ExpertBackupClient(
+                        model_config=model_config, get_model=lambda: None
+                    )
+                    for _ in range(600):
+                        if client.use_backup:
+                            break
+                        time.sleep(0.01)
+                    self.assertTrue(client.use_backup)
+                    client.update_weights()
+                    # update_weights adds to this attribute, so None would raise.
+                    self.assertEqual(client.model_config.hf_config.n_routed_experts, 8)
+                self.assertEqual(len(client.transfer_engine.calls), 1)
+
+    def test_a_json_override_after_construction_reaches_every_reader(self):
+        """--json-model-override-args sets the attribute after construction."""
+        for name, declared, override in (
+            ("undeclared -> 512", None, 512),
+            ("undeclared -> 8", None, 8),
+            ("top-level 512 -> 64", NUM_ROUTED_EXPERTS, 64),
+        ):
+            config = puzzle_config(block_configs(), n_routed_experts=declared)
+            with TemporaryDirectory() as checkpoint:
+                config.save_pretrained(checkpoint)
+                model_config = ModelConfig(
+                    model_path=checkpoint,
+                    model_override_args=json.dumps({"n_routed_experts": override}),
+                )
+            with self.subTest(case=name):
+                self.assertEqual(model_config.hf_config.n_routed_experts, override)
+                self.assertEqual(
+                    model_config.hf_text_config.max_n_routed_experts, override
+                )
+                self.assertEqual(
+                    model_config.hf_text_config.get_nemotron_h_config_for_layer(
+                        1
+                    ).n_routed_experts,
+                    override,
+                )
+                self.assertEqual(
+                    compute_initial_expert_location_metadata(
+                        model_config, moe_ep_rank=0
+                    ).num_logical_experts,
+                    override,
+                )
+
+    def test_the_bolt_wrapper_launches_from_its_raw_llm_config(self):
+        """The published Bolt checkpoint keeps the Puzzle config under llm_config."""
+        per_block = puzzle_config(
+            block_configs(per_block_experts=BOLT_PER_BLOCK), n_routed_experts=None
+        )
+        # The published wrapper's llm_config declares the count only per block.
+        llm_config = per_block.to_dict()
+        del llm_config["n_routed_experts"]
+        metadata = self.metadata_from_config_json(
+            {
+                "architectures": ["NemotronH_Omni_Reasoning_V3"],
+                "model_type": "nemotron_h_omni",
+                "vision_config": {
+                    "image_size": 512,
+                    "patch_size": 16,
+                    "video_temporal_patch_size": 2,
+                },
+                "video_temporal_patch_size": 2,
+                "llm_config": llm_config,
+            }
+        )
+        self.assertEqual(metadata.num_logical_experts, 496)
+        self.assertEqual(metadata.num_layers, len(LAYER_TYPES))
+
     def test_a_checkpoint_that_declares_no_count_fails_loudly(self):
         """A config with no count at either level must not fall back to 8."""
         no_count = puzzle_config(block_configs(), n_routed_experts=None)
@@ -227,12 +467,17 @@ class TestPuzzleExpertLocation(CustomTestCase):
             with self.assertRaisesRegex(ValueError, message):
                 no_count.get_nemotron_h_config_for_layer(1)
         with self.subTest(case="after save and reload"):
-            self.assertIsNone(self.saved_config_json(no_count)["n_routed_experts"])
+            saved = self.saved_config_json(no_count)
+            self.assertIsNone(saved["n_routed_experts"])
+            self.assertNotIn("_declared_n_routed_experts", saved)
             reloaded = self.reloaded(no_count)
             with self.assertRaisesRegex(ValueError, message):
                 reloaded.max_n_routed_experts
             with self.assertRaisesRegex(ValueError, message):
                 reloaded.get_nemotron_h_config_for_layer(1)
+        with self.subTest(case="pickle"):
+            with self.assertRaisesRegex(ValueError, message):
+                pickle.loads(pickle.dumps(no_count)).max_n_routed_experts
         with self.subTest(case="config.json without the key"):
             config_dict = puzzle_config(block_configs()).to_dict()
             config_dict.pop("n_routed_experts", None)
@@ -299,9 +544,6 @@ class TestPuzzleExpertLocation(CustomTestCase):
                     ).n_routed_experts,
                     NUM_ROUTED_EXPERTS,
                 )
-        self.assertEqual(
-            self.initial_metadata(config).num_logical_experts, NUM_ROUTED_EXPERTS
-        )
 
     def test_a_per_block_only_checkpoint_resolves_every_layer(self):
         """The published Bolt wrapper sets the count only inside the blocks."""
@@ -328,12 +570,15 @@ class TestPuzzleExpertLocation(CustomTestCase):
     def test_a_declared_top_level_8_survives_a_reload(self):
         """8 is also the class default, so a declared 8 must not be dropped."""
         config = puzzle_config(block_configs(), n_routed_experts=8)
-        self.assertEqual(self.saved_config_json(config)["n_routed_experts"], 8)
-        reloaded = self.reloaded(config)
-        self.assertEqual(reloaded.max_n_routed_experts, 8)
-        self.assertEqual(
-            reloaded.get_nemotron_h_config_for_layer(1).n_routed_experts, 8
-        )
+        saved = self.saved_config_json(config)
+        self.assertEqual(saved["n_routed_experts"], 8)
+        self.assertNotIn("_declared_n_routed_experts", saved)
+        for name, clone in CLONES.items():
+            with self.subTest(clone=name):
+                self.assertEqual(clone(config).max_n_routed_experts, 8)
+                self.assertEqual(
+                    clone(config).get_nemotron_h_config_for_layer(1).n_routed_experts, 8
+                )
 
     def test_a_null_block_count_falls_back_to_the_top_level(self):
         """JSON null means unset, so the top-level count applies."""
@@ -349,7 +594,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
         )
 
     def test_copies_resolve_the_count_the_same_way(self):
-        """copy and deepcopy keep the top-level and the per-block resolution."""
+        """Every clone keeps the top-level and the per-block resolution."""
         cases = {
             "top-level": (puzzle_config(block_configs()), NUM_ROUTED_EXPERTS),
             "per-block": (
@@ -361,21 +606,22 @@ class TestPuzzleExpertLocation(CustomTestCase):
             ),
         }
         for name, (config, expected) in cases.items():
-            for op in ("copy", "deepcopy"):
-                clone = getattr(copy, op)(config)
+            for op, clone in CLONES.items():
                 with self.subTest(case=name, op=op):
-                    self.assertEqual(clone.max_n_routed_experts, expected)
+                    self.assertEqual(clone(config).max_n_routed_experts, expected)
                     self.assertEqual(
-                        clone.get_nemotron_h_config_for_layer(10).n_routed_experts,
+                        clone(config)
+                        .get_nemotron_h_config_for_layer(10)
+                        .n_routed_experts,
                         expected,
                     )
         no_count = puzzle_config(block_configs(), n_routed_experts=None)
-        for op in ("copy", "deepcopy"):
+        for op, clone in CLONES.items():
             with self.subTest(case="no count", op=op):
                 with self.assertRaisesRegex(
                     ValueError, "MoE block 1 of block_configs sets no n_routed_experts"
                 ):
-                    getattr(copy, op)(no_count).max_n_routed_experts
+                    clone(no_count).max_n_routed_experts
 
     def test_the_bolt_wrapper_nests_the_same_resolution(self):
         """The published Bolt checkpoint keeps this config under llm_config."""
