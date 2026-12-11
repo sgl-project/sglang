@@ -714,7 +714,7 @@ def handle_a2a_moe(server_args: Any):
 
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
-    """Reject an explicit or inherited DeepEP v2 draft backend."""
+    """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
     view = resolved_view(server_args)
     draft_backend = view.speculative_moe_a2a_backend
     if draft_backend is None and view.speculative_algorithm:
@@ -724,6 +724,22 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
         if not algorithm.is_ngram():
             draft_backend = view.moe_a2a_backend
     if draft_backend == "deepep_v2":
+        arch = model_config_of(server_args).hf_config.architectures
+        if view.speculative_algorithm == "DSPARK" and arch == ["ErgoForCausalLM"]:
+            from sglang.srt.hf_transformers import get_config
+
+            d = get_config(
+                view.speculative_draft_model_path,
+                trust_remote_code=view.trust_remote_code,
+                revision=view.speculative_draft_model_revision,
+            )
+            ef = ("num_experts", "num_local_experts", "n_routed_experts")
+            if (
+                getattr(d, "architectures", None) == ["DSparkDraftModel"]
+                and getattr(d, "model_type", None) == "qwen3"
+                and not any(getattr(d, f, 0) for f in ef)
+            ):
+                return
         raise ValueError(
             "DeepEP v2 MoE is not validated as a speculative draft backend. "
             "Select another --speculative-moe-a2a-backend."
