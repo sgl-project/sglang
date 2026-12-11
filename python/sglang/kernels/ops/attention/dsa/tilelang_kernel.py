@@ -1371,7 +1371,7 @@ def tilelang_sparse_fwd(
         ):
             # For larger 8-head batches, use four warps and one KV stage to
             # reduce shared memory per CTA.
-            kernel = sparse_attention_fwd_kernel_v1(
+            kernel = kernel_factory(
                 num_heads,
                 d_v,
                 tail_dim,
