@@ -5,8 +5,9 @@
 //     weights are loaded as 4 permuted 16x512 tiles (aiter's shuffled layout) so that a lane ends up with 16 consecutive
 //     columns of one token; FP8 MFMA 16x16x128 per 128-K block, scaled by (w2 tile scale * activation group scale *
 //     routed weight); 32 contiguous bytes per lane go to scratch C[sorted position][n]. Every element is written once:
-//     no atomics, no LDS, no barriers. The wave also records pos[token*topk + slot] = sorted position.
-//   down_reduce: block = token; out[t][n] = sum of the token's topk scratch rows.
+//     no atomics, no LDS, no barriers. The wave also records pos[token*topk + slot] = sorted position; the caller
+//     presets pos to -1, so a slot aiter's sort skipped (expert id -1) stays -1.
+//   down_reduce: block = token; out[t][n] = sum of the token's routed scratch rows (zeros for a token with none).
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -102,8 +103,13 @@ __device__ __forceinline__ void down_reduce_body(const Args& a) {
     u32x4 v[SLOTS][2];
 #pragma unroll
     for (int j = 0; j < SLOTS; ++j) {
-        const u32x4* src = (const u32x4*)(a.C + (size_t)a.pos[t * SLOTS + j] * DIM + tid * 16);
-        v[j][0] = src[0]; v[j][1] = src[1];
+        const int p = a.pos[t * SLOTS + j];   // -1: the slot routes to no expert and adds nothing
+        const u32x4 z = {0u, 0u, 0u, 0u};
+        v[j][0] = z; v[j][1] = z;
+        if (p >= 0) {
+            const u32x4* src = (const u32x4*)(a.C + (size_t)p * DIM + tid * 16);
+            v[j][0] = src[0]; v[j][1] = src[1];
+        }
     }
 #pragma unroll
     for (int j = 0; j < SLOTS; ++j) {

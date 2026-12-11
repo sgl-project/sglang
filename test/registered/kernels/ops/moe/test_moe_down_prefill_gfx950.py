@@ -113,6 +113,11 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
                 rel = ((out.float() - ref).norm() / ref.norm()).item()
                 # both are a8w8; they differ only in where the nine partial sums are rounded to bf16
                 self.assertLess(rel, 1e-2, f"tok={tok}: rel_l2={rel:.3e}")
+        # above the measured range: stay on aiter (this also bounds the scratch buffer)
+        big = torch.empty(self.M.MAX_TOK + 1, self.DIM, device=self.dev, dtype=x.dtype)
+        big_ids = torch.zeros(self.M.MAX_TOK + 1, self.TOPK + 1, dtype=torch.int32)
+        self.assertFalse(self._supported(big, big_ids.to(self.dev), w13, w2, s2))
+        del big, big_ids
         # below the crossover, with another top-k width, per-channel scales, unshuffled weights or a fused_moe
         # argument the split entry point does not take: stay on aiter
         x, ids, _ = self._case(self.M.MIN_TOK)
@@ -124,6 +129,49 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
         self.assertFalse(
             self._supported(x, ids, w13, w2, s2, {**self.extra, "no_combine": True})
         )
+
+    def test_rows_routed_to_no_expert(self):
+        """A DP-gathered MoE input routes its padding rows to expert id -1. aiter's sort skips them, so they
+        have no scratch row: their output is zero and the stale scratch map is never read."""
+        from aiter.fused_moe import fused_moe
+
+        (w13, s13), (w2, s2) = self.w
+        quant, act = (
+            self.aiter.QuantType.per_1x128,
+            self.aiter.ActivationType.Silu,
+        )
+        tok = self.M.MIN_TOK + 64
+        x, ids, wts = self._case(tok)
+        pad = torch.zeros(tok, dtype=torch.bool, device=self.dev)
+        pad[tok // 2 - 300 : tok // 2] = True  # the tail of the first DP rank's slot
+        pad[-500:] = True  # the tail of the second
+        ids[pad] = -1
+        self.assertTrue(self._supported(x, ids, w13, w2, s2))
+        ref = fused_moe(
+            x,
+            w13,
+            w2,
+            wts,
+            ids,
+            quant_type=quant,
+            activation=act,
+            w1_scale=s13,
+            w2_scale=s2,
+            **self.extra,
+        ).float()
+        self.assertEqual(ref[pad].abs().max().item(), 0.0)
+        for poison in (False, True):
+            if (
+                poison
+            ):  # what torch.empty may hold on the first call or after the buffers grow
+                for buf in self.M._ws[x.device]:
+                    buf.view(-1).view(torch.int16)[:] = 0x7FFF
+            out = self.M.fused_moe_down_prefill(
+                x, w13, w2, wts, ids, quant, act, s13, s2, None, None, dict(self.extra)
+            ).float()
+            self.assertEqual(out[pad].abs().max().item(), 0.0)
+            rel = ((out[~pad] - ref[~pad]).norm() / ref[~pad].norm()).item()
+            self.assertLess(rel, 1e-2, f"poison={poison}: rel_l2={rel:.3e}")
 
 
 if __name__ == "__main__":

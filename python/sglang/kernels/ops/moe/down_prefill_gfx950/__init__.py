@@ -7,8 +7,12 @@ next to this file, compiled with hipcc at first use) replace the down stage:
   down_reduce : sums the scratch rows of each token into the bf16 output.
 Operands are consumed in aiter's layouts (shuffled FP8 weights, fp32 128x128 tile scales, the sorted ids of its routing).
 
-On by default; SGLANG_ROCM_MOE_DOWN_PREFILL=0 turns it off. Batches below MIN_TOK tokens, other shapes, and any build,
-load or operand mismatch keep aiter's down stage.
+On by default; SGLANG_ROCM_MOE_DOWN_PREFILL=0 turns it off. Batches below MIN_TOK or above MAX_TOK tokens, other shapes,
+and any build, load or operand mismatch keep aiter's down stage.
+
+Memory: the scratch buffer holds one bf16 row of 4096 per sorted route slot (aiter's worst-case block count x 64).
+It is allocated at the first dispatched batch, grows on demand and is kept for the life of the process; at MAX_TOK
+tokens with 289 experts it is 165,952 rows = 1.36 GB per rank, outside --mem-fraction-static.
 """
 
 from __future__ import annotations
@@ -35,6 +39,8 @@ _SRC = os.path.join(_DIR, "down_prefill.hip")
 DIM, INTER, SLOTS, BLOCK_M = 4096, 512, 9, 64
 # Below this aiter's CK down kernel is as fast or faster (crossover between 2,048 and 4,096 tokens).
 MIN_TOK = 4096
+# Largest measured batch; it also bounds the scratch buffer (see the module docstring).
+MAX_TOK = 16384
 # fused_moe keyword arguments that fused_moe_prepare_stage2 also takes; `output` becomes the down stage's destination
 _PREPARE_KWARGS = frozenset(
     {"swiglu_limit", "gate_mode", "moe_sorting_dispatch_policy", "dtype", "output"}
@@ -167,7 +173,7 @@ def down_prefill_supported(
         return False
     if (
         hidden_states.dim() != 2
-        or hidden_states.shape[0] < MIN_TOK
+        or not MIN_TOK <= hidden_states.shape[0] <= MAX_TOK
         or hidden_states.shape[1] != DIM
         or hidden_states.dtype != torch.bfloat16
         or topk_ids.dim() != 2
@@ -274,6 +280,9 @@ def fused_moe_down_prefill(
         return fused_moe_run_stage2(inputs, out=out)
     nblk = seid.numel()
     scratch, pos = _workspace(hidden_states.device, nblk * BLOCK_M, tok * SLOTS)
+    # down_gemm records the scratch row of every routed (token, slot); a slot with expert id -1 (a DP padding
+    # row) is skipped by aiter's sort and must not be read
+    pos[: tok * SLOTS].fill_(-1)
     args = Args(
         a2.data_ptr(),
         a2s.data_ptr(),
