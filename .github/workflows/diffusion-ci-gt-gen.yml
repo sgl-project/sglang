@@ -58,6 +58,10 @@ jobs:
           name: h100-ltx-hq-summaries
           path: |
             ${{ env.HQ_DIAG_ROOT }}/report/driver-failure.json
+            ${{ env.HQ_DIAG_ROOT }}/report/capture-A.json
+            ${{ env.HQ_DIAG_ROOT }}/report/capture-B.json
+            ${{ env.HQ_DIAG_ROOT }}/report/capture-B-replay.json
+            ${{ env.HQ_DIAG_ROOT }}/report/capture-A-from-B.json
             ${{ env.HQ_DIAG_ROOT }}/report/driver-A.json
             ${{ env.HQ_DIAG_ROOT }}/report/driver-B.json
             ${{ env.HQ_DIAG_ROOT }}/report/driver-B-replay.json

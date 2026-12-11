@@ -105,7 +105,7 @@ arm() (
     export VIRTUAL_ENV="$venv" PATH="$venv/bin:$PATH"
     export TORCHINDUCTOR_CACHE_DIR="$work/cache/inductor" TRITON_CACHE_DIR="$work/cache/triton"
     export FLASHINFER_WORKSPACE_BASE="$work/cache/flashinfer" CUDA_CACHE_PATH="$work/cache/cuda"
-    export SGLANG_CACHE_DIR="$work/cache/sglang" SGLANG_IS_IN_CI=true
+    export SGLANG_CACHE_DIR="$work/cache/sglang" SGLANG_IS_IN_CI=true CI=true
     export SGLANG_RUST_BUILD_MODE=never SGLANG_BUILD_RUST_EXTS=none
     export SGLANG_DIFFUSION_ARTIFACT_DIR="$work/artifacts" HQ_ENDPOINT="$root/endpoints/$label.mp4"
     export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$repo/python:$here"

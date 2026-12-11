@@ -379,16 +379,6 @@ def verdict(root, label, trace, rc, revision, uuid):
     root = Path(root)
     work = root / "state/work" / label
     rc = int(rc)
-    phases = work / "artifacts/diffusion-test-summary.json"
-    if rc not in (0, 1) or not phases.is_file() or not (work / "junit.xml").is_file():
-        raise SystemExit(rc or 1)
-    records = load(phases)
-    require(isinstance(records, list), "expected native pytest phase records")
-    status = pytest_status(
-        work / "junit.xml",
-        rc,
-        records,
-    )
     p = root / "private" / trace
     require(
         all(
@@ -427,9 +417,55 @@ def verdict(root, label, trace, rc, revision, uuid):
     data = endpoint.read_bytes()
     require(len(data) > 32 and data[4:8] == b"ftyp", "missing MP4")
     log = (work / "pytest.log").read_text(errors="replace")
+    warmup = "Warmup requests: 1/1 server warmup req (832x448x17f, 2/15 steps)" in log
+    measured = f"BEGIN request 1/1: {CASE}" in log
+    # A failing test must not destroy hashes already validated against the
+    # measured worker. This file is evidence, never a passing verdict.
+    boundaries = {
+        "initial.latents",
+        "image1.out.image_latent",
+        "s1.out.latents",
+        "up.net.in",
+        "up.net.out",
+        "up.out.latents",
+        "image2.out.image_latent",
+        "s2.renoise.video",
+        "s2.out.latents",
+        "decode.rgb",
+        "decode.pcm",
+    }
+    hashes = {}
+    for line in (p / "trace.jsonl").read_bytes().splitlines():
+        row = json.loads(line)
+        key = row["key"]
+        if key in boundaries:
+            value = row["native"]["sha"]
+            require(
+                key not in hashes and re.fullmatch(r"[0-9a-f]{64}", value),
+                "invalid boundary hash",
+            )
+            hashes[key] = value
+    require(hashes.keys() == boundaries, "missing boundary hash")
+    save(
+        root / "report" / f"capture-{label}.json",
+        dict(
+            checkout=revision,
+            board_sha256=hashlib.sha256(uuid.encode()).hexdigest(),
+            mp4_sha256=hashlib.sha256(data).hexdigest(),
+            native_boundaries=hashes,
+            pytest_exit=rc,
+            warmup_marker=warmup,
+            measured_marker=measured,
+        ),
+    )
+    phases = work / "artifacts/diffusion-test-summary.json"
+    if rc not in (0, 1) or not phases.is_file() or not (work / "junit.xml").is_file():
+        raise SystemExit(rc or 1)
+    records = load(phases)
+    require(isinstance(records, list), "expected native pytest phase records")
+    status = pytest_status(work / "junit.xml", rc, records)
     require(
-        "Warmup requests: 1/1 server warmup req (832x448x17f, 2/15 steps)" in log
-        and f"BEGIN request 1/1: {CASE}" in log,
+        warmup and measured,
         "missing native warmup/measurement",
     )
     save(
