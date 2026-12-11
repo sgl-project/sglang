@@ -116,6 +116,27 @@ class TestPoolsideV1Detector(CustomTestCase):
         self.assertEqual(result.normal_text, "Sure, checking now. ")
         self.assertEqual(len(result.calls), 1)
 
+    def test_text_between_and_after_tool_calls_is_preserved(self):
+        text = (
+            "Let me check. <tool_call>now</tool_call>"
+            " Next, a search. <tool_call>search\n<arg_key>query</arg_key>\n"
+            "<arg_value>tacos</arg_value>\n</tool_call> Done."
+        )
+        expected = "Let me check.  Next, a search.  Done."
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, expected)
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in result.calls],
+            [("now", {}), ("search", {"query": "tacos"})],
+        )
+
+        detector = PoolsideV1Detector()
+        chunks = (
+            detector.parse_streaming_increment(text[i : i + 7], self.tools)
+            for i in range(0, len(text), 7)
+        )
+        self.assertEqual("".join(chunk.normal_text for chunk in chunks), expected)
+
     def test_unknown_tool_dropped(self):
         text = (
             "<tool_call>nonexistent_fn\n<arg_key>x</arg_key>\n"
@@ -213,13 +234,14 @@ class TestPoolsideV1Detector(CustomTestCase):
         regex behavior on the same input."""
         text = (
             "<tool_call>get_weather\n<arg_key>location</arg_key>\n"
-            "<arg_value>NYC</arg_value>\n</tool_call>\n"
+            "<arg_value>NYC</arg_value>\n</tool_call> Next. "
             "<tool_call>search\n<arg_key>q"
         )
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 1)
         self.assertEqual(result.calls[0].name, "get_weather")
         self.assertEqual(json.loads(result.calls[0].parameters), {"location": "NYC"})
+        self.assertEqual(result.normal_text, " Next. ")
 
     def test_arg_key_without_value_emits_empty_call(self):
         """Non-streaming: malformed `<arg_key>K</arg_key></tool_call>` (no
