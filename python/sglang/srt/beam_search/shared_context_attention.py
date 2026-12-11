@@ -107,10 +107,12 @@ def has_shared_context(forward_batch: ForwardBatch) -> bool:
 def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
     from sglang.srt.configs.model_config import AttentionArch
     from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.runtime_context import get_exec, get_parallel
 
     if model_runner.decode_attention_backend_str != "flashinfer":
         return "the decode attention backend is not FlashInfer"
+    if get_parallel().dcp_enabled:
+        return "decode context parallelism is enabled"
     if model_runner.sliding_window_size is not None:
         return "sliding-window attention is not supported"
     if model_runner.model_config.is_encoder_decoder:

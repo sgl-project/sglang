@@ -25,4 +25,7 @@ def attention_dcp_size(
         return mla_attention_dcp_size(
             model_config.hf_config, dcp_size=dcp_size, is_nextn=is_draft_worker
         )
+    if backend == "flashinfer":
+        # Non-MLA draft projections and KV pools stay sharded over ordinary TP.
+        return 1 if is_draft_worker else dcp_size
     return 1
