@@ -28,7 +28,8 @@ def norm_silu_conv(x, norm, conv, cond=None):
         and x.is_cuda
         # TODO(#50713): Enable MUSA once fused SiLU + padding matches PyTorch
         # elementwise for FP16, BF16, and FP32.
-        and current_platform.is_cuda()
+        and not current_platform.is_musa()
+        and torch.version.hip is None
         and not torch.is_grad_enabled()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and min(x.shape[-2:]) > 1
