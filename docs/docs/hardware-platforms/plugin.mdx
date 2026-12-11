@@ -867,6 +867,7 @@ SGLANG_DIFFUSION_PLATFORM_OVERRIDE=my_device python -c \
 - Compile settings affect only `build_torch_compile_kwargs()` callers; audit static `@torch.compile` decorators and other direct compile paths.
 - Explicit attention selectors accept only `AttentionBackendEnum` names. Returning a custom backend works when none is selected; selecting it by name requires a hook or downstream patch.
 - Device-family branches remain outside the interface. Each supported workload needs a native fallback or an actionable unsupported-feature error.
+- `safetensors` accepts only its own device names. For any other device, diffusion reads safetensors checkpoints on CPU and copies each tensor with `.to(device)`.
 - The diffusion `PlatformEnum.OOT` identifies an external provider. Override built-in identity predicates only after auditing every enabled branch.
 
 ---

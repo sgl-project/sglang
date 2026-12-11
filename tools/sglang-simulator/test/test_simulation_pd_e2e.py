@@ -12,13 +12,8 @@ import sys
 from pathlib import Path
 
 import pytest
-
-# A missing binding must fail in CI rather than skip the whole module.
-from sgl_router_policy import PyPolicy
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
-
-PyPolicy()
 
 ASSETS = Path(__file__).parent / "assets"
 SGLANG_ROOT = Path(__file__).parents[3]
@@ -60,9 +55,6 @@ def sim_config(tmp_path_factory):
             "miss_knn_k": 1,
         },
         "scheduler": {
-            "tp_size": 1,
-            "ep_size": 1,
-            "dp_size": 1,
             "ignore_cpu_overhead": True,
         },
         "kv_transfer_config": {
@@ -88,6 +80,7 @@ def _server_args(mode: str, index: int):
     return ServerArgs(
         model_path=str(ASSETS / "qwen3-8b"),
         load_format="dummy",
+        tp_size=2,
         device="cpu",
         max_total_tokens=10 * 1024,
         page_size=256,
@@ -152,17 +145,15 @@ def test_pd_disagg_runs_every_instance(
     )
 
     count = len(expected_waves)
-    router = (
-        RecordedPDRouter(
+    if recorded:
+        router = RecordedPDRouter(
             {f"pd-{i}": (i % num_prefill, i % num_decode) for i in range(count)}
         )
-        if recorded
-        else PDRouter(
-            decode_policy="legacy_host_affinity",
-            prefill_urls=[f"http://node-{i}:30000" for i in range(num_prefill)],
-            decode_urls=[f"http://node-{i}:30001" for i in range(num_decode)],
-        )
-    )
+    elif num_decode == 2:
+        # Keep requests in flight so each pair goes to different decode workers.
+        router = PDRouter(end_times={f"pd-{i}": 1.0 for i in range(count)})
+    else:
+        router = None  # Exercise the runner's default router and feedback rounds.
     runner = PDDisaggBenchmarkRunner(
         [_server_args("prefill", i) for i in range(num_prefill)],
         [_server_args("decode", i) for i in range(num_decode)],
@@ -185,6 +176,9 @@ def test_pd_disagg_runs_every_instance(
             == []
         )
         assert len(metrics["prefill"]) == num_prefill
+        # Qwen3-8B has 36 layers, four local KV heads at TP2, and BF16 K/V.
+        for instance in metrics["prefill"]:
+            assert instance["kv_layout"]["bytes_per_token"] == 36 * 4 * 128 * 2 * 2
         assert len(metrics["decode"]) == num_decode
         prefill = {stat["rid"]: stat for stat in runner.get_prefill_request_stats()}
         decode = {stat["rid"]: stat for stat in runner.get_decode_request_stats()}
@@ -200,10 +194,14 @@ def test_pd_disagg_runs_every_instance(
             }
             rid = f"pd-{index}"
             assert len(combined[rid]["gen_token_latencies"]) == output_length
-            assert (
-                combined[rid]["prefill_instance"],
-                combined[rid]["decode_instance"],
-            ) == (index % num_prefill, index % num_decode)
+            assert combined[rid]["prefill_instance"] == index % num_prefill
+            if recorded or num_decode == 1:
+                assert combined[rid]["decode_instance"] == index % num_decode
+            elif index % 2 == 1:
+                assert {
+                    combined[f"pd-{index - 1}"]["decode_instance"],
+                    combined[rid]["decode_instance"],
+                } == {0, 1}
             # Every instance reports on the workload's timeline.
             assert prefill[rid]["created_time"] == pytest.approx(arrival)
             visible = combined[rid]["kv_xfer_visible_s"]
