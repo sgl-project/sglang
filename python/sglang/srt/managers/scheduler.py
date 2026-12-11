@@ -3322,6 +3322,9 @@ class Scheduler(
             get_storage_metrics_collector=lambda: (
                 self.tree_cache.storage_metrics_collector
             ),
+            get_gpu_cache_eviction_age_s=getattr(
+                self.tree_cache, "gpu_cache_eviction_age_s", None
+            ),
         )
 
     def init_kv_weight_version_tracker(self) -> None:
