@@ -1,9 +1,10 @@
+import asyncio
 import logging
 import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, List, Optional, Union
 
 import numpy as np
@@ -47,7 +48,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
-    IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
     _get_processor_video_config,
@@ -199,19 +199,6 @@ def _chunk_by_byte_budget(
     if current:
         groups.append((current, False))
     return groups
-
-
-# process video, qwen-specific
-
-
-async def preprocess_video(
-    vr,
-    image_factor: int = IMAGE_FACTOR,
-    video_config: dict = {},
-):
-    return preprocess_video_sync(
-        vr, image_factor=image_factor, video_config=video_config
-    )
 
 
 # Compatible with Qwen-VL & Qwen-Omni Series
@@ -1098,10 +1085,20 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         video_metadata = None
         if base_output.videos and not isinstance(base_output.videos[0], dict):
-            videos_processed = [
-                await preprocess_video(video, video_config=self.video_config)
-                for video in base_output.videos
-            ]
+            loop = asyncio.get_running_loop()
+            videos_processed = await asyncio.gather(
+                *(
+                    loop.run_in_executor(
+                        self.io_executor,
+                        partial(
+                            preprocess_video_sync,
+                            video,
+                            video_config=self.video_config,
+                        ),
+                    )
+                    for video in base_output.videos
+                )
+            )
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         preprocess_time = time.perf_counter()
@@ -1120,7 +1117,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if processor_video_config is not None:
             processor_kwargs["processor_video_config"] = processor_video_config
 
-        # NOTE: for qwen3-vl, video_meta need to be passed in, since do_sample_frames is already done in preprocess_video
+        # NOTE: for qwen3-vl, video_meta need to be passed in, since do_sample_frames is already done in preprocess_video_sync
         if self.hf_config.model_type in (
             "qwen3_vl",
             "qwen3_vl_moe",

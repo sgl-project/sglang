@@ -37,8 +37,8 @@ from generate_mm_parity import (
 )
 from huggingface_hub import HfApi, snapshot_download
 
-from sglang.srt.multimodal.processors.qwen_vl import (  # noqa: E402
-    preprocess_video,
+from sglang.srt.multimodal.qwen_vl_media_processing import (  # noqa: E402
+    preprocess_video_sync,
     smart_nframes,
 )
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper  # noqa: E402
@@ -162,14 +162,14 @@ def reference_config(server, hints):
 
 
 def video_stages(data, config):
-    """Each stage of `preprocess_video` for one clip, on the CPU decoder."""
+    """Each stage of `preprocess_video_sync` for one clip, on the CPU decoder."""
     decoder = VideoDecoderWrapper(data, device="cpu")
     total, fps = len(decoder), decoder.avg_fps
     nframes = smart_nframes(config, total_frames=total, video_fps=fps)
     indices = np.unique(np.linspace(0, total - 1, num=nframes, dtype=np.int64))
     decoded = decoder.get_frames_as_tensor(indices.tolist()).numpy()
-    presized, _ = asyncio.run(
-        preprocess_video(VideoDecoderWrapper(data, device="cpu"), video_config=config)
+    presized, _ = preprocess_video_sync(
+        VideoDecoderWrapper(data, device="cpu"), video_config=config
     )
     presized = presized.permute(0, 2, 3, 1).contiguous().numpy()
     return {
