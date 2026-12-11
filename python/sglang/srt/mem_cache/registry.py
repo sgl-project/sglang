@@ -330,6 +330,20 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
                 "option that selected another tree cache for this model."
             )
 
+    if get_memory().hicache_storage_backend is not None:
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        # The scheduler's storage-prefetch path (is_backuped, prefetch_from_storage,
+        # hicache_storage_pass_prefix_keys) only exists on the unified tree; any
+        # other cache would crash the scheduler with AttributeError on the first
+        # request (see sglang#54725).
+        if not isinstance(cache, UnifiedRadixCache):
+            raise ValueError(
+                "--hicache-storage-backend requires UnifiedRadixCache, but "
+                f"tree_cache is {type(cache).__name__}. Drop the flag or the "
+                "option that selected another tree cache for this model."
+            )
+
     # Radix trees and streaming-session tails align and free pages, not CP groups.
     if is_cp_sharded_padded() and (
         not cache.disable or get_serving().enable_streaming_session
