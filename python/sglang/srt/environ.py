@@ -2777,6 +2777,9 @@ class Envs:
     # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
     # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
     SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
+    # With SGLANG_ROCM_MUSE_EXTEND_TLX, the sliding-window layers too run muse_extend_tlx (its window path) instead of the
+    # Gluon kernel; MI355X, 16K chunk, window 2048: 0.77-0.81x the Gluon time at prefixes 0-160K, closer to FP32.
+    SGLANG_ROCM_MUSE_EXTEND_TLX_SWA = EnvBool(False)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)

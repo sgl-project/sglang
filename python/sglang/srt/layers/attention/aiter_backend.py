@@ -1223,6 +1223,9 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_tlx is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
         )
+        self.muse_extend_tlx_swa = (
+            self.muse_extend_tlx and envs.SGLANG_ROCM_MUSE_EXTEND_TLX_SWA.get()
+        )
         # gfx950-only kernels: on gfx1250 the FlyDSL compiles stall decode graph capture,
         # and the vendored TLX decode targets gfx950
         gfx950_only_verify = ("full_fly", "full_tlx", "full_fly_bal", "swa_fly")
@@ -2210,7 +2213,9 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gluon
             and muse_extend_applies(q_u, k_paged)
         ):
-            use_tlx = self.muse_extend_tlx and not swa_gluon
+            use_tlx = self.muse_extend_tlx and (
+                not swa_gluon or self.muse_extend_tlx_swa
+            )
             extend = (
                 muse_extend_tlx.muse_extend_attention_tlx
                 if use_tlx
@@ -2221,7 +2226,10 @@ class AiterAttnBackend(AttentionBackend):
             if use_tlx and not self._muse_extend_tlx_logged:
                 self._muse_extend_tlx_logged = True
                 logger.info(
-                    "Muse extend TLX full layers (lazy rescale: %s)",
+                    "Muse extend TLX %s (lazy rescale: %s)",
+                    "full and sliding layers"
+                    if self.muse_extend_tlx_swa
+                    else "full layers",
                     muse_extend_tlx.WAVE_LOCAL_VOTE,
                 )
             extend(
