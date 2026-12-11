@@ -1296,6 +1296,59 @@ class Fp8LinearMethod(LinearMethodBase):
                     swizzle_scale_to_sfatom(scale_u8.contiguous().view(torch.uint8)),
                 )
 
+    def restore_weights_before_loading(self, layer: Module) -> None:
+        if not (
+            self.use_mxfp8
+            and not self.is_checkpoint_fp8_serialized
+            and not self.convert_mxfp8_to_block
+        ):
+            return
+        if not hasattr(layer, "weight") or layer.weight is None:
+            return
+        orig_dtype = getattr(layer, "orig_dtype", None)
+        if orig_dtype is None:
+            return
+        if hasattr(layer, "output_size_per_partition") and hasattr(
+            layer, "input_size_per_partition"
+        ):
+            orig_shape = (
+                layer.output_size_per_partition,
+                layer.input_size_per_partition,
+            )
+        else:
+            orig_shape = tuple(layer.weight.data.shape)
+        if (
+            layer.weight.data.shape == orig_shape
+            and layer.weight.data.dtype == orig_dtype
+        ):
+            return
+        # Keep the quantized buffer alive so _quantize_mxfp8_weights can copy
+        # back into the exact storage captured by CUDA graphs.
+        layer._packed_weight_buf = layer.weight.data
+        layer.weight.data = torch.empty(
+            orig_shape,
+            dtype=orig_dtype,
+            device=layer.weight.device,
+        )
+
+    @staticmethod
+    def _write_mxfp8_weight(layer: Module, qweight: torch.Tensor) -> None:
+        packed_buf = getattr(layer, "_packed_weight_buf", None)
+        if (
+            packed_buf is not None
+            and packed_buf.shape == qweight.shape
+            and packed_buf.dtype == qweight.dtype
+            and packed_buf.device == qweight.device
+        ):
+            packed_buf.copy_(qweight)
+            layer.weight.data = packed_buf
+            layer.weight.requires_grad_(False)
+            layer._packed_weight_buf = None
+        else:
+            if packed_buf is not None:
+                layer._packed_weight_buf = None
+            copy_or_rebind_param(layer, "weight", qweight)
+
     def _quantize_mxfp8_weights(self, layer: Module) -> None:
         weight = layer.weight.data
         if self.mxfp8_dense_backend.is_halops():
@@ -1306,7 +1359,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
             if weight_supported(n=weight.shape[0], k=weight.shape[1]):
                 qweight, sf_sfatom, weight_scale = quantize_weight(weight)
-                copy_or_rebind_param(layer, "weight", qweight)
+                self._write_mxfp8_weight(layer, qweight)
                 if (
                     hasattr(layer, "weight_scale_inv")
                     and layer.weight_scale_inv is not None
@@ -1321,12 +1374,11 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.input_scale = None
                 return
         qweight, weight_scale = mxfp8_group_quantize(weight)
-        # Keep parameter objects to preserve weight_loader attrs for hot reload.
-        layer.weight.data = qweight
-        layer.weight.requires_grad_(False)
+        # Keep parameter objects and underlying storage stable for hot reload
+        # and captured CUDA graphs.
+        self._write_mxfp8_weight(layer, qweight)
         if hasattr(layer, "weight_scale_inv") and layer.weight_scale_inv is not None:
-            layer.weight_scale_inv.data = weight_scale
-            layer.weight_scale_inv.requires_grad_(False)
+            copy_or_rebind_param(layer, "weight_scale_inv", weight_scale)
         else:
             # First-time online MXFP8 quantization (no serialized scales).
             layer.register_parameter(
