@@ -20,12 +20,12 @@ from sglang.kernels.ops.kv_canary.write import (
     WritePlan,
     launch_canary_write_kernel,
 )
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.state import (
     CanaryDeviceState,
     ViolationLog,
 )
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -193,7 +193,7 @@ def is_sweep_tag(tag: CanaryLaunchTag) -> bool:
 
 def build_endpoints_from_group(
     *,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     device_state: CanaryDeviceState,
 ) -> tuple[CanaryEndpoint, ...]:
     """The head, tail and sweep endpoints of one band; all three read and write

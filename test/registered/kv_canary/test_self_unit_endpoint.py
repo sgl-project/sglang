@@ -24,7 +24,7 @@ from sglang.srt.kv_canary.state import (
     ViolationLog,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE, make_buffer_group
+from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE, make_band
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=13, stage="extra-a", runner_config="1-gpu-small")
@@ -138,7 +138,7 @@ class TestSelfUnitEndpoint(CustomTestCase):
         tail checks the prefix's fingerprints too and seals the new rows, the
         sweep checks both; all three over the band's one set of label rows. A
         head checking fingerprints would read rows its own tail seals later."""
-        group = make_buffer_group(device=self.device, has_real_kv=True)
+        group = make_band(device=self.device, has_real_kv=True)
         tags = len(CanaryLaunchTag)
         device_state = SimpleNamespace(
             slot_run_counters=torch.zeros(tags, dtype=torch.int64, device=self.device),
