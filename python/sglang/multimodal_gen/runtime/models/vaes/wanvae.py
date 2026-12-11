@@ -17,7 +17,7 @@
 # limitations under the License.
 
 import contextvars
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
 
@@ -1881,6 +1881,18 @@ class AutoencoderKLWan(ParallelTiledVAE):
         if self.use_feature_cache:
             self.clear_cache()
 
+    @contextmanager
+    def _fresh_feature_cache(self) -> Iterator[None]:
+        """Run on empty causal caches and empty them again, also on error.
+
+        They hold the last frames of every causal conv, 8 GiB for a 720p decode.
+        """
+        self.clear_cache()
+        try:
+            yield
+        finally:
+            self.clear_cache()
+
     def causal_decode(self, z: torch.Tensor) -> torch.Tensor:
         """Decode latents while preserving decoder feature cache across chunks."""
         if not self.use_feature_cache:
@@ -1891,21 +1903,26 @@ class AutoencoderKLWan(ParallelTiledVAE):
             self.clear_cache()
 
         iter_ = z.shape[2]
-        x = self.post_quant_conv(z)
         outs = []
         spatial_context = (
             nullcontext()
             if self._should_use_spatial_parallel_decode(z)
             else disable_spatial_parallel_decode()
         )
-        with spatial_context:
-            with forward_context(
-                feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
-            ):
-                for i in range(iter_):
-                    feat_idx.set(0)
-                    first_chunk.set(is_first_chunk and i == 0)
-                    outs.append(self.decoder(x[:, :, i : i + 1, :, :]))
+        try:
+            x = self.post_quant_conv(z)
+            with spatial_context:
+                with forward_context(
+                    feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
+                ):
+                    for i in range(iter_):
+                        feat_idx.set(0)
+                        first_chunk.set(is_first_chunk and i == 0)
+                        outs.append(self.decoder(x[:, :, i : i + 1, :, :]))
+        except BaseException:
+            # a partial cache cannot continue the session; do not keep it
+            self.reset_causal_decode_state()
+            raise
         out = torch.cat(outs, 2)
 
         if self.config.patch_size is not None:
@@ -1928,23 +1945,22 @@ class AutoencoderKLWan(ParallelTiledVAE):
         algorithm, the same as for the full clip.
         """
         if self.use_feature_cache:
-            self.clear_cache()
-            if self.config.patch_size is not None:
-                x = patchify(x, patch_size=self.config.patch_size)
-            iter_ = 1 + (x.shape[2] - 1) // 4
-            out = self._encode_causal_groups(
-                x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
-                for i in range(iter_)
-            )
-            if latent_frames is not None and latent_frames > out.shape[2]:
-                tail = out.new_zeros(
-                    (*out.shape[:2], latent_frames - out.shape[2], *out.shape[3:])
+            with self._fresh_feature_cache():
+                if self.config.patch_size is not None:
+                    x = patchify(x, patch_size=self.config.patch_size)
+                iter_ = 1 + (x.shape[2] - 1) // 4
+                out = self._encode_causal_groups(
+                    x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
+                    for i in range(iter_)
                 )
-                if out.is_contiguous(memory_format=torch.channels_last_3d):
-                    tail = tail.contiguous(memory_format=torch.channels_last_3d)
-                out = torch.cat([out, tail], 2)
-            enc = self._posterior(out)
-            self.clear_cache()
+                if latent_frames is not None and latent_frames > out.shape[2]:
+                    tail = out.new_zeros(
+                        (*out.shape[:2], latent_frames - out.shape[2], *out.shape[3:])
+                    )
+                    if out.is_contiguous(memory_format=torch.channels_last_3d):
+                        tail = tail.contiguous(memory_format=torch.channels_last_3d)
+                    out = torch.cat([out, tail], 2)
+                enc = self._posterior(out)
         else:
             if latent_frames is not None:
                 raise ValueError(
@@ -1974,8 +1990,7 @@ class AutoencoderKLWan(ParallelTiledVAE):
                 "AutoencoderKLWan.encode_causal_groups needs the cached causal encode."
             )
         patch_size = self.config.patch_size
-        self.clear_cache()
-        try:
+        with self._fresh_feature_cache():
             out = self._encode_causal_groups(
                 group if patch_size is None else patchify(group, patch_size=patch_size)
                 for group in groups
@@ -1983,8 +1998,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
             if out is None:
                 raise ValueError("AutoencoderKLWan.encode_causal_groups got no frames.")
             return self._posterior(out)
-        finally:
-            self.clear_cache()
 
     def _encode_causal_groups(
         self, groups: Iterable[torch.Tensor]
@@ -2005,23 +2018,22 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return DiagonalGaussianDistribution(torch.cat([mu, logvar], dim=1))
 
     def encode_video(self, x: torch.Tensor) -> torch.Tensor:
-        self.clear_cache()
-        if self.config.patch_size is not None:
-            x = patchify(x, patch_size=self.config.patch_size)
-        with forward_context(
-            feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
-        ):
-            t = x.shape[2]
-            iter_ = 1 + (t - 1) // 4
-            for i in range(iter_):
-                feat_idx.set(0)
-                if i == 0:
-                    out = self.encoder(x[:, :, :1, :, :])
-                else:
-                    out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
-                    out = torch.cat([out, out_], 2)
-        enc = self.quant_conv(out)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            if self.config.patch_size is not None:
+                x = patchify(x, patch_size=self.config.patch_size)
+            with forward_context(
+                feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
+            ):
+                t = x.shape[2]
+                iter_ = 1 + (t - 1) // 4
+                for i in range(iter_):
+                    feat_idx.set(0)
+                    if i == 0:
+                        out = self.encoder(x[:, :, :1, :, :])
+                    else:
+                        out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
+                        out = torch.cat([out, out_], 2)
+            enc = self.quant_conv(out)
         return enc[:, : self.z_dim]
 
     def _encode(self, x: torch.Tensor, first_frame=False) -> torch.Tensor:
@@ -2053,39 +2065,38 @@ class AutoencoderKLWan(ParallelTiledVAE):
     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
         """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
         if self.use_feature_cache:
-            self.clear_cache()
-            iter_ = z.shape[2]
-            x = self.post_quant_conv(z)
-            spatial_context = (
-                nullcontext()
-                if self._should_use_spatial_parallel_decode(z)
-                else disable_spatial_parallel_decode()
-            )
-            with spatial_context:
-                with forward_context(
-                    feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
-                ):
-                    out_chunks = []
-                    for i in range(iter_):
-                        feat_idx.set(0)
-                        first_chunk.set(i == 0)
-                        out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
-                        # with the causal cache these frames are final, and full
-                        # height even under spatial-parallel decode
-                        if on_frames is not None:
-                            on_frames(self._output_frames(out_chunks[-1]))
-                    out = (
-                        torch.cat(out_chunks, 2)
-                        if len(out_chunks) > 1
-                        else out_chunks[0]
-                    )
+            with self._fresh_feature_cache():
+                iter_ = z.shape[2]
+                x = self.post_quant_conv(z)
+                spatial_context = (
+                    nullcontext()
+                    if self._should_use_spatial_parallel_decode(z)
+                    else disable_spatial_parallel_decode()
+                )
+                with spatial_context:
+                    with forward_context(
+                        feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
+                    ):
+                        out_chunks = []
+                        for i in range(iter_):
+                            feat_idx.set(0)
+                            first_chunk.set(i == 0)
+                            out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
+                            # with the causal cache these frames are final, and full
+                            # height even under spatial-parallel decode
+                            if on_frames is not None:
+                                on_frames(self._output_frames(out_chunks[-1]))
+                        out = (
+                            torch.cat(out_chunks, 2)
+                            if len(out_chunks) > 1
+                            else out_chunks[0]
+                        )
 
-            if self.config.patch_size is not None:
-                out = unpatchify(out, patch_size=self.config.patch_size)
+                if self.config.patch_size is not None:
+                    out = unpatchify(out, patch_size=self.config.patch_size)
 
-            out = out.float()
-            out.clamp_(min=-1.0, max=1.0)
-            self.clear_cache()
+                out = out.float()
+                out.clamp_(min=-1.0, max=1.0)
         else:
             out = ParallelTiledVAE.decode(self, z)
             # tiled and whole-clip decodes only finish frames at the end
