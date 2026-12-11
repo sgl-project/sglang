@@ -27,6 +27,18 @@ class _KVStore:
         return self.files[key]
 
 
+class _RecordingKVStore(_KVStore):
+    """_KVStore that records every getstr() call."""
+
+    def __init__(self, local_dir, files):
+        super().__init__(local_dir, files)
+        self.getstr_keys = []
+
+    def getstr(self, key):
+        self.getstr_keys.append(key)
+        return super().getstr(key)
+
+
 class TestPullFilesFromDb(CustomTestCase):
     def test_a_nested_key_does_not_move_the_files_after_it(self):
         """Every file lands at its own path under the connector's directory;
@@ -56,6 +68,39 @@ class TestPullFilesFromDb(CustomTestCase):
                 "tokenizer.json": "[2]",
             },
         )
+
+    def _store(self, files):
+        local_dir = tempfile.mkdtemp(prefix="connector_utils_")
+        self.addCleanup(shutil.rmtree, local_dir, ignore_errors=True)
+        return _RecordingKVStore(local_dir, files), local_dir
+
+    def _pulled(self, local_dir):
+        pulled = {}
+        for root, _, names in os.walk(local_dir):
+            for name in names:
+                path = os.path.join(root, name)
+                with open(path) as handle:
+                    pulled[os.path.relpath(path, local_dir)] = handle.read()
+        return pulled
+
+    def test_parent_directory_traversal_is_rejected(self):
+        """A key containing ".." must not write outside the local dir."""
+        store, local_dir = self._store({"model/files/../evil.txt": "[1]"})
+
+        with self.assertRaises(ValueError):
+            pull_files_from_db(store, "model")
+        self.assertEqual(store.getstr_keys, [])
+        self.assertEqual(self._pulled(local_dir), {})
+
+    def test_absolute_path_after_prefix_stripping_is_rejected(self):
+        """A key like "model/files//evil" strips to "/evil", which
+        os.path.join treats as an absolute path on Linux."""
+        store, local_dir = self._store({"model/files//evil.txt": "[1]"})
+
+        with self.assertRaises(ValueError):
+            pull_files_from_db(store, "model")
+        self.assertEqual(store.getstr_keys, [])
+        self.assertEqual(self._pulled(local_dir), {})
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from sglang.srt.runtime_context import get_context, get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _EXPERTS = 2
 _HIDDEN = 64
@@ -79,6 +79,7 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
         layer.hidden_size = _HIDDEN
         layer.intermediate_size_per_partition = _INTERMEDIATE
         layer.num_local_experts = _EXPERTS
+        layer.moe_runner_config = MoeRunnerConfig(activation="silu")
         method.create_weights(
             layer,
             num_experts=_EXPERTS,
@@ -86,7 +87,7 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
             intermediate_size_per_partition=_INTERMEDIATE,
             params_dtype=torch.bfloat16,
         )
-        method.create_moe_runner(layer, MoeRunnerConfig(activation="silu"))
+        method.create_moe_runner(layer, layer.moe_runner_config)
         self.assertEqual(method.runner.runner_backend.is_aiter(), expect_aiter)
         return method, layer, expect_aiter
 

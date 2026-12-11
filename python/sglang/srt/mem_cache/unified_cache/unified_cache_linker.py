@@ -28,10 +28,12 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
@@ -46,6 +48,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -69,6 +72,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+# Legal terminal pages for a single source, or (covered, terminal) rows per source.
+PrefetchLookupResult = list[int] | tuple[list[int], ...]
+PrefetchSubmitFn = Callable[[list[PoolTransfer]], Future[bool] | None]
 
 # The token and state components the linker stores, besides the tree's window
 # slots (which it finds by family, whatever ids the tree gives them).
@@ -193,6 +200,16 @@ class TransferReady(NamedTuple):
             stream.wait_event(self.forward_done)
 
 
+class LookupCoverage(NamedTuple):
+    """1-based page availability for tiered or mixed-source prefetch."""
+
+    # Pages where every ALL_PAGES pool (e.g. Full KV, indexer) exists in this tier.
+    available_pages: list[int]
+    # Subset of available_pages where every TRAILING_PAGES pool (e.g. Mamba, SWA)
+    # also ends cleanly, so a restore may legally stop at that page.
+    valid_end_pages: list[int]
+
+
 class UnifiedCacheLinker(ABC):
     """External KV store reached directly from the device pools.
 
@@ -206,7 +223,12 @@ class UnifiedCacheLinker(ABC):
     layer_done_counter: object
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
+    supported_load_modes: tuple[str, ...] = ("layer_wise", "prefetch")
     prefetch_policy = "timeout"
+    prefetch_async_lookup = False
+    publishes_inserted_kv = False
+    supports_peer_hint = False
+    supernode_domain: Optional[str] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -238,6 +260,55 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    def select_prefetch_path(
+        self,
+        result: PrefetchLookupResult,
+        num_pages: int,
+        prefetch_size: Callable[[PoolName], int],
+        reduce: Callable,
+    ) -> tuple[int, PrefetchSubmitFn] | None:
+        """Choose a restorable prefix and submitter across TP ranks before allocation.
+
+        Return ``None`` to use the standard single-source path, or ``(pages, submit)``
+        where ``pages == 0`` skips prefetch.
+
+        Contract for overrides:
+        - Even when ``submit_lookup()`` normally returns a tuple, ``result`` falls
+          back to ``[]`` on single-rank lookup errors, cancellation, or discard.
+        - Overrides must still participate unconditionally in ``reduce`` (e.g. with
+          an all-zero mask) when ``result == []`` instead of returning early.
+        - Do not acquire leases or resources that rely on ``submit`` being called;
+          the wrapper may still reject the returned plan (e.g. ``bidir_prefix_len``)
+          without invoking ``submit``.
+        """
+        return None
+
+    def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
+        """Publish tree-owned GPU rows for peer sharing."""
+        return None
+
+    def submit_lookup(
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        peer_hint: Optional[str] = None,
+    ) -> Future[PrefetchLookupResult] | None:
+        """Submit a non-blocking lookup."""
+        logger.warning_once(
+            "External linker %s.%s is using the default submit_lookup() "
+            "implementation, which calls synchronous lookup(). Override "
+            "submit_lookup() to implement actual asynchronous lookup.",
+            type(self).__module__,
+            type(self).__name__,
+        )
+        future = Future()
+        future.set_result(self.lookup(rid, transfers))
+        return future
+
+    def pinned_slots(self, pool: PoolName) -> int:
+        """Number of source slots currently protected by external readers."""
+        return 0
+
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -261,6 +332,27 @@ class UnifiedCacheLinker(ABC):
         self, requests: Sequence[tuple[str, list[PoolTransfer]]]
     ) -> list[list[int]]:
         return [self.lookup(rid, transfers) for rid, transfers in requests]
+
+    def lookup_coverage(
+        self,
+        transfers: list[PoolTransfer],
+        hashes: list[str],
+        rid: str = "",
+    ) -> LookupCoverage:
+        """Report per-page availability and legal stop boundaries for mixed prefetch.
+
+        Unlike :meth:`lookup`, which stops at the first missing page from page 1,
+        backends with per-page existence checks (e.g. Mooncake) override this so a
+        tiered linker can fill a prefix from a faster tier (e.g. peer L1) and
+        stitch a contiguous suffix from this tier even when page 1 is missing here.
+
+        The default implementation falls back to :meth:`lookup` (contiguous prefix
+        from page 1 only), so any existing ``UnifiedCacheLinker`` works as a
+        fallback tier without modification.
+        """
+        valid_ends = [p for p in self.lookup(rid, transfers) if 1 <= p <= len(hashes)]
+        max_end = max(valid_ends, default=0)
+        return LookupCoverage(list(range(1, max_end + 1)), valid_ends)
 
     @abstractmethod
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
@@ -337,11 +429,14 @@ class _PreparedIngressMatch(msgspec.Struct):
 @dataclass
 class _ExternalCachePrefetch:
     key: RadixKey
+    hashes: list[str]
+    device_hit_len: int
     anchor_node_id: NodeId
     anchor_lock: DecLockRefParams
     req: Req
+    lookup_future: Future[PrefetchLookupResult] | None
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
-    future: Future[bool] | None = None
+    load_future: Future[bool] | None = None
     timeout_s: float = 0.0
     wait_started: float | None = None
     discard: bool = False
@@ -381,6 +476,15 @@ class UnifiedCacheLinkerWrapper:
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
+        if (
+            isinstance(cache_linker, UnifiedCacheLinker)
+            and self.load_mode not in cache_linker.supported_load_modes
+        ):
+            raise ValueError(
+                f"{type(cache_linker).__name__} does not support load_mode={self.load_mode!r}; "
+                f"supported: {cache_linker.supported_load_modes}."
+            )
+        self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
@@ -417,6 +521,9 @@ class UnifiedCacheLinkerWrapper:
         self.acked_offloads: list[bool] = []
         self.next_offload_seq = 0
         self.pp_offload_store = pp_offload_store
+        self.pending_publications: deque[
+            tuple[NodeId, DecLockRefParams, Future | None]
+        ] = deque()
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
         self.pp_boundary_miss_count = 0
@@ -542,6 +649,9 @@ class UnifiedCacheLinkerWrapper:
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
+        total_hit = prepared.device_hit_len + hit_tokens
+        if req.bidir_prefix_len >= 0 and total_hit < req.bidir_prefix_len:
+            return result
         by_pool = {transfer.name: transfer for transfer in prepared.transfers}
 
         # Mamba keeps a single state slot per node, so a hit is worth one slot.
@@ -560,6 +670,11 @@ class UnifiedCacheLinkerWrapper:
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
+            full_kv_hit_length=(
+                max(result.full_kv_hit_length, total_hit)
+                if req.bidir_prefix_len >= 0
+                else result.full_kv_hit_length
+            ),
             window_host_hit_lengths=window_hits,
             mamba_host_hit_length=max(
                 result.mamba_host_hit_length, mamba_host_hit_length
@@ -678,54 +793,67 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(t is None for t in lookups):
             return
-        try:
-            # TODO: Run storage lookup asynchronously to avoid blocking scheduling.
-            restorable = self.cache_linker.lookup(req.rid, lookups)
-        except Exception:
-            logger.warning("External linker prefetch lookup failed", exc_info=True)
-            if self.metrics is not None:
-                self.metrics.increment_linker_failures("lookup")
-            restorable = []
-        pages, _ = self._sync_restorable_prefix(
-            restorable, num_pages=len(hashes), device_hit_pages=0
-        )
-        self._record_lookup(len(hashes) * page, pages * page)
-        if not pages:
-            return
-        end = start + pages * page
+        anchor_node_id = req.last_node
+        lookup_future = None
+        pages = 0
+        restorable: PrefetchLookupResult = []
+        submit: PrefetchSubmitFn | None = None
+        if self.prefetch_async_lookup:
+            try:
+                peer_hint = (
+                    (req.sampling_params.custom_params or {}).get("supernode_peer")
+                    if self.cache_linker.supports_peer_hint
+                    else None
+                )
+                if isinstance(peer_hint, str):
+                    lookup_future = self.cache_linker.submit_lookup(
+                        req.rid, lookups, peer_hint=peer_hint
+                    )
+                else:
+                    lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
+            except Exception:
+                logger.warning(
+                    "External linker prefetch lookup submission failed", exc_info=True
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("lookup")
+            accepted = torch.tensor([lookup_future is not None], dtype=torch.int)
+            self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+            if not accepted.item():
+                if lookup_future is not None:
+                    lookup_future.cancel()
+                return
+        else:
+            try:
+                restorable = self.cache_linker.lookup(req.rid, lookups)
+            except Exception:
+                logger.warning("External linker prefetch lookup failed", exc_info=True)
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("lookup")
+                restorable = []
+            pages, submit = self._select_prefetch_plan(
+                len(hashes), restorable, req=req, device_hit_len=start
+            )
+            if not pages:
+                return
+        anchor_lock = self.cache.inc_lock_ref(anchor_node_id).to_dec_params()
         state = _ExternalCachePrefetch(
-            key[:end],
-            req.last_node,
-            self.cache.inc_lock_ref(req.last_node).to_dec_params(),
-            req,
-            [],
+            key=key,
+            hashes=hashes,
+            device_hit_len=start,
+            anchor_node_id=anchor_node_id,
+            anchor_lock=anchor_lock,
+            req=req,
+            lookup_future=lookup_future,
+            component_transfers=[],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
         )
         self.prefetches[request] = state
-        try:
-            if self._lease_agreed_prefix(
-                rid=req.rid, hashes=hashes, restorable=restorable, pages=pages
-            ):
-                for component in self._components:
-                    transfer = component.build_external_linker_transfer(
-                        LinkerTransferPhase.LOAD, None, hashes[:pages]
-                    )
-                    if transfer is None:
-                        break
-                    state.component_transfers.append((component, transfer))
-                if len(state.component_transfers) == len(self._components):
-                    state.future = self.cache_linker.prefetch(
-                        [t for _, t in state.component_transfers]
-                    )
-        except Exception:
-            logger.warning("External linker prefetch submission failed", exc_info=True)
-        accepted = torch.tensor([state.future is not None], dtype=torch.int)
-        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        if not accepted.item():
-            state.stop_reason = "rejected"
-            self._cancel_prefetch(request)
-            self.check_prefetch_events()
+        if pages:
+            self._start_prefetch_load(request, state, pages, restorable, submit=submit)
+            if state.discard:
+                self.check_prefetch_events()
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         state = self.prefetches.get(request)
@@ -761,8 +889,9 @@ class UnifiedCacheLinkerWrapper:
             if reason and not state.stop_reason:
                 state.stop_reason = reason
             state.discard = True
-            if state.future is not None:
-                state.future.cancel()
+            future = state.lookup_future or state.load_future
+            if future is not None:
+                future.cancel()
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
@@ -773,36 +902,197 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    @staticmethod
+    def _load_progress(state: _ExternalCachePrefetch) -> tuple[int, int]:
+        future = state.load_future
+        done = future is None or future.done()
+        landed = False
+        try:
+            if done and future is not None and not future.cancelled():
+                landed = future.result() is True
+        except Exception:
+            logger.warning("External linker prefetch failed", exc_info=True)
+        return int(done), int(landed and not state.discard)
+
+    def _completed_publications(self) -> int:
+        completed = 0
+        for _, _, future in self.pending_publications:
+            if future is not None and not future.done():
+                break
+            completed += 1
+        return completed
+
     def check_prefetch_events(self) -> None:
-        if not self.prefetches:
+        has_publications = bool(self.pending_publications)
+        lookup_pending = []
+        load_pending = []
+        for request, state in self.prefetches.items():
+            if self.prefetch_async_lookup and state.lookup_future is not None:
+                lookup_pending.append((request, state))
+            else:
+                load_pending.append((request, state))
+        if not has_publications and not lookup_pending and not load_pending:
             return
-        pending = list(self.prefetches.items())
-        progress = []
-        for _, state in pending:
-            future = state.future
-            done = future is None or future.done()
-            landed = False
-            try:
-                if done and future is not None and not future.cancelled():
-                    landed = future.result() is True
-            except Exception:
-                logger.warning("External linker prefetch failed", exc_info=True)
-            progress.append([done, landed and not state.discard])
+
+        load_progress = [self._load_progress(state) for _, state in load_pending]
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
-        verdicts = torch.tensor(progress, dtype=torch.int)
-        self.cache._all_reduce_attn_groups(verdicts, torch.distributed.ReduceOp.MIN)
-        for (request, _), (done, landed) in zip(pending, verdicts.tolist()):
+        if not has_publications and not lookup_pending:
+            synced = torch.tensor(load_progress, dtype=torch.int)
+            self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
+            pub_done = 0
+            lookup_ready: list[int] = []
+            load_verdicts = synced.tolist()
+        else:
+            # Pack publication, lookup, and load readiness into one MIN all-reduce.
+            packed: list[int] = []
+            if has_publications:
+                packed.append(self._completed_publications())
+            packed.extend(
+                int(state.lookup_future.done()) for _, state in lookup_pending
+            )
+            for pair in load_progress:
+                packed.extend(pair)
+            synced = torch.tensor(packed, dtype=torch.int)
+            self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
+            values = iter(synced.tolist())
+            pub_done = next(values) if has_publications else 0
+            lookup_ready = list(islice(values, len(lookup_pending)))
+            load_verdicts = list(zip(values, values, strict=True))
+
+        # Finish publications and completed loads before starting new ones so
+        # unlocked/published slots are available to lookups entering allocation.
+        if has_publications:
+            self._finish_publications(pub_done)
+        for (request, _), (done, landed) in zip(
+            load_pending, load_verdicts, strict=True
+        ):
             if done:
                 self._finish_prefetch(request, publish=bool(landed))
+        for (request, _), done in zip(lookup_pending, lookup_ready, strict=True):
+            if done:
+                self._finish_prefetch_lookup(request)
+
+    def _finish_prefetch_lookup(self, request: CacheRequestHandle) -> None:
+        state = self.prefetches.get(request)
+        if state is None or state.lookup_future is None:
+            return
+        future = state.lookup_future
+        assert future.done()
+        try:
+            restorable: PrefetchLookupResult = (
+                [] if future.cancelled() else future.result()
+            )
+        except Exception:
+            logger.warning("External linker prefetch lookup failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
+            restorable = []
+        if state.discard:
+            restorable = []
+
+        pages, submit = self._select_prefetch_plan(
+            len(state.hashes),
+            restorable,
+            req=state.req,
+            device_hit_len=state.device_hit_len,
+        )
+        if not pages:
+            self._finish_prefetch(request, publish=False)
+            return
+
+        state.lookup_future = None
+        self._start_prefetch_load(request, state, pages, restorable, submit=submit)
+
+    def _select_prefetch_plan(
+        self,
+        num_pages: int,
+        restorable: PrefetchLookupResult,
+        *,
+        req: Req,
+        device_hit_len: int,
+    ) -> tuple[int, PrefetchSubmitFn | None]:
+        plan = self.cache_linker.select_prefetch_path(
+            restorable,
+            num_pages,
+            self.prefetch_size,
+            self.cache._all_reduce_attn_groups,
+        )
+        if plan is None:
+            assert isinstance(restorable, list)
+            pages, _ = self._sync_restorable_prefix(
+                restorable, num_pages=num_pages, device_hit_pages=0
+            )
+            submit: PrefetchSubmitFn | None = None
+        else:
+            pages, submit = plan
+        page_size = self.cache.page_size
+        self._record_lookup(num_pages * page_size, pages * page_size)
+        if (
+            req.bidir_prefix_len >= 0
+            and device_hit_len + pages * page_size < req.bidir_prefix_len
+        ):
+            return 0, None
+        return pages, submit
+
+    def _start_prefetch_load(
+        self,
+        request: CacheRequestHandle,
+        state: _ExternalCachePrefetch,
+        pages: int,
+        restorable: PrefetchLookupResult,
+        *,
+        submit: PrefetchSubmitFn | None = None,
+    ) -> None:
+        submit_fn = self.cache_linker.prefetch if submit is None else submit
+        end = state.device_hit_len + pages * self.cache.page_size
+        state.key = state.key[:end]
+        try:
+            can_load = submit is not None or self._lease_agreed_prefix(
+                rid=request.rid,
+                hashes=state.hashes,
+                restorable=restorable,
+                pages=pages,
+            )
+            if can_load:
+                for component in self._components:
+                    transfer = component.build_external_linker_transfer(
+                        LinkerTransferPhase.LOAD, None, state.hashes[:pages]
+                    )
+                    if transfer is None:
+                        break
+                    state.component_transfers.append((component, transfer))
+                if len(state.component_transfers) == len(self._components):
+                    state.load_future = submit_fn(
+                        [transfer for _, transfer in state.component_transfers]
+                    )
+        except Exception:
+            logger.warning("External linker prefetch submission failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("load")
+        accepted = torch.tensor(
+            [
+                state.load_future is not None,
+                state.load_future is None or state.load_future.done(),
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+        all_accepted, all_done = accepted.tolist()
+        if not all_accepted:
+            state.stop_reason = "rejected"
+            self._cancel_prefetch(request)
+            if all_done:
+                self._finish_prefetch(request, publish=False)
 
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
         state = self.prefetches.pop(request, None)
         if state is None:
             return
-        # Event polling or reset/close has already quiesced every device writer.
-        if state.future is not None:
-            assert state.future.done()
+        # Event polling or reset/close has quiesced the active backend operation.
+        for future in (state.lookup_future, state.load_future):
+            if future is not None:
+                assert future.done()
         end = len(state.key)
         if self.metrics is not None:
             outcome = "published" if publish else (state.stop_reason or "failed")
@@ -849,6 +1139,10 @@ class UnifiedCacheLinkerWrapper:
                     component_evicted_seqlens=evicted,
                 )
             )
+            if inserted.last_device_node is not None:
+                self.cache.tree_core.mark_external_cache_stored_path(
+                    inserted.last_device_node, state.anchor_node_id
+                )
             if mamba is not None and inserted.mamba_exist:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
@@ -1113,6 +1407,68 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- offload: device -> remote, driven by the write-through chain ----
 
+    def publish_inserted_kv(self, node_id: NodeId | None) -> None:
+        """Publish newly inserted resident KV rows to a peer-sharing linker."""
+        if not self.cache_linker.publishes_inserted_kv or node_id is None:
+            return
+        transfers = self._build_publish_transfers(node_id)
+        if not transfers:
+            return
+        lock = self.cache.inc_lock_ref(node_id).to_dec_params()
+        try:
+            future = self.cache_linker.publish_inserted_kv(transfers)
+        except BaseException:
+            self.cache.dec_lock_ref(node_id, lock)
+            raise
+        # Keep FIFO alignment across ranks even when a local publication is a no-op.
+        self.pending_publications.append((node_id, lock, future))
+
+    def _finish_publications(self, count: int) -> None:
+        for _ in range(count):
+            node_id, lock, _ = self.pending_publications.popleft()
+            self.cache.dec_lock_ref(node_id, lock)
+
+    def _build_publish_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
+        """Build transfers for publishing a node's resident device slots.
+
+        Used only by linkers with ``publishes_inserted_kv`` (e.g. peer-to-peer
+        device sharing).
+        """
+        tree = self.cache.tree_core
+        hashes = tree.get_hash_values(node_id)
+        if not hashes:
+            return []
+        page = self.cache.page_size
+        transfers: list[PoolTransfer] = []
+        for component in self._components:
+            ct = component.component_type
+            value = tree.get_component_device_value(node_id, ct)
+            if value is None:
+                continue
+
+            hit_policy = PoolHitPolicy.TRAILING_PAGES
+            if ct == ComponentType.FULL:
+                name, indices, keys = PoolName.KV, value.to(torch.int64), list(hashes)
+                hit_policy = PoolHitPolicy.ALL_PAGES
+            elif ct == ComponentType.MAMBA:
+                name, indices, keys = PoolName.MAMBA, value, [hashes[-1]]
+            elif component in self._windows and (num_pages := len(value) // page) > 0:
+                name = component.pool_name
+                indices = value[-num_pages * page :].to(torch.int64)
+                keys = list(hashes[-num_pages:])
+            else:
+                continue
+
+            transfers.append(
+                PoolTransfer(
+                    name=name,
+                    device_indices=indices,
+                    keys=keys,
+                    hit_policy=hit_policy,
+                )
+            )
+        return transfers
+
     def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
         for node_id in node_ids:
@@ -1370,6 +1726,7 @@ class UnifiedCacheLinkerWrapper:
             for seq in range(self._committed_offload_seq(), self.next_offload_seq):
                 self.pp_offload_store.pop(seq)
         self.acked_offloads.clear()
+        self._finish_publications(len(self.pending_publications))
         for pending in self.pending_offloads:
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False
