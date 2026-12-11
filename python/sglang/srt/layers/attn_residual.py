@@ -176,6 +176,7 @@ def _combine_kernel(
     stride_bb,
     stride_sm,
     stride_om,
+    H: tl.constexpr,
     BLOCK_H: tl.constexpr,
     MAX_ROWS: tl.constexpr,
 ):
@@ -200,19 +201,27 @@ def _combine_kernel(
 
     # Weighted sum for this H chunk
     offs_h = h0 + tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
     acc = tl.zeros([BLOCK_H], tl.float32)
     for j in tl.static_range(0, NVB + 1):
         if j < NVB:
-            v = tl.load(bank_ptr + pid_t * stride_bm + j * stride_bb + offs_h).to(
-                tl.float32
-            )
+            v = tl.load(
+                bank_ptr + pid_t * stride_bm + j * stride_bb + offs_h,
+                mask=mask_h,
+                other=0.0,
+            ).to(tl.float32)
         else:
-            v = tl.load(prefix_ptr + pid_t * stride_pm + offs_h).to(tl.float32)
+            v = tl.load(
+                prefix_ptr + pid_t * stride_pm + offs_h,
+                mask=mask_h,
+                other=0.0,
+            ).to(tl.float32)
         p_j = tl.sum(tl.where(offs_b == j, p, 0.0), axis=0)
         acc += p_j * v
     tl.store(
         out_ptr + pid_t * stride_om + offs_h,
         acc.to(out_ptr.dtype.element_ty),
+        mask=mask_h,
     )
 
 
@@ -238,7 +247,7 @@ def _mix_fused(
             cw,
             score_norm.variance_epsilon,
         )
-    n_h_blocks = H // _BLOCK_H
+    n_h_blocks = triton.cdiv(H, _BLOCK_H)
 
     # Step 1: score each row (2D grid, full row-parallelism)
     scores = torch.empty((T, _MAX_ROWS), dtype=torch.float32, device=prefix_sum.device)
@@ -271,6 +280,7 @@ def _mix_fused(
         bank.stride(1),
         scores.stride(0),
         out.stride(0),
+        H=H,
         BLOCK_H=_BLOCK_H,
         MAX_ROWS=_MAX_ROWS,
         num_warps=4,
