@@ -253,6 +253,91 @@ class TestBidirFlashAttn(CustomTestCase):
         )
         self.assertEqual(plan.q_group_kv_slots.numel(), 128)
 
+    def test_kv_gather_workspace_matches_direct_and_reuses_gpu_buffers(self):
+        from sglang.srt.layers.attention.bidir_flash_attn import (
+            BidirKvGatherWorkspace,
+        )
+
+        torch.manual_seed(17)
+        state_len, q_len, num_q = 256, 24, 8
+        h_q, h_kv, d = 16, 2, 128
+        key_cache = torch.randn(512, h_kv, d, device="cuda", dtype=torch.bfloat16)
+        val_cache = torch.randn(512, h_kv, d, device="cuda", dtype=torch.bfloat16)
+        perm = torch.randperm(512, device="cuda", dtype=torch.int32)[:state_len]
+        req_to_token = torch.zeros(
+            (num_q, state_len + q_len), device="cuda", dtype=torch.int32
+        )
+        req_to_token[:, :state_len] = perm.unsqueeze(0)
+        plan = plan_bidir_flash_extend(
+            bidir_blocks=[(state_len, state_len + q_len)] * num_q,
+            extend_prefix_lens_cpu=[state_len] * num_q,
+            extend_seq_lens_cpu=[q_len] * num_q,
+            bidir_state_group_ids=[0] * num_q,
+            req_pool_indices=list(range(num_q)),
+            req_to_token=req_to_token,
+            device=torch.device("cuda"),
+        )
+        layer = SimpleNamespace(
+            head_dim=d,
+            qk_head_dim=d,
+            v_head_dim=d,
+            tp_q_head_num=h_q,
+            tp_k_head_num=h_kv,
+            tp_v_head_num=h_kv,
+            scaling=d**-0.5,
+            logit_cap=0.0,
+            pack_gqa=None,
+            k_scale=None,
+            v_scale=None,
+        )
+        fa_fn, fa_ver = _load_varlen()
+        q = torch.randn(num_q * q_len, h_q * d, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(num_q * q_len, h_kv * d, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(num_q * q_len, h_kv * d, device="cuda", dtype=torch.bfloat16)
+        ws = BidirKvGatherWorkspace()
+        out_direct = forward_bidir_flash_extend(
+            plan=plan,
+            q=q,
+            k=k,
+            v=v,
+            key_cache=key_cache,
+            value_cache=val_cache,
+            layer=layer,
+            flash_attn_varlen_func=fa_fn,
+            ver=fa_ver,
+        )
+        out_ws1 = forward_bidir_flash_extend(
+            plan=plan,
+            q=q,
+            k=k,
+            v=v,
+            key_cache=key_cache,
+            value_cache=val_cache,
+            layer=layer,
+            flash_attn_varlen_func=fa_fn,
+            ver=fa_ver,
+            kv_workspace=ws,
+        )
+        k_ptr, v_ptr = ws._k_buf.data_ptr(), ws._v_buf.data_ptr()
+        for _ in range(4):
+            out_ws2 = forward_bidir_flash_extend(
+                plan=plan,
+                q=q,
+                k=k,
+                v=v,
+                key_cache=key_cache,
+                value_cache=val_cache,
+                layer=layer,
+                flash_attn_varlen_func=fa_fn,
+                ver=fa_ver,
+                kv_workspace=ws,
+            )
+        torch.cuda.synchronize()
+        self.assertEqual(ws._k_buf.data_ptr(), k_ptr)
+        self.assertEqual(ws._v_buf.data_ptr(), v_ptr)
+        self.assertTrue(torch.equal(out_ws1, out_direct))
+        self.assertTrue(torch.equal(out_ws2, out_direct))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)

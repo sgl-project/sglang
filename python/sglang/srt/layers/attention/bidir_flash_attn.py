@@ -341,6 +341,58 @@ def _fa_output_and_lse(result) -> Tuple[torch.Tensor, torch.Tensor]:
     return result[0], result[1]
 
 
+class BidirKvGatherWorkspace:
+    """Reusable staging buffer for gathered K/V slices in bidir FA extend.
+
+    Avoids per-layer dynamic allocations when gathering cached KV rows into
+    contiguous varlen tensors for FlashAttention.
+    """
+
+    def __init__(self) -> None:
+        self._k_buf: Optional[torch.Tensor] = None
+        self._v_buf: Optional[torch.Tensor] = None
+
+    def gather(
+        self,
+        key_cache_3d: torch.Tensor,
+        value_cache_3d: torch.Tensor,
+        kv_slots: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        n = kv_slots.shape[0]
+        k_tail = key_cache_3d.shape[1:]
+        v_tail = value_cache_3d.shape[1:]
+        if (
+            self._k_buf is None
+            or self._k_buf.shape[0] < n
+            or self._k_buf.shape[1:] != k_tail
+            or self._k_buf.dtype != key_cache_3d.dtype
+            or self._k_buf.device != key_cache_3d.device
+        ):
+            self._k_buf = torch.empty(
+                (n, *k_tail), dtype=key_cache_3d.dtype, device=key_cache_3d.device
+            )
+        if (
+            self._v_buf is None
+            or self._v_buf.shape[0] < n
+            or self._v_buf.shape[1:] != v_tail
+            or self._v_buf.dtype != value_cache_3d.dtype
+            or self._v_buf.device != value_cache_3d.device
+        ):
+            self._v_buf = torch.empty(
+                (n, *v_tail), dtype=value_cache_3d.dtype, device=value_cache_3d.device
+            )
+        idx = (
+            kv_slots
+            if kv_slots.dtype in (torch.int32, torch.int64)
+            else kv_slots.to(torch.int64)
+        )
+        k_out = self._k_buf[:n]
+        v_out = self._v_buf[:n]
+        torch.index_select(key_cache_3d, 0, idx, out=k_out)
+        torch.index_select(value_cache_3d, 0, idx, out=v_out)
+        return k_out, v_out
+
+
 def _prepare_kv_cache_call(
     q_sub: torch.Tensor,
     key_cache_3d: torch.Tensor,
@@ -351,9 +403,13 @@ def _prepare_kv_cache_call(
     layer,
     ver: int,
     fa4_casts_fp8_kv: bool,
+    kv_workspace: Optional[BidirKvGatherWorkspace] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
-    k_sub = key_cache_3d[kv_slots]
-    v_sub = value_cache_3d[kv_slots]
+    if kv_workspace is not None:
+        k_sub, v_sub = kv_workspace.gather(key_cache_3d, value_cache_3d, kv_slots)
+    else:
+        k_sub = key_cache_3d[kv_slots]
+        v_sub = value_cache_3d[kv_slots]
     if k_sub.dtype == q_sub.dtype:
         return q_sub, k_sub, v_sub, {}
     descale = {}
@@ -388,6 +444,7 @@ def forward_bidir_flash_extend(
     fa4_casts_fp8_kv: bool = False,
     num_splits: int = 0,
     out: Optional[torch.Tensor] = None,
+    kv_workspace: Optional[BidirKvGatherWorkspace] = None,
 ) -> torch.Tensor:
     """Run block-bidirectional extend attention using native FlashAttention varlen calls."""
     qk_dim = getattr(layer, "qk_head_dim", layer.head_dim)
@@ -459,6 +516,7 @@ def forward_bidir_flash_extend(
             layer=layer,
             ver=ver,
             fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+            kv_workspace=kv_workspace,
         )
         o_state, lse_state = _fa_output_and_lse(
             flash_attn_varlen_func(
@@ -535,6 +593,7 @@ def forward_bidir_flash_extend(
             layer=layer,
             ver=ver,
             fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+            kv_workspace=kv_workspace,
         )
         bucket_out = _fa_output(
             flash_attn_varlen_func(
@@ -564,6 +623,7 @@ def forward_bidir_flash_extend(
             layer=layer,
             ver=ver,
             fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+            kv_workspace=kv_workspace,
         )
         o_state, lse_state = _fa_output_and_lse(
             flash_attn_varlen_func(
@@ -613,6 +673,7 @@ def forward_bidir_flash_extend(
             layer=layer,
             ver=ver,
             fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+            kv_workspace=kv_workspace,
         )
         bucket_out = _fa_output(
             flash_attn_varlen_func(

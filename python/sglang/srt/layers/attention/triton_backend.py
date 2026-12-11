@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.bidir_flash_attn import (
     BidirFlashPlan,
+    BidirKvGatherWorkspace,
     can_use_bidir_flash_dtypes,
     forward_bidir_flash_extend,
     load_bidir_flash_varlen,
@@ -333,6 +334,9 @@ class TritonAttnBackend(AttentionBackend):
             )
         else:
             self._bidir_fa_varlen, self._bidir_fa_ver = None, 0
+        self._bidir_kv_workspace = (
+            BidirKvGatherWorkspace() if self._bidir_fa_varlen is not None else None
+        )
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
         # SWA verify kernel + one-launch verify metadata.
         self._use_dflash_draft_verify = (
@@ -2380,6 +2384,7 @@ class TritonAttnBackend(AttentionBackend):
                     flash_attn_varlen_func=self._bidir_fa_varlen,
                     ver=self._bidir_fa_ver,
                     out=o,
+                    kv_workspace=getattr(self, "_bidir_kv_workspace", None),
                 )
 
         self._forward_extend_kernel(

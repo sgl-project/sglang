@@ -454,6 +454,36 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         )
         self.assertFalse(can_use_bidir_flash_dtypes(None, torch.bfloat16))
 
+    def test_kv_gather_workspace_reuses_and_grows_buffers(self):
+        from sglang.srt.layers.attention.bidir_flash_attn import (
+            BidirKvGatherWorkspace,
+        )
+
+        ws = BidirKvGatherWorkspace()
+        k_cache = torch.randn(32, 2, 16, dtype=torch.bfloat16)
+        v_cache = torch.randn(32, 2, 16, dtype=torch.bfloat16)
+
+        slots1 = torch.tensor([5, 1, 9, 2, 7], dtype=torch.int32)
+        k1, v1 = ws.gather(k_cache, v_cache, slots1)
+        self.assertTrue(torch.equal(k1, k_cache[slots1]))
+        self.assertTrue(torch.equal(v1, v_cache[slots1]))
+        k_ptr, v_ptr = k1.data_ptr(), v1.data_ptr()
+
+        # Smaller or equal gather reuses the exact same backing buffers (no realloc).
+        slots2 = torch.tensor([3, 10, 0], dtype=torch.int64)
+        k2, v2 = ws.gather(k_cache, v_cache, slots2)
+        self.assertEqual(k2.data_ptr(), k_ptr)
+        self.assertEqual(v2.data_ptr(), v_ptr)
+        self.assertTrue(torch.equal(k2, k_cache[slots2]))
+        self.assertTrue(torch.equal(v2, v_cache[slots2]))
+
+        # Larger gather grows cleanly and preserves exact values.
+        slots3 = torch.arange(12, dtype=torch.int32)
+        k3, v3 = ws.gather(k_cache, v_cache, slots3)
+        self.assertEqual(k3.shape, (12, 2, 16))
+        self.assertTrue(torch.equal(k3, k_cache[slots3]))
+        self.assertTrue(torch.equal(v3, v_cache[slots3]))
+
     def test_forward_bidir_flash_extend_preserves_padded_bucket_shape(self):
         from types import SimpleNamespace
 
