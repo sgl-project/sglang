@@ -584,6 +584,46 @@
       "canonical": "{\"model_path\":\"/m\",\"served_model_name\":\"m\",\"tokenizer_path\":\"/t\",\"is_generation\":true,\"preferred_sampling_params\":{\"temperature\":0.5,\"max_new_tokens\":64},\"weight_version\":\"v1\",\"load_format\":null,\"reasoning_parser\":null,\"tool_call_parser\":null,\"model_type\":\"qwen3\",\"architectures\":[\"Qwen3ForCausalLM\"]}"
     },
     {
+      "type": "GetModelInfoResponse",
+      "name": "media_settings keeps the nulls of a merge patch",
+      "input": {
+        "model_path": "/m",
+        "served_model_name": "m",
+        "tokenizer_path": "/t",
+        "is_generation": true,
+        "weight_version": "v1",
+        "model_type": "qwen3_vl",
+        "architectures": [
+          "Qwen3VLForConditionalGeneration"
+        ],
+        "media_settings": {
+          "image": {
+            "config_patches": {
+              "preprocessor_config.json": {
+                "max_pixels": 1003520,
+                "size": null
+              }
+            }
+          },
+          "video": {
+            "stages": [
+              {
+                "kind": "select",
+                "rule": "up_to",
+                "params": {
+                  "max_frames": 8
+                }
+              }
+            ]
+          },
+          "audio": {
+            "inexact": true
+          }
+        }
+      },
+      "canonical": "{\"model_path\":\"/m\",\"served_model_name\":\"m\",\"tokenizer_path\":\"/t\",\"is_generation\":true,\"preferred_sampling_params\":null,\"weight_version\":\"v1\",\"load_format\":null,\"reasoning_parser\":null,\"tool_call_parser\":null,\"model_type\":\"qwen3_vl\",\"architectures\":[\"Qwen3VLForConditionalGeneration\"],\"media_settings\":{\"image\":{\"config_patches\":{\"preprocessor_config.json\":{\"max_pixels\":1003520,\"size\":null}},\"inexact\":false},\"video\":{\"stages\":[{\"kind\":\"select\",\"rule\":\"up_to\",\"params\":{\"max_frames\":8}}],\"inexact\":false},\"audio\":{\"inexact\":true}}}"
+    },
+    {
       "type": "GenerateResponse",
       "name": "unknown finish type passes through with its key order",
       "input": {

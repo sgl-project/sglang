@@ -63,6 +63,7 @@ from sglang.srt.rust_server.config import (
     _partition_cores,
     vlm_warmup_image_base64,
 )
+from sglang.srt.rust_server.media_settings import resolve_media_settings
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
@@ -579,6 +580,15 @@ class RustServer:
                 vlm_warmup_image_base64=warmup_image,
                 vlm_warmup_prompt=(
                     cls._vlm_warmup_prompt(scheduler) if warmup_image else None
+                ),
+                media_settings=(
+                    resolve_media_settings(
+                        model_config=scheduler.model_config,
+                        processor=scheduler.processor,
+                        mm_spec=mm_spec,
+                    )
+                    if rust_mm
+                    else None
                 ),
             ),
             # None runs unpinned; otherwise the list carries the pinning decision.

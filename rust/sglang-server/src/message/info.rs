@@ -26,6 +26,8 @@ pub(crate) struct ModelInfo {
     pub(crate) model_type: Option<String>,
     #[serde(skip)]
     pub(crate) architectures: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(crate) media_settings: Option<sglang_api_types::api::v1::MediaSettings>,
     /// Python's launch-time `/model_info` fields, which the HTTP response
     /// carries after the fields above.
     #[serde(skip)]

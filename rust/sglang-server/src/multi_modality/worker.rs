@@ -1675,7 +1675,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let error = result.err().expect("oversized inline audio was accepted");
+        let error = result.expect_err("oversized inline audio was accepted");
         assert!(
             error.to_string().contains("request media byte budget"),
             "{error}"
