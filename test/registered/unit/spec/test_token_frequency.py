@@ -351,6 +351,7 @@ def test_a_failed_dump_write_stops_the_record():
     import concurrent.futures
 
     from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
     def boom():
         raise OSError("No space left on device")
@@ -358,22 +359,80 @@ def test_a_failed_dump_write_stops_the_record():
     pool = concurrent.futures.ThreadPoolExecutor(1)
     failed = pool.submit(boom)
     concurrent.futures.wait([failed])
+
+    # The callback records a short message before the future leaves the set.
+    class CheckedSet(set):
+        def discard(self, f):
+            assert id(f) in tm.dump_write_errors, "error recorded after discard"
+            super().discard(f)
+
+    tm = SimpleNamespace(dump_write_futures=CheckedSet({failed}), dump_write_errors={})
+    TokenizerManager._on_dump_written(tm, failed)
+    assert tm.dump_write_futures == set()
+    assert tm.dump_write_errors == {id(failed): "OSError: No space left on device"}
+
     written = []
-    for tm in (
-        # Callback already ran: the future is gone, its error kept.
+    for state in (
+        # Callback already ran: the future is gone, its message kept.
         SimpleNamespace(
-            dump_write_futures=set(), dump_write_errors=[failed.exception()]
+            dump_write_futures=set(), dump_write_errors=dict(tm.dump_write_errors)
         ),
         # wait() returned before the callback: the error is read off the future.
-        SimpleNamespace(dump_write_futures={failed}, dump_write_errors=[]),
+        SimpleNamespace(dump_write_futures={failed}, dump_write_errors={}),
     ):
-        tm.dump_requests_folder = "/run"
-        tm._write_token_map_record = lambda: written.append(True)
-        with pytest.raises(RuntimeError, match="no token map was written") as e:
-            TokenizerControlMixin.finish_token_map_record(tm)
-        assert isinstance(e.value.__cause__, OSError)
+        state.dump_requests_folder = "/run"
+        state._write_token_map_record = lambda: written.append(True)
+        with pytest.raises(RuntimeError, match="1 request dump write.*No space left"):
+            TokenizerControlMixin.finish_token_map_record(state)
     assert written == []
     pool.shutdown()
+
+
+def test_a_whole_vocabulary_size_writes_only_the_counts(tmp_path, capsys):
+    import os
+
+    from sglang.srt.speculative.token_frequency import write_token_map_from_dumps
+
+    tok = _hf_tokenizer(vocab=("a", "b", "c", "d"), special=(3,))
+    path = str(tmp_path / "token_map.pt")
+    pending = [(_req(), _out([1, 1, 2], 3))]
+    assert (
+        write_token_map_from_dumps(
+            path, str(tmp_path / "none"), pending, 4, tok, size=65536
+        )
+        is None
+    )
+    assert not os.path.exists(path)
+    assert load_record(counts_path(path))["counts"].tolist() == [0, 2, 1, 0]
+    # A smaller size still writes the list.
+    assert (
+        write_token_map_from_dumps(
+            path, str(tmp_path / "none"), pending, 4, tok, size=2
+        )
+        == path
+    )
+    assert torch.load(path, weights_only=True).tolist() == [1, 3]
+
+    out = str(tmp_path / "cli.pt")
+    with mock.patch(
+        "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
+    ):
+        token_frequency.main(
+            [
+                "--model-path",
+                "m",
+                "--vocab-size",
+                "4",
+                "--counts",
+                counts_path(path),
+                "--size",
+                "4",
+                "--output",
+                out,
+            ]
+        )
+    assert "serve without --speculative-token-map" in capsys.readouterr().out
+    assert not os.path.exists(out) and os.path.exists(counts_path(out))
 
 
 def test_finishing_the_record_waits_for_dump_writes_without_an_event_loop():

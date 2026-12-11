@@ -294,6 +294,12 @@ def write_token_map_from_dumps(
 
     counts, stats = count_outputs(items(), vocab_size)
     record = make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))
+    if covers_whole_vocabulary(record, size):
+        save_token_map(path, None, record)
+        logger.warning(
+            "%s", whole_vocabulary_message(size, vocab_size, counts_path(path))
+        )
+        return None
     token_map = token_map_from_record(record, size)
     save_token_map(path, token_map, record)
     logger.info(
@@ -313,11 +319,27 @@ def write_token_map_from_dumps(
     return path
 
 
-def save_token_map(path: str, token_map: torch.Tensor, record: dict) -> None:
+def covers_whole_vocabulary(record: dict, size: int) -> bool:
+    return size >= record["counts"].numel()
+
+
+def whole_vocabulary_message(size: int, vocab_size: int, counts_file: str) -> str:
+    return (
+        f"A {size}-id token map would cover the whole {vocab_size}-id vocabulary, "
+        "which only adds work to every draft step, so no list was written: serve "
+        "without --speculative-token-map, or pick a smaller size and rebuild from "
+        f"the counts in {counts_file}."
+    )
+
+
+def save_token_map(path: str, token_map: Optional[torch.Tensor], record: dict) -> None:
     """Write the list (the existing --speculative-token-map format) and its counts,
-    each atomically."""
+    each atomically; only the counts when ``token_map`` is None."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    for target, obj in ((counts_path(path), record), (path, token_map)):
+    targets = [(counts_path(path), record)]
+    if token_map is not None:
+        targets.append((path, token_map))
+    for target, obj in targets:
         torch.save(obj, target + ".tmp")
         os.replace(target + ".tmp", target)
 
@@ -556,6 +578,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     record = merge_records(records)
     if args.prior:
         record = blend_prior(record, load_record(args.prior), args.prior_weight)
+    if covers_whole_vocabulary(record, args.size):
+        save_token_map(args.output, None, record)
+        print(
+            whole_vocabulary_message(
+                args.size, record["counts"].numel(), counts_path(args.output)
+            )
+        )
+        return
     token_map = token_map_from_record(record, args.size)
     save_token_map(args.output, token_map, record)
     print(
