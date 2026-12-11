@@ -140,6 +140,8 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
+        logits_layout = logits_output.next_token_logits_layout
+        is_vocab_sharded = logits_layout is not None and logits_layout.kind == "vocab"
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
@@ -151,10 +153,7 @@ class EaglePostVerifyGraphs:
             or info.facts.seeded
             or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
-            or (
-                batch.return_logprob
-                and logits_output.next_token_logits_vocab_shard is not None
-            )
+            or (batch.return_logprob and is_vocab_sharded)
         ):
             return None
         return (
@@ -170,7 +169,7 @@ class EaglePostVerifyGraphs:
             # the graphs read the verify logits in place; a runner may own several
             logits_output.next_token_logits.data_ptr(),
             # shards borrow the full logits storage, so the pointer alone is ambiguous
-            logits_output.next_token_logits_vocab_shard is not None,
+            is_vocab_sharded,
         )
 
     def _make_slot(
@@ -200,7 +199,7 @@ class EaglePostVerifyGraphs:
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
             logits=logits_output.next_token_logits,
-            vocab_shard=logits_output.next_token_logits_vocab_shard,
+            logits_layout=logits_output.next_token_logits_layout,
             staged=staged,
             device=batch.device,
             forward_mode=batch.forward_mode,
@@ -313,7 +312,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         batch,
         LogitsProcessorOutput(
             next_token_logits=slot.logits,
-            next_token_logits_vocab_shard=slot.vocab_shard,
+            next_token_logits_layout=slot.logits_layout,
         ),
         slot.logits,
         sampling_info,

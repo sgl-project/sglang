@@ -4004,8 +4004,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
         sparse_on_shard = False
-        if target_lp is not None and target_lp.is_deferred_shard(
-            logits_output.next_token_logits
+        logits_layout = logits_output.next_token_logits_layout
+        if (
+            target_lp is not None
+            and logits_layout is not None
+            and logits_layout.kind == "vocab"
         ):
             argmax_on_shard = self._can_skip_verify_logits(verify)
             # A staged selector sample implies a sampled (not all-greedy) batch.

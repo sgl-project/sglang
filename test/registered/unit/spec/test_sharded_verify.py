@@ -4,10 +4,12 @@ import unittest
 
 import torch
 
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    gather_full_logits,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
-    gather_full_logits,
     key_splits,
     keys_to_tokens,
     shard_keys,
