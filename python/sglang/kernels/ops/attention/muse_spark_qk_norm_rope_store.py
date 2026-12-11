@@ -73,7 +73,8 @@ def _qk_rms_norm_fwd_kernel(
     is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
     is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
 
-    # Hoist QKV-independent metadata/table loads ahead of gdc_wait.
+    # Pre-wait loads: COS_SIN is static; POS/CACHE_LOC are written before the layer
+    # stack (>=2 kernels back, past wait-then-trigger qkv_proj).
     if HAS_ROPE:
         pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
         freq = cols // 2

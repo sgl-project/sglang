@@ -105,7 +105,8 @@ __global__ __launch_bounds__(
   const auto gate_row = kHasGate ? (static_cast<const T*>(params.gate) + gate_head_offset) : 0;
 
   Storage wv, gv, yv;
-  // Hoist loads independent of the preceding attention output ahead of the wait.
+  // Pre-wait loads: weight is static; gate's producer (qkv_proj) is >=2 kernels back,
+  // past wait-then-trigger qk_norm_rope_store and attention.
   // Single-token CTAs (kExact) hoist gate here; grid-stride CTAs load per token below.
   if constexpr (kHasNorm && kHasWeight) {
     wv.load(assume_global(params.weight), lane);

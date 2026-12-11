@@ -139,33 +139,32 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  // Hoist loads independent of the predecessor's branch output ahead of the wait.
-  if constexpr (kUsePDL) {
+  // Pre-wait loads: weights are static; stream's producer is >=2 kernels back,
+  // past a wait-then-trigger kernel (o_proj/unpool/AR writes only branch).
 #pragma unroll
-    for (int p = 0; p < kPacks; ++p) {
-      const int idx = threadIdx.x + p * kNumThreads;
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
 #pragma unroll
-      for (int j = 0; j < kFParts; ++j)
-        stream_v[p][j].load(stream, idx * kFParts + j);
-      if constexpr (kPrefetchWeights) {
-        if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
-        if constexpr (kGate) {
-          if (channel_wise) {
+    for (int j = 0; j < kFParts; ++j)
+      stream_v[p][j].load(stream, idx * kFParts + j);
+    if constexpr (kPrefetchWeights) {
+      if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
+      if constexpr (kGate) {
+        if (channel_wise) {
 #pragma unroll
-            for (int j = 0; j < kFParts; ++j) {
-              alpha_pf[p][j].load(alpha_ptr, idx * kFParts + j);
-              beta_pf[p][j].load(beta_ptr, idx * kFParts + j);
-            }
+          for (int j = 0; j < kFParts; ++j) {
+            alpha_pf[p][j].load(alpha_ptr, idx * kFParts + j);
+            beta_pf[p][j].load(beta_ptr, idx * kFParts + j);
           }
         }
       }
-      if constexpr (kPostWeight) {
-        BF16Vec weight_v;
-        weight_v.load(post_weight, idx);
+    }
+    if constexpr (kPostWeight) {
+      BF16Vec weight_v;
+      weight_v.load(post_weight, idx);
 #pragma unroll
-        for (int q = 0; q < kPairs; ++q)
-          post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
-      }
+      for (int q = 0; q < kPairs; ++q)
+        post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
     }
   }
 
@@ -177,30 +176,6 @@ __global__ void __launch_bounds__(kNumThreads)
     const int idx = threadIdx.x + p * kNumThreads;
     BF16Vec branch_v;
     branch_v.load(branch, idx);
-    if constexpr (!kUsePDL) {
-#pragma unroll
-      for (int j = 0; j < kFParts; ++j)
-        stream_v[p][j].load(stream, idx * kFParts + j);
-      if constexpr (kPrefetchWeights) {
-        if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
-        if constexpr (kGate) {
-          if (channel_wise) {
-#pragma unroll
-            for (int j = 0; j < kFParts; ++j) {
-              alpha_pf[p][j].load(alpha_ptr, idx * kFParts + j);
-              beta_pf[p][j].load(beta_ptr, idx * kFParts + j);
-            }
-          }
-        }
-      }
-      if constexpr (kPostWeight) {
-        BF16Vec weight_v;
-        weight_v.load(post_weight, idx);
-#pragma unroll
-        for (int q = 0; q < kPairs; ++q)
-          post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
-      }
-    }
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       auto v = cast<fp32x2_t>(branch_v[q]);
@@ -516,7 +491,8 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  // Hoist loads independent of the predecessor's branch output ahead of the wait.
+  // Pre-wait loads: weights are static; stream's producer is >=2 kernels back,
+  // past a wait-then-trigger kernel (o_proj/unpool/AR writes only branch).
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
     const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;

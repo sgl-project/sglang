@@ -56,7 +56,8 @@ def _table_qk_norm_rope_kernel(
     HALF: tl.constexpr = D // 2
     half_ar = tl.arange(0, HALF)[None, :]
     d_ar = tl.arange(0, D)[None, :]
-    # Hoist QKV-independent rotary table and position loads ahead of gdc_wait.
+    # Pre-wait loads: cos_sin_cache/axis_map are static; pos is written before the
+    # layer stack (>=2 kernels back, past wait-then-trigger qkv_proj).
     if MROPE:
         axis = tl.load(axis_map_ptr + half_ar)
         pos = tl.load(pos_ptr + axis * pos_stride + t).to(tl.int64)
