@@ -332,7 +332,10 @@ class TestNgramAttention(unittest.TestCase):
             with patch(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend.get_parallel",
                 return_value=SimpleNamespace(dcp_enabled=False),
-            ):
+            ), patch(
+                "sgl_kernel_npu.operators.attention.build_ngram_attention_mask",
+                wraps=build_ngram_attention_mask,
+            ) as build_mask:
                 backend._apply_cuda_graph_metadata(
                     bs=bs,
                     req_pool_indices=torch.arange(bs, device="npu"),
@@ -344,6 +347,10 @@ class TestNgramAttention(unittest.TestCase):
                         draft_token_num=d,
                         custom_mask=trees.flatten().npu(),
                     ),
+                )
+                self.assertEqual(
+                    build_mask.call_args.kwargs["out"].data_ptr(),
+                    metadata.ngram_attn_mask.data_ptr(),
                 )
             current_ptr = metadata.ngram_attn_mask.data_ptr()
             if mask_ptr is not None:

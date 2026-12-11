@@ -1585,15 +1585,16 @@ class AscendAttnBackend(AttentionBackend):
             # A live batch can have fewer requests than its captured bucket.
             # Block every key for padding rows and expand only the live trees.
             mask_bs = min(bs, spec_info.custom_mask.numel() // (d * d))
-            metadata.ngram_attn_mask.fill_(True)
-            metadata.ngram_attn_mask[:mask_bs].copy_(
+            if mask_bs < bs:
+                metadata.ngram_attn_mask[mask_bs:].fill_(True)
+            if mask_bs:
                 build_ngram_attention_mask(
                     spec_info.custom_mask[: mask_bs * d * d],
                     seq_lens[:mask_bs],
                     d,
                     kv_len,
+                    out=metadata.ngram_attn_mask[:mask_bs],
                 )
-            )
             metadata.seq_lens_cpu_list = attention_kv_lens_cpu.tolist()
 
         # The graph-bound seq_lens may alias the prefix used by the NGRAM mask.
