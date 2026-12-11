@@ -66,15 +66,17 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
+    UnsentToRanks,
     create_load_snapshot_reader,
     pushed_counts_path,
+    unsent_counts_path,
     zmq_reader_owner,
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability, get_parallel
+from sglang.srt.runtime_context import get_observability, get_parallel, get_serving
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -438,6 +440,16 @@ class MultiTokenizerRouter:
             pushed_counts_path(port_args.instance_id),
             get_parallel().num_dp_ranks,
             create=True,
+        )
+        # And the file each worker counts the requests it has not sent yet,
+        # and their input ids, in. uvicorn starts a replacement worker only
+        # once the old one is gone; the extra rows are for the workers SIGTTIN
+        # adds, and for a starting worker whose claim fails on a row another
+        # worker is briefly probing.
+        UnsentToRanks.create_shared(
+            unsent_counts_path(port_args.instance_id),
+            get_parallel().num_dp_ranks,
+            num_rows=2 * get_serving().tokenizer_worker_num,
         )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
