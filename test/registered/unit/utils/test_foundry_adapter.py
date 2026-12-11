@@ -99,6 +99,7 @@ def _graph_sa(**fields):
         cuda_graph_backend_prefill=None,
         enable_profile_cuda_graph=False,
         disable_flashinfer_autotune=False,
+        flashinfer_autotune_mode="tune",
     )
     return SimpleNamespace(**{**defaults, **fields})
 

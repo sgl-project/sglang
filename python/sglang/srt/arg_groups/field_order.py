@@ -215,7 +215,6 @@ POSITIONAL_FIELD_ORDER = (
     "dsa_paged_mqa_logits_backend",
     "dsa_topk_backend",
     "disable_flashinfer_autotune",
-    "flashinfer_autotune_mode",
     "flashinfer_autotune_skip_ops",
     "mamba_backend",
     "cuda_graph_config",
@@ -606,5 +605,6 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "flashinfer_autotune_mode",
 )
 # fmt: on

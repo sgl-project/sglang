@@ -201,6 +201,8 @@ class TestModelOverridableWhitelist(CustomTestCase):
             frozenset(
                 {
                     "dtype",
+                    "disable_flashinfer_autotune",
+                    "flashinfer_autotune_mode",
                     "enable_tf32_matmul",
                     "enable_multi_layer_eagle",
                     "swa_full_tokens_ratio",
