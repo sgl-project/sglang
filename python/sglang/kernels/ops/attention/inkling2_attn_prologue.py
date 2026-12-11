@@ -8,6 +8,8 @@ from sglang.kernels.numerics import rsqrt_approx_f32
 from sglang.srt.utils import is_hip
 
 REL_WORKERS = 4
+# Rows per program of the extend prologue.
+EXTEND_BLOCK_ROWS = 32
 
 _is_hip = is_hip()
 _IS_HIP = tl.constexpr(_is_hip)
@@ -637,6 +639,305 @@ def _attention_prologue(
                 )
 
 
+@triton.jit
+def _sconv_rows(
+    X,
+    Weight,
+    Dynamic,
+    Cache,
+    rows,
+    in_rows,
+    bos,
+    slot,
+    has_cache,
+    cols,
+    SX: tl.constexpr,
+    SW0: tl.constexpr,
+    SW1: tl.constexpr,
+    SC0: tl.constexpr,
+    SC1: tl.constexpr,
+    SC2: tl.constexpr,
+    D: tl.constexpr,
+    W: tl.constexpr,
+    DYNAMIC: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    """_sconv_prefill_kernel (residual on) for rows over one head's columns cols of the
+    D-wide stream, in FP32 before its bfloat16 store."""
+    valid = in_rows[:, None]
+    current = tl.load(X + rows[:, None] * SX + cols[None, :], valid, other=0).to(
+        tl.float32
+    )
+    acc = tl.zeros_like(current)
+    for tap in tl.static_range(W):
+        lag = tap if DYNAMIC else W - 1 - tap
+        src = rows - lag
+        from_x = (src >= bos)[:, None]
+        value = tl.load(
+            X + src[:, None] * SX + cols[None, :], valid & from_x, other=0
+        ).to(tl.float32)
+        prefix = tl.load(
+            Cache
+            + slot[:, None] * SC0
+            + (src - bos + W - 1)[:, None] * SC1
+            + cols[None, :] * SC2,
+            valid & ~from_x & has_cache[:, None],
+            other=0,
+        ).to(tl.float32)
+        value = tl.where(from_x, value, prefix)
+        if DYNAMIC:
+            dyn = tl.load(
+                Dynamic
+                + rows[:, None] * (D // 128 * W)
+                + (cols // 128)[None, :] * W
+                + lag,
+                valid,
+                other=0,
+            ).to(tl.float32)
+            weight = tl.load(Weight + lag * SW0 + cols * SW1).to(tl.float32)[None, :]
+            weight = weight + dyn
+        else:
+            weight = (
+                tl.load(Weight + cols * SW0 + tap * SW1)
+                .to(X.dtype.element_ty)
+                .to(tl.float32)
+            )[None, :]
+        if DYNAMIC and tap == 0:
+            acc = value * weight
+        else:
+            acc = tl.fma(value, weight, acc)
+    acc = acc + current
+    return acc * SCALE
+
+
+@triton.jit
+def _clip_rows(u, threshold, eps):
+    """inkling2_norm_hip's L2 clip of each row of u: u * min(1, threshold / (|u| + eps))."""
+    norm = tl.sqrt(tl.sum(u * u, 1))
+    return u * tl.minimum(threshold / (norm + eps), 1.0)[:, None]
+
+
+@triton.jit
+def _extend_prologue(
+    QX,
+    KX,
+    VX,
+    RX,
+    KWeight,
+    VWeight,
+    KDynamic,
+    VDynamic,
+    KCache,
+    VCache,
+    Indices,
+    Mask,
+    Cu,
+    Si,
+    Positions,
+    QScale,
+    RScale,
+    Q,
+    K,
+    V,
+    R,
+    KPool,
+    VPool,
+    PoolLoc,
+    pool_stride,
+    qk_threshold,
+    rel_threshold,
+    clip_eps,
+    norm_eps,
+    n_rows,
+    SP: tl.constexpr,
+    SW0: tl.constexpr,
+    SW1: tl.constexpr,
+    SC0: tl.constexpr,
+    SC1: tl.constexpr,
+    SC2: tl.constexpr,
+    HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    D_REL: tl.constexpr,
+    W: tl.constexpr,
+    DYNAMIC: tl.constexpr,
+    TAU: tl.constexpr,
+    TAU_FLOOR: tl.constexpr,
+    TAU_ALPHA: tl.constexpr,
+    STORE_POOL: tl.constexpr,
+    BT: tl.constexpr,
+):
+    """_attention_prologue for an extend batch, BT rows per program: the convolutions as
+    _sconv_prefill_kernel (earlier rows of the sequence or its cached state), the clips
+    and norm as inkling2_norm_hip's kernels, the conv cache left to _commit_extend_sconv;
+    part 2 writes the clipped r instead of the rel bias."""
+    rows = tl.program_id(0) * BT + tl.arange(0, BT)
+    part = tl.program_id(1)
+    in_rows = rows < n_rows
+    rows = tl.minimum(rows, n_rows - 1).to(tl.int64)
+    col = tl.arange(0, 128)
+    SCALE: tl.constexpr = (W * (2 if DYNAMIC else 1) + 1) ** -0.5
+    if part == 0:
+        seq = tl.load(Si + rows).to(tl.int64)
+        bos = tl.load(Cu + seq).to(tl.int64)
+        slot = tl.load(Indices + seq).to(tl.int64)
+        # CUDA-graph padding rows share the reserved slot 0 and must not read it.
+        has_cache = (tl.load(Mask + seq) != 0) & (slot > 0)
+        for h in tl.static_range(KV_HEADS):
+            kv_cols = h * 128 + col
+            out = rows[:, None] * (KV_HEADS * 128) + kv_cols[None, :]
+            k = _sconv_rows(
+                KX, KWeight, KDynamic, KCache, rows, in_rows, bos, slot, has_cache,
+                kv_cols, SP, SW0, SW1, SC0, SC1, SC2, KV_HEADS * 128, W, DYNAMIC, SCALE,
+            )  # fmt: skip
+            k = _clip_rows(
+                k.to(K.dtype.element_ty).to(tl.float32), qk_threshold, clip_eps
+            )
+            tl.store(K + out, k, in_rows[:, None])
+            v = _sconv_rows(
+                VX, VWeight, VDynamic, VCache, rows, in_rows, bos, slot, has_cache,
+                kv_cols, SP, SW0, SW1, SC0, SC1, SC2, KV_HEADS * 128, W, DYNAMIC, SCALE,
+            )  # fmt: skip
+            v = v.to(V.dtype.element_ty).to(tl.float32)
+            v = v * tl.math.rsqrt(tl.sum(v * v, 1) / 128 + norm_eps)[:, None]
+            tl.store(V + out, v, in_rows[:, None])
+            if STORE_POOL:
+                # As store_cache: a prefill graph's padding rows, bound for the
+                # reserved slot 0, are not stored (they can hold stale non-finite values).
+                loc = tl.load(PoolLoc + rows).to(tl.int64)
+                offs = loc[:, None] * pool_stride + kv_cols[None, :]
+                keep = (in_rows & (loc != 0))[:, None]
+                tl.store(KPool + offs, k.to(KPool.dtype.element_ty), keep)
+                tl.store(VPool + offs, v.to(VPool.dtype.element_ty), keep)
+    else:
+        tau = 1.0
+        if TAU:
+            ratio = tl.maximum(
+                (tl.load(Positions + rows) + 1).to(tl.float32) * (1.0 / TAU_FLOOR), 1.0
+            )
+            tau = 1.0 + TAU_ALPHA * libdevice.log(ratio)
+        if part == 1:
+            for h in tl.static_range(HEADS):
+                q_cols = h * 128 + col
+                qu = tl.load(QX + rows[:, None] * SP + q_cols[None, :]).to(tl.float32)
+                qu = qu * tl.load(QScale + q_cols).to(tl.float32)[None, :]
+                qy = _clip_rows(qu, qk_threshold, clip_eps)
+                if TAU:
+                    qy = qy.to(Q.dtype.element_ty).to(tl.float32) * tau[:, None]
+                tl.store(
+                    Q + rows[:, None] * (HEADS * 128) + q_cols[None, :],
+                    qy,
+                    in_rows[:, None],
+                )
+        else:
+            rel_col = tl.arange(0, D_REL)
+            for h in tl.static_range(HEADS):
+                r_cols = h * D_REL + rel_col
+                ru = tl.load(RX + rows[:, None] * SP + r_cols[None, :]).to(tl.float32)
+                ru = ru * tl.load(RScale + r_cols).to(tl.float32)[None, :]
+                ry = _clip_rows(ru, rel_threshold, clip_eps)
+                if TAU:
+                    ry = ry.to(R.dtype.element_ty).to(tl.float32) * tau[:, None]
+                tl.store(
+                    R + rows[:, None] * (HEADS * D_REL) + r_cols[None, :],
+                    ry,
+                    in_rows[:, None],
+                )
+
+
+@triton.jit
+def _commit_sconv_stream(
+    X,
+    Cache,
+    TrackRows,
+    b,
+    start,
+    end,
+    slot,
+    has_state,
+    valid,
+    track,
+    dst,
+    stride_track_b,
+    stride_track_w,
+    SP: tl.constexpr,
+    SC0: tl.constexpr,
+    SC1: tl.constexpr,
+    SC2: tl.constexpr,
+    D: tl.constexpr,
+    W: tl.constexpr,
+    TRACK: tl.constexpr,
+):
+    """fused_gather_scatter_to_sconv_cache, then _update_sconv_cache_kernel, for one
+    sequence of one conv stream."""
+    col = tl.arange(0, D)
+    if TRACK:
+        for w in tl.static_range(W - 1):
+            src = tl.load(TrackRows + b * stride_track_b + w * stride_track_w)
+            value = tl.load(X + src.to(tl.int64) * SP + col, track)
+            tl.store(Cache + dst * SC0 + w * SC1 + col * SC2, value, track)
+    query_len = end - start
+    base = Cache + slot * SC0 + col * SC2
+    # Positions are written in increasing w and each reads only w + query_len > w,
+    # so the old state is read before it is overwritten.
+    for w in tl.static_range(W - 1):
+        x_row = tl.maximum(end - (W - 1) + w, 0)
+        x_val = tl.load(X + x_row * SP + col)
+        shift = tl.zeros((D,), dtype=Cache.dtype.element_ty)
+        for src_w in tl.static_range(W - 1):
+            old = tl.load(base + src_w * SC1)
+            shift = tl.where(query_len == src_w - w, old, shift)
+        shift = tl.where(has_state, shift, 0)
+        tl.store(base + w * SC1, tl.where(query_len >= W - 1 - w, x_val, shift), valid)
+
+
+@triton.jit
+def _commit_extend_sconv(
+    KX,
+    VX,
+    KCache,
+    VCache,
+    CacheIndices,
+    HasInitial,
+    QueryStartLoc,
+    TrackRows,
+    TrackMask,
+    TrackDst,
+    stride_track_b,
+    stride_track_w,
+    stride_dst,
+    SP: tl.constexpr,
+    SC0: tl.constexpr,
+    SC1: tl.constexpr,
+    SC2: tl.constexpr,
+    D: tl.constexpr,
+    W: tl.constexpr,
+    TRACK: tl.constexpr,
+):
+    """The conv-cache writes of an extend batch, for one sequence and both K and V; it
+    runs after _extend_prologue, whose first rows of each sequence read the old state."""
+    b = tl.program_id(0)
+    start = tl.load(QueryStartLoc + b).to(tl.int64)
+    end = tl.load(QueryStartLoc + b + 1).to(tl.int64)
+    slot_raw = tl.load(CacheIndices + b)
+    slot = tl.maximum(slot_raw, 0).to(tl.int64)
+    has_state = tl.load(HasInitial + b) != 0
+    # A padding slot (-1) or an empty sequence writes nothing: its clamped slot is 0.
+    valid = (slot_raw != -1) & (end > start)
+    track = False
+    dst = 0
+    if TRACK:
+        track = tl.load(TrackMask + b) != 0
+        dst = tl.load(TrackDst + b * stride_dst).to(tl.int64)
+    _commit_sconv_stream(
+        KX, KCache, TrackRows, b, start, end, slot, has_state, valid, track, dst,
+        stride_track_b, stride_track_w, SP, SC0, SC1, SC2, D, W, TRACK,
+    )  # fmt: skip
+    _commit_sconv_stream(
+        VX, VCache, TrackRows, b, start, end, slot, has_state, valid, track, dst,
+        stride_track_b, stride_track_w, SP, SC0, SC1, SC2, D, W, TRACK,
+    )  # fmt: skip
+
+
 _CUDA_TYPES = {torch.float32: "float", torch.bfloat16: "__nv_bfloat16"}
 
 
@@ -1003,3 +1304,126 @@ def attention_prologue(
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     return q, k, v, rel
+
+
+def attention_prologue_extend(
+    q_in,
+    k_in,
+    v_in,
+    r_in,
+    heads,
+    kv_heads,
+    d_rel,
+    k_sconv,
+    v_sconv,
+    k_cache,
+    v_cache,
+    metadata,
+    commit,
+    q_scale,
+    r_scale,
+    qk_threshold,
+    rel_threshold,
+    clip_eps,
+    norm_eps,
+    *,
+    k_dynamic=None,
+    v_dynamic=None,
+    positions=None,
+    tau_floor=None,
+    tau_alpha=None,
+    track=None,
+    kv_pool=None,
+):
+    """Extend (prefill) attention prologue in two launches: the K/V short convolutions,
+    Q/K/rel L2 clips (with log-scaling tau when positions is given), V RMSNorm and, with
+    kv_pool (k_buffer, v_buffer, loc), the KV-cache store; then the conv-cache writes.
+    metadata is the step's extend sconv metadata (cache_mask, safe_idx, cu, si), commit
+    its (cache_indices, has_initial_state, query_start_loc), track (track_rows, track_mask,
+    track_dst) or None. Returns q (tokens, heads, 128), k and v (tokens, kv_heads, 128)
+    and the clipped r (tokens, heads, d_rel). The convolutions, tau and the conv cache
+    match the separate kernels bitwise; the clips and norm round as attention_prologue's.
+    Rows bound for the KV pool's reserved slot 0 are not stored, as in store_cache."""
+    tokens = q_in.shape[0]
+    stride = q_in.stride(0)
+    assert all(t.stride() == (stride, 1) for t in (q_in, k_in, v_in, r_in)), (
+        "projected slices must share one row stride"
+    )
+    assert k_sconv.stride() == v_sconv.stride() and k_cache.stride() == v_cache.stride()
+    assert kv_heads & (kv_heads - 1) == 0, "the K/V rows are one power-of-two tile"
+    q = q_in.new_empty((tokens, heads, 128))
+    k = q_in.new_empty((tokens, kv_heads, 128))
+    v = torch.empty_like(k)
+    r = q_in.new_empty((tokens, heads, d_rel))
+    if not tokens:
+        return q, k, v, r
+    dynamic = k_dynamic is not None
+    width = k_sconv.shape[0] if dynamic else k_sconv.shape[1]
+    _extend_prologue[(triton.cdiv(tokens, EXTEND_BLOCK_ROWS), 3)](
+        q_in,
+        k_in,
+        v_in,
+        r_in,
+        k_sconv,
+        v_sconv,
+        k_dynamic,
+        v_dynamic,
+        k_cache,
+        v_cache,
+        metadata["safe_idx"],
+        metadata["cache_mask"],
+        metadata["cu"],
+        metadata["si"],
+        positions,
+        q_scale,
+        r_scale,
+        q,
+        k,
+        v,
+        r,
+        *(kv_pool if kv_pool is not None else (None, None, None)),
+        kv_pool[0].stride(0) if kv_pool is not None else 0,
+        qk_threshold,
+        rel_threshold,
+        clip_eps,
+        norm_eps,
+        tokens,
+        stride,
+        *k_sconv.stride(),
+        *k_cache.stride(),
+        heads,
+        kv_heads,
+        d_rel,
+        width,
+        dynamic,
+        positions is not None,
+        tau_floor or 1,
+        tau_alpha or 0.0,
+        kv_pool is not None,
+        EXTEND_BLOCK_ROWS,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    cache_indices, has_initial_state, query_start_loc = commit
+    track_rows, track_mask, track_dst = track if track is not None else (None,) * 3
+    _commit_extend_sconv[(cache_indices.shape[0],)](
+        k_in,
+        v_in,
+        k_cache,
+        v_cache,
+        cache_indices,
+        has_initial_state,
+        query_start_loc,
+        track_rows,
+        track_mask,
+        track_dst,
+        *(track_rows.stride() if track is not None else (0, 0)),
+        track_dst.stride(0) if track is not None else 0,
+        stride,
+        *k_cache.stride(),
+        kv_heads * 128,
+        width,
+        track is not None,
+        num_warps=2,
+    )
+    return q, k, v, r

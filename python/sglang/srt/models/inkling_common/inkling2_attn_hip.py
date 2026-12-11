@@ -56,12 +56,22 @@ def forward(
         )
     elif takes_ua(attention, attn, mode):
         # the UA kernel computes the bias from r and the projection itself (no producer)
-        q, k, v, r = attention._prologue(q, k, v, r, sources, positions, forward_batch)
+        kv_pool = None
+        if attention.fused_extend_prologue:
+            kv_pool = fused_kv_write_buffers(attn, forward_batch, k.dtype)
+            q, k, v, r = attention._extend_prologue(
+                q, k, v, r, sources, positions, forward_batch, kv_pool=kv_pool
+            )
+        else:
+            q, k, v, r = attention._prologue(
+                q, k, v, r, sources, positions, forward_batch
+            )
         output = attn(
             q,
             k,
             v,
             forward_batch,
+            save_kv_cache=kv_pool is None,
             rel_bias=r,
             ua_rel_proj=attention.ua_proj_t,
             gate_sink=(gate, sinks),

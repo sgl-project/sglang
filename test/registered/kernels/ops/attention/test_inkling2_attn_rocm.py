@@ -360,6 +360,132 @@ def test_prologue_stores_kv_pool(m, local):
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+@pytest.mark.parametrize("track", [False, True])
+@pytest.mark.parametrize("local", [False, True])
+def test_prologue_extend_matches_separate_kernels(local, track):
+    """The ROCm extend prologue against the separate kernels the prefill ran before it,
+    over sequences shorter and longer than the conv window, with and without cached
+    state, an empty sequence and padding slots: the conv caches bitwise, the KV pool
+    rows its own K and V with the reserved slot 0 untouched, and q, k, v and r within
+    two bf16 roundings of the separate L2 clips and RMSNorm."""
+    import itertools
+
+    from sglang.kernels.ops.attention.inkling2_attn import compute_log_scaling_tau
+    from sglang.kernels.ops.attention.inkling2_attn_prologue import (
+        attention_prologue_extend,
+    )
+    from sglang.kernels.ops.kvcache.kvcache import store_cache
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import l2_clip, rms_norm
+    from sglang.kernels.ops.mamba.inkling2_sconv import short_convolution
+    from sglang.kernels.ops.mamba.inkling_sconv_triton import (
+        precompute_helion_extend_metadata,
+        update_sconv_cache,
+    )
+    from sglang.srt.models.inkling_common.sconv import (
+        fused_gather_scatter_to_sconv_cache,
+    )
+
+    torch.manual_seed(2 * local + track)
+    KVH, DR, W, QK, REL, EPS = 1, 16, 4, 22.627416997969522, 8.0, 1e-6
+    # the separate conv runs its prefill kernel from 2048 rows, as an 8192-token step does
+    lens, has_state, pad = [1500, 1, 2, 7, 0, 600], [1, 1, 0, 1, 0, 1], 3
+    B, T = len(lens) + pad, sum(lens)
+    sizes = [H * D, KVH * D, KVH * D, H * DR]
+    proj = (torch.randn(T, sum(sizes) + 8, device="cuda") * 3).bfloat16()
+    q, k, v, r = proj[:, : sum(sizes)].split(sizes, dim=1)
+    qsl = torch.tensor([0, *itertools.accumulate(lens)] + [T] * pad, device="cuda")
+    qsl = qsl.to(torch.int32)
+    cache_indices = torch.tensor(
+        [*range(1, len(lens) + 1), *[-1] * pad], device="cuda", dtype=torch.int32
+    )
+    has_initial = torch.tensor([*has_state, *[0] * pad], device="cuda").bool()
+    meta = precompute_helion_extend_metadata(
+        B=B, T=T, W=W, cache_indices=cache_indices, has_initial_state=has_initial,
+        query_start_loc=qsl,
+    )  # fmt: skip
+    # track rows of the long sequences into slots no sequence works in
+    track_rows = torch.zeros(B, W - 1, device="cuda", dtype=torch.int64)
+    track_rows[0] = torch.tensor([997, 998, 999])
+    track_rows[5] = qsl[6] - torch.tensor([3, 2, 1], device="cuda")
+    track_mask = torch.zeros(B, device="cuda", dtype=torch.bool)
+    track_mask[[0, 5]] = True
+    track_dst = torch.full((B,), len(lens) + 1, device="cuda", dtype=torch.int64)
+    track_dst[5] = len(lens) + 2
+    if local:
+        kw, vw = (torch.randn(KVH * D, W, device="cuda").bfloat16() for _ in range(2))
+        k_dyn = v_dyn = positions = None
+    else:
+        kw, vw = (torch.randn(W, KVH * D, device="cuda").bfloat16() for _ in range(2))
+        k_dyn, v_dyn = (
+            torch.randn(T, KVH * W, device="cuda").bfloat16() for _ in range(2)
+        )
+        positions = torch.randint(0, 40000, (T,), device="cuda")
+    q_scale = (torch.rand(H, D, device="cuda") * 2).bfloat16()
+    r_scale = (torch.rand(H, DR, device="cuda") * 2).bfloat16()
+    slots, pool_slots = B + 4, T + 16
+    loc = (torch.randperm(pool_slots - 1, device="cuda") + 1)[:T]
+    loc[[5, T - 1]] = 0  # rows bound for the reserved padding slot
+    caches = [
+        torch.randn(slots, W - 1, KVH * D, device="cuda").bfloat16() for _ in range(2)
+    ]
+    pool = torch.zeros(2, pool_slots, KVH, D, device="cuda", dtype=torch.bfloat16)
+    pool[:, 0] = 7.0
+
+    def separate(kc, vc, k_pool, v_pool):
+        conv = []
+        for x, w, cache, dyn in ((k, kw, kc, k_dyn), (v, vw, vc, v_dyn)):
+            if track:
+                fused_gather_scatter_to_sconv_cache(
+                    hidden_states=x, sconv_cache=cache, track_conv_indices=track_rows,
+                    mask=track_mask, dst_indices=track_dst,
+                )  # fmt: skip
+            conv.append(
+                short_convolution(
+                    x,
+                    w,
+                    cache,
+                    meta,
+                    dynamic_weights=None if local else dyn.view(T, KVH, W),
+                )  # fmt: skip
+            )
+            update_sconv_cache(
+                x=x, sconv_cache=cache, cache_indices=cache_indices,
+                has_initial_state=has_initial, query_start_loc=qsl,
+            )  # fmt: skip
+        tau = None if local else compute_log_scaling_tau(positions, 8192, 0.1)
+        out = (
+            l2_clip(q.reshape(T, H, D), QK, EPS, scale=q_scale, output_scale=tau),
+            l2_clip(conv[0].reshape(T, KVH, D), QK, EPS),
+            rms_norm(conv[1].reshape(T, KVH, D), None, EPS),
+            l2_clip(r.reshape(T, H, DR), REL, EPS, scale=r_scale, output_scale=tau),
+        )
+        store_cache(out[1].reshape(T, -1), out[2].reshape(T, -1),
+                    k_pool.view(-1, KVH * D), v_pool.view(-1, KVH * D), loc)  # fmt: skip
+        return out
+
+    def fused(kc, vc, k_pool, v_pool):
+        return attention_prologue_extend(
+            q, k, v, r, H, KVH, DR, kw, vw, kc, vc, meta,
+            (cache_indices, has_initial, qsl), q_scale, r_scale, QK, REL, EPS, EPS,
+            k_dynamic=k_dyn, v_dynamic=v_dyn, positions=positions, tau_floor=8192,
+            tau_alpha=0.1, track=(track_rows, track_mask, track_dst) if track else None,
+            kv_pool=(k_pool, v_pool, loc),
+        )  # fmt: skip
+
+    want_state, got_state = (
+        [c.clone() for c in caches] + [p.clone() for p in pool] for _ in range(2)
+    )
+    want, got = separate(*want_state), fused(*got_state)
+    for a, b in zip(got_state[:2], want_state[:2]):
+        assert torch.equal(a, b)
+    for a, b in zip(got, want):
+        torch.testing.assert_close(a.float(), b.float(), rtol=2**-6, atol=2**-6)
+    real = loc != 0
+    for p, rows in zip(got_state[2:], got[1:3]):
+        assert torch.equal(p[loc[real]], rows[real])
+        assert (p[0] == 7.0).all()
+
+
 @pytest.mark.parametrize("inkling", [True, False])
 @pytest.mark.parametrize(
     "batch,seq,splits,bound",

@@ -11,7 +11,10 @@ from sglang.kernels.ops.attention.inkling2_attn import (
     gate_sink,
     pad_head_groups,
 )
-from sglang.kernels.ops.attention.inkling2_attn_prologue import attention_prologue
+from sglang.kernels.ops.attention.inkling2_attn_prologue import (
+    attention_prologue,
+    attention_prologue_extend,
+)
 from sglang.kernels.ops.communication.inkling2_comm import (
     all_reduce,
     oneshot_all_reduce,
@@ -366,6 +369,8 @@ class Inkling2Attention(nn.Module):
             )
         )
         _check_mxfp8_decode_prologue(self.fused_decode_prologue)
+        # attention_prologue_extend has the decode prologue's requirements
+        self.fused_extend_prologue = self.hip and self.fused_decode_prologue
         self.attn_padded = (
             nn.ModuleList(
                 RadixAttention(
@@ -514,6 +519,61 @@ class Inkling2Attention(nn.Module):
                 if verify
                 else None
             ),
+            kv_pool=kv_pool,
+        )
+
+    def _extend_prologue(
+        self, q, k, v, r, sources, positions, forward_batch, *, kv_pool=None
+    ):
+        """_prologue for an extend batch in two launches (attention_prologue_extend):
+        the K/V conv-cache writes included. kv_pool (k_buffer, v_buffer, loc) also
+        stores K and V into the KV cache."""
+        meta = self.k_sconv._conv_state(forward_batch)
+        if self.is_local:
+            k_weight, v_weight = self.k_sconv._weight_2d(), self.v_sconv._weight_2d()
+            k_dynamic = v_dynamic = None
+        else:
+            k_weight, v_weight = self.k_sconv.static_w, self.v_sconv.static_w
+            k_dynamic = linear(
+                sources.k.to(k.dtype), self.k_sconv.weight_proj.to(k.dtype)
+            )
+            v_dynamic = linear(
+                sources.v.to(v.dtype), self.v_sconv.weight_proj.to(v.dtype)
+            )
+        track = None
+        if meta.track_conv_indices is not None:
+            track = (
+                meta.track_conv_indices,
+                forward_batch.mamba_track_mask,
+                meta.track_cache_indices,
+            )
+        tau = not self.is_local and self.log_scaling_n_floor is not None
+        return attention_prologue_extend(
+            q,
+            k,
+            v,
+            r,
+            self.num_tp_heads,
+            self.num_tp_kv_heads,
+            self.d_rel,
+            k_weight,
+            v_weight,
+            self.k_sconv._sconv_cache(),
+            self.v_sconv._sconv_cache(),
+            meta.precomputed,
+            (meta.cache_indices, meta.has_initial_state, meta.query_start_loc),
+            self.q_l2_clip.scale,
+            self.rel_l2_clip.scale,
+            self.q_l2_clip.threshold,
+            self.rel_l2_clip.threshold,
+            self.q_l2_clip.eps,
+            self.v_norm.eps,
+            k_dynamic=k_dynamic,
+            v_dynamic=v_dynamic,
+            positions=positions if tau else None,
+            tau_floor=self.log_scaling_n_floor,
+            tau_alpha=self.log_scaling_alpha,
+            track=track,
             kv_pool=kv_pool,
         )
 
