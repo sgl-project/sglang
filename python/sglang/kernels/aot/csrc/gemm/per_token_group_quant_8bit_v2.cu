@@ -428,6 +428,8 @@ void sgl_per_token_group_quant_8bit_v2(
 
   TORCH_CHECK(std::abs(LOCAL_ABSMAX_ABS - eps) < 1e-13);
 
+  // group_size == 0 faults in the modulo below (SIGFPE) before any later check.
+  TORCH_CHECK(group_size > 0, "sgl_per_token_group_quant_8bit_v2: group_size must be positive");
   CHECK_EQ(input.numel() % group_size, 0);
   const int num_groups = static_cast<int>(input.numel()) / group_size / (fuse_silu_and_mul ? 2 : 1);
 
