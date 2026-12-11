@@ -3562,6 +3562,16 @@ def get_layerwise_offload_component_names_for_pipeline(
     return selected_pipeline_component_names
 
 
+def _cast_to_use_dtype(module: torch.nn.Module, *, dtype: torch.dtype | None) -> None:
+    """Cast as every other placement does, before the host stores fix the dtype;
+    mixed-dtype modules (such as fp32 norms in a bf16 model) keep theirs."""
+    if dtype is None:
+        return
+    dtypes = {p.dtype for p in module.parameters() if p.is_floating_point()}
+    if len(dtypes) == 1 and dtype not in dtypes:
+        module.to(dtype=dtype)
+
+
 def configure_layerwise_offload_modules(
     modules: Mapping[str, object],
     server_args: ServerArgs,
@@ -3569,6 +3579,7 @@ def configure_layerwise_offload_modules(
     warn_missing: bool = True,
     *,
     pin_budget: HostPinBudget | None = None,
+    use_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> list[str]:
     """Configure layerwise offload for the given modules, from the given component_names
 
@@ -3771,6 +3782,7 @@ def configure_layerwise_offload_modules(
         configured_module_ids.add(module_id)
 
         if not is_layerwise_offloaded_module(module):
+            _cast_to_use_dtype(module, dtype=(use_dtypes or {}).get(component_name))
             module.configure_layerwise_offload(
                 server_args, pin_budget=pin_budget, component_name=component_name
             )

@@ -173,6 +173,18 @@ class ComponentResidencyManager:
             )
         return self._host_pin_budget
 
+    def declared_use_dtypes(self) -> dict[str, torch.dtype]:
+        """Each component's dtype where all of its declared uses name the same one."""
+        found: dict[str, set[torch.dtype | None]] = {}
+        for name, stage in self.pipeline._stage_name_mapping.items():
+            for use in stage.component_uses(self.server_args, name):
+                found.setdefault(use.component_name, set()).add(use.target_dtype)
+        return {
+            component_name: next(iter(dtypes))
+            for component_name, dtypes in found.items()
+            if len(dtypes) == 1 and None not in dtypes
+        }
+
     def refresh_pipeline(self, pipeline: ComponentResidencyPipeline) -> None:
         custom_strategies = dict(pipeline.component_residency_strategies)
         if pipeline is not self.pipeline:
