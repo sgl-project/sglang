@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils import is_xpu, kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -32,6 +32,9 @@ class BaseW8A8Test(CustomTestCase):
         other_args = []
         if cls.quantization:
             other_args.extend(["--quantization", cls.quantization])
+        if is_xpu():
+            # Decode graphs are opt-in on XPU; eager bs=1 decode is host-bound and noisy.
+            other_args.extend(["--cuda-graph-backend-decode", "full"])
 
         cls.process = popen_launch_server(
             cls.model,
@@ -99,7 +102,8 @@ class TestW8A8Fp8(BaseW8A8Test):
     model = "neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic"
     quantization = "w8a8_fp8"
     gsm8k_accuracy_threshold = 0.69
-    throughput_threshold = 200
+    # Arc Pro B60 measures 32.9 tok/s with the decode graph (~8.5 GB of weights per token).
+    throughput_threshold = 25 if is_xpu() else 200
 
 
 class TestW8A8Fp8MoE(BaseW8A8Test):
