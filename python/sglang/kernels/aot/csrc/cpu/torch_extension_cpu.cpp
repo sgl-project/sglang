@@ -255,7 +255,7 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     std::optional<double> routed_scaling_factor,
     std::optional<at::Tensor> num_token_non_padded);
 
-std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
+std::tuple<at::Tensor, at::Tensor> fused_sqrtsoftplus_topk_cpu(
     const at::Tensor& logits, const std::optional<at::Tensor>& bias, int64_t topk, bool renormalize);
 
 // attention
@@ -882,8 +882,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("biased_grouped_topk_cpu", torch::kCPU, &biased_grouped_topk_cpu);
 
   m.def(
-      "sqrtsoftplus_topk_cpu(Tensor logits, Tensor? bias, int topk, bool renormalize) -> (Tensor, Tensor)");
-  m.impl("sqrtsoftplus_topk_cpu", torch::kCPU, &sqrtsoftplus_topk_cpu);
+      "fused_sqrtsoftplus_topk_cpu(Tensor logits, Tensor? bias, int topk, bool renormalize) -> (Tensor, Tensor)");
+  m.impl("fused_sqrtsoftplus_topk_cpu", torch::kCPU, &fused_sqrtsoftplus_topk_cpu);
 
   // decode
   m.def(

@@ -978,7 +978,7 @@ void sqrtsoftplus_topk_kernel_impl(
 
 }  // anonymous namespace
 
-std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
+std::tuple<at::Tensor, at::Tensor> fused_sqrtsoftplus_topk_cpu(
     const at::Tensor& logits, const std::optional<at::Tensor>& bias, int64_t topk, bool renormalize) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(logits);
   CHECK_DIM(2, logits);
@@ -1001,7 +1001,7 @@ std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
   }
 
   AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kBFloat16, at::kHalf, logits.scalar_type(), "sqrtsoftplus_topk_cpu", [&] {
+      at::kBFloat16, at::kHalf, logits.scalar_type(), "fused_sqrtsoftplus_topk_cpu", [&] {
         sqrtsoftplus_topk_kernel_impl<scalar_t>(
             out_weights.data_ptr<float>(),
             out_ids.data_ptr<int32_t>(),
