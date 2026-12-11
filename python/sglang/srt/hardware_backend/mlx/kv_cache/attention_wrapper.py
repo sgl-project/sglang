@@ -140,6 +140,7 @@ class BatchedDecodeContext:
         attention_pool_index_by_layer: dict[int, int] | None = None,
         full_kv_pool_index_by_layer: dict[int, int] | None = None,
         req_owned_lens: dict[str, int] | None = None,
+        req_synced_offset: dict[str, int] | None = None,
     ) -> BatchedDecodeContext:
         batch_size = len(req_ids)
         if attention_layer_indices is None:
@@ -167,6 +168,7 @@ class BatchedDecodeContext:
                 req_to_token_pool=req_to_token_pool,
                 layer_caches=attention_layer_caches,
                 req_owned_lens=req_owned_lens,
+                req_synced_offset=req_synced_offset,
             ),
         )
 
@@ -322,7 +324,11 @@ class MLXAttentionWrapper(nn.Module):
             and n_kv_heads == paged_ctx.kernel.num_kv_heads
             and keys.dtype in (mx.float16, mx.bfloat16, mx.float32)
             and (self._sinks is None or self._sinks_f32 is not None)
-            and all(isinstance(c, ContiguousAttentionKVCache) for c in layer_caches)
+            and all(
+                isinstance(c, ContiguousAttentionKVCache)
+                and not getattr(c, "_has_unpooled_writes", False)
+                for c in layer_caches
+            )
         ):
             full_pool_idx = ctx.full_kv_pool_index_by_layer[layer_idx]
             q_flat = queries[:, :, 0, :]

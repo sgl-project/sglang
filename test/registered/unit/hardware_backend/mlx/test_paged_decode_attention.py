@@ -501,12 +501,6 @@ class TestMlxPagedDecodeExecution(CustomTestCase):
             c_s.update_and_fetch(k_pref, v_pref)
             caches_sdpa.append(c_s)
 
-            c_p = ContiguousAttentionKVCache(
-                n_kv_heads=2, head_dim=64, max_seq_len=512, dtype=mx.float16
-            )
-            c_p.update_and_fetch(k_pref, v_pref)
-            caches_paged.append(c_p)
-
             slots = list(range(slot_cursor, slot_cursor + plen + 1))
             slot_cursor += plen + 1
             r2t.req_to_token[i, : plen + 1] = torch.tensor(slots, dtype=torch.int32)
@@ -516,6 +510,10 @@ class TestMlxPagedDecodeExecution(CustomTestCase):
                 k_pref[0].transpose(1, 0, 2),
                 v_pref[0].transpose(1, 0, 2),
             )
+
+            c_p = ContiguousAttentionKVCache(max_seq_len=512)
+            c_p.bind_pooled_slots(pool, 0, slots[:plen], 2, 64, mx.float16)
+            caches_paged.append(c_p)
         mx.eval(*pool.all_buffers())
 
         x = mx.random.normal((bs, 1, 8 * 64)).astype(mx.float16) * 0.2
@@ -564,7 +562,9 @@ class TestMlxPagedDecodeExecution(CustomTestCase):
         out_off = wrapper._batched_decode(x, ctx_off)
         out_on = wrapper._batched_decode(x, ctx_on)
         mx.eval(out_off, out_on)
-        self.assertEqual(caches_paged[0]._materialized_offset, prefix_lens[0])
+        self.assertIsNone(caches_paged[0].keys)
+        self.assertIsNone(caches_paged[0].values)
+        self.assertEqual(caches_paged[0]._materialized_offset, 0)
         self.assertEqual(caches_paged[0].offset, prefix_lens[0] + 1)
         self.assertTrue(
             mx.allclose(
