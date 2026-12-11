@@ -684,6 +684,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>4096</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DECODE_PROJECTION_HEADROOM</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Scale the projected decode peak that admits an <code>ignore_eos</code> request; values below 1 count as 1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DETOKENIZER_MAX_STATES</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum states for detokenizer</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>65536</code></td>
@@ -943,7 +948,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the JIT custom all-reduce (<code>CustomAllReduceV2</code>). Default on CUDA and on single-node AMD gfx1250 SPX groups of 2 or 4 ranks, where it replaces the AITER all-reduce and also takes precedence over <code>SGLANG_USE_AITER_AR=0</code>; opt-in (<code>1</code>) on other AMD GPUs and gfx1250 layouts. When unset, deterministic inference, <code>--enable-aiter-allreduce-fusion</code> and DP attention keep the AITER or 1-stage all-reduce. Set to <code>0</code> to turn it off (AITER on AMD).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the JIT custom all-reduce (<code>CustomAllReduceV2</code>). Default on CUDA and on single-node AMD gfx1250 SPX groups of 2 or 4 ranks, where it replaces the AITER all-reduce and also takes precedence over <code>SGLANG_USE_AITER_AR=0</code>; opt-in (<code>1</code>) on other AMD GPUs and gfx1250 layouts. When unset, deterministic inference and DP attention keep the AITER or 1-stage all-reduce. Set to <code>0</code> to turn it off (AITER on AMD).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`true` (CUDA, gfx1250 SPX TP2/TP4)</td>
     </tr>
     <tr>
@@ -1832,6 +1837,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_FAST_VOCAB_SELECTION</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Beam search on a model without a trie: a faster selection of each step's candidates from the whole vocabulary. It normalizes each row's logits with the row logsumexp kernel and takes the per-row top-k in the logits' dtype, instead of <code>torch.logsumexp</code> and a top-k on an fp32 copy of the logits. Decode batches that hold only beam requests and run shared-context attention then return their logits in the LM head's dtype, without the fp32 copy (not with tensor parallelism or logit softcapping). Same candidates. A score can differ in its last fp32 bits, so beams with nearly equal scores may swap; which of several tokens with equal logits comes first is left to <code>torch.topk</code>. Set to <code>false</code> for the previous selection and the fp32 copy.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the GDN ReplaySSM target verify of batches over 8 requests (using the padded graph batch size during CUDA graph replay) in a tcgen05 CUDA kernel instead of the Triton kernel. Applies on SM100 and SM103 with <code>--enable-linear-replayssm-spec</code>, bf16 activations and SSM state, head dim 128, a 16-entry ring and at most 4 draft tokens. Other GPUs and layouts keep the Triton kernel. The CUDA kernel also reads the low bf16 parts of the ring, which the Triton kernel skips. Outputs match the Triton kernel to a tolerance, not bit for bit.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
   </tbody>
 </table>
