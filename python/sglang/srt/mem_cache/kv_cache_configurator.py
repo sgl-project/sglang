@@ -3909,6 +3909,16 @@ class KVCacheConfigurator:
         """
         if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
             return False
+        if get_platform().is_npu:
+            if not envs.SGLANG_NPU_GDN_BOLE_VERIFY.get():
+                return False
+            mamba = get_exec().mamba
+            return (
+                get_spec().speculative_eagle_topk == 1
+                and not mamba.enable_linear_replayssm
+                and not mamba.enable_linear_replayssm_spec
+                and not get_memory().enable_unified_memory
+            )
         if not (get_platform().is_cuda or get_platform().is_hip):
             return False
         from sglang.srt.speculative.ragged_verify import (
