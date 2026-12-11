@@ -554,13 +554,24 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         **kwargs,
     ):
         super().__init__(**kwargs)
+        # The base class always sets the class default 8; a checkpoint that
+        # declares no top-level count has to stay distinguishable from one that
+        # declares 8, because no count at either level is an error.
+        self.n_routed_experts = kwargs.get("n_routed_experts")
         self.block_configs = block_configs
         self.mtp_block_configs = mtp_block_configs
 
     def get_nemotron_h_config_for_layer(self, layer_idx: int) -> NemotronHConfig:
         layer_config = copy.copy(self)
-        for key, value in self.block_configs[layer_idx].items():
+        block = self.block_configs[layer_idx]
+        for key, value in block.items():
             setattr(layer_config, key, value)
+        if block.get("block_type") == "moe":
+            # Model construction reads the count from here, so a MoE block
+            # resolves it exactly like the launch-time checks do.
+            layer_config.n_routed_experts = self.n_routed_experts_for_block(
+                block, layer_idx
+            )
         return layer_config
 
     def get_mtp_config(self) -> NemotronHConfig:
@@ -569,12 +580,28 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         mtp_config.block_configs = self.mtp_block_configs
         return mtp_config
 
+    def n_routed_experts_for_block(self, block: dict[str, Any], layer_idx: int) -> int:
+        """A block key overrides the top-level count; null or missing falls back to it."""
+        count = block.get("n_routed_experts")
+        if count is None:
+            count = self.n_routed_experts
+        if count is None:
+            block_list = (
+                "mtp_block_configs"
+                if self.block_configs is self.mtp_block_configs
+                else "block_configs"
+            )
+            raise ValueError(
+                f"MoE block {layer_idx} of {block_list} sets no n_routed_experts and "
+                "the config sets no top-level n_routed_experts"
+            )
+        return count
+
     @property
     def max_n_routed_experts(self) -> int:
-        # Published Puzzle checkpoints set the count once, at the top level.
         block_n_routed_experts = [
-            block.get("n_routed_experts", self.n_routed_experts)
-            for block in self.block_configs
+            self.n_routed_experts_for_block(block, layer_idx)
+            for layer_idx, block in enumerate(self.block_configs)
             if block["block_type"] == "moe"
         ]
         max_experts = max(block_n_routed_experts)

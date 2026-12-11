@@ -202,8 +202,8 @@ def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
         )
     if model_arch == "NemotronHPuzzleForCausalLM":
         num_routed_experts = {
-            block.get("n_routed_experts", hf_config.n_routed_experts)
-            for block in hf_config.block_configs
+            hf_config.n_routed_experts_for_block(block, layer_idx)
+            for layer_idx, block in enumerate(hf_config.block_configs)
             if block["block_type"] == "moe"
         }
         if len(num_routed_experts) > 1:

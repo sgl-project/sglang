@@ -10,6 +10,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
+import copy
+import json
+import os
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -53,6 +56,8 @@ MOE_BLOCKS = list(
     )
 )
 NUM_ROUTED_EXPERTS = 512
+# The published Bolt wrapper sets the count only inside the blocks.
+BOLT_PER_BLOCK = ([240, 304, 368, 432, 496] * 8)[: len(MOE_BLOCKS)]
 MTP_BLOCK_CONFIGS = [
     {"block_type": "attention"},
     {"block_type": "moe", "moe_intermediate_size": 2688, "num_experts_per_tok": 22},
@@ -81,13 +86,16 @@ def block_configs(per_block_experts=None):
 
 
 def puzzle_config(blocks, n_routed_experts=NUM_ROUTED_EXPERTS):
+    """The published layout; n_routed_experts=None leaves the top level out."""
+    top_level = (
+        {} if n_routed_experts is None else {"n_routed_experts": n_routed_experts}
+    )
     return NemotronHPuzzleConfig(
         architectures=["NemotronHPuzzleForCausalLM"],
         block_configs=blocks,
         mtp_block_configs=MTP_BLOCK_CONFIGS,
         layers_block_type=LAYER_TYPES,
         num_nextn_predict_layers=1,
-        n_routed_experts=n_routed_experts,
         hidden_size=4096,
         intermediate_size=21504,
         num_attention_heads=32,
@@ -108,6 +116,7 @@ def puzzle_config(blocks, n_routed_experts=NUM_ROUTED_EXPERTS):
         mlp_hidden_act="relu2",
         max_position_embeddings=262144,
         dtype="bfloat16",
+        **top_level,
     )
 
 
@@ -131,6 +140,27 @@ class TestPuzzleExpertLocation(CustomTestCase):
             config.save_pretrained(checkpoint)
             model_config = ModelConfig(model_path=checkpoint)
             return compute_initial_expert_location_metadata(model_config, moe_ep_rank=0)
+
+    def metadata_from_config_json(self, config_dict):
+        """The same metadata, from a config.json a converter wrote by hand."""
+        with TemporaryDirectory() as checkpoint:
+            with open(os.path.join(checkpoint, "config.json"), "w") as file:
+                json.dump(config_dict, file)
+            model_config = ModelConfig(model_path=checkpoint)
+            return compute_initial_expert_location_metadata(model_config, moe_ep_rank=0)
+
+    def saved_config_json(self, config):
+        """The config.json save_pretrained writes for this config."""
+        with TemporaryDirectory() as checkpoint:
+            config.save_pretrained(checkpoint)
+            with open(os.path.join(checkpoint, "config.json")) as file:
+                return json.load(file)
+
+    def reloaded(self, config):
+        """What from_pretrained gives back for this config's own save."""
+        with TemporaryDirectory() as checkpoint:
+            config.save_pretrained(checkpoint)
+            return type(config).from_pretrained(checkpoint)
 
     def test_default_launch_reads_the_top_level_count(self):
         """A checkpoint that sets n_routed_experts once must still boot."""
@@ -185,6 +215,202 @@ class TestPuzzleExpertLocation(CustomTestCase):
                 puzzle_config(block_configs(per_block_experts=per_block)),
                 "NemotronHPuzzleForCausalLM",
             )
+
+    def test_a_checkpoint_that_declares_no_count_fails_loudly(self):
+        """A config with no count at either level must not fall back to 8."""
+        no_count = puzzle_config(block_configs(), n_routed_experts=None)
+        message = "MoE block 1 of block_configs sets no n_routed_experts"
+        with self.subTest(case="max"):
+            with self.assertRaisesRegex(ValueError, message):
+                no_count.max_n_routed_experts
+        with self.subTest(case="per-layer"):
+            with self.assertRaisesRegex(ValueError, message):
+                no_count.get_nemotron_h_config_for_layer(1)
+        with self.subTest(case="after save and reload"):
+            self.assertIsNone(self.saved_config_json(no_count)["n_routed_experts"])
+            reloaded = self.reloaded(no_count)
+            with self.assertRaisesRegex(ValueError, message):
+                reloaded.max_n_routed_experts
+            with self.assertRaisesRegex(ValueError, message):
+                reloaded.get_nemotron_h_config_for_layer(1)
+        with self.subTest(case="config.json without the key"):
+            config_dict = puzzle_config(block_configs()).to_dict()
+            config_dict.pop("n_routed_experts", None)
+            with self.assertRaisesRegex(ValueError, message):
+                self.metadata_from_config_json(config_dict)
+
+    def test_the_error_names_the_first_block_without_a_count(self):
+        """A null block counts as unset, and the message names that block."""
+        message = "MoE block 10 of block_configs sets no n_routed_experts"
+        for missing in ("key", "null"):
+            blocks = block_configs(per_block_experts=[512] * len(MOE_BLOCKS))
+            if missing == "key":
+                del blocks[10]["n_routed_experts"]
+            else:
+                blocks[10]["n_routed_experts"] = None
+            config = puzzle_config(blocks, n_routed_experts=None)
+            with self.subTest(case=missing):
+                with self.assertRaisesRegex(ValueError, message):
+                    config.max_n_routed_experts
+                with self.assertRaisesRegex(ValueError, message):
+                    config.get_nemotron_h_config_for_layer(10)
+
+    def test_the_mtp_error_names_the_mtp_block_list(self):
+        """A draft block index is not a model layer index."""
+        config = puzzle_config(
+            block_configs(per_block_experts=[512] * len(MOE_BLOCKS)),
+            n_routed_experts=None,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "MoE block 1 of mtp_block_configs sets no n_routed_experts"
+        ):
+            config.get_mtp_config().max_n_routed_experts
+
+    def test_the_eplb_check_uses_the_same_resolver(self):
+        """--enable-eplb validates through the same helper as the launch."""
+        from sglang.srt.arg_groups.model_overrides.nemotron_h import (
+            _validate_expert_remap,
+        )
+
+        cfg = SimpleNamespace(
+            moe_runner_backend="auto", enable_eplb=True, moe_a2a_backend="none"
+        )
+        with self.assertRaisesRegex(
+            ValueError, "MoE block 1 of block_configs sets no n_routed_experts"
+        ):
+            _validate_expert_remap(
+                cfg,
+                puzzle_config(block_configs(), n_routed_experts=None),
+                "NemotronHPuzzleForCausalLM",
+            )
+
+    def test_the_top_level_count_reaches_every_layer_and_survives_a_reload(self):
+        """The published Labs-3 layout declares the count once, at the top level."""
+        config = puzzle_config(block_configs())
+        self.assertEqual(
+            self.saved_config_json(config)["n_routed_experts"], NUM_ROUTED_EXPERTS
+        )
+        reloaded = self.reloaded(config)
+        for layer_idx in range(len(LAYER_TYPES)):
+            with self.subTest(layer=layer_idx):
+                self.assertEqual(
+                    reloaded.get_nemotron_h_config_for_layer(
+                        layer_idx
+                    ).n_routed_experts,
+                    NUM_ROUTED_EXPERTS,
+                )
+        self.assertEqual(
+            self.initial_metadata(config).num_logical_experts, NUM_ROUTED_EXPERTS
+        )
+
+    def test_a_per_block_only_checkpoint_resolves_every_layer(self):
+        """The published Bolt wrapper sets the count only inside the blocks."""
+        config = puzzle_config(
+            block_configs(per_block_experts=BOLT_PER_BLOCK), n_routed_experts=None
+        )
+        self.assertEqual(config.max_n_routed_experts, 496)
+        self.assertIsNone(self.saved_config_json(config)["n_routed_experts"])
+        reloaded = self.reloaded(config)
+        self.assertEqual(reloaded.max_n_routed_experts, 496)
+        for layer_idx in range(len(LAYER_TYPES)):
+            moe_idx = moe_block_index(layer_idx)
+            if moe_idx is None:
+                continue
+            with self.subTest(layer=layer_idx):
+                self.assertEqual(
+                    reloaded.get_nemotron_h_config_for_layer(
+                        layer_idx
+                    ).n_routed_experts,
+                    BOLT_PER_BLOCK[moe_idx],
+                )
+        self.assertEqual(self.initial_metadata(config).num_logical_experts, 496)
+
+    def test_a_declared_top_level_8_survives_a_reload(self):
+        """8 is also the class default, so a declared 8 must not be dropped."""
+        config = puzzle_config(block_configs(), n_routed_experts=8)
+        self.assertEqual(self.saved_config_json(config)["n_routed_experts"], 8)
+        reloaded = self.reloaded(config)
+        self.assertEqual(reloaded.max_n_routed_experts, 8)
+        self.assertEqual(
+            reloaded.get_nemotron_h_config_for_layer(1).n_routed_experts, 8
+        )
+
+    def test_a_null_block_count_falls_back_to_the_top_level(self):
+        """JSON null means unset, so the top-level count applies."""
+        blocks = block_configs()
+        blocks[10]["n_routed_experts"] = None
+        config = puzzle_config(blocks)
+        self.assertEqual(config.max_n_routed_experts, NUM_ROUTED_EXPERTS)
+        reloaded = self.reloaded(config)
+        self.assertEqual(reloaded.max_n_routed_experts, NUM_ROUTED_EXPERTS)
+        self.assertEqual(
+            reloaded.get_nemotron_h_config_for_layer(10).n_routed_experts,
+            NUM_ROUTED_EXPERTS,
+        )
+
+    def test_copies_resolve_the_count_the_same_way(self):
+        """copy and deepcopy keep the top-level and the per-block resolution."""
+        cases = {
+            "top-level": (puzzle_config(block_configs()), NUM_ROUTED_EXPERTS),
+            "per-block": (
+                puzzle_config(
+                    block_configs(per_block_experts=BOLT_PER_BLOCK),
+                    n_routed_experts=None,
+                ),
+                496,
+            ),
+        }
+        for name, (config, expected) in cases.items():
+            for op in ("copy", "deepcopy"):
+                clone = getattr(copy, op)(config)
+                with self.subTest(case=name, op=op):
+                    self.assertEqual(clone.max_n_routed_experts, expected)
+                    self.assertEqual(
+                        clone.get_nemotron_h_config_for_layer(10).n_routed_experts,
+                        expected,
+                    )
+        no_count = puzzle_config(block_configs(), n_routed_experts=None)
+        for op in ("copy", "deepcopy"):
+            with self.subTest(case="no count", op=op):
+                with self.assertRaisesRegex(
+                    ValueError, "MoE block 1 of block_configs sets no n_routed_experts"
+                ):
+                    getattr(copy, op)(no_count).max_n_routed_experts
+
+    def test_the_bolt_wrapper_nests_the_same_resolution(self):
+        """The published Bolt checkpoint keeps this config under llm_config."""
+        from sglang.srt.configs.nano_nemotron_vl import (
+            NemotronH_Omni_Reasoning_V3_Config,
+        )
+
+        def wrapper(config):
+            return NemotronH_Omni_Reasoning_V3_Config(
+                architectures=["NemotronH_Omni_Reasoning_V3"],
+                vision_config={"image_size": 512, "patch_size": 16},
+                llm_config=config.to_dict(),
+            )
+
+        per_block = puzzle_config(
+            block_configs(per_block_experts=BOLT_PER_BLOCK), n_routed_experts=None
+        )
+        self.assertEqual(wrapper(per_block).get_text_config().max_n_routed_experts, 496)
+        with TemporaryDirectory() as checkpoint:
+            wrapper(per_block).save_pretrained(checkpoint)
+            reloaded = NemotronH_Omni_Reasoning_V3_Config.from_pretrained(checkpoint)
+        nested = reloaded.get_text_config()
+        self.assertEqual(nested.max_n_routed_experts, 496)
+        self.assertEqual(
+            nested.get_nemotron_h_config_for_layer(10).n_routed_experts, 496
+        )
+
+        no_count = puzzle_config(block_configs(), n_routed_experts=None)
+        with TemporaryDirectory() as checkpoint:
+            wrapper(no_count).save_pretrained(checkpoint)
+            reloaded = NemotronH_Omni_Reasoning_V3_Config.from_pretrained(checkpoint)
+        with self.assertRaisesRegex(
+            ValueError, "MoE block 1 of block_configs sets no n_routed_experts"
+        ):
+            reloaded.get_text_config().max_n_routed_experts
 
     def test_the_mtp_block_reads_its_own_fields_and_the_top_level_count(self):
         """The draft config is a copy whose block list is the MTP one."""
