@@ -1,5 +1,6 @@
 """Per-device limits of the torch symm-mem all-reduce: the size cutoff below
-which all_reduce() takes the fast path, and its multimem / two-shot choice."""
+which all_reduce() takes the fast path, and the size at which it switches from
+multimem to two-shot."""
 
 import unittest
 from pathlib import Path
@@ -45,7 +46,7 @@ def _communicator(capability, world_size, *, inkling_custom_ar=False):
         ex.return_value.comm.enable_scattered_sconv = False
         comm = TorchSymmMemCommunicator(MagicMock(group_name="g"), "cpu")
     assert not comm.disabled
-    comm.buffer = torch.zeros(1 << 16, dtype=torch.bfloat16)
+    comm.buffer = torch.zeros(2 * MiB, dtype=torch.bfloat16)
     return comm
 
 
@@ -92,31 +93,52 @@ class TestTorchSymmMemLimits(CustomTestCase):
             with patch.object(torch_symm_mem.torch, "ops", ops):
                 comm.all_reduce(torch.zeros(32, dtype=torch.bfloat16))
 
+    def _kernel(self, comm, n_bytes):
+        ops = MagicMock()
+        with patch.object(torch_symm_mem.torch, "ops", ops):
+            comm.all_reduce(torch.zeros(n_bytes // 2, dtype=torch.bfloat16))
+        called = [name for name, _, _ in ops.symm_mem.mock_calls]
+        self.assertEqual(len(called), 1)
+        return called[0].removesuffix("_all_reduce_")
+
     def test_kernel_choice(self):
         cases = (
-            ((10, 3), 4, "multimem_all_reduce_"),
-            ((10, 0), 4, "multimem_all_reduce_"),
-            ((9, 0), 8, "multimem_all_reduce_"),
-            ((10, 0), 2, "two_shot_all_reduce_"),
+            # SM103 TP4: multimem below 1 MiB, two-shot from 1 MiB on.
+            ((10, 3), 4, 64, "multimem"),
+            ((10, 3), 4, MiB - 4, "multimem"),
+            ((10, 3), 4, MiB, "two_shot"),
+            ((10, 3), 4, 2 * MiB, "two_shot"),
+            # Everything else is unchanged.
+            ((10, 3), 8, 2 * MiB, "multimem"),
+            ((10, 0), 4, 2 * MiB, "multimem"),
+            ((9, 0), 8, 2 * MiB, "multimem"),
+            ((10, 0), 2, 64, "two_shot"),
+            ((10, 3), 2, 64, "two_shot"),
         )
-        for capability, world_size, expected in cases:
-            with self.subTest(capability=capability, world_size=world_size):
+        for capability, world_size, n_bytes, expected in cases:
+            with self.subTest(
+                capability=capability, world_size=world_size, n_bytes=n_bytes
+            ):
                 comm = _communicator(capability, world_size)
-                ops = MagicMock()
-                with patch.object(torch_symm_mem.torch, "ops", ops):
-                    comm.all_reduce(torch.zeros(32, dtype=torch.bfloat16))
-                called = [name for name, _, _ in ops.symm_mem.mock_calls]
-                self.assertEqual(called, [expected])
+                self.assertEqual(self._kernel(comm, n_bytes), expected)
+
+    def test_two_shot_threshold(self):
+        self.assertEqual(_communicator((10, 3), 4).two_shot_min_numel, MiB // 2)
+        # No entry: multimem for every input that fits the buffer.
+        comm = _communicator((10, 0), 4)
+        self.assertEqual(comm.two_shot_min_numel, comm.max_size // 2)
+        self.assertEqual(_communicator((10, 0), 2).two_shot_min_numel, 0)
 
     def test_minor_entry_overrides_major(self):
         table = {10: [4, 6, 8], (10, 3): [6, 8]}
         with patch.object(TorchSymmMemCommunicator, "_WORLD_SIZES_MULTIMEM", table):
-            self.assertFalse(_communicator((10, 3), 4).use_multimem)
-            self.assertTrue(_communicator((10, 0), 4).use_multimem)
+            self.assertEqual(_communicator((10, 3), 4).two_shot_min_numel, 0)
+            self.assertEqual(self._kernel(_communicator((10, 3), 4), 64), "two_shot")
+            self.assertEqual(self._kernel(_communicator((10, 0), 4), 64), "multimem")
 
     def test_direct_buffer_callers_skip_the_all_reduce_limits(self):
         # Inkling runs its own kernels on comm.buffer and gates on the buffer
-        # alone, so neither the cutoff nor the kernel table reaches it.
+        # alone, so neither the cutoff nor the kernel tables reach it.
         root = Path(sglang.__file__).parent
         for path in (
             "kernels/ops/communication/inkling2_comm.py",
@@ -128,7 +150,8 @@ class TestTorchSymmMemLimits(CustomTestCase):
                 for name in (
                     "should_torch_symm_mem_allreduce",
                     "all_reduce_max_size",
-                    "use_multimem",
+                    "two_shot_min_numel",
+                    "TWO_SHOT_MIN_BYTES",
                     "_WORLD_SIZES_MULTIMEM",
                 ):
                     self.assertNotIn(name, source)

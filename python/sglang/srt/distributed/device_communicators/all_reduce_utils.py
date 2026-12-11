@@ -25,3 +25,13 @@ TORCH_SYMM_MEM_ALL_REDUCE_CUTOFFS = {
         4: 32 * MiB,
     },
 }
+
+# Per device and world size where all_reduce() uses multimem: inputs of at
+# least this many bytes use the two-shot kernel instead. Keys are
+# (cc_major, cc_minor); devices and world sizes not listed use multimem at
+# every size.
+TORCH_SYMM_MEM_ALL_REDUCE_TWO_SHOT_MIN_BYTES = {
+    (10, 3): {
+        4: 1 * MiB,
+    },
+}

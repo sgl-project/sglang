@@ -11,6 +11,7 @@ from torch.distributed import ProcessGroup
 from sglang.srt.distributed.device_communicators.all_reduce_utils import (
     TORCH_SYMM_MEM_ALL_REDUCE_CUTOFFS,
     TORCH_SYMM_MEM_ALL_REDUCE_MAX_SIZES,
+    TORCH_SYMM_MEM_ALL_REDUCE_TWO_SHOT_MIN_BYTES,
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
@@ -51,9 +52,10 @@ class TorchSymmMemCommunicator:
     """
 
     # Mapping: compute capability major, or a (major, minor) pair that
-    # overrides it -> world sizes whose all_reduce() uses multimem. World
-    # sizes not listed use two-shot. Only all_reduce() reads this; callers
-    # that run multimem on ``self.buffer`` themselves are not affected.
+    # overrides it -> world sizes whose all_reduce() uses multimem, below
+    # TORCH_SYMM_MEM_ALL_REDUCE_TWO_SHOT_MIN_BYTES where that lists one.
+    # World sizes not listed use two-shot. Only all_reduce() reads these;
+    # callers that run multimem on ``self.buffer`` themselves are not affected.
     _WORLD_SIZES_MULTIMEM = {
         9: [4, 6, 8],
         10: [4, 6, 8],
@@ -71,7 +73,9 @@ class TorchSymmMemCommunicator:
         self.max_size = 0
         # Byte limit of the fast path in should_torch_symm_mem_allreduce().
         self.all_reduce_max_size = 0
-        self.use_multimem = False
+        # all_reduce() inputs with at least this many elements use two-shot,
+        # smaller ones multimem.
+        self.two_shot_min_numel = 0
 
         if not torch_symm_mem_available:
             return
@@ -121,9 +125,14 @@ class TorchSymmMemCommunicator:
             _device_entry(TORCH_SYMM_MEM_ALL_REDUCE_CUTOFFS, capability) or {}
         ).get(self.world_size, self.max_size)
         self.all_reduce_max_size = min(self.max_size, cutoff)
-        self.use_multimem = self.world_size in (
+        if self.world_size in (
             _device_entry(self._WORLD_SIZES_MULTIMEM, capability) or ()
-        )
+        ):
+            two_shot_min_bytes = (
+                _device_entry(TORCH_SYMM_MEM_ALL_REDUCE_TWO_SHOT_MIN_BYTES, capability)
+                or {}
+            ).get(self.world_size, self.max_size)
+            self.two_shot_min_numel = two_shot_min_bytes // self.dtype.itemsize
         self.buffer = torch_symm_mem.empty(
             self.max_size // self.dtype.itemsize,
             device=self.device,
@@ -195,21 +204,22 @@ class TorchSymmMemCommunicator:
 
         Implementation details:
             - Stages 'inp' into the symmetric buffer.
-            - Selects 'multimem' or 'two_shot' kernel based on topology.
+            - Selects 'multimem' or 'two_shot' by topology and input size.
             - Writes the result into 'out' and returns it.
         """
         if not self.should_torch_symm_mem_allreduce(inp):
             return None
         if out is None:
             out = torch.empty_like(inp)
-        self.buffer[: inp.numel()].copy_(inp.view(-1))
-        if self.use_multimem:
+        n = inp.numel()
+        self.buffer[:n].copy_(inp.view(-1))
+        if n < self.two_shot_min_numel:
             torch.ops.symm_mem.multimem_all_reduce_(
-                self.buffer[: inp.numel()], "sum", self.group.group_name
+                self.buffer[:n], "sum", self.group.group_name
             )
         else:
             torch.ops.symm_mem.two_shot_all_reduce_(
-                self.buffer[: inp.numel()], "sum", self.group.group_name
+                self.buffer[:n], "sum", self.group.group_name
             )
-        out.copy_(self.buffer[: inp.numel()].view(out.shape))
+        out.copy_(self.buffer[:n].view(out.shape))
         return out
