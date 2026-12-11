@@ -28,6 +28,7 @@ from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_attn import (
     SLICED_QKVR_MIN_TOKENS,
+    SLICED_QKVR_MIN_TOKENS_HIP,
     AttentionSources,
     Inkling2Attention,
 )
@@ -681,6 +682,7 @@ def _qkvr_target(
     tp_size: int = 1,
     q_bias: bool = False,
     d_rel: int = 1,
+    hip: bool = False,
 ):
     config = Inkling2ModelConfig(
         hidden_size=16,
@@ -706,7 +708,7 @@ def _qkvr_target(
             ranks=SpawnRanks(world_rank=tp_rank),
         )
         with (
-            override_platform(is_sm120=False, is_sm90=False),
+            override_platform(is_sm120=False, is_sm90=False, is_hip=hip),
             set_default_torch_dtype(torch.float32),
         ):
             attn = Inkling2Attention(
@@ -1025,7 +1027,9 @@ def test_qkvr_load_weights_rejects_invalid_and_mixed_checkpoints():
         target.load_weights(iter(named))
 
 
-def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
+def _assert_cuda_3slice_prefill(
+    target, attn, specs, biases, monkeypatch, *, m_min, sm120
+):
     int_weights = {
         name: torch.randint(
             -2,
@@ -1039,7 +1043,6 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
     target.load_weights(_named_qkvr_entries(specs, int_weights, biases, q_bias=False))
     attn.to(device="cuda", dtype=torch.bfloat16)
     w_cuda = attn.kvqr.weight
-    m_min = SLICED_QKVR_MIN_TOKENS
     xq_c = torch.randint(
         -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(710)
     ).to(device="cuda", dtype=torch.bfloat16)
@@ -1095,7 +1098,7 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
             assert not attn._can_slice_qkvr_prefill(
                 sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
             )
-        with override_platform(is_sm120=True), monkeypatch.context() as mp:
+        with override_platform(is_sm120=sm120), monkeypatch.context() as mp:
             mp.setattr(attn.kvqr, "forward", _fail_forward)
             actual = attn._project_sources(src_min)
         w_cuda_ref = {
@@ -1166,7 +1169,29 @@ def test_qkvr_3slice_prefill_parity_and_guards(monkeypatch):
         )
 
         if torch.cuda.is_available():
-            _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch)
+            _assert_cuda_3slice_prefill(
+                target,
+                attn,
+                specs,
+                biases,
+                monkeypatch,
+                m_min=SLICED_QKVR_MIN_TOKENS,
+                sm120=True,
+            )
+    if torch.cuda.is_available():
+        with _qkvr_target(tp_rank=1, tp_size=2, q_bias=False, hip=True) as (
+            target,
+            attn,
+        ):
+            _assert_cuda_3slice_prefill(
+                target,
+                attn,
+                specs,
+                biases,
+                monkeypatch,
+                m_min=SLICED_QKVR_MIN_TOKENS_HIP,
+                sm120=False,
+            )
 
 
 def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(

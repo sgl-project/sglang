@@ -80,6 +80,8 @@ QKVR_PROJECTION_NAMES = (
 )
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
+# The same crossover on MI355X.
+SLICED_QKVR_MIN_TOKENS_HIP = 512
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -240,6 +242,9 @@ class Inkling2Attention(nn.Module):
             self.kvqr.weight.data[-qkvr_pad_size:].zero_()
         if self.kvqr.bias is not None:
             self.kvqr.bias.data.zero_()
+        self.sliced_qkvr_min_tokens = (
+            SLICED_QKVR_MIN_TOKENS_HIP if self.hip else SLICED_QKVR_MIN_TOKENS
+        )
         self.wo_ud = RowParallelLinear(
             self.head_dim * self.num_total_heads,
             config.hidden_size,
@@ -580,7 +585,7 @@ class Inkling2Attention(nn.Module):
             bias is None
             and q.is_cuda
             and q.ndim == 2
-            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and q.shape[0] >= self.sliced_qkvr_min_tokens
             and k.shape == q.shape
             and v.shape == q.shape
             and weight.ndim == 2
@@ -622,15 +627,20 @@ class Inkling2Attention(nn.Module):
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            sm120 = get_platform().is_sm120
+            if (sm120 or self.hip) and self._can_use_qkvr_fast_path():
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
-                if get_is_capture_mode() and (
-                    forward_mode is None
-                    or forward_mode.is_decode()
-                    or forward_mode.is_target_verify()
+                if (
+                    sm120
+                    and get_is_capture_mode()
+                    and (
+                        forward_mode is None
+                        or forward_mode.is_decode()
+                        or forward_mode.is_target_verify()
+                    )
                 ):
                     from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
                         sm12x_bf16_gemv_3src,
