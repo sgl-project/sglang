@@ -36,6 +36,7 @@ from sglang_simulator.time_predictor.base import (
     InferTimePredictor,
     ScheduleBatch,
     ScheduleRequest,
+    stage_layer_weight,
 )
 from sglang_simulator.utils import get_logger
 
@@ -163,8 +164,9 @@ class AISimulateTimePredictor(InferTimePredictor):
         prefill_min_latency: float = 0,
         workload_distribution: str | None = None,
         enable_oom_check: bool = False,
+        **kwargs,
     ):
-        super().__init__(model, hw, config)
+        super().__init__(model, hw, config, **kwargs)
 
         if config.attn_dp_size > 1 and workload_distribution is not None:
             raise ValueError(
@@ -343,6 +345,54 @@ class AISimulateTimePredictor(InferTimePredictor):
     def predict_infer_time(self, batch: ScheduleBatch) -> float:
         infer_time = sum(self.predict_infer_latency_dict(batch).values())
         return self._scaled_seconds(infer_time, batch.is_decode())
+
+    def _split_compute_and_p2p(self, batch: ScheduleBatch) -> tuple[float, float]:
+        breakdown = self.predict_infer_latency_dict(batch)
+        p2p_ms = sum(v for k, v in breakdown.items() if "p2p" in k.lower())
+        compute_ms = sum(breakdown.values()) - p2p_ms
+        return compute_ms, p2p_ms
+
+    def predict_stage_time(
+        self, batch: ScheduleBatch, pp_rank: int = 0, pp_size: int = 1
+    ) -> float:
+        if pp_size <= 1:
+            return self.predict_infer_time(batch)
+        if batch.is_empty():
+            return 0.0
+        compute_ms, _ = self._split_compute_and_p2p(batch)
+        weight = stage_layer_weight(
+            getattr(self.model, "num_hidden_layers", None),
+            pp_rank,
+            pp_size,
+            stage_weights=self._stage_weights,
+        )
+        return self._scaled_seconds(compute_ms, batch.is_decode()) * weight
+
+    def predict_pp_comm_time(
+        self,
+        batch: ScheduleBatch,
+        src_stage: int,
+        dst_stage: int,
+        pp_size: int = 1,
+    ) -> float:
+        if pp_size <= 1 or batch.is_empty():
+            return 0.0
+        override = super().predict_pp_comm_time(
+            batch, src_stage=src_stage, dst_stage=dst_stage, pp_size=pp_size
+        )
+        if (
+            override > 0.0
+            or self._pp_comm_s is not None
+            or self._decode_pp_comm_s is not None
+        ):
+            return override
+        _, p2p_ms = self._split_compute_and_p2p(batch)
+        if p2p_ms <= 0.0:
+            return 0.0
+        scale = (
+            self.decode_scale_factor if batch.is_decode() else self.prefill_scale_factor
+        )
+        return (p2p_ms * scale) / (pp_size - 1) / 1e3
 
     def predict_step(self, batches: tuple[ScheduleBatch, ...]) -> float:
         if len(batches) <= 1:
