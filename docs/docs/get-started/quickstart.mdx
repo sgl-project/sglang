@@ -20,7 +20,7 @@ Start the server on the GPU host. Replace `MODEL_PATH` with your Hugging Face mo
 
 ```bash
 docker run --rm --gpus all --ipc=host \
-  -p 30000:30000 \
+  -p 127.0.0.1:30000:30000 \
   lmsysorg/sglang:latest \
   sglang serve MODEL_PATH --host 0.0.0.0 --port 30000
 ```
@@ -39,11 +39,13 @@ uv pip install --prerelease=allow sglang
 Start the server in that environment. Replace `MODEL_PATH` with your Hugging Face model ID (for example, `Qwen/Qwen3-0.6B`):
 
 ```bash
-sglang serve MODEL_PATH --host 0.0.0.0 --port 30000
+sglang serve MODEL_PATH --host 127.0.0.1 --port 30000
 ```
 
 </Tab>
 </Tabs>
+
+Both examples accept requests only from the same host: Docker publishes the port on `127.0.0.1`, and the `uv` example binds the server to `127.0.0.1`. The Docker container still binds its internal server to `0.0.0.0` so the published port can reach it. To allow clients on another machine, change the published host address or server bind address and configure your network access controls for that deployment.
 
 For additional model-specific launch arguments, see the [Cookbook](/cookbook/intro). Wait for `The server is fired up and ready to roll!`.
 
