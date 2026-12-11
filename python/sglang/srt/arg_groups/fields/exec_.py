@@ -321,6 +321,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -939,7 +940,15 @@ class ExecComm(msgspec.Struct):
         ),
     ] = None
     enable_aiter_allreduce_fusion: A[
-        bool, Arg(help="Enable Aiter AllReduce Fusion.", resolvable=True)
+        bool,
+        Arg(
+            help=(
+                "Fuse the tensor-parallel all-reduce with the residual add and "
+                "RMSNorm on ROCm, through aiter or custom all-reduce v2."
+            ),
+            aliases=["--enable-rocm-allreduce-fusion"],
+            resolvable=True,
+        ),
     ] = False
     disable_aiter_allreduce_fusion_in_prefill: A[
         bool,

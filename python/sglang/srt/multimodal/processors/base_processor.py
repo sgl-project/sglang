@@ -1,4 +1,3 @@
-import asyncio
 import concurrent
 import concurrent.futures
 import concurrent.futures.process
@@ -32,7 +31,11 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.cache.prefix_identity import (
     supports_causal_media_architectures,
 )
-from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
+from sglang.srt.multimodal.media_budget import (
+    clear_inherited_media_budget,
+    wait_for_all,
+    worker_result,
+)
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
@@ -401,8 +404,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
     @property
     def cudaipc_mmfeature_pool(self):
-        # PositionalEmbedsTransport looks this pool up by name.
+        # None until a feature or an embedding override has allocated the pool.
         return self._feature_transport.cudaipc_mmfeature_pool
+
+    def get_cuda_ipc_pool(self):
+        # Shared with PositionalEmbedsTransport; the first call allocates the pool.
+        return self._feature_transport.get_cuda_ipc_pool()
 
     def preprocess_fingerprint_payload(self) -> dict[str, Any]:
         """Return every stable setting that can change a media artifact.
@@ -1085,6 +1092,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             discard_alpha_channel=discard_alpha_channel,
             audio_sample_rate=audio_sample_rate,
         )
+        await wait_for_all(futures)
         task_info_iter = iter(task_info)
         futures_iter = iter(futures)
 
@@ -1096,7 +1104,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             try:
                 if multimodal_tokens_pattern.match(text_part):
                     modality, raw_data, frame_limit = next(task_info_iter)
-                    result = await asyncio.wrap_future(next(futures_iter))
+                    result = await worker_result(next(futures_iter), futures)
 
                     is_precomputed, new_imgs, new_vids, new_auds = (
                         self._process_loaded_mm_data(modality, raw_data, result)
