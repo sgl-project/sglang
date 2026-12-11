@@ -166,6 +166,11 @@ class _FakeTokenizer:
     """Decodes token ids to a deterministic placeholder string."""
 
     eos_token_id = 50257
+    timestamp_base = 50365
+
+    def convert_tokens_to_ids(self, token):
+        assert token == "<|0.00|>"
+        return self.timestamp_base
 
     def decode(self, ids, skip_special_tokens=True):
         return " " + " ".join(f"tok{i}" for i in ids)
@@ -179,7 +184,32 @@ class TestWhisperChunkedVerboseResponse(CustomTestCase):
     in the original audio and segment ids must keep counting across chunks.
     """
 
-    TS = WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID  # <|0.00|>
+    TS = _FakeTokenizer.timestamp_base
+
+    def test_timestamp_base_matches_the_served_checkpoint(self):
+        tokenizer = _FakeTokenizer()
+        for base in [50363, 50364, 50365]:
+            tokenizer.timestamp_base = base
+            _, segments = WhisperAdapter._parse_segments(
+                [base, 123, base + 50], tokenizer
+            )
+            self.assertEqual([(s.start, s.end) for s in segments], [(0, 1)])
+
+    def test_subtitles_end_within_the_audio_chunk(self):
+        from sglang.srt.entrypoints.openai.protocol import TranscriptionUsage
+
+        request = TranscriptionRequest(response_format="srt", audio_duration_s=41.0)
+        result = WhisperAdapter().build_verbose_response_chunked(
+            request,
+            "one two",
+            [{"output_ids": [100, self.TS + 1500]}, {"output_ids": [200]}],
+            [0.0, 29.0],
+            _FakeTokenizer(),
+            TranscriptionUsage(seconds=41),
+        )
+        self.assertEqual(
+            [(s.start, s.end) for s in result.segments], [(0, 29), (29, 41)]
+        )
 
     def test_segments_offset_by_chunk_start(self):
         request = TranscriptionRequest(

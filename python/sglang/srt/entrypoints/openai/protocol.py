@@ -2729,6 +2729,10 @@ class TranscriptionRequest(BaseModel):
     audio_data: Optional[bytes] = None
     audio_duration_s: float = 0.0
 
+    @property
+    def is_subtitle(self) -> bool:
+        return self.response_format in ("srt", "vtt")
+
 
 class TranscriptionUsage(BaseModel):
     """Usage info for transcription response (duration-based)."""

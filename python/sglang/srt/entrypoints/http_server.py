@@ -2083,11 +2083,11 @@ async def openai_v1_audio_transcriptions(
     ),
 ):
     """OpenAI-compatible audio transcription endpoint."""
-    if response_format not in ["json", "text", "verbose_json"]:
+    if response_format not in ["json", "text", "verbose_json", "srt", "vtt"]:
         return ORJSONResponse(
             content={
                 "error": {
-                    "message": "Only 'json', 'text', and 'verbose_json' formats supported"
+                    "message": "Supported transcription formats: json, text, verbose_json, srt, vtt"
                 }
             },
             status_code=400,

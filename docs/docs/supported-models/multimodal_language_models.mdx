@@ -238,6 +238,8 @@ in the GitHub search bar.
 
 SGLang supports audio-only ASR models via the OpenAI-compatible `/v1/audio/transcriptions` endpoint. Upload an audio file and receive a transcription.
 
+Whisper also returns timed subtitle files. Send `response_format=srt` for SubRip or `response_format=vtt` for WebVTT with a non-streaming request. Both formats request segment timestamps automatically. For long recordings, cue times refer to the original audio. If Whisper omits a closing timestamp, the final cue ends at the end of its audio chunk.
+
 ### Launch Command
 
 ```bash Command

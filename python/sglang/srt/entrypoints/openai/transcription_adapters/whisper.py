@@ -66,7 +66,7 @@ WHISPER_AUTODETECT_TS_REGEX = (
 # patterns differ in what the third forced token is decoded *as*:
 #
 # * ``_FUSED_PREFIX_RE_NOTS`` — non-timestamps variant. The third token
-#   is ``<|notimestamps|>`` (id 50364), which detokenizes to its literal
+#   is ``<|notimestamps|>``, which detokenizes to its literal
 #   string. Mid-stream snapshots stuck at ``<|en|><|transcribe|>`` (the
 #   third token hasn't fired yet) correctly miss this regex, so the
 #   streaming handler can detect FSM-abort and surface an error.
@@ -77,7 +77,7 @@ WHISPER_AUTODETECT_TS_REGEX = (
 #   ``<|notimestamps|>`` survives detokenization; every ``<|X.XX|>``
 #   maps to ``""``). So the regex must accept just
 #   ``<|en|><|transcribe|>`` and rely on the FSM having already
-#   constrained ``output_ids[2] == 50365``. ``_parse_segments`` reads
+#   constrained the third token to ``<|0.00|>``. ``_parse_segments`` reads
 #   the timestamps from ``output_ids`` directly, so segment timing is
 #   unaffected.
 _FUSED_PREFIX_RE_NOTS = re.compile(
@@ -123,8 +123,8 @@ _SPECIAL_TOKEN_RE = re.compile(
 
 @register_transcription_adapter("Whisper")
 class WhisperAdapter(TranscriptionAdapter):
-    TIMESTAMP_BASE_TOKEN_ID = 50365  # <|0.00|>
     TIMESTAMP_BASE_OFFSET = 0.02  # each token step = 0.02 s
+    supports_segment_timestamps = True
 
     @property
     def max_audio_clip_s(self) -> Optional[float]:
@@ -261,7 +261,11 @@ class WhisperAdapter(TranscriptionAdapter):
         usage: TranscriptionUsage,
     ) -> TranscriptionVerboseResponse:
         output_ids = ret.get("output_ids", [])
-        parsed_text, segments = self._parse_segments(output_ids, tokenizer)
+        parsed_text, segments = self._parse_segments(
+            output_ids,
+            tokenizer,
+            clip_end_s=request.audio_duration_s if request.is_subtitle else None,
+        )
         return TranscriptionVerboseResponse(
             # Pass None through when fused auto-detect failed to parse a
             # language — the client should see detection-failed, not a silent
@@ -284,12 +288,14 @@ class WhisperAdapter(TranscriptionAdapter):
         usage: TranscriptionUsage,
     ) -> TranscriptionVerboseResponse:
         segments: list[TranscriptionSegment] = []
-        for ret, offset_s in zip(rets, chunk_offsets_s):
+        clip_ends = [*chunk_offsets_s[1:], request.audio_duration_s]
+        for ret, offset_s, clip_end_s in zip(rets, chunk_offsets_s, clip_ends):
             _, part_segments = self._parse_segments(
                 ret.get("output_ids", []),
                 tokenizer,
                 time_offset_s=offset_s,
                 seg_id_start=len(segments),
+                clip_end_s=clip_end_s if request.is_subtitle else None,
             )
             segments.extend(part_segments)
         return TranscriptionVerboseResponse(
@@ -309,6 +315,7 @@ class WhisperAdapter(TranscriptionAdapter):
         tokenizer,
         time_offset_s: float = 0.0,
         seg_id_start: int = 0,
+        clip_end_s: Optional[float] = None,
     ) -> tuple[str, List[TranscriptionSegment]]:
         """Parse Whisper timestamp tokens from *output_ids* into segments.
 
@@ -326,8 +333,9 @@ class WhisperAdapter(TranscriptionAdapter):
         the chunk's start time within the original audio.
         """
         eos_token_id = getattr(tokenizer, "eos_token_id", 50257)
-        ts_base = WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID
+        ts_base = tokenizer.convert_tokens_to_ids("<|0.00|>")
         ts_step = WhisperAdapter.TIMESTAMP_BASE_OFFSET
+        precision = 3 if clip_end_s is not None else 2
 
         segments: list[TranscriptionSegment] = []
         full_text_parts: list[str] = []
@@ -339,6 +347,8 @@ class WhisperAdapter(TranscriptionAdapter):
         for token_id in output_ids:
             if token_id >= ts_base:
                 timestamp = (token_id - ts_base) * ts_step + time_offset_s
+                if clip_end_s is not None:
+                    timestamp = min(timestamp, clip_end_s)
 
                 if current_text_tokens:
                     seg_text = tokenizer.decode(
@@ -348,8 +358,8 @@ class WhisperAdapter(TranscriptionAdapter):
                         segments.append(
                             TranscriptionSegment(
                                 id=seg_id,
-                                start=round(current_start, 2),
-                                end=round(timestamp, 2),
+                                start=round(current_start, precision),
+                                end=round(timestamp, precision),
                                 text=seg_text,
                             )
                         )
@@ -372,8 +382,13 @@ class WhisperAdapter(TranscriptionAdapter):
                 segments.append(
                     TranscriptionSegment(
                         id=seg_id,
-                        start=round(current_start, 2),
-                        end=round(current_start, 2),
+                        start=round(current_start, precision),
+                        # Subtitle cues need a closing time even when the model
+                        # stops before emitting its final timestamp token.
+                        end=round(
+                            clip_end_s if clip_end_s is not None else current_start,
+                            precision,
+                        ),
                         text=seg_text,
                     )
                 )
