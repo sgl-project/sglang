@@ -157,6 +157,48 @@ NAMESPACE_MEMBERS_ERROR = (
 )
 
 
+def _complete_function_arguments(raw: Any) -> bool:
+    """Whether ``function_call`` arguments are usable as a call: absent or blank
+    (a call without arguments), a dict, or a string holding a JSON object."""
+    if raw is None or isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(orjson.loads(raw), dict)
+    except orjson.JSONDecodeError:
+        return False
+
+
+def _invalid_function_call_arguments(items: Any) -> Optional[str]:
+    """Reject caller-supplied ``function_call`` arguments that are not a JSON
+    object, instead of rendering them as ``{}`` later. The server marks the calls
+    it emits with such arguments ``incomplete`` (or ``in_progress`` for a harmony
+    call cut off mid-stream), so string arguments on those stay lenient."""
+    if isinstance(items, str):
+        return None
+    for index, item in enumerate(items):
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        raw = item.get("arguments")
+        if isinstance(raw, str) and item.get("status") in (
+            "incomplete",
+            "in_progress",
+        ):
+            continue
+        if _complete_function_arguments(raw):
+            continue
+        return (
+            f"input[{index}] (call_id={item.get('call_id')!r}): function_call "
+            "arguments must be a valid JSON object"
+        )
+    return None
+
+
 def _json_identity(value: Any) -> Any:
     """`value` so that equality is recipe's for tool definitions: `true` is not
     `1` and `1` is not `1.0`, while key order and the sign of a zero do not count."""
@@ -437,6 +479,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         else:
             prev_response = None
 
+        arguments_error = _invalid_function_call_arguments(request.input)
+        if arguments_error is not None:
+            return self.create_error_response(arguments_error, param="input")
+
         tool_adapter = None
         if self._tool_adapter_cls is not None:
             try:
@@ -646,6 +692,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             sampling_params,
                             processed_messages.reasoning_end_token_ids,
                         )
+                    self._set_answer_frame_off(sampling_params)
                     # _process_messages set skip_special_tokens on a chat_request
                     # we then discard, so re-apply it to the engine sampling dict.
                     if processed_messages is not None and (
@@ -889,6 +936,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             stop=request.stop,
             reasoning_effort=(request.reasoning.effort if request.reasoning else None),
             chat_template_kwargs=request.chat_template_kwargs,
+            # Only for a frame whose template states the format: other renderers
+            # and parsers read response_format, which /v1/responses never set.
+            response_format=(
+                request.chat_response_format()
+                if self._template_states_response_format
+                else None
+            ),
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
         self._prepare_reasoning_effort(chat_request)
@@ -1424,9 +1478,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_names,
                 client_tool_search=client_tool_search,
             )
-            if (
-                isinstance(item, ResponseFunctionToolCall)
-                and call.tool_index in incomplete_calls
+            if isinstance(item, ResponseFunctionToolCall) and (
+                call.tool_index in incomplete_calls
+                or not _complete_function_arguments(item.arguments)
             ):
                 item.status = "incomplete"
             self._record_called_name(request, item.call_id, call.name)
@@ -1471,6 +1525,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         for msg in context.messages[num_init_messages:]:
             output_items.extend(parse_output_message(msg))
+        for item in output_items:
+            if isinstance(
+                item, ResponseFunctionToolCall
+            ) and not _complete_function_arguments(item.arguments):
+                item.status = "incomplete"
         # Handle the generation stopped in the middle (if any).
         last_items = parse_remaining_state(context.parser)
         if last_items:
@@ -2584,6 +2643,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             if done:
                 if "status" in snapshot:
                     snapshot["status"] = status
+                if item.type == "function_call" and not _complete_function_arguments(
+                    snapshot["arguments"]
+                ):
+                    snapshot["status"] = "incomplete"
                 if status == "completed" and item.type in (
                     "web_search_call",
                     "code_interpreter_call",
@@ -3079,6 +3142,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 item_status = (
                     "incomplete"
                     if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    or not _complete_function_arguments(arguments)
                     else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
