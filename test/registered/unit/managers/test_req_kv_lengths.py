@@ -6,13 +6,13 @@ import unittest
 from pathlib import Path
 
 from sglang.srt.managers import schedule_batch
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test import field_writes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 _SRT_DIR = Path(schedule_batch.__file__).resolve().parents[1]
 

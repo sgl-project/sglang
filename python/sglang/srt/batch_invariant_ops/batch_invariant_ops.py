@@ -13,7 +13,12 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.utils import is_gfx95_supported, is_npu
 from sglang.srt.utils.common import calc_diff
-from sglang.srt.utils.device import get_device_core_count, get_dispatch_device_backend
+from sglang.srt.utils.device import (
+    get_device_core_count,
+    get_dispatch_device_backend,
+)
+
+from .flashinfer_support import flashinfer_bi_supported
 
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
@@ -505,6 +510,53 @@ def _matmul_persistent_deepgemm(
     return out
 
 
+def _flashinfer_mm_bf16_supported(device_index: int) -> bool:
+    return flashinfer_bi_supported(device_index, "mm_bf16")
+
+
+def _can_use_flashinfer_mm_bf16(
+    a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype
+) -> bool:
+    # Depends on the device, the dtypes and the weight only, never on M:
+    # switching providers with the batch size would break batch invariance
+    # even though each provider is batch-invariant on its own.
+    K, N = b.shape
+    return (
+        a.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and out_dtype == torch.bfloat16
+        and K > 0
+        and N > 0
+        and K % 8 == 0
+        and N % 8 == 0
+        # (K, N) row-major, or the transpose of a row-major (N, K) weight.
+        and (
+            (b.stride(1) == 1 and b.stride(0) == N)
+            or (b.stride(0) == 1 and b.stride(1) == K)
+        )
+        and b.data_ptr() % 16 == 0
+        # Read per call, not cached, so a trainer process can flip it too.
+        and envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and _flashinfer_mm_bf16_supported(a.device.index)
+    )
+
+
+def _matmul_persistent_flashinfer(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+):
+    from flashinfer import mm_bf16
+
+    out = mm_bf16(a, b, backend="auto", batch_invariant=True)
+    # Add the bias after rounding, as the DeepGEMM path does; mm_bf16's fused
+    # bias is a different numerical class.
+    if bias is not None:
+        out += bias
+    return out
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -513,6 +565,9 @@ def matmul_persistent(
 ):
     K, N = b.shape
     out_dtype = out_dtype or a.dtype
+
+    if _can_use_flashinfer_mm_bf16(a, b, out_dtype):
+        return _matmul_persistent_flashinfer(a=a, b=b, bias=bias)
 
     # DeepGEMM has minimum dimension requirements for TMA descriptors
     MIN_DEEPGEMM_DIM = 16
@@ -683,6 +738,9 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return output.reshape(original_shape)
 
 
+_MEAN_MAX_PROGRAMS = 1 << 20
+
+
 @triton.jit
 def mean_kernel(
     input_ptr,
@@ -701,36 +759,35 @@ def mean_kernel(
     Kernel for computing mean along a single dimension.
     Input is viewed as (M, N, K) where N is the dimension being reduced.
     """
-    # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
+    # Each program computes output elements pid, pid + num_programs, ...; the grid is
+    # capped (see mean_dim), and every element is reduced the same way whichever
+    # program computes it.
+    for pid in range(tl.program_id(0), M * K, tl.num_programs(0)):
+        # Compute output indices
+        m_idx = pid // K
+        k_idx = pid % K
 
-    # Compute output indices
-    m_idx = pid // K
-    k_idx = pid % K
+        # Accumulate sum across reduction dimension
+        acc = 0.0
+        for n_start in range(0, N, BLOCK_SIZE):
+            n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+            mask = n_offsets < N
 
-    # Bounds check
-    if m_idx >= M or k_idx >= K:
-        return
+            # Calculate input indices
+            input_idx = (
+                m_idx * input_stride0
+                + n_offsets * input_stride1
+                + k_idx * input_stride2
+            )
 
-    # Accumulate sum across reduction dimension
-    acc = 0.0
-    for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
-        mask = n_offsets < N
+            # Load and accumulate
+            vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
+            acc += tl.sum(vals)
 
-        # Calculate input indices
-        input_idx = (
-            m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
-        )
-
-        # Load and accumulate
-        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        acc += tl.sum(vals)
-
-    # Compute mean and store
-    mean_val = acc / N
-    output_idx = m_idx * output_stride0 + k_idx * output_stride1
-    tl.store(output_ptr + output_idx, mean_val)
+        # Compute mean and store
+        mean_val = acc / N
+        output_idx = m_idx * output_stride0 + k_idx * output_stride1
+        tl.store(output_ptr + output_idx, mean_val)
 
 
 def mean_dim(
@@ -805,8 +862,10 @@ def mean_dim(
     else:
         output_2d = output.reshape(M, K)
 
-    # Launch kernel
-    grid = (M * K,)
+    # Launch kernel. One program per output element, up to a cap: HIP rejects a
+    # launch of more than 2**32 threads in total (e.g. the mean over 4 of a
+    # [8192, 4, 4096] tensor), so beyond the cap programs loop over elements.
+    grid = (min(M * K, _MEAN_MAX_PROGRAMS),)
     BLOCK_SIZE = 1024
 
     mean_kernel[grid](

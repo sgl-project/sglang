@@ -1,7 +1,8 @@
 ---
 title: DeepSeek-V4.1
-description: "Deploy DeepSeek-V4.1 Flash with SGLang — launch recipes, feature compatibility, and tuning notes for GB300, H200, B200, B300, MI355X and RTX PRO 6000."
+description: "Deploy DeepSeek-V4.1 Flash with SGLang — launch recipes, feature compatibility, and tuning notes for Vera Rubin, GB300, H200, B200, B300, MI355X, RTX PRO 6000, Ascend A3 Series, and Ascend A5 Series."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
@@ -92,8 +93,9 @@ Agentic workloads, such as coding agents and other multi-turn, tool-using assist
 
 import { AgentX } from "/src/snippets/_agentx.jsx";
 import { agentx } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1.jsx";
+import { agentxMi355x } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1-mi355x.jsx";
 
-<AgentX data={agentx} />
+<AgentX data={[agentx, agentxMi355x]} />
 
 ## 1. Model Introduction
 
@@ -105,7 +107,7 @@ import { agentx } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1.jsx";
 
 **Engram.** An additive n-gram hash memory at two layers. Token ids are normalized *before* hashing, so `" The"`, `"the"` and `"THE"` cannot fork into separate rows. Its two fp8 tables are the largest single block of weight in the checkpoint, and by default they load row-sharded across the TP group in GPU memory, which costs a collective per engram layer. `--engram-config` chooses where they live: `'{"placement": "cpu"}'` moves them to host memory, one huge-page-backed shard per rank, so the freed HBM goes to the KV pool, at the cost of host RAM and a longer load; `'{"lookup": "peer_read"}'` keeps them on the GPUs and reads each row from the GPU that holds it, with no collective. Output is bitwise unchanged either way; see [Engram tables](/docs/advanced_features/engram) for the trade-offs and the deprecated environment variables this replaces.
 
-**SWA bounded replay.** Decoder SWA bounded replay runs the early layers over the whole extend and the late layers over only each request’s last 128 tokens, sharing late-layer KV from source layer 20. It defaults on for supported CUDA/HIP configurations without context parallelism, including both PD roles on CUDA. Encoder SWA replay can be combined with decoder replay, subject to encoder-specific validation. Eager and breakable prefill are supported; full prefill graphs keep it disabled. With DP attention, automatic enablement requires attention TP 1 and the `none` or `megamoe` MoE backend on CUDA, or `none` on HIP. Use `--enable-decoder-swa-bounded-replay` to explicitly enable replay, subject to compatibility validation. Bounded replay is not numerically equivalent to full prefill. A request for prompt logprobs or for every hidden state runs its whole prompt through the late layers with full sliding windows; other requests, including their output-token logprobs, use the bounded computation. Use `--no-enable-decoder-swa-bounded-replay` to retain full prefill, for example for RL rollouts whose logprobs must match the trainer.
+**SWA bounded replay.** Decoder SWA bounded replay runs the early layers over the whole extend and the late layers over only each request’s last 128 tokens, sharing late-layer KV from source layer 20. It defaults on for supported CUDA/HIP configurations without context parallelism, including both PD roles on CUDA and the PD prefill role on HIP. Encoder SWA replay can be combined with decoder replay, subject to encoder-specific validation. Eager and breakable prefill are supported; full prefill graphs keep it disabled. With DP attention, automatic enablement requires attention TP 1 and the `none` or `megamoe` MoE backend on CUDA, or `none` on HIP. Use `--enable-decoder-swa-bounded-replay` to explicitly enable replay, subject to compatibility validation. Bounded replay is not numerically equivalent to full prefill. A request for prompt logprobs or for every hidden state runs its whole prompt through the late layers with full sliding windows; other requests, including their output-token logprobs, use the bounded computation. Use `--no-enable-decoder-swa-bounded-replay` to retain full prefill, for example for RL rollouts whose logprobs must match the trainer.
 
 **Kernels.** At decode token counts these kernels are launch-bound rather than bandwidth-bound, so the work is fusion and overlap: the compressor projection, ratio-2 pooling, RoPE with fp4 quantization and indexer packing, paged fp4 indexer scoring with top-k resolved straight to cache addresses, and the mHC statistics and Sinkhorn — with compression, indexing and mHC overlapped against attention and FFN on dedicated streams. All of it is selected automatically; the environment switches it once sat behind were removed, so there is nothing to turn on. One caveat outranks the fusions: **output is not bitwise stable across batch composition today** — two default kernels are shape-guarded to a single token — and `--enable-deterministic-inference` is refused on this backend.
 
@@ -228,148 +230,11 @@ To enable HiCache, open the **HiCache** card in the [Playground above](#playgrou
 
 The Write policy knob controls the GPU → CPU write and defaults to `write_through` (the upstream default): every page is mirrored to the CPU tier as it is written. `write_through_selective` backs up only hot data and `write_back` defers the copy to eviction, trading cache freshness for host-side I/O.
 
-The card is not offered on MI355X: hierarchical cache has not been validated on ROCm for this model yet.
+The Playground card is not offered on MI355X: hierarchical cache has not been validated on ROCm for this model yet.
 
 Only the L2 tier is exposed here. For the storage (L3) tier and the canonical flag set, see the [HiCache best-practices recipe](../../../docs/advanced_features/hicache_best_practices) and the [HiCache documentation](../../../docs/advanced_features/hicache).
 
-### 3.6 Agentic Long-Context on MI355X (FP4, DSpark)
-
-Agentic replay is a different workload: long-context prompts, multi-turn sessions that reuse their own prefix across turns, and subagent branches that fan out within one session. Concurrency below counts live sessions, not requests. Every command keeps the engram tables on the host, and none adds a HiCache tier. The sessions fit the device pool.
-
-TP2 covers concurrency 1 to 32 and TP4 covers 1 to 16; at 32 and 64 the same two GPUs also run DP attention with TP MoE.
-
-**TP2, concurrency 1–32, or TP4, concurrency 1–16:**
-
-- TP2 raises `--mem-fraction-static` from concurrency 16 and continues through 32; TP4 stops at 16 and holds 0.70, with a quarter of the checkpoint per rank leaving room to spare.
-- A longer `--prefill-decode-interval` runs more decode rounds between prefill batches, trading TTFT for P90 inter-token latency.
-- Up to concurrency 8 it pairs with `--schedule-policy lpm`, which admits the requests with the longest cached prefix first.
-- TP4 concurrency 1 and TP2 concurrency 4, 16 and 32 cap `--max-running-requests` below the session count. Sessions past the cap queue instead of joining the decode batch, which keeps each token stream at small-batch speed and lifts P90 interactivity at the cost of TTFT.
-- These points set `--enable-amd-monokernel`. Do not set `SGLANG_HIP_DSV41_INDEX_K_PAGE8`: the monokernel refuses that layout.
-
-The braced values in the command follow concurrency:
-
-| Concurrency | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|---|
-| `--max-running-requests`, TP2 | 2 | 4 | 1 | 16 | 4 | 8 |
-| `--max-running-requests`, TP4 | 1 | 4 | 8 | 16 | 32 | — |
-| `--swa-prefix-tails` | 128 | 128 | 256 | 512 | 1024 | 2048 |
-| `--prefill-decode-interval` | 192 | 192 | 192 | 192 | 96 | 8 |
-| `--schedule-policy` | lpm | lpm | lpm | lpm | fcfs | fcfs |
-| `--mem-fraction-static`, TP2 | 0.70 | 0.70 | 0.70 | 0.70 | 0.80 | 0.80 |
-| `--mem-fraction-static`, TP4 | 0.70 | 0.70 | 0.70 | 0.70 | 0.70 | — |
-
-```bash Command
-SGLANG_DEFAULT_THINKING=1 \
-SGLANG_DSV41_REASONING_EFFORT=high \
-SGLANG_USE_AITER=1 \
-SGLANG_USE_ROCM700A=0 \
-TORCH_BLAS_PREFER_HIPBLASLT=1 \
-TRITON_HIP_USE_ASYNC_COPY=0 \
-ROCM_QUICK_REDUCE_QUANTIZATION=INT8 \
-SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true \
-SGLANG_HIP_FP4_INDEXER_ROWGROUP=1 \
-HSA_NO_SCRATCH_RECLAIM=0 \
-GPU_MAX_HW_QUEUES=2 \
-sglang serve \
-  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
-  --trust-remote-code \
-  --engram-config '{"placement": "cpu"}' \
-  --tp {2 or 4} \
-  --ep-size 1 \
-  --speculative-algorithm DSPARK \
-  --speculative-dspark-block-size 5 \
-  --enable-amd-monokernel \
-  --enforce-shared-experts-fusion \
-  --fp8-gemm-backend aiter \
-  --enable-decoder-swa-bounded-replay \
-  --cuda-graph-backend-prefill disabled \
-  --mem-fraction-static {mem-fraction-static} \
-  --chunked-prefill-size 16384 \
-  --prefill-decode-interval {prefill-decode-interval} \
-  --schedule-policy {schedule-policy} \
-  --swa-prefix-tails {swa-prefix-tails} \
-  --max-running-requests {max-running-requests} \
-  --cuda-graph-max-bs-decode 64 \
-  --reasoning-parser auto \
-  --tool-call-parser auto \
-  --watchdog-timeout 3600
-```
-
-**TP2, concurrency 32:** the command above with the concurrency-32 column, plus `--tokenizer-backend fastokens`. Eight running requests with five drafts each give 48 rows, which fit the monokernel launch.
-
-**DP2, concurrency 32–64:** two DP attention ranks, one per GPU, with the MoE still tensor parallel across both. The braced values follow concurrency:
-
-| Concurrency | 32 | 64 |
-|---|---|---|
-| `--mem-fraction-static` | 0.80 | 0.85 |
-| `--prefill-decode-interval` | 32 | 16 |
-| `--swa-prefix-tails` | 2048 | 4096 |
-
-```bash Command
-SGLANG_DEFAULT_THINKING=1 \
-SGLANG_DSV41_REASONING_EFFORT=high \
-SGLANG_USE_AITER=1 \
-SGLANG_USE_ROCM700A=0 \
-TORCH_BLAS_PREFER_HIPBLASLT=1 \
-TRITON_HIP_USE_ASYNC_COPY=0 \
-ROCM_QUICK_REDUCE_QUANTIZATION=INT8 \
-SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true \
-SGLANG_HIP_FP4_INDEXER_ROWGROUP=1 \
-SGLANG_HIP_DSV41_INDEX_K_PAGE8=1 \
-HSA_NO_SCRATCH_RECLAIM=0 \
-GPU_MAX_HW_QUEUES=5 \
-SGLANG_SHARED_EXPERT_TP1=1 \
-SGLANG_DP_USE_GATHERV=1 \
-SGLANG_DP_USE_REDUCE_SCATTER=1 \
-SGLANG_AITER_CAPTURE_COPY_IN=1 \
-sglang serve \
-  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
-  --trust-remote-code \
-  --engram-config '{"placement": "cpu"}' \
-  --tp 2 \
-  --attn-dp-size 2 \
-  --ep-size 1 \
-  --enable-dp-lm-head \
-  --enable-prefill-delayer \
-  --enable-dp-attention-local-control-broadcast \
-  --tokenizer-worker-num 2 \
-  --prefill-delayer-token-usage-low-watermark 0.7 \
-  --load-balance-method total_requests \
-  --speculative-algorithm DSPARK \
-  --speculative-dspark-block-size 5 \
-  --enforce-shared-experts-fusion \
-  --fp8-gemm-backend aiter \
-  --enable-decoder-swa-bounded-replay \
-  --cuda-graph-backend-prefill disabled \
-  --mem-fraction-static {mem-fraction-static} \
-  --chunked-prefill-size 32768 \
-  --prefill-decode-interval {prefill-decode-interval} \
-  --swa-prefix-tails {swa-prefix-tails} \
-  --max-running-requests 64 \
-  --cuda-graph-max-bs-decode 64 \
-  --reasoning-parser auto \
-  --tool-call-parser auto \
-  --watchdog-timeout 3600
-```
-
-Front the server with `sgl-router --policy cache_aware --dp-aware`, so a multi-turn session lands on the DP rank already holding its prefix. The router learns prefixes only from the server's KV events, so add `--kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}' --load-publish-endpoint auto` to the server; each DP rank publishes on its own port from 5557.
-
-**DP attention, concurrency 128–256:** the DP2 command above, run on two GPUs or, with EP4, on four. A longer `--prefill-decode-interval` with `--schedule-policy shortest-prefill-first` limits how often a prefill on one rank stalls decode on every rank. The engram tables keep one host copy per node, and with EP, `SGLANG_DP_SHARED_EXPERT_LOCAL=1` runs the shared expert on each rank's local rows before the DP gather. Start from the DP2 command and change:
-
-| Deployment | DP2, c128 | DP2 + EP2, c128 | DP4 + EP4, c128 | DP4 + EP4, c256 |
-|---|---|---|---|---|
-| `--tp`, `--attn-dp-size` | 2 | 2 | 4 | 4 |
-| `--ep-size` | 1 | 2 | 4 | 4 |
-| `SGLANG_DP_SHARED_EXPERT_LOCAL` | unset | 1 | 1 | 1 |
-| `--prefill-decode-interval` | 24 | 32 | 32 | 40 |
-| `--chunked-prefill-size` | 32768 | 32768 | 32768 | 65536 |
-| `--max-running-requests` | 128 | 128 | 128 | 256 |
-| `--cuda-graph-max-bs-decode` | 64 | 64 | 64 | 128 |
-| `--prefill-delayer-token-usage-low-watermark` | 0.7 | 0.7 | 0.7 | 0.85 |
-
-In every column, also set `--mem-fraction-static 0.85`, `--swa-prefix-tails 4096`, `--schedule-policy shortest-prefill-first` and `--engram-config '{"placement": "cpu", "replication": "per_node"}'`, and front the server with the same router.
-
-### 3.7 Mega-mHC Prefill on MI355X
+### 3.6 Mega-mHC Prefill on MI355X
 
 Mega-mHC is an experimental, opt-in prefill path for the model's
 manifold-constrained hyper-connections. On MI355X (`gfx950`), enable it with:
