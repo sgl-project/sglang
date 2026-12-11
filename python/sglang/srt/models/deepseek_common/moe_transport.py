@@ -33,14 +33,22 @@ from sglang.srt.layers.moe import (
     get_moe_ascend_ops_config,
     should_use_dp_reduce_scatterv,
 )
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+    is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     gather_routed_mxfp8,
     gather_routed_mxfp8_varlen,
     routed_mxfp8_gather_applies,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 
@@ -160,8 +168,10 @@ class MoeRowTransport(ComputeTransport):
         )
         mlp_reduce_scatter = _use_cp or dp_return is not None
         # A replicated shared expert can run on local rows before the gather;
-        # its output is added after returning the routed experts' local slice.
+        # its output follows the reduction chosen at the stage boundary.
         _shared_local = None
+        self._shared_local_input = None
+        self._shared_local_stream = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
@@ -180,7 +190,31 @@ class MoeRowTransport(ComputeTransport):
                 )
         elif _use_tp_moe_gather:
             if do_shared_local and hidden_states.shape[0] > 0:
-                _shared_local = moe._forward_shared_experts(hidden_states)
+                if (
+                    _is_cuda
+                    and hidden_states.is_cuda
+                    and parallel.attn_tp_size == 1
+                    and parallel.attn_cp_size == 1
+                    and moe.alt_stream is not None
+                    and moe.num_fused_shared_experts == 0
+                    and (
+                        forward_batch.forward_mode.is_decode_or_idle()
+                        or forward_batch.forward_mode.is_target_verify()
+                    )
+                    and get_is_capture_mode()
+                    and not is_in_breakable_cuda_graph()
+                    and not is_in_tc_piecewise_cuda_graph()
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    # With attention TP=1 the CUDA gather only reads local rows.
+                    # Retain the source storage through the capture join.
+                    self._shared_local_input = hidden_states
+                    self._shared_local_stream = moe.alt_stream
+                    self._shared_local_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(self._shared_local_stream):
+                        _shared_local = moe._forward_shared_experts(hidden_states)
+                else:
+                    _shared_local = moe._forward_shared_experts(hidden_states)
             if _is_hip:
                 local_hidden_states = hidden_states
                 hidden_states = get_global_dp_buffer(get_parallel().tp_group)
@@ -278,9 +312,37 @@ class MoeRowTransport(ComputeTransport):
             else:
                 hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
         elif _use_tp_moe_gather:
+            # With a boundary reduce-scatter the reference sums R0 + S first.
+            # Preserve that BF16 addition order with the shared rows already
+            # computed on their owners. Each rank enters the captured collective.
+            if (
+                _shared_local is not None
+                and self.dp_return is not None
+                and forward_batch.forward_mode.is_decode_or_idle()
+                and _is_cuda
+                and _shared_local.is_cuda
+                and get_is_capture_mode()
+                and not is_in_breakable_cuda_graph()
+                and not is_in_tc_piecewise_cuda_graph()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                if self._shared_local_stream is not None:
+                    torch.cuda.current_stream().wait_stream(self._shared_local_stream)
+                    self._shared_local_input = None
+                    self._shared_local_stream = None
+                gathered_shared = torch.empty_like(hidden_states)
+                dp_gather_replicate(gathered_shared, _shared_local, forward_batch)
+                if get_parallel().tp_rank == 0:
+                    hidden_states = hidden_states + gathered_shared
+                _shared_local = None
             hidden_states = return_to_dp_local(
                 hidden_states, forward_batch, self.dp_return
             )
+            # The return writes a separate DP buffer. Join after enqueuing
+            # it, immediately before the first read of the shared output.
+            if self._shared_local_stream is not None:
+                torch.cuda.current_stream().wait_stream(self._shared_local_stream)
+                self._shared_local_input = None
             if _shared_local is not None:
                 n = hidden_states.shape[0]
                 hidden_states = hidden_states + _shared_local[:n]
