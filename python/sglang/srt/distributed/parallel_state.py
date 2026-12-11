@@ -2688,6 +2688,7 @@ def init_distributed_environment(
     moe_a2a_backend: Optional[str] = None,
     recovered_rank: bool = False,
     max_world_size: Optional[int] = None,
+    elastic_mooncake_ep_enabled: bool = False,
 ):
     logger.debug(
         "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
@@ -2744,15 +2745,19 @@ def init_distributed_environment(
             _WORLD_BACKEND_ACTIVE_RANKS = active_ranks
             _WORLD_BACKEND_RANKS = list(range(ar_size))
 
-        # Global TCPStore for NIXL and for the elastic-EP cohort barriers.
-        if moe_a2a_backend == "nixl" or backend == "mooncake":
+        # Global TCPStore for NIXL, elastic Mooncake EP buffers, and elastic-EP
+        # cohort barriers.
+        needs_mooncake_store = backend == "mooncake" or (
+            moe_a2a_backend == "mooncake" and elastic_mooncake_ep_enabled
+        )
+        if moe_a2a_backend == "nixl" or needs_mooncake_store:
             scalable = max_world_size is not None and max_world_size > world_size
             _create_global_tcp_store(
                 rank,
                 world_size,
                 dist_init_addr=distributed_init_method,
                 allow_dynamic_membership=recovered_rank or scalable,
-                required=backend == "mooncake",
+                required=needs_mooncake_store,
             )
 
     # set the local rank
