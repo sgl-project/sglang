@@ -808,6 +808,7 @@ class ModelConfig:
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
         load_format: Optional[str] = None,
+        moe_k_train: Optional[int] = None,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -823,6 +824,7 @@ class ModelConfig:
         self.is_multi_layer_eagle = is_multi_layer_eagle
         self.disable_hybrid_swa_memory = disable_hybrid_swa_memory
         self.model_config_parser = model_config_parser
+        self.moe_k_train = moe_k_train
 
         # Validate quantize_and_serve configuration
         self._validate_quantize_and_serve_config()
@@ -861,6 +863,25 @@ class ModelConfig:
                 **config_kwargs,
             )
         )
+        # Capture the checkpoint's unmodified num_experts_per_tok before
+        # --json-model-override-args overwrites it (used as default k_train
+        # for test-time TopK norm calibration).
+        if _has_num_experts_per_tok_override(self.model_override_args):
+            unmodified_hf_config = config_reader(
+                self.model_path,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+                model_override_args=None,
+                model_config_parser=model_config_parser,
+                **config_kwargs,
+            )
+            self.original_num_experts_per_tok: Optional[int] = (
+                _extract_num_experts_per_tok(unmodified_hf_config)
+            )
+        else:
+            self.original_num_experts_per_tok = _extract_num_experts_per_tok(
+                self.hf_config
+            )
         if (
             get_platform().is_npu
             and self.hf_config.model_type == "longcat_flash"
@@ -1291,6 +1312,7 @@ class ModelConfig:
             inkling2_loop_num_passes=cfg.inkling2_loop_num_passes,
             inkling2_loop_share_cache=cfg.inkling2_loop_share_cache,
             load_format=load_format,
+            moe_k_train=cfg.moe_k_train,
             **kwargs,
         )
 
@@ -2796,6 +2818,61 @@ class ModelConfig:
                 )
                 self.model_weights = self.model_path
                 self.model_path = client.get_local_dir()
+
+    @property
+    def k_train(self) -> Optional[int]:
+        """Effective training-time top-k used by TopK norm calibration."""
+        if self.moe_k_train is not None:
+            return self.moe_k_train
+        return self.original_num_experts_per_tok
+
+
+def _has_num_experts_per_tok_override(model_override_args: Any) -> bool:
+    if not isinstance(model_override_args, dict) or not model_override_args:
+        return False
+    if "num_experts_per_tok" in model_override_args:
+        return True
+    for attr in ("thinker_config", "llm_config", "language_config", "text_config"):
+        sub = model_override_args.get(attr)
+        if isinstance(sub, dict):
+            if "num_experts_per_tok" in sub:
+                return True
+            if attr == "thinker_config" and isinstance(sub.get("text_config"), dict):
+                if "num_experts_per_tok" in sub["text_config"]:
+                    return True
+    return False
+
+
+def _extract_num_experts_per_tok(hf_config: Any) -> Optional[int]:
+    """Extract positive num_experts_per_tok from hf_config or its text sub-config."""
+    candidates = []
+    thinker = getattr(hf_config, "thinker_config", None)
+    if thinker is not None:
+        thinker_text = (
+            thinker.get("text_config")
+            if isinstance(thinker, dict)
+            else getattr(thinker, "text_config", None)
+        )
+        if thinker_text is not None:
+            candidates.append(thinker_text)
+        candidates.append(thinker)
+    for attr in ("llm_config", "language_config", "text_config"):
+        sub = getattr(hf_config, attr, None)
+        if sub is not None:
+            candidates.append(sub)
+    candidates.append(hf_config)
+
+    for cfg in candidates:
+        val = (
+            cfg.get("num_experts_per_tok")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "num_experts_per_tok", None)
+        )
+        if val is not None and not isinstance(val, bool):
+            ival = int(val)
+            if ival > 0:
+                return ival
+    return None
 
 
 # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py

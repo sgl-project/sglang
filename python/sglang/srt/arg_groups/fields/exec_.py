@@ -1177,6 +1177,17 @@ class ExecMoe(msgspec.Struct):
         bool,
         "Enforce shared experts fusion even when it would normally be disabled (e.g. under DeepEP). On a Quark MXFP4 Qwen3.5/Qwen3.8 checkpoint that excludes its shared expert from quantization, this also quantizes that shared expert to MXFP4 while loading so it can be fused, which runs its weights and its input activations at MXFP4 where the standalone path ran in BF16 - validate accuracy before using it. Mutually exclusive with --disable-shared-experts-fusion.",
     ] = False
+    moe_topk_norm_calibration: A[
+        Literal["none", "token_alpha"],
+        Arg(
+            help='Test-time TopK norm calibration mode for dynamic num_experts_per_tok ("Watch Your Norms", Eq. 4 token_alpha). "none" disables calibration; "token_alpha" scales renormalized routed top-r weights by sum(top-r probs) / sum(top-k_train probs) when r != k_train.',
+            choices=["none", "token_alpha"],
+        ),
+    ] = "none"
+    moe_k_train: A[
+        Optional[int],
+        "Training-time top-k value (k_train) used as the reference probability mass denominator by --moe-topk-norm-calibration token_alpha. Defaults to the checkpoint's unmodified num_experts_per_tok before --json-model-override-args.",
+    ] = None
 
     # -------------------------------------------------------------------------
     # Paged experts

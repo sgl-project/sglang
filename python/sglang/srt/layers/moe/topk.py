@@ -69,11 +69,13 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_forward,
     get_lora,
     get_parallel,
     get_server_args,
+    process_model_config,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import (
@@ -316,12 +318,22 @@ class TopKConfig:
     allow_routed_experts_capture: bool = True
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
+    # Routed-expert width before appending shared-expert slots.
+    routed_top_k: Optional[int] = None
+    # Test-time norm calibration ("Watch Your Norms", Eq. 4 token_alpha).
+    norm_calibration: str = "none"
+    k_train: Optional[int] = None
+    is_draft: bool = False
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
         default=None, init=False, repr=False, compare=False
     )
     _correction_bias_cache_key: Optional[Tuple] = field(
         default=None, init=False, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        if self.routed_top_k is None:
+            self.routed_top_k = self.top_k - self.num_shared_topk_slots
 
     @property
     def num_shared_topk_slots(self) -> int:
@@ -644,6 +656,161 @@ def _simulate_balanced_routing(
     )
 
 
+def _is_norm_calibration_active(config: TopKConfig) -> bool:
+    routed_top_k = config.routed_top_k
+    return (
+        config.norm_calibration == "token_alpha"
+        and config.k_train is not None
+        and config.k_train > 0
+        and routed_top_k is not None
+        and routed_top_k > 0
+        and routed_top_k != config.k_train
+        and config.renormalize
+        and config.scoring_func == "softmax"
+        and not config.use_grouped_topk
+        and not config.is_draft
+    )
+
+
+def _should_apply_norm_calibration(
+    config: TopKConfig,
+    router_logits: torch.Tensor,
+    topk_output: TopKOutput,
+) -> bool:
+    if not _is_norm_calibration_active(config):
+        return False
+    if not TopKOutputChecker.format_is_standard(topk_output):
+        return False
+    num_experts = router_logits.shape[-1]
+    routed_top_k = config.routed_top_k
+    assert routed_top_k is not None and config.k_train is not None
+    if config.k_train > num_experts or routed_top_k > num_experts:
+        return False
+    if topk_output.topk_weights.shape[0] == 0:
+        return False
+    if topk_output.topk_weights.shape[1] < routed_top_k:
+        return False
+    return True
+
+
+@triton.jit
+def _topk_norm_calibration_kernel(
+    logits_ptr,
+    weights_ptr,
+    stride_logits_m,
+    stride_weights_m,
+    E: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    K_TRAIN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs_e = tl.arange(0, BLOCK_E)
+    mask_e = offs_e < E
+    z = tl.load(
+        logits_ptr + pid * stride_logits_m + offs_e,
+        mask=mask_e,
+        other=-float("inf"),
+    ).to(tl.float32)
+    z_max = tl.max(z, axis=0)
+    exp_z = tl.where(mask_e, tl.exp(z - z_max), 0.0)
+    probs = exp_z / tl.sum(exp_z, axis=0)
+
+    sorted_probs = tl.sort(probs, descending=True)
+    mass_r = tl.sum(tl.where(offs_e < R, sorted_probs, 0.0), axis=0)
+    mass_train = tl.sum(tl.where(offs_e < K_TRAIN, sorted_probs, 0.0), axis=0)
+    alpha = mass_r / tl.maximum(mass_train, 1e-8)
+
+    offs_r = tl.arange(0, BLOCK_R)
+    mask_r = offs_r < R
+    w_ptrs = weights_ptr + pid * stride_weights_m + offs_r
+    w = tl.load(w_ptrs, mask=mask_r, other=0.0)
+    w_scaled = (w.to(tl.float32) * alpha).to(w.dtype)
+    tl.store(w_ptrs, w_scaled, mask=mask_r)
+
+
+def _apply_topk_norm_calibration(
+    router_logits: torch.Tensor,
+    topk_weights: torch.Tensor,
+    r: int,
+    k_train: int,
+) -> None:
+    """Apply Eq. 4 token_alpha norm calibration in-place to routed top-r weights.
+
+    Preserves any appended shared-expert columns ``topk_weights[:, r:]``.
+    Zero CPU-GPU sync, CUDA-graph capture/replay safe.
+    """
+    num_tokens, num_experts = router_logits.shape[0], router_logits.shape[-1]
+    if (
+        _is_cuda
+        and router_logits.is_cuda
+        and topk_weights.is_cuda
+        and router_logits.ndim == 2
+        and topk_weights.ndim == 2
+        and router_logits.stride(-1) == 1
+        and topk_weights.stride(-1) == 1
+        and num_experts <= 2048
+        and not torch.compiler.is_compiling()
+    ):
+        _topk_norm_calibration_kernel[(num_tokens,)](
+            router_logits,
+            topk_weights,
+            router_logits.stride(0),
+            topk_weights.stride(0),
+            E=num_experts,
+            BLOCK_E=triton.next_power_of_2(num_experts),
+            R=r,
+            BLOCK_R=triton.next_power_of_2(r),
+            K_TRAIN=k_train,
+        )
+        return
+
+    probs = torch.softmax(router_logits.float(), dim=-1)
+    top_vals = probs.topk(max(r, k_train), dim=-1, sorted=True).values
+    mass_r = top_vals[:, :r].sum(dim=-1, keepdim=True)
+    mass_train = top_vals[:, :k_train].sum(dim=-1, keepdim=True)
+    alpha = (mass_r / mass_train.clamp_min(1e-8)).to(topk_weights.dtype)
+    topk_weights[:, :r].mul_(alpha)
+
+
+def _resolve_topk_norm_calibration_defaults(
+    norm_calibration: Optional[str],
+    k_train: Optional[int],
+) -> Tuple[str, Optional[int]]:
+    ctx = get_context()
+    exec_published = ctx.is_config_namespace_published("exec")
+    if norm_calibration is None:
+        norm_calibration = (
+            get_exec().moe.moe_topk_norm_calibration if exec_published else "none"
+        )
+    if norm_calibration not in ("none", "token_alpha"):
+        raise ValueError(
+            "norm_calibration must be 'none' or 'token_alpha', "
+            f"got {norm_calibration!r}."
+        )
+    if k_train is None and exec_published:
+        k_train = get_exec().moe.moe_k_train
+    if k_train is None and norm_calibration == "token_alpha":
+        server_args = getattr(ctx, "_server_args", None)
+        if server_args is not None:
+            cached_mc = getattr(server_args, "_model_config", None)
+            if cached_mc is not None:
+                k_train = cached_mc.k_train
+            elif str(getattr(server_args, "model_path", "")).lower() not in (
+                "",
+                "none",
+                "dummy",
+            ):
+                try:
+                    k_train = process_model_config().k_train
+                except Exception:
+                    pass
+    if k_train is not None and (isinstance(k_train, bool) or k_train < 1):
+        raise ValueError(f"k_train must be an integer >= 1, got {k_train!r}.")
+    return norm_calibration, k_train
+
+
 def _can_bypass_trtllm_routing(config: TopKConfig) -> bool:
     """Match the native selector to the materialized router's policy."""
     method = config.routing_method_type
@@ -652,6 +819,7 @@ def _can_bypass_trtllm_routing(config: TopKConfig) -> bool:
         or method == RoutingMethodType.Unspecified
         or config.sqrtsoftplus_log1p
         or config.num_shared_topk_slots != 0
+        or _is_norm_calibration_active(config)
     ):
         return False
     plain = not config.use_grouped_topk and config.correction_bias is None
@@ -745,6 +913,8 @@ class TopK(BaseFusedOp):
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
         shared_experts: Optional[SharedExpertsConfig] = None,
+        norm_calibration: Optional[str] = None,
+        k_train: Optional[int] = None,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -763,11 +933,16 @@ class TopK(BaseFusedOp):
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots
 
+        resolved_norm_calibration, resolved_k_train = (
+            _resolve_topk_norm_calibration_defaults(norm_calibration, k_train)
+        )
+
         # Under the flashinfer_mxfp4 backend, fp4-expert ckpts take STANDARD
         # (consumes topk_ids/weights); otherwise BYPASSED. No-op on other backends.
         self.is_fp4_experts = is_fp4_experts
         self.topk_config = TopKConfig(
             top_k=top_k + num_shared_slots,
+            routed_top_k=top_k,
             layer_id=layer_id,
             use_grouped_topk=use_grouped_topk,
             renormalize=renormalize,
@@ -788,7 +963,15 @@ class TopK(BaseFusedOp):
             fused_gate_packed_ids=fused_gate_packed_ids,
             allow_routed_experts_capture=allow_routed_experts_capture
             and not self.is_draft,
+            norm_calibration=resolved_norm_calibration,
+            k_train=resolved_k_train,
+            is_draft=self.is_draft,
         )
+        if (
+            self.topk_config.output_format == TopKOutputFormat.BYPASSED
+            and _is_norm_calibration_active(self.topk_config)
+        ):
+            self.topk_config.output_format = TopKOutputFormat.STANDARD
 
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
@@ -825,7 +1008,9 @@ class TopK(BaseFusedOp):
         )
         if self.topk_config.output_format is not None:
             return
-        if get_moe_a2a_backend().is_megamoe():
+        if get_moe_a2a_backend().is_megamoe() or _is_norm_calibration_active(
+            self.topk_config
+        ):
             output_format = TopKOutputFormat.STANDARD
         elif runner_backend is not None and (
             runner_backend.is_flashinfer_trtllm()
@@ -865,6 +1050,32 @@ class TopK(BaseFusedOp):
         # history: the compiled path regressed bs > 1).
         return self.forward_native if num_tokens == 1 else None
 
+    def _finalize_topk_output(
+        self,
+        router_logits: torch.Tensor,
+        topk_output: TopKOutput,
+        num_tokens: int,
+    ) -> TopKOutput:
+        logits = (
+            topk_output.router_logits
+            if TopKOutputChecker.format_is_standard(topk_output)
+            and topk_output.router_logits is not None
+            else router_logits
+        )
+        if _should_apply_norm_calibration(self.topk_config, logits, topk_output):
+            assert TopKOutputChecker.format_is_standard(topk_output)
+            assert (
+                self.topk_config.routed_top_k is not None
+                and self.topk_config.k_train is not None
+            )
+            _apply_topk_norm_calibration(
+                logits,
+                topk_output.topk_weights,
+                self.topk_config.routed_top_k,
+                self.topk_config.k_train,
+            )
+        return self._apply_waterfill(topk_output, num_tokens)
+
     def forward_native(
         self,
         hidden_states: torch.Tensor,
@@ -892,7 +1103,9 @@ class TopK(BaseFusedOp):
             expert_location_dispatch_info=expert_location_dispatch_info,
             dynamic_expert_bias=dynamic_expert_bias,
         )
-        return self._apply_waterfill(topk_output, hidden_states.shape[0])
+        return self._finalize_topk_output(
+            router_logits, topk_output, hidden_states.shape[0]
+        )
 
     def forward_cuda(
         self,
@@ -959,7 +1172,9 @@ class TopK(BaseFusedOp):
                     dynamic_expert_bias=dynamic_expert_bias,
                     router_logits_partials=router_logits_partials,
                 )
-        return self._apply_waterfill(topk_output, hidden_states.shape[0])
+        return self._finalize_topk_output(
+            router_logits, topk_output, hidden_states.shape[0]
+        )
 
     def forward_cpu(
         self,
@@ -984,7 +1199,9 @@ class TopK(BaseFusedOp):
             expert_location_dispatch_info=expert_location_dispatch_info,
             dynamic_expert_bias=dynamic_expert_bias,
         )
-        return self._apply_waterfill(topk_output, hidden_states.shape[0])
+        return self._finalize_topk_output(
+            router_logits, topk_output, hidden_states.shape[0]
+        )
 
     def forward_npu(
         self,

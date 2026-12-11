@@ -423,6 +423,8 @@ def check_server_args(server_args: Any):
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
 
+    validate_moe_topk_norm_calibration(server_args)
+
     if cfg.checkpoint_prepare_on_startup:
         assert cfg.enable_memory_saver, (
             "--checkpoint-prepare-on-startup requires --enable-memory-saver"
@@ -1019,6 +1021,21 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+
+
+def validate_moe_topk_norm_calibration(server_args: Any):
+    cfg = resolving_view(server_args)
+    if cfg.moe_topk_norm_calibration not in ("none", "token_alpha"):
+        raise ValueError(
+            "--moe-topk-norm-calibration must be 'none' or 'token_alpha', "
+            f"got {cfg.moe_topk_norm_calibration!r}."
+        )
+    if cfg.moe_k_train is not None and (
+        isinstance(cfg.moe_k_train, bool) or cfg.moe_k_train < 1
+    ):
+        raise ValueError(
+            f"--moe-k-train must be an integer >= 1, got {cfg.moe_k_train!r}."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):

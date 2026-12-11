@@ -608,5 +608,7 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "moe_topk_norm_calibration",
+    "moe_k_train",
 )
 # fmt: on
