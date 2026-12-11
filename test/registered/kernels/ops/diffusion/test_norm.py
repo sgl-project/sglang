@@ -1056,7 +1056,6 @@ def _moss_image_norm_eager(x, weight):
     return normalized.to(x.dtype) * weight
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("epilogue", ["modulate", "rope", "rope_packed"])
 @pytest.mark.parametrize("batch,seq", [(1, 16), (2, 17), (1, 3643)])
 @pytest.mark.parametrize("amplitude", [1.0, 1e-38, 1e19])
@@ -1091,7 +1090,6 @@ def test_moss_image_norm_epilogues_exact(epilogue, batch, seq, amplitude):
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 def test_moss_image_norm_modulate_batched_views():
     from sglang.kernels.ops.diffusion import (
         rmsnorm_cast_before_weight_modulate_bitexact,
@@ -1107,7 +1105,6 @@ def test_moss_image_norm_modulate_batched_views():
     )
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("epilogue", ["modulate", "rope"])
 def test_moss_image_norm_epilogue_guards(epilogue):
     from sglang.kernels.ops.diffusion import (

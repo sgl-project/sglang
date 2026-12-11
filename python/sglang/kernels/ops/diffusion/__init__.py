@@ -33,6 +33,7 @@ from sglang.kernels.registry import register_kernel
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 _CUDA = frozenset({CapabilityRequirement.CUDA})
+_CUDA_HIP = frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP})
 _CPU = frozenset({CapabilityRequirement.CPU})
 _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
 _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
@@ -162,7 +163,7 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.rmsnorm_cast_before_weight",
         KernelBackend.TRITON,
         "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_bitexact",
-        _CUDA,
+        _CUDA_HIP,
     ),
     (
         "diffusion.rmsnorm_cast_before_weight_scale",
@@ -174,13 +175,13 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.rmsnorm_cast_before_weight_modulate",
         KernelBackend.TRITON,
         "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_modulate_bitexact",
-        _CUDA,
+        _CUDA_HIP,
     ),
     (
         "diffusion.rmsnorm_cast_before_weight_rope",
         KernelBackend.TRITON,
         "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_rope_bitexact",
-        _CUDA,
+        _CUDA_HIP,
     ),
     (
         "diffusion.apply_group_norm_silu",

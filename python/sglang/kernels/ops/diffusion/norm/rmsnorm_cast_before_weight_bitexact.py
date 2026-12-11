@@ -4,8 +4,11 @@
 For widths 128/3072/3840 and SM120 width 4096 with at least 16 rows,
 reproduce ATen's vectorized FP32 mean reduction in one kernel. CUDA Reduce.cuh uses 32 lanes, four accumulators
 per lane, sequential fragment accumulation, then descending shuffle offsets.
-Other shapes retain ATen's mean with fused pointwise operations around it.
-Callers must verify against the live eager chain for each reduction regime.
+Other CUDA shapes retain ATen's mean with fused pointwise operations around it.
+ROCm keeps ATen's own mean/rsqrt because its reduction order and OCML rsqrt
+differ from CUDA; Triton fuses only the BF16 rounding boundary, gamma and the
+MOSS modulate/RoPE epilogues. Callers must verify against the live eager chain
+for each reduction regime.
 """
 
 import torch
@@ -14,7 +17,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
-from sglang.kernels.ops.diffusion.common.platform import is_cuda
+from sglang.kernels.ops.diffusion.common.platform import is_cuda, is_hip
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -214,14 +217,19 @@ def _norm_modulate_kernel(
     SEQ: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     SHIFT_STRIDE: tl.constexpr,
+    Rstd=None,
+    RSTD_IS_INV: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, 4096)
     mask = cols < 3072
-    rstd = _ordered_rstd(X, M, 3072, 1)
+    if RSTD_IS_INV:
+        rstd = tl.load(Rstd + row)
+    else:
+        rstd = tl.sum(_ordered_rstd(X, M, 3072, 1), 0)
     x = tl.load(X + row * 3072 + cols, mask, 0).to(tl.float32)
     weight = tl.load(Weight + cols, mask, 0).to(tl.float32)
-    norm = mul_rn_f32(x, tl.sum(rstd, 0)).to(tl.bfloat16).to(tl.float32)
+    norm = mul_rn_f32(x, rstd).to(tl.bfloat16).to(tl.float32)
     norm = mul_rn_f32(norm, weight).to(tl.bfloat16).to(tl.float32)
     scale = tl.load(Scale + (row // SEQ) * SCALE_STRIDE + cols, mask, 0).to(tl.float32)
     shift = tl.load(Shift + (row // SEQ) * SHIFT_STRIDE + cols, mask, 0).to(tl.float32)
@@ -240,11 +248,16 @@ def _norm_rope_kernel(
     M: tl.constexpr,
     HEADS: tl.constexpr,
     TOKEN_STRIDE: tl.constexpr,
+    Rstd=None,
+    RSTD_IS_INV: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * 16 + tl.arange(0, 16)
     cols = tl.arange(0, 128)
     mask = rows[:, None] < M
-    rstd = _ordered_rstd(X, M, 128, 16, HEADS, TOKEN_STRIDE)
+    if RSTD_IS_INV:
+        rstd = tl.load(Rstd + rows, rows < M, 0.0)
+    else:
+        rstd = _ordered_rstd(X, M, 128, 16, HEADS, TOKEN_STRIDE)
     if TOKEN_STRIDE == HEADS * 128:
         offsets = rows * 128
     else:
@@ -288,6 +301,7 @@ def _normalize_kernel(
     BLOCK: tl.constexpr,
     EPS: tl.constexpr,
     FROM_RSTD: tl.constexpr = False,
+    RSTD_IS_INV: tl.constexpr = False,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
@@ -297,6 +311,11 @@ def _normalize_kernel(
     if FROM_RSTD:
         # SANA-WM supplies ATen's reciprocal RMS and rounds only after gamma.
         normalized = mul_rn_f32(x, stat)
+    elif RSTD_IS_INV:
+        # ROCm: the caller computed torch.rsqrt(mean + eps) so the reduction
+        # order and rsqrt libm implementation stay identical to eager.
+        normalized = mul_rn_f32(x, stat)
+        normalized = normalized.to(tl.bfloat16).to(tl.float32)
     else:
         normalized = mul_rn_f32(x, cuda_rsqrtf(stat + EPS))
         # MOSSImage and Ming-Image round the normalized activation before gamma.
@@ -362,7 +381,7 @@ def can_use_rmsnorm_cast_before_weight(
     eps: float = 1e-6,
 ) -> bool:
     return (
-        is_cuda()
+        (is_cuda() or is_hip())
         and device.type == "cuda"
         and dtype == torch.bfloat16
         and eps in (1e-6, 1e-5)
@@ -396,7 +415,7 @@ def _valid_rmsnorm_cast_before_weight(
     x: torch.Tensor, weight: torch.Tensor, *, require_contiguous: bool = True
 ) -> bool:
     return (
-        is_cuda()
+        (is_cuda() or is_hip())
         and x.is_cuda
         and weight.is_cuda
         and x.device == weight.device
@@ -465,6 +484,10 @@ def rmsnorm_cast_before_weight_modulate_bitexact(
     with torch.cuda.device(x.device):
         out = torch.empty_like(x)
         rows = x.numel() // 3072
+        extra = {}
+        if is_hip():
+            rstd = torch.rsqrt(x.float().square().mean(-1) + 1e-6)
+            extra = {"Rstd": rstd, "RSTD_IS_INV": True}
         _norm_modulate_kernel[(rows,)](
             x,
             weight,
@@ -475,6 +498,7 @@ def rmsnorm_cast_before_weight_modulate_bitexact(
             x.shape[1],
             scale.stride(0),
             shift.stride(0),
+            **extra,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -494,6 +518,14 @@ def rmsnorm_cast_before_weight_rope_bitexact(
     with torch.cuda.device(x.device):
         out = torch.empty_like(x, memory_format=torch.contiguous_format)
         rows = x.numel() // 128
+        extra = {}
+        if is_hip():
+            # Reduce on the strided 4D view directly; its (B, S, H) order is
+            # the same row order as the kernel's (token, head) mapping. Do not
+            # reshape to [rows, 128] first: a packed-QKV view would materialize
+            # another BF16 copy. x.float() still creates the FP32 stats input.
+            rstd = torch.rsqrt(x.float().square().mean(-1) + 1e-6).reshape(-1)
+            extra = {"Rstd": rstd, "RSTD_IS_INV": True}
         _norm_rope_kernel[(triton.cdiv(rows, 16),)](
             x,
             weight,
@@ -503,6 +535,7 @@ def rmsnorm_cast_before_weight_rope_bitexact(
             rows,
             x.shape[2],
             x.stride(1),
+            **extra,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -520,19 +553,39 @@ def rmsnorm_cast_before_weight_bitexact(
     """Match ``(x.float() * rsqrt(mean(x.float()**2) + eps)).bf16() * w``."""
     if not _valid_rmsnorm_cast_before_weight(x, weight) or eps not in (1e-6, 1e-5):
         raise ValueError(
-            "RMSNorm requires contiguous CUDA BF16 inputs and weight, "
+            "RMSNorm requires contiguous CUDA/ROCm BF16 inputs and weight, "
             "with eps=1e-6 or eps=1e-5."
         )
     with torch.cuda.device(x.device):
         out = torch.empty_like(x)
         dim = x.shape[-1]
         rows = x.numel() // dim
+        grid = (triton.cdiv(x.numel(), 1024),)
         # At least 16 rows keeps ATen's reduction width at 32 lanes for
         # these dimensions. Smaller row counts can select a different tree.
         # Larger FP32 workspaces can make TensorIterator split the reduction.
         ordered_dim = dim in (128, 3072, 3840) or (
             dim == 4096 and current_arch().is_sm(12, 0)
         )
+        if is_hip():
+            # Do not replicate CUDA ATen's reduction tree or rsqrtf on ROCm:
+            # its vectorized layer_norm kernel and OCML rsqrt differ by ~1 ulp.
+            # ATen computes the stats; Triton only applies the BF16 rounding
+            # boundary and gamma.
+            rstd = torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
+            _normalize_kernel[grid](
+                x,
+                rstd,
+                weight,
+                out,
+                x.numel(),
+                dim,
+                1024,
+                0.0,
+                RSTD_IS_INV=True,
+                enable_fp_fusion=False,
+            )
+            return out
         if ordered_dim and rows >= 16 and x.numel() < 2**29:
             rows_per_cta = 2 if dim == 4096 else 4
             _ordered_norm_kernel[(triton.cdiv(rows, rows_per_cta),)](
@@ -549,7 +602,6 @@ def rmsnorm_cast_before_weight_bitexact(
             )
             return out
         squared = torch.empty_like(x, dtype=torch.float32)
-        grid = (triton.cdiv(x.numel(), 1024),)
         _square_kernel[grid](x, squared, x.numel(), 1024, enable_fp_fusion=False)
         mean = squared.mean(-1, keepdim=True)
         _normalize_kernel[grid](
@@ -568,7 +620,9 @@ def rmsnorm_cast_before_weight_bitexact(
 
 def can_use_rmsnorm_cast_before_weight_scale(x, weight, scale, residual=None):
     return (
-        _valid_rmsnorm_cast_before_weight(x, weight)
+        # The ordered 3840-wide reduction below replicates CUDA ATen only.
+        is_cuda()
+        and _valid_rmsnorm_cast_before_weight(x, weight)
         and x.ndim == 3
         and x.shape[-1] == 3840
         and 16 <= x.numel() // 3840
