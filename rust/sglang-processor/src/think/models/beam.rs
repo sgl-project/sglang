@@ -1,6 +1,7 @@
 use crate::beam_format::{
-    CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, closer_prefix_at_eof,
-    find_earliest_literal, find_tool_opener, longest_literal_prefix_hold, partial_tool_opener_len,
+    CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, beam_assistant_tail,
+    closer_prefix_at_eof, find_earliest_literal, find_tool_opener, longest_literal_prefix_hold,
+    partial_tool_opener_len,
 };
 use crate::think::ReasoningOptions;
 
@@ -34,12 +35,18 @@ impl BeamThinkDetector {
             buffered_reasoning: String::new(),
             open_reasoning: String::new(),
         };
-        if let Some(prev) = options
-            .previous_content
-            .as_deref()
-            .filter(|p| !p.is_empty())
-        {
-            let primed = format!("{CONTENT_OPEN}{prev}");
+        let primed = match options.rendered_prefix.as_deref() {
+            Some(prefix) => {
+                let tail = beam_assistant_tail(prefix);
+                (!tail.is_empty()).then(|| tail.to_owned())
+            }
+            None => options
+                .previous_content
+                .as_deref()
+                .filter(|prev| !prev.is_empty())
+                .map(|prev| format!("{CONTENT_OPEN}{prev}")),
+        };
+        if let Some(primed) = primed {
             let _ = detector.push(&primed);
             detector.prefix_tail = detector.buf.len();
             detector.buffered_reasoning.clear();

@@ -219,12 +219,29 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        self.render_request_with_generation_prompt(request, default_kwargs, None)
+    }
+
+    /// [`Self::render_request`], with an optional `add_generation_prompt` override.
+    pub fn render_request_with_generation_prompt(
+        &self,
+        request: Value,
+        default_kwargs: &HashMap<String, Value>,
+        add_generation_prompt: Option<bool>,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
             ChatFormatter::Beam {
                 formatter,
                 message_context,
-            } => render_beam(formatter, message_context, request, default_kwargs).map(text),
+            } => render_beam(
+                formatter,
+                message_context,
+                request,
+                default_kwargs,
+                add_generation_prompt,
+            )
+            .map(text),
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
@@ -361,6 +378,11 @@ impl ChatFormatter {
             | ChatFormatter::Step3p5 { .. } => None,
             ChatFormatter::Legacy(formatter) => formatter.spec.stop_str.clone(),
         }
+    }
+
+    /// Whether this formatter bypasses typed `ChatRequest` parsing and renders raw JSON directly.
+    pub fn renders_raw_request(&self) -> bool {
+        matches!(self, ChatFormatter::Beam { .. })
     }
 
     /// Whether the template always reasons (Beam, GLM-5.3, and detected Jinja
