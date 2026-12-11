@@ -328,5 +328,46 @@ class TestHunyuanDetectorStreaming(CustomTestCase):
         self.assertEqual(args["city"], "San Francisco")
 
 
+class TestHy4ForcedTools(unittest.TestCase):
+    def test_forced_tool_choices(self):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from xgrammar import Grammar
+        from xgrammar.testing import _is_grammar_accept_string as accepts
+
+        from sglang.srt.entrypoints.openai.protocol import ToolChoice
+
+        tokenizer = Tokenizer(WordLevel())
+        tokenizer.add_special_tokens(
+            ["<tool_calls>", "<tool_call>", "<arg_key>", "<arg_value>", "<think>"]
+        )
+        detector = HunyuanDetector(tokenizer)
+        tools = _make_tools()
+
+        def grammar(choice, **kwargs):
+            return Grammar.from_structural_tag(
+                detector.get_structural_tag(tools, choice, **kwargs)
+            )
+
+        weather = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+        search = "<tool_call>search</tool_call>"
+        named = grammar(ToolChoice(function={"name": "get_weather"}))
+        required = grammar("required")
+        for g in (named, required):
+            self.assertTrue(accepts(g, f"<tool_calls>{weather}</tool_calls>"))
+            self.assertFalse(accepts(g, "Which city?"))
+            self.assertFalse(accepts(g, "<tool_calls></tool_calls>"))
+        self.assertFalse(accepts(named, f"<tool_calls>{search}</tool_calls>"))
+        self.assertTrue(accepts(required, f"<tool_calls>{search}</tool_calls>"))
+        both = f"<tool_calls>{weather}{search}</tool_calls>"
+        self.assertTrue(accepts(required, both))
+        self.assertFalse(accepts(grammar("required", parallel_tool_calls=False), both))
+        self.assertTrue(
+            accepts(grammar("required", thinking_mode=True), "plan</think>" + both)
+        )
+        self.assertIsNone(detector.get_structural_tag(tools, "auto"))
+        self.assertIsNone(HunyuanDetector().get_structural_tag(tools, "required"))
+
+
 if __name__ == "__main__":
     unittest.main()
