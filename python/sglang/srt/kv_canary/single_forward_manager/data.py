@@ -2,7 +2,52 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import msgspec
 import torch
+
+from sglang.kernels.ops.kv_canary.verify import VerifyPlan
+from sglang.kernels.ops.kv_canary.write import WritePlan
+from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
+from sglang.srt.kv_canary.plan_input import PlanInput
+
+
+class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
+    """The plans and inputs a forward's canary passes fill and read, one plan
+    of each kind per band. A manager's forwards run one after another on one
+    stream, eager or replayed, so they all share one workspace: allocating it
+    per forward kept a copy in the graph pool beside the eager forwards' one."""
+
+    verify_plans: tuple[VerifyPlan, ...]
+    write_plans: tuple[WritePlan, ...]
+    expected_inputs: ExpectedInputs
+    plan_input: PlanInput
+
+    @classmethod
+    def allocate(
+        cls,
+        *,
+        num_bands: int,
+        verify_capacity: int,
+        write_req_capacity: int,
+        write_entry_capacity: int,
+        device: torch.device,
+    ) -> ForwardWorkspace:
+        return cls(
+            verify_plans=tuple(
+                VerifyPlan.allocate(verify_capacity=verify_capacity, device=device)
+                for _ in range(num_bands)
+            ),
+            write_plans=tuple(
+                WritePlan.allocate(write_req_capacity=write_req_capacity, device=device)
+                for _ in range(num_bands)
+            ),
+            expected_inputs=ExpectedInputs.allocate(
+                capacity=write_entry_capacity, device=device
+            ),
+            plan_input=PlanInput.allocate(
+                bs_capacity=write_req_capacity, device=device
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

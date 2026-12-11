@@ -122,6 +122,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_mm,
     get_model,
+    get_observability,
     get_parallel,
     get_platform,
     get_schedule,
@@ -3901,7 +3902,18 @@ class KVCacheConfigurator:
         if replayed is not None:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
-        config = self.config_from_budget(available_bytes)
+        # The KV canary allocates its labels and verify plans once the pool is
+        # sized; a post-capture resize charges them from what is left then.
+        if get_observability().kv_canary != "none" and not self.post_capture_kv_active:
+            from sglang.srt.kv_canary.capacities import size_pool_beside_canary
+
+            config = size_pool_beside_canary(
+                self.config_from_budget,
+                available_bytes=available_bytes,
+                labels_draft_pool=not self.spec_algorithm.is_none(),
+            )
+        else:
+            config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)

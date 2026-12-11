@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Callable, Optional, Protocol, TypeVar
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, VerifyPlan
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
@@ -14,9 +12,57 @@ from sglang.srt.runtime_context import (
 )
 
 
+class _PoolSizes(Protocol):
+    max_total_num_tokens: int
+    swa_max_total_num_tokens: Optional[int]
+
+
+_Config = TypeVar("_Config", bound=_PoolSizes)
+
+
+def size_pool_beside_canary(
+    config_from_budget: Callable[[int], _Config],
+    *,
+    available_bytes: int,
+    labels_draft_pool: bool,
+) -> _Config:
+    """Size the KV pool so that it and what the canary allocates beside it fit
+    in ``available_bytes``."""
+    config = config_from_budget(available_bytes)
+    reserved = pool_proportional_bytes(
+        full_slots=config.max_total_num_tokens,
+        window_slots=config.swa_max_total_num_tokens or 0,
+        draft_slots=config.max_total_num_tokens if labels_draft_pool else 0,
+    )
+    # Both grow with the slot count, so the pool's share is A / (A + reserved);
+    # a fixed overhead inside config_from_budget only leaves more room.
+    return config_from_budget(
+        available_bytes * available_bytes // (available_bytes + reserved)
+    )
+
+
+def pool_proportional_bytes(
+    *, full_slots: int, window_slots: int, draft_slots: int
+) -> int:
+    """The canary's device bytes that grow with the KV pool: a label row per
+    slot of each band, and the verify plan of each band's workspace, sized from
+    the target's full slots; a draft pool brings one band of each."""
+    num_bands = 1 + (window_slots > 0) + (draft_slots > 0)
+    labels = CANARY_SLOT_BYTES * (full_slots + window_slots + draft_slots)
+    verify_plans = num_bands * VerifyPlan.allocation_bytes(_verify_capacity(full_slots))
+    return labels + verify_plans
+
+
+def _verify_capacity(pool_slot_count: int) -> int:
+    # Radix prefix sharing lets sum_r prefix_lens[r] exceed pool_slot_count; observed up to ~2x
+    # on 20 parallel token-oracle prompts. 3x headroom keeps the partial-fallback path
+    # (plan kernel enable=0 + host warn) exceptional. Overflow does not raise at install time.
+    return int(pool_slot_count * 3)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CanaryLaunchCapacities:
-    """Pre-allocation sizes for the per-forward tensors a SingleForwardManager owns. Computed
+    """Sizes of the forward workspace a canary manager allocates at install. Computed
     once at install_canary from ServerArgs + ModelRunner metadata; all fields are upper
     bounds - actual per-step usage may be smaller but never larger.
 
@@ -110,24 +156,8 @@ class CanaryLaunchCapacities:
             max_bs * num_tokens_per_req, max_extend_tokens_per_forward
         )
 
-        # Radix prefix sharing lets sum_r prefix_lens[r] exceed pool_slot_count; observed up to ~2x
-        # on 20 parallel token-oracle prompts. 3x headroom keeps the partial-fallback path
-        # (plan kernel enable=0 + host warn) exceptional. Overflow does not raise at install time.
-        per_forward_verify_capacity = int(pool_slot_count * 3)
-
         return cls(
-            per_forward_verify_capacity=per_forward_verify_capacity,
+            per_forward_verify_capacity=_verify_capacity(pool_slot_count),
             per_forward_write_req_capacity=max_bs,
             per_forward_write_entry_capacity=write_entry_capacity,
-        )
-
-    def per_forward_workspace_bytes(self, *, num_bands: int) -> int:
-        return (
-            num_bands
-            * (
-                VerifyPlan.allocation_bytes(self.per_forward_verify_capacity)
-                + WritePlan.allocation_bytes(self.per_forward_write_req_capacity)
-            )
-            + ExpectedInputs.allocation_bytes(self.per_forward_write_entry_capacity)
-            + PlanInput.allocation_bytes(self.per_forward_write_req_capacity)
         )

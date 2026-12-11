@@ -22,10 +22,6 @@ MOCK_MLA_MODEL_ARGS: tuple[str, ...] = (
     "--trust-remote-code",
     "--json-model-override-args",
     json.dumps({"num_hidden_layers": 2}),
-    # Two latent layers make a slot so small that the pool fills the GPU, and the
-    # canary's per-slot workspaces, sized after it, would not fit.
-    "--mem-fraction-static",
-    "0.6",
 )
 
 MOCK_MODEL_PATH = "Qwen/Qwen3-0.6B"

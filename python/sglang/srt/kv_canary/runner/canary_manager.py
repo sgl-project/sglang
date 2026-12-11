@@ -27,6 +27,7 @@ from sglang.srt.kv_canary.runner.stats_logger import PeriodicCanaryStatsLogger
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.runner.sweep import SweepOrchestrator
 from sglang.srt.kv_canary.runner.violation_manager import ViolationManager
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.kv_canary.single_forward_manager.manager import (
     SingleForwardManager,
     _PreOpsMaybeInsideGraphOutput,
@@ -72,7 +73,6 @@ class CanaryManager:
         self._model_forward_bracket_depth: int = 0
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
-        self._launch_capacities = launch_capacities
         self._is_eagle_draft_decode = is_eagle_draft_decode
         self._canary_info_buf: Optional[torch.Tensor] = (
             next((g.labels for g in self._bands if g.kind is PoolKind.FULL), None)
@@ -167,6 +167,13 @@ class CanaryManager:
             d2h_stream=self._d2h_stream,
         )
 
+        workspace = ForwardWorkspace.allocate(
+            num_bands=len(self._bands),
+            verify_capacity=launch_capacities.per_forward_verify_capacity,
+            write_req_capacity=launch_capacities.per_forward_write_req_capacity,
+            write_entry_capacity=launch_capacities.per_forward_write_entry_capacity,
+            device=device,
+        )
         num_sfms = max(1, speculative_num_steps - 1)
         self._single_forward_managers: tuple[SingleForwardManager, ...] = tuple(
             SingleForwardManager(
@@ -177,20 +184,13 @@ class CanaryManager:
                 endpoints=self._endpoints,
                 req_to_token_pool=req_to_token_pool,
                 swa_window_size=self._swa_window_size,
-                per_forward_verify_capacity=launch_capacities.per_forward_verify_capacity,
-                per_forward_write_req_capacity=launch_capacities.per_forward_write_req_capacity,
-                per_forward_write_entry_capacity=launch_capacities.per_forward_write_entry_capacity,
+                workspace=workspace,
                 d2h_stream=self._d2h_stream,
                 token_oracle_manager=token_oracle_manager,
                 swa_divergence_report=self._swa_divergence_report,
                 is_eagle_draft_decode=is_eagle_draft_decode,
             )
             for _ in range(num_sfms)
-        )
-
-    def per_forward_workspace_bytes(self) -> int:
-        return self._launch_capacities.per_forward_workspace_bytes(
-            num_bands=len(self._bands)
         )
 
     @contextlib.contextmanager

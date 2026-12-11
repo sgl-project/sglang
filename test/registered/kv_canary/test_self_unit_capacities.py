@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import dataclasses
 import unittest
 
 import torch
 
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
-from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.capacities import (
+    CanaryLaunchCapacities,
+    pool_proportional_bytes,
+)
+from sglang.srt.kv_canary.pool_patcher.buffer_alloc import alloc_canary_buf
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -54,45 +57,45 @@ class TestComputeLaunchCapacities(CustomTestCase):
             pool_slot_count=max_total_num_tokens,
         )
 
-    def test_workspace_matches_allocated_tensors(self) -> None:
+    def test_pool_proportional_bytes_match_what_install_allocates(self) -> None:
+        """The pool is sized with room for what the canary allocates beside it
+        per slot; a field added to the label rows or the verify plan without
+        updating the count would leave the canary to run out of memory."""
         device = torch.device("cpu")
-        for slots, requests, entries, groups in ((1, 1, 1, 1), (1024, 8, 128, 3)):
-            with self.subTest(slots=slots, groups=groups):
-                capacities = CanaryLaunchCapacities(
-                    per_forward_verify_capacity=3 * slots,
-                    per_forward_write_req_capacity=requests,
-                    per_forward_write_entry_capacity=entries,
+        for slots, window_slots, draft_slots in ((64, 0, 0), (64, 32, 64)):
+            with self.subTest(window_slots=window_slots, draft_slots=draft_slots):
+                capacities = self._from_args(
+                    max_bs=4, max_seq_len=16, max_total_num_tokens=slots
                 )
-                verify = VerifyPlan.allocate(verify_capacity=3 * slots, device=device)
-                write = WritePlan.allocate(write_req_capacity=requests, device=device)
-                expected = ExpectedInputs.allocate(capacity=entries, device=device)
-                plan = PlanInput.allocate(bs_capacity=requests, device=device)
-                group_tensors = (
-                    verify.verify_slot_indices,
-                    verify.verify_expected_tokens,
-                    verify.verify_expected_positions,
-                    verify.verify_prev_slot_indices,
-                    verify.verify_num_valid,
-                    verify.enable,
-                    write.write_offsets,
-                    write.write_seed_slot_indices,
-                    write.write_num_valid_reqs,
+                num_bands = 1 + (window_slots > 0) + (draft_slots > 0)
+                workspace = ForwardWorkspace.allocate(
+                    num_bands=num_bands,
+                    verify_capacity=capacities.per_forward_verify_capacity,
+                    write_req_capacity=capacities.per_forward_write_req_capacity,
+                    write_entry_capacity=capacities.per_forward_write_entry_capacity,
+                    device=device,
                 )
-                shared_tensors = (
-                    expected.tokens,
-                    expected.positions,
-                    plan.req_pool_indices,
-                    plan.prefix_lens,
-                    plan.extend_seq_lens,
-                    plan.req_to_verify_expected_tokens_valid_lens,
+                labels = sum(
+                    alloc_canary_buf(num_slots=n, device=device).nbytes
+                    for n in (slots, window_slots, draft_slots)
+                    if n
                 )
-                actual_bytes = groups * sum(t.nbytes for t in group_tensors) + sum(
-                    t.nbytes for t in shared_tensors
+                verify_plans = sum(
+                    sum(t.nbytes for t in _tensors_of(plan))
+                    for plan in workspace.verify_plans
                 )
                 self.assertEqual(
-                    capacities.per_forward_workspace_bytes(num_bands=groups),
-                    actual_bytes,
+                    pool_proportional_bytes(
+                        full_slots=slots,
+                        window_slots=window_slots,
+                        draft_slots=draft_slots,
+                    ),
+                    labels + verify_plans,
                 )
+
+
+def _tensors_of(plan: VerifyPlan) -> tuple[torch.Tensor, ...]:
+    return tuple(getattr(plan, field.name) for field in dataclasses.fields(plan))
 
 
 if __name__ == "__main__":
