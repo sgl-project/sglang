@@ -42,6 +42,8 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
+    note_prefill_attention_break,
+    restore_prefill_attention_state,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +57,10 @@ class AttentionType(Enum):
     DECODER = "decoder"
     DECODER_BIDIRECTIONAL = "decoder_bidirectional"
     ENCODER_ONLY = "encoder_only"
+
+
+def _note_attention_break(layer: RadixAttention, *_args, **_kwargs) -> None:
+    note_prefill_attention_break(layer, get_forward_batch())
 
 
 class RadixAttention(nn.Module):
@@ -257,7 +263,7 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
-    @eager_on_graph
+    @eager_on_graph(on_capture=_note_attention_break)
     def _eager_attention(
         self,
         q,
@@ -272,6 +278,7 @@ class RadixAttention(nn.Module):
     ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
         forward_batch = get_forward_batch()
+        restore_prefill_attention_state(self, forward_batch)
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
         cache_n = n
