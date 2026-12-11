@@ -3,12 +3,10 @@
  */
 
 #pragma once
-#include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/extra/c_env_api.h>
 
 #include "kernel.cuh"
+#include "scratch.h"
 #include <algorithm>
-#include <optional>
 
 namespace sglang {
 
@@ -287,19 +285,15 @@ struct SparseMlaQ8Kv8KVSplitKernel {
 #endif
   }
 
-  static void run(const SparseMlaQ8Kv8PrefillParams& params) {
-    KU_ASSERT(params.h_kv == 1 && params.h_q == H);
-    KU_ASSERT(params.topk > 0 && params.topk % 128 == 0);
+  static void run(const SparseMlaQ8Kv8PrefillParams& params, cudaStream_t stream) {
     auto kernel = sparse_mla_q8kv8_kvsplit_kernel<SparseMlaQ8Kv8KVSplitKernel>;
     cudaFuncAttributes attributes;
-    KU_CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
-    KU_ASSERT(216 + 56 <= 2 * attributes.numRegs);
+    CHECK_CUDA(::cudaFuncGetAttributes(&attributes, kernel));
+    CHECK_HOST(216 + 56 <= 2 * attributes.numRegs);
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
-    KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    if constexpr (MIN_CTAS == 2)
-      KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    kernel<<<params.s_q * params.kvsplit_count, NUM_THREADS, smem_size, params.stream>>>(params, attributes.numRegs);
-    KU_CHECK_KERNEL_LAUNCH();
+    sglang::host::runtime::set_max_dynamic_smem(kernel, smem_size);
+    sglang::host::LaunchKernel(params.s_q * params.kvsplit_count, NUM_THREADS, stream, smem_size)(
+        kernel, params, attributes.numRegs);
   }
 };
 
@@ -348,50 +342,25 @@ __global__ void sparse_mla_q8kv8_kvsplit_merge(__grid_constant__ const SparseMla
 }
 
 template <int D_QK, int H, bool HAVE_TOPK_LENGTH, bool HAVE_ATTN_SINK, int MAX_SPLITS>
-static bool try_sparse_mla_q8kv8_kvsplit(const SparseMlaQ8Kv8PrefillParams& params) {
-  static thread_local int cached_device = -1, cached_sms = 0;
-  int device;
-  KU_CUDA_CHECK(cudaGetDevice(&device));
-  if (cached_device != device) {
-    KU_CUDA_CHECK(cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, device));
-    cached_device = device;
-  }
-  if (cached_sms < 128 || params.s_q <= 0 || params.s_q > (H == 32 ? cached_sms / 2 : 64) || params.s_kv < 256 ||
-      params.topk < 0)
+static bool try_sparse_mla_q8kv8_kvsplit(
+    const SparseMlaQ8Kv8PrefillParams& params, int sm_count, DLDevice device, cudaStream_t stream) {
+  if (sm_count < 128 || params.s_q <= 0 || params.s_q > (H == 32 ? sm_count / 2 : 64) || params.s_kv < 256)
     return false;
-  int budget = std::min(MAX_SPLITS, std::min(cached_sms / params.s_q, std::max(1, ku::ceil_div(params.topk, 64) / 2)));
+  int budget = std::min(MAX_SPLITS, std::min(sm_count / params.s_q, std::max(1, ku::ceil_div(params.topk, 64) / 2)));
   int parts = 1;
   while (parts * 2 <= budget)
     parts *= 2;
   if (parts == 1) return false;
   const size_t stats = (size_t)params.s_q * parts * H;
-  float* workspace = nullptr;
-  std::optional<tvm::ffi::Tensor> owner;
-  if (TVMFFIEnvGetDLPackManagedTensorAllocator() != nullptr &&
-      static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, device)) == params.stream) {
-    const int64_t elements = (int64_t)stats * (512 + 2);
-    owner.emplace(
-        tvm::ffi::Tensor::FromEnvAlloc(
-            TVMFFIEnvTensorAlloc, tvm::ffi::Shape{elements}, DLDataType{kDLFloat, 32, 1}, DLDevice{kDLCUDA, device}));
-    workspace = static_cast<float*>(owner->data_ptr());
-  } else {
-    KU_CUDA_CHECK(
-        cudaMallocAsync(reinterpret_cast<void**>(&workspace), stats * (512 + 2) * sizeof(float), params.stream));
-  }
+  DeviceScratch scratch(stats * (512 + 2) * sizeof(float), device, stream);
   auto partial = params;
   partial.kvsplit_count = parts;
-  partial.kvsplit_out = workspace;
-  partial.kvsplit_m = workspace + stats * 512;
+  partial.kvsplit_out = static_cast<float*>(scratch.ptr());
+  partial.kvsplit_m = partial.kvsplit_out + stats * 512;
   partial.kvsplit_l = partial.kvsplit_m + stats;
-  try {
-    SparseMlaQ8Kv8KVSplitKernel<D_QK, H, HAVE_TOPK_LENGTH, HAVE_ATTN_SINK>::run(partial);
-    sparse_mla_q8kv8_kvsplit_merge<H, HAVE_ATTN_SINK><<<params.s_q * H, 128, 0, params.stream>>>(partial);
-    KU_CHECK_KERNEL_LAUNCH();
-  } catch (...) {
-    if (!owner) cudaFreeAsync(workspace, params.stream);
-    throw;
-  }
-  if (!owner) KU_CUDA_CHECK(cudaFreeAsync(workspace, params.stream));
+  SparseMlaQ8Kv8KVSplitKernel<D_QK, H, HAVE_TOPK_LENGTH, HAVE_ATTN_SINK>::run(partial, stream);
+  auto merge = sparse_mla_q8kv8_kvsplit_merge<H, HAVE_ATTN_SINK>;
+  sglang::host::LaunchKernel(params.s_q * H, 128, stream)(merge, partial);
   return true;
 }
 

@@ -120,6 +120,12 @@ def bench_sparse_mla_q8kv8_prefill_sm90(
 ):
     if provider == "q16_bf16_flashmla":
         q, kv, indices, sm_scale = _make_q16_inputs(s_q, s_kv, h_q, d_qk, topk)
+        if h_q < 64:
+            # The BF16 provider has no small-head kernel; compare against the
+            # padded layout, as the correctness test does.
+            padded_q = torch.zeros(s_q, 64, d_qk, dtype=q.dtype, device=q.device)
+            padded_q[:, :h_q].copy_(q)
+            q = padded_q
 
         def fn():
             return flash_mla_sparse_fwd(q, kv, indices, sm_scale, D_V)

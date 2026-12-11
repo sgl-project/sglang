@@ -313,57 +313,54 @@ def test_sparse_mla_q8kv8_prefill_small_heads_preserves_value_key_order(
     dispatch = _get_entries()[2]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        dispatch(
-            q,
-            kv,
-            indices,
-            scale,
-            scale,
-            lengths,
-            out,
-            max_logits,
-            lse,
-            s_q,
-            kv.shape[0],
-            h_q,
-            1,
-            512,
-            512,
-            topk,
-            1.0,
-            torch._C._cuda_getCurrentRawStream(0),
-        )
+        dispatch(q, kv, indices, scale, scale, lengths, out, max_logits, lse, 1.0)
     for _ in range(3):
         out.fill_(float("nan"))
         graph.replay()
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
-    # A raw FFI caller can supply a stream other than the current torch stream.
-    out.fill_(float("nan"))
-    alternate = torch.cuda.Stream()
-    alternate.wait_stream(torch.cuda.current_stream())
-    dispatch(
-        q,
-        kv,
-        indices,
-        scale,
-        scale,
-        lengths,
-        out,
-        max_logits,
-        lse,
-        s_q,
-        kv.shape[0],
-        h_q,
-        1,
-        512,
-        512,
-        topk,
-        1.0,
-        alternate.cuda_stream,
+
+@pytest.mark.skipif(not _sm90_available(), reason="Q8KV8 ETAP requires SM90 CUDA")
+@pytest.mark.parametrize("h_q", [8, 16, 32, 64])
+@pytest.mark.parametrize("s_q,topk", [(1, 128), (65, 128), (67, 640)])
+@pytest.mark.parametrize("misaligned", ["out", "max_logits", "lse"])
+def test_sparse_mla_q8kv8_prefill_accepts_misaligned_outputs(
+    h_q: int, s_q: int, topk: int, misaligned: str
+):
+    """A contiguous output view at an odd storage offset must match an aligned call."""
+    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+        sparse_mla_q8kv8_prefill_fwd,
     )
-    alternate.synchronize()
-    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+    q, kv, indices, sm_scale, q_scale, kv_scale, sink, lengths = _make_case(
+        576, True, s_q=s_q, topk=topk, s_kv=1024, h_q=h_q
+    )
+    kwargs = dict(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=sm_scale,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        attn_sink=sink,
+        topk_length=lengths,
+    )
+    expected = sparse_mla_q8kv8_prefill_fwd(**kwargs)
+    shapes = {"out": (s_q, h_q, D_V), "max_logits": (s_q, h_q), "lse": (s_q, h_q)}
+    dtypes = {"out": torch.bfloat16, "max_logits": torch.float32, "lse": torch.float32}
+    buffers = {
+        name: torch.empty(shape, dtype=dtypes[name], device="cuda")
+        for name, shape in shapes.items()
+    }
+    shape = shapes[misaligned]
+    buffers[misaligned] = (
+        torch.empty(math.prod(shape) + 1, dtype=dtypes[misaligned], device="cuda")[1:]
+        .view(shape)
+    )
+    assert buffers[misaligned].data_ptr() % 16 != 0
+    actual = sparse_mla_q8kv8_prefill_fwd(**kwargs, **buffers)
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not _sm90_available(), reason="Q8KV8 ETAP requires SM90 CUDA")
@@ -718,9 +715,12 @@ def test_sparse_mla_q8kv8_prefill_rejects_bad_buffers():
     with pytest.raises(ValueError):
         _call(max_logits=shared, lse=shared)
 
-    # d_v != 512.
+    # d_v != 512, with and without a caller-owned out.
     with pytest.raises(ValueError):
         _call(d_v=256)
+    good_out = torch.empty((s_q, H_Q, D_V), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError):
+        _call(d_v=256, out=good_out)
 
 
 # ---------------------------------------------------------------------------

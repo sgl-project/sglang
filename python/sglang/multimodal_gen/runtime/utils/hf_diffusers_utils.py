@@ -65,6 +65,7 @@ _NON_WEIGHT_DIFFUSERS_COMPONENT_HINTS = (
     "scheduler",
     "processor",
     "feature_extractor",
+    "guider",
 )
 _WEIGHT_FILE_PATTERNS = (
     "*.safetensors",
@@ -815,13 +816,17 @@ def verify_model_config_and_directory(model_path: str) -> dict[str, Any]:
 
 
 def _resolve_remote_repo_model_index_path(
-    model_name_or_path: str, filename: str = "model_index.json"
+    model_name_or_path: str,
+    filename: str = "model_index.json",
+    revision: str | None = None,
 ) -> str:
     """Return a local path to a remote repo's ``model_index.json``"""
     try:
         # Cache-aware: no local_dir, so the selected Hub reuses its cache and
         # revalidates the remote file when online.
-        return hf_hub_download(repo_id=model_name_or_path, filename=filename)
+        return hf_hub_download(
+            repo_id=model_name_or_path, filename=filename, revision=revision
+        )
     except Exception as online_err:
         # LocalEntryNotFoundError (Hub unreachable) subclasses EntryNotFoundError.
         if isinstance(online_err, EntryNotFoundError) and not isinstance(
@@ -829,7 +834,7 @@ def _resolve_remote_repo_model_index_path(
         ):
             if filename == "model_index.json":
                 return _resolve_remote_repo_model_index_path(
-                    model_name_or_path, "modular_model_index.json"
+                    model_name_or_path, "modular_model_index.json", revision
                 )
             raise
         cached_path = None
@@ -843,7 +848,7 @@ def _resolve_remote_repo_model_index_path(
             )
             for candidate in filenames:
                 cached = try_to_load_from_cache(
-                    repo_id=model_name_or_path, filename=candidate
+                    repo_id=model_name_or_path, filename=candidate, revision=revision
                 )
                 if isinstance(cached, str) and os.path.exists(cached):
                     cached_path = cached
@@ -862,7 +867,9 @@ def _resolve_remote_repo_model_index_path(
         raise
 
 
-def _download_overlay_manifest(repo_id: str, filename: str) -> str:
+def _download_overlay_manifest(
+    repo_id: str, filename: str, revision: str | None = None
+) -> str:
     """``hf_hub_download`` for the overlay manifest that most repos lack.
 
     For a file the repo never had, ``hf_hub_download`` waits out each Hub rate
@@ -875,17 +882,21 @@ def _download_overlay_manifest(repo_id: str, filename: str) -> str:
     from huggingface_hub import is_offline_mode, try_to_load_from_cache
 
     if not envs.SGLANG_USE_MODELSCOPE.get() and not is_offline_mode():
-        cached_index = try_to_load_from_cache(repo_id, "model_index.json")
+        cached_index = try_to_load_from_cache(
+            repo_id, "model_index.json", revision=revision
+        )
         if isinstance(cached_index, str):
             snapshot = os.path.dirname(cached_index)
             if not os.path.exists(
                 os.path.join(snapshot, filename)
             ) and _verify_diffusers_model_complete(snapshot):
                 raise EntryNotFoundError(f"{filename} not found in {repo_id}")
-    return hf_hub_download(repo_id=repo_id, filename=filename)
+    return hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
 
 
-def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
+def maybe_download_model_index(
+    model_name_or_path: str, revision: str | None = None
+) -> dict[str, Any]:
     """
     Download and extract just the model_index.json for a Hugging Face model.
 
@@ -899,6 +910,7 @@ def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
         model_name_or_path,
         snapshot_download_fn=snapshot_download,
         hf_hub_download_fn=_download_overlay_manifest,
+        revision=revision,
     )
     if overlay_config is not None:
         return overlay_config
@@ -918,7 +930,9 @@ def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
 
     # For remote models, resolve model_index.json (Hub-first, cache fallback).
     try:
-        model_index_path = _resolve_remote_repo_model_index_path(model_name_or_path)
+        model_index_path = _resolve_remote_repo_model_index_path(
+            model_name_or_path, revision=revision
+        )
 
         # Load the model_index.json
         config = _read_model_index(model_index_path)
@@ -951,7 +965,10 @@ def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
         # Hub unreachable: use only the cache.
         offline = isinstance(e, LocalEntryNotFoundError)
         local_path = maybe_download_model(
-            model_name_or_path, download=not offline, skip_overlay_resolution=offline
+            model_name_or_path,
+            download=not offline,
+            skip_overlay_resolution=offline,
+            revision=revision,
         )
         config_path = os.path.join(local_path, "config.json")
         if not os.path.exists(config_path):
@@ -977,6 +994,7 @@ def maybe_download_model(
     force_diffusers_model: bool = False,
     revision: str | None = None,
     skip_overlay_resolution: bool = False,
+    model_subfolder: str | None = None,
 ) -> str:
     """
     Check if the model path is a Hugging Face Hub model ID and download it if needed.
@@ -988,6 +1006,8 @@ def maybe_download_model(
         is_lora: If True, skip model completeness verification (LoRA models don't have transformer/vae directories)
         force_diffusers_model: If True, apply diffusers model check. Otherwise it should be a component model
         revision: Specific Hugging Face Hub revision to resolve
+        model_subfolder: Pipeline subfolder whose metadata and local component weights
+            must be cached. The returned path remains the repository snapshot root.
     Returns:
         Local path to the model
     """
@@ -995,6 +1015,7 @@ def maybe_download_model(
         # return overlay model path if applicable
         overlay_model_path = maybe_resolve_overlay_model_path(
             model_name_or_path,
+            revision=revision,
             local_dir=local_dir,
             download=download,
             allow_patterns=allow_patterns,
@@ -1073,6 +1094,19 @@ def maybe_download_model(
             for path in required_files
             if not os.path.isfile(os.path.join(local_path, path))
         ]
+        pipeline_path = (
+            os.path.join(local_path, model_subfolder)
+            if model_subfolder is not None
+            else local_path
+        )
+        if model_subfolder is not None:
+            if not os.path.isfile(_local_model_index_path(pipeline_path)):
+                missing_required_files.append(f"{model_subfolder}/model_index.json")
+            else:
+                missing_required_files.extend(
+                    f"{model_subfolder}/{path}"
+                    for path in _get_missing_declared_weight_components(pipeline_path)
+                )
         if missing_required_files:
             if not download:
                 raise ValueError(
@@ -1090,7 +1124,7 @@ def maybe_download_model(
             # maybe_download_model_index's model_index.json fetch materializes a full
             # cache entry, so this resolve reports that stub as a hit; returning it
             # would skip the download. LoRA repos declare no components.
-            if not is_lora and _is_metadata_only_pipeline_snapshot(local_path):
+            if not is_lora and _is_metadata_only_pipeline_snapshot(pipeline_path):
                 if not download:
                     raise ValueError(
                         f"Model {model_name_or_path} found in cache but only contains "

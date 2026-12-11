@@ -296,16 +296,11 @@ struct SparseMlaQ8Kv8EtapKernel {
 #endif
   }
 
-  static void run(const SparseMlaQ8Kv8PrefillParams& params) {
-    KU_ASSERT(params.h_kv == 1 && params.h_q == LOGICAL_H);
-    KU_ASSERT(params.topk > 0 && params.topk % 128 == 0);
+  static void run(const SparseMlaQ8Kv8PrefillParams& params, cudaStream_t stream) {
     auto kernel = sparse_mla_q8kv8_etap_kernel<SparseMlaQ8Kv8EtapKernel>;
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
-    KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    if constexpr (MIN_CTAS == 2)
-      KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    kernel<<<params.s_q * HEAD_SPLITS, NUM_THREADS, smem_size, params.stream>>>(params);
-    KU_CHECK_KERNEL_LAUNCH();
+    sglang::host::runtime::set_max_dynamic_smem(kernel, smem_size);
+    sglang::host::LaunchKernel(params.s_q * HEAD_SPLITS, NUM_THREADS, stream, smem_size)(kernel, params);
   }
 };
 
