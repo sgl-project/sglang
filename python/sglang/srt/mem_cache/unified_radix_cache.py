@@ -4522,34 +4522,36 @@ class UnifiedRadixCache(BasePrefixCache):
                 votes = torch.tensor(written, dtype=torch.int64)
                 self._all_reduce_storage_drain(votes)
                 written = votes.tolist()
+            pending_commits = []
             for operation, req, done in zip(acked, requested, written):
                 if req is not None and not (0 <= done <= req and done % page_size == 0):
                     raise RuntimeError(
                         f"HiCache storage backup operation {operation.id} reported "
                         f"{done} written tokens of {req} (page size {page_size})"
                     )
-            if self.buffer_pipeline is None:
-                for operation, req, done in zip(acked, requested, written):
+                if self.buffer_pipeline is None:
                     self._finish_backup_ack(
                         operation,
                         requested_tokens=req,
                         agreed_tokens=done,
                         log_metrics=log_metrics,
                     )
-                return []
-            # Free host staging before hit allocation so parked hits can reuse
-            # the capacity in the same tick, but defer belief confirmation until
-            # after hit/prefetch drains so an older miss query cannot erase a
-            # newly completed write.
-            return [
-                (
-                    operation,
-                    req,
-                    done,
-                    self.buffer_pipeline.release_storage_write_staging(operation.id),
-                )
-                for operation, req, done in zip(acked, requested, written)
-            ]
+                else:
+                    # Free host staging before hit allocation so parked hits can
+                    # reuse the capacity in the same tick, but defer belief
+                    # confirmation until after hit/prefetch drains so an older
+                    # miss query cannot erase a newly completed write.
+                    pending_commits.append(
+                        (
+                            operation,
+                            req,
+                            done,
+                            self.buffer_pipeline.release_storage_write_staging(
+                                operation.id
+                            ),
+                        )
+                    )
+            return pending_commits
 
         def _drain_release():
             host_indices_list = []

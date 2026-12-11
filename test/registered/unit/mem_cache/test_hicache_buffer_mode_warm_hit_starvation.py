@@ -466,10 +466,14 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
             for intent in pipeline.pending_write_queue
         }
         pipeline._backup_parent_covered = lambda state, nid: True
+        launch_calls = []
         pipeline._launch_transfers = lambda intent: (
-            torch.arange(len(intent.keys) * 100, dtype=torch.int64),
-            {PoolName.KV: list(intent.keys)},
-            [],
+            launch_calls.append(intent.snapshot.node_id)
+            or (
+                torch.arange(len(intent.keys) * 100, dtype=torch.int64),
+                {PoolName.KV: list(intent.keys)},
+                [],
+            )
         )
         pipeline._backup_oversize = lambda kv_tokens, sizing_xfers: False
         staged = []
@@ -477,9 +481,11 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
             staged.append(len(intent.keys)) or True
         )
 
-        # 200 staged + 500 incoming = 700 > live_cap (300): blocked.
+        # 200 staged + 500 incoming = 700 > live_cap (300): blocked before
+        # _launch_transfers() so retries do not rebuild transfers.
         pipeline.flush_pending_writes()
         self.assertEqual(staged, [])
+        self.assertEqual(launch_calls, [])
         self.assertEqual(len(pipeline.pending_write_queue), 1)
 
         # Replace head with a 1-page write: 200 + 100 <= 300: admitted.
@@ -487,6 +493,18 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         pipeline.pending_write_queue.append(_make_intent(2, 1))
         pipeline.flush_pending_writes()
         self.assertEqual(staged, [1])
+        self.assertEqual(launch_calls, [2])
+
+        # With no parked hit and write_staged_tokens_ < live_cap, the ordinary
+        # private-pool gate stays lazy and does not call _host_request_units.
+        pipeline.pending_hit_allocs.clear()
+        pipeline.write_staged_tokens_ = 200
+        pipeline.pending_write_queue.append(_make_intent(3, 1))
+        host_units_spy = Mock(side_effect=pipeline._host_request_units)
+        pipeline._host_request_units = host_units_spy
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [1, 1])
+        host_units_spy.assert_not_called()
 
     def test_shared_arena_parked_hit_reserves_full_and_swa_footprint(self):
         """On a shared Full/SWA arena, parked-hit reservation must include both
@@ -496,10 +514,10 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
             def __init__(self, cap_bytes: int):
                 self.cap_bytes = cap_bytes
                 self.used_bytes = 0
-                self.last_reserve = None
+                self.reserves_checked = []
 
             def can_fit_many_then(self, requests, reserve, *, empty=False):
-                self.last_reserve = dict(reserve)
+                self.reserves_checked.append(dict(reserve))
                 req_bytes = sum(tokens for _, tokens in requests)
                 res_bytes = sum(tokens for _, tokens in reserve)
                 used = 0 if empty else self.used_bytes
@@ -568,10 +586,10 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         pipeline.pending_hit_allocs.append(parked_op)
 
         self.assertEqual(pipeline._parked_hit_units(parked_op), 8000)
-        # Live reserve includes both full=6000 and swa=2000.
+        # Live reserves check the minimum reserve and the parked hit separately.
         self.assertEqual(
-            dict(pipeline._shared_live_load_reserve_requests()),
-            {"full": 6000, "swa": 2000},
+            [dict(r) for r in pipeline._shared_live_load_reserves()],
+            [{"full": 100, "swa": 2000}, {"full": 6000, "swa": 2000}],
         )
 
         # With 1500 already staged, a 1000-token write would leave only 7500 < 8000:
@@ -593,13 +611,14 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
             )
         )
         pipeline._refresh_pending_backup_intents = lambda: {
-            1: BufferBackupState(
+            intent.snapshot.node_id: BufferBackupState(
                 parent_node_id=0, parent_is_root=True, parent_last_hash=None
             )
+            for intent in pipeline.pending_write_queue
         }
         pipeline._backup_parent_covered = lambda state, nid: True
         pipeline._launch_transfers = lambda intent: (
-            torch.arange(1000, dtype=torch.int64),
+            torch.arange(len(intent.keys) * 100, dtype=torch.int64),
             {PoolName.KV: list(intent.keys)},
             [],
         )
@@ -610,8 +629,84 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
 
         pipeline.flush_pending_writes()
         self.assertEqual(staged, [])
+        domain.reserves_checked.clear()
         self.assertFalse(pipeline._shared_backup_fits([("full", 1000)], empty=False))
-        self.assertEqual(domain.last_reserve, {"full": 6000, "swa": 2000})
+        self.assertEqual(
+            domain.reserves_checked,
+            [{"full": 100, "swa": 2000}, {"full": 6000, "swa": 2000}],
+        )
+
+        # Separate-read check: 10-page arena (1000), min reserve = 1 Full + 8 SWA
+        # (900), parked hit = 4 Full + 4 SWA (800). A 1-page write leaves 9 pages
+        # free, which fits either read (would have failed under 4+8=12 per-pool max).
+        # Also verify parked-hit transfer sizing runs once per flush across 2 writes.
+        small_domain = _FakeSharedDomain(cap_bytes=1100)
+        small_full = _FakeSharedHostPool(small_domain, "full", size=1100, page_size=100)
+        small_swa = _FakeSharedHostPool(small_domain, "swa", size=1100, page_size=100)
+        cc.mem_pool_host = SimpleNamespace(
+            size=1100,
+            logical_size=1100,
+            anchor_entry=SimpleNamespace(name=PoolName.KV, host_pool=small_full),
+            entry_map={
+                PoolName.KV: SimpleNamespace(name=PoolName.KV, host_pool=small_full),
+                PoolName.SWA: SimpleNamespace(name=PoolName.SWA, host_pool=small_swa),
+            },
+        )
+        cache.prefetch_threshold = 100
+        pipeline._swa_component = SimpleNamespace(
+            pool_name=PoolName.SWA, full_window_pages=8
+        )
+        short_parked = PrefetchOperation(
+            CacheRequestHandle("parked_short", 0), [1] * 400
+        )
+        short_parked.storage_hit_count = 400
+        short_parked.pool_transfers = [
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=[f"swa_{k}" for k in range(4)],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        ]
+        pipeline.pending_hit_allocs.clear()
+        pipeline.pending_hit_allocs.append(short_parked)
+        pipeline.write_staged_tokens_ = 0
+        small_domain.used_bytes = 0
+        pipeline.pending_write_queue.clear()
+        for nid in (2, 3):
+            s = BufferBackupSnapshot(
+                node_id=nid,
+                parent_node_id=0,
+                parent_is_root=True,
+                parent_last_hash=None,
+                hash_values=[f"w_{nid}"],
+                key=RadixKey(array("q", [nid] * 100)),
+                prefix_keys=None,
+            )
+            pipeline.pending_write_queue.append(
+                _UnifiedBackupIntent(snapshot=s, pool=PoolName.KV, keys=[f"w_{nid}"])
+            )
+
+        orig_parked_reqs = pipeline._parked_hit_shared_requests
+        parked_req_calls = []
+
+        def spy_parked_reqs(op):
+            parked_req_calls.append(op)
+            return orig_parked_reqs(op)
+
+        pipeline._parked_hit_shared_requests = spy_parked_reqs
+
+        def stage_and_charge(intent, dv, xfers, kbp):
+            staged.append(intent.keys)
+            pipeline.write_staged_tokens_ += len(dv)
+            small_domain.used_bytes += len(dv)
+            return True
+
+        pipeline._stage_backup_intent = stage_and_charge
+        pipeline.flush_pending_writes()
+        # Both 1-page writes fit (leaving 900 >= max(900 min reserve, 800 parked)).
+        self.assertEqual(staged, [["w_2"], ["w_3"]])
+        # Parked hit transfers were walked only once for the whole flush.
+        self.assertEqual(len(parked_req_calls), 1)
 
 
 if __name__ == "__main__":
