@@ -140,6 +140,7 @@ class _Arm:
             self.pool = SimpleNamespace(
                 replayssm_is_kda=False,
                 replayssm_is_mamba2=False,
+                verify_scratch_by_request_unit=False,
                 replayssm_spec_fold=False,
                 replayssm_spec_write_pos=cursor(torch.int32),
                 replayssm_cache_base=cursor(torch.int32),
@@ -157,6 +158,7 @@ class _Arm:
             self.pool = SimpleNamespace(
                 replayssm_is_kda=False,
                 replayssm_is_mamba2=False,
+                verify_scratch_by_request_unit=False,
                 replayssm_spec_fold=False,
             )
         self.dispatcher = dispatcher
@@ -244,7 +246,7 @@ def _batch(num_tokens, req_rows):
 
 def _verify(backend, layers, batch, inputs):
     # The ring rows the verify resolves; on static pools, the request rows.
-    backend.forward_metadata.replayssm_ring_indices = batch.req_pool_indices
+    backend.forward_metadata.request_units = batch.req_pool_indices
     return [
         backend.forward_extend(layer, batch, mixed_qkv, a, b)
         for layer, (mixed_qkv, a, b) in zip(layers, inputs)
@@ -720,7 +722,7 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
         graph_arm = self._replayssm(template)
         graph_backend = graph_arm.backend(qsl, static_cache)
         # The captured ring rows: the request rows, refilled in place per replay.
-        graph_backend.forward_metadata.replayssm_ring_indices = static_rows
+        graph_backend.forward_metadata.request_units = static_rows
         capture_batch = _batch(num_tokens, static_rows)
 
         def run():
