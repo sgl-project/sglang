@@ -573,6 +573,52 @@ class TestParallelReads(FastFileTestBase):
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], RuntimeError)
 
+    def test_init_failure_stops_an_already_started_evictor(self):
+        module_name = "sglang.srt.mem_cache.storage.fast_file.fast_file_store"
+        for target in (
+            f"{module_name}.HiCacheFastFile._scan_existing_files_to_metadata_cache",
+            f"{module_name}.ThreadPoolExecutor",
+        ):
+            with self.subTest(target=target):
+                created = []
+
+                def track_evictor(*args, **kwargs):
+                    evictor = LRUFileEvictor(*args, **kwargs)
+                    thread = evictor._eviction_thread
+                    created.append((evictor, thread))
+                    self.assertIsNotNone(thread)
+                    self.assertTrue(thread.is_alive())
+                    return evictor
+
+                try:
+                    with (
+                        mock.patch(
+                            f"{module_name}.LRUFileEvictor", side_effect=track_evictor
+                        ),
+                        mock.patch(
+                            target, side_effect=PermissionError("injected init failure")
+                        ),
+                        self.assertRaisesRegex(
+                            PermissionError, "injected init failure"
+                        ),
+                    ):
+                        self.make_backend(
+                            max_size=128,
+                            evict_high_watermark=0.95,
+                            enable_metadata_cache=True,
+                            read_workers=2,
+                            subdir="reattach",
+                        )
+                    self.assertEqual(len(created), 1)
+                    self.assertFalse(created[0][1].is_alive())
+                finally:
+                    for evictor, _ in created:
+                        evictor.close()
+
+                backend = self.make_backend(max_size=128, subdir="reattach")
+                self.assertTrue(backend.set("page", _t(64, fill=7)))
+                torch.testing.assert_close(backend.get("page", _t(64)), _t(64, fill=7))
+
     def test_invalid_config_is_rejected_before_any_thread_starts(self):
         cases = [
             ({"read_workers": 0}, "read_workers"),
@@ -794,6 +840,82 @@ class TestMetadataCacheIntegration(FastFileTestBase):
             b._evictor, "commit", side_effect=assert_metadata_then_commit
         ):
             self.assertTrue(b.set("k1", _t(50)))
+
+
+class TestRegularPageLookup(FastFileTestBase):
+    def test_set_refuses_a_directory_with_the_same_size_as_the_page(self):
+        backend = self.make_backend(max_size=16384, enable_metadata_cache=True)
+        key = "page"
+        suffixed = backend._get_suffixed_key(key)
+        path = backend._page_path(suffixed)
+        os.mkdir(path)
+        size = os.stat(path).st_size
+        self.assertLessEqual(size, backend._evictor.max_size_bytes)
+        payload = _t(size, fill=7)
+
+        self.assertFalse(backend.set(key, payload))
+        self.assertTrue(os.path.isdir(path))
+        self.assertFalse(backend.metadata_cache.contains(suffixed))
+        self.assertEqual(backend._evictor.snapshot()["total_bytes"], 0)
+
+        os.rmdir(path)
+        self.assertTrue(backend.set(key, _t(32, fill=7)))
+        torch.testing.assert_close(backend.get(key, _t(32)), _t(32, fill=7))
+
+    def test_legacy_prefix_stops_at_a_directory_named_like_a_page(self):
+        for enable_cache in (False, True):
+            with self.subTest(enable_metadata_cache=enable_cache):
+                backend = self.make_backend(
+                    read_workers=2, enable_metadata_cache=enable_cache
+                )
+                self.assertTrue(backend.set("first", _t(32, fill=1)))
+                self.assertTrue(backend.set("last", _t(32, fill=3)))
+                directory = backend._page_path(backend._get_suffixed_key("hole"))
+                os.mkdir(directory)
+
+                self.assertEqual(backend.batch_exists(["first", "hole", "last"]), 1)
+                self.assertFalse(backend.exists("hole"))
+                if backend.metadata_cache is not None:
+                    self.assertFalse(
+                        backend.metadata_cache.contains(
+                            backend._get_suffixed_key("hole")
+                        )
+                    )
+                self.assertTrue(os.path.isdir(directory))
+                os.rmdir(directory)
+                self.assertTrue(backend.set("hole", _t(32, fill=2)))
+                self.assertEqual(backend.batch_exists(["first", "hole", "last"]), 3)
+
+    def test_sidecar_prefix_stops_at_a_directory_named_like_a_page(self):
+        for enable_cache in (False, True):
+            with self.subTest(enable_metadata_cache=enable_cache):
+                backend = self.make_backend(
+                    read_workers=2, enable_metadata_cache=enable_cache
+                )
+                keys = ["first", "hole", "last"]
+                self.assertTrue(backend.batch_set(keys, [_t(32) for _ in keys]))
+                component = PoolName.SWA
+                for key in ("first", "last"):
+                    self.assertTrue(
+                        backend.set(backend._log_key(component, key), _t(16))
+                    )
+                missing_sidecar = backend._get_component_key("hole", component)
+                path = backend._page_path(missing_sidecar)
+                os.mkdir(path)
+                transfer = PoolTransfer(name=component, keys=keys)
+
+                result = backend.batch_exists_v2(keys, [transfer])
+                self.assertEqual(result.kv_hit_pages, 1)
+                if backend.metadata_cache is not None:
+                    self.assertFalse(backend.metadata_cache.contains(missing_sidecar))
+                self.assertTrue(os.path.isdir(path))
+                os.rmdir(path)
+                self.assertTrue(
+                    backend.set(backend._log_key(component, "hole"), _t(16))
+                )
+                self.assertEqual(
+                    backend.batch_exists_v2(keys, [transfer]).kv_hit_pages, 3
+                )
 
 
 if __name__ == "__main__":
