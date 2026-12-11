@@ -11,6 +11,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.kvcache.paged_rows import flat_row_view, paged_rows
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -23,12 +24,14 @@ _WARP_THREADS = 32
 
 
 @cache_once
-def _jit_kvcache_module(k_row_bytes: int, v_row_bytes: int, num_threads: int) -> Module:
+def _jit_kvcache_module(
+    k_row_bytes: int, v_row_bytes: int, num_threads: int, paged: bool = False
+) -> Module:
     if num_threads == 0:
         num_threads = 32
         # rare case. just don't optimize it
         if k_row_bytes % num_threads != 0 or v_row_bytes % num_threads != 0:
-            return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
+            return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads, paged)
         k_bytes = k_row_bytes / num_threads
         v_bytes = v_row_bytes / num_threads
         # increase threads if row is too large
@@ -37,9 +40,11 @@ def _jit_kvcache_module(k_row_bytes: int, v_row_bytes: int, num_threads: int) ->
             k_bytes /= 2
             v_bytes /= 2
         logger.debug(f"Heuristic {num_threads = } for {k_row_bytes = }, {v_row_bytes}")
-        return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
+        return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads, paged)
 
-    args = make_cpp_args(k_row_bytes, v_row_bytes, num_threads, is_arch_support_pdl())
+    args = make_cpp_args(
+        k_row_bytes, v_row_bytes, num_threads, is_arch_support_pdl(), paged
+    )
     return load_jit(
         "kvcache",
         *args,
@@ -79,6 +84,9 @@ def store_cache(
     num_split: int = 0,
     size_limit: int = 0,
     reserved_skip_index: int = 0,
+    page_size: int = 1,
+    k_row_stride: int = 0,
+    v_row_stride: int = 0,
 ) -> None:
     """Store key and value tensors into KV cache at specified indices.
 
@@ -100,15 +108,21 @@ def store_cache(
         reserved_skip_index (int): If nonnegative, writes targeting this index
             are skipped. Defaults to the reserved CUDA-graph padding slot 0;
             pass -1 to disable skipping.
+        page_size (int): Above 1 the caches are paged: k_cache and v_cache hold
+            each page's first row, a page stride apart, and token ``t`` is row
+            ``t % page_size`` of page ``t // page_size``, ``k_row_stride`` /
+            ``v_row_stride`` elements apart. `store_cache_rows` builds these.
     """
     row_bytes = row_bytes or k.shape[-1] * k.element_size()
     v_row_bytes = v_row_bytes or v.shape[-1] * v.element_size()
     # One warp per split. The knob stays the split count it has always been:
     # renaming it changes the registered op schema, and a warm inductor cache
     # does not notice that -- it replays generated code carrying the old name.
-    module = _jit_kvcache_module(row_bytes, v_row_bytes, num_split * _WARP_THREADS)
+    module = _jit_kvcache_module(
+        row_bytes, v_row_bytes, num_split * _WARP_THREADS, page_size > 1
+    )
     if size_limit <= 0:
-        size_limit = k_cache.shape[0]
+        size_limit = k_cache.shape[0] * page_size
     module.store_cache(
         k,
         v,
@@ -117,4 +131,50 @@ def store_cache(
         indices,
         size_limit,
         reserved_skip_index,
+        page_size,
+        k_row_stride,
+        v_row_stride,
+    )
+
+
+def store_cache_rows(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    size_limit: int = 0,
+    reserved_skip_index: int = 0,
+) -> None:
+    """`store_cache` into K/V caches laid out as `paged_rows` describes: a flat
+    ``[slots, heads, dim]`` run of rows or a paged ``[pages, page_size, heads, dim]``
+    view; ``k`` and ``v`` are ``[tokens, heads, dim]``."""
+    k_rows, v_rows = k.view(k.shape[0], -1), v.view(v.shape[0], -1)
+    k_layout, v_layout = paged_rows(k_cache), paged_rows(v_cache)
+    if k_layout.packed and v_layout.packed:
+        store_cache(
+            k_rows,
+            v_rows,
+            flat_row_view(k_cache),
+            flat_row_view(v_cache),
+            indices,
+            size_limit=size_limit,
+            reserved_skip_index=reserved_skip_index,
+        )
+        return
+    assert k_layout.page_size == v_layout.page_size, (
+        f"K pages of {k_layout.page_size} rows and V pages of {v_layout.page_size}"
+    )
+    store_cache(
+        k_rows,
+        v_rows,
+        k_cache[:, 0].view(k_cache.shape[0], -1),
+        v_cache[:, 0].view(v_cache.shape[0], -1),
+        indices,
+        size_limit=size_limit,
+        reserved_skip_index=reserved_skip_index,
+        page_size=k_layout.page_size,
+        k_row_stride=k_layout.row_stride,
+        v_row_stride=v_layout.row_stride,
     )

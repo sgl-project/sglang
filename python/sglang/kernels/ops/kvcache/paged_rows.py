@@ -50,6 +50,14 @@ def paged_rows(buffer: torch.Tensor) -> PagedRows:
     return PagedRows(page_size, buffer.stride(0), row_stride)
 
 
+def row_index(buffer: torch.Tensor, loc: torch.Tensor):
+    """An index that selects token rows ``loc`` of ``buffer``, to read or assign."""
+    if buffer.dim() != 4:
+        return loc
+    page_size = buffer.shape[1]
+    return loc // page_size, loc % page_size
+
+
 def flat_row_view(buffer: torch.Tensor) -> torch.Tensor:
     """A buffer with packed pages as ``[tokens, row]``, aliasing it."""
     assert paged_rows(buffer).packed, (

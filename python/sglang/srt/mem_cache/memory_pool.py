@@ -45,7 +45,11 @@ from sglang.kernels.ops.kvcache.cache_move import (
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
-from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
+from sglang.kernels.ops.kvcache.kvcache import (
+    can_use_store_cache,
+    store_cache,
+    store_cache_rows,
+)
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
     set_mla_kv_buffer_cast_triton,
@@ -54,6 +58,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
 )
+from sglang.kernels.ops.kvcache.paged_rows import row_index
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
@@ -269,7 +274,12 @@ def _set_kv_buffer_impl(
     v_row_dim = row_dim if v_row_dim is None else v_row_dim
     row_bytes = row_dim * store_dtype.itemsize
     v_row_bytes = v_row_dim * store_dtype.itemsize
+    paged = k_cache.dim() == 4 or v_cache.dim() == 4
     if (_is_cuda or _is_hip) and can_use_store_cache(row_bytes, v_row_bytes):
+        if paged:
+            return store_cache_rows(
+                k, v, k_cache, v_cache, indices, size_limit=size_limit
+            )
         return store_cache(
             k.view(-1, row_dim),
             v.view(-1, v_row_dim),
@@ -285,6 +295,7 @@ def _set_kv_buffer_impl(
     # take the indexed-copy path below.
     if (
         _is_xpu
+        and not paged
         and v_row_dim == row_dim
         and k_cache.is_contiguous()
         and v_cache.is_contiguous()
@@ -299,7 +310,7 @@ def _set_kv_buffer_impl(
 
     # store_cache_cpu takes a single row_dim for both K and V, so it only serves
     # equal-width rows; asymmetric KV falls through to the naive path below.
-    if _is_cpu and _cpu_has_amx_support and v_row_dim == row_dim:
+    if _is_cpu and _cpu_has_amx_support and not paged and v_row_dim == row_dim:
         return torch.ops.sgl_kernel.store_cache_cpu(
             k,
             v,
@@ -311,16 +322,17 @@ def _set_kv_buffer_impl(
 
     from sglang.srt.model_executor.runner import get_is_capture_mode
 
+    k_rows, v_rows = row_index(k_cache, indices), row_index(v_cache, indices)
     if get_is_capture_mode() and alt_stream is not None:
         current_stream = device_module.current_stream()
         alt_stream.wait_stream(current_stream)
-        k_cache[indices] = k
+        k_cache[k_rows] = k
         with device_module.stream(alt_stream):
-            v_cache[indices] = v
+            v_cache[v_rows] = v
         current_stream.wait_stream(alt_stream)
     else:  # fallback to naive implementation
-        k_cache[indices] = k
-        v_cache[indices] = v
+        k_cache[k_rows] = k
+        v_cache[v_rows] = v
 
 
 def _set_kv_buffer_prefix_valid_impl(
