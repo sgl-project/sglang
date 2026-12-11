@@ -7,7 +7,10 @@ only the Python side):
     ["LoadStat", num_running_reqs, num_waiting_reqs, num_tokens,
      max_total_num_tokens, attn_dp_rank,
      num_waiting_uncached_tokens, num_total_tokens, max_running_requests,
-     total_prefill_uncached_tokens, total_prefill_busy_us]
+     total_prefill_uncached_tokens, total_prefill_busy_us,
+     num_waiting_prefetch_tokens, total_prefetch_tokens, total_prefetch_busy_us,
+     total_prefill_steps, total_decode_steps, total_decode_busy_us,
+     total_prefetch_reqs]
 
 carried as the payload of a three-frame message ``[b"load", BE-i64 seq,
 payload]``. A field reorder or rename is a silent cross-language break, so
@@ -47,7 +50,10 @@ class TestLoadStatWire(CustomTestCase):
                 attn_dp_rank=2,
             )
         )
-        self.assertEqual(raw.hex(), "9ba84c6f6164537461740703cd0400cd2000020000000000")
+        self.assertEqual(
+            raw.hex(),
+            "dc0012a84c6f6164537461740703cd0400cd200002000000000000000000000000",
+        )
 
 
 ZMQ_ENDPOINT = '{"publisher": "zmq", "endpoint": "tcp://*:5557"}'

@@ -681,8 +681,15 @@ impl EngineReportedLoadTable {
     /// Aggregates fresh monotonic counters per worker on demand (not called on
     /// the default `capture_snapshot` path so non-adaptive policies pay zero cost).
     pub fn fresh_worker_telemetry(&self, now: Instant) -> HashMap<String, WorkerTelemetry> {
-        let mut by_url: HashMap<String, HashMap<u32, (u64, u64, RankTelemetry, Instant)>> =
-            HashMap::new();
+        #[derive(Clone, Copy)]
+        struct RankSample {
+            prefill_tokens: u64,
+            prefill_busy_us: u64,
+            telemetry: RankTelemetry,
+            at: Instant,
+        }
+
+        let mut by_url: HashMap<String, HashMap<u32, RankSample>> = HashMap::new();
         for entry in self.by_rank.iter() {
             let (at, load) = (entry.value().at, &entry.value().load);
             if now.saturating_duration_since(at) > self.freshness {
@@ -691,12 +698,12 @@ impl EngineReportedLoadTable {
             if let Some(native) = load.native_cache.as_ref() {
                 by_url.entry(entry.key().0.clone()).or_default().insert(
                     entry.key().1,
-                    (
-                        native.total_prefill_uncached_tokens,
-                        native.total_prefill_busy_us,
-                        load.telemetry.unwrap_or_default(),
+                    RankSample {
+                        prefill_tokens: native.total_prefill_uncached_tokens,
+                        prefill_busy_us: native.total_prefill_busy_us,
+                        telemetry: load.telemetry.unwrap_or_default(),
                         at,
-                    ),
+                    },
                 );
             }
         }
@@ -716,9 +723,10 @@ impl EngineReportedLoadTable {
                 let mut acc = RankTelemetry::default();
                 let (mut pf_tokens, mut pf_us, mut oldest) = (0u64, 0u64, None::<Instant>);
                 for rank in &required {
-                    let &(toks, us, tel, at) = ranks.get(rank)?;
-                    pf_tokens = pf_tokens.saturating_add(toks);
-                    pf_us = pf_us.saturating_add(us);
+                    let sample = *ranks.get(rank)?;
+                    let tel = sample.telemetry;
+                    pf_tokens = pf_tokens.saturating_add(sample.prefill_tokens);
+                    pf_us = pf_us.saturating_add(sample.prefill_busy_us);
                     acc.num_waiting_prefetch_tokens = acc
                         .num_waiting_prefetch_tokens
                         .saturating_add(tel.num_waiting_prefetch_tokens);
@@ -740,7 +748,7 @@ impl EngineReportedLoadTable {
                     acc.total_prefetch_reqs = acc
                         .total_prefetch_reqs
                         .saturating_add(tel.total_prefetch_reqs);
-                    oldest = Some(oldest.map_or(at, |o| o.min(at)));
+                    oldest = Some(oldest.map_or(sample.at, |o| o.min(sample.at)));
                 }
                 Some((
                     url,
@@ -840,6 +848,34 @@ mod tests {
                 .is_none(),
             "short frames must never be promoted to complete native monitor data"
         );
+    }
+
+    #[test]
+    fn load_wire_matches_python_golden_bytes() {
+        // Exact hex pinned in test/registered/unit/managers/test_loadstat_wire.py
+        // (`test_loadstat_golden_bytes`) so Python and Rust agree on the 18-slot wire format.
+        const GOLDEN_HEX: &str =
+            "dc0012a84c6f6164537461740703cd0400cd200002000000000000000000000000";
+        let bytes: Vec<u8> = (0..GOLDEN_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&GOLDEN_HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let decoded = decode_load_stat(&bytes).expect("Python golden LoadStat frame must decode");
+        assert_eq!(decoded.num_running_reqs, 7);
+        assert_eq!(decoded.num_waiting_reqs, 3);
+        assert_eq!(decoded.num_tokens, 1024);
+        assert_eq!(decoded.max_total_num_tokens, 8192);
+        assert_eq!(
+            decoded.native_cache,
+            Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: 0,
+                num_total_tokens: 0,
+                max_running_requests: 0,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            })
+        );
+        assert_eq!(decoded.telemetry, Some(RankTelemetry::default()));
     }
 
     fn with_tokens(num_tokens: u64) -> LoadStat {

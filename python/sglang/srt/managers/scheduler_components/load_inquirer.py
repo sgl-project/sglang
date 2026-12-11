@@ -101,10 +101,7 @@ class SchedulerLoadInquirer:
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
         cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
         num_tokens = 0
-        waiting_reqs = list(self.get_waiting_queue())
-        if mode == DisaggregationMode.PREFILL:
-            waiting_reqs.extend(self.get_request_lists()[ListKind.PD_BOOTSTRAP])
-        for req in waiting_reqs:
+        for req in self.get_waiting_queue():
             if waiting_queue_prefix_matched:
                 span = None
                 if self.get_waiting_storage_span is not None:
@@ -116,6 +113,23 @@ class SchedulerLoadInquirer:
                 # The historical hit rate already includes admitted storage hits.
                 uncached = int(req.seqlen * cache_miss_rate)
             num_tokens += uncached
+        if mode == DisaggregationMode.PREFILL:
+            for req in self.get_request_lists()[ListKind.PD_BOOTSTRAP]:
+                span = (
+                    self.get_waiting_storage_span(req.cache_request_handle)
+                    if self.get_waiting_storage_span is not None
+                    else None
+                )
+                if span is not None or req.num_matched_prefix_tokens > 0:
+                    uncached = prefill_load_tokens(
+                        req.seqlen, req.num_matched_prefix_tokens, span
+                    )
+                else:
+                    # Bootstrap requests are not prefix-matched until moved to
+                    # waiting_queue unless storage/linker prefetch ran; estimate
+                    # uncached tokens via recent miss rate instead of full seqlen.
+                    uncached = int(req.seqlen * cache_miss_rate)
+                num_tokens += uncached
         cr = self.get_chunked_req()
         if cr is not None:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)

@@ -16,9 +16,9 @@
 //!    - Prefill (`PrefillFit`): per-step floor + compute slope + average step time.
 //!    - L3 prefetch (`PrefetchFit`): per-request setup/RPC floor + transfer slope.
 //! 3. **Bounded L3 shadow prefix cache (`L3ShadowCache`)**: tracks 256-token
-//!    rolling FNV-1a prefix blocks (namespace-isolated, 2s ready delay) so prompts
-//!    evicted from every GPU's L1 are still priced as L3 restores instead of full
-//!    recomputes.
+//!    rolling FNV-1a prefix blocks (namespace-isolated, 2s ready delay, 10m
+//!    sliding TTL) so prompts evicted from every GPU's L1 are still priced as
+//!    L3 restores while rejected or L3-evicted prefixes expire automatically.
 //! 4. **Fleet stabilization (`fleet_median`, `stabilized`)**: blends each worker's
 //!    reading as `0.85 * fleet_median + 0.15 * clamp(worker, 0.8x..1.25x)` to
 //!    prevent transient single-worker spikes from causing starvation loops.
@@ -36,6 +36,7 @@ const WINDOW_MAX_SAMPLES: usize = 128;
 const L3_SHADOW_STRIDE: usize = 256;
 const L3_SHADOW_CAPACITY: usize = 262_144;
 const L3_SHADOW_READY_DELAY: Duration = Duration::from_secs(2);
+const L3_SHADOW_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct PrefillFit {
@@ -269,10 +270,19 @@ impl WorkerWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShadowEntry {
+    ready: Instant,
+    expires: Instant,
+}
+
 /// Bounded rolling-hash cache tracking prefixes dispatched to an L3-enabled fleet.
+/// Entries become eligible after `L3_SHADOW_READY_DELAY` and expire after
+/// `L3_SHADOW_TTL` (refreshed on lookup/re-record) so rejected requests and
+/// L3-evicted blocks do not persist indefinitely.
 #[derive(Debug, Default)]
 pub(crate) struct L3ShadowCache {
-    entries: HashMap<u64, Instant>,
+    entries: HashMap<u64, ShadowEntry>,
     order: VecDeque<u64>,
 }
 
@@ -300,18 +310,32 @@ impl L3ShadowCache {
         Some(h)
     }
 
-    pub(crate) fn lookup(&self, token_ids: &[u32], ns: &CacheNamespace, now: Instant) -> u64 {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(&oldest) = self.order.front() {
+            if self.entries.get(&oldest).is_some_and(|e| now > e.expires) {
+                self.order.pop_front();
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn lookup(&mut self, token_ids: &[u32], ns: &CacheNamespace, now: Instant) -> u64 {
         let Some(mut h) = Self::seed(ns) else {
             return 0;
         };
         let mut matched = 0u64;
         for chunk in token_ids.chunks_exact(L3_SHADOW_STRIDE) {
             h = Self::mix(h, chunk.iter().map(|&t| u64::from(t)));
-            if self.entries.get(&h).is_some_and(|&ready| now >= ready) {
-                matched += L3_SHADOW_STRIDE as u64;
-            } else {
-                break;
+            if let Some(entry) = self.entries.get_mut(&h) {
+                if now >= entry.ready && now <= entry.expires {
+                    entry.expires = now + L3_SHADOW_TTL;
+                    matched += L3_SHADOW_STRIDE as u64;
+                    continue;
+                }
             }
+            break;
         }
         matched
     }
@@ -320,17 +344,28 @@ impl L3ShadowCache {
         let Some(mut h) = Self::seed(ns) else {
             return;
         };
+        self.prune_expired(now);
         let ready = now + L3_SHADOW_READY_DELAY;
+        let expires = now + L3_SHADOW_TTL;
         for chunk in token_ids.chunks_exact(L3_SHADOW_STRIDE) {
             h = Self::mix(h, chunk.iter().map(|&t| u64::from(t)));
-            if let Entry::Vacant(entry) = self.entries.entry(h) {
-                entry.insert(ready);
-                self.order.push_back(h);
-                while self.entries.len() > L3_SHADOW_CAPACITY {
-                    if let Some(oldest) = self.order.pop_front() {
-                        self.entries.remove(&oldest);
-                    } else {
-                        break;
+            match self.entries.entry(h) {
+                Entry::Occupied(mut entry) => {
+                    let cur = entry.get_mut();
+                    if now > cur.expires {
+                        cur.ready = ready;
+                    }
+                    cur.expires = expires;
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(ShadowEntry { ready, expires });
+                    self.order.push_back(h);
+                    while self.entries.len() > L3_SHADOW_CAPACITY {
+                        if let Some(oldest) = self.order.pop_front() {
+                            self.entries.remove(&oldest);
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -500,6 +535,16 @@ mod tests {
             ambiguous: false,
         };
         assert_eq!(shadow.lookup(&toks, &other, t1), 0);
+        // Active lookup refreshes sliding TTL; idle past L3_SHADOW_TTL expires.
+        let t2 = t1 + L3_SHADOW_TTL - Duration::from_secs(1);
+        assert_eq!(shadow.lookup(&toks, CacheNamespace::NONE, t2), 1024);
+        let t3 = t2 + L3_SHADOW_TTL + Duration::from_secs(1);
+        assert_eq!(shadow.lookup(&toks, CacheNamespace::NONE, t3), 0);
+        // Expired entries are pruned on subsequent record calls.
+        let fresh_toks: Vec<u32> = (2000..2512).collect();
+        shadow.record(&fresh_toks, CacheNamespace::NONE, t3);
+        assert_eq!(shadow.entries.len(), 2);
+        assert_eq!(shadow.order.len(), 2);
         assert!((19_000.0..=20_000.0).contains(&stabilized(Some(4_000.0), 20_000.0, 1.0)));
     }
 }
