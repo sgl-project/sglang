@@ -40,6 +40,7 @@ import torch  # noqa: E402
 import zmq.asyncio  # noqa: E402
 from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
@@ -1183,6 +1184,39 @@ class TestResubmitAfterCompletion(CustomTestCase):
         tm._init_req_state(obj)
 
         self.assertIn(rid, tm.rid_to_state)
+
+
+class TestHealthCheckTracing(CustomTestCase):
+    """Health probes must not create a trace context.
+
+    /health cancels its probe task once any output arrives, so a traced probe
+    is never finished and TraceReqContext.__del__ closes it as an error.
+    """
+
+    def _make_obj(self, rid):
+        obj = Mock(spec=GenerateReqInput)
+        obj.rid = rid
+        obj.is_single = True
+        obj.received_time = 0.0
+        obj.external_trace_header = None
+        obj.bootstrap_room = None
+        return obj
+
+    def _init_traced(self, rid):
+        tm = _make_tokenizer_manager(self)
+        tm.enable_trace = True
+        with patch.object(APIServerReqTimeStats, "init_trace_ctx") as init_trace:
+            tm._init_req_state(self._make_obj(rid))
+        self.assertIn(rid, tm.rid_to_state)
+        return init_trace
+
+    def test_health_check_skips_trace_ctx(self):
+        init_trace = self._init_traced(f"{HEALTH_CHECK_RID_PREFIX}_abc")
+        init_trace.assert_not_called()
+
+    def test_regular_request_still_traced(self):
+        init_trace = self._init_traced("regular_rid")
+        init_trace.assert_called_once()
 
 
 class _DummyAsyncCM:
