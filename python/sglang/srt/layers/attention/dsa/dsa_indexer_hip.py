@@ -255,8 +255,6 @@ def init_indexer_hip(indexer, config) -> None:
                 "--enable-dsa-fp4-indexer requires index_n_heads to be a positive "
                 f"multiple of 16 up to 64, got {indexer.n_heads}"
             )
-        # _prefill_lite_topk reads FP8 (k_fp8, k_scale), which fp4_index_k does not build.
-        indexer.use_prefill_lite_topk = False
         # FP4 decode/verify uses fp4_topk_paged; skip allocating the FP8 hist-topk workspace.
         indexer._hist_topk = None
     else:
