@@ -129,6 +129,10 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     # interval must be a multiple of 512 to land on the radix grid.
     "--mamba-track-interval",
     512,
+    "--reasoning-parser",
+    "glm45",
+    "--tool-call-parser",
+    "glm47",
 ]
 
 # Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and ascend_ops
