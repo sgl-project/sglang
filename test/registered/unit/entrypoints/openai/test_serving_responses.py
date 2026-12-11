@@ -1423,7 +1423,9 @@ def test_inline_instruction_keeps_history_prefix(
     assert after[: len(before)] == before
     assert after[len(before)]["role"] == ("system" if preserve else "user")
     if preserve:
-        assert after[len(before)]["content"] == "Developer instructions:\nNew instruction"
+        assert (
+            after[len(before)]["content"] == "Developer instructions:\nNew instruction"
+        )
         assert after[len(before) + 1]["content"] == "Next turn"
     else:
         assert [m["role"] for m in after] == ["system", "user", "assistant", "user"]
@@ -1467,7 +1469,12 @@ def test_late_system_and_tool_interleaved_instruction_on_non_inline():
             instructions="Stable",
             input=[
                 {"role": "user", "content": "Run"},
-                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "ls",
+                    "arguments": "{}",
+                },
                 {"role": "developer", "content": "Keep brief"},
                 {"type": "function_call_output", "call_id": "c1", "output": "ok"},
                 {"role": "user", "content": "Done"},
@@ -1481,7 +1488,9 @@ def test_late_system_and_tool_interleaved_instruction_on_non_inline():
         "tool",
         "user",
     ]
-    assert tool_interleaved[-1]["content"] == "Developer instructions:\nKeep brief\n\nDone"
+    assert (
+        tool_interleaved[-1]["content"] == "Developer instructions:\nKeep brief\n\nDone"
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
