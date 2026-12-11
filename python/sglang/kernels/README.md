@@ -217,12 +217,6 @@ the header and the import edits listed here, and update its commit.
 triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
 tensor and a plain one fails `arith.select` verification on stock Triton.
 
-`ops/tlx_perf_notes/` is SGLang's own documentation, not vendored code and not an
-operator group: one note per measured difference between a TLX kernel used by Muse
-Spark on MI355X and the Triton, FlyDSL or aiter kernel it replaces, an overall
-parity table (`README.md`), the fbtriton features uTLX would need to close the
-remaining gaps (`utlx_from_fbtriton.md`), and the open items (`TODO.md`).
-
 ## How it works
 
 Each `ops.<group>` function is a thin wrapper that forwards to a chosen
