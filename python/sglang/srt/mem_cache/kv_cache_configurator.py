@@ -3908,12 +3908,22 @@ class KVCacheConfigurator:
         if get_observability().kv_canary != "none" and not self.post_capture_kv_active:
             from sglang.srt.kv_canary.capacities import size_pool_beside_canary
 
+            # Each draft pool is labelled too; multi-layer EAGLE has one per step.
+            num_draft_pools = 0
+            if not self.spec_algorithm.is_none():
+                num_draft_pools = (
+                    int(get_spec().speculative_num_steps)
+                    if self.model_config.is_multi_layer_eagle
+                    else 1
+                )
             config = size_pool_beside_canary(
                 self.config_from_budget,
                 available_bytes=available_bytes,
-                labels_draft_pool=not self.spec_algorithm.is_none(),
+                num_draft_pools=num_draft_pools,
                 page_size=get_schedule().page_size,
-                fixed_bytes=self._canary_fixed_bytes,
+                fixed_bytes=lambda config: self._canary_fixed_bytes(
+                    config, num_draft_pools=num_draft_pools
+                ),
             )
         else:
             config = self.config_from_budget(available_bytes)
@@ -3942,7 +3952,9 @@ class KVCacheConfigurator:
         get_foundry_adapter().record_memory_pool_config(config)
         return config, sparse_kv_hbm_sizing
 
-    def _canary_fixed_bytes(self, config: MemoryPoolConfig) -> int:
+    def _canary_fixed_bytes(
+        self, config: MemoryPoolConfig, *, num_draft_pools: int
+    ) -> int:
         """What the KV canary allocates beside a pool ``config`` whatever its
         slots, at the request count that pool gives."""
         from sglang.srt.kv_canary.capacities import fixed_canary_bytes
@@ -3954,7 +3966,7 @@ class KVCacheConfigurator:
         return fixed_canary_bytes(
             config=CanaryConfig.from_env(),
             num_target_bands=1 + bool(config.swa_max_total_num_tokens),
-            labels_draft_pool=not self.spec_algorithm.is_none(),
+            num_draft_pools=num_draft_pools,
             req_pool_size=req_rows,
             # The request rows, a PD decode's pre-allocated rows and the padding row.
             req_to_token_rows=req_rows + self._req_pool_pre_alloc_size() + 1,

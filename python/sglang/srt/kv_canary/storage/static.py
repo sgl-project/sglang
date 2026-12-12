@@ -58,10 +58,10 @@ def serve_pool_class(pool_class: type) -> None:
 
 
 class StaticCanaryStorage:
-    """A static pool's bands: one per token sub-pool its layer router lists,
-    each with a label buffer of its own. A window sub-pool's band translates
-    token ids through the pool's full-to-window table. MHA and MLA sub-pools
-    differ only in the rows a band fingerprints."""
+    """A static pool's bands: one per token sub-pool its layer router lists
+    with a layer in it, each with a label buffer of its own. A window
+    sub-pool's band translates token ids through the pool's full-to-window
+    table. MHA and MLA sub-pools differ only in the rows a band fingerprints."""
 
     def __init__(
         self, *, bands: tuple[CanaryBand, ...], carriage: CanaryCarriage
@@ -134,6 +134,9 @@ class StaticCanaryStorage:
                         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
                     )
                     for sub_pool in router.sub_pools()
+                    # A multi-layer EAGLE step's window pool routes no layer
+                    # to its full sub-pool.
+                    if sub_pool.layer_ids
                 ),
                 carriage=cls.carriage_of(pool),
             )
