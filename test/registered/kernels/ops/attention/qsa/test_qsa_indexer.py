@@ -643,8 +643,9 @@ class _TwoLayerPool(FakePool):
     qsa_block_topk = 512
     qsa_compressed_page_size = 16
 
-    def __init__(self, num_slots, num_compressed, device):
+    def __init__(self, num_slots, num_compressed, device, ring_size=RATIO):
         super().__init__(num_slots, num_compressed, device)
+        self.qsa_ring_size = ring_size
         self.key_states = [self.key_state, torch.zeros_like(self.key_state)]
         # A sentinel marks compressed slots that were never written.
         self.compressed_layers = [
@@ -696,9 +697,16 @@ def _extend(*, backend, indexers, hidden, rows, host_lens=True):
 
 
 @pytest.mark.parametrize(
-    "fused,host_lens", [(True, True), (False, True), (True, False)]
+    "fused,host_lens,ring_size",
+    [
+        (True, True, RATIO),
+        (False, True, RATIO),
+        (True, False, RATIO),
+        # The pending ring is wider than the ratio when speculation is on.
+        (True, True, 2 * RATIO),
+    ],
 )
-def test_unaligned_extend_prefixes_match_single_prefill(fused, host_lens):
+def test_unaligned_extend_prefixes_match_single_prefill(fused, host_lens, ring_size):
     """Chunked extends whose prefixes start mid-group, including a tail that reuses
     the open group's ring slots, must match one prefill and write no other slot."""
     device = torch.device("cuda")
@@ -728,7 +736,7 @@ def test_unaligned_extend_prefixes_match_single_prefill(fused, host_lens):
     )
 
     def backend_and_pool():
-        pool = _TwoLayerPool(max_reqs * RATIO, 4096, device)
+        pool = _TwoLayerPool(max_reqs * ring_size, 4096, device, ring_size=ring_size)
         runner = SimpleNamespace(
             device=device,
             token_to_kv_pool=pool,
@@ -741,13 +749,6 @@ def test_unaligned_extend_prefixes_match_single_prefill(fused, host_lens):
             ),
         )
         return QwenSparseAttnBackend(runner), pool
-
-    ref_backend, ref_pool = backend_and_pool()
-    whole = [(req, 0, c[-1]) for req, c in cuts.items()]
-    metadata = _extend(
-        backend=ref_backend, indexers=indexers, hidden=hidden, rows=whole
-    )
-    assert metadata.straddle_plan is None
 
     backend, pool = backend_and_pool()
     for step in range(max(len(c) for c in cuts.values()) - 1):
@@ -763,6 +764,13 @@ def test_unaligned_extend_prefixes_match_single_prefill(fused, host_lens):
             rows=rows,
             host_lens=host_lens,
         )
+
+    ref_backend, ref_pool = backend_and_pool()
+    whole = [(req, 0, c[-1]) for req, c in cuts.items()]
+    metadata = _extend(
+        backend=ref_backend, indexers=indexers, hidden=hidden, rows=whole
+    )
+    assert metadata.straddle_plan is None
 
     written = torch.zeros(4096, dtype=torch.bool, device=device)
     written[0] = True

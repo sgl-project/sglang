@@ -853,6 +853,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             group_end_positions=group_starts + ratio - 1,
             sequence_ids=row_ids,
             compress_ratio=ratio,
+            ring_size=pool.qsa_ring_size,
         ).flatten()
         chunk_rope = rope_matrix[chunk_rows]
         # One RoPE ring serves all layers: read it before layer 0 stores into it.
