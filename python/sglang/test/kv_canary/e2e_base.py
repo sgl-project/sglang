@@ -66,7 +66,15 @@ class CapturedServerE2EBase(CanaryViolationAssertMixin, CustomTestCase):
 
 class CanaryE2EBase(CapturedServerE2EBase):
     model_mode: ClassVar[
-        Literal["mha", "swa", "dsv4", "eagle", "hybrid_linear", "hybrid_linear_mla"]
+        Literal[
+            "mha",
+            "swa",
+            "dsv4",
+            "eagle",
+            "eagle3",
+            "hybrid_linear",
+            "hybrid_linear_mla",
+        ]
     ]
     kv_canary_mode: ClassVar[CanaryMode]
     extra_env: ClassVar[dict[str, str]] = {}
