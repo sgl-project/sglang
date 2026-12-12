@@ -58,27 +58,31 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
     _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
 
     buffers = get_buffer(_BUFFER_NAME, dict)
-    topk = state.topk_ids.shape[1]
-    capacity = state.buffer_capacity
-    buffer = buffers.get(state.group)
-    if buffer is None:
+    buffer_args = dict(
+        num_experts=config.num_experts,
+        num_max_tokens_per_rank=state.buffer_capacity,
+        num_topk=state.topk_ids.shape[1],
+        hidden=config.hidden_size,
+        intermediate_hidden=config.intermediate_size_per_partition,
+        max_recv_token_num=0,
+        dispatch_quant_mode=quant_mode,
+        dispatch_quant_out_dtype=quant_dtype,
+    )
+    if state.group in buffers:
+        registered_args, buffer = buffers[state.group]
+        if registered_args != buffer_args:
+            raise ValueError(
+                "Layers sharing an EP group need the same MegaMoE buffer "
+                f"configuration. Registered {registered_args}, got {buffer_args}."
+            )
+    else:
         # The CANN provider looks up an initialized HCCL communicator.
         backend = state.group._get_backend(x.device)
         rank = torch.distributed.get_rank(state.group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(
-            state.group,
-            num_experts=config.num_experts,
-            num_max_tokens_per_rank=capacity,
-            num_topk=topk,
-            hidden=config.hidden_size,
-            intermediate_hidden=config.intermediate_size_per_partition,
-            max_recv_token_num=0,
-            dispatch_quant_mode=quant_mode,
-            dispatch_quant_out_dtype=quant_dtype,
-        )
-        buffers[state.group] = buffer
+        buffer = get_symm_buffer_for_mega_moe(state.group, **buffer_args)
+        buffers[state.group] = buffer_args, buffer
     if dispatcher is not None:
         dispatcher._mega_moe_symm_buffer = buffer
     return buffer
@@ -89,7 +93,8 @@ def destroy_mega_moe_buffers() -> None:
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffers[key].destroy()
+            _, buffer = buffers[key]
+            buffer.destroy()
             del buffers[key]
 
 

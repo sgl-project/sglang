@@ -92,6 +92,7 @@ from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
 )
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -1019,6 +1020,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if len(key) == 0:
             return self._empty_match_result
         key = key.page_aligned(self.page_size)
+        if (
+            envs.SGLANG_LOG_MAMBA_PREFIX_MATCH.get()
+            and params.req is not None
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "Radix prefix lookup rid=%s page_size=%d key_len_before_page=%d "
+                "key_len_after_page=%d is_bigram=%s",
+                params.req.rid,
+                self.page_size,
+                len(params.key),
+                len(key),
+                key.is_bigram,
+            )
         if len(key) == 0:
             return self._empty_match_result
 

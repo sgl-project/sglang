@@ -1932,6 +1932,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
         req.kv.record_insert(page_aligned_len)
+        if (
+            envs.SGLANG_LOG_MAMBA_PREFIX_MATCH.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().tp_rank == 0
+        ):
+            logger.info(
+                "Radix prefix insert rid=%s page_size=%d input_cache_len=%d "
+                "effective_cache_len=%d inserted_key_len=%d is_bigram=%s",
+                req.rid,
+                self.page_size,
+                len(token_ids),
+                effective_cache_len,
+                page_aligned_len,
+                radix_key.is_bigram,
+            )
         last_node = result.last_device_node
 
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
