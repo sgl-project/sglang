@@ -577,6 +577,32 @@ class LogitsMetadata:
         )
 
 
+def gathered_shards_to_float32(
+    logits: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    vocab_size: Optional[int] = None,
+) -> torch.Tensor:
+    """The permuted all-gather view [rows, num_shards, shard_width] of vocab
+    shards to float32 [rows, vocab], in one pass."""
+    rows, num_shards, shard_width = logits.shape
+    width = num_shards * shard_width if vocab_size is None else vocab_size
+    if out is None:
+        out = torch.empty((rows, width), dtype=torch.float32, device=logits.device)
+    else:
+        assert tuple(out.shape) == (rows, width), (
+            f"out shape {tuple(out.shape)} != ({rows}, {width})"
+        )
+        assert out.dtype == torch.float32, f"out dtype {out.dtype} != float32"
+    if rows == 0:
+        return out
+    gathered = logits.permute(1, 0, 2)
+    if logits.is_cuda and gathered.is_contiguous():
+        return gathered_softcap_logits(gathered, None, out)
+    flat = logits.reshape(rows, num_shards * shard_width)[:, :width].float()
+    return out.copy_(flat)
+
+
 @functools.cache
 def row_gather(group):
     return make_vocab_gather(group, local_width=4, symm_rows=0)
@@ -1869,9 +1895,9 @@ class LogitsProcessor(nn.Module):
                 dtype=logits.dtype,
             )
             attn_tp_all_gather_into_tensor(global_logits, logits)
-            global_logits = global_logits.permute(1, 0, 2).reshape(
-                logits.shape[0], self.vocab_size
-            )
+            global_logits = global_logits.permute(1, 0, 2)
+            if not self._casts_gathered_shards(global_logits):
+                global_logits = global_logits.reshape(logits.shape[0], self.vocab_size)
         else:
             global_logits = torch.empty(
                 (self.vocab_size, logits.shape[0]),
@@ -1884,6 +1910,16 @@ class LogitsProcessor(nn.Module):
                 logits,
             )
         return global_logits
+
+    def _casts_gathered_shards(self, logits: torch.Tensor) -> bool:
+        """Whether _copy_logits_to_buffer lays the gathered [rows, attn_tp, shard]
+        logits out as [rows, vocab] in its float32 cast, saving a copy."""
+        return (
+            logits.is_cuda
+            and logits.dtype in (torch.float16, torch.bfloat16)
+            and not self.final_logit_softcapping
+            and not self.do_tensor_parallel_all_gather_dp_attn
+        )
 
     def _can_use_tp_lm_head_all_to_all(
         self,
@@ -1959,6 +1995,19 @@ class LogitsProcessor(nn.Module):
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
             return logits
+        if logits.dim() == 3:
+            assert softcap is None, "3D gathered shards do not support softcap here"
+            rows = logits.shape[0]
+            if logits_buffer is not None and tuple(logits_buffer.shape) != (
+                rows,
+                self.vocab_size,
+            ):
+                logits_buffer = None
+            if logits_buffer is not None:
+                assert logits_buffer.dtype == torch.float
+            return gathered_shards_to_float32(
+                logits, out=logits_buffer, vocab_size=self.vocab_size
+            )
         if logits.shape[-1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]
         if softcap is not None:
