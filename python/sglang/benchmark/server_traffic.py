@@ -31,7 +31,10 @@ from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
 from sglang.benchmark.datasets import DatasetRow, get_dataset
-from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
+from sglang.benchmark.datasets.mooncake import (
+    get_mooncake_request_over_time,
+    mooncake_session_rows,
+)
 from sglang.benchmark.goodput import calculate_goodput, print_goodput
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
@@ -96,7 +99,7 @@ def __getattr__(name: str):
     return getattr(importlib.import_module(module), name)
 
 
-_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "mooncake"}
+_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu"}
 
 
 async def get_request(
@@ -265,27 +268,9 @@ async def benchmark(
 
     # Handle the data structure difference for the warmup request
     if is_mooncake:
-        # For mooncake, input_requests is a list of dicts.
-        # We need to build a temporary DatasetRow for the warmup phase.
-        warmup_record = input_requests[0]
-
-        # Build prompt from hash_ids, just like in the async generator
-        hash_ids = warmup_record.get("hash_ids", [])
-        prompt_text = ""
-        for hash_id in hash_ids:
-            prompt_text += f"{hash_id}" + " ".join(["hi"] * 512)
-        prompt_text += "Can you tell me a detailed story in 1000 words?"
-
-        output_len = warmup_record.get("output_length", 32)
-        prompt_len = len(tokenizer.encode(prompt_text))
-
-        # Create a temporary DatasetRow object for warmup
-        test_request = DatasetRow(
-            prompt=prompt_text,
-            prompt_len=prompt_len,
-            output_len=output_len,
-            image_data=None,  # Mooncake doesn't have image data
-        )
+        # Mooncake rows are raw trace records: warm up with the first
+        # record's first round, built as the replay below builds it.
+        test_request = next(mooncake_session_rows(input_requests[0], tokenizer, 1))
     else:
         # For all other datasets, input_requests is a list of DatasetRow objects
         test_request = input_requests[0]
@@ -381,9 +366,7 @@ async def benchmark(
     benchmark_start_time = time.perf_counter()
     tasks: List[asyncio.Task] = []
     pbar_total = len(input_requests)
-    if (
-        args.backend == "sglang" and is_mooncake
-    ):  # Assuming mooncake is mainly for sglang or similar backends
+    if is_mooncake:
         print("Using time-based Mooncake request scheduler, ignoring --request-rate.")
         request_generator = get_mooncake_request_over_time(
             input_requests,
@@ -863,6 +846,12 @@ def run_benchmark(
     if args.tokenize_prompt:
         assert args.backend == "sglang", (
             "`--tokenize-prompt` only compatible with `--backend sglang` currently"
+        )
+
+    if args.dataset_name == "mooncake" and args.backend != "sglang":
+        raise ValueError(
+            "--dataset-name mooncake replays its trace with --backend sglang only, "
+            f"got --backend {args.backend}."
         )
 
     # Set url
