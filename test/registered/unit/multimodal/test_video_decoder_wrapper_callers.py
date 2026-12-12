@@ -131,6 +131,15 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         return preprocess_video_sync(vr, retry_on_cpu_after_gpu_oom=flag)
 
+    def _platforms_with_empty_cache(self, empty_cache):
+        """Patch the module the retry helper reads. Its empty_cache goes
+        through `platforms.current_platform`, whose real implementation is a
+        no-op on CPU runners — the torch patch below it never fires."""
+        return patch(
+            "sglang.srt.multimodal.serving_preprocessing.platforms",
+            SimpleNamespace(current_platform=SimpleNamespace(empty_cache=empty_cache)),
+        )
+
     def test_decode_error_retries_on_cpu(self):
         """Retry fires for a bare "cuda" decoder and for a pinned "cuda:N" one."""
         for device in ("cuda", "cuda:1"):
@@ -341,9 +350,10 @@ class TestQwenVLCpuFallback(CustomTestCase):
                 raise torch.cuda.OutOfMemoryError("CUDA out of memory")
             return resized
 
+        empty_cache = Mock()
         with (
             patch.object(TF, "resize", side_effect=fake_resize),
-            patch("torch.cuda.empty_cache") as empty_cache,
+            self._platforms_with_empty_cache(empty_cache),
         ):
             result = _resize_frames(video, [224, 224], True)
 
@@ -381,9 +391,10 @@ class TestQwenVLCpuFallback(CustomTestCase):
             resize_inputs.append(tensor)
             return gpu_resized
 
+        empty_cache = Mock()
         with (
             patch.object(TF, "resize", side_effect=fake_resize),
-            patch("torch.cuda.empty_cache") as empty_cache,
+            self._platforms_with_empty_cache(empty_cache),
         ):
             video, metadata = preprocess_qwen3_vl_video_sync(
                 vr,
@@ -431,9 +442,10 @@ class TestQwenVLCpuFallback(CustomTestCase):
             resize_inputs.append(tensor)
             return gpu_resized
 
+        empty_cache = Mock()
         with (
             patch.object(TF, "resize", side_effect=fake_resize),
-            patch("torch.cuda.empty_cache") as empty_cache,
+            self._platforms_with_empty_cache(empty_cache),
         ):
             video, metadata = preprocess_qwen3_vl_video_sync(
                 vr,
@@ -466,9 +478,10 @@ class TestQwenVLCpuFallback(CustomTestCase):
         def fake_resize(tensor, size, **kw):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
 
+        empty_cache = Mock()
         with (
             patch.object(TF, "resize", side_effect=fake_resize),
-            patch("torch.cuda.empty_cache") as empty_cache,
+            self._platforms_with_empty_cache(empty_cache),
         ):
             with self.assertRaises(torch.cuda.OutOfMemoryError):
                 _resize_frames(video, [224, 224], False)
