@@ -10,11 +10,13 @@ from sglang.kernels.ops.kv_canary.canary_info_ref import (
     launch_canary_info_kernel_torch_reference,
 )
 from sglang.kernels.ops.kv_canary.consts import (
+    UNBOUND_ROW,
     canary_chain_extend_hash,
     canary_chain_initial_hash,
     sampling_digest_from_values,
     splitmix64_mix3,
 )
+from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
 from sglang.srt.kv_canary.canary_info.checker import CanaryInfoChecker
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -185,6 +187,26 @@ def test_negative_last_slot_outputs_zero() -> None:
         next_token_ids=[123, _TOKEN, 456],
     )
     expected = [[0], [to_signed_int64(_golden())], [0]]
+    assert out_kernel.tolist() == expected
+    assert out_ref.tolist() == expected
+
+
+def test_rows_outside_the_labels_output_zero() -> None:
+    """A row is a resolved label row: the padding row 0, one past the last row
+    and UNBOUND_ROW have no label and give 0, as a negative row does; the
+    last row gives its own info."""
+    buf = _stamped_buf()
+    last = num_label_rows(buf) - 1
+    stamp_clean_chain(
+        cuda_buf=buf, ref_buf=buf, slot_indices=[last], tokens=[201], positions=[0]
+    )
+    out_kernel, out_ref = _run_per_row(
+        canary_buf=buf,
+        last_slot_indices=[0, last, last + 1, UNBOUND_ROW],
+        next_token_ids=[11, 12, 13, 14],
+    )
+    checker = CanaryInfoChecker(rid="r", sampling_params=_PARAMS, prompt_ids=[201])
+    expected = [[0], [to_signed_int64(checker.expected(12))], [0], [0]]
     assert out_kernel.tolist() == expected
     assert out_ref.tolist() == expected
 

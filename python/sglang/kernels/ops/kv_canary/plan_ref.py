@@ -153,7 +153,7 @@ def _resolve_row(
         if raw_id < 0 or raw_id // id_table_unit >= int(id_table.shape[0]):
             return UNBOUND_ROW
         entry = int(id_table[raw_id // id_table_unit].item())
-        if entry <= 0:
+        if entry <= 0 or entry > (num_label_rows - 1) // id_table_unit:
             return UNBOUND_ROW
         row = entry * id_table_unit + raw_id % id_table_unit
     return row if 0 < row < num_label_rows else UNBOUND_ROW

@@ -14,11 +14,14 @@ def _resolve_id_table(
 
     Triton requires a valid tensor pointer at every kernel-arg slot even when ``HAS_ID_TABLE`` is False, so
     when the caller passes ``None`` we substitute a one-element sentinel tensor and set the length to 0;
-    the kernel's constexpr branch guarantees no dereference happens.
+    the kernel's constexpr branch guarantees no dereference happens. An empty table keeps its length 0,
+    which leaves every id outside it, over the same sentinel.
     """
-    if id_table is not None:
-        return id_table, int(id_table.shape[0]), True
-    return torch.zeros(1, dtype=torch.int64, device=device), 0, False
+    if id_table is None:
+        return torch.zeros(1, dtype=torch.int64, device=device), 0, False
+    if id_table.shape[0] == 0:
+        return torch.zeros(1, dtype=torch.int64, device=device), 0, True
+    return id_table, int(id_table.shape[0]), True
 
 
 def _require_dtype(tensor: torch.Tensor, name: str, dtype: torch.dtype) -> None:
@@ -94,15 +97,16 @@ def _resolve_rows_tile(
 ):
     """A tile of request-table ids resolved to the band's label rows, as resolve_row in
     canary_plan_entries.cuh: ``table[id // unit] * unit + id % unit``, or UNBOUND_ROW for an id outside
-    the table, a table entry <= 0, or a row outside ``[1, num_label_rows)``."""
+    the table (any id, for an empty one), a table entry <= 0, or a row outside ``[1, num_label_rows)``.
+    An entry past ``(num_label_rows - 1) // unit`` is unbound before the multiply, which could wrap."""
     ids = raw.to(tl.int64)
     if HAS_ID_TABLE:
         in_table = (ids >= 0) & (ids // table_unit < table_len)
         safe = tl.where(in_table, ids, 0)
         entry = tl.load(table_ptr + safe // table_unit, mask=mask & in_table, other=0)
-        rows = tl.where(
-            in_table & (entry > 0), entry * table_unit + safe % table_unit, UNBOUND_ROW
-        )
+        bound = in_table & (entry > 0) & (entry <= (num_label_rows - 1) // table_unit)
+        safe_entry = tl.where(bound, entry, 0)
+        rows = tl.where(bound, safe_entry * table_unit + safe % table_unit, UNBOUND_ROW)
     else:
         rows = ids
     return tl.where((rows > 0) & (rows < num_label_rows), rows, UNBOUND_ROW)
