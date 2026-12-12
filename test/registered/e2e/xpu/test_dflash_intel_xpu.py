@@ -27,6 +27,7 @@ from registered.spec.dflash.test_dflash import (
 )
 
 from sglang.test.ci.ci_register import register_xpu_ci
+from sglang.test.kits.spec_server_kits import SpecSampledVerifyKit
 from sglang.test.test_utils import CustomTestCase
 
 register_xpu_ci(est_time=600, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
@@ -39,7 +40,7 @@ _XPU_LAUNCH_ARGS = ["--device", "xpu", "--mem-fraction-static", "0.75"]
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPU(_dflash_base.TestDFlashServerBase):
+class TestDFlashIntelXPU(_dflash_base.TestDFlashServerBase, SpecSampledVerifyKit):
     """Full DFLASH suite on device=xpu with the triton attention backend."""
 
     max_running_requests = 8
@@ -112,7 +113,9 @@ class TestDFlashIntelXPUOverlapPlanStream(
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUBackend(_dflash_base.TestDFlashServerBase):
+class TestDFlashIntelXPUBackend(
+    _dflash_base.TestDFlashServerBase, SpecSampledVerifyKit
+):
     """Full DFLASH suite on device=xpu with the intel_xpu attention backend."""
 
     max_running_requests = 8
