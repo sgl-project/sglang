@@ -1,3 +1,5 @@
+import functools
+
 import triton
 import triton.language as tl
 
@@ -133,6 +135,21 @@ def _qsa_fused_kv_prepare(
             tl.store(COUNTS + row, tl.sum(((pos >= 0) & (pos < length)).to(tl.int32)))
 
 
+def _without_amd_buffer_ops(fn):
+    # Workaround for triton-lang/triton#10381 (tl.where over pointers fails to
+    # compile on ROCm); drop once every ROCm image ships Triton >= 3.8.
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if current_arch().hip is None:
+            return fn(*args, **kwargs)
+        with triton.knobs.amd.scope():
+            triton.knobs.amd.use_buffer_ops = False
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_without_amd_buffer_ops
 def fused_kv_prepare(
     k_cache,
     v_cache,
