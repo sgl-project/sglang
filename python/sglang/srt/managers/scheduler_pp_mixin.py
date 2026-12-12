@@ -359,6 +359,16 @@ class SchedulerPPMixin:
             and not _is_npu
         )
 
+    def _pp_pd_stage_release_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE. Off under prefill_complete,
+        where a room's release also gates decode's recompute into it on every
+        stage (check_status_pp_release)."""
+        return (
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE.get()
+            and get_disagg().disaggregation_decode_allocation_policy
+            != "prefill_complete"
+        )
+
     def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
         """Whether req finishes its prefill in batch and its last chunk can leave
         before the result: bootstrapped, not aborted, aux needs only the token."""
@@ -498,12 +508,29 @@ class SchedulerPPMixin:
         self.init_pp_loop_state()
 
         # All stages or none: results hold their checkpoint frees alike, even
-        # when stages have different settings or unsupported layouts.
+        # when stages have different settings or unsupported layouts. Stage release
+        # too: a stage without it would not wait for its own transfer at a release.
         votes = [None] * get_parallel().pp_size
         torch.distributed.all_gather_object(
-            votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
+            votes,
+            (self._pp_pd_early_send_enabled(), self._pp_pd_stage_release_enabled()),
+            group=self.pp_group.cpu_group,
         )
-        early_send = all(votes)
+        early_send = all(vote[0] for vote in votes)
+        if all(vote[1] for vote in votes):
+            margin = envs.SGLANG_PP_PD_PREFILL_STAGE_RELEASE_MARGIN.get()
+            self.disagg_prefill_bootstrap_queue.kv_manager.pp_stage_release_margin = (
+                margin
+            )
+            self.disagg_prefill_stage_release_wait_s = (
+                envs.SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S.get()
+            )
+            logger.info(
+                "PP PD prefill: stage 0 releases a request %d release passes after "
+                "its own transfer landed; each stage frees it once its own ended "
+                "(SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE).",
+                margin,
+            )
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()

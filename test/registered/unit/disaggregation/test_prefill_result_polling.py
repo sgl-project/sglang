@@ -1340,6 +1340,20 @@ class TestPPPrefillEarlySend(CustomTestCase):
             with self.subTest(state_types=state_types):
                 self.assertEqual(enabled(state_types=state_types), expected)
 
+    def test_stage_release_gate_needs_the_flag_and_no_prefill_complete(self):
+        def enabled(policy):
+            with published_topology(
+                pp_size=2, disaggregation_decode_allocation_policy=policy
+            ):
+                stage = _PPEarlySendScheduler(is_last_rank=False)
+                return stage._pp_pd_stage_release_enabled()
+
+        self.assertFalse(enabled("early"))  # off by default
+        with envs.SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE.override(True):
+            self.assertTrue(enabled("early"))
+            # Its release also gates decode's recompute into the room.
+            self.assertFalse(enabled("prefill_complete"))
+
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the
         # later forward 6 stays queued on the GPU instead of being waited for.

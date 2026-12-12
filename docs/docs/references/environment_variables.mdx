@@ -1561,6 +1561,21 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>PP prefill: stage 0 releases a request once its own KV transfer has landed instead of waiting for every stage's. Every stage still frees the request at the same loop iteration, after its own transfer ended. A later stage whose transfer fails, is aborted or runs past <code>SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S</code> after that release frees the request like the other stages, possibly while its transfer thread still reads it; decode fails the request. The <code>prefill_kv_transfer</code> stage time, <code>sglang:kv_transfer_latency_ms</code> and <code>sglang:kv_transfer_speed_gb_s</code> then end at this earlier release, so they are not comparable with the switch off. Needs every PP stage to set it; stays off with <code>--disaggregation-decode-allocation-policy prefill_complete</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PP_PD_PREFILL_STAGE_RELEASE_MARGIN</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE</code>: release passes (scheduler loop iterations, so less time on an idle loop) stage 0 lets go by after its own transfer landed, so later stages seldom have to wait for theirs at the release.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE</code>: seconds a later stage blocks in one release pass for its own transfers to end; the PP pipeline behind it stalls meanwhile. A request still sending after that fails on that stage (decode is notified) and its prefill KV is freed; with the switch off the same slow transfer would complete.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2.0</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DISAGGREGATION_THREAD_POOL_SIZE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Thread-pool size for KV transfers. Defaults to a value computed from the CPU count at runtime.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set (computed at runtime)</td>

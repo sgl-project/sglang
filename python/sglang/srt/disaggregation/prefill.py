@@ -879,6 +879,10 @@ class SchedulerDisaggregationPrefillMixin:
     # Event of the newest forward launched before the current iteration of the PP
     # prefill loop, which sets it.
     disagg_prefill_result_wait_event: Optional[object] = None
+    # SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE: seconds a stage waits at one
+    # release pass for its own transfers; None when off. The PP prefill loop sets
+    # it, on every stage or none.
+    disagg_prefill_stage_release_wait_s: Optional[float] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1677,11 +1681,15 @@ class SchedulerDisaggregationPrefillMixin:
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
             )
             if parallel.pp_rank > 0:
-                for sender, poll in zip(senders, polls):
-                    if poll in (KVPoll.Success, KVPoll.Failed):
+                wait_s = self.disagg_prefill_stage_release_wait_s
+                deadline = None if wait_s is None else time.perf_counter() + wait_s
+                for req, poll in zip(transfer_queue, polls):
+                    if poll == KVPoll.Success and deadline is not None:
+                        self._wait_own_transfer(req, deadline)
+                    elif poll in (KVPoll.Success, KVPoll.Failed):
                         # Only for the sender's conclusion side effects (trace
                         # end, transfer latency); PP0 made the decision.
-                        sender.poll()
+                        req.disagg_kv_sender.poll()
         else:
             polls, requested_aborts = poll_and_all_reduce_transfer_release(
                 senders,
@@ -1814,6 +1822,35 @@ class SchedulerDisaggregationPrefillMixin:
             self._release_mm_inputs(req)
 
         return done_reqs
+
+    def _wait_own_transfer(self: Scheduler, req: Req, deadline: float) -> None:
+        """Stage release, stages after 0: req is freed in this pass, so wait for
+        this stage's own transfer of it; past deadline that transfer fails."""
+        sender = req.disagg_kv_sender
+        poll = sender.poll()
+        if poll not in (KVPoll.Success, KVPoll.Failed):
+            start = time.perf_counter()
+            poll = sender.wait_transfer_end(deadline)
+            logger.debug(
+                "PP PD stage release: %s waited %.1f ms for this stage's transfer.",
+                req.rid,
+                (time.perf_counter() - start) * 1e3,
+            )
+        if poll == KVPoll.Success:
+            return
+        # TODO(YAMY1234): freed like on the other stages while this stage's transfer
+        # worker may still read the pages. Wait here for the worker to drain first,
+        # as #56602 does on the failure path; needed before this is on by default.
+        reason = sender.failure_reason()
+        if is_abort_failure_reason(reason):
+            return
+        logger.warning(
+            f"Prefill transfer failed on PP stage {get_parallel().pp_rank} after "
+            f"stage 0 released the request: {req.rid=} {req.bootstrap_room=} "
+            f"{reason=}. Freed as on the other stages; decode fails the request."
+        )
+        if self.metrics_reporter.enable_metrics:
+            self.metrics_collector.increment_transfer_failed_reqs()
 
     def _release_transferred_req(self: Scheduler, req: Req) -> None:
         self._apply_deferred_frees(req)

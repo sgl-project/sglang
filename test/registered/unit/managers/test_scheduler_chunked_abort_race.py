@@ -319,16 +319,25 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     sched._pp_pd_early_send_enabled = (
                         envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get
                     )
+                    kv_manager = SimpleNamespace(pp_stage_release_margin=None)
+                    sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                        kv_manager=kv_manager
+                    )
 
+                    # The same collective carries the stage-release vote; each
+                    # stage votes the opposite here, so the two cannot be mixed up.
                     def gather(gathered, vote, *, group):
-                        self.assertEqual(vote, local_vote)
+                        self.assertEqual(vote, (local_vote, not local_vote))
                         self.assertIs(group, sched.pp_group.cpu_group)
                         self.assertEqual(gathered, [None, None])
-                        gathered[:] = votes
+                        gathered[:] = [(vote, not vote) for vote in votes]
 
                     with (
                         envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(
                             local_vote
+                        ),
+                        envs.SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE.override(
+                            not local_vote
                         ),
                         patch(
                             "torch.distributed.all_gather_object", side_effect=gather
@@ -339,6 +348,15 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
 
                     all_gather.assert_called_once()
                     self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
+                    stage_release = not any(votes)
+                    self.assertEqual(
+                        sched.disagg_prefill_stage_release_wait_s,
+                        2.0 if stage_release else None,
+                    )
+                    self.assertEqual(
+                        kv_manager.pp_stage_release_margin,
+                        2 if stage_release else None,
+                    )
 
 
 class _SendBookkeeping(CommonKVManager):
