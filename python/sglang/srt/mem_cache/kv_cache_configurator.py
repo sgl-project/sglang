@@ -45,6 +45,12 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear.kda_batch_invariant import (
+    kda_batch_invariant_serves,
+)
+from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_batch_invariant import (
+    kda_batch_invariant_state_bytes_per_slot,
+)
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
@@ -4215,6 +4221,28 @@ class KVCacheConfigurator:
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
         )
+        if self.hybrid_kda_config is not None:
+            cache_params = config.mamba2_cache_params
+            num_heads, head_v_dim, head_k_dim = cache_params.shape.temporal
+            if kda_batch_invariant_serves(
+                model_config=self.model_config,
+                num_heads=num_heads,
+                head_v_dim=head_v_dim,
+                head_k_dim=head_k_dim,
+                state_dtype=cache_params.dtype.temporal,
+                # As MambaAttnBackendBase.mamba_chunk_size reads it.
+                state_chunk_size=getattr(
+                    self.model_config.hf_text_config, "mamba_chunk_size", 64
+                ),
+                enable_unified_memory=get_memory().enable_unified_memory,
+            ):
+                # FlashInfer keeps the open chunk's rows per slot beside the pool.
+                extra_per_slot += int(
+                    kda_batch_invariant_state_bytes_per_slot(
+                        num_layers=len(cache_params.layers), num_heads=num_heads
+                    )
+                    * pp_layer_scale
+                )
         fixed_state_bytes = replayssm_fixed_bytes
         if self.extra_mamba_cache_bytes_per_request_row:
             # live requests, the padding row and a PD decode's pre-allocated rows

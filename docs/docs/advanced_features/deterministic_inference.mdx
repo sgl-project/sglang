@@ -69,6 +69,14 @@ The following table shows feature compatibility for deterministic inference on t
   </tbody>
 </table>
 
+### Linear Attention (KDA)
+
+Models with KDA linear-attention layers (Kimi K3, Ling 3.x) need no extra flag. Deterministic inference keeps the KDA layers batch-invariant, and on NVIDIA SM100, SM103 and SM107 GPUs it runs safe-gate KDA layers on FlashInfer's batch-invariant KDA class (`flashinfer_python >= 0.7.6`), which adds a second property: **a decode step returns the same bits as a prefill of the same tokens**, so the KDA layers give a teacher-forced forward the values they gave during decoding.
+
+The class keeps its open 16-token chunk beside the state pool, about 54 KB per state slot, KDA layer and head, which the memory budget charges; lower `--max-mamba-cache-size` if the KV pool becomes too small.
+
+The class does not serve speculative decoding, ReplaySSM, int8 mamba checkpoints, unified memory, PD disaggregation, the hierarchical cache, LMCache or a custom radix-cache backend, DCP, mixed chunks, two-batch overlap, streaming sessions, the NVIDIA megakernel, full prefill CUDA graphs, CUDA graph persistence, `--mamba-radix-cache-strategy no_buffer`, or a `--mamba-track-interval` that is not a multiple of 16. With any of these, or with a model outside the class (softplus gate, head dimension other than 128, activations other than bfloat16), the KDA layers keep the Triton kernels and the server log names the reason: still batch-invariant, without the decode-equals-prefill property. Setting `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0`, a non-default `--linear-attn-backend`, or `--linear-attn-decode-backend` / `--linear-attn-prefill-backend` also keeps them.
+
 ## Usage
 
 ### Basic Usage

@@ -1925,9 +1925,9 @@ class Envs:
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
     # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the MXFP8
-    # activation quantizer and the dense MXFP8 GEMM. False returns to the
-    # previous kernels (DeepGEMM/Triton for BF16; the previous quantizer and the
-    # pinned GEMM tactic for MXFP8).
+    # activation quantizer, the dense MXFP8 GEMM and the KDA class. False returns
+    # to the previous kernels (DeepGEMM/Triton for BF16 and KDA; the previous
+    # quantizer and the pinned GEMM tactic for MXFP8).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
