@@ -815,6 +815,7 @@ class ModelSlimConfig(QuantizationConfig):
                 a mapping group is invalid, or the declared scheme is unsupported.
         """
 
+        layer_prefix = prefix or ""
         # Mapper aliases are already in quant_description. Check whole and split names.
         quant_prefixes = self._resolve_linear_quant_prefixes(
             prefix, output_sizes=getattr(layer, "output_sizes", None)
@@ -822,6 +823,14 @@ class ModelSlimConfig(QuantizationConfig):
         prefix = quant_prefixes[
             0
         ]  # All components were checked to use the same scheme.
+        proj_name = (
+            ".".join(
+                "*" if part.isdigit() else part for part in layer_prefix.split(".")
+            )
+            if layer_prefix
+            else ""
+        )
+        target_suffix = f" for {proj_name}" if proj_name else ""
 
         linear_quant_schemes = [
             ("W4A4_DYNAMIC", ModelSlimW4A4Int4),
@@ -847,11 +856,12 @@ class ModelSlimConfig(QuantizationConfig):
             return None
         scheme_name = self.quant_description[key]
         if scheme_name == "FLOAT":
+            logger.info_once(f"Using unquantized (FLOAT){target_suffix}")
             return None
 
         for supported_name, scheme_class in linear_quant_schemes:
             if scheme_name == supported_name:
-                logger.info_once(f"Using {scheme_class.__name__}")
+                logger.info_once(f"Using {scheme_class.__name__}{target_suffix}")
                 return scheme_class(quant_config=self.quant_description, prefix=prefix)
 
         raise ValueError(
@@ -962,6 +972,45 @@ class ModelSlimConfig(QuantizationConfig):
         logger.info_once(f"Using {type(w2_scheme).__name__} for W2")
 
         return w13_scheme, w2_scheme
+
+    def should_split_merged_linear(
+        self, merged_prefix: str, prefixes: list[str]
+    ) -> bool:
+        """Keep explicitly heterogeneous checkpoint projections separate.
+
+        A missing entry is not evidence of mixed precision: leave it to the
+        existing fused-layer checks rather than silently treating it as FLOAT.
+        Reject mixed packed and split descriptions explicitly so callers cannot
+        bypass the fused-layer layout validation.
+        """
+        direct = self._resolve_quant_prefix(merged_prefix)
+        whole_quant_prefix = (
+            direct if direct + ".weight" in self.quant_description else None
+        )
+        if whole_quant_prefix is None:
+            whole_quant_prefix = self._resolve_legacy_vision_quant_prefix(merged_prefix)
+
+        components = [self._resolve_quant_prefix(prefix) for prefix in prefixes]
+        schemes = [
+            self.quant_description.get(component + ".weight")
+            for component in components
+        ]
+        present_components = [
+            component + ".weight"
+            for component, scheme in zip(components, schemes)
+            if scheme is not None
+        ]
+        if (
+            whole_quant_prefix is not None
+            and present_components
+            and components != [whole_quant_prefix]
+        ):
+            raise ValueError(
+                f"Ambiguous ModelSlim layout for {merged_prefix}: whole tensor "
+                f"{whole_quant_prefix}.weight and component tensors "
+                f"{present_components} are both described"
+            )
+        return all(scheme is not None for scheme in schemes) and len(set(schemes)) > 1
 
     def _is_moe_layer_skipped(self, prefix: str) -> bool:
         """Return whether all expert projections are explicitly unquantized."""
