@@ -424,7 +424,10 @@ def cp_interleave_input_ids(input_ids: Any, forward_batch):
     if not get_moe_a2a_backend().is_none():
         return cp_shard_hidden_states(input_ids, forward_batch)
 
-    physical_tokens = sum(forward_batch.attn_cp_metadata.per_rank_actual_token)
+    metadata = forward_batch.attn_cp_metadata
+    # Prefill-graph bucket padding can leave input_ids longer than the CP rows.
+    input_ids = input_ids[: metadata.total_seq_lens]
+    physical_tokens = sum(metadata.per_rank_actual_token)
     padded_input_ids = input_ids.new_zeros(physical_tokens)
     padded_input_ids[: input_ids.shape[0]] = input_ids
     return padded_input_ids.view(-1, get_parallel().attn_cp_size).T.flatten()
