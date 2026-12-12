@@ -15,7 +15,10 @@ from sglang.srt.speculative.domino_corrector import (
     TransformerCorrector,
     check_corrector_pd_transfer,
 )
-from sglang.srt.speculative.domino_utils import corrector_pool_size
+from sglang.srt.speculative.domino_utils import (
+    corrector_pool_size,
+    corrector_unary_scores,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -222,6 +225,48 @@ class TestDominoCorrector(unittest.TestCase):
         self.assertGreater(q_rows[0, 0].min().item(), 0.05)
         torch.testing.assert_close(drawn, q_rows[0, 0], atol=0.015, rtol=0)
 
+    def test_unary_prefix_covering_all_slots_skips_rollout(self):
+        model, embed, head, hidden, context, valid, anchors, unary = _corrector_case()
+        lm_head = nn.Linear(6, 13, bias=False).double()
+        tp_group = SimpleNamespace(world_size=1, all_gather=lambda x, dim: x)
+        expected_unary = lm_head(hidden).argmax(-1)
+        for num_unary_slots in (4, 6):
+            picks, scores, candidate_ids = corrector_unary_scores(
+                hidden,
+                lm_head,
+                tp_group=tp_group,
+                vocab_size=13,
+                num_unary_slots=num_unary_slots,
+                candidate_pool_size=5,
+                in_cuda_graph=False,
+            )
+            torch.testing.assert_close(picks, expected_unary)
+            self.assertEqual(tuple(scores.shape), (3, 0, 13))
+            self.assertIsNone(candidate_ids)
+            self.assertFalse(
+                dc._rollout_kernel_serves(
+                    hidden, model, num_unary_slots=num_unary_slots, pool=5, emb_dim=5
+                )
+            )
+
+        pool = torch.stack([torch.randperm(13)[:5] for _ in range(3)])
+        with patch.object(
+            model, "_rollout_plan", side_effect=AssertionError("rollout should skip")
+        ):
+            picks, q_rows = model.propose(
+                hidden=hidden,
+                anchors=anchors,
+                context_kv=model.project_context(context),
+                context_mask=valid,
+                token_inputs=model.token_table(embed, 13),
+                embed_proj=head,
+                unary_picks=unary.argmax(-1),
+                unary_scores=unary[:, :0],
+                candidate_ids=pool,
+            )
+        torch.testing.assert_close(picks, unary.argmax(-1))
+        self.assertIsNone(q_rows)
+
 
 class TestRolloutKernelDispatch(unittest.TestCase):
     def test_pool_size_is_zero_without_a_pool(self):
@@ -418,7 +463,7 @@ class TestCorrectorContext(unittest.TestCase):
 
 
 class TestCorrectorDraftSampler(unittest.TestCase):
-    def test_captured_rollout_reads_the_graph_inputs(self):
+    def _sampler_fixture(self):
         torch.manual_seed(7)
         config = {
             "d_model": 4,
@@ -478,48 +523,66 @@ class TestCorrectorDraftSampler(unittest.TestCase):
                 hidden_states.shape[0],
             )
 
-        hidden = hidden_states.view(2, block_size, -1)[:, 1:]
-        context_kv, context_mask = context.gather(slots, torch.tensor([8, 5]))
+        return SimpleNamespace(
+            corrector=corrector,
+            context=context,
+            embed=embed,
+            lm_head=lm_head,
+            embed_proj=embed_proj,
+            block_size=block_size,
+            slots=slots,
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            positions=positions,
+            sampler=sampler,
+            capture=capture,
+        )
+
+    def test_captured_rollout_reads_the_graph_inputs(self):
+        env = self._sampler_fixture()
+        block_size, slots = env.block_size, env.slots
+        hidden = env.hidden_states.view(2, block_size, -1)[:, 1:]
+        context_kv, context_mask = env.context.gather(slots, torch.tensor([8, 5]))
         self.assertEqual(context_mask.tolist(), [[0, 1, 1], [1, 1, 1]])
-        unary = lm_head(hidden)
+        unary = env.lm_head(hidden)
         for prefix in (0, 1):
-            expected, _ = corrector.propose(
+            expected, _ = env.corrector.propose(
                 hidden=hidden,
-                anchors=input_ids.view(2, block_size)[:, 0],
+                anchors=env.input_ids.view(2, block_size)[:, 0],
                 context_kv=context_kv,
                 context_mask=context_mask,
-                token_inputs=corrector.token_table(embed, 11),
-                embed_proj=embed_proj,
+                token_inputs=env.corrector.token_table(env.embed, 11),
+                embed_proj=env.embed_proj,
                 unary_picks=unary[:, :prefix].argmax(-1),
                 unary_scores=unary[:, prefix:],
             )
             # A pool as large as the vocabulary scores the whole vocabulary.
             for pool_size in (0, 11):
-                head = sampler(prefix, pool_size)
-                capture(head)
+                head = env.sampler(prefix, pool_size)
+                env.capture(head)
                 torch.testing.assert_close(head.out.view(2, -1), expected)
                 eager, _, _ = head.propose(
-                    hidden_states=hidden_states,
-                    input_ids=input_ids,
+                    hidden_states=env.hidden_states,
+                    input_ids=env.input_ids,
                     req_pool_indices=slots,
-                    positions=positions,
+                    positions=env.positions,
                     in_cuda_graph=False,
                 )
                 torch.testing.assert_close(eager, expected)
 
         # Sampled: request 0 draws, request 1 is greedy, slot 1 is uncorrected.
         sampling_info = SimpleNamespace(facts=SamplingFacts())
-        head = sampler(1, 5, sampling_enabled=True)
+        head = env.sampler(1, 5, sampling_enabled=True)
         head.prepare_step(bs=2, sampling_info=sampling_info)
         torch.manual_seed(3)
-        capture(head)
+        env.capture(head)
         tokens = head.out.view(2, -1)
         torch.manual_seed(3)
         eager = head.propose(
-            hidden_states=hidden_states,
-            input_ids=input_ids,
+            hidden_states=env.hidden_states,
+            input_ids=env.input_ids,
             req_pool_indices=slots,
-            positions=positions,
+            positions=env.positions,
             in_cuda_graph=False,
             sampling=head.eager_sampling(
                 bs=2, sampling_info=sampling_info, req_pool_indices=slots
@@ -552,7 +615,7 @@ class TestCorrectorDraftSampler(unittest.TestCase):
         self.assertTrue(forced.greedy_mask.all())
         torch.testing.assert_close(forced.temperatures, torch.ones(2))
         head.prepare_step(bs=2, sampling_info=all_greedy)
-        capture(head)
+        env.capture(head)
         self.assertTrue(head.greedy_mask.all())
         torch.testing.assert_close(head.temperatures, torch.ones(2))
         greedy = torch.zeros(2, block_size - 1, 11).scatter_(
@@ -561,6 +624,115 @@ class TestCorrectorDraftSampler(unittest.TestCase):
         torch.testing.assert_close(
             greedy, torch.zeros_like(greedy).scatter_(-1, head.out.view(2, -1, 1), 1.0)
         )
+
+    def test_unary_prefix_ge_slots_disables_sampling_and_avoids_negative_dim(self):
+        env = self._sampler_fixture()
+        sampling_info = SimpleNamespace(facts=SamplingFacts())
+        expected_unary = env.lm_head(
+            env.hidden_states.view(2, env.block_size, -1)[:, 1:]
+        ).argmax(-1)
+        # slots == prefix, slots < prefix, and full-vocab pool all disable sampling.
+        for num_unary_slots, pool_size in ((3, 5), (5, 5), (1, 11)):
+            with self.subTest(num_unary_slots=num_unary_slots, pool_size=pool_size):
+                head = env.sampler(num_unary_slots, pool_size, sampling_enabled=True)
+                self.assertEqual(head.num_unary_slots, min(num_unary_slots, 3))
+                self.assertFalse(head.sampling_enabled)
+                self.assertEqual(head.candidate_out.shape, (2, 3, 0))
+                self.assertEqual(head.q_out.shape, (2, 3, 0))
+                self.assertEqual(head.noise.shape[-1], 0)
+                self.assertIsNone(
+                    head.eager_sampling(
+                        bs=2, sampling_info=sampling_info, req_pool_indices=env.slots
+                    )
+                )
+                env.capture(head)
+                eager_tokens, eager_cands, eager_q = head.propose(
+                    hidden_states=env.hidden_states,
+                    input_ids=env.input_ids,
+                    req_pool_indices=env.slots,
+                    positions=env.positions,
+                    in_cuda_graph=False,
+                    sampling=None,
+                )
+                self.assertIsNone(eager_cands)
+                self.assertIsNone(eager_q)
+                torch.testing.assert_close(head.out.view(2, 3), eager_tokens)
+                if num_unary_slots >= 3:
+                    torch.testing.assert_close(eager_tokens, expected_unary)
+
+    def test_worker_corrector_sampling_and_graph_output_guard(self):
+        from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+        resolve = worker_mod.DFlashWorkerV2._resolve_corrector_sampling_enabled
+        kwargs = {
+            "has_corrector": True,
+            "selector_sampling_enabled": True,
+            "vocab_size": 11,
+        }
+        self.assertTrue(
+            resolve(
+                block_size=4, pure_draft_prefix_len=1, candidate_pool_size=5, **kwargs
+            )
+        )
+        for block_size, prefix, pool in ((4, 3, 5), (3, 3, 5), (4, 1, 11), (4, 1, 0)):
+            self.assertFalse(
+                resolve(
+                    block_size=block_size,
+                    pure_draft_prefix_len=prefix,
+                    candidate_pool_size=pool,
+                    **kwargs,
+                )
+            )
+
+        env = self._sampler_fixture()
+        sampling_info = SimpleNamespace(facts=SamplingFacts())
+        expected_unary = env.lm_head(
+            env.hidden_states.view(2, env.block_size, -1)[:, 1:]
+        ).argmax(-1)
+        head_unary = env.sampler(5, 5, sampling_enabled=True)
+        env.capture(head_unary)
+        for flag in (False, True):
+            worker = SimpleNamespace(
+                _draft_sampler=head_unary,
+                _corrector_sampling_enabled=flag,
+                _selector_sample=None,
+            )
+            draft_next = worker_mod.DFlashWorkerV2._read_corrector_graph_output(
+                worker, bs=2, block_size=env.block_size, sampling_info=sampling_info
+            )
+            torch.testing.assert_close(draft_next, expected_unary)
+            self.assertIsNone(worker._selector_sample)
+
+        head_sampled = env.sampler(1, 5, sampling_enabled=True)
+        head_sampled.prepare_step(bs=2, sampling_info=sampling_info)
+        env.capture(head_sampled)
+        worker = SimpleNamespace(
+            _draft_sampler=head_sampled,
+            _corrector_sampling_enabled=True,
+            _selector_sample=None,
+        )
+        worker_mod.DFlashWorkerV2._read_corrector_graph_output(
+            worker, bs=2, block_size=env.block_size, sampling_info=sampling_info
+        )
+        self.assertIsNotNone(worker._selector_sample)
+        self.assertEqual(tuple(worker._selector_sample[1].shape), (2, 3, 5))
+
+        validate_worker = SimpleNamespace(
+            selector=None,
+            lilicorr=None,
+            _lilicorr_sampling_enabled=False,
+            _corrector_sampling_enabled=False,
+            corrector=env.corrector,
+        )
+        with (
+            patch.object(
+                worker_mod, "is_dflash_sampling_verify_available", return_value=False
+            ),
+            self.assertRaisesRegex(ValueError, "target-only sampling verification"),
+        ):
+            worker_mod.DFlashWorkerV2._validate_phase1_sampling_support(
+                validate_worker, SimpleNamespace(sampling_info=sampling_info)
+            )
 
 
 if __name__ == "__main__":

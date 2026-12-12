@@ -281,6 +281,11 @@ class TransformerCorrector(nn.Module):
         pool; ``overlap_previous``: the last kernel before this call wrote only the pool
         (``corrector_rollout``'s condition for overlapping it).
         """
+        num_slots = hidden.shape[1]
+        if unary_picks.shape[1] >= num_slots:
+            # Every slot takes its unary pick, so skip the rollout and never
+            # enter the pooled kernel with zero or negative corrected slots.
+            return unary_picks[:, :num_slots].contiguous(), None
         if (
             candidate_ids is not None
             and prepared is not None
@@ -654,7 +659,9 @@ def _rollout_kernel_decides(
 ) -> bool:
     """``_rollout_kernel_serves``' decision for one shape, logged once."""
     reason = None
-    if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
+    if num_unary_slots >= hidden.shape[1] or pool <= 0:
+        reason = "no pooled corrected slots"
+    elif not hidden.is_cuda or hidden.dtype != torch.bfloat16:
         reason = f"activations {hidden.dtype} on {hidden.device.type}"
     elif torch.cuda.get_device_capability(hidden.device)[0] < 9:
         reason = "no thread-block clusters (SM < 90)"
@@ -976,10 +983,19 @@ class CorrectorDraftSampler:
         self.embed_proj = embed_proj
         self.tp_group = tp_group
         self.vocab_size = vocab_size
+        device, slots = lm_head.weight.device, block_size - 1
+        num_unary_slots = min(num_unary_slots, slots)
+        corrected = slots - num_unary_slots
+        pool = corrector_pool_size(
+            num_corrected_slots=corrected,
+            candidate_pool_size=candidate_pool_size,
+            vocab_size=vocab_size,
+        )
         self.block_size = block_size
         self.num_unary_slots = num_unary_slots
         self.candidate_pool_size = candidate_pool_size
-        self.sampling_enabled = sampling_enabled
+        # Pool sampling only runs when at least one corrected slot uses a pool.
+        self.sampling_enabled = bool(sampling_enabled) and pool > 0
         self.sampling_params_table = sampling_params_table
         self.max_bs = max_bs
         # Another implementation of the block's scores (corrector_unary_scores' contract, from
@@ -992,23 +1008,21 @@ class CorrectorDraftSampler:
         self._side: Optional[torch.cuda.Stream] = None
         self._early: Optional[tuple] = None
         self._early_kept: dict = {}  # per captured batch size; a recapture replaces it
-        device, slots = lm_head.weight.device, block_size - 1
         self._force_greedy = ForceGreedy(device)
         # Read by the worker after a replay; the address is baked into the graph.
         self.out = torch.empty((max_bs * slots,), dtype=torch.int64, device=device)
         # The sampled draw's inputs, staged before a replay, and its outputs.
-        pool = candidate_pool_size if sampling_enabled else 0
-        corrected = slots - num_unary_slots
+        sampled_pool = pool if self.sampling_enabled else 0
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
         self.noise = torch.empty(
-            (corrected, max_bs, pool), dtype=torch.float32, device=device
+            (corrected, max_bs, sampled_pool), dtype=torch.float32, device=device
         )
         self.candidate_out = torch.empty(
-            (max_bs, slots, pool), dtype=torch.int64, device=device
+            (max_bs, slots, sampled_pool), dtype=torch.int64, device=device
         )
         self.q_out = torch.empty(
-            (max_bs, slots, pool), dtype=torch.float32, device=device
+            (max_bs, slots, sampled_pool), dtype=torch.float32, device=device
         )
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
