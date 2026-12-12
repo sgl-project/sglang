@@ -141,6 +141,147 @@ class TestJsonSchemaConstraint(unittest.TestCase):
                         [{"name": "get_weather", "parameters": {"wait": {"delay": -1}}}]
                     )
 
+    def test_required_tool_choice_merges_legacy_definitions(self):
+        """Regression test for https://github.com/sgl-project/sglang/issues/55707:
+        tool_choice='required' must merge legacy ``definitions`` to the root
+        schema, like the named branch does since #46810, so that
+        ``#/definitions/...`` refs resolve instead of dangling."""
+        tool = Tool(
+            type="function",
+            function=Function(
+                name="wait",
+                parameters={
+                    "type": "object",
+                    "properties": {"delay": {"$ref": "#/definitions/Delay"}},
+                    "required": ["delay"],
+                    "definitions": {"Delay": {"type": "integer", "minimum": 0}},
+                },
+            ),
+        )
+        schema = get_json_schema_constraint([tool], "required")
+
+        self.assertIsNotNone(schema)
+        jsonschema.Draft202012Validator.check_schema(schema)
+        self.assertIn("definitions", schema)
+        self.assertEqual(
+            schema["definitions"], {"Delay": {"type": "integer", "minimum": 0}}
+        )
+
+        validator = jsonschema.Draft202012Validator(schema)
+        validator.validate([{"name": "wait", "parameters": {"delay": 5}}])
+        with self.assertRaises(jsonschema.ValidationError):
+            validator.validate([{"name": "wait", "parameters": {"delay": -1}}])
+
+    def test_required_tool_choice_merges_both_def_keywords(self):
+        """Tools using ``$defs`` and tools using legacy ``definitions`` must
+        both resolve under tool_choice='required'."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="modern",
+                    parameters={
+                        "type": "object",
+                        "properties": {"x": {"$ref": "#/$defs/X"}},
+                        "required": ["x"],
+                        "$defs": {"X": {"type": "integer"}},
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="legacy",
+                    parameters={
+                        "type": "object",
+                        "properties": {"y": {"$ref": "#/definitions/Y"}},
+                        "required": ["y"],
+                        "definitions": {"Y": {"type": "string"}},
+                    },
+                ),
+            ),
+        ]
+        schema = get_json_schema_constraint(tools, "required")
+
+        self.assertIsNotNone(schema)
+        jsonschema.Draft202012Validator.check_schema(schema)
+        self.assertEqual(schema["$defs"], {"X": {"type": "integer"}})
+        self.assertEqual(schema["definitions"], {"Y": {"type": "string"}})
+
+        validator = jsonschema.Draft202012Validator(schema)
+        validator.validate([{"name": "modern", "parameters": {"x": 1}}])
+        validator.validate([{"name": "legacy", "parameters": {"y": "a"}}])
+        with self.assertRaises(jsonschema.ValidationError):
+            validator.validate([{"name": "modern", "parameters": {"x": "1"}}])
+
+    def test_tool_choice_tolerates_null_definitions(self):
+        """A tool schema with ``"definitions": null`` (or ``"$defs": null``)
+        must not crash; the keyword is treated as absent. Before the fix,
+        ``_get_tool_schema_defs`` called ``None.items()``."""
+        for key in ("$defs", "definitions"):
+            with self.subTest(key=key):
+                tools = [
+                    Tool(
+                        type="function",
+                        function=Function(
+                            name="t",
+                            parameters={
+                                "type": "object",
+                                "properties": {"x": {"type": "string"}},
+                                key: None,
+                            },
+                        ),
+                    ),
+                ]
+                for tool_choice in ("required", ToolChoice(function={"name": "t"})):
+                    with self.subTest(tool_choice=tool_choice):
+                        schema = get_json_schema_constraint(tools, tool_choice)
+                        self.assertIsNotNone(schema)
+                        # The null keyword itself stays inside the tool's
+                        # verbatim parameters (pre-existing passthrough, not
+                        # something this fix owns), so check_schema is not
+                        # asserted here; the point is the merge step must not
+                        # crash and must not hoist a null keyword to the root.
+                        self.assertNotIn(key, schema)
+                        jsonschema.Draft202012Validator(schema).validate(
+                            [{"name": "t", "parameters": {"x": "s"}}]
+                        )
+
+    def test_required_tool_choice_conflicting_legacy_definitions_raises(self):
+        """Conflicting ``definitions`` across tools raise ValueError, exactly
+        like conflicting ``$defs``; identical ones merge without error."""
+
+        def tool_with_defs(name, def_schema):
+            return Tool(
+                type="function",
+                function=Function(
+                    name=name,
+                    parameters={
+                        "type": "object",
+                        "properties": {},
+                        "definitions": {"Shared": def_schema},
+                    },
+                ),
+            )
+
+        conflicting = [
+            tool_with_defs("tool1", {"type": "string"}),
+            tool_with_defs("tool2", {"type": "number"}),
+        ]
+        with self.assertRaises(ValueError) as context:
+            get_json_schema_constraint(conflicting, "required")
+        self.assertIn(
+            "Tool definition 'Shared' has multiple schemas",
+            str(context.exception),
+        )
+
+        identical = [
+            tool_with_defs("tool1", {"type": "string"}),
+            tool_with_defs("tool2", {"type": "string"}),
+        ]
+        schema = get_json_schema_constraint(identical, "required")
+        self.assertEqual(schema["definitions"], {"Shared": {"type": "string"}})
+
     def test_boolean_parameters_schema(self):
         """A boolean ``parameters`` schema must yield a constraint, not raise."""
         tools = [Tool(type="function", function=Function(name="noop", parameters=True))]
