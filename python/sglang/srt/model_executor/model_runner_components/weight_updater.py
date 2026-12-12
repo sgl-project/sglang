@@ -41,6 +41,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.srt.utils.xpu_tensor_shm import release_unread
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
@@ -646,6 +647,37 @@ def unwrap_local_serialized_tensors(named_tensors, device: str):
         (name, _unwrap_tensor(tensor, rank=rank, device=current_device))
         for name, tensor in named_tensors
     ]
+
+
+def release_local_serialized_tensors(named_tensors) -> None:
+    """Release this rank's own nested payloads, which it will not unwrap."""
+    rank = _engine_rank()
+    for _, tensor in named_tensors:
+        if isinstance(tensor, LocalSerializedTensor):
+            release_unread(tensor.values[rank])
+
+
+def release_own_rank(serialized_named_tensors) -> None:
+    """Release this rank's own payload, turned down before deserializing; see
+    utils/xpu_tensor_shm."""
+    released = release_unread(serialized_named_tensors[_engine_rank()])
+    if isinstance(released, list):
+        release_local_serialized_tensors(released)
+
+
+def release_undispatched(serialized_named_tensors) -> None:
+    """Release every rank's payload of a request turned down before dispatch,
+    which no rank will read; see utils/xpu_tensor_shm."""
+    # Each rank's copy carries the same nested payloads, so release those once.
+    nested = {}
+    for payload in serialized_named_tensors:
+        released = release_unread(payload)
+        if isinstance(released, list):
+            for _, tensor in released:
+                if isinstance(tensor, LocalSerializedTensor):
+                    nested.update(dict.fromkeys(tensor.values))
+    for value in nested:
+        release_unread(value)
 
 
 @dataclass
