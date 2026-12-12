@@ -181,6 +181,13 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
+    # Upper bound of the longest sequence in this rank's decode step (0 without one).
+    decode_graph_max_seq_len: int = 0
+    # 1 unless this rank's batch holds a non-greedy request (an idle rank does not vote).
+    draft_all_greedy: int = 1
+    # Whether a draft graph reads the vote this step (speculative, rejection sampling);
+    # config-derived, so the same on every rank. Unused, the agreement is True as is.
+    draft_vote_used: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -191,6 +198,8 @@ class MLPSyncBatchInfo:
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
+    global_decode_graph_max_seq_len: Optional[int] = None
+    global_draft_all_greedy: Optional[bool] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -215,6 +224,8 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                self.decode_graph_max_seq_len,
+                self.draft_all_greedy,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +251,8 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                0,  # decode_graph_max_seq_len
+                1,  # draft_all_greedy
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -256,6 +269,10 @@ class MLPSyncBatchInfo:
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
+        self.global_decode_graph_max_seq_len = self.decode_graph_max_seq_len
+        self.global_draft_all_greedy = (
+            bool(self.draft_all_greedy) if self.draft_vote_used else True
+        )
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
@@ -351,6 +368,11 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 15].max())
+        # Only a valid vote of 1 agrees: retiree garbage must not pick the greedy graph.
+        self.global_draft_all_greedy = (
+            int(tp0_info_cpu[:, 16].min()) >= 1 if self.draft_vote_used else True
+        )
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -400,6 +422,12 @@ def _update_gather_batch(
         batch.is_extend_in_batch = mlp_sync_info.is_extend_in_batch
         batch.tbo_split_seq_index = mlp_sync_info.tbo_split_seq_index
         batch.global_forward_mode = mlp_sync_info.global_forward_mode
+    batch.dp_decode_graph_max_seq_len = (
+        None if skip_global_metadata else mlp_sync_info.global_decode_graph_max_seq_len
+    )
+    batch.dp_draft_all_greedy = (
+        None if skip_global_metadata else mlp_sync_info.global_draft_all_greedy
+    )
 
     # Check forward mode for cuda graph
     batch.can_run_decode_cuda_graph = mlp_sync_info.can_run_decode_cuda_graph
@@ -567,6 +595,47 @@ def _local_attention_pairs(local_batch: Optional[ScheduleBatch]) -> int:
     if local_batch.forward_mode.is_decode():
         return _decode_total_seq_lens(local_batch)
     return _prefill_attention_pairs(local_batch)
+
+
+# Longer than any servable sequence; arbitrary, only compared against length limits.
+_UNBOUNDED_DECODE_SEQ_LEN = 1 << 30
+
+
+def _local_decode_graph_max_seq_len(local_batch: Optional[ScheduleBatch]) -> int:
+    """Upper bound of the longest sequence this rank's decode step attends, read on the
+    host mirror that plain decode keeps. Without it (only speculative merges drop it,
+    and their graphs have no length variants) the bound is unbounded, which selects
+    the variant that serves any length."""
+    if (
+        local_batch is None
+        or not local_batch.forward_mode.is_decode()
+        or local_batch.batch_size() == 0
+    ):
+        return 0
+    if local_batch.seq_lens_cpu is not None and local_batch.seq_lens_cpu.numel() > 0:
+        return int(local_batch.seq_lens_cpu.max())
+    return _UNBOUNDED_DECODE_SEQ_LEN
+
+
+def _draft_vote_used(spec_algorithm: SpeculativeAlgorithm) -> bool:
+    """Whether a draft graph reads the greedy vote: only the EAGLE draft graphs under
+    rejection sampling have a greedy and a sampling variant."""
+    return (
+        not spec_algorithm.is_none() and get_spec().speculative_use_rejection_sampling
+    )
+
+
+def _local_draft_all_greedy(
+    local_batch: Optional[ScheduleBatch], *, vote_used: bool
+) -> int:
+    """Whether every request of this rank's batch is greedy; a rank without requests does
+    not vote, so the gathered minimum is the busy ranks' agreement. Read from the
+    requests: `sampling_info.facts` is only refreshed at launch, after this sync.
+    Without a reader every rank votes 1 without scanning."""
+    if local_batch is None or not vote_used:
+        return 1
+    # top_k 1 is greedy (SamplingParams maps temperature 0 to it), as SamplingFacts.
+    return int(all(req.sampling_params.top_k <= 1 for req in local_batch.reqs))
 
 
 class DPSyncWaitCarry:
@@ -793,6 +862,7 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    draft_vote_used = _draft_vote_used(model_runner.spec_algorithm)
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -814,6 +884,11 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        decode_graph_max_seq_len=_local_decode_graph_max_seq_len(local_batch),
+        draft_all_greedy=_local_draft_all_greedy(
+            local_batch, vote_used=draft_vote_used
+        ),
+        draft_vote_used=draft_vote_used,
     )
 
     if num_dp_ranks == 1:
