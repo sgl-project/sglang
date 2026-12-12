@@ -2964,6 +2964,25 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # ===================================================================
+    # SM103 BF16 decode GEMM & router optimizations
+    # ===================================================================
+    # Enable SM103 BF16 decode GEMM dispatch table (M <= 64, plus M = 65..128
+    # when SGLANG_SM103_BF16_DECODE_GEMM_EXTENDED_M is enabled) across FlashInfer
+    # direct / warp split-K / cluster split-K / TGV CuteDSL kernels.
+    SGLANG_SM103_BF16_DECODE_GEMM = EnvBool(False)
+    # Optional kill-switch for the M = 65..128 table entries when
+    # SGLANG_SM103_BF16_DECODE_GEMM is enabled.
+    SGLANG_SM103_BF16_DECODE_GEMM_EXTENDED_M = EnvBool(True)
+    # Route shared-expert BF16 GEMMs through CTA-capped cluster split-K so
+    # aux-stream shared experts do not starve concurrent routed MoE kernels.
+    SGLANG_SM103_SHARED_EXPERT_CTA_CAP = EnvBool(False)
+    # Optional positive integer override for K=6144 shared-expert gate_up split-K
+    # factor (0 uses the default per-shape plan).
+    SGLANG_SM103_SHARED_EXPERT_CTA_CAP_SPLIT = EnvInt(0)
+    # Enable 2-slice tiny_gemm_bf16 MoE router GEMM up to 2 * tiny_router_gemm_max_tokens.
+    SGLANG_SM103_TINY_ROUTER_GEMM = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False
