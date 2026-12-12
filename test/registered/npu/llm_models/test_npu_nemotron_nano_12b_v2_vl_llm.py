@@ -29,7 +29,7 @@ class TestNemotronNano12BV2VLTextOnly(GSM8KAscendMixin, CustomTestCase):
         "--attention-backend",
         "ascend",
         "--max-mamba-cache-size",
-        "256",
+        "128",
     ]
 
 
