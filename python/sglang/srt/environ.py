@@ -303,6 +303,10 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     )
 
 
+def _either(a: Callable[[], Any], b: Callable[[], Any]) -> Callable[[], bool]:
+    return lambda: bool(a() or b())
+
+
 class Envs:
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -337,6 +341,8 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
+    # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
+    SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
@@ -1995,7 +2001,10 @@ class Envs:
     # inputs are unchanged, and skip the replay-time input_ids / positions copies that the
     # same-stream pre-planned load_batch already made.
     SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
@@ -2060,7 +2069,10 @@ class Envs:
     )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
     )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
@@ -2079,7 +2091,25 @@ class Envs:
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _either(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get,
+            SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get,
+        )
+    )
+    # ROCm: cast the DFLASH draft KV's bf16 rows to fp8 inside the write kernel.
+    # Out-of-range values saturate where the torch cast ahead of the scatter writes NaN.
+    SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # Write every DFLASH MLA draft layer's context KV in one launch; needs the
+    # cast-on-write above.
+    SGLANG_OPT_DFLASH_CTX_KV_FUSED_WRITE = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
+    )
+    # ROCm: the fused DFLASH grouped-conv kernels also take a group count that is not
+    # a power of two; the normed output is then within one BF16 ulp of aiter's.
+    SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS = EnvBool(
+        SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
     )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
