@@ -146,6 +146,7 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "GPTQLinearMethod",
     "ModelOptFp8LinearMethod",
     "ModelOptFp4LinearMethod",
+    "ModelOptNvFp4A16LinearMethod",
     "PetitNvFp4LinearMethod",
     "HummingLinearMethod",
     "QuarkLinearMethod",

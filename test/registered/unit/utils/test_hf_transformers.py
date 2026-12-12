@@ -17,7 +17,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 from PIL import Image
-from transformers import PretrainedConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import Glm5NextProcessor, PretrainedConfig, PreTrainedTokenizerFast
 from transformers.image_processing_backends import PilBackend
 from transformers.image_processing_utils import BaseImageProcessor
 
@@ -149,6 +151,59 @@ class TestSpeculatorsDsparkConfig(CustomTestCase):
 
 
 class TestGetProcessor(CustomTestCase):
+    def test_glm5_next_keeps_media_with_separate_tokenizer_path(self):
+        """A tokenizer-only override must still load the model's media processors."""
+        with tempfile.TemporaryDirectory() as path:
+            model_path = Path(path, "model")
+            model_path.mkdir()
+            (model_path / "config.json").write_text(
+                json.dumps({"model_type": "glm5_next"})
+            )
+            (model_path / "processor_config.json").write_text(
+                json.dumps(
+                    {
+                        "processor_class": "Glm5NextProcessor",
+                        "image_processor": {
+                            "image_processor_type": "Glm5NextImageProcessor",
+                            "max_image_tokens": 64,
+                        },
+                        "video_processor": {
+                            "video_processor_type": "Glm5NextVideoProcessor",
+                            "fps": 4,
+                        },
+                    }
+                )
+            )
+            model_template = "Model: {{ messages[0].content }}"
+            (model_path / "chat_template.jinja").write_text(model_template)
+            for index, tokenizer_template in enumerate(
+                (None, "Tokenizer: {{ messages[0].content }}")
+            ):
+                with self.subTest(tokenizer_template=tokenizer_template):
+                    tokenizer_path = Path(path, f"tokenizer-{index}")
+                    tokenizer = PreTrainedTokenizerFast(
+                        tokenizer_object=Tokenizer(
+                            WordLevel({"[UNK]": 0, "split_token": 1}, unk_token="[UNK]")
+                        ),
+                        unk_token="[UNK]",
+                        chat_template=tokenizer_template,
+                    )
+                    tokenizer.save_pretrained(tokenizer_path)
+
+                    processor = processor_utils.get_processor(
+                        str(tokenizer_path),
+                        model_name=str(model_path),
+                        local_files_only=True,
+                    )
+
+                    self.assertIsInstance(processor, Glm5NextProcessor)
+                    self.assertEqual(processor.tokenizer.encode("split_token"), [1])
+                    self.assertEqual(
+                        processor.chat_template, tokenizer_template or model_template
+                    )
+                    self.assertEqual(processor.image_processor.max_image_tokens, 64)
+                    self.assertEqual(processor.video_processor.fps, 4)
+
     def test_phi4mm_missing_audio_args_uses_manual_processor(self):
         config = SimpleNamespace(model_type="phi4mm", auto_map={})
         loaded_processor = SimpleNamespace(tokenizer=MagicMock(chat_template="x"))
@@ -1079,6 +1134,43 @@ class TestGemma4AttentionOverrides(CustomTestCase):
         )
         text_config.update(text_overrides)
         return Gemma4Config(text_config=text_config)
+
+    def test_text_only_config_preserves_full_and_sliding_attention_shapes(self):
+        config = self._make_config().text_config
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            parsed = get_config(directory, trust_remote_code=False)
+
+        self.assertEqual(parsed.head_dim, 256)
+        self.assertEqual(parsed.num_key_value_heads, 4)
+        self.assertEqual(parsed.swa_head_dim, 128)
+        self.assertEqual(parsed.swa_num_key_value_heads, 2)
+        self.assertFalse(parsed.is_heterogeneous)
+
+    def test_gguf_preserves_shared_kv_layers_and_logit_softcap(self):
+        """Preserve the metadata used by the Bolt E4B Q4_K_M checkpoint."""
+        import os
+
+        import gguf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "gemma4.gguf")
+            writer = gguf.GGUFWriter(path, "gemma4")
+            writer.add_block_count(6)
+            writer.add_embedding_length(64)
+            writer.add_feed_forward_length(128)
+            writer.add_head_count(4)
+            writer.add_head_count_kv(2)
+            writer.add_uint32("gemma4.attention.shared_kv_layers", 2)
+            writer.add_float32("gemma4.final_logit_softcapping", 30.0)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            config = get_config(path, trust_remote_code=False)
+
+        self.assertEqual(config.num_kv_shared_layers, 2)
+        self.assertEqual(config.final_logit_softcapping, 30.0)
 
     def test_unflattenable_per_layer_attribute_is_rejected(self):
         """An attribute the parser does not flatten would otherwise revert to

@@ -1059,8 +1059,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._async_output_save
             and not req.is_warmup
             and not req.extra.get("server_internal_prewarm")
-            and not req.return_raw_frames
-            and self._encodes_on_output_rank(req)
+            # Realtime chunks of adapters that opt in convert their frames to
+            # RGB24 bytes and reply from the finalize thread.
+            and (
+                req.extra.get("async_raw_frames", False)
+                if req.return_raw_frames
+                else self._encodes_on_output_rank(req)
+            )
             and req.perf_dump_path is None
             and not envs.SGLANG_DIFFUSION_STAGE_LOGGING
         )

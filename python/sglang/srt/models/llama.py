@@ -546,6 +546,9 @@ class LlamaModel(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
+    # Startup weight-loading overlap; a subclass does not inherit it.
+    supports_startup_weight_overlap = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -739,7 +742,7 @@ class LlamaForCausalLM(nn.Module):
                     logger.warning(f"Parameter {name} not found in params_dict")
 
     def _load_weights_v2(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-        """AutoWeightsLoader path with RemapRegistry for FP8 suffix normalization."""
+        """AutoWeightsLoader path with the registered weight remap for FP8 suffix normalization."""
         from sglang.srt.model_loader.auto_loader import (
             AutoWeightsLoader,
             filter_pp_weights,

@@ -34,7 +34,7 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
-from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -48,7 +48,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     is_cuda,
-    is_hip,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -58,7 +57,6 @@ from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
@@ -1042,8 +1040,25 @@ def commit_mamba_states_after_verify(
 
     mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
     bs = accept_lens.shape[0]
-    src_indices_raw = (
-        batch.req_pool_indices[:bs] if pp_spec_stable_rows_enabled() else None
+    by_request_unit = (
+        mamba_pool is not None and mamba_pool.verify_scratch_by_request_unit
+    )
+    if state_slots is None and by_request_unit:
+        state_slots = model_runner.attn_backend.forward_state_slots(
+            bs, batch.mamba_track_indices
+        )
+    src_indices_raw = verify_scratch_source_rows(
+        by_request_unit=by_request_unit,
+        state_slots=state_slots,
+        request_rows=batch.req_pool_indices,
+        num_requests=bs,
+    )
+    # PLE side states keep fixed scratch.
+    ple_src_indices_raw = verify_scratch_source_rows(
+        by_request_unit=False,
+        state_slots=state_slots,
+        request_rows=batch.req_pool_indices,
+        num_requests=bs,
     )
     # `accept_lens` already includes the bonus token (drafts + 1 per req).
     if prepared_step_indices is None:
@@ -1085,7 +1100,7 @@ def commit_mamba_states_after_verify(
                 last_correct_step_indices,
                 track,
                 mamba_steps_to_track,
-                src_indices_raw,
+                ple_src_indices_raw,
             )
             return
 
@@ -1098,7 +1113,7 @@ def commit_mamba_states_after_verify(
         )
 
         # Persistent destinations are state slots; a request-scoped ring is
-        # indexed by the rows the forward resolved (`ForwardStateSlots.ring`).
+        # indexed by the request units the forward resolved.
         if state_slots is None:
             state_slots = model_runner.attn_backend.forward_state_slots(
                 bs, batch.mamba_track_indices
@@ -1106,6 +1121,33 @@ def commit_mamba_states_after_verify(
         replay_state_indices = state_slots.working[:bs]
         if batch.mamba_track_indices is not None:
             replay_track_indices = state_slots.track[:bs]
+
+    if mamba_pool is not None and mamba_pool.replayssm_is_mamba2:
+        from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+            commit_mamba2_replayssm_after_verify,
+        )
+        from sglang.srt.layers.attention.mamba.mamba import mamba2_A_by_layer
+
+        assert src_indices_raw is None
+        commit_mamba2_replayssm_after_verify(
+            spec_state=mamba_pool.get_speculative_mamba2_params_all_layers(),
+            A_by_layer=mamba2_A_by_layer(
+                model_runner.model, mamba_pool.mamba_layer_ids
+            ),
+            state_batch_indices=replay_state_indices,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=replay_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+        )
+        commit_ple_states_after_verify(
+            model_runner.token_to_kv_pool.layer_router,
+            replay_state_indices,
+            last_correct_step_indices,
+            replay_track_indices,
+            mamba_steps_to_track,
+            ple_src_indices_raw,
+        )
+        return
 
     # Fold-every-commit: replay the accepted prefix from the ring into
     # `temporal`; the same fold stores the interval-crossing state to the
@@ -1136,7 +1178,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1151,8 +1193,10 @@ def commit_mamba_states_after_verify(
         )
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-        assert state_slots.ring is not None, "the GDN ring is indexed per request"
-        replay_indices = state_slots.ring[:bs]
+        assert state_slots.request_units is not None, (
+            "the GDN ring is indexed per request"
+        )
+        replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
         commit_gdn_replayssm_after_verify(
@@ -1177,7 +1221,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1200,8 +1244,10 @@ def commit_mamba_states_after_verify(
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
             # The ring rows the forward resolved, never the live request table.
-            assert state_slots.ring is not None, "request-scoped ring without rows"
-            ring_indices = state_slots.ring[: replay_state_indices.shape[0]]
+            assert state_slots.request_units is not None, (
+                "request-scoped ring without rows"
+            )
+            ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
@@ -1230,8 +1276,9 @@ def commit_mamba_states_after_verify(
 def relayed_commit_state_slots(
     target_worker: TpModelWorker, batch: ScheduleBatch
 ) -> Optional[ForwardStateSlots]:
-    """The slots a PP stage's relayed verify commit writes, resolved when it runs:
-    the rows still belong to the batch, but a compaction may have moved the slots."""
+    """The slots and request units a PP stage's relayed verify commit uses, resolved
+    when it runs: the rows still belong to the batch, but a compaction may have moved
+    the slots and units."""
     from sglang.srt.layers.attention.mamba.mamba2_metadata import (
         ForwardStateSlots,
     )
@@ -1245,7 +1292,7 @@ def relayed_commit_state_slots(
     return ForwardStateSlots(
         state_ids.ids(req_pool.get_mamba_indices(batch.req_pool_indices)),
         None if track is None else state_ids.ids(track),
-        model_runner.runner_ids.request_ids().ids(batch.req_pool_indices),
+        request_units=model_runner.runner_ids.request_ids().ids(batch.req_pool_indices),
     )
 
 

@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 from typing import ClassVar, Optional
 
-from sglang.benchmark.one_batch_server import (
-    BenchArgs,
+from sglang.benchmark.server_batch import (
     BenchOneCaseResult,
+    ServerBatchArgs,
     run_benchmark_internal,
 )
 from sglang.srt.entrypoints.http_server import launch_server
@@ -70,8 +70,8 @@ def _make_bench_args(
     output_len: int,
     num_runs: int,
     skip_warmup: bool,
-) -> BenchArgs:
-    return BenchArgs(
+) -> ServerBatchArgs:
+    return ServerBatchArgs(
         run_name=f"canary_self_bench_bs{batch_size}_isl{input_len}_osl{output_len}",
         # run_benchmark_internal runs one case per batch_size entry.
         batch_size=(batch_size,) * num_runs,

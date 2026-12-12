@@ -36,7 +36,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel, publish_role
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    is_cpu,
     is_cuda,
     is_hip,
     is_mlu,
@@ -51,7 +50,6 @@ _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
-_is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _use_aiter = use_aiter()
