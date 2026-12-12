@@ -71,11 +71,11 @@ def _documented_arithmetic(x, weight, cache, eps):
 
 def _packed_qk_fusion_supported() -> bool:
     """The dispatch this test covers mounts on the arches it was measured on:
-    SM90 (the original target) and SM120 (GeForce RTX 50, measured end to end)."""
+    SM90 (the original target), SM100 (NVIDIA B200), and SM120 (GeForce RTX 50)."""
     if not (torch.cuda.is_available() and torch.version.hip is None):
         return False
     arch = current_arch()
-    return arch.is_sm(9, 0) or arch.is_sm(12, 0)
+    return arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(12, 0)
 
 
 @unittest.skipUnless(
@@ -170,9 +170,9 @@ class TestFlux2StridedQKNormRoPE(CustomTestCase):
 
     @torch.inference_mode()
     def test_dispatch_is_widened_only_to_measured_arches(self):
-        """SM90 keeps the original allow-list entry, SM120 was added after it was
-        measured through the production entry point, and SM100 stays on the split
-        path until Blackwell-DC data exists."""
+        """SM90 keeps the original allow-list entry, SM100 and SM120 were added
+        after Blackwell-DC / RTX 50 measurements, and unmeasured arches stay on
+        the split path until data exists."""
 
         def _arch(major, minor):
             class _A:
@@ -190,8 +190,10 @@ class TestFlux2StridedQKNormRoPE(CustomTestCase):
         )
         for arch, expected in (
             ((9, 0), True),
+            ((10, 0), True),
             ((12, 0), True),
-            ((10, 0), False),
+            ((8, 9), False),
+            ((10, 3), False),
         ):
             with self.subTest(sm=f"{arch[0]}.{arch[1]}"):
                 with patch(target, _arch(*arch)):
