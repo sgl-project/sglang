@@ -632,6 +632,10 @@ class PrefillBootstrapQueue:
 
     def create_sender(self, req: Req, num_kv_heads: int) -> None:
         """Create a KV sender for the request without enqueuing it."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        if extension.active().create_prefill_sender(self, req, num_kv_heads):
+            return
         backend = (
             TransferBackend.FAKE
             if req.bootstrap_host == FAKE_BOOTSTRAP_HOST
@@ -748,8 +752,17 @@ class PrefillBootstrapQueue:
             logger.debug(f"Abort room-waiting request. {req.rid=}")
             self.request_retirer.abort(req, finished_reason=recv_req.finished_reason)
 
+    def bootstrap_abort_candidates(self):
+        """Requests whose external sender participates in bootstrap abort."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().bootstrap_abort_candidates(self, list(self.queue))
+
     def _abort(self, recv_req: AbortReq) -> None:
-        for req in self.queue:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().abort_bootstrap(self, recv_req)
+        for req in self.bootstrap_abort_candidates():
             if recv_req.matches(req.rid):
                 logger.debug(f"Abort bootstrap queue request. {req.rid=}")
                 # Only marks the abort; the exit that releases the request detaches it.
@@ -780,6 +793,18 @@ class PrefillBootstrapQueue:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def move_bootstrapped(
+        self, dst: ReqList, polls: Optional[List[int]] = None
+    ) -> List[Req]:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().move_bootstrapped(
+            self,
+            dst,
+            polls,
+            lambda: self._move_bootstrapped_native(dst, polls),
+        )
+
+    def _move_bootstrapped_native(
         self, dst: ReqList, polls: Optional[List[int]] = None
     ) -> List[Req]:
         """Move the reqs which have finished bootstrapping into `dst`, and
@@ -904,14 +929,43 @@ class SchedulerDisaggregationPrefillMixin:
                 else:
                     prefetch(room)
 
-    def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> None:
+    def prefill_checkpoint_needs_result_metadata(self: Scheduler, req: Req) -> bool:
+        """Whether checkpoint ownership needs the sampled result attached first."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().prefill_checkpoint_needs_result_metadata(
+            self, req, False
+        )
+
+    def checkpoint_disagg_prefill(self: Scheduler, req: Req) -> bool:
+        """Checkpoint a completed prefill.
+
+        Return True only when the checkpoint consumed the request's result;
+        False keeps the core's default order and queues it for transfer.
+        """
+        from sglang.srt.disaggregation.role_switch import extension
+
+        # Resolve the core body on the class: the seam must also work for a
+        # duck-typed scheduler double that lacks the private method.
+        return extension.active().checkpoint_disagg_prefill(
+            self,
+            req,
+            lambda: (
+                SchedulerDisaggregationPrefillMixin._checkpoint_disagg_prefill_native(
+                    self, req
+                )
+            ),
+        )
+
+    def _checkpoint_disagg_prefill_native(self: Scheduler, req: Req) -> bool:
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
             req.prefix_len = req.extend_end
-            return
+            return False
 
         checkpoint_kv_cache(req, cache)
+        return False
 
     def release_prefill_sender(
         self: Scheduler, req: Req, *, abort_sender: bool
@@ -933,6 +987,13 @@ class SchedulerDisaggregationPrefillMixin:
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         req.pending_bootstrap = False
 
+    def waiting_bootstrap_candidates(self: Scheduler):
+        """Read-only view; queue ownership stays with the scheduler."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        candidates = [req for req in self.waiting_queue if not is_aborted(req)]
+        return extension.active().waiting_bootstrap_candidates(self, candidates)
+
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
         """Resolve bootstrap status for waiting prefill requests before admission.
@@ -942,7 +1003,7 @@ class SchedulerDisaggregationPrefillMixin:
         finalizes optimistic requests whose bootstrap completed so they skip
         the post-forward bootstrap check.
         """
-        candidates = [req for req in self.waiting_queue if not is_aborted(req)]
+        candidates = self.waiting_bootstrap_candidates()
         if not candidates:
             return
         polls = poll_and_all_reduce_attn_cp_tp_group(
@@ -1490,16 +1551,18 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                if self.disagg_prefill_early_send_on and _may_send_last_chunk_early(
-                    req
-                ):
-                    self._checkpoint_holding_frees(req)
-                else:
-                    self.checkpoint_disagg_prefill(req)
-                move(
-                    [req],
-                    self.disagg_prefill_transfer_queue,
-                )
+                defer_checkpoint = self.prefill_checkpoint_needs_result_metadata(req)
+                completion_consumed = False
+                if not defer_checkpoint:
+                    if self.disagg_prefill_early_send_on and _may_send_last_chunk_early(
+                        req
+                    ):
+                        self._checkpoint_holding_frees(req)
+                    else:
+                        # Ordinary PD: checkpoint and queue before output metadata.
+                        completion_consumed = self.checkpoint_disagg_prefill(req)
+                    if not completion_consumed:
+                        move([req], self.disagg_prefill_transfer_queue)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
                     req.output_topk_index = draft_input.topk_index[i]
@@ -1532,6 +1595,29 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
+                if completion_consumed:
+                    continue
+                if defer_checkpoint:
+                    # A metadata-owning checkpoint consumes the complete result,
+                    # including logprobs and the per-batch input-logprob cursor.
+                    completion_consumed = self.checkpoint_disagg_prefill(req)
+                    if completion_consumed:
+                        continue
+                    if req.disagg_kv_sender is None:
+                        # Metadata-owning checkpoint returned falsy without
+                        # taking ownership: abort instead of polling a None
+                        # sender.
+                        prepare_abort(
+                            req,
+                            "deferred checkpoint returned falsy without "
+                            "a disagg_kv_sender",
+                            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                        )
+                        if self._retire_aborted_prefill_result(req):
+                            req.time_stats.set_completion_time()
+                            aborted_reqs.append(req)
+                        continue
+                    move([req], self.disagg_prefill_transfer_queue)
                 if (
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
@@ -1599,7 +1685,10 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if get_schedule().launches_before_result and not req.pending_bootstrap:
+                if (
+                    get_schedule().launches_before_result
+                    and self.can_send_prefill_chunk(req)
+                ):
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
@@ -2101,6 +2190,10 @@ class SchedulerDisaggregationPrefillMixin:
     def maybe_send_cached_prefix(
         self: Scheduler, req: Req, allow_send: bool = True
     ) -> None:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        if extension.active().skip_prefill_send(self, req):
+            return
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
             return
 
@@ -2141,6 +2234,14 @@ class SchedulerDisaggregationPrefillMixin:
             req.disagg_kv_sender._next_send_wait_event = ev
         self.send_kv(req, end_idx=cached_end)
 
+    def can_send_prefill_chunk(self: Scheduler, req: Req) -> bool:
+        """Whether a chunk's transfer prerequisites are ready."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().can_send_prefill_chunk(
+            self, req, not req.pending_bootstrap
+        )
+
     def _checkpoint_holding_frees(self: Scheduler, req: Req) -> None:
         """Checkpoint a result whose last chunk some PP stage may have sent at forward
         end. That transfer may still read pages the checkpoint's dedup frees, so the
@@ -2170,6 +2271,10 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
         reaches the end of the input is the request's last."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        if extension.active().skip_prefill_send(self, req):
+            return
         if end_idx is None:
             end_idx = min(req.extend_end, len(req.origin_input_ids))
         if end_idx == len(req.origin_input_ids) and self._forget_early_sent_last_chunk(
@@ -2530,6 +2635,14 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        SchedulerDisaggregationPrefillMixin._optimistic_release_and_requeue_native(
+            self, req
+        )
+        extension.active().after_optimistic_release(self, req)
+
+    def _optimistic_release_and_requeue_native(self: Scheduler, req: Req) -> None:
         max_attempts = get_disagg().optimistic_prefill_attempts
         # Publish the computed prefix before releasing it. A write-through cache
         # keeps optimistic KV request-owned only to keep the backup off the

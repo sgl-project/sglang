@@ -608,5 +608,8 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "pd_role_switch_local",
+    "pd_role_switch_controller_config",
+    "pd_role_switch_config",
 )
 # fmt: on
