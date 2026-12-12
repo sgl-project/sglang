@@ -1304,7 +1304,7 @@ jobs:
           from_source: ${{ env.DOCKERHUB_AMD_TOKEN != '' }}
 
       - name: Ensure VRAM is clear
-        run: bash scripts/ci/amd/ensure_vram_clear.sh rocm
+        run: bash scripts/ci/amd/ensure_vram_clear.sh rocm 8
 
       - name: Check Host RDMA Environment
         id: rdma_detect
