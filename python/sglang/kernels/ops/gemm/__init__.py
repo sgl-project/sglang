@@ -767,6 +767,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.inkling_gemv_gfx1151",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.inkling_gemv_gfx1151:gemv",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.router_gemm_bf16x3_cublas",
         backend=KernelBackend.TORCH,
         target="sglang.kernels.ops.gemm.router_gemv:router_gemm_bf16x3_cublas",
