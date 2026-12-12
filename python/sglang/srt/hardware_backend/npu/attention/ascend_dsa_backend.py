@@ -521,7 +521,7 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
         if (
             not envs.SGLANG_NPU_DSA_FUSED_DRAFT_METADATA.get()
             or topk != 1
-            or speculative_num_steps != 4
+            or speculative_num_steps < 2
         ):
             return
         attention = self.attn_backends[0]
@@ -531,7 +531,7 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
             getattr(config, "model_type", None) == "glm5_next_text"
             and attention.page_size == 128
             and attention.dsa_index_kpool == 4
-            and attention.speculative_num_draft_tokens == 5
+            and attention.speculative_num_draft_tokens == speculative_num_steps + 1
             and attention.kv_cache_dtype == torch.bfloat16
             and attention.qk_rope_head_dim == 0
             and attention.attn_cp_size == 1
@@ -555,6 +555,7 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
         ):
             from .dsa_draft_metadata import destination_buffers, refresh_draft_metadata
 
+            # Match common_template: the final backend has no draft forward.
             backends = self.attn_backends[:-1]
             if in_capture:
                 super().init_forward_metadata_out_graph(forward_batch, in_capture=True)
@@ -567,7 +568,13 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
                     for row in buffers
                 ):
                     self._draft_metadata_buffers[bs] = metadata, buffers
-                    logger.info("DSA fused draft metadata enabled for bucket=%d", bs)
+                    logger.info(
+                        "DSA fused metadata for %d draft forwards in bucket=%d",
+                        len(backends),
+                        bs,
+                    )
+                else:
+                    self._draft_metadata_buffers.pop(bs, None)
                 return
 
             captured = self._draft_metadata_buffers.get(bs)

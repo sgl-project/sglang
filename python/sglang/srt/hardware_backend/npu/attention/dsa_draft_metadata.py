@@ -1,4 +1,4 @@
-"""Refresh the three DSA draft steps of a fixed D=5 NEXTN graph."""
+"""Refresh the DSA metadata for all draft forwards in a NEXTN graph."""
 
 import triton
 import triton.language as tl
@@ -12,18 +12,21 @@ def _write_step(
     seq_len,
     active_batch,
     pages,
-    seq_lens,
-    cache_lens,
-    blocks,
-    real_pages,
-    pool_pages,
-    query_ends,
-    key_lens,
-    tail_lens,
+    buffers,
     BLOCK_WIDTH: tl.constexpr,
     REAL_WIDTH: tl.constexpr,
     POOL_WIDTH: tl.constexpr,
 ):
+    (
+        seq_lens,
+        cache_lens,
+        blocks,
+        real_pages,
+        pool_pages,
+        query_ends,
+        key_lens,
+        tail_lens,
+    ) = buffers
     tl.store(seq_lens + row, seq_len)
     tl.store(cache_lens + row, seq_len)
     tl.store(query_ends + row, tl.minimum(row + 1, active_batch))
@@ -55,30 +58,7 @@ def _refresh(
     slot_table,
     base_max_len,
     active_batch,
-    seq0,
-    cache0,
-    block0,
-    real0,
-    pool0,
-    q0,
-    key0,
-    tail0,
-    seq1,
-    cache1,
-    block1,
-    real1,
-    pool1,
-    q1,
-    key1,
-    tail1,
-    seq2,
-    cache2,
-    block2,
-    real2,
-    pool2,
-    q2,
-    key2,
-    tail2,
+    step_buffers,
     TABLE_STRIDE: tl.constexpr,
     TABLE_WIDTH: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
@@ -90,74 +70,32 @@ def _refresh(
     columns = tl.arange(0, TILE)
     slot = tl.load(slots + row).to(tl.int64)
     raw_len = tl.load(seq_lens + row)
-    pages0 = (tl.minimum(base_max_len + 1, TABLE_WIDTH) + 127) >> 7
-    pages1 = (tl.minimum(base_max_len + 2, TABLE_WIDTH) + 127) >> 7
-    pages2 = (tl.minimum(base_max_len + 3, TABLE_WIDTH) + 127) >> 7
+    # The tuple holds the addresses bound at capture. Its arity is known
+    # at compile time, so each graph depth gets one unrolled kernel.
+    max_pages = (tl.minimum(base_max_len + len(step_buffers), TABLE_WIDTH) + 127) >> 7
     gathered = (
         tl.load(
             slot_table + slot * TABLE_STRIDE + columns * 128,
-            mask=columns < pages2,
+            mask=columns < max_pages,
             other=0,
         ).to(tl.int32)
         >> 7
     )
-    _write_step(
-        row,
-        columns,
-        gathered,
-        raw_len + 1,
-        active_batch,
-        pages0,
-        seq0,
-        cache0,
-        block0,
-        real0,
-        pool0,
-        q0,
-        key0,
-        tail0,
-        BLOCK_WIDTH,
-        REAL_WIDTH,
-        POOL_WIDTH,
-    )
-    _write_step(
-        row,
-        columns,
-        gathered,
-        raw_len + 2,
-        active_batch,
-        pages1,
-        seq1,
-        cache1,
-        block1,
-        real1,
-        pool1,
-        q1,
-        key1,
-        tail1,
-        BLOCK_WIDTH,
-        REAL_WIDTH,
-        POOL_WIDTH,
-    )
-    _write_step(
-        row,
-        columns,
-        gathered,
-        raw_len + 3,
-        active_batch,
-        pages2,
-        seq2,
-        cache2,
-        block2,
-        real2,
-        pool2,
-        q2,
-        key2,
-        tail2,
-        BLOCK_WIDTH,
-        REAL_WIDTH,
-        POOL_WIDTH,
-    )
+    for step in tl.static_range(len(step_buffers)):
+        offset = step + 1
+        pages = (tl.minimum(base_max_len + offset, TABLE_WIDTH) + 127) >> 7
+        _write_step(
+            row,
+            columns,
+            gathered,
+            raw_len + offset,
+            active_batch,
+            pages,
+            step_buffers[step],
+            BLOCK_WIDTH,
+            REAL_WIDTH,
+            POOL_WIDTH,
+        )
 
 
 def destination_buffers(metadata):
@@ -184,9 +122,7 @@ def refresh_draft_metadata(
         token_table,
         base_max_len,
         active_batch,
-        *buffers[0],
-        *buffers[1],
-        *buffers[2],
+        buffers,
         token_table.stride(0),
         token_table.shape[1],
         block_width,

@@ -1058,5 +1058,117 @@ class TestInitAndGetIndexer(CustomTestCase):
             backend.get_indexer_metadata(0, _make_forward_batch(ForwardMode.DECODE))
 
 
+class TestFusedDraftMetadataDispatch(CustomTestCase):
+    def make_backend(self, steps, drafts, topk=1):
+        model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="glm5_next_text")
+            )
+        )
+        table = torch.zeros((9, 512), dtype=torch.int32)
+
+        def make_attention(_, speculative_step_id):
+            return SimpleNamespace(
+                speculative_step_id=speculative_step_id,
+                speculative_num_draft_tokens=drafts,
+                needs_cpu_seq_lens=True,
+                page_size=128,
+                dsa_index_kpool=4,
+                kv_cache_dtype=torch.bfloat16,
+                qk_rope_head_dim=0,
+                attn_cp_size=1,
+                dsa_dcp_target=False,
+                is_hybrid_swa=False,
+                use_sliding_window_kv_pool=False,
+                use_flash_mla=False,
+                use_paged_mtp=False,
+                use_quant_flash_attn=False,
+                req_to_token_pool=SimpleNamespace(req_to_token=table),
+                graph_metadata={},
+                init_forward_metadata_out_graph=MagicMock(),
+            )
+
+        with (
+            patch.object(
+                AscendDSAAttnMultiStepDraftBackend,
+                "backend_cls",
+                MagicMock(side_effect=make_attention),
+            ),
+            patch.object(dsa_mod, "is_npu_arch35", return_value=True),
+            dsa_mod.envs.SGLANG_NPU_DSA_FUSED_DRAFT_METADATA.override(True),
+        ):
+            return AscendDSAAttnMultiStepDraftBackend(model_runner, topk, steps)
+
+    def test_capture_replay_uses_only_backends_with_draft_forward(self):
+        refresh = MagicMock()
+        module = _module(
+            f"{dsa_mod.__package__}.dsa_draft_metadata",
+            destination_buffers=lambda metadata: metadata.buffers,
+            refresh_draft_metadata=refresh,
+        )
+        with patch.dict(sys.modules, {module.__name__: module}):
+            for steps in (2, 4, 5, 7):
+                for bucket in (1, 8):
+                    with self.subTest(draft_width=steps + 1, bucket=bucket):
+                        multi = self.make_backend(steps, steps + 1)
+                        captured = []
+                        for backend in multi.attn_backends[:-1]:
+                            meta = SimpleNamespace(
+                                buffers=(
+                                    torch.zeros(bucket),
+                                    torch.zeros(bucket),
+                                    torch.zeros(bucket, 4),
+                                    torch.zeros(bucket, 4),
+                                )
+                            )
+                            backend.graph_metadata[bucket] = meta
+                            captured.append(meta)
+
+                        batch = _make_forward_batch(
+                            ForwardMode.DECODE,
+                            batch_size=bucket,
+                            req_pool_indices=torch.arange(bucket - 1, -1, -1),
+                            seq_lens=torch.full((bucket,), 127, dtype=torch.int32),
+                            seq_lens_cpu=torch.full((bucket,), 127, dtype=torch.int32),
+                            seq_lens_sum=127 * bucket,
+                            spec_info=object(),
+                            ragged_verify_layout=None,
+                        )
+                        multi.init_forward_metadata_out_graph(batch, in_capture=True)
+                        multi.init_forward_metadata_out_graph(batch)
+                        batch.forward_mode = ForwardMode.IDLE
+                        multi.init_forward_metadata_out_graph(batch)
+
+                        self.assertEqual(refresh.call_count, 2)
+                        for call, active in zip(
+                            refresh.call_args_list, (bucket, 0), strict=True
+                        ):
+                            buffers, slots, lengths, _, max_len, real_batch = call.args
+                            self.assertEqual(len(buffers), steps - 1)
+                            for row, meta in zip(buffers, captured, strict=True):
+                                self.assertIs(row, meta.buffers)
+                            torch.testing.assert_close(slots, batch.req_pool_indices)
+                            torch.testing.assert_close(lengths, batch.seq_lens)
+                            self.assertEqual((max_len, real_batch), (127, active))
+                        refresh.reset_mock()
+
+                        for backend, meta in zip(
+                            multi.attn_backends[:-1], captured, strict=True
+                        ):
+                            backend.init_forward_metadata_out_graph.assert_called_once()
+                            self.assertIs(backend.forward_metadata, meta)
+                            self.assertTrue(backend.graph_mode)
+                        multi.attn_backends[
+                            -1
+                        ].init_forward_metadata_out_graph.assert_not_called()
+
+    def test_fuse_only_nonempty_single_chain(self):
+        for steps, drafts, topk in ((1, 2, 1), (4, 6, 1), (5, 6, 2)):
+            with self.subTest(steps=steps, drafts=drafts, topk=topk):
+                self.assertFalse(
+                    self.make_backend(steps, drafts, topk)._fused_draft_metadata
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
