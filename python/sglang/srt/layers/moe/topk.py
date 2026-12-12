@@ -576,8 +576,10 @@ def _simulate_balanced_routing(
 
     Round-robin deals each shard's slots ``t * k + j`` over the ``num_ranks``
     EP ranks in order, with shard ``r`` starting at rank ``r`` (spread evenly
-    when there are fewer shards than ranks) and at expert ``r`` within every
-    rank. Nothing cross-shard is read, so the result is the same under eager,
+    when there are fewer shards than ranks) and at a rotated local expert
+    within every rank (widened when ``num_experts`` exceeds the span covered
+    by unit expert stepping plus ``rank_rotation``). Nothing cross-shard is
+    read, so the result is the same under eager,
     CUDA-graph replay and two-batch overlap. Per-EP-rank load: a shard's own
     load differs by at most one slot across ranks, and is exact when its
     ``tokens * k`` is a multiple of ``num_ranks``; the total over shards is
@@ -606,7 +608,16 @@ def _simulate_balanced_routing(
     rank_rotation = (
         token_shard_rank * max(num_ranks, num_token_shards)
     ) // num_token_shards
-    expert_rotation = token_shard_rank * num_ranks
+    # Unit expert stepping combined with rank_rotation already spans
+    # num_token_shards * num_ranks + max(num_ranks, num_token_shards) slots;
+    # only widen beyond that span, snapping below the uniform slot target so
+    # rank_rotation's starting rank (mod num_ranks) is preserved.
+    unit_span = num_token_shards * num_ranks + max(num_ranks, num_token_shards)
+    if num_experts > unit_span:
+        target = (token_shard_rank * num_experts) // num_token_shards
+        expert_rotation = ((target - rank_rotation) // num_ranks) * num_ranks
+    else:
+        expert_rotation = token_shard_rank * num_ranks
     deal_offset = (
         (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
     )
