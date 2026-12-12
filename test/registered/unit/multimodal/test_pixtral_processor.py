@@ -25,6 +25,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultiModalProcessorOutput,
@@ -33,7 +34,6 @@ from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
 )
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
-from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
 )
