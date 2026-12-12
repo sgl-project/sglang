@@ -47,6 +47,7 @@ class KernelBackend(str, Enum):
     HELION = "helion"
     TLX = "tlx"  # Triton Low-Level Extensions: facebookexperimental/triton, or Triton + the uTLX plugin
     KDA = "KDA"  # Kernel Design Agents generated implementation
+    VIBECUDA = "vibecuda"  # VibeCUDA optimized implementation
     CAKE = "cake"  # Cake-generated implementation, distributed by FlashInfer
     PLUGIN = "plugin"  # out-of-tree kernel library (plugin_kernels)
     FLASHINFER = "flashinfer"

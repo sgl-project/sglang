@@ -41,6 +41,7 @@ from sglang.kernels.ops.diffusion import (
     try_flux2_token_cat_fp8,
     try_flux2_token_cat_nvfp4,
     try_fused_flux2_qkv_epilogue,
+    try_fused_flux2_qkv_epilogue_vibecuda,
     xpu_gated_resnorm,
     xpu_layernorm_modulate,
 )
@@ -866,7 +867,17 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 and cos_sin_cache is not None
                 and sp_txt_pad == 0
             ):
-                joint_qkv = try_fused_flux2_qkv_epilogue(
+                backend = envs.SGLANG_DIFFUSION_FLUX2_QKV_EPILOGUE_BACKEND
+                if backend == "vibecuda":
+                    qkv_epilogue = try_fused_flux2_qkv_epilogue_vibecuda
+                elif backend == "kda":
+                    qkv_epilogue = try_fused_flux2_qkv_epilogue
+                else:
+                    raise ValueError(
+                        "SGLANG_DIFFUSION_FLUX2_QKV_EPILOGUE_BACKEND must be "
+                        f"'kda' or 'vibecuda', got {backend!r}"
+                    )
+                joint_qkv = qkv_epilogue(
                     query,
                     key,
                     value,
@@ -881,6 +892,16 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                     self.norm_q.variance_epsilon,
                     self.norm_added_q.variance_epsilon,
                 )
+                if (
+                    backend == "vibecuda"
+                    and joint_qkv is None
+                    and not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    raise RuntimeError(
+                        "The explicitly selected VibeCUDA FLUX.2 QKV epilogue "
+                        "does not support this architecture or input contract"
+                    )
 
             if joint_qkv is None:
                 if self.use_fused_qkv_epilogue:

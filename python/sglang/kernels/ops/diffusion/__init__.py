@@ -37,6 +37,12 @@ _CPU = frozenset({CapabilityRequirement.CPU})
 _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
 _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
 _HIP = frozenset({CapabilityRequirement.HIP})
+_CUDA_SM100_SM103 = frozenset(
+    {
+        CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
+        CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
+    }
+)
 _CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
 # Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
 _CUDA_SM9X_SM10X = frozenset(
@@ -451,6 +457,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit:try_fused_flux2_qkv_epilogue",
         _CUDA,
+    ),
+    (
+        "diffusion.flux2_qkv_epilogue",
+        KernelBackend.VIBECUDA,
+        "rope.flux2_qkv_epilogue_vibecuda:try_fused_flux2_qkv_epilogue_vibecuda",
+        _CUDA_SM100_SM103,
     ),
     (
         "diffusion.flux2_token_cat_fp8",
@@ -951,6 +963,7 @@ _EXPORTS: dict[str, str] = {
     # Rotary embeddings and the QK-norm chains fused around them
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
+    "try_fused_flux2_qkv_epilogue_vibecuda": "rope.flux2_qkv_epilogue_vibecuda",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
     "joint_qkv_cat": "layout.joint_qkv_cat_triton",
     "can_use_ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
