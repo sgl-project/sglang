@@ -79,6 +79,8 @@ pub struct RuntimeConfig {
     pub server_args: Arc<ServerArgs>,
     /// A model package's keys for native `/generate` frames.
     pub generate_hook: Option<Arc<dyn crate::GenerateHook>>,
+    /// A model package's check or edit of native `/generate` bodies.
+    pub generate_body_hook: Option<Arc<dyn crate::GenerateBodyHook>>,
     /// A model package's admission check on every client generation.
     pub generate_validator: Option<Arc<dyn crate::GenerateValidator>>,
     /// A model package's hook on every abort that names live requests.
@@ -96,6 +98,7 @@ impl Default for RuntimeConfig {
             rust_server_args: RustServerServerArgs::default(),
             server_args: Arc::new(ServerArgs::default()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -607,12 +610,27 @@ impl Default for ServerArgs {
     }
 }
 
+/// A route's auth level, Python's `AuthLevel` (`sglang.srt.utils.auth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLevel {
+    Normal,
+    AdminOptional,
+    AdminForce,
+}
+
 /// The server's API keys. An empty key is no key, as in Python, whose checks
 /// test the keys' truthiness. `Debug` does not print them.
+///
+/// `declared_levels` are an embedding package's own declarations of a route's
+/// auth level (`Server::start_with_extensions`), by the route's path. A
+/// declared level wins over the route's entry in `auth_levels.json`, as a
+/// level that a package writes to Python's `AUTH_LEVELS` at install does.
 #[derive(Clone, Default)]
 pub struct ApiKeys {
     pub api_key: Option<String>,
     pub admin_api_key: Option<String>,
+    pub declared_levels: HashMap<String, AuthLevel>,
 }
 
 impl ApiKeys {
@@ -621,6 +639,7 @@ impl ApiKeys {
         Self {
             api_key: non_empty(api_key),
             admin_api_key: non_empty(admin_api_key),
+            declared_levels: HashMap::new(),
         }
     }
 }
@@ -633,6 +652,7 @@ impl std::fmt::Debug for ApiKeys {
                 "admin_api_key",
                 &self.admin_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("declared_levels", &self.declared_levels)
             .finish()
     }
 }

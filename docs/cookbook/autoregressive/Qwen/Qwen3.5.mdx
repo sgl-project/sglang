@@ -1084,7 +1084,7 @@ python -m sglang.launch_server \
 #### 5.2.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3.5-397B-A17B \
   --dataset-name random \
@@ -1139,7 +1139,7 @@ Max ITL (ms):                            58.03
 #### 5.2.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3.5-397B-A17B \
   --dataset-name random \
@@ -1198,7 +1198,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 #### 5.3.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -1220,7 +1220,7 @@ TODO
 #### 5.3.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \

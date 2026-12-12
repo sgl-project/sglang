@@ -164,7 +164,7 @@ class TestNightlyDeepseekV32MTPPerformance(unittest.TestCase):
         # Set the report header for this test
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Run benchmark for MTP variant."""
         try:
             result_tuple = _run_benchmark_with_timeout(

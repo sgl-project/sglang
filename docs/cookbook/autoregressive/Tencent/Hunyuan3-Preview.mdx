@@ -546,7 +546,7 @@ TODO — replace with real tool-call accuracy after benchmark run on Hy3-preview
 - Benchmark Command:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model tencent/Hy3-preview \
   --dataset-name random \
@@ -567,7 +567,7 @@ TODO — replace with real low-concurrency output on Hy3-preview (BF16).
 - Benchmark Command:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model tencent/Hy3-preview \
   --dataset-name random \

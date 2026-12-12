@@ -149,7 +149,8 @@ export const config = {
             // requests skip it.
             ...(config.isAmd(s) ? ["--speculative-use-block-verification"] : []),
           ],
-          // The draft KV ring is opt-in; every NVIDIA recipe here can serve it, and under PD
+          // The draft KV ring is on by default; every NVIDIA recipe here can serve it, so =1
+          // makes a launch that cannot fail instead of falling back. Under PD
           // both roles must set it.
           env: (s) => (config.isAmd(s) ? [] : ["SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1"]),
           hints: (s) =>
@@ -273,7 +274,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

@@ -360,6 +360,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             check_pending=MagicMock(return_value=False)
         )
         scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+        scheduler.kv_release_gate = None
         scheduler.external_corpus_manager = None
         scheduler.enable_unified_cache_external_linker = False
 
@@ -383,6 +384,9 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         def gather_errors(errors, local_error, **_kwargs):
             errors[:] = [local_error, remote_error]
 
+        def reduce_failed_flag(flag, **_kwargs):
+            flag.fill_(max(int(flag.item()), int(remote_error is not None)))
+
         with (
             patch.object(
                 scheduler_module, "TokenizedGenerateReqInput", TokenizedRequest
@@ -400,6 +404,12 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             ),
             patch.object(
                 scheduler_module.torch.distributed, "get_world_size", return_value=2
+            ),
+            patch.object(scheduler_module, "get_shm_exchange", return_value=None),
+            patch.object(
+                scheduler_module.torch.distributed,
+                "all_reduce",
+                side_effect=reduce_failed_flag,
             ),
             patch.object(
                 scheduler_module.torch.distributed,
