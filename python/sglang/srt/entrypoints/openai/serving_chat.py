@@ -29,7 +29,7 @@ class ThinkingMode(str, Enum):
 
 
 import jinja2
-import orjson
+import meteorjson
 from fastapi import Request
 
 try:
@@ -43,7 +43,7 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
     jinja2.TemplateError,
     TypeError,
 ) + _MISTRAL_COMMON_ERRORS
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from sglang.srt.entrypoints.openai import (
@@ -156,7 +156,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_in_grammar,
     set_request_reasoning_open,
 )
-from sglang.srt.utils.json_response import model_json_response
+from sglang.srt.utils.json_response import ORJSONResponse, model_json_response
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 
 if TYPE_CHECKING:
@@ -214,8 +214,8 @@ def normalize_tool_content(role: str, content):
 def parse_tool_call_arguments(arguments: str) -> dict[str, Any]:
     """Parse OpenAI tool call arguments for chat templates."""
     try:
-        parsed_arguments = orjson.loads(arguments)
-    except orjson.JSONDecodeError as exc:
+        parsed_arguments = meteorjson.loads(arguments)
+    except meteorjson.JSONDecodeError as exc:
         raise ValueError(
             "Assistant tool call function.arguments must be valid JSON."
         ) from exc
@@ -2431,7 +2431,7 @@ class OpenAIServingChat(OpenAIServingBase):
         if use_cache:
             try:
                 # Key order is part of the key: templates render dicts in their given order.
-                cache_key = orjson.dumps(
+                cache_key = meteorjson.dumps(
                     (
                         getattr(
                             self.tokenizer_manager.tokenizer,
@@ -3560,7 +3560,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason["type"] = "tool_calls"
                 finish_reason["matched"] = None
             try:
-                tool_call_data = orjson.loads(text)
+                tool_call_data = meteorjson.loads(text)
                 if isinstance(tool_call_data, dict):
                     tool_call_data = [tool_call_data]
                 if not isinstance(tool_call_data, list):

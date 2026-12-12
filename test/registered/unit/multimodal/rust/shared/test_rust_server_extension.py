@@ -1289,9 +1289,9 @@ class TestRustServerExtension(CustomTestCase):
     def test_customized_info_goes_out_as_python_responses_render_it(self):
         """The egress sends customized_info as the JSON Python's responses
         render: numpy values as lists (float32 at its own precision), NaN as
-        null, non-string keys as strings; a value orjson has no form for (bytes,
-        which fail a Python response) as its `str`. Even a batch orjson cannot
-        encode goes out, without its customized_info."""
+        null, non-string keys as strings; a value meteorjson has no form for
+        (bytes, which fail a Python response) as its `str`. Even a batch
+        meteorjson cannot encode goes out, without its customized_info."""
         import msgspec
         import numpy as np
 

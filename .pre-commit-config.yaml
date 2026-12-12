@@ -81,6 +81,11 @@ repos:
           docs_new/ was renamed to docs/. Move these changes under docs/ instead.
         language: fail
         files: ^docs_new/
+      - id: forbid-orjson
+        name: reject orjson and FastAPI's ORJSONResponse (use meteorjson)
+        entry: python3 scripts/lint/check_no_orjson.py
+        language: system
+        types: [python]
       - id: check-chinese-characters
         name: check chinese characters in multimodal_gen
         entry: >-

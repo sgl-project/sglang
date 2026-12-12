@@ -11,10 +11,9 @@ from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
-import orjson
+import meteorjson
 import pybase64
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
 from PIL import Image
 
 from sglang.srt.entrypoints.openai.serving_decisions import (
@@ -54,6 +53,7 @@ from sglang.srt.multimodal.media_io import (
     get_image_bytes,
 )
 from sglang.srt.runtime_context import get_schedule
+from sglang.srt.utils.json_response import ORJSONResponse
 
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
 _PAIR_LABELS = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
@@ -598,7 +598,7 @@ def _check_legend(question_id: str, view: QuestionView) -> None:
     try:
         # The same encoder and options as the real response.
         ORJSONResponse(content=response.model_dump())
-    except orjson.JSONEncodeError as e:
+    except meteorjson.JSONEncodeError as e:
         raise ValueError(f"a level cannot be returned in the legend: {e}") from e
 
 

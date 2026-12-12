@@ -1472,7 +1472,8 @@ class NativeOutputValidityTest(unittest.TestCase):
                     sys.modules,
                     {
                         "sglang.multimodal_gen.apps.webui": SimpleNamespace(
-                            run_sgl_diffusion_webui=Mock()
+                            require_gradio_json_redirect=Mock(),
+                            run_sgl_diffusion_webui=Mock(),
                         )
                     },
                 ),

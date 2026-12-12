@@ -789,7 +789,7 @@ ARG BUILD_TYPE=all
 ARG SETUPTOOLS_SCM_PRETEND_VERSION
 
 RUN pip install IPython \
-    && pip install orjson \
+    && pip install "meteorjson>=3.13.0,<4" \
     && pip install python-multipart \
     && pip install pybind11
 

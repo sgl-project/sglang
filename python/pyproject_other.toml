@@ -39,6 +39,7 @@ runtime_base = [
   "interegular",
   "IPython",
   "llguidance>=1.7.6,<2.0.0",
+  "meteorjson>=3.13.0,<4",
   "mistral_common>=1.11.5",
   "modelscope",
   "msgspec",
@@ -46,7 +47,6 @@ runtime_base = [
   "numpy",
   "openai==2.6.1",
   "openai-harmony==0.0.4",
-  "orjson",
   "packaging",
   "partial_json_parser",
   # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic.

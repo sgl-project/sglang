@@ -10,7 +10,7 @@ from json.decoder import WHITESPACE
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
-import orjson
+import meteorjson
 import partial_json_parser
 from jsonschema import Draft202012Validator
 from partial_json_parser.core.options import Allow
@@ -472,7 +472,7 @@ def _partial_json_loads(input_str: str, flags: Allow) -> Tuple[Any, int]:
 
 def _is_complete_json(input_str: str) -> bool:
     try:
-        orjson.loads(input_str)
+        meteorjson.loads(input_str)
         return True
     except JSONDecodeError:
         return False

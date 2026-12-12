@@ -1,4 +1,4 @@
-import orjson
+import meteorjson
 
 from sglang.srt.entrypoints.openai.protocol import ToolChoice
 from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallItem
@@ -143,7 +143,7 @@ class IQuestQ1JsonToolParser(JsonArrayParser):
         return True
 
     def detect_and_parse(self, text, tools):
-        value = orjson.loads(text)
+        value = meteorjson.loads(text)
         if self.tool_name is not None:
             if not isinstance(value, dict):
                 raise ValueError("Named tool arguments must be a JSON object.")
