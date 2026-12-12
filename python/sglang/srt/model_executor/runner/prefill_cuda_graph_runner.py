@@ -999,6 +999,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         *,
         num_tokens: Optional[int] = None,
         raw_num_tokens: Optional[int] = None,
+        min_replay_num_tokens: Optional[int] = None,
     ):
         with (
             set_forward_batch(forward_batch),
@@ -1006,6 +1007,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 full_graph=self._is_full_backend,
                 raw_num_tokens=raw_num_tokens,
                 zero_padded_tail=self._zero_padded_tail(),
+                min_replay_num_tokens=min_replay_num_tokens,
             ),
             forward_context(
                 ForwardContext(attn_backend=self.model_runner.attn_backend),
@@ -1054,7 +1056,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         set_is_extend_in_batch(False)
 
-        with self._prefill_forward_context(forward_batch):
+        with self._prefill_forward_context(
+            forward_batch,
+            min_replay_num_tokens=self._min_replay_num_tokens(num_tokens),
+        ):
             pp_proxy_tensors = self._capture_pp_proxy_tensors(num_tokens)
             if self._uses_eager_prefill_tail():
                 # BCG / Full: capture the transformer body only.
@@ -1096,6 +1101,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 forward_batch,
                 **pp_kwargs,
             )
+
+    def _min_replay_num_tokens(self, num_tokens: int) -> Optional[int]:
+        """Real tokens a breakable replay of this bucket can carry.
+
+        The attention of a breakable graph runs eagerly on the real token
+        count, so layers captured into the graph must pick a layout valid for
+        every count the bucket can replay. Under DP attention a rank can hold
+        a single real token in a shared bucket. Otherwise the count follows
+        the padding rule in ``can_replay_locally``.
+        """
+        if self._is_full_backend:
+            return None
+        smaller_buckets = [n for n in self.capture_num_tokens if n < num_tokens]
+        if self.num_dp_ranks > 1 or not smaller_buckets:
+            return 1
+        return max(
+            smaller_buckets[-1] + 1,
+            _ceil_div(num_tokens, _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR),
+        )
 
     def _run_dummy_forward(self, num_tokens: int) -> None:
         """Build a dummy ForwardBatch at this shape, init attn metadata,

@@ -35,6 +35,7 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         runner.prefer_eager_mixed_prefill = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.capture_num_tokens = [4, 16]
+        runner.num_dp_ranks = 1
         runner.max_context_size = None
         runner.max_seq_len = None
         runner.max_num_tokens = 16
@@ -69,6 +70,21 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         runner = self._make_runner()
 
         self.assertTrue(runner.can_run_graph(self._make_forward_batch(8)))
+
+    def test_breakable_capture_reports_smallest_replayable_token_count(self):
+        """Layers captured into a breakable graph must suit every replay count."""
+        runner = self._make_runner()
+
+        self.assertEqual(runner._min_replay_num_tokens(4), 1)
+        self.assertEqual(runner._min_replay_num_tokens(16), 8)
+        # 16 real tokens replay the 16 bucket, so the 24 bucket starts at 17.
+        runner.capture_num_tokens = [4, 16, 24]
+        self.assertEqual(runner._min_replay_num_tokens(24), 17)
+        # Under DP attention a rank can hold one real token in any bucket.
+        runner.num_dp_ranks = 2
+        self.assertEqual(runner._min_replay_num_tokens(24), 1)
+        runner._is_full_backend = True
+        self.assertIsNone(runner._min_replay_num_tokens(16))
 
     def test_mixed_batch_uses_scoped_runner_policy(self):
         runner = self._make_runner()
