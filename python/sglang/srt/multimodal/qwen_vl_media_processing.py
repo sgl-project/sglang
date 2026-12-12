@@ -10,6 +10,9 @@ from torchvision.transforms import InterpolationMode
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.serving_preprocessing import (
+    is_cuda_out_of_memory,
+)
+from sglang.srt.multimodal.serving_preprocessing import (
     retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
 )
 from sglang.srt.utils import is_cpu
@@ -154,17 +157,22 @@ def smart_nframes(
 
 
 def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
-    """Decode frames, retrying on CPU after a CUDA failure when enabled.
+    """Decode frames, retrying on CPU after a CUDA memory failure when enabled.
 
-    RuntimeError is broader than CUDA OOM: the NVDEC failure is a plain
-    RuntimeError from torchcodec's C++ layer.  Only retry when the decoder
-    was configured for CUDA; a non-CUDA failure (corrupted video, decord)
-    re-raises.
+    Only a CUDA OOM in either spelling or a creation failure on the decode
+    stack — torchcodec reports those as plain RuntimeErrors with a bare
+    result code — retries, and only when the decoder was configured for
+    CUDA. Any other failure (corrupted video, decord) re-raises: a CPU
+    decode would hit the same error after the wasted cleanup.
     """
     try:
         return vr.get_frames_as_tensor(indices)
     except RuntimeError as e:
-        if not retry_on_cpu_after_gpu_oom or not vr.decodes_on_cuda:
+        if (
+            not retry_on_cpu_after_gpu_oom
+            or not vr.decodes_on_cuda
+            or not (is_cuda_out_of_memory(e) or "Failed to create" in str(e))
+        ):
             raise
         logger.warning(
             "CUDA video decoding failed, falling back to CPU. error=%s, frames=%d",
@@ -175,9 +183,15 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
         # chunks' CUDA tensors in a cycle refcounting cannot break; drop it
         # so the retry's empty_cache() can reclaim them.
         e.__traceback__ = None
+        failure = e
     # Outside the except block: the exception's traceback is released,
     # so the failed attempt's GPU tensors can be freed.
-    torch.cuda.empty_cache()
+    try:
+        torch.cuda.empty_cache()
+    except RuntimeError as cache_error:
+        # A sticky CUDA failure makes empty_cache raise its own error; raise
+        # the decode failure it was cleaning up after instead.
+        raise failure from cache_error
     vr = VideoDecoderWrapper(vr._source, device="cpu")
     return vr.get_frames_as_tensor(indices)
 

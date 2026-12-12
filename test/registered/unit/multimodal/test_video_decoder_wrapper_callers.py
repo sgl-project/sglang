@@ -141,12 +141,20 @@ class TestQwenVLCpuFallback(CustomTestCase):
         )
 
     def test_decode_error_retries_on_cpu(self):
-        """Retry fires for a bare "cuda" decoder and for a pinned "cuda:N" one."""
+        """Retry fires for both OOM spellings and the NVDEC creation failure,
+        on a bare "cuda" decoder and a pinned "cuda:N" one."""
+        errors = (
+            torch.cuda.OutOfMemoryError("CUDA out of memory"),
+            RuntimeError("CUDA error: out of memory"),
+            RuntimeError("Failed to create NVDEC decoder: 2"),
+            RuntimeError("Failed to create video parser: 2"),
+        )
         for device in ("cuda", "cuda:1"):
-            with self.subTest(device=device):
-                self._check_decode_error_retries_on_cpu(device)
+            for error in errors:
+                with self.subTest(device=device, error=str(error)):
+                    self._check_decode_error_retries_on_cpu(device, error)
 
-    def _check_decode_error_retries_on_cpu(self, device):
+    def _check_decode_error_retries_on_cpu(self, device, error):
         from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
 
         vr = self._make_cuda_vr(device)
@@ -155,7 +163,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
         def mock_decode(indices):
             calls.append(1)
             if len(calls) == 1:
-                raise RuntimeError("Failed to create NVDEC decoder: 2")
+                raise error
             return torch.from_numpy(_frames(16, 28, 56))
 
         vr.get_frames_as_tensor = mock_decode
@@ -270,6 +278,65 @@ class TestQwenVLCpuFallback(CustomTestCase):
             self.assertRaises(RuntimeError),
         ):
             self._run(vr, True)
+
+    def test_decode_error_non_memory_re_raises(self):
+        """A CUDA decoder's non-memory failure re-raises without the wasted
+        cleanup and CPU decode: a corrupt video fails the same way there."""
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        vr = self._make_cuda_vr()
+        decode_calls = []
+
+        def mock_decode(indices):
+            decode_calls.append(1)
+            raise RuntimeError("Invalid data found when processing input")
+
+        vr.get_frames_as_tensor = mock_decode
+
+        cpu_wrappers = []
+
+        def mock_wrapper(source, device="cpu", **kw):
+            cpu_wrappers.append(1)
+            return _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+
+        with (
+            patch(
+                "sglang.srt.multimodal.qwen_vl_media_processing.VideoDecoderWrapper",
+                mock_wrapper,
+            ),
+            patch("torch.cuda.empty_cache") as empty_cache,
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                _decode_frames(vr, [0, 1, 2], True)
+
+        self.assertIn("Invalid data", str(caught.exception))
+        self.assertEqual(len(decode_calls), 1)
+        self.assertEqual(cpu_wrappers, [])
+        empty_cache.assert_not_called()
+
+    def test_sticky_cuda_error_keeps_the_decode_failure(self):
+        """When empty_cache raises its own error on a sticky CUDA failure, the
+        decode failure is raised with the cache error as its cause."""
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        vr = self._make_cuda_vr()
+        vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
+            RuntimeError("Failed to create NVDEC decoder: 2")
+        )
+
+        with (
+            patch("sglang.srt.multimodal.qwen_vl_media_processing.logger"),
+            patch(
+                "torch.cuda.empty_cache",
+                side_effect=RuntimeError("CUDA error: unspecified device failure"),
+            ) as empty_cache,
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                _decode_frames(vr, [0, 1, 2], True)
+
+        empty_cache.assert_called_once()
+        self.assertIn("NVDEC", str(caught.exception))
+        self.assertIn("unspecified device failure", str(caught.exception.__cause__))
 
     def test_multi_video_partial_decode_fallback(self):
         """One video's CUDA decoder fails once among videos that never fail.
