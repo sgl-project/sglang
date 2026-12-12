@@ -63,6 +63,7 @@ from sglang.srt.configs.quant_utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     get_context,
@@ -537,6 +538,11 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
     if kimi_k31:
         return _kimi_k31_kv_cache_dtype(view)
 
+    # The rules below follow CUDA and ROCm kernels: the default by device
+    # capability, and the bfloat16 KV that the in-tree sink kernel needs.
+    if current_platform.is_out_of_tree():
+        return {}
+
     import torch
 
     major, _ = torch.cuda.get_device_capability()
@@ -714,6 +720,10 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared.get("dsa_topk_backend", view.dsa_topk_backend),
         )
         return declared
+
+    # Every backend below is a CUDA or ROCm kernel.
+    if current_platform.is_out_of_tree():
+        return {}
 
     import torch
 
