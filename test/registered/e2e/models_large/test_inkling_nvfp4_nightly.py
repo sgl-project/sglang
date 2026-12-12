@@ -90,7 +90,6 @@ class TestInklingSmallCacheConsistencyNightly(unittest.TestCase):
             page_size=128,
             fp4_gemm_runner_backend="flashinfer_trtllm",
             moe_runner_backend="flashinfer_trtllm_routed",
-            enable_torch_symm_mem=True,
             mamba_radix_cache_strategy="extra_buffer",
             swa_full_tokens_ratio=0.1,
             mamba_full_memory_ratio=0.1,
