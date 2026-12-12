@@ -42,6 +42,7 @@ import { GPTOSSDeployment } from "/src/snippets/autoregressive/gpt-oss-deploymen
 
 ### 3.2 Configuration Tips
 
+- **gpt-oss-120b on one H100 80GB:** To serve 120B on a single H100 instead of the 8-GPU command above, add `--mem-fraction-static 0.9`. The automatic value on this GPU is 0.83, which leaves no memory for the KV cache once the MXFP4 weights load, so the server exits with `Loaded weights leave no GPU memory for the KV cache`. At 0.9 the KV cache holds about 73K tokens, so a single request longer than that does not fit.
 - **Native web search:** Set `EXA_API_KEY` in the SGLang server environment to enable built-in web search (Exa). No `--tool-server` is required, and requests are tagged with `x-exa-integration: sglang`.
 - **Web search defaults:** `numResults=10`, search `type="auto"`, and `contents.highlights=true`. Override with `SGLANG_EXA_NUM_RESULTS`, `SGLANG_EXA_SEARCH_TYPE`, and `SGLANG_EXA_INCLUDE_HIGHLIGHTS`.
 - **Python tool:** Add `--tool-server demo` to enable the Python interpreter. Runs in a Docker sandbox by default; set `PYTHON_EXECUTION_BACKEND=UV` to run on the host (model-generated code executes locally — use with care).
