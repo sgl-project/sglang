@@ -618,6 +618,23 @@ class TestControllerUnifiedKeys(CustomTestCase):
             ],
         )
 
+    def test_file_rejects_unified_swa_before_hash_setup(self):
+        """A valid SWA plan must report the File limitation even without a native hash."""
+        controller = self._hybrid_controller()
+        suffixes, _ = self._hybrid_plans(controller)
+        controller.storage_config = SimpleNamespace(unified_suffixes=suffixes)
+        controller.prefetch_hits_sync_groups = []
+        with (
+            patch(
+                "sglang.srt.managers.cache_controller.ensure_native_hash",
+                side_effect=RuntimeError("native hash unavailable"),
+            ),
+            self.assertRaisesRegex(NotImplementedError, "sidecar pools"),
+        ):
+            controller._register_storage_backend(
+                storage_backend="file", host_pools=controller.mem_pool_host.entries
+            )
+
     def test_hybrid_unified_rejects_unsupported_sidecars_and_pp(self):
         with self.assertRaisesRegex(NotImplementedError, "SWA sidecar pools only"):
             self._hybrid_plans(self._hybrid_controller(PoolName.INDEXER))

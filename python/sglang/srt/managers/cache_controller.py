@@ -716,8 +716,6 @@ class HiCacheController:
 
         error = None
         try:
-            # The native hash extension can fail to build on just one host.
-            ensure_native_hash()
             if self.storage_config.unified_suffixes is not None:
                 for entry in self._unified_sidecar_entries():
                     if storage_backend == "file":
@@ -725,6 +723,8 @@ class HiCacheController:
                             "Unified file storage does not support sidecar pools."
                         )
                     self._check_unified_sidecar(entry)
+            # The native hash extension can fail to build on just one host.
+            ensure_native_hash()
             self.storage_backend = StorageBackendFactory.create_backend(
                 storage_backend, self.storage_config, self.storage_host_pool
             )
