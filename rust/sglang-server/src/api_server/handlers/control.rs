@@ -2,7 +2,6 @@
 //! fanned out to every DP rank, and the relay that serves another listener's
 //! request on the local scheduler.
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::message::ids::Rid;
@@ -608,22 +607,19 @@ impl CoreHandle {
 
     /// Relay an abort `/abort_request` served locally to every other DP
     /// rank's listener, as the scheduler's own `AbortReq` for the same public
-    /// `rid` (every request with `abort_all`). The listener of DP rank 0, the
-    /// one serving the deployment's base URL, relays, and so does any other
-    /// listener while it has relayed a generation to another rank
-    /// (`http::dp_relay`): each listener feeds only its own DP group and
-    /// tracks only its own generations, so an abort sent to the base URL, or
-    /// to the listener a generation was relayed from, reaches the rest only
-    /// this way; each serves it on its own registry
-    /// ([`CoreHandle::forward_control_req`]) and never relays it again. A no-op abort (no rid, not `abort_all`) is
+    /// `rid` (every request with `abort_all`). Only the listener of DP rank
+    /// 0, the one serving the deployment's base URL, relays: each listener
+    /// feeds only its own DP group and tracks only its own generations, so
+    /// an abort sent to the base URL reaches the rest only this way; each
+    /// serves it on its own registry ([`CoreHandle::forward_control_req`])
+    /// and never relays it again. A no-op abort (no rid, not `abort_all`) is
     /// not relayed, as it is not served. Best effort: the caller has already
     /// answered its client; each post is bounded by [`PEER_ABORT_TIMEOUT`],
     /// at most [`PEER_ABORT_MAX_IN_FLIGHT`] are in flight at once, and one
     /// line logs the ranks an abort did not reach.
     pub(crate) async fn abort_peers(&self, rid: String, abort_all: bool) {
         let peers = &self.inner.peer_endpoints;
-        let relays = self.inner.dp_rank == 0 || self.inner.relayed.load(Ordering::SeqCst) > 0;
-        if !relays || peers.is_empty() || (rid.is_empty() && !abort_all) {
+        if self.inner.dp_rank != 0 || peers.is_empty() || (rid.is_empty() && !abort_all) {
             return;
         }
         // `abort_all` names no request, but the relay routes its reply by the
@@ -848,7 +844,9 @@ mod tests {
     use crate::message::ids::Rid;
     use crate::message::io_struct::GetInternalStateReq;
     use crate::message::request::{GenerateRequest, Request};
+    use crate::tokenizer_manager::channel::PushedCounters;
     use bytes::Bytes;
+    use std::sync::Arc;
 
     /// `start_profile` resolves the body as Python's
     /// `TokenizerManager.start_profile`: a body `false` or an env knob not
@@ -910,6 +908,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -1035,6 +1034,7 @@ mod tests {
                 CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Vec::new(),
@@ -1093,8 +1093,7 @@ mod tests {
         }
         assert!(intake_rx.try_recv().is_err() && abort_rx.try_recv().is_err());
 
-        // Another rank's listener serves its own abort and relays nothing,
-        // unless it relayed a generation to another rank meanwhile.
+        // Another rank's listener serves its own abort and relays nothing.
         let seen_by_rank_1 = Arc::new(Mutex::new(Vec::new()));
         let (handle, _intake_rx, _abort_rx) = handle_at(
             1,
@@ -1103,14 +1102,6 @@ mod tests {
         handle.abort_peers("client-rid".into(), false).await;
         handle.abort_peers(String::new(), true).await;
         assert!(seen_by_rank_1.lock().unwrap().is_empty());
-        let relayed = handle.track_relayed();
-        handle.abort_peers("relayed-rid".into(), false).await;
-        drop(relayed);
-        handle.abort_peers("client-rid".into(), false).await;
-        assert!(matches!(
-            seen_by_rank_1.lock().unwrap().as_slice(),
-            [ControlRequest::AbortReq(abort)] if abort.get_rid() == "relayed-rid"
-        ));
 
         // At most `PEER_ABORT_MAX_IN_FLIGHT` posts run at once: one more
         // peer than that, each answering after a second, takes two.
@@ -1147,6 +1138,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 multimodal: false,
@@ -1341,11 +1333,15 @@ mod tests {
     }
 
     /// Pause holds this listener's generates before the schedulers hear of
-    /// it, continue releases them, and a relayed pause from another listener
-    /// does the same here after the local scheduler replied.
+    /// it, counted in `/v1/loads` while held, continue releases them, and a
+    /// relayed pause from another listener does the same here after the
+    /// local scheduler replied.
     #[tokio::test]
     async fn pause_and_continue_gate_generates_locally_and_through_the_relay() {
         let harness = Harness::unbounded(8);
+        harness
+            .handle
+            .set_pushed_counters(Arc::new(PushedCounters::default()));
         let bare =
             Bytes::from(rmp_serde::to_vec_named(&serde_json::json!({"success": true})).unwrap());
         let handle = harness.handle.clone();
@@ -1385,9 +1381,29 @@ mod tests {
                 )
                 .await
         });
+        let batch_handle = harness.handle.clone();
+        let parked_batch = tokio::spawn(async move {
+            let request = |input_ids| GenerateRequest {
+                rid: Rid::new(),
+                input_ids: Some(input_ids),
+                ..Default::default()
+            };
+            batch_handle
+                .generate_batch(
+                    vec![request(vec![1, 2]), request(vec![3, 4, 5])],
+                    ReceivedAs::without_headers(),
+                )
+                .await
+        });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(!parked.is_finished(), "generate waits while paused");
+        assert!(!parked_batch.is_finished(), "a batch waits while paused");
         assert!(harness.intake_rx.try_recv().is_err());
+        assert_eq!(harness.handle.pushed(), (3, 6), "held requests count");
+        // A held batch whose client is gone leaves the count.
+        parked_batch.abort();
+        assert!(parked_batch.await.is_err_and(|err| err.is_cancelled()));
+        assert_eq!(harness.handle.pushed(), (1, 1));
 
         let handle = harness.handle.clone();
         let (outcome, ()) = tokio::join!(handle.continue_generation(true), async {
@@ -1491,6 +1507,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: true,
                 multimodal: false,

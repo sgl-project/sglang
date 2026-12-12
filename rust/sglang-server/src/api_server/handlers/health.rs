@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use crate::message::ids::Rid;
-use crate::message::request::GenerateRequest;
+use crate::message::multimodal::MmItem;
+use crate::message::request::{GenerateRequest, MmData, RenderedChat};
 use crate::message::sampling::SamplingParams;
 
 use super::handle::CoreHandle;
@@ -12,6 +13,21 @@ use crate::api_server::core::{CoreError, CoreEvent, HealthStatus, ReceivedAs};
 /// Sentinel host that makes the KV connector no-op. Parity with
 /// `sglang.srt.disaggregation.utils.FAKE_BOOTSTRAP_HOST`.
 const FAKE_BOOTSTRAP_HOST: &str = "2.2.2.2";
+
+/// A VLM's startup warmup (Python `_execute_server_warmup`): its image, and
+/// the prompt of a user message with that image and "Describe the image.",
+/// rendered with the model's chat template.
+pub(crate) struct VlmWarmup {
+    pub(crate) prompt: VlmWarmupPrompt,
+    pub(crate) image: MmItem,
+}
+
+pub(crate) enum VlmWarmupPrompt {
+    /// Rendered by the launcher, for a template this server cannot render.
+    Text(String),
+    /// Rendered with the served chat template.
+    Rendered(Box<RenderedChat>),
+}
 
 impl CoreHandle {
     /// Confirm that scheduler output is moving. The response heartbeat is the
@@ -22,6 +38,9 @@ impl CoreHandle {
         // server sends no probe.
         if self.is_draining() {
             return Ok(HealthStatus::Draining);
+        }
+        if self.thread_panicked() {
+            return Ok(HealthStatus::ThreadPanicked);
         }
         if !self.is_serving() {
             return Ok(HealthStatus::NotReady);
@@ -90,6 +109,11 @@ impl CoreHandle {
             if let Some(probe) = &mut probe {
                 probe.drain_ready(&mut Vec::new());
             }
+            // A thread dying during the probe fails it too: the heartbeat may
+            // still move.
+            if self.thread_panicked() {
+                return Ok(HealthStatus::ThreadPanicked);
+            }
             if self.response_activity() != baseline {
                 self.inner.drain.set_unhealthy(false);
                 return Ok(HealthStatus::Healthy);
@@ -103,13 +127,32 @@ impl CoreHandle {
         }
     }
 
-    /// One generation mirroring the Python `_execute_server_warmup` text request;
-    /// VLMs warm only the text path. The caller decides readiness.
-    pub(crate) async fn warm_up(&self, skip_tokenizer_init: bool) -> Result<(), CoreError> {
-        let (text, input_ids) = if skip_tokenizer_init {
-            (None, Some(vec![10, 11, 12]))
-        } else {
-            (Some("The capital city of France is".to_string()), None)
+    /// One generation mirroring the Python `_execute_server_warmup` request:
+    /// a VLM's image and prompt, else its text request. The caller decides
+    /// readiness.
+    pub(crate) async fn warm_up(
+        &self,
+        skip_tokenizer_init: bool,
+        vlm: Option<VlmWarmup>,
+    ) -> Result<(), CoreError> {
+        let (text, input_ids, chat_prompt, mm) = match vlm {
+            Some(VlmWarmup { prompt, image }) => {
+                let mm = Some(Box::new(MmData {
+                    image_data: vec![image],
+                    ..Default::default()
+                }));
+                match prompt {
+                    VlmWarmupPrompt::Text(text) => (Some(text), None, None, mm),
+                    VlmWarmupPrompt::Rendered(rendered) => (None, None, Some(rendered), mm),
+                }
+            }
+            None if skip_tokenizer_init => (None, Some(vec![10, 11, 12]), None, None),
+            None => (
+                Some("The capital city of France is".to_string()),
+                None,
+                None,
+                None,
+            ),
         };
         let mut call = self
             .generate_internal(
@@ -117,6 +160,10 @@ impl CoreHandle {
                     rid: Rid::new(),
                     text,
                     input_ids,
+                    chat_prompt,
+                    mm,
+                    // Python's `/generate` default.
+                    logprob_start_len: -1,
                     sampling_params: SamplingParams {
                         max_new_tokens: Some(8),
                         temperature: 0.0,
@@ -156,6 +203,40 @@ mod tests {
     use crate::runtime::Runnable;
     use crate::tokenizer_manager::from_scheduler::{ActivityCounter, Dispatcher};
     use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
+
+    /// A runtime thread that dies of a panic while a probe waits fails that
+    /// probe, though scheduler output moves.
+    #[tokio::test]
+    async fn panic_during_a_probe_fails_it() {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, _abort_rx) = flume::unbounded();
+        let activity: ActivityCounter = Default::default();
+        let handle = configured_handle(
+            intake_tx,
+            abort_tx,
+            8,
+            activity.clone(),
+            true,
+            false,
+            Vec::new(),
+        );
+        let probe = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.probe_health(Duration::from_secs(5)).await.unwrap() }
+        });
+        let verdict = tokio::time::timeout(Duration::from_secs(10), async {
+            let _probe = accept_intake(intake_rx.recv_async().await.unwrap());
+            handle
+                .inner
+                .thread_panics
+                .record_thread_death("test-pool", &"injected panic");
+            activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            probe.await.unwrap()
+        })
+        .await
+        .expect("the probe was submitted and answered");
+        assert_eq!(verdict, HealthStatus::ThreadPanicked);
+    }
 
     /// A busy scheduler skips the probe and acknowledges it after its next step.
     /// The dispatcher counts the acknowledgement as scheduler output, so the
@@ -443,7 +524,7 @@ mod tests {
     async fn warm_up_succeeds_on_finished_generation() {
         let harness = Harness::unbounded(8);
         let handle = harness.handle.clone();
-        let warm_up = tokio::spawn(async move { handle.warm_up(false).await });
+        let warm_up = tokio::spawn(async move { handle.warm_up(false, None).await });
 
         let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
         let RequestKind::Generate(warmup) = &request.kind else {
@@ -482,7 +563,7 @@ mod tests {
             true,
             Vec::new(),
         );
-        let warm_up = tokio::spawn(async move { handle.warm_up(true).await });
+        let warm_up = tokio::spawn(async move { handle.warm_up(true, None).await });
 
         let request = accept_intake(intake_rx.recv_async().await.unwrap());
         let RequestKind::Generate(warmup) = &request.kind else {

@@ -248,20 +248,10 @@ class RequestStage:
         level=3,
         metrics_is_observed=True,
     )
-    DECODE_QUICK_FINISH = RequestStageConfig(
-        "quick_finish",
-        level=1,
-        metrics_is_observed=True,
-    )
 
     # speculative decode
     SPEC_DRAFT = RequestStageConfig(
         "spec_draft",
-        level=2,
-    )
-
-    SPEC_VERIFY = RequestStageConfig(
-        "spec_verify",
         level=2,
     )
 
@@ -270,9 +260,6 @@ class RequestStage:
         "run_batch_cpu",
         level=4,
     )
-
-    # other
-    ANONYMOUS = RequestStageConfig("")
 
 
 @dataclass
@@ -430,6 +417,9 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
     api_server_dispatch_time: float = 0.0
     api_server_dispatch_finish_time: float = 0.0
     response_sent_to_client_time: float = 0.0
+    # A P/D decode: from its prefill's receipt of the request to created_time,
+    # which the TTFT metric adds (the router's x-override-pd-prefill-received-ts).
+    since_prefill_received: float = 0.0
 
     def set_created_time(self, ts=None):
         ts = ts or time.perf_counter()
@@ -667,6 +657,8 @@ class SchedulerOutputTimeStats(
     forward_entry_time: Optional[float] = None
     prefill_finished_time: Optional[float] = None
     queue_time: float = 0.0
+    # PD decode only: the first local prebuilt completion, after KV transfer.
+    decode_prebuilt_finish_time: Optional[float] = None
 
     def to_meta_info(self) -> Dict[str, float]:
         return {
@@ -717,6 +709,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     decode_prealloc_queue_entry_time: float = 0.0
     decode_transfer_queue_entry_time: float = 0.0
     decode_prebuilt_finish_time: float = 0.0
+    last_decode_prebuilt_finish_time: float = 0.0
 
     # bootstrap sub-phase tracking (PD disagg)
     bootstrap_done_time: float = 0.0
@@ -733,7 +726,6 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     # speculative decoding
     spec_draft_start_time: float = 0.0
-    spec_verify_start_time: float = 0.0
 
     # other
     transfer_speed_gb_s: float = 0.0
@@ -757,6 +749,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             queue_time=self.get_queueing_time(),
             forward_entry_time=_stamped_realtime(self.forward_entry_time),
             prefill_finished_time=_stamped_realtime(self.prefill_finished_time),
+            decode_prebuilt_finish_time=_stamped_realtime(
+                self.decode_prebuilt_finish_time
+            ),
             storage_prefetch_wait=_finished_wait(
                 self.storage_prefetch_wait_s, self._storage_prefetch_wait
             ),
@@ -780,10 +775,6 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         if self.trace_ctx.tracing_enable:
             stage = RequestStage.SPEC_DRAFT
             self.trace_slice(stage, self.spec_draft_start_time, ts)
-
-    def set_spec_verify_start_time(self, ts=None):
-        ts = ts or time.perf_counter()
-        self.spec_verify_start_time = ts
 
     def set_run_batch_cpu_start_time(self, ts=None, attrs=None):
         ts = ts or time.perf_counter()
@@ -963,7 +954,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         if self.enable_metrics or self.trace_ctx.tracing_enable:
             if last_time == 0.0:
                 if self.disagg_mode == DisaggregationMode.DECODE:
-                    last_time = self.decode_prebuilt_finish_time
+                    last_time = self.last_decode_prebuilt_finish_time
                 else:
                     if (
                         self.last_decode_scheduled_time
@@ -1148,7 +1139,11 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_decode_prebuilt_finish_time(self, ts=None):
         ts = ts or time.perf_counter()
-        self.decode_prebuilt_finish_time = ts
+        # A retraction rebootstrap re-runs this method. Don't overwrite the stamp so
+        # timing stays relative to the first token rather than the rebootstrap.
+        if self.decode_prebuilt_finish_time == 0.0:
+            self.decode_prebuilt_finish_time = ts
+        self.last_decode_prebuilt_finish_time = ts
 
         stage = RequestStage.DECODE_FAKE_OUTPUT
         self.observe_per_stage_req_latency(stage, ts - self.last_forward_entry_time)
@@ -1365,8 +1360,4 @@ def flush_trace_batch(reqs: List[Any]):
     if reqs is None or not get_global_tracing_enabled():
         return
     for req in reqs:
-        time_stats = getattr(req, "time_stats", None)
-        if time_stats is not None:
-            trace_ctx = getattr(time_stats, "trace_ctx", None)
-            if trace_ctx is not None:
-                trace_ctx.flush()
+        req.time_stats.trace_ctx.flush()
