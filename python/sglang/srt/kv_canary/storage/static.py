@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.memory_pool import (
     KVCache,
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
+    MHATokenToKVPoolMXFP8,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
@@ -68,7 +69,8 @@ class StaticCanaryStorage:
         """Which copy paths carry ``pool``'s labels: none for DeepSeek-V4,
         whose labels cover one of its sub-pools; PD for any other served pool;
         the retraction backup where the label wrapper handles the pool's CPU
-        copy."""
+        copy and that copy moves every per-slot buffer the pool's reader
+        needs."""
         if isinstance(pool, DeepSeekV4TokenToKVPool):
             return CanaryCarriage(pd=False, retraction=False)
         return CanaryCarriage(pd=True, retraction=_retraction_carried(pool))
@@ -179,11 +181,24 @@ def _retraction_carried(pool: KVCache) -> bool:
 
 
 def _copy_carries_labels(sub_pool: object, *, window: bool) -> bool:
-    # An NHD MHA pool copies a list of [K, V(, scales)] chunks per layer. An HND
-    # pool refuses its copy; a vectorized_5d one indexes its pages by slot.
+    # An NHD MHA pool copies a list of [K, V] chunks per layer, with an FP4
+    # pool's per-token scales after them, MXFP8's [K, V, scales]. An HND pool
+    # refuses its copy; a vectorized_5d one indexes its pages by slot.
     if isinstance(sub_pool, MHATokenToKVPool):
-        return sub_pool.kv_cache_layout == "nhd"
+        return sub_pool.kv_cache_layout == "nhd" and _copy_carries_scales(sub_pool)
     return False
+
+
+def _copy_carries_scales(pool: MHATokenToKVPool) -> bool:
+    """Whether ``pool``'s CPU copy moves every per-slot scale its reader
+    needs. The MHA copy moves K and V with the per-token scales an FP4 pool
+    keeps; MXFP8's moves its block scales with them. Scales a quantization
+    method keeps in the native layout are left behind: a restore would pair
+    the labels with K and V read against the destination slots' old
+    scales."""
+    if isinstance(pool, (MHATokenToKVPoolMXFP8, MHATokenToKVPoolFP4)):
+        return True
+    return pool.native_k_scale_buffer is None
 
 
 def _dsv4_window_band(

@@ -11,8 +11,17 @@ from sglang.srt.kv_canary.gate import (
 )
 from sglang.srt.kv_canary.storage.api import CanaryCarriage
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4MXBlock16KVCacheMethod,
+    NVFP4KVCacheMethod,
+    UnquantizedKVCacheMethod,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    MHATokenToKVPoolFP4,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -24,6 +33,30 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 def _mha_pool(layout: str = "nhd") -> MHATokenToKVPool:
     pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
     pool.kv_cache_layout = layout
+    pool.quant_method = UnquantizedKVCacheMethod()
+    pool.k_scale_buffer = pool.native_k_scale_buffer = None
+    return pool
+
+
+def _scaled_mha_pool(*, linear: bool, native: bool) -> MHATokenToKVPool:
+    """An MHA pool whose FP4 quantization method keeps per-slot block scales:
+    token-linear, or in the native layout some backends read."""
+    pool = _mha_pool()
+    pool.quant_method = (
+        FP4MXBlock16KVCacheMethod()
+        if linear
+        else NVFP4KVCacheMethod(num_layers=1, device="cpu")
+    )
+    pool.k_scale_buffer = [object()] if linear else None
+    pool.native_k_scale_buffer = [object()] if native else None
+    return pool
+
+
+def _fp4_pool() -> MHATokenToKVPoolFP4:
+    pool = MHATokenToKVPoolFP4.__new__(MHATokenToKVPoolFP4)
+    pool.kv_cache_layout = "nhd"
+    pool.quant_method = UnquantizedKVCacheMethod()
+    pool.k_scale_buffer = [object()]
     return pool
 
 
@@ -187,6 +220,32 @@ class TestInstallGate(CustomTestCase):
         self.assertEqual(v4.count("PD"), 1)
         self.assertNotIn("retraction backup", v4)
 
+    def test_a_pd_decode_refuses_a_pool_whose_backup_drops_its_scales(self):
+        """Scales an FP4 KV cache keeps in the native layout are left behind
+        by its CPU copy: refused on a PD decode by name, taken on a PD
+        prefill. The copy carries per-token scales, so a pool keeping only
+        those is taken on both."""
+        native = _scaled_mha_pool(linear=False, native=True)
+        self.assertIn(
+            "the nvfp4 KV cache on a PD decode: its retraction backup does not "
+            "carry its labels",
+            self._refusal(pool=native, disaggregation_mode="decode"),
+        )
+        for pool, name, modes in (
+            (native, "nvfp4", ("prefill",)),
+            (
+                _scaled_mha_pool(linear=True, native=False),
+                "fp4_mx_block16",
+                ("prefill", "decode"),
+            ),
+            (_fp4_pool(), "MHATokenToKVPoolFP4", ("prefill", "decode")),
+        ):
+            for mode in modes:
+                with self.subTest(pool=name, mode=mode):
+                    refuse_unsupported_at_install(
+                        pool=pool, config=CanaryGateConfig(disaggregation_mode=mode)
+                    )
+
 
 class TestRetractionCarriage(CustomTestCase):
     def test_carriage_per_family(self):
@@ -197,7 +256,20 @@ class TestRetractionCarriage(CustomTestCase):
             (_mha_pool(), True),
             (_mha_pool("hnd"), False),
             (_mha_pool("vectorized_5d"), False),
+            # The MHA copy carries per-token scales, as FP4 keeps them, and
+            # leaves those of the native layout behind.
+            (_fp4_pool(), True),
+            (_scaled_mha_pool(linear=True, native=False), True),
+            (_scaled_mha_pool(linear=False, native=True), False),
+            (_scaled_mha_pool(linear=True, native=True), False),
             (_window_pool(full=_mha_pool(), window=_mha_pool()), True),
+            (_window_pool(full=_mha_pool(), window=_fp4_pool()), True),
+            (
+                _window_pool(
+                    full=_mha_pool(), window=_scaled_mha_pool(linear=False, native=True)
+                ),
+                False,
+            ),
         )
         for pool, retraction in cases:
             with self.subTest(pool=type(pool).__name__, retraction=retraction):
