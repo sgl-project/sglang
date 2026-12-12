@@ -433,8 +433,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             online_confidence=self._acceptance_estimator is not None,
         )
+        self._compact_attention_dp = False
+        # NPU validates once the target backend can declare its capability.
         if (
-            get_parallel().attn_dp_enabled
+            not _is_npu
+            and get_parallel().attn_dp_enabled
             and not self._draft_is_moe
             and self._verify_planner.is_compact_mode
             and self._decode_graph_allowed
@@ -787,6 +790,20 @@ class DSparkWorkerV2(BaseSpecWorker):
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
+        if self._verify_planner.is_compact_mode and get_parallel().attn_dp_enabled:
+            self._compact_attention_dp = getattr(
+                self.model_runner.attn_backend, "dspark_dsa_ragged_verify", False
+            )
+            if (
+                not self._compact_attention_dp
+                and not self._draft_is_moe
+                and self._decode_graph_allowed
+            ):
+                raise ValueError(
+                    "DSpark dense-draft compact verify under attention DP requires "
+                    "a target attention backend with compact DP graph support. "
+                    "Use SGLANG_RAGGED_VERIFY_MODE=static or disable decode graphs."
+                )
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
@@ -1067,11 +1084,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
     def _dp_verify_tier_num_tokens(self, batch: ScheduleBatch) -> Optional[int]:
-        if not (
-            self._draft_is_moe
-            and get_parallel().attn_dp_enabled
-            and batch.global_num_tokens is not None
-            and self._verify_planner.is_compact_mode
+        if batch.global_num_tokens is None or not (
+            self._compact_attention_dp
+            or (
+                self._draft_is_moe
+                and get_parallel().attn_dp_enabled
+                and self._verify_planner.is_compact_mode
+            )
         ):
             return None
         return dp_global_verify_tier_num_tokens(
@@ -1137,7 +1156,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         global_num_reqs = (
             max(batch.global_num_tokens)
-            if self._draft_is_moe
+            if (self._draft_is_moe or self._compact_attention_dp)
             and get_parallel().attn_dp_enabled
             and batch.global_num_tokens is not None
             else None

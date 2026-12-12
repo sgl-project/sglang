@@ -117,9 +117,14 @@ class NonCudaDecoderMixin:
     def bind_next(self, next_layer):
         if not self.hc_pre_from_prev_sublayer:
             return
-        self._next_layer = None
-        if isinstance(next_layer, NonCudaDecoderMixin) and next_layer.engram is None:
-            self._next_layer = next_layer
+        if (
+            not isinstance(next_layer, NonCudaDecoderMixin)
+            or next_layer.engram is not None
+        ):
+            next_layer = None
+        # Keep the mHC link out of the module tree so weight updates can find
+        # the successor's parameters under its own layer name.
+        object.__setattr__(self, "_next_layer", next_layer)
 
     def refresh_mhc_norm_weight_cache(self):
         super().refresh_mhc_norm_weight_cache()

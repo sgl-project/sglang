@@ -1,4 +1,4 @@
-//! The command line, mirroring `python/sglang/benchmark/serving.py`'s flags.
+//! The command line, mirroring `python/sglang/benchmark/server_traffic.py`'s flags.
 //!
 //! Every flag that this port implements keeps its Python spelling and default,
 //! so an existing command line runs here unchanged. Flags the Python script
@@ -60,7 +60,7 @@ pub enum DatasetName {
 #[serde(default, deny_unknown_fields)]
 #[command(
     name = "sglang-bench",
-    about = "Serving benchmark client (the Rust port of sglang.benchmark.serving)",
+    about = "Serving benchmark client (the Rust port of sglang.benchmark.server_traffic)",
     after_help = "Examples:\n  \
       sglang-bench --dataset-name random --num-prompts 20000 --random-input-len 1024 --random-output-len 512\n  \
       sglang-bench --backend sglang-oai-chat --dataset-name sharegpt --num-prompts 5000 --max-concurrency 512"
@@ -230,7 +230,7 @@ impl Default for Args {
 }
 
 impl Backend {
-    /// The Python `_BACKEND_API_PATHS` entry.
+    /// The Python `BACKEND_API_PATHS` entry.
     pub fn api_path(self) -> &'static str {
         match self {
             Self::Sglang | Self::SglangNative => "/generate",

@@ -234,7 +234,7 @@ Two fresh-process saved requests per configuration, after request warmup:
 
 Loading, warmup and profiling are excluded from these timings. The paired eager profiles remove 71 pinned host-to-device copies (13.07 GB, 278.86 ms on the profiled rank), with the same 77,045 kernel launches. All eight exact-quality outputs have pixel-identical video frames; audio differences are comparable to baseline repeat variability. These results cover this compact single-shot workload, rather than the default 121-frame or multi-shot memory-bank workload.
 
-Use `quality=exact` for this recipe. High-mode output did not pass the separate quality comparison; under BCG, warmup captures at the server's default level (`lossless`) unless `--warmup-sampling-params` sets `quality`, and a request at any other level runs eager. If a larger request exceeds available memory, return to auto residency or keep only selected components resident.
+Use `quality=exact` for this recipe. High-mode output did not pass the separate quality comparison. The BCG configuration above warms only `exact`; requests at other quality levels run eagerly with this configuration. If a larger request exceeds available memory, return to auto residency or keep only selected components resident.
 
 ## 5. Practical Tips
 

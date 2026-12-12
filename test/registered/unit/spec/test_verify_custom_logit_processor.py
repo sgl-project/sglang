@@ -30,6 +30,7 @@ from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.scheduler_test_utils import make_inflight_steps
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
@@ -192,7 +193,7 @@ class TestSamplingBarrier(CustomTestCase):
             )
             return batch, output_ids
 
-        queue = [
+        queue = make_inflight_steps(
             queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
             queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
             queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
@@ -203,10 +204,10 @@ class TestSamplingBarrier(CustomTestCase):
                 has_grammar=True,
                 is_prefill_only=True,
             ),
-        ]
+        )
         computed = []
         scheduler = SimpleNamespace(
-            result_queue=queue,
+            inflight_steps=queue,
             still_in_batch=lambda req: req is not left,
             _emits_output_at_grammar_barrier=lambda: False,
             batch_result_processor=SimpleNamespace(
