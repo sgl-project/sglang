@@ -98,6 +98,34 @@ class TestHipblasltRows(CustomTestCase):
                     self.assertEqual(out["M"].tolist(), kept)
 
 
+class TestInTreeCsvFormat(CustomTestCase):
+    """Without aiter: keys are unique per table across its files, and a hipBLASLt row names
+    the ROCm major.minor its solution index belongs to (the loader drops a row whose rocm
+    does not match the runtime's, so a malformed tag silently disables it everywhere)."""
+
+    def test_keys_unique_and_rocm_tags_well_formed(self):
+        for table in tables.TABLES:
+            csvs = table.csv_paths()
+            if not csvs:
+                continue
+            with self.subTest(table.name):
+                rows = pd.concat(
+                    [pd.read_csv(p, dtype={"rocm": str}) for p in csvs],
+                    ignore_index=True,
+                )
+                keys = tables.row_keys(rows, table.key_cols)
+                self.assertEqual(len(keys), len(set(keys)))
+                if "libtype" not in rows.columns or "rocm" not in rows.columns:
+                    continue
+                hipblaslt = rows["libtype"] == "hipblaslt"
+                tags = rows.loc[hipblaslt, "rocm"]
+                self.assertTrue(
+                    tags.fillna("").str.fullmatch(r"[1-9]\d*\.\d+").all(),
+                    sorted(set(tags.fillna("<empty>"))),
+                )
+                self.assertTrue(rows.loc[~hipblaslt, "rocm"].isna().all())
+
+
 def _aiter_commit() -> str:
     try:
         version = importlib.metadata.version("amd-aiter")
