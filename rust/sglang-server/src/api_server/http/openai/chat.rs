@@ -781,6 +781,7 @@ pub(crate) async fn unary_chat_response(
             reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
         };
         choices.push(ChatChoice {
+            token_ids: None,
             index: u32::try_from(index).unwrap_or(u32::MAX),
             message,
             finish_reason,
@@ -868,6 +869,7 @@ pub(crate) fn chat_event_stream(
                 data: Some(CreateChatCompletionStreamResponse {
                     id: response_id.clone(),
                     choices: vec![ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(None, Some(Role::Assistant), None, None),
                         finish_reason: None,
@@ -931,6 +933,7 @@ pub(crate) fn chat_event_stream(
                     want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
                 if !reasoning_text.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(None, None, None, Some(reasoning_text)),
                         finish_reason: None,
@@ -940,6 +943,7 @@ pub(crate) fn chat_event_stream(
                 }
                 if !normal_text.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(Some(normal_text), None, None, None),
                         finish_reason: None,
@@ -948,6 +952,7 @@ pub(crate) fn chat_event_stream(
                 }
             } else {
                 emitted.push(ChatChoiceStream {
+                    token_ids: None,
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     delta: chat_delta(
                         (!output.text.is_empty()).then_some(output.text),
@@ -967,6 +972,7 @@ pub(crate) fn chat_event_stream(
                 let (reasoning_tail, normal_tail) = reasoning_splitters[index].finish();
                 if !reasoning_tail.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(None, None, None, Some(reasoning_tail)),
                         finish_reason: None,
@@ -975,6 +981,7 @@ pub(crate) fn chat_event_stream(
                 }
                 if !normal_tail.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(Some(normal_tail), None, None, None),
                         finish_reason: None,
@@ -990,6 +997,7 @@ pub(crate) fn chat_event_stream(
                 Some(last) => last.finish_reason = finish_reason,
                 None if recipe_parses && finish_reason.is_none() => {}
                 None => emitted.push(ChatChoiceStream {
+                    token_ids: None,
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     delta: chat_delta(None, None, None, None),
                     finish_reason,
@@ -1105,6 +1113,7 @@ fn deepseek_choices(
     let mut choices = Vec::new();
     let mut choice = |delta, logprobs| {
         choices.push(ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason: None,

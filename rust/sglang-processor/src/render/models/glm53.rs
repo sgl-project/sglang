@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 
-use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
+use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
     continues_final_message, engine_message, normalize_tools, split_continuation,
 };
+use super::template_context::PreservedRequest;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -45,10 +46,11 @@ pub(crate) fn is_glm53(template: &str) -> bool {
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
     formatter: &PromptFormatter,
+    message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
-    let args = template_args(&request, defaults)?;
+    let mut args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -81,12 +83,9 @@ pub(crate) fn render(
         ));
     }
     let PromptFormatter::OAI(formatter) = formatter;
+    args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
-        .render(&TemplateRequest {
-            messages,
-            tools,
-            args,
-        })
+        .render(&PreservedRequest { tools, args })
         .map_err(|error| format!("{error:#}"))?;
     Ok((prompt, prefix))
 }
@@ -270,35 +269,6 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
-/// The template context SGLang builds, as the request Dynamo renders.
-struct TemplateRequest {
-    messages: Vec<Value>,
-    tools: Option<Vec<Value>>,
-    args: HashMap<String, Value>,
-}
-
-impl OAIChatLikeRequest for TemplateRequest {
-    fn model(&self) -> String {
-        String::new()
-    }
-
-    fn messages(&self) -> minijinja::Value {
-        minijinja::Value::from_serialize(&self.messages)
-    }
-
-    fn tools(&self) -> Option<minijinja::Value> {
-        self.tools.as_ref().map(minijinja::Value::from_serialize)
-    }
-
-    fn should_add_generation_prompt(&self) -> bool {
-        true
-    }
-
-    fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
-        Some(&self.args)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -311,7 +281,7 @@ mod tests {
         let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>";
         let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": template}));
         let formatter = formatter.unwrap();
-        assert!(matches!(formatter, ChatFormatter::Glm53(_)));
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
         assert_eq!(
             formatter.resolve_thinking(&mut None, false, false),
             Some(true)
