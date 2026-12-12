@@ -207,6 +207,51 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
         self.assertEqual(result, [first])
 
+    def _save_shard(self, name, tensors):
+        path = os.path.join(self.folder, name)
+        safetensors.torch.save_file(tensors, path)
+        return path
+
+    def test_tensor_in_two_shards_warns(self):
+        """A tensor stored in two shards loads whichever copy comes last, so
+        loading must not stay silent about it."""
+        shard1 = self._save_shard(
+            "model-00001-of-00002.safetensors",
+            {"w": torch.ones(2), "a": torch.ones(2)},
+        )
+        shard2 = self._save_shard(
+            "model-00002-of-00002.safetensors",
+            {"w": torch.zeros(2), "b": torch.ones(2)},
+        )
+        _write_index(
+            self.folder,
+            {
+                "w": "model-00001-of-00002.safetensors",
+                "a": "model-00001-of-00002.safetensors",
+                "b": "model-00002-of-00002.safetensors",
+            },
+        )
+
+        with self.assertLogs(weight_utils.logger, level="WARNING") as cm:
+            filter_duplicate_safetensors_files(
+                [shard1, shard2], self.folder, INDEX_NAME
+            )
+
+        message = "\n".join(cm.output)
+        self.assertIn("model-00002-of-00002.safetensors", message)
+        self.assertIn("w in", message)
+        self.assertIn("index: model-00001-of-00002.safetensors", message)
+
+    def test_shards_without_shared_tensors_do_not_warn(self):
+        shard1 = self._save_shard("first.safetensors", {"a": torch.ones(2)})
+        shard2 = self._save_shard("second.safetensors", {"b": torch.ones(2)})
+        _write_index(self.folder, {"a": "first.safetensors", "b": "second.safetensors"})
+
+        with self.assertNoLogs(weight_utils.logger, level="WARNING"):
+            filter_duplicate_safetensors_files(
+                [shard1, shard2], self.folder, INDEX_NAME
+            )
+
 
 class TestDownloadSafetensorsIndexFile(CustomTestCase):
     def test_gated_repo_without_token_is_skipped(self):
