@@ -199,5 +199,112 @@ class TestVerifyDraftProbsAssert(CustomTestCase):
                 self.worker._build_verify_draft_probs(self.rows, self.draft_tokens)
 
 
+class TestCompactVerifyDraftProbs(CustomTestCase):
+    """The compact-q path keeps [bs, steps, V_draft] and reads it via the map."""
+
+    def make_worker(self, hot_token_id, target_vocab_size):
+        worker = object.__new__(EagleDraftWorker)
+        worker.hot_token_id = hot_token_id
+        worker.target_worker = SimpleNamespace(
+            model_config=SimpleNamespace(vocab_size=target_vocab_size)
+        )
+        worker._init_draft_probs_vocab_scatter()
+        return worker
+
+    def setUp(self):
+        self.hot = torch.tensor([1, 3, 4, 9, 15], dtype=torch.int64)
+        self.vocab = 16
+        self.worker = self.make_worker(self.hot, self.vocab)
+
+    def test_target_to_draft_vocab_map_contents(self):
+        vocab_map = self.worker.target_to_draft_vocab_map
+        self.assertEqual(vocab_map.dtype, torch.int32)
+        self.assertEqual(tuple(vocab_map.shape), (self.vocab,))
+        self.assertTrue(vocab_map.is_contiguous())
+        self.assertEqual(vocab_map[self.hot].tolist(), [0, 1, 2, 3, 4])
+        cold = torch.ones(self.vocab, dtype=torch.bool)
+        cold[self.hot] = False
+        self.assertEqual(vocab_map[cold].tolist(), [-1] * int(cold.sum()))
+
+    def test_compact_path_keeps_draft_width_and_returns_fp32(self):
+        tokens = self.hot[torch.tensor([[0, 2, 4], [1, 3, 0]])]
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            rows = [torch.rand(2, 5, dtype=dtype) for _ in range(3)]
+            out, vocab_map = self.worker._build_verify_draft_probs_and_map(
+                rows, tokens, allow_compact_vocab=True
+            )
+            self.assertEqual(out.dtype, torch.float32)
+            self.assertEqual(tuple(out.shape), (2, 3, 5))
+            torch.testing.assert_close(out, torch.stack(rows, dim=1).float())
+            self.assertIs(vocab_map, self.worker.target_to_draft_vocab_map)
+
+    def test_default_path_still_scatters_to_target_width(self):
+        rows = [torch.rand(2, 5) for _ in range(3)]
+        tokens = self.hot[torch.tensor([[0, 2, 4], [1, 3, 0]])]
+        out, vocab_map = self.worker._build_verify_draft_probs_and_map(rows, tokens)
+        self.assertEqual(tuple(out.shape), (2, 3, self.vocab))
+        self.assertIsNone(vocab_map)
+
+    def test_full_width_non_identity_map_is_carried_explicitly(self):
+        from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+            EAGLEDraftCudaGraphRunner,
+        )
+
+        perm = torch.tensor([1, 0, 2, 3], dtype=torch.int64)
+        worker = self.make_worker(perm, 4)
+        rows = [torch.rand(2, 4) for _ in range(3)]
+        tokens = perm[torch.tensor([[0, 1, 2], [1, 2, 3]])]
+        out, vocab_map = worker._build_verify_draft_probs_and_map(
+            rows, tokens, allow_compact_vocab=True
+        )
+        self.assertEqual(tuple(out.shape), (2, 3, 4))
+        torch.testing.assert_close(out, torch.stack(rows, dim=1).float())
+        self.assertIs(vocab_map, worker.target_to_draft_vocab_map)
+        self.assertEqual(vocab_map.tolist(), [1, 0, 2, 3])
+
+        # CUDA-graph postprocessing slices batch tensors to raw_bs but keeps the
+        # [V_target] vocab map intact.
+        runner = object.__new__(EAGLEDraftCudaGraphRunner)
+        sliced = runner._postprocess_output_to_raw_bs(
+            (
+                torch.zeros(4, 2),
+                torch.zeros(4, 2),
+                torch.zeros(4, 3, dtype=torch.int64),
+                torch.zeros(4, 3, 4),
+                vocab_map,
+            ),
+            raw_bs=2,
+        )
+        self.assertEqual(tuple(sliced[3].shape), (2, 3, 4))
+        self.assertIs(sliced[4], vocab_map)
+
+    def test_compact_async_assert_passes_on_valid_and_filler_rows(self):
+        rows = [torch.full((2, 5), (i + 1) / 5, dtype=torch.float32) for i in range(3)]
+        tokens = self.hot[torch.tensor([[0, 2, 4], [1, 3, 0]])]
+        with envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True):
+            out, vocab_map = self.worker._build_verify_draft_probs_and_map(
+                rows, tokens, allow_compact_vocab=True
+            )
+        self.assertEqual(tuple(out.shape), (2, 3, 5))
+        self.assertIs(vocab_map, self.worker.target_to_draft_vocab_map)
+        # A zeroed (filler) row has no mass anywhere: the probe must not fire.
+        rows[0][1] = 0
+        with envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True):
+            self.worker._build_verify_draft_probs_and_map(
+                rows, tokens, allow_compact_vocab=True
+            )
+
+    def test_compact_async_assert_fires_on_cold_proposed_token(self):
+        rows = [torch.full((2, 5), (i + 1) / 5, dtype=torch.float32) for i in range(3)]
+        tokens = self.hot[torch.tensor([[0, 2, 4], [1, 3, 0]])]
+        # Target id 2 is cold for this map, so its compact column is -1 / q == 0.
+        tokens[0, 1] = 2
+        with envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True):
+            with self.assertRaises(RuntimeError):
+                self.worker._build_verify_draft_probs_and_map(
+                    rows, tokens, allow_compact_vocab=True
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

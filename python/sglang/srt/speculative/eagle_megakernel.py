@@ -246,6 +246,7 @@ class EagleMegakernel(EagleDraftRuntime):
             worker._topk1_score_indices_prealloc[:bs],
             draft_tokens,
             None,
+            None,
         )
 
     def bind_extend_graphs(self, runner: Any) -> frozenset[int]:

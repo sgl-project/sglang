@@ -44,6 +44,8 @@ def speculative_sampling_classic_kernel(
     BLOCK_V: tl.constexpr,
     BLOCK_VERIFICATION: tl.constexpr = False,
     BLOCK_REDUCE: tl.constexpr = 4096,
+    HAS_VOCAB_MAP: tl.constexpr = False,
+    VocabMap=None,
 ):
     pid = tl.program_id(0)
     cur_prob_row = 0
@@ -73,12 +75,27 @@ def speculative_sampling_classic_kernel(
                 + (step - 1) * stride_tp_s
                 + draft_token * stride_tp_v
             )
-            q = tl.load(
-                DraftProbs
-                + pid * stride_dp_b
-                + (step - 1) * stride_dp_s
-                + draft_token * stride_dp_v
-            )
+            if HAS_VOCAB_MAP:
+                draft_col = tl.load(
+                    VocabMap + draft_token,
+                    mask=(draft_token >= 0) & (draft_token < VOCAB_SIZE),
+                    other=-1,
+                ).to(tl.int64)
+                q = tl.load(
+                    DraftProbs
+                    + pid.to(tl.int64) * stride_dp_b
+                    + (step - 1) * stride_dp_s
+                    + draft_col * stride_dp_v,
+                    mask=draft_col >= 0,
+                    other=0.0,
+                )
+            else:
+                q = tl.load(
+                    DraftProbs
+                    + pid * stride_dp_b
+                    + (step - 1) * stride_dp_s
+                    + draft_token * stride_dp_v
+                )
             q_is_prob = (q > 0.0) & (q <= 1.0)
             prefix_prob = tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
             prefix_probs += (prefix_prob,)
@@ -108,14 +125,27 @@ def speculative_sampling_classic_kernel(
                                 mask=mask,
                                 other=0.0,
                             )
-                            q_next = tl.load(
-                                DraftProbs
-                                + pid * stride_dp_b
-                                + step * stride_dp_s
-                                + v_offsets * stride_dp_v,
-                                mask=mask,
-                                other=0.0,
-                            )
+                            if HAS_VOCAB_MAP:
+                                draft_cols = tl.load(
+                                    VocabMap + v_offsets, mask=mask, other=-1
+                                ).to(tl.int64)
+                                q_next = tl.load(
+                                    DraftProbs
+                                    + pid.to(tl.int64) * stride_dp_b
+                                    + step * stride_dp_s
+                                    + draft_cols * stride_dp_v,
+                                    mask=mask & (draft_cols >= 0),
+                                    other=0.0,
+                                )
+                            else:
+                                q_next = tl.load(
+                                    DraftProbs
+                                    + pid * stride_dp_b
+                                    + step * stride_dp_s
+                                    + v_offsets * stride_dp_v,
+                                    mask=mask,
+                                    other=0.0,
+                                )
                             residual_mass += tl.sum(
                                 tl.maximum(prefix_prob * p_next - q_next, 0.0)
                             )
@@ -148,12 +178,27 @@ def speculative_sampling_classic_kernel(
                 + cur_prob_row * stride_tp_s
                 + draft_token * stride_tp_v
             )
-            q = tl.load(
-                DraftProbs
-                + pid * stride_dp_b
-                + cur_prob_row * stride_dp_s
-                + draft_token * stride_dp_v
-            )
+            if HAS_VOCAB_MAP:
+                draft_col = tl.load(
+                    VocabMap + draft_token,
+                    mask=(draft_token >= 0) & (draft_token < VOCAB_SIZE),
+                    other=-1,
+                ).to(tl.int64)
+                q = tl.load(
+                    DraftProbs
+                    + pid.to(tl.int64) * stride_dp_b
+                    + cur_prob_row * stride_dp_s
+                    + draft_col * stride_dp_v,
+                    mask=draft_col >= 0,
+                    other=0.0,
+                )
+            else:
+                q = tl.load(
+                    DraftProbs
+                    + pid * stride_dp_b
+                    + cur_prob_row * stride_dp_s
+                    + draft_token * stride_dp_v
+                )
             coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
             # A proposal token must have positive probability under its draft distribution.
             q_is_prob = (q > 0.0) & (q <= 1.0)
@@ -181,7 +226,9 @@ def speculative_sampling_classic_kernel(
     # all drafts are accepted cur_prob_row == num_steps is out of bounds for
     # DraftProbs, but the all-accepted branch samples pure target p and never
     # dereferences this pointer; on rejection cur_prob_row <= num_steps - 1.
-    dp_base_ptr_safe = DraftProbs + (pid * stride_dp_b) + (cur_prob_row * stride_dp_s)
+    dp_base_ptr_safe = (
+        DraftProbs + (pid.to(tl.int64) * stride_dp_b) + (cur_prob_row * stride_dp_s)
+    )
 
     # Reuse the selected prefix mass as the correction normalizer.
     if norm_sum < 0.0:
@@ -197,8 +244,18 @@ def speculative_sampling_classic_kernel(
             if all_drafts_accepted:
                 val = p_val
             else:
-                q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
-                q_val = tl.load(q_ptr, mask=mask, other=0.0)
+                if HAS_VOCAB_MAP:
+                    draft_cols = tl.load(VocabMap + v_offsets, mask=mask, other=-1).to(
+                        tl.int64
+                    )
+                    q_val = tl.load(
+                        dp_base_ptr_safe + draft_cols * stride_dp_v,
+                        mask=mask & (draft_cols >= 0),
+                        other=0.0,
+                    )
+                else:
+                    q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
+                    q_val = tl.load(q_ptr, mask=mask, other=0.0)
                 # Treat any non-probability q (NaN, +-inf, negative) as 0: the
                 # residual falls back to p. A comparison against NaN is false, so
                 # the range test rejects it along with the infinities.
@@ -227,8 +284,18 @@ def speculative_sampling_classic_kernel(
             if all_drafts_accepted:
                 val = p_val
             else:
-                q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
-                q_val = tl.load(q_ptr, mask=mask, other=0.0)
+                if HAS_VOCAB_MAP:
+                    draft_cols = tl.load(VocabMap + v_offsets, mask=mask, other=-1).to(
+                        tl.int64
+                    )
+                    q_val = tl.load(
+                        dp_base_ptr_safe + draft_cols * stride_dp_v,
+                        mask=mask & (draft_cols >= 0),
+                        other=0.0,
+                    )
+                else:
+                    q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
+                    q_val = tl.load(q_ptr, mask=mask, other=0.0)
                 # Same guard as pass 1.
                 q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
                 diff = residual_scale * p_val - q_val
@@ -259,6 +326,7 @@ def _split_chain_walk(
     UniformSamples,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     pid,
     do_store,
     stride_cand_b,
@@ -274,6 +342,8 @@ def _split_chain_walk(
     stride_dp_s,
     stride_dp_v,
     NUM_SLOTS: tl.constexpr,
+    VOCAB_SIZE: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """The chain walk of ``speculative_sampling_classic_kernel`` (non-block-verification
     branch), with the stores made only by the program that owns them."""
@@ -298,12 +368,27 @@ def _split_chain_walk(
             + cur_prob_row * stride_tp_s
             + draft_token * stride_tp_v
         )
-        q = tl.load(
-            DraftProbs
-            + pid * stride_dp_b
-            + cur_prob_row * stride_dp_s
-            + draft_token * stride_dp_v
-        )
+        if HAS_VOCAB_MAP:
+            draft_col = tl.load(
+                VocabMap + draft_token,
+                mask=(draft_token >= 0) & (draft_token < VOCAB_SIZE),
+                other=-1,
+            ).to(tl.int64)
+            q = tl.load(
+                DraftProbs
+                + pid.to(tl.int64) * stride_dp_b
+                + cur_prob_row * stride_dp_s
+                + draft_col * stride_dp_v,
+                mask=draft_col >= 0,
+                other=0.0,
+            )
+        else:
+            q = tl.load(
+                DraftProbs
+                + pid * stride_dp_b
+                + cur_prob_row * stride_dp_s
+                + draft_token * stride_dp_v
+            )
         coin = tl.load(uni_ptr_base + (step - 1) * stride_uni_s)
         q_is_prob = (q > 0.0) & (q <= 1.0)
         if q_is_prob & (coin * q < p):
@@ -327,6 +412,7 @@ def _split_chain_walk(
 def _split_residual_tile(
     TargetProbs,
     DraftProbs,
+    VocabMap,
     pid,
     cur_prob_row,
     all_drafts_accepted,
@@ -340,20 +426,31 @@ def _split_residual_tile(
     stride_dp_v,
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """One tile of the residual distribution, identical to the tile body of both
     full-vocabulary passes above, including the non-probability guard on q."""
     tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
-    dp_base_ptr_safe = DraftProbs + (pid * stride_dp_b) + (cur_prob_row * stride_dp_s)
+    dp_base_ptr_safe = (
+        DraftProbs + (pid.to(tl.int64) * stride_dp_b) + (cur_prob_row * stride_dp_s)
+    )
     v_offsets = v_start + tl.arange(0, BLOCK_V)
     mask = v_offsets < VOCAB_SIZE
     p_val = tl.load(tp_base_ptr + v_offsets * stride_tp_v, mask=mask, other=0.0)
     if all_drafts_accepted:
         val = p_val
     else:
-        q_val = tl.load(
-            dp_base_ptr_safe + v_offsets * stride_dp_v, mask=mask, other=0.0
-        )
+        if HAS_VOCAB_MAP:
+            draft_cols = tl.load(VocabMap + v_offsets, mask=mask, other=-1).to(tl.int64)
+            q_val = tl.load(
+                dp_base_ptr_safe + draft_cols * stride_dp_v,
+                mask=mask & (draft_cols >= 0),
+                other=0.0,
+            )
+        else:
+            q_val = tl.load(
+                dp_base_ptr_safe + v_offsets * stride_dp_v, mask=mask, other=0.0
+            )
         q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
         diff = residual_scale * p_val - q_val
         val = tl.where(diff > 0.0, diff, 0.0)
@@ -370,6 +467,7 @@ def _split_sum_kernel(
     UniformSamples,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     TileSums,
     Result,
     stride_cand_b,
@@ -388,6 +486,7 @@ def _split_sum_kernel(
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """Pass 1, split: every program repeats the chain walk and reduces one tile.
     Tile 0 additionally performs the stores the stock kernel makes along the walk."""
@@ -401,6 +500,7 @@ def _split_sum_kernel(
         UniformSamples,
         TargetProbs,
         DraftProbs,
+        VocabMap,
         pid,
         tile == 0,
         stride_cand_b,
@@ -416,6 +516,8 @@ def _split_sum_kernel(
         stride_dp_s,
         stride_dp_v,
         NUM_SLOTS,
+        VOCAB_SIZE,
+        HAS_VOCAB_MAP,
     )
     if tile == 0:
         tl.store(AcceptTokenNum + pid, num_accept)
@@ -425,6 +527,7 @@ def _split_sum_kernel(
     val = _split_residual_tile(
         TargetProbs,
         DraftProbs,
+        VocabMap,
         pid,
         cur_prob_row,
         all_drafts_accepted,
@@ -438,6 +541,7 @@ def _split_sum_kernel(
         stride_dp_v,
         VOCAB_SIZE,
         BLOCK_V,
+        HAS_VOCAB_MAP,
     )
     tl.store(TileSums + pid * NUM_TILES + tile, tl.sum(val))
 
@@ -451,6 +555,7 @@ def _split_cdf_kernel(
     UniformSamplesFinal,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     TileSums,
     Result,
     Arrived,
@@ -470,6 +575,7 @@ def _split_cdf_kernel(
     VOCAB_SIZE: tl.constexpr,
     BLOCK_V: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """Pass 2, split. Each program adds the tile sums in tile order, which gives both
     the normalizer and the running sum in front of its own tile, then applies the stock
@@ -486,6 +592,7 @@ def _split_cdf_kernel(
         UniformSamples,
         TargetProbs,
         DraftProbs,
+        VocabMap,
         pid,
         False,
         stride_cand_b,
@@ -501,6 +608,8 @@ def _split_cdf_kernel(
         stride_dp_s,
         stride_dp_v,
         NUM_SLOTS,
+        VOCAB_SIZE,
+        HAS_VOCAB_MAP,
     )
     all_drafts_accepted = num_accept == NUM_SLOTS - 1
 
@@ -517,6 +626,7 @@ def _split_cdf_kernel(
     val = _split_residual_tile(
         TargetProbs,
         DraftProbs,
+        VocabMap,
         pid,
         cur_prob_row,
         all_drafts_accepted,
@@ -530,6 +640,7 @@ def _split_cdf_kernel(
         stride_dp_v,
         VOCAB_SIZE,
         BLOCK_V,
+        HAS_VOCAB_MAP,
     )
     total_cumsum = cum_sum + tl.cumsum(val, axis=0)
     candidates_mask = total_cumsum > target_u
@@ -597,6 +708,7 @@ def _chain_speculative_sampling_split(
     uniform_samples_for_final_sampling,
     target_probs,
     draft_probs,
+    draft_probs_vocab_map,
     *,
     batch_size,
     num_slots,
@@ -607,6 +719,8 @@ def _chain_speculative_sampling_split(
 ):
     """Same outputs as ``speculative_sampling_classic_kernel`` on the
     non-block-verification path. Returns False if the split path cannot run now."""
+    has_vocab_map = draft_probs_vocab_map is not None
+    vocab_map = draft_probs_vocab_map if has_vocab_map else candidates
     scratch = _split_scratch(device=target_probs.device, num_tiles=num_tiles)
     if scratch is None:
         return False
@@ -630,6 +744,7 @@ def _chain_speculative_sampling_split(
         VOCAB_SIZE=vocab_size,
         BLOCK_V=block_v,
         NUM_TILES=num_tiles,
+        HAS_VOCAB_MAP=has_vocab_map,
     )
     grid = (batch_size, num_tiles)
     _split_sum_kernel[grid](
@@ -641,6 +756,7 @@ def _chain_speculative_sampling_split(
         uniform_samples,
         target_probs,
         draft_probs,
+        vocab_map,
         tile_sums,
         result,
         *strides,
@@ -655,6 +771,7 @@ def _chain_speculative_sampling_split(
         uniform_samples_for_final_sampling,
         target_probs,
         draft_probs,
+        vocab_map,
         tile_sums,
         result,
         arrived,
@@ -670,6 +787,7 @@ def _block_prefix_prob(
     Candidates,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     pid,
     prefix_prob,
     stride_cand_b,
@@ -681,6 +799,8 @@ def _block_prefix_prob(
     stride_dp_s,
     stride_dp_v,
     STEP: tl.constexpr,
+    VOCAB_SIZE: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """r_STEP from r_(STEP - 1): one step of the classic block-verification recurrence."""
     draft_token = tl.load(Candidates + pid * stride_cand_b + STEP * stride_cand_s)
@@ -690,12 +810,27 @@ def _block_prefix_prob(
         + (STEP - 1) * stride_tp_s
         + draft_token * stride_tp_v
     )
-    q = tl.load(
-        DraftProbs
-        + pid * stride_dp_b
-        + (STEP - 1) * stride_dp_s
-        + draft_token * stride_dp_v
-    )
+    if HAS_VOCAB_MAP:
+        draft_col = tl.load(
+            VocabMap + draft_token,
+            mask=(draft_token >= 0) & (draft_token < VOCAB_SIZE),
+            other=-1,
+        ).to(tl.int64)
+        q = tl.load(
+            DraftProbs
+            + pid.to(tl.int64) * stride_dp_b
+            + (STEP - 1) * stride_dp_s
+            + draft_col * stride_dp_v,
+            mask=draft_col >= 0,
+            other=0.0,
+        )
+    else:
+        q = tl.load(
+            DraftProbs
+            + pid * stride_dp_b
+            + (STEP - 1) * stride_dp_s
+            + draft_token * stride_dp_v
+        )
     q_is_prob = (q > 0.0) & (q <= 1.0)
     return tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
 
@@ -706,6 +841,7 @@ def _block_accept(
     UniformSamples,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     Mass,
     pid,
     stride_cand_b,
@@ -719,7 +855,9 @@ def _block_accept(
     stride_dp_s,
     stride_dp_v,
     NUM_SLOTS: tl.constexpr,
+    VOCAB_SIZE: tl.constexpr,
     MASS_TILES: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """The classic kernel's block-verification accept, reading each residual mass as
     the in-order sum of its ``_block_split_mass_kernel`` tiles. Returns the accepted
@@ -731,6 +869,7 @@ def _block_accept(
             Candidates,
             TargetProbs,
             DraftProbs,
+            VocabMap,
             pid,
             prefix_prob,
             stride_cand_b,
@@ -742,6 +881,8 @@ def _block_accept(
             stride_dp_s,
             stride_dp_v,
             step,
+            VOCAB_SIZE=VOCAB_SIZE,
+            HAS_VOCAB_MAP=HAS_VOCAB_MAP,
         )
         prefix_probs += (prefix_prob,)
 
@@ -779,6 +920,7 @@ def _block_split_mass_kernel(
     Candidates,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     Mass,
     stride_cand_b,
     stride_cand_s,
@@ -796,6 +938,7 @@ def _block_split_mass_kernel(
     VOCAB_SIZE: tl.constexpr,
     BLOCK_REDUCE: tl.constexpr,
     MASS_TILES: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """One BLOCK_REDUCE tile of the residual mass sum(max(r_i * p_i - q_i, 0)) of one
     prefix i, as one iteration of the classic kernel's reduction loop computes it."""
@@ -810,6 +953,7 @@ def _block_split_mass_kernel(
             Candidates,
             TargetProbs,
             DraftProbs,
+            VocabMap,
             pid,
             prefix_prob,
             stride_cand_b,
@@ -821,6 +965,8 @@ def _block_split_mass_kernel(
             stride_dp_s,
             stride_dp_v,
             step,
+            VOCAB_SIZE=VOCAB_SIZE,
+            HAS_VOCAB_MAP=HAS_VOCAB_MAP,
         )
         # A constexpr row keeps the classic address form, whose alignment picks the
         # register layout and with it the summation order of tl.sum.
@@ -833,14 +979,27 @@ def _block_split_mass_kernel(
                 mask=mask,
                 other=0.0,
             )
-            q_next = tl.load(
-                DraftProbs
-                + pid * stride_dp_b
-                + step * stride_dp_s
-                + v_offsets * stride_dp_v,
-                mask=mask,
-                other=0.0,
-            )
+            if HAS_VOCAB_MAP:
+                draft_cols = tl.load(VocabMap + v_offsets, mask=mask, other=-1).to(
+                    tl.int64
+                )
+                q_next = tl.load(
+                    DraftProbs
+                    + pid.to(tl.int64) * stride_dp_b
+                    + step * stride_dp_s
+                    + draft_cols * stride_dp_v,
+                    mask=mask & (draft_cols >= 0),
+                    other=0.0,
+                )
+            else:
+                q_next = tl.load(
+                    DraftProbs
+                    + pid * stride_dp_b
+                    + step * stride_dp_s
+                    + v_offsets * stride_dp_v,
+                    mask=mask,
+                    other=0.0,
+                )
             tl.store(
                 Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile,
                 tl.sum(tl.maximum(prefix_prob * p_next - q_next, 0.0)),
@@ -853,6 +1012,7 @@ def _block_split_tile_kernel(
     UniformSamples,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     Mass,
     TileStats,
     stride_cand_b,
@@ -872,6 +1032,7 @@ def _block_split_tile_kernel(
     BLOCK_V: tl.constexpr,
     MASS_TILES: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """Per BLOCK_V tile of the selected row: its sum, and the largest element of its
     prefix sum."""
@@ -882,6 +1043,7 @@ def _block_split_tile_kernel(
         UniformSamples,
         TargetProbs,
         DraftProbs,
+        VocabMap,
         Mass,
         pid,
         stride_cand_b,
@@ -895,11 +1057,14 @@ def _block_split_tile_kernel(
         stride_dp_s,
         stride_dp_v,
         NUM_SLOTS,
+        VOCAB_SIZE,
         MASS_TILES,
+        HAS_VOCAB_MAP=HAS_VOCAB_MAP,
     )
     val = _split_residual_tile(
         TargetProbs,
         DraftProbs,
+        VocabMap,
         pid,
         num_accept,
         num_accept == NUM_SLOTS - 1,
@@ -913,6 +1078,7 @@ def _block_split_tile_kernel(
         stride_dp_v,
         VOCAB_SIZE,
         BLOCK_V,
+        HAS_VOCAB_MAP,
     )
     stats = TileStats + (pid * NUM_TILES + tile) * 2
     tl.store(stats, tl.sum(val))
@@ -932,6 +1098,7 @@ def _block_split_final_kernel(
     UniformSamplesFinal,
     TargetProbs,
     DraftProbs,
+    VocabMap,
     Mass,
     TileStats,
     stride_cand_b,
@@ -951,6 +1118,7 @@ def _block_split_final_kernel(
     BLOCK_V: tl.constexpr,
     MASS_TILES: tl.constexpr,
     NUM_TILES: tl.constexpr,
+    HAS_VOCAB_MAP: tl.constexpr = False,
 ):
     """The classic kernel's stores and CDF walk, stepping over whole tiles by their
     sums and rescanning only the tile where the CDF crosses the coin."""
@@ -960,6 +1128,7 @@ def _block_split_final_kernel(
         UniformSamples,
         TargetProbs,
         DraftProbs,
+        VocabMap,
         Mass,
         pid,
         stride_cand_b,
@@ -973,7 +1142,9 @@ def _block_split_final_kernel(
         stride_dp_s,
         stride_dp_v,
         NUM_SLOTS,
+        VOCAB_SIZE,
         MASS_TILES,
+        HAS_VOCAB_MAP=HAS_VOCAB_MAP,
     )
     idx_ptr_base = RetriveIndex + pid * stride_idx_b
     last_accepted_global_idx = tl.load(idx_ptr_base)
@@ -1011,6 +1182,7 @@ def _block_split_final_kernel(
         val = _split_residual_tile(
             TargetProbs,
             DraftProbs,
+            VocabMap,
             pid,
             num_accept,
             num_accept == NUM_SLOTS - 1,
@@ -1024,6 +1196,7 @@ def _block_split_final_kernel(
             stride_dp_v,
             VOCAB_SIZE,
             BLOCK_V,
+            HAS_VOCAB_MAP,
         )
         candidates_mask = match_base + tl.cumsum(val, axis=0) > target_u
         final_token = match_tile * BLOCK_V + tl.argmax(
@@ -1042,6 +1215,7 @@ def _chain_speculative_sampling_block_split(
     uniform_samples_for_final_sampling,
     target_probs,
     draft_probs,
+    draft_probs_vocab_map,
     *,
     block_reduce,
     block_v,
@@ -1052,6 +1226,8 @@ def _chain_speculative_sampling_block_split(
     ``num_warps``; those fix the summation order the bitwise equality rests on."""
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
+    has_vocab_map = draft_probs_vocab_map is not None
+    vocab_map = draft_probs_vocab_map if has_vocab_map else candidates
     mass_tiles = triton.cdiv(vocab_size, block_reduce)
     num_tiles = triton.cdiv(vocab_size, block_v)
     # Written in full before they are read in each call, so allocating them inside a
@@ -1078,13 +1254,19 @@ def _chain_speculative_sampling_block_split(
         draft_probs.stride(1),
         draft_probs.stride(2),
     )
-    consts = dict(NUM_SLOTS=num_slots, VOCAB_SIZE=vocab_size, MASS_TILES=mass_tiles)
+    consts = dict(
+        NUM_SLOTS=num_slots,
+        VOCAB_SIZE=vocab_size,
+        MASS_TILES=mass_tiles,
+        HAS_VOCAB_MAP=has_vocab_map,
+    )
     # Only prefixes 1 .. num_slots - 2 have a residual mass; the last accepts on r alone.
     if num_slots > 2:
         _block_split_mass_kernel[(batch_size, num_slots - 2, mass_tiles)](
             candidates,
             target_probs,
             draft_probs,
+            vocab_map,
             mass,
             *strides,
             **consts,
@@ -1096,6 +1278,7 @@ def _chain_speculative_sampling_block_split(
         uniform_samples,
         target_probs,
         draft_probs,
+        vocab_map,
         mass,
         tile_stats,
         *strides,
@@ -1114,6 +1297,7 @@ def _chain_speculative_sampling_block_split(
         uniform_samples_for_final_sampling,
         target_probs,
         draft_probs,
+        vocab_map,
         mass,
         tile_stats,
         *strides,
@@ -1141,9 +1325,22 @@ def chain_speculative_sampling_triton(
     deterministic,  # not used
     *,
     block_verification: bool = False,
+    draft_probs_vocab_map: torch.Tensor | None = None,
 ):
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
+    if draft_probs_vocab_map is not None:
+        assert (
+            draft_probs_vocab_map.ndim == 1
+            and draft_probs_vocab_map.shape[0] == vocab_size
+            and draft_probs_vocab_map.is_contiguous()
+        ), "draft_probs_vocab_map must be contiguous int32 [V_target]"
+        assert draft_probs_vocab_map.dtype == torch.int32
+        assert draft_probs_vocab_map.device == target_probs.device, (
+            "draft_probs_vocab_map must be on the same device as target_probs"
+        )
+    has_vocab_map = draft_probs_vocab_map is not None
+    vocab_map = draft_probs_vocab_map if has_vocab_map else candidates
     # Keep CDF tiles small, and cap multi-tile reductions to avoid register spills.
     block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
     num_warps = 8 if block_verification and block_reduce > 4096 else 4
@@ -1169,6 +1366,7 @@ def chain_speculative_sampling_triton(
             uniform_samples_for_final_sampling,
             target_probs,
             draft_probs,
+            draft_probs_vocab_map,
             block_reduce=block_reduce,
             block_v=block_v,
             num_warps=num_warps,
@@ -1189,6 +1387,7 @@ def chain_speculative_sampling_triton(
             uniform_samples_for_final_sampling,
             target_probs,
             draft_probs,
+            draft_probs_vocab_map,
             batch_size=batch_size,
             num_slots=num_slots,
             vocab_size=vocab_size,
@@ -1226,5 +1425,7 @@ def chain_speculative_sampling_triton(
         BLOCK_V=block_v,
         BLOCK_VERIFICATION=block_verification,
         BLOCK_REDUCE=block_reduce,
+        HAS_VOCAB_MAP=has_vocab_map,
+        VocabMap=vocab_map,
         num_warps=num_warps,
     )
