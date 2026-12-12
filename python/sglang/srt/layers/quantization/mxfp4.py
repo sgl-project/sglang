@@ -427,6 +427,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
+    # The padded expert width create_weights allocated; None when the method
+    # is built without it.
+    intermediate_size_per_partition: Optional[int] = None
 
     def __init__(
         self,
@@ -762,7 +765,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if w.data.dtype == torch.int8:
                 w.data = w.data.view(torch.uint8)
 
-    def process_weights_after_loading(self, layer):
+    def process_weights_after_loading(self, layer, *, dummy_weights: bool = False):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
@@ -813,7 +816,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # On CUDA, create_weights always registers a w13 bias (zeros when
             # the checkpoint has none), and the Marlin path passes it on.
             if not check_moe_marlin_supports_layer(
-                layer, 32, allow_tile_padding=True, has_w13_bias=True
+                layer,
+                32,
+                allow_tile_padding=True,
+                has_w13_bias=True,
+                # Only a dummy load, which wrote no checkpoint shard, is
+                # described by the padded width; a real load checks its width.
+                padded_intermediate_size=(
+                    self.intermediate_size_per_partition if dummy_weights else None
+                ),
             ):
                 raise RuntimeError(
                     "Current MXFP4 MoE layer is not supported by Marlin."
@@ -2158,7 +2169,9 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
         for eid, w in zip(eids, slab):
             self._quantize_expert_slice(layer, pn, eid, w)
 
-    def process_weights_after_loading(self, layer):
+    def process_weights_after_loading(self, layer, *, dummy_weights: bool = False):
+        # dummy_weights is not forwarded: an online load cuts experts evenly and
+        # refuses a partial group, so a dummy load must check that width too.
         rc = _moe_runner_config(layer, self)
         if rc is not None and getattr(rc, "is_gated", True):
             layer.moe_runner_config = self.moe_runner_config = replace(
