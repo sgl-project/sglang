@@ -4516,6 +4516,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     min(op.completed_tokens, req or 0)
                     for op, req in zip(acked, requested)
                 ]
+            # Only a rank-agreed drain announces a write on the storage tier.
+            announce = [False] * len(acked)
             if n_backup is not None:
                 # n_backup is the rank-agreed count, so this tensor has the
                 # same shape on every rank. One MIN gives every rank the same
@@ -4523,10 +4525,22 @@ class UnifiedRadixCache(BasePrefixCache):
                 # have no other collective and the acks pair by position, so
                 # beliefs settled from a rank-local count would diverge. The
                 # local detach drain passes None and enters no collective.
-                votes = torch.tensor(written, dtype=torch.int64)
+                # Where a write can be announced, each rank's sidecar verdict
+                # rides the same reduction.
+                sidecar_votes = (
+                    [int(self._backup_sidecars_written(op)) for op in acked]
+                    if self._can_announce_storage_backups()
+                    else []
+                )
+                votes = torch.tensor(written + sidecar_votes, dtype=torch.int64)
                 self._all_reduce_storage_drain(votes)
-                written = votes.tolist()
-            for operation, req, done in zip(acked, requested, written):
+                agreed = votes.tolist()
+                written = agreed[: len(acked)]
+                if sidecar_votes:
+                    announce = [bool(vote) for vote in agreed[len(acked) :]]
+            for operation, req, done, announce_backup in zip(
+                acked, requested, written, announce
+            ):
                 if req is not None and not (0 <= done <= req and done % page_size == 0):
                     raise RuntimeError(
                         f"HiCache storage backup operation {operation.id} reported "
@@ -4537,6 +4551,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     requested_tokens=req,
                     agreed_tokens=done,
                     log_metrics=log_metrics,
+                    announce_backup=announce_backup,
                 )
             return len(acked)
 
@@ -4597,6 +4612,40 @@ class UnifiedRadixCache(BasePrefixCache):
             return None
         return len(entry.keys_by_pool[PoolName.KV]) * self.page_size
 
+    def _can_announce_storage_backups(self) -> bool:
+        """Whether settled storage writes are announced as KV events (cache
+        mode). Identical on every rank, since it sizes the drain's reduction.
+        PP has no stage-wide verdict (only PP0's TP result is propagated), and
+        a backend that publishes its own residency is the only event source
+        for its pages."""
+        return (
+            self.buffer_pipeline is None
+            and self.pp_size == 1
+            and not self.storage_kv_events_enabled
+        )
+
+    def _backup_sidecars_written(self, operation) -> bool:
+        """Whether this rank wrote every sidecar pool it backs up for an acked
+        storage write. The written count the drain reduces carries no sidecar
+        evidence; the writer records each pool's result separately."""
+        cc = self.cache_controller
+        transfers = [
+            transfer
+            for transfer in getattr(operation, "pool_transfers", None) or ()
+            if cc.should_backup(transfer)
+        ]
+        if not transfers:
+            return True
+        # Results are keyed by pool name, so a repeated name cannot prove that
+        # every transfer completed.
+        if len({transfer.name for transfer in transfers}) != len(transfers):
+            return False
+        hits = operation.pool_storage_result.extra_pool_hit_pages
+        return all(
+            transfer.keys and hits.get(transfer.name, 0) == len(transfer.keys)
+            for transfer in transfers
+        )
+
     def _finish_backup_ack(
         self,
         operation,
@@ -4604,6 +4653,7 @@ class UnifiedRadixCache(BasePrefixCache):
         requested_tokens: Optional[int],
         agreed_tokens: int,
         log_metrics: bool,
+        announce_backup: bool,
     ) -> None:
         """Settle one acked storage write at its agreed written prefix.
 
@@ -4613,6 +4663,9 @@ class UnifiedRadixCache(BasePrefixCache):
         the span is sent again when the node's host copy is evicted and the
         node is hit again, the existing write-through cycle. Nothing is
         retried here; a shortfall is logged and counted.
+
+        ``announce_backup`` is the rank-agreed verdict that the write can be
+        announced: every rank also wrote its sidecar pools.
         """
         page_size = self.page_size
         short = requested_tokens is not None and agreed_tokens < requested_tokens
@@ -4628,6 +4681,16 @@ class UnifiedRadixCache(BasePrefixCache):
             entry = self.ongoing_backup.pop(operation.id, None)
             if entry is not None:
                 node_id, lock_params = entry
+                # Announce only a whole write; a short one's written prefix stays
+                # unannounced until a later write-through covers the node.
+                if (
+                    announce_backup
+                    and requested_tokens
+                    and agreed_tokens == requested_tokens
+                ):
+                    self.tree_core.record_storage_backup_event(
+                        node_id, backed_tokens=requested_tokens
+                    )
                 self.dec_host_lock_ref(node_id, lock_params)
         if short:
             logger.warning(
