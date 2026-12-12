@@ -457,7 +457,8 @@ class WeightUpdater:
             _model_load_weights_direct(self.get_model(), named_tensors)
         elif load_format in self.custom_weight_loaders:
             custom_loader = dynamic_import(load_format)
-            custom_loader(self.get_model(), named_tensors)
+            with allow_partial_weight_load():
+                custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
             with allow_partial_weight_load():
                 self.get_model().load_weights(named_tensors)
@@ -518,17 +519,18 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            if stageable := [
-                (m, qm)
-                for m, qm in _modules_with_quant_method(model)
-                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
-            ]:
-                loaded = self._update_ipc_with_staged_scales(
-                    worker, recv_req, model, stageable
-                )
-            else:
-                worker.update_weights_from_ipc(recv_req.zmq_handles)
-                loaded = True
+            with allow_partial_weight_load():
+                if stageable := [
+                    (m, qm)
+                    for m, qm in _modules_with_quant_method(model)
+                    if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+                ]:
+                    loaded = self._update_ipc_with_staged_scales(
+                        worker, recv_req, model, stageable
+                    )
+                else:
+                    worker.update_weights_from_ipc(recv_req.zmq_handles)
+                    loaded = True
             error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)

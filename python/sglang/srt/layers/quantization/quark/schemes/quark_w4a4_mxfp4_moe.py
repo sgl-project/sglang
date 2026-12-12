@@ -517,6 +517,29 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2_input_scale, {**extra_weight_attrs, "weight_loader": _discard_loader}
         )
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if self.dequantization_config is None:
+            if not self.is_checkpoint_mxfp4_serialized:
+                return {
+                    f"{prefix}_weight_scale"
+                    for prefix in ("w13", "w2")
+                    if f"{prefix}_weight" in loaded_param_names
+                }
+            return set()
+        if isinstance(self.dequantization_config, Fp8Config):
+            if (
+                {"w13_weight", "w2_weight"}.issubset(loaded_param_names)
+                and "w13_weight_scale_inv" not in layer._parameters
+                and "w2_weight_scale_inv" not in layer._parameters
+            ):
+                return {"w13_weight_scale", "w2_weight_scale"}
+            return set()
+        if isinstance(self.dequantization_config, Nvfp4SourceConfig):
+            return {"w13_input_scale", "w2_input_scale"}
+        return set()
+
     def get_online_nvfp4_to_mxfp4_weight_loader(self, layer, original_weight_loader):
         """NVFP4 MoE loader: expert-wise dequant+requant once all source bytes
         are in place."""

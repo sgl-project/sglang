@@ -47,6 +47,15 @@ class ModelSlimKVCacheScheme(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module):
         raise NotImplementedError
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {
+            name
+            for name, param in layer.named_parameters(recurse=False)
+            if hasattr(param, "modelslim_loaded")
+        }
+
     @abstractmethod
     def get_cache_layout(self, *, use_mla_backend) -> ModelSlimKVCacheLayout:
         raise NotImplementedError

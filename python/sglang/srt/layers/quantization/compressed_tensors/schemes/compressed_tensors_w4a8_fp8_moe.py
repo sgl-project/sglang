@@ -194,6 +194,11 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
             layer.w13_weight_packed.device,
         )
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"w13_weight_shape", "w2_weight_shape"}
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Convert pack-quantized INT32 weights to CUTLASS INT8-packed format.
 

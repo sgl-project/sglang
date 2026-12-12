@@ -748,6 +748,11 @@ class GPTQLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.scheme.derived_loaded_param_names(layer, loaded_param_names)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -796,6 +801,11 @@ class GPTQMoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.scheme.derived_loaded_param_names(layer, loaded_param_names)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -842,6 +852,11 @@ class GPTQMarlinLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.scheme.derived_loaded_param_names(layer, loaded_param_names)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -879,6 +894,11 @@ class GPTQMarlinMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.scheme.derived_loaded_param_names(layer, loaded_param_names)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

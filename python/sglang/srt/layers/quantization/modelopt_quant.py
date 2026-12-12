@@ -2007,6 +2007,13 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
 
         layer.register_parameter("weight_scale", weight_scale)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if self.quant_mode == "w4a16" or get_fp4_gemm_runner_backend().is_marlin():
+            return {"input_scale"}
+        return set()
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         input_scale_2 = layer.input_scale.max().to(torch.float32)
         weight_scale_2 = layer.weight_scale_2.max().to(torch.float32)
@@ -2389,6 +2396,11 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             needs_scalar_to_array=True,
         )
         layer.register_parameter("input_scale", input_scale)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"input_scale"}
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(layer, "input_scale"):
@@ -2884,6 +2896,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived: set[str] = set()
+        for prefix in ("w13", "w2"):
+            if f"{prefix}_weight_scale" in loaded_param_names:
+                derived.add(f"{prefix}_blockscale_swizzled")
+        if self.quant_config.use_per_token_activation or _keeps_w4a16_activations(
+            self._moe_runner_backend
+        ):
+            derived.update({"w13_input_scale", "w2_input_scale"})
+        elif get_moe_a2a_backend().is_megamoe():
+            derived.add("w13_input_scale")
+        return derived
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (

@@ -149,6 +149,16 @@ class GPTQMarlinLinearScheme(GPTQLinearSchemeBase):
         layer.register_parameter("scales", scales)
         layer.register_parameter("qzeros", qzeros)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived: set[str] = set()
+        if not self.kernel.kernel_config.zero_points:
+            derived.add("qzeros")
+        if not self.quant_config.desc_act:
+            derived.add("g_idx")
+        return derived
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.kernel.process_weights_after_loading(layer)
 

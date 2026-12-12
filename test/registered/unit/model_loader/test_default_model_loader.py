@@ -799,6 +799,7 @@ class TestStrictWeightLoadValidation(CustomTestCase):
     def test_loader_fallback_skips_expected_non_checkpoint_params_and_draft_shared(
         self,
     ):
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
         from sglang.srt.model_loader.weight_validation import (
             weight_load_validation_scope,
         )
@@ -806,10 +807,6 @@ class TestStrictWeightLoadValidation(CustomTestCase):
         class _QuantAndTiedModel(torch.nn.Module):
             def __init__(self, *, tie_head: bool):
                 super().__init__()
-                self.quant_config = SimpleNamespace(
-                    is_checkpoint_fp8_serialized=False,
-                    get_name=lambda: "fp8",
-                )
                 self.embed_tokens = torch.nn.Linear(2, 2, bias=False)
                 if tie_head:
                     self.lm_head = self.embed_tokens
@@ -818,8 +815,52 @@ class TestStrictWeightLoadValidation(CustomTestCase):
                 self.k_scale = torch.nn.Parameter(torch.tensor(-1.0))
                 self.k_scale._skip_weight_check = True
                 self.w13_blockscale_swizzled = torch.nn.Parameter(torch.empty(1))
-                self.w13_weight_scale_inv = torch.nn.Parameter(torch.ones(1))
-                self.w13_weight_scale1 = torch.nn.Parameter(torch.ones(1))
+
+                self.experts = torch.nn.Module()
+                fp8_method = Fp8MoEMethod.__new__(Fp8MoEMethod)
+                fp8_method.quant_config = Fp8Config(
+                    is_checkpoint_fp8_serialized=False,
+                )
+                fp8_method.block_quant = False
+                fp8_method.is_fp4_expert = False
+                self.experts.quant_method = fp8_method
+                self.experts.w13_weight = torch.nn.Parameter(
+                    torch.zeros(1), requires_grad=False
+                )
+                self.experts.w2_weight = torch.nn.Parameter(
+                    torch.zeros(1), requires_grad=False
+                )
+                self.experts.w13_weight_scale = torch.nn.Parameter(
+                    torch.ones(1), requires_grad=False
+                )
+                self.experts.w2_weight_scale = torch.nn.Parameter(
+                    torch.ones(1), requires_grad=False
+                )
+                self.experts.w13_weight_scale1 = torch.nn.Parameter(
+                    torch.ones(1), requires_grad=False
+                )
+
+                self.mxfp8_experts = torch.nn.Module()
+                mxfp8_method = Fp8MoEMethod.__new__(Fp8MoEMethod)
+                mxfp8_method.quant_config = Fp8Config(
+                    is_checkpoint_fp8_serialized=False,
+                    use_mxfp8=True,
+                )
+                mxfp8_method.block_quant = True
+                mxfp8_method.is_fp4_expert = False
+                self.mxfp8_experts.quant_method = mxfp8_method
+                self.mxfp8_experts.w13_weight = torch.nn.Parameter(
+                    torch.zeros(1), requires_grad=False
+                )
+                self.mxfp8_experts.w2_weight = torch.nn.Parameter(
+                    torch.zeros(1), requires_grad=False
+                )
+                self.mxfp8_experts.w13_weight_scale_inv = torch.nn.Parameter(
+                    torch.ones(1), requires_grad=False
+                )
+                self.mxfp8_experts.w2_weight_scale_inv = torch.nn.Parameter(
+                    torch.ones(1), requires_grad=False
+                )
 
             def load_weights(self, weights):
                 loaded = set()
@@ -829,26 +870,46 @@ class TestStrictWeightLoadValidation(CustomTestCase):
                     loaded.add(name)
                 return loaded
 
+        expert_weights = [
+            ("experts.w13_weight", torch.ones(1)),
+            ("experts.w2_weight", torch.ones(1)),
+            ("mxfp8_experts.w13_weight", torch.ones(1)),
+            ("mxfp8_experts.w2_weight", torch.ones(1)),
+        ]
         with patch.object(loader_mod, "is_cuda_alike", return_value=False):
             tied_model = _QuantAndTiedModel(tie_head=True)
             # Only one alias ("lm_head.weight") is recorded; the tied
             # embed_tokens.weight shares identity and must count as loaded.
             DefaultModelLoader.load_weights_only(
-                tied_model, [("lm_head.weight", torch.ones(2, 2))], torch.device("cpu")
+                tied_model,
+                [("lm_head.weight", torch.ones(2, 2)), *expert_weights],
+                torch.device("cpu"),
             )
+
+            # Missing source expert weight must still fail even on online FP8.
+            missing_expert = _QuantAndTiedModel(tie_head=True)
+            with self.assertRaisesRegex(RuntimeError, "experts.w2_weight"):
+                DefaultModelLoader.load_weights_only(
+                    missing_expert,
+                    [
+                        ("lm_head.weight", torch.ones(2, 2)),
+                        ("experts.w13_weight", torch.ones(1)),
+                    ],
+                    torch.device("cpu"),
+                )
 
             untied_model = _QuantAndTiedModel(tie_head=False)
             with self.assertRaisesRegex(RuntimeError, "lm_head.weight"):
                 DefaultModelLoader.load_weights_only(
                     untied_model,
-                    [("embed_tokens.weight", torch.ones(2, 2))],
+                    [("embed_tokens.weight", torch.ones(2, 2)), *expert_weights],
                     torch.device("cpu"),
                 )
 
             draft_model = _QuantAndTiedModel(tie_head=False)
             with weight_load_validation_scope(is_draft_model=True):
                 DefaultModelLoader.load_weights_only(
-                    draft_model, [], torch.device("cpu")
+                    draft_model, expert_weights, torch.device("cpu")
                 )
 
     def test_self_checked_model_and_partial_update_context_suppress_fallback(self):
@@ -960,6 +1021,587 @@ class TestStrictWeightLoadValidation(CustomTestCase):
         self.assertTrue(
             any("lm_head.weight" in line for line in logs.output), logs.output
         )
+
+    def test_nvfp4_online_and_modelopt_fp4_derived_weight_coverage(self):
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4LinearMethod,
+            ModelOptNvFp4A16LinearMethod,
+            ModelOptNvFp4FusedMoEMethod,
+        )
+        from sglang.srt.layers.quantization.nvfp4_online import (
+            ModelOptNvFp4OnlineFusedMoEMethod,
+        )
+        from sglang.srt.model_loader.weight_validation import (
+            handle_unloaded_weights,
+            validate_model_loaded_weights,
+        )
+
+        def _make_nvfp4_moe_model(
+            *,
+            online: bool,
+            fp8_source: bool = False,
+            per_token: bool = False,
+            backend: MoeRunnerBackend = MoeRunnerBackend.FLASHINFER_TRTLLM,
+        ):
+            model = torch.nn.Module()
+            experts = torch.nn.Module()
+            if online:
+                qm = ModelOptNvFp4OnlineFusedMoEMethod.__new__(
+                    ModelOptNvFp4OnlineFusedMoEMethod
+                )
+            else:
+                qm = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
+            qm.quant_config = SimpleNamespace(
+                is_checkpoint_fp8_serialized=fp8_source,
+                use_per_token_activation=per_token,
+            )
+            qm._moe_runner_backend = backend
+            experts.quant_method = qm
+            for pname in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale",
+                "w2_weight_scale",
+                "w13_weight_scale_2",
+                "w2_weight_scale_2",
+                "w13_input_scale",
+                "w2_input_scale",
+            ):
+                experts.register_parameter(
+                    pname, torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+                )
+            if fp8_source:
+                experts.register_parameter(
+                    "w13_weight_scale_inv",
+                    torch.nn.Parameter(torch.empty(0), requires_grad=False),
+                )
+                experts.register_parameter(
+                    "w2_weight_scale_inv",
+                    torch.nn.Parameter(torch.empty(0), requires_grad=False),
+                )
+            model.experts = experts
+            return model
+
+        # 1. nvfp4_online with complete FP8 checkpoint (weight_scale_inv).
+        fp8_online = _make_nvfp4_moe_model(online=True, fp8_source=True, per_token=True)
+        fp8_loaded = {
+            "experts.w13_weight",
+            "experts.w13_weight_scale_inv",
+            "experts.w2_weight",
+            "experts.w2_weight_scale_inv",
+        }
+        validate_model_loaded_weights(fp8_online, fp8_loaded)
+        params_dict = dict(fp8_online.named_parameters())
+        handle_unloaded_weights(
+            params_dict.keys() - fp8_loaded,
+            model=fp8_online,
+            params_dict=params_dict,
+        )
+
+        # 2. nvfp4_online with complete FP8 checkpoint using weight_scale.
+        fp8_scale_loaded = {
+            "experts.w13_weight",
+            "experts.w13_weight_scale",
+            "experts.w2_weight",
+            "experts.w2_weight_scale",
+        }
+        validate_model_loaded_weights(fp8_online, fp8_scale_loaded)
+        handle_unloaded_weights(
+            params_dict.keys() - fp8_scale_loaded,
+            model=fp8_online,
+            params_dict=params_dict,
+        )
+
+        # 3. nvfp4_online with broken FP8 checkpoint missing w13 FP8 scale must fail.
+        broken_fp8 = {
+            "experts.w13_weight",
+            "experts.w2_weight",
+            "experts.w2_weight_scale_inv",
+        }
+        with self.assertRaisesRegex(RuntimeError, "experts.w13_weight_scale"):
+            validate_model_loaded_weights(fp8_online, broken_fp8)
+        with self.assertRaisesRegex(RuntimeError, "experts.w13_weight_scale"):
+            handle_unloaded_weights(
+                params_dict.keys() - broken_fp8,
+                model=fp8_online,
+                params_dict=params_dict,
+            )
+
+        # 4. nvfp4_online / online modelopt_fp4 with BF16 checkpoint.
+        bf16_online = _make_nvfp4_moe_model(
+            online=True, fp8_source=False, per_token=False
+        )
+        validate_model_loaded_weights(
+            bf16_online, {"experts.w13_weight", "experts.w2_weight"}
+        )
+        with self.assertRaisesRegex(RuntimeError, "experts.w2_weight"):
+            validate_model_loaded_weights(bf16_online, {"experts.w13_weight"})
+
+        # 5. Serialized modelopt_fp4 must still fail on missing w2_weight_scale_2
+        #    and on missing static input_scale, while allowing W4A16/per-token input_scale.
+        serialized_static = _make_nvfp4_moe_model(
+            online=False,
+            fp8_source=False,
+            per_token=False,
+            backend=MoeRunnerBackend.FLASHINFER_TRTLLM,
+        )
+        all_serialized = {n for n, _ in serialized_static.named_parameters()}
+        with self.assertRaisesRegex(RuntimeError, "experts.w2_weight_scale_2"):
+            validate_model_loaded_weights(
+                serialized_static, all_serialized - {"experts.w2_weight_scale_2"}
+            )
+        with self.assertRaisesRegex(RuntimeError, "experts.w13_input_scale"):
+            validate_model_loaded_weights(
+                serialized_static, all_serialized - {"experts.w13_input_scale"}
+            )
+
+        serialized_marlin = _make_nvfp4_moe_model(
+            online=False,
+            fp8_source=False,
+            per_token=False,
+            backend=MoeRunnerBackend.MARLIN,
+        )
+        validate_model_loaded_weights(
+            serialized_marlin,
+            all_serialized - {"experts.w13_input_scale", "experts.w2_input_scale"},
+        )
+
+        # 6. Linear NVFP4 methods: W4A16/NVFP4A16 exempt dummy input_scale, W4A4 enforces it.
+        a16_model = torch.nn.Module()
+        a16_linear = torch.nn.Module()
+        a16_linear.quant_method = ModelOptNvFp4A16LinearMethod.__new__(
+            ModelOptNvFp4A16LinearMethod
+        )
+        for pname in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
+            a16_linear.register_parameter(
+                pname, torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+            )
+        a16_model.proj = a16_linear
+        validate_model_loaded_weights(
+            a16_model, {"proj.weight", "proj.weight_scale", "proj.weight_scale_2"}
+        )
+        with self.assertRaisesRegex(RuntimeError, "proj.weight_scale_2"):
+            validate_model_loaded_weights(
+                a16_model, {"proj.weight", "proj.weight_scale"}
+            )
+
+        fp4_linear_model = torch.nn.Module()
+        fp4_linear = torch.nn.Module()
+        fp4_qm = ModelOptFp4LinearMethod.__new__(ModelOptFp4LinearMethod)
+        fp4_qm.quant_mode = "w4a16"
+        fp4_linear.quant_method = fp4_qm
+        for pname in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
+            fp4_linear.register_parameter(
+                pname, torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+            )
+        fp4_linear_model.proj = fp4_linear
+        validate_model_loaded_weights(
+            fp4_linear_model,
+            {"proj.weight", "proj.weight_scale", "proj.weight_scale_2"},
+        )
+        fp4_qm.quant_mode = "w4a4"
+        with patch(
+            "sglang.srt.layers.quantization.modelopt_quant.get_fp4_gemm_runner_backend",
+            return_value=SimpleNamespace(is_marlin=lambda: False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "proj.input_scale"):
+                validate_model_loaded_weights(
+                    fp4_linear_model,
+                    {"proj.weight", "proj.weight_scale", "proj.weight_scale_2"},
+                )
+
+    def test_derived_quant_methods_across_mxfp4_quark_ct_gptq_humming_modelslim(self):
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsFusedMoEMethod,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a16_mxfp4_moe import (
+            CompressedTensorsW4A16Mxfp4MoE,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16_moe import (
+            CompressedTensorsWNA16MoE,
+        )
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.gptq.gptq import GPTQMarlinMoEMethod
+        from sglang.srt.layers.quantization.gptq.schemes.gptq_moe import (
+            GPTQMarlinMoEScheme,
+        )
+        from sglang.srt.layers.quantization.humming import (
+            HummingLinearMethod,
+            HummingMoEMethod,
+        )
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimKVCacheMethod,
+        )
+        from sglang.srt.layers.quantization.modelslim.schemes.modelslim_q_fp8_dynamic_kv_fp8 import (
+            ModelSlimQFP8DynamicKVFP8Scheme,
+        )
+        from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
+        from sglang.srt.layers.quantization.mxfp4 import (
+            Mxfp4DynamicQuantMoEMethod,
+            Mxfp4MoEMethod,
+            Mxfp4OnlineMoEMethod,
+        )
+        from sglang.srt.layers.quantization.quark.quark import (
+            QuarkFusedMoEMethod,
+            QuarkLinearMethod,
+        )
+        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
+            QuarkW4A4MXFP4,
+        )
+        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
+            QuarkW4A4MXFp4MoE,
+        )
+        from sglang.srt.layers.quantization.quark_int4fp8_moe import (
+            QuarkInt4Fp8MoEMethod,
+        )
+        from sglang.srt.model_loader.weight_validation import (
+            validate_model_loaded_weights,
+        )
+
+        def _mod_with_params(qm, param_names, *, scheme=None):
+            m = torch.nn.Module()
+            m.quant_method = qm
+            if scheme is not None:
+                m.scheme = scheme
+            for p in param_names:
+                m.register_parameter(
+                    p, torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+                )
+            root = torch.nn.Module()
+            root.layer = m
+            return root, m
+
+        # MXFP4: CUDA zero-bias placeholders when with_bias=False; online & dynamic scales.
+        root, m = _mod_with_params(
+            Mxfp4MoEMethod.__new__(Mxfp4MoEMethod),
+            (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale",
+                "w2_weight_scale",
+                "w13_weight_bias",
+                "w2_weight_bias",
+            ),
+        )
+        m._has_checkpoint_bias = False
+        base_mxfp4 = {
+            "layer.w13_weight",
+            "layer.w2_weight",
+            "layer.w13_weight_scale",
+            "layer.w2_weight_scale",
+        }
+        validate_model_loaded_weights(root, base_mxfp4)
+        m._has_checkpoint_bias = True
+        with self.assertRaisesRegex(RuntimeError, "w13_weight_bias"):
+            validate_model_loaded_weights(root, base_mxfp4)
+
+        root, m = _mod_with_params(
+            Mxfp4OnlineMoEMethod.__new__(Mxfp4OnlineMoEMethod),
+            ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"),
+        )
+        m._has_checkpoint_bias = False
+        m._online_mxfp4_derived_scales = {"w13_weight_scale", "w2_weight_scale"}
+        validate_model_loaded_weights(root, {"layer.w13_weight", "layer.w2_weight"})
+        m._online_mxfp4_derived_scales = set()
+        with self.assertRaisesRegex(RuntimeError, "w13_weight_scale"):
+            validate_model_loaded_weights(root, {"layer.w13_weight", "layer.w2_weight"})
+
+        root, _ = _mod_with_params(
+            Mxfp4DynamicQuantMoEMethod.__new__(Mxfp4DynamicQuantMoEMethod),
+            ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"),
+        )
+        validate_model_loaded_weights(root, {"layer.w13_weight", "layer.w2_weight"})
+
+        # Quark: online BF16->MXFP4, online FP8->MXFP4, and QuarkInt4Fp8MoEMethod.
+        q_lin_scheme = QuarkW4A4MXFP4.__new__(QuarkW4A4MXFP4)
+        q_lin_scheme.dequantization_config = Fp8Config(
+            is_checkpoint_fp8_serialized=True
+        )
+        root, m = _mod_with_params(
+            QuarkLinearMethod.__new__(QuarkLinearMethod),
+            ("weight", "weight_scale"),
+            scheme=q_lin_scheme,
+        )
+        validate_model_loaded_weights(root, {"layer.weight", "layer.weight_scale_inv"})
+        m.register_parameter(
+            "weight_scale_inv", torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+        )
+        with self.assertRaisesRegex(RuntimeError, "weight_scale_inv"):
+            validate_model_loaded_weights(root, {"layer.weight"})
+
+        q_moe_scheme = QuarkW4A4MXFp4MoE.__new__(QuarkW4A4MXFp4MoE)
+        q_moe_scheme.dequantization_config = None
+        q_moe_scheme.is_checkpoint_mxfp4_serialized = False
+        root, _ = _mod_with_params(
+            QuarkFusedMoEMethod.__new__(QuarkFusedMoEMethod),
+            ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"),
+            scheme=q_moe_scheme,
+        )
+        validate_model_loaded_weights(root, {"layer.w13_weight", "layer.w2_weight"})
+
+        root, _ = _mod_with_params(
+            QuarkInt4Fp8MoEMethod.__new__(QuarkInt4Fp8MoEMethod),
+            (
+                "w13_weight",
+                "w2_weight",
+                "w13_fp8_scale",
+                "w2_fp8_scale",
+                "w13_int4_scale",
+                "w2_int4_scale",
+            ),
+        )
+        validate_model_loaded_weights(root, {"layer.w13_weight", "layer.w2_weight"})
+
+        # CompressedTensors: WNA16MoE (group vs non-group actorder) & W4A16Mxfp4MoE.
+        ct_wna16 = CompressedTensorsWNA16MoE.__new__(CompressedTensorsWNA16MoE)
+        ct_wna16.actorder = "group"
+        root, _ = _mod_with_params(
+            CompressedTensorsFusedMoEMethod.__new__(CompressedTensorsFusedMoEMethod),
+            (
+                "w13_weight_packed",
+                "w2_weight_packed",
+                "w13_weight_g_idx",
+                "w2_weight_g_idx",
+                "w13_g_idx_sort_indices",
+                "w2_g_idx_sort_indices",
+                "w13_weight_shape",
+                "w2_weight_shape",
+            ),
+            scheme=ct_wna16,
+        )
+        validate_model_loaded_weights(
+            root,
+            {
+                "layer.w13_weight_packed",
+                "layer.w2_weight_packed",
+                "layer.w13_weight_g_idx",
+                "layer.w2_weight_g_idx",
+            },
+        )
+        with self.assertRaisesRegex(RuntimeError, "w2_weight_g_idx"):
+            validate_model_loaded_weights(
+                root,
+                {
+                    "layer.w13_weight_packed",
+                    "layer.w2_weight_packed",
+                    "layer.w13_weight_g_idx",
+                },
+            )
+        ct_wna16.actorder = None
+        validate_model_loaded_weights(
+            root, {"layer.w13_weight_packed", "layer.w2_weight_packed"}
+        )
+
+        ct_mxfp4 = CompressedTensorsW4A16Mxfp4MoE.__new__(
+            CompressedTensorsW4A16Mxfp4MoE
+        )
+        ct_mxfp4.has_input_global_scale = True
+        root, _ = _mod_with_params(
+            CompressedTensorsFusedMoEMethod.__new__(CompressedTensorsFusedMoEMethod),
+            (
+                "w13_weight_packed",
+                "w2_weight_packed",
+                "w13_input_global_scale",
+                "w2_input_global_scale",
+            ),
+            scheme=ct_mxfp4,
+        )
+        validate_model_loaded_weights(
+            root, {"layer.w13_weight_packed", "layer.w2_weight_packed"}
+        )
+
+        # GPTQ Marlin MoE & MoeWNA16 GPTQ placeholders.
+        gptq_scheme = GPTQMarlinMoEScheme.__new__(GPTQMarlinMoEScheme)
+        gptq_scheme.quant_config = SimpleNamespace(desc_act=False)
+        root, _ = _mod_with_params(
+            GPTQMarlinMoEMethod.__new__(GPTQMarlinMoEMethod),
+            (
+                "w13_qweight",
+                "w2_qweight",
+                "w13_qzeros",
+                "w2_qzeros",
+                "w13_g_idx",
+                "w2_g_idx",
+                "w13_g_idx_sort_indices",
+                "w2_g_idx_sort_indices",
+            ),
+            scheme=gptq_scheme,
+        )
+        validate_model_loaded_weights(root, {"layer.w13_qweight", "layer.w2_qweight"})
+        gptq_scheme.quant_config = SimpleNamespace(desc_act=True)
+        with self.assertRaisesRegex(RuntimeError, "w13_g_idx"):
+            validate_model_loaded_weights(
+                root, {"layer.w13_qweight", "layer.w2_qweight"}
+            )
+
+        wna16_qm = MoeWNA16Method.__new__(MoeWNA16Method)
+        wna16_qm.quant_config = SimpleNamespace(
+            linear_quant_method="gptq", has_zp=False
+        )
+        root, _ = _mod_with_params(
+            wna16_qm,
+            (
+                "w13_qweight",
+                "w2_qweight",
+                "w13_g_idx",
+                "w2_g_idx",
+                "w13_qzeros",
+                "w2_qzeros",
+            ),
+        )
+        validate_model_loaded_weights(root, {"layer.w13_qweight", "layer.w2_qweight"})
+
+        # Humming online quant + dummy linear weight, and ModelSlim KV cache scales.
+        root, m = _mod_with_params(
+            HummingLinearMethod.__new__(HummingLinearMethod),
+            ("qweight", "weight", "weight_scale"),
+        )
+        m._has_dummy_weight = True
+        m._online_quant_derived_params = {"weight_scale"}
+        validate_model_loaded_weights(root, {"layer.qweight"})
+
+        root, m = _mod_with_params(
+            HummingMoEMethod.__new__(HummingMoEMethod),
+            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
+        )
+        m._online_quant_derived_params = {"w13_weight_scale", "w2_weight_scale"}
+        validate_model_loaded_weights(root, {"layer.w13_weight", "layer.w2_weight"})
+
+        ms_kv = ModelSlimQFP8DynamicKVFP8Scheme.__new__(ModelSlimQFP8DynamicKVFP8Scheme)
+        root, m = _mod_with_params(
+            ModelSlimKVCacheMethod.__new__(ModelSlimKVCacheMethod),
+            ("fa_k_scale", "fa_k_offset"),
+            scheme=ms_kv,
+        )
+        m.fa_k_scale.modelslim_loaded = False
+        m.fa_k_offset.modelslim_loaded = False
+        validate_model_loaded_weights(root, set())
+
+    def test_partial_weight_update_ipc_and_custom_loader_exempt_strict_validation(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            WeightUpdater,
+        )
+        from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
+
+        class _StrictModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight_a = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                self.weight_b = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+
+            def load_weights(self, weights):
+                params = dict(self.named_parameters())
+                loaded = set()
+                for name, tensor in weights:
+                    params[name].data.copy_(tensor)
+                    loaded.add(name)
+                handle_unloaded_weights(
+                    params.keys() - loaded, model=self, params_dict=params
+                )
+                return loaded
+
+        strict_model = _StrictModel()
+        # Direct partial load without allow_partial_weight_load must raise.
+        with self.assertRaisesRegex(RuntimeError, "weight_b"):
+            strict_model.load_weights([("weight_a", torch.ones(2))])
+
+        # update_weights_from_tensor with a custom loader must allow partial batches.
+        fake_runner = SimpleNamespace(model=strict_model)
+        updater = SimpleNamespace(
+            device="cpu",
+            tp_rank=0,
+            custom_weight_loaders={"my.custom.loader"},
+            get_model=lambda: strict_model,
+            get_model_runner=lambda: fake_runner,
+        )
+
+        def _fake_custom_loader(model, named_tensors):
+            model.load_weights(named_tensors)
+
+        with (
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.assert_weight_cache_inactive"
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater._unsupported_derived_weight_cache_error",
+                return_value=None,
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.get_parallel",
+                return_value=SimpleNamespace(tp_size=1, pp_size=1),
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater._engine_rank",
+                return_value=0,
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.dynamic_import",
+                return_value=_fake_custom_loader,
+            ),
+            patch.object(
+                torch,
+                "get_device_module",
+                return_value=SimpleNamespace(current_device=lambda: 0),
+            ),
+        ):
+            ok, msg = WeightUpdater.update_weights_from_tensor.__wrapped__(
+                updater,
+                [("weight_a", torch.ones(2))],
+                load_format="my.custom.loader",
+            )
+        self.assertTrue(ok, msg)
+
+        # update_weights_from_ipc must also allow partial bucket updates.
+        class _FakeWorker:
+            def __init__(self, runner):
+                self.runner = runner
+
+            def update_weights_from_ipc(self, handles):
+                self.runner.model.load_weights([("weight_a", torch.ones(2))])
+
+        fake_mod = SimpleNamespace(
+            SGLangCheckpointEngineWorkerExtensionImpl=_FakeWorker
+        )
+        with (
+            patch.dict(
+                "sys.modules",
+                {"sglang.srt.checkpoint_engine.checkpoint_engine_worker": fake_mod},
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.assert_weight_cache_inactive"
+            ),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater._unsupported_derived_weight_cache_error",
+                return_value=None,
+            ),
+        ):
+            ok, msg = WeightUpdater.update_weights_from_ipc.__wrapped__(
+                updater, SimpleNamespace(zmq_handles={"GPU-0": "ipc://test"})
+            )
+        self.assertTrue(ok, msg)
+
+    def test_nemotron_shortcut_unloaded_params_follows_strict_env(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.models.nemotron_shortcut import warn_unloaded_params
+
+        model = torch.nn.Module()
+        model.weight_a = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+        model.weight_b = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+        params_dict = dict(model.named_parameters())
+
+        with self.assertRaisesRegex(RuntimeError, "weight_b"):
+            warn_unloaded_params(params_dict, {"weight_a"}, model=model)
+
+        with envs.SGLANG_DISABLE_STRICT_WEIGHT_LOAD.override(True):
+            with self.assertLogs(
+                "sglang.srt.models.nemotron_shortcut", level="WARNING"
+            ) as logs:
+                warn_unloaded_params(params_dict, {"weight_a"}, model=model)
+        self.assertTrue(any("weight_b" in line for line in logs.output), logs.output)
 
 
 if __name__ == "__main__":

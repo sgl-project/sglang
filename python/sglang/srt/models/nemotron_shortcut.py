@@ -75,6 +75,7 @@ from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
@@ -889,7 +890,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
             loaded.update(
                 name for name in params_dict if name.startswith("model.vision_tower.")
             )
-        warn_unloaded_params(params_dict, loaded)
+        warn_unloaded_params(params_dict, loaded, model=self)
 
 
 _STACKED_QKV = (
@@ -1038,14 +1039,19 @@ def load_nemotron_shortcut_weight(
     loaded.add(name)
 
 
-def warn_unloaded_params(params_dict, loaded) -> None:
-    missing = sorted(set(params_dict) - loaded)
-    if missing:
-        logger.warning(
-            "Nemotron Shortcut: %d parameters not loaded from the checkpoint, e.g. %s",
-            len(missing),
-            missing[:8],
-        )
+def warn_unloaded_params(
+    params_dict, loaded, *, model: Optional[nn.Module] = None
+) -> None:
+    missing = set(params_dict) - loaded
+    handle_unloaded_weights(
+        missing,
+        model=model,
+        params_dict=params_dict,
+        loaded_params=loaded,
+        message_prefix="Nemotron Shortcut: some weights are not initialized from checkpoints",
+        log=logger,
+        max_display=8,
+    )
 
 
 class Nemotron4ForConditionalGeneration(NemotronShortcutForConditionalGeneration):

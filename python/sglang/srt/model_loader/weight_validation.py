@@ -18,28 +18,6 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 _DERIVED_QUANT_PARAM_SUFFIXES = ("blockscale_swizzled",)
-_ONLINE_FP8_MOE_SCALE_SUFFIXES = frozenset(
-    {
-        "w13_weight_scale",
-        "w2_weight_scale",
-        "w13_weight_scale_inv",
-        "w2_weight_scale_inv",
-        "w13_weight_scale1",
-        "w2_weight_scale1",
-    }
-)
-_ONLINE_INT8_MOE_SCALE_SUFFIXES = frozenset(
-    {
-        "w13_weight_scale_inv",
-        "w2_weight_scale_inv",
-    }
-)
-_HIP_EXTRA_MOE_SCALE_SUFFIXES = frozenset(
-    {
-        "w13_weight_scale1",
-        "w2_weight_scale1",
-    }
-)
 _DRAFT_SHARED_PARAM_MARKERS = ("embed_tokens", "lm_head")
 
 
@@ -107,10 +85,63 @@ def _is_model_checked(scope: _ValidationScope, model: nn.Module) -> bool:
     return scope.model_checked or id(model) in scope.checked_model_ids
 
 
+def _collect_derived_loaded_params(
+    model: nn.Module,
+    *,
+    loaded_params: Optional[set[str]] = None,
+    unloaded_params: Optional[set[str]] = None,
+) -> tuple[set[str], set[int]]:
+    """Collect parameter names/ids covered by quantized submodules' derived rules."""
+    quantized_modules = [
+        (module_prefix, module, quant_method)
+        for module_prefix, module in model.named_modules()
+        if (quant_method := getattr(module, "quant_method", None)) is not None
+    ]
+    if not quantized_modules:
+        return set(), set()
+
+    from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
+
+    loaded_by_module: Optional[dict[str, set[str]]] = None
+    if loaded_params is not None:
+        loaded_by_module = {}
+        for full_name in loaded_params:
+            module_prefix, sep, leaf = full_name.rpartition(".")
+            loaded_by_module.setdefault(module_prefix if sep else "", set()).add(leaf)
+
+    derived_names: set[str] = set()
+    derived_param_ids: set[int] = set()
+    for module_prefix, module, quant_method in quantized_modules:
+        if not isinstance(quant_method, QuantizeMethodBase):
+            continue
+
+        direct_params = dict(module.named_parameters(recurse=False))
+        prefix_dot = f"{module_prefix}." if module_prefix else ""
+        if loaded_by_module is not None:
+            module_loaded = loaded_by_module.get(module_prefix, set())
+        elif unloaded_params is not None:
+            module_loaded = {
+                pname
+                for pname in direct_params
+                if f"{prefix_dot}{pname}" not in unloaded_params
+            }
+        else:
+            module_loaded = set()
+
+        for derived_local in quant_method.derived_loaded_param_names(
+            module, module_loaded
+        ):
+            full_name = f"{prefix_dot}{derived_local}"
+            derived_names.add(full_name)
+            param = direct_params.get(derived_local)
+            if param is not None:
+                derived_param_ids.add(id(param))
+    return derived_names, derived_param_ids
+
+
 def _is_expected_unloaded_param(
     name: str,
     param: Optional[torch.Tensor],
-    quant_config: Any,
     *,
     is_draft_model: bool = False,
 ) -> bool:
@@ -119,25 +150,6 @@ def _is_expected_unloaded_param(
     leaf = name.rsplit(".", 1)[-1]
     if leaf.endswith(_DERIVED_QUANT_PARAM_SUFFIXES):
         return True
-    # ROCm allocates column-scale placeholders that only receive a weight_loader
-    # on serialized HIP INT4 checkpoints.
-    if (
-        param is not None
-        and leaf in _HIP_EXTRA_MOE_SCALE_SUFFIXES
-        and getattr(param, "weight_loader", None) is None
-    ):
-        return True
-    if quant_config is not None:
-        if (
-            getattr(quant_config, "is_checkpoint_fp8_serialized", True) is False
-            and leaf in _ONLINE_FP8_MOE_SCALE_SUFFIXES
-        ):
-            return True
-        if (
-            getattr(quant_config, "is_checkpoint_int8_serialized", True) is False
-            and leaf in _ONLINE_INT8_MOE_SCALE_SUFFIXES
-        ):
-            return True
     if is_draft_model and any(marker in name for marker in _DRAFT_SHARED_PARAM_MARKERS):
         return True
     return False
@@ -158,32 +170,13 @@ def _format_unloaded_message(
     return f"{message_prefix}: {unloaded}"
 
 
-def handle_unloaded_weights(
-    unloaded_params: Iterable[str],
+def _emit_unloaded_weights(
+    remaining: list[str],
     *,
-    model: Optional[nn.Module] = None,
-    params_dict: Optional[Mapping[str, torch.Tensor]] = None,
-    message_prefix: str = "Some weights are not initialized from checkpoints",
+    message_prefix: str,
     log: Optional[logging.Logger] = None,
     max_display: Optional[int] = None,
 ) -> None:
-    """Enforce or warn on unloaded model parameters according to env config."""
-    mark_model_weights_checked(model)
-    if is_partial_weight_load():
-        return
-
-    quant_config = getattr(model, "quant_config", None) if model is not None else None
-    resolved_params = params_dict
-    if resolved_params is None and model is not None:
-        resolved_params = dict(model.named_parameters(remove_duplicate=False))
-
-    remaining = []
-    for name in unloaded_params:
-        param = resolved_params.get(name) if resolved_params is not None else None
-        if _is_expected_unloaded_param(name, param, quant_config):
-            continue
-        remaining.append(name)
-
     if not remaining:
         return
 
@@ -198,6 +191,57 @@ def handle_unloaded_weights(
             f"{msg}. Set SGLANG_DISABLE_STRICT_WEIGHT_LOAD=true to downgrade to a warning."
         )
     (log or logger).warning("%s", msg)
+
+
+def handle_unloaded_weights(
+    unloaded_params: Iterable[str],
+    *,
+    model: Optional[nn.Module] = None,
+    params_dict: Optional[Mapping[str, torch.Tensor]] = None,
+    loaded_params: Optional[Iterable[str]] = None,
+    message_prefix: str = "Some weights are not initialized from checkpoints",
+    log: Optional[logging.Logger] = None,
+    max_display: Optional[int] = None,
+) -> None:
+    """Enforce or warn on unloaded model parameters according to env config."""
+    mark_model_weights_checked(model)
+    if is_partial_weight_load():
+        return
+
+    unloaded_list = list(unloaded_params)
+    if not unloaded_list:
+        return
+
+    resolved_params = params_dict
+    if resolved_params is None and model is not None:
+        resolved_params = dict(model.named_parameters(remove_duplicate=False))
+
+    derived_names: set[str] = set()
+    derived_param_ids: set[int] = set()
+    if model is not None:
+        derived_names, derived_param_ids = _collect_derived_loaded_params(
+            model,
+            loaded_params=set(loaded_params) if loaded_params is not None else None,
+            unloaded_params=set(unloaded_list) if loaded_params is None else None,
+        )
+
+    remaining = []
+    for name in unloaded_list:
+        param = resolved_params.get(name) if resolved_params is not None else None
+        if name in derived_names or (
+            param is not None and id(param) in derived_param_ids
+        ):
+            continue
+        if _is_expected_unloaded_param(name, param):
+            continue
+        remaining.append(name)
+
+    _emit_unloaded_weights(
+        remaining,
+        message_prefix=message_prefix,
+        log=log,
+        max_display=max_display,
+    )
 
 
 def validate_model_loaded_weights(
@@ -218,7 +262,6 @@ def validate_model_loaded_weights(
         return
 
     loaded_set = set(loaded_params)
-    quant_config = getattr(model, "quant_config", None)
 
     # Group alias names by Parameter identity so tied weights count as loaded
     # whichever alias the model recorded in loaded_params.
@@ -229,27 +272,34 @@ def validate_model_loaded_weights(
         names_by_param_id.setdefault(pid, []).append(name)
         param_by_id[pid] = param
 
+    effectively_loaded = set(loaded_set)
+    for alias_names in names_by_param_id.values():
+        if any(alias in loaded_set for alias in alias_names):
+            effectively_loaded.update(alias_names)
+
+    derived_names, derived_param_ids = _collect_derived_loaded_params(
+        model,
+        loaded_params=effectively_loaded,
+    )
+
     unloaded: list[str] = []
     for pid, alias_names in names_by_param_id.items():
-        if any(alias in loaded_set for alias in alias_names):
+        if pid in derived_param_ids or any(
+            alias in effectively_loaded or alias in derived_names
+            for alias in alias_names
+        ):
             continue
         param = param_by_id[pid]
         if any(
-            _is_expected_unloaded_param(
-                alias, param, quant_config, is_draft_model=is_draft_model
-            )
+            _is_expected_unloaded_param(alias, param, is_draft_model=is_draft_model)
             for alias in alias_names
         ):
             continue
         unloaded.append(alias_names[0])
 
-    if not unloaded:
-        mark_model_weights_checked(model)
-        return
-
-    handle_unloaded_weights(
+    mark_model_weights_checked(model)
+    _emit_unloaded_weights(
         unloaded,
-        model=model,
         message_prefix=(
             f"Some weights are not initialized from checkpoints in "
             f"{type(model).__name__}"

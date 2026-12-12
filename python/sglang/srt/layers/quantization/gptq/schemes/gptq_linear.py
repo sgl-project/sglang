@@ -146,6 +146,11 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
         layer.register_parameter("qzeros", qzeros)
         layer.register_parameter("scales", scales)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"g_idx"} if not self.quant_config.desc_act else set()
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.kernel.process_weights_after_loading(layer)
 
@@ -174,6 +179,11 @@ class GPTQAscendLinearScheme(GPTQLinearScheme):
         set_weight_attrs(layer.qzeros, {"pack_factor": self.quant_config.pack_factor})
         set_weight_attrs(layer.qweight, {"pack_factor": self.quant_config.pack_factor})
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"g_idx"}
+
 
 class GPTQXPULinearScheme(GPTQLinearScheme):
     def _init_kernel(self, quant_config: GPTQConfig):
@@ -183,6 +193,11 @@ class GPTQXPULinearScheme(GPTQLinearScheme):
 
         return GPTQXPULinearKernel(quant_config)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"g_idx"}
+
 
 class GPTQTritonLinearScheme(GPTQLinearScheme):
     def _init_kernel(self, quant_config: GPTQConfig):
@@ -191,3 +206,11 @@ class GPTQTritonLinearScheme(GPTQLinearScheme):
         )
 
         return GPTQTritonLinearKernel(quant_config)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = {"g_idx"}
+        if getattr(self.quant_config, "sym", False):
+            derived.add("qzeros")
+        return derived
