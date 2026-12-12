@@ -212,7 +212,6 @@ test = [
   # raises ImportError on 4.7.x); pinned here so other test deps cannot pull
   # it down.
   "antlr4-python3-runtime==4.9.3",
-  "pandas",
   "parameterized",
   "peft>=0.18.0",
   "polars",
