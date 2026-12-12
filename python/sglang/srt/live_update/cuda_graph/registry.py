@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import functools
+import hashlib
 import logging
 import weakref
 from dataclasses import dataclass, field, replace
@@ -122,6 +123,39 @@ class OpSite:
         return self.nodes[0]
 
 
+def stage_signature(site: OpSite, k: driver.KernelNode, args: driver.OwnedArgs) -> str:
+    """Identify one local specialization without relying on the kernel's symbol alone.
+
+    A host dispatcher can select different constexprs for the same old CUfunction.
+    Include the recorded call layout, scalars and the actual launch and argument order.
+    """
+    if is_collective(k.name) or any(tag in k.name for tag in RANDOM_KERNEL_MARKERS):
+        raise ValueError("collective or RNG stage")
+    slots, layout, spans = {}, [], []
+    for i, arg in enumerate((*site.args, *site.kwargs.values())):
+        if isinstance(arg, TensorMeta):
+            numel = 1
+            for n, stride in zip(reversed(arg.shape), reversed(arg.stride)):
+                if n == 0 or (n > 1 and stride != numel):
+                    raise ValueError("stage requires dense contiguous tensors")
+                numel *= n
+            start, end = arg.ptr, arg.ptr + numel * arg.dtype.itemsize
+            if not start or any(start < hi and end > lo for lo, hi in spans):
+                raise ValueError("null or aliased stage tensor")
+            spans.append((start, end))
+            slots[start] = i
+            layout.append(
+                (start % 16, arg.shape, arg.stride, arg.dtype, arg.device_index)
+            )
+        elif isinstance(arg, (tuple, list)):
+            raise ValueError("stage requires flat arguments")
+        else:
+            layout.append(arg)
+    params = args.flat_arguments(slots)
+    key = (site.op, tuple(site.kwargs), layout, k.func, k.launch, params)
+    return hashlib.sha256(repr(key).encode()).hexdigest()
+
+
 def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
     """Freeze a static, pure tensor region. No argument or return storage is retained."""
     outputs = result if isinstance(result, tuple) else (result,)
@@ -189,13 +223,35 @@ class GraphEntry:
     stale: str = ""
     # Recorded op sites mapped to their exact CUgraphNode handles inside ``template``.
     sites: list[OpSite] = field(default_factory=list)
-    region_errors: dict[str, str] = field(default_factory=dict)
+    record_errors: dict[str, str] = field(default_factory=dict)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
         return self.installed or int(
             type(self.graph()).raw_cuda_graph_exec(self.graph())
         )
+
+
+def stage_inventory(entries: Iterable[GraphEntry], name: str) -> dict[int, str]:
+    """Validate all recorded sites, including kernels that bypassed the stage wrapper."""
+    signatures, symbols, other = {}, set(), set()
+    for e in entries:
+        if name in e.record_errors:
+            raise ValueError(e.record_errors[name])
+        kernels = {int(k.node): k for k in driver.kernel_nodes(e.template)}
+        for site in e.sites:
+            if site.op != name or site.region_signature:
+                continue
+            node = int(site.node)
+            if len(site.nodes) != 1 or node not in kernels:
+                raise ValueError("stage requires exactly one kernel")
+            k = kernels.pop(node)
+            symbols.add(k.name)
+            signatures[node] = stage_signature(site, k, driver.OwnedArgs(k))
+        other.update(k.name for k in kernels.values())
+    if symbols & other:
+        raise ValueError("unrecorded launch of a stage kernel")
+    return signatures
 
 
 class GraphRegistry:
@@ -278,12 +334,16 @@ class GraphRegistry:
                 )
             return out
         if not added:
+            self._pending_errors.setdefault(int(cap_graph), {})[op_id] = "empty call"
             return out
         try:
             ordered = tuple(driver.ordered_subgraph_nodes(cap_graph, added))
             f_args = tuple(_freeze_value(a) for a in args)
             f_kwargs = {k: _freeze_value(v) for k, v in kwargs.items()}
-        except (ValueError, _Unfreezable):
+        except (ValueError, _Unfreezable) as exc:
+            self._pending_errors.setdefault(int(cap_graph), {})[op_id] = (
+                str(exc) or "unsupported call arguments"
+            )
             return out
         self._pending_sites.setdefault(int(cap_graph), []).append(
             OpSite(op_id, ordered, f_args, f_kwargs)
@@ -301,10 +361,12 @@ class GraphRegistry:
         owners = collections.Counter(int(n) for s in pending for n in s.nodes)
         for site in pending:
             nodes = site.nodes
+            if any(owners[int(n)] != 1 for n in nodes):
+                errors[site.op] = "overlaps another recorded site"
+                if site.region_signature:
+                    continue
             if site.region_signature:
                 try:
-                    if any(owners[int(n)] != 1 for n in nodes):
-                        raise ValueError("overlaps another recorded site")
                     nodes = region_nodes(raw, nodes)
                 except ValueError as exc:
                     errors[site.op] = str(exc)
@@ -320,7 +382,7 @@ class GraphRegistry:
                 template,
                 self._tags[-1] if self._tags else "other",
                 sites=sites,
-                region_errors=errors,
+                record_errors=errors,
             )
         )
 
@@ -369,19 +431,28 @@ class GraphRegistry:
         names: Iterable[str] = (),
         ops: Iterable[str] = (),
         regions: Iterable[str] = (),
+        stages: Iterable[str] = (),
     ) -> GraphInventory:
         names = set(names)
-        ops = set(ops)
+        stages = set(stages)
+        ops = set(ops) | stages
         regions = set(regions)
+        stage_signatures = {}
+        stage_errors = {}
         signatures = collections.defaultdict(list)
         errors = {}
         nodes, pdl = collections.Counter(), collections.Counter()
         op_sites, op_pdl = collections.Counter(), collections.Counter()
         entries = self.entries()
+        for name in stages:
+            try:
+                stage_signatures[name] = tuple(stage_inventory(entries, name).values())
+            except (ValueError, RuntimeError) as exc:
+                stage_errors[name] = str(exc)
         for e in entries if (names or ops or regions) else ():
             if regions:
                 errors.update(
-                    {k: v for k, v in e.region_errors.items() if k in regions}
+                    {k: v for k, v in e.record_errors.items() if k in regions}
                 )
                 for site in e.sites:
                     if site.region_signature and site.op in regions:
@@ -421,6 +492,8 @@ class GraphRegistry:
             pdl_in_edges=dict(pdl),
             op_sites=dict(op_sites),
             op_pdl_in_edges=dict(op_pdl),
+            stage_signatures=stage_signatures,
+            stage_errors=stage_errors,
             region_signatures={k: tuple(v) for k, v in signatures.items()},
             region_errors=errors,
             unpatchable=self.unpatchable(),

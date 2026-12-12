@@ -244,6 +244,19 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     collective_verified: bool = False
     # Thin Python wrapper functions owned by this op; exempted from Stage.GRAPHS RECAPTURE when verified.
     covered_functions: tuple[str, ...] = ()
+    # Opt-in single-stage relaunch. Each old call/launch signature must map to exactly
+    # the specialization seen in the canary. None retains ordinary OpSwap semantics.
+    stage_launches: Optional[dict[str, str]] = None
+    covered_kernel_paths: tuple[str, ...] = ()
+
+    def stage_refusal(self, signatures: Sequence[str]) -> Optional[str]:
+        if self.stage_launches is None:
+            return None
+        if not self.canary_verified or self.collective_verified or self.mismatches:
+            return "expected a successful local stage canary"
+        if not signatures or any(s not in self.stage_launches for s in signatures):
+            return "missing canary for a recorded stage specialization"
+        return None
 
 
 class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
@@ -295,6 +308,8 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     op_sites: dict[str, int] = {}
     # Recorded op id -> programmatic (PDL) in-edges of those sites.
     op_pdl_in_edges: dict[str, int] = {}
+    stage_signatures: dict[str, tuple[str, ...]] = {}
+    stage_errors: dict[str, str] = {}
     # One per recorded call. A single invalid call disqualifies the whole region.
     region_signatures: dict[str, tuple[str, ...]] = {}
     region_errors: dict[str, str] = {}

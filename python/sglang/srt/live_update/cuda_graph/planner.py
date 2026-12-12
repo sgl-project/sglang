@@ -154,6 +154,20 @@ def plan_graph_update(
                 )
     for op_swap in op_swaps:
         n = inventory.op_sites.get(op_swap.op, 0)
+        if op_swap.stage_launches is not None:
+            signatures = inventory.stage_signatures.get(op_swap.op, ())
+            reason = inventory.stage_errors.get(op_swap.op) or op_swap.stage_refusal(
+                signatures
+            )
+            if swaps or edits or region_swaps or len(op_swaps) != 1:
+                reason = "stage relaunch requires an isolated edit"
+            elif set(plan.kernel_paths) - set(op_swap.covered_kernel_paths):
+                reason = "kernel edit outside verified stage"
+            elif n != len(signatures):
+                reason = "incomplete stage inventory"
+            if reason:
+                votes.append((GraphAction.RECAPTURE, f"stage {op_swap.op}: {reason}"))
+                continue
         if n == 0:
             votes.append((GraphAction.KEEP, f"no graph recorded op {op_swap.op}"))
             continue

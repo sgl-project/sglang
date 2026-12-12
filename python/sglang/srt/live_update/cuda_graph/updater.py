@@ -25,6 +25,7 @@ from sglang.srt.live_update.cuda_graph.probe import (
     CapturedNode,
     capture_op_params,
     region_launch,
+    stage_launch,
 )
 from sglang.srt.live_update.cuda_graph.registry import (
     GraphEntry,
@@ -32,6 +33,7 @@ from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     get_registry,
     region_nodes,
+    stage_inventory,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
     RANDOM_KERNEL_MARKERS,
@@ -135,6 +137,7 @@ class CudaGraphUpdater:
             {s.old.name for s in swaps} | {e.kernel.name for e in edits},
             ops={s.op for s in op_swaps},
             regions={s.region for s in region_swaps},
+            stages={s.op for s in op_swaps if s.stage_launches is not None},
         )
 
     def plan(
@@ -184,6 +187,7 @@ class CudaGraphUpdater:
         per_entry: dict[int, list[tuple[OpSite, list[CapturedNode], bool]]] = {}
         for swap in (*gp.op_swaps, *gp.region_swaps):
             region = isinstance(swap, RegionSwap)
+            stage = not region and swap.stage_launches is not None
             name = swap.region if region else swap.op
             if name not in impls:
                 raise GraphUpdateRefused(f"op {name}: missing callable in op_impls")
@@ -196,7 +200,7 @@ class CudaGraphUpdater:
             if region:
                 # Recheck the live templates before any host relaunch: the plan may be stale.
                 reason = swap.refusal([s.region_signature for _, s in pairs])
-                if reason or any(name in e.region_errors for e in entries):
+                if reason or any(name in e.record_errors for e in entries):
                     raise GraphUpdateRefused(
                         f"region {name}: {reason or 'invalid site'}"
                     )
@@ -205,16 +209,36 @@ class CudaGraphUpdater:
                         region_nodes(entry.template, site.nodes)
                     except ValueError as exc:
                         raise GraphUpdateRefused(f"region {name}: {exc}") from exc
+            if stage:
+                if gp.swaps or gp.edits or gp.region_swaps or len(gp.op_swaps) != 1:
+                    raise GraphUpdateRefused("stage relaunch requires an isolated edit")
+                try:
+                    before = stage_inventory(entries, name)
+                except (ValueError, RuntimeError) as exc:
+                    raise GraphUpdateRefused(f"stage {name}: {exc}") from exc
+                reason = swap.stage_refusal(tuple(before.values()))
+                if reason:
+                    raise GraphUpdateRefused(f"stage {name}: {reason}")
             if not pairs:
                 continue
             tmp_gs, chains = capture_op_params(
                 impls[name],
                 [s for _, s in pairs],
-                warmup=not region and not swap.collective_verified,
+                warmup=not region and not stage and not swap.collective_verified,
                 allow_collective=not region and swap.collective_verified,
+                strict_stage=stage,
             )
             keep_graphs.extend(tmp_gs)
             for (e, site), chain in zip(pairs, chains, strict=True):
+                if stage:
+                    try:
+                        after = stage_launch(site, chain)
+                    except (ValueError, RuntimeError) as exc:
+                        raise GraphUpdateRefused(f"stage {name}: {exc}") from exc
+                    if swap.stage_launches[before[int(site.node)]] != after:
+                        raise GraphUpdateRefused(
+                            f"stage {name}: launch differs from canary"
+                        )
                 if (
                     region
                     and region_launch(site, chain)

@@ -57,6 +57,57 @@ def _swap(**kw) -> KernelSwap:
 
 
 class TestCudaGraphPlan(CustomTestCase):
+    def test_stage_specializations_and_round_trip(self):
+        inv = GraphInventory(
+            op_sites={"stage1": 3},
+            stage_signatures={"stage1": ("single", "batch", "single")},
+        )
+        stage = OpSwap(
+            op="stage1",
+            canary_verified=True,
+            stage_launches={"single": "transposed", "batch": "default"},
+            covered_functions=("f.py::f",),
+            covered_kernel_paths=("activation.cuh",),
+        )
+        valid = dict(plan=_kernel_plan(), inventory=inv, op_swaps=[stage])
+        gp = plan_graph_update(**valid)
+        self.assertIs(gp.action, GraphAction.PATCH)
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        self.assertIs(
+            plan_graph_update(
+                **(valid | dict(plan=_function_plan(Stage.GRAPHS)))
+            ).action,
+            GraphAction.PATCH,
+        )
+        for change in (
+            dict(inventory=GraphInventory()),
+            dict(inventory=msgspec.structs.replace(inv, op_sites={"stage1": 4})),
+            dict(
+                inventory=msgspec.structs.replace(
+                    inv, stage_errors={"stage1": "invalid"}
+                )
+            ),
+            dict(
+                op_swaps=[
+                    msgspec.structs.replace(
+                        stage, stage_launches={"single": "transposed"}
+                    )
+                ]
+            ),
+            dict(op_swaps=[msgspec.structs.replace(stage, canary_verified=False)]),
+            dict(op_swaps=[msgspec.structs.replace(stage, collective_verified=True)]),
+            dict(op_swaps=[msgspec.structs.replace(stage, mismatches=("batch",))]),
+            dict(op_swaps=[msgspec.structs.replace(stage, covered_kernel_paths=())]),
+            dict(op_swaps=[stage, OpSwap(op="stage2")]),
+            dict(swaps=[_swap()]),
+        ):
+            with self.subTest(change=change):
+                gp = plan_graph_update(**(valid | change))
+                self.assertIs(gp.action, GraphAction.RECAPTURE)
+                self.assertFalse(gp.op_swaps)
+
     def test_region_all_signatures_verified_and_round_trip(self):
         inv = GraphInventory(region_signatures={"rk": ("small", "large", "small")})
         swap = RegionSwap(
