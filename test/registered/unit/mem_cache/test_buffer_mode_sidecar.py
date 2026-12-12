@@ -707,9 +707,8 @@ class TestBufferModeSidecar(unittest.TestCase):
 
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._cache = cache
-        pipeline._prefetch_prefix_ctx = {}
+        pipeline.reset()
         pipeline.set_prefix_ctx(req_id, [])
-        pipeline.staged_prefetches = {}
 
         self.assertTrue(
             pipeline.stage_completed_prefetch(
