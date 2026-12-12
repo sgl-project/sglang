@@ -22,6 +22,7 @@ import npu_suites as _npu_suites  # noqa: E402
 import partition_rerun_tests as _partition  # noqa: E402
 import rerun_groups as _rerun_groups  # noqa: E402
 import runner_configs as _runner_configs  # noqa: E402
+import update_run_ci_reply as _run_ci_reply  # noqa: E402
 
 # ci_register.py imports nothing from sglang, so it loads without the package.
 sys.path.insert(
@@ -667,6 +668,18 @@ def _rerun_workflow_run(run):
     return True, f"🚀 Re-running [`{run.name}`]({run.html_url})."
 
 
+RUN_CI_REPLY_WORKFLOW = "run-ci-reply.yml"
+RUN_CI_REPLY_DISPATCH_DELAYS_SEC = [0, 5, 15]
+
+
+def _awaiting_result(line, run, attempt):
+    """
+    line ending in an hourglass and the marker run-ci-reply.yml writes the
+    result of the run's attempt to.
+    """
+    return f"{line}: ⏳ <!--run-ci-reply:{run.id}:{attempt}-->"
+
+
 def _rerun_tier_workflows(
     gh_repo,
     pr,
@@ -674,6 +687,7 @@ def _rerun_tier_workflows(
     *,
     skip_missing=False,
     optional_workflows=(),
+    reply_workflows=(),
 ):
     """
     Re-run a registered selection's workflows for the current head SHA.
@@ -688,6 +702,8 @@ def _rerun_tier_workflows(
     missing runs. Selection-only entries can skip missing runs because existing
     workflows may use trigger-level path filters. Combined selections can name
     those files in optional_workflows while still reporting missing opt-in runs.
+    The lines of runs in reply_workflows wait for run-ci-reply.yml to write the
+    result in, which it does for attempt 2 and later.
 
     Returns (acted, message); acted is True if any workflow was re-run or is
     already in flight.
@@ -716,15 +732,27 @@ def _rerun_tier_workflows(
                 )
             )
         elif run.status != "completed":
-            results.append(
-                (
-                    True,
-                    f"⏳ [`{run.name}`]({run.html_url}) is already "
-                    f"{run.status} for this commit; left it alone.",
-                )
+            line = (
+                f"🚀 [`{run.name}`]({run.html_url}) is already {run.status} "
+                "for this commit, so it was not re-run"
             )
+            # A first attempt was started by a push, not by this bot; nothing
+            # writes its result back.
+            attempt = run.raw_data["run_attempt"]
+            if path in reply_workflows and attempt > 1:
+                results.append((True, _awaiting_result(line, run, attempt)))
+            else:
+                results.append((True, f"{line}; its result shows on the run."))
         else:
-            results.append(_rerun_workflow_run(run))
+            acted, message = _rerun_workflow_run(run)
+            if acted and path in reply_workflows:
+                # run was read before the re-run, which starts the next attempt.
+                message = _awaiting_result(
+                    f"🚀 [`{run.name}`]({run.html_url}) re-run",
+                    run,
+                    run.raw_data["run_attempt"] + 1,
+                )
+            results.append((acted, message))
 
     if skip_missing and not results:
         return (
@@ -793,11 +821,45 @@ def handle_run_hardware_ci(gh_repo, pr, comment, user_perms, selected_tiers):
         workflow_files,
         skip_missing=not tier_labels,
         optional_workflows=set(workflow_files) - required_workflows,
+        reply_workflows=required_workflows,
     )
     _refresh_pr_states(gh_repo, pr)
-    pr.create_issue_comment(message)
+    reply = pr.create_issue_comment(message)
+    _dispatch_reply_writer(gh_repo, pr, reply)
     comment.create_reaction("+1" if acted else "confused")
     return acted
+
+
+def _dispatch_reply_writer(gh_repo, pr, reply):
+    """
+    Dispatch run-ci-reply.yml for runs that completed before the reply was
+    posted: their writers may have looked for the reply before it existed.
+    """
+    if not _run_ci_reply.waiting_attempts(reply.body) or pr.head.repo is None:
+        return
+    # Dispatched with the PR's head so it queues behind the completion writers
+    # in the workflow's concurrency group.
+    inputs = {
+        "pr": str(pr.number),
+        "head_repo": pr.head.repo.full_name,
+        "head_branch": pr.head.ref,
+    }
+    error = None
+    for delay in RUN_CI_REPLY_DISPATCH_DELAYS_SEC:
+        time.sleep(delay)
+        try:
+            # create_dispatch returns False rather than raising on most errors.
+            if gh_repo.get_workflow(RUN_CI_REPLY_WORKFLOW).create_dispatch(
+                ref=gh_repo.default_branch, inputs=inputs
+            ):
+                return
+            error = "GitHub did not accept the dispatch"
+        except Exception as e:
+            error = e
+    print(
+        f"::error::Could not dispatch {RUN_CI_REPLY_WORKFLOW}; runs that finished "
+        f"before the reply was posted stay at the hourglass: {error}"
+    )
 
 
 MULTIMODAL_TEST_DIR = "python/sglang/multimodal_gen/test"
