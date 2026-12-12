@@ -12,13 +12,41 @@ import triton.language as tl
 HEAD_DIM = 64
 
 
+FUSED_NORM_GATE_DONE = object()
+
+
 class VerifyReduceDeferral:
     """Hand-off between a model that consumes the partials itself and the attention backend: while ``requested``
-    the verify kernels skip their merge and leave ``state`` = (partial, maximum, denom, v_descale)."""
+    the verify kernels skip their merge and leave ``state`` = (partial, maximum, denom, v_descale), or fuse the
+    output RMSNorm + sigmoid gate directly into the attention kernel and set ``state = FUSED_NORM_GATE_DONE``."""
 
     def __init__(self):
         self.requested = False
         self.state = None
+        self.gate = None
+        self.eps = 1e-5
+        self.weight = None
+        self.has_norm = False
+
+    def set_norm_gate(self, gate, eps: float, weight, has_norm: bool = True) -> None:
+        self.gate = gate
+        self.eps = float(eps)
+        self.weight = weight
+        self.has_norm = bool(has_norm)
+
+    def clear_request(self) -> None:
+        self.requested = False
+        self.gate = None
+        self.weight = None
+        self.has_norm = False
+
+    def can_fuse_norm_gate(self) -> bool:
+        if not (self.requested and self.has_norm and self.weight is None):
+            return False
+        g = self.gate
+        if g is None:
+            return True
+        return g.dtype == torch.bfloat16 and g.ndim in (2, 3) and g.stride(-1) == 1
 
     def take(self):
         state, self.state = self.state, None
