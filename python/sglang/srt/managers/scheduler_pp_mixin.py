@@ -190,7 +190,7 @@ class PPBatchMetadata:
 
 
 class SchedulerPPMixin:
-    _pp_flush_probe: Optional[FlushCacheReqInput] = None
+    _pp_flush_probe = False
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
     _pp_deferred_controls: tuple[tuple[object, Callable[[], object]], ...] = ()
 
@@ -852,7 +852,7 @@ class SchedulerPPMixin:
                 self._pp_vote_on_flush_probe
             )
             if self._pp_flush_probe:
-                received = [*received, self._pp_flush_probe]
+                received = [*received, FlushCacheReqInput(pp_probe=True)]
             self._pp_checkpoint_step = self.checkpoint_manager.pp_step(
                 all_ranks=lambda ok: bool(self._pp_flush_vote([ok])[0])
             )
@@ -866,13 +866,8 @@ class SchedulerPPMixin:
         else:
             # The raw relay includes requests held behind a pause. Every stage
             # must vote on the same iteration, even if its dispatcher is held.
-            self._pp_flush_probe = next(
-                (
-                    req
-                    for req in received
-                    if isinstance(req, FlushCacheReqInput) and req.pp_probe
-                ),
-                None,
+            self._pp_flush_probe = any(
+                isinstance(req, FlushCacheReqInput) and req.pp_probe for req in received
             )
             self._pp_checkpoint_step = next(
                 (
@@ -907,31 +902,23 @@ class SchedulerPPMixin:
     def _pp_vote_on_flush_probe(self: Scheduler, deadline: float):
         parallel = get_parallel()
         leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
-        # A pause has drained forward sends. Cache IO may still finish this
-        # turn, so let every stage report its load result before replying.
-        ready = self.pause_state.paused or self._pp_flush_idle()
-        return self._pp_flush_vote([ready, not leader or time.monotonic() < deadline])
+        return self._pp_flush_vote(
+            [self._pp_flush_idle(), not leader or time.monotonic() < deadline]
+        )
 
     def _pp_finish_flush(self: Scheduler) -> None:
-        probe, self._pp_flush_probe = self._pp_flush_probe, None
-        if not probe:
+        if not self._pp_flush_probe:
             return
+        self._pp_flush_probe = False
         # All request, tensor and PD sends for this turn have been issued. A
         # busy PP0 never waits here while later stages still need its sends.
-        wrapper = self.flush_wrapper
-        idle, loaded, unchanged = self._pp_flush_vote(
-            [self._pp_flush_idle(), wrapper.pp_load_ok, not wrapper.pp_weights_changed],
-            across_stages=True,
-        )
-        explicit = probe.pp_empty_cache is None
-        if idle and (explicit or not unchanged):
+        (idle,) = self._pp_flush_vote([self._pp_flush_idle()], across_stages=True)
+        if idle:
             # Fence every reset before PP0 can enqueue another storage ticket.
-            success = self.flush_cache(
-                empty_cache=explicit or probe.pp_empty_cache, pp_all_idle=True
-            )
+            success = self.flush_cache(pp_all_idle=True)
             (idle,) = self._pp_flush_vote([success], across_stages=True)
         if self.pp_group.is_first_rank:
-            wrapper.finish_pp_probe(bool(idle), bool(loaded))
+            self.flush_wrapper.finish_pp_probe(bool(idle))
 
     def _pp_finish_checkpoint(self: Scheduler) -> None:
         step, self._pp_checkpoint_step = self._pp_checkpoint_step, None

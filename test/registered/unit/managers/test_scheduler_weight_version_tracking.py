@@ -504,22 +504,35 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertIn("/flush_cache", output.message)
         self.assertIsNotNone(get_flags().storage.weight_epoch)
 
-    def test_pp_weight_update_waits_for_the_flush_vote(self):
-        """Resetting one stage while a peer is busy can strand a storage worker."""
-        from sglang.srt.managers.scheduler_components.flush_wrapper import (
-            SchedulerFlushWrapper,
-        )
+    def test_update_without_flush_reports_a_peer_load_failure(self):
+        """A missing shard on another rank must fail the update even without a reset."""
+        manager = self._manager(_runner(), session=False)
+        manager.flush_cache = Mock(side_effect=AssertionError("unexpected flush"))
+        with patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+            side_effect=lambda local: [local, (False, True)],
+        ):
+            output = manager.update_weights_from_disk(_request(flush_cache=False))
+        self.assertFalse(output.success)
+        self.assertIn("another rank", output.message)
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
 
-        for direct, idle, local_ok, peer_ok in (
-            (True, False, True, True),
-            (True, True, True, True),
-            (False, False, True, True),
-            (False, True, True, True),
-            (False, False, False, True),
-            (False, True, True, False),
+    def test_pp_weight_update_waits_for_the_load_vote(self):
+        """Resetting one stage while a peer is busy can strand a storage worker."""
+        for direct, idle, local_ok, peer_ok, flush in (
+            (True, False, True, True, True),
+            (True, True, True, True, True),
+            (False, False, True, True, True),
+            (False, True, True, True, True),
+            (False, False, False, True, True),
+            (False, True, True, False, True),
+            (False, False, True, False, False),
+            (False, False, True, True, False),
         ):
             with (
-                self.subTest(direct=direct, idle=idle, local=local_ok, peer=peer_ok),
+                self.subTest(
+                    direct=direct, idle=idle, local=local_ok, peer=peer_ok, flush=flush
+                ),
                 get_parallel().override(pp_size=2, attn_tp_rank=0, attn_cp_rank=0),
             ):
                 runner = (
@@ -530,40 +543,33 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
                 scheduler.pp_group = SimpleNamespace(is_first_rank=True)
                 scheduler.send_control_output = Mock()
                 scheduler.flush_cache = manager.flush_cache = Mock(return_value=True)
-                scheduler.pause_state = SimpleNamespace(paused=True)
+                scheduler.pause_state = SimpleNamespace(paused=flush)
                 scheduler._pp_flush_idle = lambda: False
 
                 def vote(values, *, across_stages=False):
                     if not across_stages:
                         return values
-                    peer = (idle, peer_ok, not peer_ok)
+                    peer = (idle, peer_ok, not peer_ok) if flush else (peer_ok,)
                     return [a and b for a, b in zip(values, peer)]
 
                 scheduler._pp_flush_vote = vote
-                wrapper = scheduler.flush_wrapper = SchedulerFlushWrapper(
-                    flush_cache=scheduler.flush_cache,
-                    is_fully_idle=manager.is_fully_idle,
-                    send_output=scheduler.send_control_output,
-                    pp_rank=0,
+                scheduler._pp_deferred_controls = ()
+                scheduler.defer_pp_control = Scheduler.defer_pp_control.__get__(
+                    scheduler
                 )
                 if direct:
                     req = EndWeightUpdateReqInput(rid="end")
                     self.assertIsNone(manager.end_weight_update(req))
                 else:
-                    req = _request(torch_empty_cache=True)
+                    req = _request(torch_empty_cache=True, flush_cache=flush)
                     self.assertIsNone(manager.update_weights_from_disk(req))
-                scheduler._pp_flush_probe = wrapper.prepare_pp_probe(
-                    lambda deadline: Scheduler._pp_vote_on_flush_probe(
-                        scheduler, deadline
-                    )
-                )
-                # PP0's pending backup finishes after the probe is sent.
+                # PP0's pending backup finishes after the request is relayed.
                 scheduler._pp_flush_idle = lambda: True
                 scheduler.flush_cache.assert_not_called()
                 scheduler.send_control_output.assert_not_called()
 
-                Scheduler._pp_finish_flush(scheduler)
-                if idle:
+                Scheduler._pp_run_deferred_controls(scheduler)
+                if idle and flush:
                     scheduler.flush_cache.assert_called_once_with(
                         empty_cache=not direct, pp_all_idle=True
                     )
@@ -571,12 +577,14 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
                     scheduler.flush_cache.assert_not_called()
                 reply, answered = scheduler.send_control_output.call_args.args
                 self.assertIs(answered, req)
-                self.assertEqual(reply.success, idle and local_ok and peer_ok)
+                self.assertEqual(
+                    reply.success, (idle or not flush) and local_ok and peer_ok
+                )
                 if not local_ok:
                     self.assertIn("missing checkpoint", reply.message)
                 elif not peer_ok:
                     self.assertIn("another rank", reply.message)
-                elif not idle:
+                elif flush and not idle:
                     self.assertIn("/flush_cache", reply.message)
 
     def test_failed_update_does_not_record_the_version(self):

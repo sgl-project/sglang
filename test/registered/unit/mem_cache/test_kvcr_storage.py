@@ -378,7 +378,15 @@ class TestKVCRStorage(CustomTestCase):
                 attn_cp_size=2,
                 extra_config={"control_advertise_host": "source.example"},
             )
-            with get_parallel().override(attn_tp_rank=attn_tp_rank, attn_tp_size=2):
+            with get_parallel().override(
+                tp_rank=rank,
+                tp_size=4,
+                moe_tp_size=4,
+                attn_tp_rank=attn_tp_rank,
+                attn_tp_size=2,
+                attn_cp_rank=cp_rank,
+                attn_cp_size=2,
+            ):
                 backends.append(KVCRStore(config, self.pool))
                 self.addCleanup(backends[-1].close)
         self.assertEqual([b._offset for b in backends], [0, 1, 2, 3])

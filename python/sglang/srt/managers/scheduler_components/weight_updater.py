@@ -185,15 +185,16 @@ class SchedulerWeightUpdaterManager:
                 recv_req.rid,
                 selector if output.success else "target",
             )
-        if not recv_req.flush_cache:
-            return output
 
-        return self._flush_after_update(
-            recv_req, output, changed=changed, empty_cache=recv_req.torch_empty_cache
+        return self._confirm_weight_update(
+            recv_req,
+            output,
+            changed=changed,
+            empty_cache=recv_req.torch_empty_cache if recv_req.flush_cache else None,
         )
 
-    def _flush_after_update(
-        self, recv_req, output, *, changed: bool, empty_cache: bool
+    def _confirm_weight_update(
+        self, recv_req, output, *, changed: bool, empty_cache: Optional[bool]
     ):
         def finish(loaded: bool, flushed: bool):
             if output.success and not loaded:
@@ -206,16 +207,30 @@ class SchedulerWeightUpdaterManager:
             return output
 
         if get_parallel().pp_size > 1:
-            # Later stages still need this stage's sends before they can vote.
-            def reply(loaded: bool, flushed: bool) -> None:
-                self.scheduler.send_control_output(finish(loaded, flushed), recv_req)
+            # Finish after the request reaches every stage, even without a reset.
+            def confirm():
+                vote = self.scheduler._pp_flush_vote
+                if empty_cache is None:
+                    (loaded,) = vote([output.success], across_stages=True)
+                    return finish(bool(loaded), True)
 
-            self.scheduler.flush_wrapper.defer_pp_weight_flush(
-                reply, loaded=output.success, changed=changed, empty_cache=empty_cache
-            )
+                idle, loaded, unchanged = vote(
+                    [self.scheduler._pp_flush_idle(), output.success, not changed],
+                    across_stages=True,
+                )
+                if idle and not unchanged:
+                    ok = self.flush_cache(empty_cache=empty_cache, pp_all_idle=True)
+                    (idle,) = vote([ok], across_stages=True)
+                return finish(bool(loaded), bool(idle))
+
+            self.scheduler.defer_pp_control(recv_req, confirm)
             return None
 
-        flushed = not changed or self.flush_cache(empty_cache=empty_cache)
+        flushed = (
+            empty_cache is None
+            or not changed
+            or self.flush_cache(empty_cache=empty_cache)
+        )
         outcomes = control_request_all_gather_object((output.success, flushed))
         return finish(all(ok for ok, _ in outcomes), all(done for _, done in outcomes))
 
@@ -492,7 +507,7 @@ class SchedulerWeightUpdaterManager:
             self.move_storage_keys(None, recv_req.rid, session.selector)
         elif get_parallel().pp_size == 1:
             return output
-        return self._flush_after_update(
+        return self._confirm_weight_update(
             recv_req, output, changed=output.success, empty_cache=False
         )
 
