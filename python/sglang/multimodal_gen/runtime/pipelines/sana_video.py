@@ -5,6 +5,14 @@ from dataclasses import replace
 
 import torch
 
+from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+    SANA_VIDEO_COMPACT_PROMPT_LENGTH,
+    SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
+)
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.sana_video import (
+    pad_sana_video_prompt_to_default_width,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
@@ -63,6 +71,45 @@ def select_sana_video_prompt_window(
     return torch.cat([tensor[:, :1], tensor[:, -(max_sequence_length - 1) :]], dim=1)
 
 
+def _compact_sana_video_text_outputs(outputs, max_sequence_length: int):
+    """Compact default SANA outputs only when both masks mark the suffix empty."""
+    if max_sequence_length != SANA_VIDEO_DEFAULT_PROMPT_LENGTH:
+        return outputs
+
+    embeddings_list, masks, pooled, hidden_masks, seq_lens = outputs
+    if not (len(embeddings_list) == len(masks) == len(hidden_masks) == 1):
+        return outputs
+
+    embeddings = embeddings_list[0]
+    attention_mask = masks[0]
+    hidden_states_mask = hidden_masks[0]
+    if (
+        not torch.is_tensor(embeddings)
+        or embeddings.ndim != 3
+        or embeddings.shape[1] != SANA_VIDEO_DEFAULT_PROMPT_LENGTH
+        or not torch.is_tensor(attention_mask)
+        or not torch.is_tensor(hidden_states_mask)
+        or attention_mask.shape != embeddings.shape[:2]
+        or hidden_states_mask.shape != embeddings.shape[:2]
+    ):
+        return outputs
+
+    width = SANA_VIDEO_COMPACT_PROMPT_LENGTH
+    suffix_is_masked = (
+        (attention_mask[:, width:] == 0) & (hidden_states_mask[:, width:] == 0)
+    ).all()
+    if not suffix_is_masked.item():
+        return outputs
+
+    return (
+        [embeddings[:, :width]],
+        [attention_mask[:, :width]],
+        pooled,
+        [hidden_states_mask[:, :width]],
+        seq_lens,
+    )
+
+
 class SanaVideoTextEncodingStage(TextEncodingStage):
     """Apply SANA-Video's asymmetric positive/negative prompt encoding."""
 
@@ -78,7 +125,7 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
             server_args,
             encoder_index=all_indices,
             return_attention_mask=True,
-            max_length=batch.max_sequence_length or 300,
+            max_length=batch.max_sequence_length or SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
         )
         return outputs
 
@@ -87,7 +134,9 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
         assert batch.prompt is not None
         self.tokenizers[0].padding_side = "right"
         all_indices = list(range(len(self.text_encoders)))
-        max_sequence_length = batch.max_sequence_length or 300
+        max_sequence_length = (
+            batch.max_sequence_length or SANA_VIDEO_DEFAULT_PROMPT_LENGTH
+        )
         prompt = self._normalize_text(batch.prompt)
         prompt_list = [prompt] if isinstance(prompt, str) else prompt
         enhanced_prompt = [
@@ -116,11 +165,17 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
             [int(value) for value in mask.sum(dim=1).tolist()]
             for mask in positive_outputs[1]
         ]
+        positive_outputs = _compact_sana_video_text_outputs(
+            positive_outputs, max_sequence_length
+        )
 
         self._append_positive_text_outputs(batch, *positive_outputs)
         if batch.do_classifier_free_guidance:
             negative_outputs = self._encode_negative_text(
                 batch, server_args, all_indices
+            )
+            negative_outputs = _compact_sana_video_text_outputs(
+                negative_outputs, max_sequence_length
             )
             self._append_negative_text_outputs(
                 batch,
@@ -131,6 +186,38 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
 
 
 class SanaVideoDenoisingStage(DenoisingStage):
+    def _prepare_denoising_loop(self, batch: Req, server_args: ServerArgs):
+        ctx = super()._prepare_denoising_loop(batch, server_args)
+
+        if (
+            not server_args.enable_breakable_cuda_graph
+            or envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES != 1
+        ):
+            return ctx
+
+        pos_cond_kwargs = pad_sana_video_prompt_to_default_width(ctx.pos_cond_kwargs)
+        neg_cond_kwargs = (
+            pad_sana_video_prompt_to_default_width(ctx.neg_cond_kwargs)
+            if batch.do_classifier_free_guidance
+            else ctx.neg_cond_kwargs
+        )
+
+        if (
+            pos_cond_kwargs is ctx.pos_cond_kwargs
+            and neg_cond_kwargs is ctx.neg_cond_kwargs
+        ):
+            return ctx
+
+        ctx.pos_cond_kwargs = pos_cond_kwargs
+        ctx.neg_cond_kwargs = neg_cond_kwargs
+        ctx.cfg_policy = server_args.pipeline_config.cfg_policy.build(
+            batch,
+            ctx.image_kwargs,
+            pos_cond_kwargs,
+            neg_cond_kwargs,
+        )
+        return ctx
+
     def set_profile_stage_name(self, stage_name: str) -> None:
         # Keep legacy profiler labels alongside the registered denoising_stage name.
         if stage_name == type(self).__name__:
