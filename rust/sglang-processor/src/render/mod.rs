@@ -166,6 +166,9 @@ impl ChatFormatter {
                     .map_err(|error| TemplateError::Renderer {
                         message: error.to_string(),
                     })?;
+                if let Some(messages) = messages.as_array_mut() {
+                    messages.iter_mut().for_each(models::normalize_tool_content);
+                }
                 let mut args = request.chat_template_args().cloned().unwrap_or_default();
                 args.insert(message_context.clone(), messages);
                 render_oai(

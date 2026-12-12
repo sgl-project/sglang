@@ -186,19 +186,25 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // `normalize_tool_content`: a tool result's text parts join with spaces.
-        message["content"] =
-            if message["role"] == "tool" && parts.iter().all(|p| p["type"] == "text") {
-                let texts: Vec<_> = parts
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .collect();
-                texts.join(" ").into()
-            } else {
-                parts.into()
-            };
+        message["content"] = parts.into();
     }
+    normalize_tool_content(&mut message);
     Ok(message)
+}
+
+/// `normalize_tool_content`: a tool result's text parts join with spaces.
+pub(crate) fn normalize_tool_content(message: &mut Value) {
+    if message["role"] == "tool"
+        && let Some(parts) = message["content"]
+            .as_array()
+            .filter(|parts| parts.iter().all(|part| part["type"] == "text"))
+    {
+        let texts: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        message["content"] = texts.join(" ").into();
+    }
 }
 
 /// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
@@ -274,6 +280,37 @@ mod tests {
     use serde_json::json;
 
     use crate::render::ChatFormatter;
+
+    #[test]
+    fn tool_content_preserves_non_text_parts() {
+        for (content, expected) in [
+            (
+                json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+                json!("a b"),
+            ),
+            (json!([]), json!("")),
+            (json!("a b"), json!("a b")),
+            (json!(""), json!("")),
+        ] {
+            let mut message = json!({"role": "tool", "content": content});
+            super::normalize_tool_content(&mut message);
+            assert_eq!(message["content"], expected);
+        }
+        for message in [
+            json!({"role": "tool", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "tool_reference", "name": "foo"},
+                {"type": "image_url", "image_url": {"url": "image.png"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+            ]}),
+        ] {
+            let mut normalized = message.clone();
+            super::normalize_tool_content(&mut normalized);
+            assert_eq!(normalized, message);
+        }
+    }
 
     /// The fallback binds the conversation after merging template kwargs.
     #[test]

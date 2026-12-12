@@ -66,6 +66,16 @@ mod tests {
         for continuing in [false, true] {
             let mut body = case["request"].clone();
             body["chat_template_kwargs"] = serde_json::json!({"__sglang_glm53_messages": []});
+            let tool_result = body["messages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|message| message["role"] == "tool")
+                .unwrap();
+            tool_result["content"] = serde_json::json!([
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"}
+            ]);
             if continuing {
                 body["continue_final_message"] = true.into();
                 body["messages"]
@@ -92,7 +102,11 @@ mod tests {
                 "{prompt}"
             );
             assert!(
-                prompt.contains("<|observation|><tool_response>r</tool_response>"),
+                prompt.contains("<|observation|><tool_response>a b</tool_response>"),
+                "{prompt}"
+            );
+            assert!(
+                !prompt.contains("<tool_response>ab</tool_response>"),
                 "{prompt}"
             );
             assert!(
