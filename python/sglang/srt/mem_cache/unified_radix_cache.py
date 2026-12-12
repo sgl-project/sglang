@@ -5261,8 +5261,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 + ", ".join(dead)
             )
 
-    def check_hicache_events(self) -> None:
-        """Called per scheduler step to poll async HiCache events."""
+    def check_hicache_events(self) -> Optional[bool]:
+        """Poll async HiCache events and report completed device backups."""
         if self.linker is not None:
             if self.pp_size > 1:
                 self._commit_pp_linker_offloads()
@@ -5315,6 +5315,8 @@ class UnifiedRadixCache(BasePrefixCache):
             if not hasattr(storage_metrics, "prefetch_stats"):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
+        # This count is already synchronized; all ranks retry admission together.
+        return write_finish_count > 0
 
     def _commit_linker_offloads(self) -> None:
         finish_counts = torch.tensor(
