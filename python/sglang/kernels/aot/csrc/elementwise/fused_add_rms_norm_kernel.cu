@@ -15,7 +15,9 @@ limitations under the License.
 
 #include <ATen/cuda/CUDAContext.h>
 
+#include <cstdint>
 #include <flashinfer/norm.cuh>
+#include <numeric>
 
 #include "utils.h"
 
@@ -35,8 +37,33 @@ void sgl_fused_add_rmsnorm(
   CHECK_EQ(input.size(0), residual.size(0));
   CHECK_EQ(input.size(1), residual.size(1));
   CHECK_EQ(input.size(1), weight.size(0));
+  TORCH_CHECK(
+      input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kFloat,
+      "input must have dtype float16, bfloat16 or float32");
+  TORCH_CHECK(residual.scalar_type() == input.scalar_type(), "residual must have the same dtype as input");
+  TORCH_CHECK(weight.scalar_type() == input.scalar_type(), "weight must have the same dtype as input");
   unsigned int batch_size = input.size(0);
   unsigned int hidden_size = input.size(1);
+  if (batch_size == 0 || hidden_size == 0) {
+    return;
+  }
+
+  size_t align_bytes = std::gcd<size_t>(16, static_cast<size_t>(hidden_size) * input.element_size());
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(input.data_ptr()) % align_bytes == 0,
+      "input data pointer must be ",
+      align_bytes,
+      "-byte aligned");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(residual.data_ptr()) % align_bytes == 0,
+      "residual data pointer must be ",
+      align_bytes,
+      "-byte aligned");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(weight.data_ptr()) % align_bytes == 0,
+      "weight data pointer must be ",
+      align_bytes,
+      "-byte aligned");
 
   cudaStream_t torch_current_stream = at::cuda::getCurrentCUDAStream();
   // support float16, bfloat16 and float32
