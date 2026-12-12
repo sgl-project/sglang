@@ -42,8 +42,6 @@ class EagleVerifyInput(SpecInput):
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
-    # The mask contains only per-request D x D causal cells.
-    compact_chain_mask: bool = False
 
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_VERIFY)

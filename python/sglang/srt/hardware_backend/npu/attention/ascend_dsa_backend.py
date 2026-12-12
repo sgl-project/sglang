@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -146,11 +145,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if (
             layout_query == "BSND"
             and envs.SGLANG_NPU_DSA_COALESCED_DMA.get()
-            and (
-                query.shape[1] in (3, 4, 5, 6)
-                or (self.is_draft_worker and query.shape[1] == 1)
-            )
-            and query.shape[2:] == (8, 512)
+            and query.shape[1:] == (5, 8, 512)
             and query.dtype == torch.bfloat16
             and key.shape[1:] == (128, 1, 512)
             and key.dtype == torch.bfloat16
@@ -161,25 +156,12 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         ):
             from sgl_kernel_npu.operators.attention import sparse_flash_attention
 
-            if (
-                envs.SGLANG_NPU_DSA_KPOOL_STRIDED_DMA.get()
-                and not self.is_draft_worker
-                and self.dsa_index_kpool == 4
-                and query.shape[1] == 5
-            ):
-                from sgl_kernel_npu.operators.utils.registry import list_impls
-
-                if "ascendc_kpool_decode" in list_impls(sparse_flash_attention):
-                    if not self._logged_coalesced_sfa:
-                        logger.info(
-                            "DSA uses the strided KPool sparse attention provider"
-                        )
-                        self._logged_coalesced_sfa = True
-                    return partial(sparse_flash_attention, impl="ascendc_kpool_decode")
             if not self._logged_coalesced_sfa:
                 logger.info(
-                    "DSA uses sgl_kernel_npu sparse attention for query width %d",
-                    query.shape[1],
+                    "DSA target verify uses sgl_kernel_npu sparse_flash_attention "
+                    "for query shape %s and KV page size %d",
+                    tuple(query.shape),
+                    key.shape[1],
                 )
                 self._logged_coalesced_sfa = True
             return sparse_flash_attention
@@ -217,29 +199,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
                 metadata.actual_seq_lengths_q, self.speculative_num_draft_tokens
             )
             logger.info("DSA sparse attention uses BSND for target verify bs=%d", bs)
-        if (
-            envs.SGLANG_NPU_DSA_DRAFT_BSND.get()
-            and self.is_draft_worker
-            and not self.dsa_dcp_target
-            and self.dsa_index_kpool == 4
-            and self.qk_rope_head_dim == 0
-            and self.kv_cache_dtype == torch.bfloat16
-            and is_npu_arch35()
-            and (forward_mode.is_decode() or forward_mode.is_draft_extend_v2())
-        ):
-            width = (
-                self.speculative_num_draft_tokens
-                if forward_mode.is_draft_extend_v2()
-                else 1
-            )
-            if width in (1, 3, 4, 5, 6):
-                metadata.dsa_verify_bsnd_query_lengths = torch.full_like(
-                    metadata.actual_seq_lengths_q, width
-                )
-                metadata.dsa_draft_bsnd_query_width = width
-                logger.info(
-                    "DSA draft uses BSND for %s bs=%d width=%d", forward_mode, bs, width
-                )
         return metadata
 
     def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
@@ -426,13 +385,13 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         batch_max_kv_len = self._batch_max_kv_len(forward_batch)
         batch = forward_batch.batch_size
 
-        # Slice the page starts before gathering the request rows, so the
-        # advanced index only materializes one entry per physical page.
-        page_starts = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch],
-            : max(1, batch_max_kv_len) : self.page_size,
+        # prepare page table
+        token_table = self.req_to_token_pool.req_to_token[
+            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
         ]
-        page_table = (page_starts // self.page_size).to(torch.int32)
+        page_table = (token_table[:, :: self.page_size] // self.page_size).to(
+            torch.int32
+        )
 
         # --- update real_page_table metadata ---
         metadata.cache_lens_int32.copy_(cache_lens)
