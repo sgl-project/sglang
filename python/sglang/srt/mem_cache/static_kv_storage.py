@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_npu
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
@@ -672,6 +673,48 @@ class StaticKVStorage:
 
     def free_checkpoints(self, sub_pool: str, checkpoints: torch.Tensor) -> None:
         self._allocator.state.ckpt_pool.free(checkpoints)
+
+    def prepare_cpu_backup(self, req: Req) -> None:
+        """Fold pending speculative updates before a static slot-only copy."""
+        row = req.kv.req_pool_idx
+        if self._row_resets.is_pending(row):
+            # A prebuilt request may be retracted before its first forward.
+            # This row still contains the previous owner's replay cursor.
+            return
+
+        pool = self._allocator.state.pool
+        write_pos = pool.replayssm_spec_write_pos
+        if write_pos is None:
+            return
+
+        # Read the committed cursor after outstanding forwards, just as the
+        # CPU state copy waits before it reads the checkpoint.
+        current_platform.synchronize()
+        if not write_pos[row].item():
+            return
+
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            commit_gdn_replayssm_circular,
+        )
+
+        cache = pool.mamba_cache
+        replay_indices = write_pos.new_tensor([row])
+        pool.replayssm_is_flush[row] = 1
+        commit_gdn_replayssm_circular(
+            checkpoint_state=cache.temporal,
+            d_cache=cache.replayssm_d,
+            k_cache=cache.replayssm_k,
+            g_cache=cache.replayssm_g,
+            d_residual_cache=cache.replayssm_rawv,
+            k_residual_cache=cache.replayssm_rawk,
+            state_batch_indices=req.kv.mamba_pool_idx.reshape(1),
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=pool.replayssm_cache_base,
+            is_flush=pool.replayssm_is_flush,
+            # The cursor already includes the accepted prefix.
+            accept_lens=torch.zeros_like(replay_indices),
+        )
 
     def settle_replay(self, sub_pool: str, slot: torch.Tensor) -> int:
         """At a request's finish: the tokens its slot's state lags behind the

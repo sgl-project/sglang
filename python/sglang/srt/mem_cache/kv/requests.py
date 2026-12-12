@@ -63,6 +63,9 @@ class RowResets:
         if self._reset is not None:
             self._rows.update(rows)
 
+    def is_pending(self, row: int) -> bool:
+        return row in self._rows
+
     def apply(self) -> None:
         """Reset the marked rows, on the current stream."""
         if not self._rows:
