@@ -196,7 +196,7 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
         elif isinstance(entry, dict):
             paths.append(entry.get("lora_path"))
         elif isinstance(entry, LoRARef):
-            # Python callers (bench_one_batch resolves without check_server_args).
+            # Python callers (model_batch resolves without check_server_args).
             paths.append(entry.lora_path)
     return [path for path in paths if path]
 
