@@ -150,8 +150,10 @@ class TpPeerPartials:
         # written by the peer: calls whose partial it has finished
         self.flag = None
         self.peer_flag = None
-        # dtype -> (mine, theirs) on NVLink/pull, or (mine, recv, peer_recv) on PCIe push
+        # dtype -> (shared, peer, push_mine); push_mine is absent or smaller after OOM
         self.buffers = {}
+        # smallest two-slot push allocation in bytes that OOM'd on either rank
+        self.push_oom_bytes = float("inf")
         self.calls = 0
         self.failed = False
         self.inited = False
@@ -256,38 +258,48 @@ class TpPeerPartials:
         Growing the buffers is a group collective, so both ranks must reach a
         new size at the same call.
         """
-        entry = self.buffers.get(dtype)
-        if entry is None or entry[0].shape[1] < numel:
+        shared, peer, mine = self.buffers.get(dtype, (None, None, None))
+        if shared is None or shared.shape[1] < numel:
             # queued kernels and copy-engine pushes may still read the old mappings
             torch.cuda.synchronize()
             self.buffers.pop(dtype, None)
-            del entry
+            shared = peer = mine = None
             shared = ipc_shareable_zeros(2, numel, dtype=dtype)
             peer = _open_peer(shared, self.group, self.rank)
-            mine = None
-            if self.copy_stream is not None:
-                try:
-                    mine = torch.empty(2, numel, dtype=dtype, device="cuda")
-                except RuntimeError as e:
-                    if not is_out_of_memory_error(e):
-                        raise
-                    logger.warning(
-                        "TP peer partials push staging OOM (%s); falling back to pull buffers",
-                        e,
-                    )
-                # CPU group avoids a second CUDA allocation when agreeing after OOM.
-                agreed = torch.tensor([int(mine is not None)], dtype=torch.int32)
-                dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
-                if not agreed.item():
-                    mine = None
-                    self.copy_stream = None
-                    self.buffers = {dt: buf[1:] for dt, buf in self.buffers.items()}
-                    torch.cuda.empty_cache()
-            entry = (mine, shared, peer) if mine is not None else (shared, peer)
-            self.buffers[dtype] = entry
+            self.buffers[dtype] = (shared, peer, None)
+        if (
+            self.copy_stream is not None
+            and (mine is None or mine.shape[1] < numel)
+            and (push_bytes := 2 * numel * shared.element_size()) < self.push_oom_bytes
+        ):
+            if mine is not None:
+                torch.cuda.synchronize()
+                self.buffers[dtype] = (shared, peer, None)
+                mine = None
+            try:
+                mine = torch.empty(2, numel, dtype=dtype, device="cuda")
+            except RuntimeError as e:
+                if not is_out_of_memory_error(e):
+                    raise
+                logger.warning(
+                    "TP peer partials push staging OOM (%s); "
+                    "using pull buffers for >= %d bytes",
+                    e,
+                    push_bytes,
+                )
+            # CPU group avoids a second CUDA allocation when agreeing after OOM.
+            agreed = torch.tensor([int(mine is not None)], dtype=torch.int32)
+            dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
+            if not agreed.item():
+                mine = None
+                self.push_oom_bytes = push_bytes
+                torch.cuda.empty_cache()
+            self.buffers[dtype] = (shared, peer, mine)
         self.calls += 1
         slot = self.calls & 1
-        return entry[0][slot, :numel], entry[1][slot, :numel]
+        if mine is not None and mine.shape[1] >= numel:
+            return mine[slot, :numel], shared[slot, :numel]
+        return shared[slot, :numel], peer[slot, :numel]
 
     def publish_and_wait(self) -> None:
         """Tell the peer this call's partial is written; hold the stream until
@@ -322,13 +334,18 @@ def staged_partials(
     mine, theirs = TP_PEER_PARTIALS.next_slot(numel, like.dtype)
     mine, theirs = mine.view(-1, dim), theirs.view(-1, dim)
     copy_stream = TP_PEER_PARTIALS.copy_stream
+    _, peer, push_mine = TP_PEER_PARTIALS.buffers[like.dtype]
     if copy_stream is None:
         layer.partial_into(hidden, mine)
+    elif push_mine is None or push_mine.shape[1] < numel:
+        layer.partial_into(hidden, mine)
+        # publish_and_wait signals on copy_stream; order it after this GEMM.
+        copy_stream.wait_event(torch.cuda.current_stream().record_event())
     else:
         # Posted copy-engine writes outrun non-posted SM peer reads over PCIe
         # and overlap with the next GEMM chunk, leaving epilogue reads local.
         slot = TP_PEER_PARTIALS.calls & 1
-        peer_recv = TP_PEER_PARTIALS.buffers[like.dtype][2][slot, :numel].view(-1, dim)
+        peer_recv = peer[slot, :numel].view(-1, dim)
         rows = hidden.reshape(-1, hidden.shape[-1])
         total_rows = rows.shape[0]
         chunks = max(1, like.nbytes // _PUSH_CHUNK_BYTES)

@@ -281,7 +281,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         [call([1, 3])] if visible == "3,1" and nvlink is not None else []
     )
     assert (state.copy_stream is not None) is push
-    assert len(state.buffers[torch.bfloat16]) == (3 if push else 2)
+    assert (state.buffers[torch.bfloat16][2] is not None) is push
     assert len(exported) == 2 and all(any(t is s for s in shareable) for t in exported)
     state.memops.write.assert_called_once_with(
         state.copy_stream if push else main, state.peer_flag, 1
@@ -324,53 +324,82 @@ def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
 )
 def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
     state = TpPeerPartials()
-    state.cpu_group, state.copy_stream = object(), MagicMock()
-    fp16 = (object(), object(), object())
-    state.buffers[torch.float16] = fp16
-    shared = torch.zeros(2, 8, dtype=torch.bfloat16)
-    peer = torch.zeros(2, 8, dtype=torch.bfloat16)
+    copy_stream = MagicMock(name="copy")
+    state.cpu_group, state.copy_stream = object(), copy_stream
+    fail_alloc, fail_peer = alloc_error, peer_oom
 
     def all_reduce(tensor, op=None, group=None):
         assert tensor.device.type == "cpu" and group is state.cpu_group
         assert op == torch.distributed.ReduceOp.MIN
-        if peer_oom:
+        if fail_peer:
             tensor.zero_()
 
+    def fake_empty(*shape, dtype, device):
+        if fail_alloc is not None:
+            raise fail_alloc
+        return torch.zeros(*shape, dtype=dtype)
+
+    def slots(numel):
+        return tuple(t.data_ptr() for t in state.next_slot(numel, torch.bfloat16))
+
     with (
-        patch(f"{_TP}.torch.cuda.synchronize"),
+        patch(f"{_TP}.torch.cuda.synchronize") as sync,
         patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
-        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce),
-        patch(f"{_TP}.ipc_shareable_zeros", return_value=shared),
-        patch(f"{_TP}._open_peer", return_value=peer),
-        patch(f"{_TP}.torch.empty", side_effect=alloc_error, return_value=object()),
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce) as reduce_mock,
+        patch(
+            f"{_TP}.ipc_shareable_zeros",
+            side_effect=lambda *s, dtype: torch.zeros(*s, dtype=dtype),
+        ) as shareable,
+        patch(f"{_TP}._open_peer", side_effect=lambda t, g, r: torch.zeros_like(t)),
+        patch(f"{_TP}.torch.empty", side_effect=fake_empty) as empty_mock,
     ):
         if type(alloc_error) is RuntimeError:
             with pytest.raises(RuntimeError, match="illegal memory access"):
                 state.next_slot(8, torch.bfloat16)
             return
-        mine, theirs = state.next_slot(8, torch.bfloat16)
+        # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
+        got = slots(8)
+        shared, peer, mine = state.buffers[torch.bfloat16]
+        assert state.copy_stream is copy_stream and state.push_oom_bytes == 32
+        assert mine is None and got == (shared[1].data_ptr(), peer[1].data_ptr())
 
-    bf16 = state.buffers[torch.bfloat16]
-    assert state.copy_stream is None and state.buffers[torch.float16] == fp16[1:]
-    assert len(bf16) == 2 and bf16[0] is shared and bf16[1] is peer
-    assert (mine.data_ptr(), theirs.data_ptr()) == (
-        shared[1].data_ptr(),
-        peer[1].data_ptr(),
-    )
+        # Smaller size (< 32 B) recovers push and reuses shared; 8 pulls without retry.
+        fail_alloc, fail_peer = None, False
+        got_s = slots(4)
+        mine4 = state.buffers[torch.bfloat16][2]
+        assert mine4.shape == (2, 4) and shareable.call_count == 1
+        assert got_s == (mine4[0].data_ptr(), shared[0].data_ptr())
+        assert slots(8) == (shared[1].data_ptr(), peer[1].data_ptr())
+        assert state.buffers[torch.bfloat16][2] is mine4
+
+        # Medium size (6) syncs before growing mine; larger (12) drops mine on regrowth.
+        got_m = slots(6)
+        mine6 = state.buffers[torch.bfloat16][2]
+        assert (
+            mine6.shape == (2, 6) and sync.call_count == 2 and shareable.call_count == 1
+        )
+        assert got_m == (mine6[0].data_ptr(), shared[0].data_ptr())
+
+        got_xl = slots(12)
+        shared_xl, peer_xl, mine_xl = state.buffers[torch.bfloat16]
+        assert mine_xl is None and got_xl == (
+            shared_xl[1].data_ptr(),
+            peer_xl[1].data_ptr(),
+        )
+        assert empty_mock.call_count == reduce_mock.call_count == 3
     empty_cache.assert_called_once()
 
 
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
-    dim, cap_rows = 4, 11
+    dim, push_rows, shared_rows = 4, 11, 12
     state = TpPeerPartials()
     state.inited, state.flag, state.peer_flag = True, object(), object()
     state.memops, state.copy_stream = MagicMock(), MagicMock(name="copy")
-    bufs = (
-        torch.zeros(2, cap_rows * dim, dtype=torch.bfloat16),
-        torch.full((2, cap_rows * dim), -1.0, dtype=torch.bfloat16),
-        torch.zeros(2, cap_rows * dim, dtype=torch.bfloat16),
-    )
-    state.buffers[torch.bfloat16] = bufs
+    state.push_oom_bytes = 2 * shared_rows * dim * 2
+    recv_buf = torch.full((2, shared_rows * dim), -1.0, dtype=torch.bfloat16)
+    peer_recv_buf = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
+    mine_buf = torch.zeros(2, push_rows * dim, dtype=torch.bfloat16)
+    state.buffers[torch.bfloat16] = (recv_buf, peer_recv_buf, mine_buf)
     chunks: list[int] = []
     layer = SimpleNamespace(
         tp_size=2,
@@ -395,20 +424,27 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
         empty = torch.empty(0, dim, dtype=torch.bfloat16)
         assert staged_partials(layer, empty, empty) is None and state.calls == 0
 
-        for seq, (nrows, want_chunks) in enumerate(((2, [2]), (11, [4, 4, 3])), 1):
+        cases = ((2, [2], True), (11, [4, 4, 3], True), (12, [12], False))
+        for seq, (nrows, want_chunks, pushed) in enumerate(cases, 1):
             chunks.clear()
             state.memops.reset_mock()
             state.copy_stream.reset_mock()
             stream_ctx.reset_mock()
             x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim)
-            mine, recv = staged_partials(layer, x, x)
+            mine, theirs = staged_partials(layer, x, x)
             slot = seq & 1
             assert chunks == want_chunks and torch.equal(mine, x)
-            assert torch.equal(bufs[2][slot, : x.numel()].view(nrows, dim), x)
-            assert recv.data_ptr() == bufs[1][slot, : x.numel()].data_ptr()
+            if pushed:
+                assert torch.equal(peer_recv_buf[slot, : x.numel()].view(nrows, dim), x)
+                assert theirs.data_ptr() == recv_buf[slot, : x.numel()].data_ptr()
+            else:
+                assert mine.data_ptr() == recv_buf[slot, : x.numel()].data_ptr()
+                assert theirs.data_ptr() == peer_recv_buf[slot, : x.numel()].data_ptr()
             n = len(want_chunks)
             assert state.copy_stream.wait_event.call_args_list == [call(ev)] * n
-            assert stream_ctx.call_args_list == [call(state.copy_stream)] * n
+            assert stream_ctx.call_args_list == (
+                [call(state.copy_stream)] * n if pushed else []
+            )
             state.memops.write.assert_called_once_with(
                 state.copy_stream, state.peer_flag, seq
             )
