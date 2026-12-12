@@ -1885,7 +1885,7 @@ class LowRatioCompressAscendBackendMixin:
         candidate_ratio = self._dsv41_candidate_ratio()
         if candidate_ratio is not None:
             block = self._dsv41_candidate_block_size
-            if block <= 0 or self._dsv41_candidate_topk_blocks <= 0:
+            if block <= 0:
                 raise RuntimeError(
                     "DeepSeek-V4.1 has a candidate source layer but no "
                     f"candidate_topk_blocks/candidate_block_size "
@@ -2360,6 +2360,9 @@ class LowRatioCompressAscendBackendMixin:
         layer_id = self._dsv41_candidate_source_layer
         if layer_id < 0 or layer_id >= len(self._dsv4_compress_ratios):
             return None
+        # No candidate blocks means no candidate source (DeepseekV41Indexer).
+        if self._dsv41_candidate_topk_blocks <= 0:
+            return None
         return self._dsv4_compress_ratios[layer_id]
 
     def _dsv41_has_candidate_consumers(self) -> bool:
@@ -2640,7 +2643,7 @@ class LowRatioCompressAscendBackendMixin:
         if candidate_ratio is None:
             return
         block = int(self._dsv41_candidate_block_size)
-        if block <= 0 or self._dsv41_candidate_topk_blocks <= 0:
+        if block <= 0:
             raise RuntimeError(
                 "DeepSeek-V4.1 has a candidate source layer but no "
                 f"candidate_topk_blocks/candidate_block_size "
