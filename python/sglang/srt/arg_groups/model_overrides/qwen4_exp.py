@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    decode_state_free_radix_of,
     get_default_attn_backend,
     mamba_extra_buffer_of,
     model_config_of,
@@ -92,6 +93,28 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         # Compressed slot = full_slot // ratio; all backends need page-aligned pages.
         # mamba_radix_cache_strategy resolves later, so do not gate on it.
         overrides["page_size"] = 64
+        # page_size=64 needs the extra-buffer strategy, which only the
+        # triton linear-attention backend supports for this arch. With any
+        # other base backend and the radix cache on, resolution silently
+        # picks no_buffer and validate_mamba_no_buffer asserts on the
+        # pinned page size long after startup. Refuse here, where the
+        # deciding flags are still readable. A PD decode tree that keeps
+        # no state skips that validator, so it stays allowed.
+        if (
+            not cfg.disable_radix_cache
+            and cfg.linear_attn_backend != "triton"
+            and not decode_state_free_radix_of(cfg)
+        ):
+            raise ValueError(
+                "compressed QSA forces page_size=64, but "
+                f"--linear-attn-backend {cfg.linear_attn_backend!r} with "
+                "radix cache selects the mamba no_buffer strategy, which "
+                "only supports page_size=1. Either (1) keep the base "
+                "--linear-attn-backend triton and set the per-phase "
+                "--linear-attn-prefill-backend / "
+                "--linear-attn-decode-backend to the backend you want, "
+                "or (2) add --disable-radix-cache."
+            )
         logger.info(
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."

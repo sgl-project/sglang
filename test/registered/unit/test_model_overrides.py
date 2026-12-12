@@ -2550,5 +2550,90 @@ class TestErgoServingBundle(CustomTestCase):
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
 
+class TestQwen4ExpCompressedQsaPageSizeGuard(CustomTestCase):
+    """Compressed QSA pins page_size=64, which needs extra_buffer.
+
+    Extra buffer is only supported on the triton linear-attention
+    backend for this arch, so a non-triton base backend with the radix
+    cache on resolves to no_buffer and dies late on the no_buffer
+    page_size assert. The override must refuse that combination up
+    front instead.
+    """
+
+    def _overrides(self, profile=object(), **options):
+        from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
+            _qwen4_exp_overrides,
+        )
+
+        args = SimpleNamespace(
+            **dict(
+                dict(
+                    disaggregation_mode="null",
+                    disaggregation_transfer_backend=None,
+                    disaggregation_decode_enable_radix_cache=False,
+                    decode_state_free_radix_default=False,
+                    pp_size=1,
+                    enable_unified_memory=False,
+                    ple_offload_embedding=False,
+                    enable_layernorm_sp=False,
+                    moe_dense_tp_size=2,
+                    attention_backend=None,
+                    qsa_indexer_dtype=None,
+                    disable_radix_cache=False,
+                    linear_attn_backend="triton",
+                    linear_attn_prefill_backend=None,
+                    linear_attn_decode_backend=None,
+                ),
+                **options,
+            )
+        )
+        hf = SimpleNamespace(text_config=SimpleNamespace(num_experts=8))
+        with patch(
+            "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+            return_value=profile,
+        ):
+            return _qwen4_exp_overrides(args, hf)
+
+    def test_non_triton_base_backend_with_radix_cache_is_refused(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._overrides(linear_attn_backend="flashinfer")
+        message = str(ctx.exception)
+        self.assertIn("page_size=64", message)
+        self.assertIn("--linear-attn-backend 'flashinfer'", message)
+        self.assertIn("--linear-attn-prefill-backend", message)
+        self.assertIn("--disable-radix-cache", message)
+
+    def test_triton_base_backend_keeps_page_size_64(self):
+        overrides = self._overrides(linear_attn_backend="triton")
+        self.assertEqual(overrides["page_size"], 64)
+
+    def test_disable_radix_cache_keeps_page_size_64(self):
+        overrides = self._overrides(
+            linear_attn_backend="flashinfer", disable_radix_cache=True
+        )
+        self.assertEqual(overrides["page_size"], 64)
+
+    def test_per_phase_flashinfer_with_triton_base_keeps_page_size_64(self):
+        overrides = self._overrides(
+            linear_attn_backend="triton",
+            linear_attn_prefill_backend="flashinfer",
+            linear_attn_decode_backend="flashinfer",
+        )
+        self.assertEqual(overrides["page_size"], 64)
+
+    def test_decode_state_free_radix_is_allowed(self):
+        overrides = self._overrides(
+            linear_attn_backend="flashinfer",
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            decode_state_free_radix_default=True,
+        )
+        self.assertEqual(overrides["page_size"], 64)
+
+    def test_no_qsa_profile_does_not_pin_page_size(self):
+        overrides = self._overrides(profile=None, linear_attn_backend="flashinfer")
+        self.assertNotIn("page_size", overrides)
+
+
 if __name__ == "__main__":
     unittest.main()
