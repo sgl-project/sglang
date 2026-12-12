@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
     MatchResult,
+    tree_page_retirement,
 )
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -1004,6 +1005,7 @@ class SWAComponent(TreeComponent):
             window_sub_pool=self.window_sub_pool,
             reprefill_tail_tokens=self.cache.window_reprefill_tail_tokens(req),
             shares_prefixes=True,
+            **tree_page_retirement(self.cache),
         )
 
     def free_out_of_window_slots(

@@ -123,6 +123,7 @@ class TestRegisterRadixCacheBackend(_RegistryIsolationMixin, CustomTestCase):
 class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
     def test_streaming_rejected_on_non_unified_cache(self):
         inner = MagicMock()
+        inner.supports_swa.return_value = False
         register_radix_cache_backend("nonstreaming", MagicMock(return_value=inner))
 
         with self.assertRaisesRegex(NotImplementedError, "not verified"):
@@ -133,6 +134,7 @@ class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
     def test_mamba_rejected_on_cache_without_mamba(self):
         inner = MagicMock()
         inner.supports_mamba.return_value = False
+        inner.supports_swa.return_value = False
         register_radix_cache_backend("nomamba", MagicMock(return_value=inner))
 
         with self.assertRaisesRegex(NotImplementedError, "not verified"):

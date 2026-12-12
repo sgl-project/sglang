@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
     advance_tracking,
     retire_window_rows,
+    retirement_page_size,
 )
 from sglang.srt.mem_cache.kv.decl import Region, window_sub_pool_name
 from sglang.srt.mem_cache.kv.plan import (
@@ -433,7 +434,9 @@ class StaticKVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        page_size: Optional[int] = None,
     ) -> None:
+        page_size = retirement_page_size(self._allocator.page_size, page_size)
         if tracking is not None:
             advance_tracking(self, req, tracking)
         if window is None:
@@ -445,7 +448,7 @@ class StaticKVStorage:
             req,
             frontier,
             sliding_window_size=window,
-            page_size=self._allocator.page_size,
+            page_size=page_size,
             req_to_token_pool=self.requests,
             token_to_kv_pool_allocator=self._allocator,
             supports_prefix_sharing=shares_prefixes,
