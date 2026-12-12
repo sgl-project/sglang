@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.distributed.cpu_metadata import try_recursive_doubling_rows
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
@@ -72,9 +73,11 @@ def exchange_sync_rows(
     group: torch.distributed.ProcessGroup,
 ) -> None:
     """Fill ``global_flat`` with every rank's ``local_row`` in group-rank order,
-    like ``all_gather_single``. On gloo the all-gather is a ring of world_size - 1
-    serial hops; gather + broadcast is one hop plus a log-depth tree. At two
-    ranks the ring is the single hop, so it stays."""
+    like ``all_gather_single``. Small power-of-two CPU Gloo groups exchange
+    growing blocks of rows with recursive doubling. Other CPU layouts retain
+    gather + broadcast, and device/elastic layouts keep the existing all-gather."""
+    if try_recursive_doubling_rows(global_flat, local_row, group):
+        return
     world_size = torch.distributed.get_world_size(group)
     # An elastic group can count fewer ranks than the buffer has slots after a fault.
     narrowed = global_flat.numel() != world_size * local_row.numel()
