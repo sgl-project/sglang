@@ -157,7 +157,7 @@ engine's [native gRPC](#native-grpc) API.
 | Area | Flags |
 | --- | --- |
 | Model | `--model-id`, `--model-alias`, `--tokenizer-path`, `--no-tokenizer` |
-| Engines | `--worker-urls`, or `--service-discovery` with `--selector` (plain) or `--prefill-selector` + `--decode-selector` (P/D) |
+| Engines | `--worker-urls`, [DNS discovery](REFERENCE.md#dns-worker-discovery) for a headless Service, or `--service-discovery` with `--selector` (plain) or `--prefill-selector` + `--decode-selector` (P/D) |
 | Routing | `--policy`, `--bucket-config`, `--affinity-*`, `--session-id-header` |
 | Admission | `--max-inflight-requests`, `--max-waiting-requests`, `--max-pending-prefill-tokens`, `--max-running-usage`, `--max-kv-usage` |
 | Reliability | `--retry-max-attempts`, `--request-timeout-secs`, `--stale-request-timeout-secs` |

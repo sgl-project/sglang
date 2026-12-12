@@ -125,6 +125,30 @@ impl Config {
                     );
                 }
             }
+            DiscoveryBackend::Dns(dns) => {
+                let host = dns.host.strip_suffix('.').unwrap_or(&dns.host);
+                ensure!(
+                    host.len() <= 253
+                        && host.split('.').all(|label| {
+                            (1..=63).contains(&label.len())
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        }),
+                    "--dns-discovery-host must be a DNS hostname, got {:?}",
+                    dns.host
+                );
+                ensure!(
+                    dns.port > 0,
+                    "--dns-discovery-port must be greater than zero"
+                );
+                ensure!(
+                    dns.refresh_interval_secs > 0,
+                    "--dns-refresh-interval-secs must be greater than zero"
+                );
+            }
             // Kubernetes selector combinations are validated by `resolve_mode` during construction.
             DiscoveryBackend::K8s(_) => {}
         }

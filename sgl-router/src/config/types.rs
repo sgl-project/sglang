@@ -829,6 +829,7 @@ pub fn default_cb_cool_down() -> u64 {
 #[derive(Debug, Clone)]
 pub enum DiscoveryBackend {
     StaticUrls(StaticUrlsDiscoveryConfig),
+    Dns(DnsDiscoveryConfig),
     K8s(K8sDiscoveryConfig),
 }
 
@@ -838,7 +839,7 @@ impl DiscoveryBackend {
     pub fn peer_selector(&self) -> Option<&str> {
         match self {
             Self::K8s(k) => k.peer_selector.as_deref(),
-            Self::StaticUrls(_) => None,
+            Self::StaticUrls(_) | Self::Dns(_) => None,
         }
     }
 }
@@ -848,6 +849,14 @@ impl DiscoveryBackend {
 #[derive(Debug, Clone)]
 pub struct StaticUrlsDiscoveryConfig {
     pub urls: Vec<String>,
+}
+
+/// Discover HTTP workers at a common port through a hostname's A/AAAA records.
+#[derive(Debug, Clone)]
+pub struct DnsDiscoveryConfig {
+    pub host: String,
+    pub port: u16,
+    pub refresh_interval_secs: u64,
 }
 
 /// Kubernetes EndpointSlice discovery. Selectors classify slices; worker roles

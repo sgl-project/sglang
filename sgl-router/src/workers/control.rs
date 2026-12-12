@@ -18,12 +18,14 @@ const MAX_TOMBSTONES: usize = 1024;
 pub enum WorkerSource {
     Api,
     Kubernetes,
+    Dns,
     Static,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalWorkerSource {
     Kubernetes,
+    Dns,
     Static,
 }
 
@@ -31,6 +33,7 @@ impl From<ExternalWorkerSource> for WorkerSource {
     fn from(value: ExternalWorkerSource) -> Self {
         match value {
             ExternalWorkerSource::Kubernetes => Self::Kubernetes,
+            ExternalWorkerSource::Dns => Self::Dns,
             ExternalWorkerSource::Static => Self::Static,
         }
     }
