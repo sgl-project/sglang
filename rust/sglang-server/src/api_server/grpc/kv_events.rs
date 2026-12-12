@@ -45,10 +45,10 @@ impl KvEvents for KvEventsService {
                  with --kv-events-config and the zmq publisher",
             )
         })?;
-        Ok(Response::new(Box::pin(batches(
-            relay.reader(),
-            self.stop.clone(),
-        ))))
+        let reader = relay
+            .reader()
+            .ok_or_else(|| Status::unavailable("the KV event relay stopped"))?;
+        Ok(Response::new(Box::pin(batches(reader, self.stop.clone()))))
     }
 }
 
@@ -58,9 +58,11 @@ fn batches(
     mut stop: watch::Receiver<bool>,
 ) -> impl futures::Stream<Item = Result<pb::KvEventBatch, Status>> + Send + 'static {
     async_stream::try_stream! {
+        let stopped = stop.wait_for(|stop| *stop);
+        tokio::pin!(stopped);
         loop {
             let batch = tokio::select! {
-                _ = stop.wait_for(|stop| *stop) => {
+                _ = &mut stopped => {
                     Err(Status::unavailable("the server is shutting down"))
                 }
                 batch = reader.next_batch() => {

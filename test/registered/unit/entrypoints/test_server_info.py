@@ -330,7 +330,7 @@ class TestModelInfoTransportParity(CustomTestCase):
             model_config=model_config,
             kv_events_publisher=SimpleNamespace(
                 local_kv_event_sources=lambda _: [],
-                local_kv_event_relay_endpoint=lambda: None,
+                local_kv_event_relay=lambda _: None,
             ),
             page_size=1,
             tree_cache=None,

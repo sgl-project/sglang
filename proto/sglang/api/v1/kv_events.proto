@@ -24,15 +24,17 @@ message KvCacheEvent {
   }
 }
 
+// Block hashes are uniformly random 64-bit values, so fixed width is smaller
+// and cheaper to encode than a varint.
 message BlockStored {
-  repeated int64 block_hashes = 1;
-  optional int64 parent_block_hash = 2;    // unset for a root block
+  repeated sfixed64 block_hashes = 1;
+  optional sfixed64 parent_block_hash = 2; // unset for a root block
   oneof token_ids {                        // flat across all blocks in the event
     TokenIdList single = 3;
     TokenIdPairList pairs = 4;             // EAGLE pages: [token, next token]
   }
   uint32 block_size = 5;
-  optional int64 lora_id = 6;              // deprecated
+  reserved 6;                              // the engine's deprecated lora_id, never set
   optional string medium = 7;
   optional string cache_salt = 8;
   optional string session_id = 9;
@@ -40,11 +42,11 @@ message BlockStored {
   repeated BlockMmRoutingSpans mm_routing_spans = 11;  // one per block
 }
 message TokenIdList { repeated uint64 token_ids = 1; }
-message TokenIdPairList { repeated TokenIdPair pairs = 1; }
-message TokenIdPair { uint64 first = 1; uint64 second = 2; }
+// [token, next token] pairs flattened: token_ids[2i], token_ids[2i + 1].
+message TokenIdPairList { repeated uint64 token_ids = 1; }
 
 message BlockRemoved {
-  repeated int64 block_hashes = 1;
+  repeated sfixed64 block_hashes = 1;
   optional string medium = 2;
 }
 

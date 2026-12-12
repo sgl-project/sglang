@@ -13,29 +13,36 @@ use zeromq::{Socket, SocketRecv, SubSocket};
 
 use super::wire::decode_batch;
 
-/// Live batches a reader may fall behind by before it skips some. Arbitrary.
-const LIVE_CAPACITY: usize = 1024;
+/// Live batches a reader may fall behind by before it skips some. Arbitrary;
+/// each holds a decoded batch, about 16 bytes per token at page size 1.
+pub(super) const LIVE_CAPACITY: usize = 128;
 /// Pause after a failed read from the publisher. Arbitrary.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Smaller payloads decode inline: below about 1k tokens, the hop to the
+/// blocking pool costs more than the decode. Measured; re-tune with the decoder.
+const INLINE_DECODE_BYTES: usize = 16 * 1024;
 
 pub(crate) struct KvEventRelay {
-    live: broadcast::Sender<Arc<pb::KvEventBatch>>,
+    /// Weak: `follow` holds the only sender, so the streams end if it stops.
+    live: broadcast::WeakSender<Arc<pb::KvEventBatch>>,
 }
 
 impl KvEventRelay {
     /// Follow the publisher until the runtime stops.
     pub(crate) fn start(endpoint: &str) -> Self {
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
-        tokio::spawn(follow(endpoint.to_owned(), live.clone()));
-        Self { live }
+        let weak = live.downgrade();
+        tokio::spawn(follow(endpoint.to_owned(), live));
+        Self { live: weak }
     }
 
-    /// A reader of the batches forwarded from now on.
-    pub(super) fn reader(&self) -> KvEventReader {
-        KvEventReader {
-            live: self.live.subscribe(),
+    /// A reader of the batches forwarded from now on; `None` once the relay
+    /// has stopped.
+    pub(super) fn reader(&self) -> Option<KvEventReader> {
+        Some(KvEventReader {
+            live: self.live.upgrade()?.subscribe(),
             next: None,
-        }
+        })
     }
 }
 
@@ -51,9 +58,14 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
             }
         }
     };
+    let mut dropped = DroppedBatches::default();
     loop {
         let (sequence_number, payload) = match next_published(&mut socket).await {
             Ok(published) => published,
+            Err(PublisherError::Malformed) => {
+                dropped.warn(None, "malformed frame");
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(%error, "failed to read KV events from the scheduler");
                 tokio::time::sleep(RETRY_DELAY).await;
@@ -63,22 +75,43 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
         if live.receiver_count() == 0 {
             continue;
         }
-        // The decode walks every token id of the batch: keep it off the API
-        // runtime, which serves requests. Readers see an undecodable batch as a gap.
-        let decoded = tokio::task::spawn_blocking(move || decode_batch(sequence_number, &payload));
-        let batch = match decoded.await {
-            Ok(Ok(batch)) => batch,
-            Ok(Err(error)) => {
-                tracing::warn!(sequence_number, %error, "dropping an undecodable KV event batch");
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(sequence_number, %error, "dropping a KV event batch whose decode failed");
-                continue;
-            }
-        };
-        // No receiver is not an error: readers come and go.
-        let _ = live.send(Arc::new(batch));
+        // Readers see an undecodable batch as a gap.
+        match decode(sequence_number, payload).await {
+            // No receiver is not an error: readers come and go.
+            Ok(batch) => drop(live.send(Arc::new(batch))),
+            Err(error) => dropped.warn(Some(sequence_number), &error),
+        }
+    }
+}
+
+/// The decode walks every token id of the batch: a large one runs off the API
+/// runtime, which serves requests.
+async fn decode(sequence_number: u64, payload: Bytes) -> Result<pb::KvEventBatch, String> {
+    if payload.len() < INLINE_DECODE_BYTES {
+        return decode_batch(sequence_number, &payload).map_err(|error| error.to_string());
+    }
+    match tokio::task::spawn_blocking(move || decode_batch(sequence_number, &payload)).await {
+        Ok(decoded) => decoded.map_err(|error| error.to_string()),
+        Err(error) => Err(format!("the decode failed: {error}")),
+    }
+}
+
+/// Warns about dropped batches at the 1st, 2nd, 4th, 8th, ... one, so a stream
+/// of bad batches cannot flood the log.
+#[derive(Default)]
+struct DroppedBatches(u64);
+
+impl DroppedBatches {
+    fn warn(&mut self, sequence_number: Option<u64>, error: &str) {
+        self.0 += 1;
+        if self.0.is_power_of_two() {
+            tracing::warn!(
+                sequence_number,
+                error,
+                dropped = self.0,
+                "dropping KV event batches the relay cannot read"
+            );
+        }
     }
 }
 
@@ -105,7 +138,7 @@ pub(super) struct KvEventReader {
 
 impl KvEventReader {
     /// The next batch, in increasing sequence-number order with gaps where
-    /// batches were missed; `None` once the relay stops with the server.
+    /// batches were missed; `None` once the relay stops.
     pub(super) async fn next_batch(&mut self) -> Option<Arc<pb::KvEventBatch>> {
         loop {
             let batch = match self.live.recv().await {

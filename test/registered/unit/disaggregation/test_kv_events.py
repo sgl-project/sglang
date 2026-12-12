@@ -10,6 +10,8 @@ the router can subscribe per replica (the `dp_size` it reads from
 import atexit
 import json
 import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -113,6 +115,18 @@ class TestLocalKvEventSource(CustomTestCase):
         }
         self._assert_event_received(publisher, relay)
 
+    def test_relay_socket_that_cannot_bind_leaves_the_launch_running(self):
+        """A TMPDIR too long for a socket path turns off only the gRPC stream."""
+        long_tmpdir = os.path.join(tempfile.mkdtemp(), "d" * 120)
+        os.mkdir(long_tmpdir)
+        self.addCleanup(shutil.rmtree, os.path.dirname(long_tmpdir))
+        with patch.object(tempfile, "tempdir", long_tmpdir):
+            publisher = self._publisher(
+                local_relay=True, endpoint="inproc://kv-relay-too-long"
+            )
+        self.assertIsNone(publisher.local_relay_endpoint())
+        self.assertEqual(os.listdir(long_tmpdir), [])
+
 
 class TestShutdown(CustomTestCase):
     def test_full_queue_does_not_skip_socket_cleanup(self):
@@ -166,7 +180,9 @@ class TestBlockStoredWireFormat(CustomTestCase):
 class TestRustServerDecodedFields(CustomTestCase):
     def test_event_fields_match_the_rust_server_decoder(self):
         """A new event type fails the Rust server's decoder (kv_events/wire.rs), a new
-        field is dropped: add both there, in kv_events.proto and in the fixture."""
+        field is dropped: add both there, in kv_events.proto and in the fixture. The
+        router decodes the same bytes in sgl-router/src/state/kv_events/wire.rs and
+        sgl-router/sgl-kv-indexer/src/bridge.rs."""
         self.assertEqual(EventBatch.__struct_fields__, ("ts", "events", "attn_dp_rank"))
         (events,) = get_args(get_type_hints(KVEventBatch)["events"])
         self.assertEqual(
@@ -288,6 +304,7 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.publisher._hwm = 100
         self.publisher._local_relay = False
         self.publisher._relay_endpoint = None
+        self.publisher._relay_dir = None
         self.publisher._bind = None
         self.publisher._topic_bytes = b"kv@prefill@model"
         self.publisher._buffer = deque(maxlen=1024)

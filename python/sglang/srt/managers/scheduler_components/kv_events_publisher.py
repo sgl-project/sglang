@@ -110,10 +110,13 @@ class SchedulerKvEventsPublisher:
         source = self.kv_event_publisher.describe_local_source(block_size)
         return [source] if source is not None else []
 
-    def local_kv_event_relay_endpoint(self) -> Optional[str]:
+    def local_kv_event_relay(self, block_size: int) -> Optional[dict[str, Any]]:
         if self.kv_event_publisher is None:
             return None
-        return self.kv_event_publisher.local_relay_endpoint()
+        endpoint = self.kv_event_publisher.local_relay_endpoint()
+        if endpoint is None:
+            return None
+        return {"endpoint": endpoint, "block_size": block_size}
 
     def publish_kv_events(self):
         if not self.enable_kv_cache_events:

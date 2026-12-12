@@ -331,10 +331,9 @@ message DeploymentInfo {
   // Each of them reports the same list, so one connection finds the rest.
   repeated NodeRustListener node_listeners = 20;
 
-  // The ranks this listener streams over `KvEvents`; endpoint and
-  // topic are empty. Kept apart from kv_event_sources, where clients reject a
-  // second source for one rank.
-  repeated KvEventSource grpc_kv_event_sources = 21;
+  // Set when this listener streams its own rank's (dp_rank's) events over
+  // `KvEvents`: the block size, in tokens, of their block hashes.
+  optional uint32 grpc_kv_events_block_size = 21;
 }
 
 // One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group

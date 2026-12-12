@@ -23,6 +23,7 @@ import hashlib
 import logging
 import os
 import queue
+import shutil
 import tempfile
 import threading
 import time
@@ -462,6 +463,7 @@ class ZmqEventPublisher(EventPublisher):
         self._hwm = hwm
         self._local_relay = local_relay
         self._relay_endpoint: Optional[str] = None
+        self._relay_dir: Optional[str] = None
         self._socket_setup()
 
         # Payload
@@ -559,11 +561,8 @@ class ZmqEventPublisher(EventPublisher):
                 self._replay.close(linger=0)
         finally:
             pass  # Do not terminate context; other sockets may use it
-        if self._relay_endpoint is not None:
-            try:
-                os.unlink(self._relay_endpoint[len("ipc://") :])
-            except FileNotFoundError:
-                pass
+        if self._relay_dir is not None:
+            shutil.rmtree(self._relay_dir, ignore_errors=True)
 
     def _socket_setup(self) -> None:
         """Initialize sockets
@@ -612,10 +611,26 @@ class ZmqEventPublisher(EventPublisher):
 
         # After the user's endpoint, whose bound address is read above.
         if self._local_relay:
-            self._relay_endpoint = (
-                f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+            self._bind_relay()
+
+    def _bind_relay(self) -> None:
+        """Bind the private socket in its own 0700 directory. A failure (for example
+        a TMPDIR too long for a socket path) leaves only the gRPC stream off."""
+        try:
+            self._relay_dir = tempfile.mkdtemp(prefix="sglang-kv-events-")
+            endpoint = f"ipc://{os.path.join(self._relay_dir, 'relay')}"
+            self._pub.bind(endpoint)
+        except (OSError, zmq.ZMQError) as error:
+            logger.warning(
+                "KV events are not served on the gRPC port: "
+                "cannot bind the relay socket: %s",
+                error,
             )
-            self._pub.bind(self._relay_endpoint)
+            if self._relay_dir is not None:
+                shutil.rmtree(self._relay_dir, ignore_errors=True)
+                self._relay_dir = None
+            return
+        self._relay_endpoint = endpoint
 
     @staticmethod
     def _bound_endpoint(socket: zmq.Socket) -> str:

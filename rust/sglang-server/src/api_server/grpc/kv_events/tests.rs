@@ -121,7 +121,6 @@ fn batch_with_every_field() -> (Bytes, pb::KvEventBatch) {
                 token_ids: vec![1, 2, 1 << 40, 3],
             })),
             block_size: 2,
-            lora_id: Some(5),
             medium: Some("CPU_PINNED".into()),
             cache_salt: Some("salt".into()),
             session_id: Some("session".into()),
@@ -135,9 +134,7 @@ fn batch_with_every_field() -> (Bytes, pb::KvEventBatch) {
         Event::BlockStored(pb::BlockStored {
             block_hashes: vec![11],
             token_ids: Some(TokenIds::Pairs(pb::TokenIdPairList {
-                pairs: [(1, 2), (2, 3)]
-                    .map(|(first, second)| pb::TokenIdPair { first, second })
-                    .into(),
+                token_ids: vec![1, 2, 2, 3],
             })),
             block_size: 2,
             ..Default::default()
@@ -197,4 +194,48 @@ async fn kv_events_off_is_a_failed_precondition() {
     let service = KvEventsService::new(None, stopped);
     let status = subscribe(&service).await.err().expect("a status");
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+}
+
+#[tokio::test]
+async fn a_slow_reader_skips_batches_without_holding_back_the_others() {
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service(&publisher);
+    let mut fast = subscribe(&service).await.unwrap();
+    let mut slow = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut fast).await;
+
+    // `slow` is not polled while it falls more than LIVE_CAPACITY batches behind.
+    let last = 2 * super::relay::LIVE_CAPACITY as u64;
+    for sequence_number in 1..=last {
+        publisher.publish(sequence_number, empty_batch()).await;
+        let batch = next_batch(&mut fast).await.unwrap();
+        assert_eq!(batch.sequence_number, sequence_number);
+    }
+
+    let mut received = Vec::new();
+    while received.last() != Some(&last) {
+        received.push(next_batch(&mut slow).await.unwrap().sequence_number);
+    }
+    assert!(
+        received.windows(2).all(|pair| pair[0] < pair[1]),
+        "{received:?}"
+    );
+    assert!(
+        received.len() <= super::relay::LIVE_CAPACITY,
+        "{received:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_undecodable_batch_is_a_gap() {
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service(&publisher);
+    let mut stream = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut stream).await;
+
+    // 0xc1 is never used in msgpack.
+    publisher.publish(1, Bytes::from_static(b"\xc1")).await;
+    publisher.publish(2, empty_batch()).await;
+    let batch = next_batch(&mut stream).await.unwrap();
+    assert_eq!(batch.sequence_number, 2);
 }

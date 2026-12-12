@@ -79,14 +79,14 @@ impl<'de> Deserialize<'de> for Event {
     }
 }
 
-/// Fields left at a `None` default are omitted from the map.
+/// Fields left at a `None` default are omitted from the map; the deprecated
+/// `lora_id`, which no producer sets, is ignored.
 #[derive(Deserialize)]
 struct BlockStored {
     block_hashes: Vec<i64>,
     parent_block_hash: Option<i64>,
     token_ids: TokenIds,
     block_size: u32,
-    lora_id: Option<i64>,
     medium: Option<String>,
     cache_salt: Option<String>,
     session_id: Option<String>,
@@ -204,9 +204,9 @@ impl BlockStored {
                 pb::block_stored::TokenIds::Single(pb::TokenIdList { token_ids })
             }
             TokenIds::Pairs(pairs) => pb::block_stored::TokenIds::Pairs(pb::TokenIdPairList {
-                pairs: pairs
+                token_ids: pairs
                     .into_iter()
-                    .map(|(first, second)| pb::TokenIdPair { first, second })
+                    .flat_map(|(token, next)| [token, next])
                     .collect(),
             }),
         };
@@ -216,7 +216,6 @@ impl BlockStored {
             parent_block_hash: self.parent_block_hash,
             token_ids: Some(token_ids),
             block_size: self.block_size,
-            lora_id: self.lora_id,
             medium: self.medium,
             cache_salt: self.cache_salt,
             session_id: self.session_id,

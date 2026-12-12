@@ -1712,18 +1712,17 @@ pub mod kv_cache_event {
         AllBlocksCleared(super::AllBlocksCleared),
     }
 }
+/// Block hashes are uniformly random 64-bit values, so fixed width is smaller
+/// and cheaper to encode than a varint.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BlockStored {
-    #[prost(int64, repeated, tag = "1")]
+    #[prost(sfixed64, repeated, tag = "1")]
     pub block_hashes: ::prost::alloc::vec::Vec<i64>,
     /// unset for a root block
-    #[prost(int64, optional, tag = "2")]
+    #[prost(sfixed64, optional, tag = "2")]
     pub parent_block_hash: ::core::option::Option<i64>,
     #[prost(uint32, tag = "5")]
     pub block_size: u32,
-    /// deprecated
-    #[prost(int64, optional, tag = "6")]
-    pub lora_id: ::core::option::Option<i64>,
     #[prost(string, optional, tag = "7")]
     pub medium: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "8")]
@@ -1742,7 +1741,7 @@ pub struct BlockStored {
 /// Nested message and enum types in `BlockStored`.
 pub mod block_stored {
     /// flat across all blocks in the event
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum TokenIds {
         #[prost(message, tag = "3")]
         Single(super::TokenIdList),
@@ -1756,21 +1755,15 @@ pub struct TokenIdList {
     #[prost(uint64, repeated, tag = "1")]
     pub token_ids: ::prost::alloc::vec::Vec<u64>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
+/// \[token, next token\] pairs flattened: token_ids\[2i\], token_ids\[2i + 1\].
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TokenIdPairList {
-    #[prost(message, repeated, tag = "1")]
-    pub pairs: ::prost::alloc::vec::Vec<TokenIdPair>,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct TokenIdPair {
-    #[prost(uint64, tag = "1")]
-    pub first: u64,
-    #[prost(uint64, tag = "2")]
-    pub second: u64,
+    #[prost(uint64, repeated, tag = "1")]
+    pub token_ids: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BlockRemoved {
-    #[prost(int64, repeated, tag = "1")]
+    #[prost(sfixed64, repeated, tag = "1")]
     pub block_hashes: ::prost::alloc::vec::Vec<i64>,
     #[prost(string, optional, tag = "2")]
     pub medium: ::core::option::Option<::prost::alloc::string::String>,
@@ -4102,11 +4095,10 @@ pub struct DeploymentInfo {
     /// Each of them reports the same list, so one connection finds the rest.
     #[prost(message, repeated, tag = "20")]
     pub node_listeners: ::prost::alloc::vec::Vec<NodeRustListener>,
-    /// The ranks this listener streams over `KvEvents`; endpoint and
-    /// topic are empty. Kept apart from kv_event_sources, where clients reject a
-    /// second source for one rank.
-    #[prost(message, repeated, tag = "21")]
-    pub grpc_kv_event_sources: ::prost::alloc::vec::Vec<KvEventSource>,
+    /// Set when this listener streams its own rank's (dp_rank's) events over
+    /// `KvEvents`: the block size, in tokens, of their block hashes.
+    #[prost(uint32, optional, tag = "21")]
+    pub grpc_kv_events_block_size: ::core::option::Option<u32>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.

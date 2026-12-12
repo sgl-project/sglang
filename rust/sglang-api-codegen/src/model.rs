@@ -384,6 +384,12 @@ fn message_model(msg: &MessageDescriptor, ext: &Extensions) -> MessageModel {
         };
     }
 
+    // A struct carries only `plain_fields`: a oneof here would vanish from JSON.
+    assert!(
+        oneofs.is_empty(),
+        "{}: a oneof next to other fields has no JSON shape",
+        msg.full_name()
+    );
     MessageModel {
         rust_name,
         kind: MessageKind::Struct {
