@@ -57,4 +57,21 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
             "bfloat16",
         ),
     ),
+    # An ungated target with a public EAGLE3 draft, which reads the target's
+    # hidden states from three of its layers.
+    "eagle3": _ModeConfig(
+        model_path="Qwen/Qwen3-1.7B",
+        server_args=(
+            "--speculative-algorithm",
+            "EAGLE3",
+            "--speculative-draft-model-path",
+            "AngelSlim/Qwen3-1.7B_eagle3",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-eagle-topk",
+            "1",
+            "--speculative-num-draft-tokens",
+            "4",
+        ),
+    ),
 }
