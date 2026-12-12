@@ -201,7 +201,7 @@ family, calibrate its CI gate from these runs and say how in the test.
 ### 3. Performance benchmarks
 
 Parity must not cost throughput.
-- **Serving:** `python -m sglang.bench_serving --dataset-name image` (and
+- **Serving:** `python -m sglang.benchmark.server_traffic --dataset-name image` (and
   `--dataset-name mmmu`) against both servers, and against the previous Rust
   server when replacing a pipeline. Compare request throughput, TTFT and
   end-to-end latency at the same concurrency.
