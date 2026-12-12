@@ -12,7 +12,9 @@ from typing import Callable, List, Optional, Tuple
 from unittest.mock import MagicMock, Mock
 
 import torch
+from llguidance import LLTokenizer, grammar_from
 
+from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
@@ -36,6 +38,8 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.grammar_mask import build_verify_grammar_mask
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     SamplingParams,
@@ -127,8 +131,8 @@ def _make_processor() -> SchedulerBatchResultProcessor:
     )
 
 
-def _make_req(terminate_after: int) -> Req:
-    sp = SamplingParams(max_new_tokens=256, temperature=0)
+def _make_req(terminate_after: int, ignore_eos: bool = False) -> Req:
+    sp = SamplingParams(max_new_tokens=256, temperature=0, ignore_eos=ignore_eos)
     sp.normalize(None)
     req = Req(
         rid="r0",
@@ -342,6 +346,112 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         self.assertEqual(predict_tokens, [[101, 102]])
         self.assertEqual(req.grammar.accepted, [101, 102])
         self.assertEqual(req.kv.kv_committed_len, 2)
+
+    def test_resolve_keeps_all_after_grammar_completion_under_ignore_eos(self):
+        req = _make_req(terminate_after=2, ignore_eos=True)
+        proc = _make_processor()
+        result = _make_result(4, [3], [301, 302, 303, 0])
+
+        predict_tokens = _decode_output_ids(proc, result, _FakeBatch([req]))
+
+        # The request keeps decoding under ignore_eos, so the whole verified run
+        # is committed; the tokens past the grammar's terminal token are not fed
+        # to the terminated grammar.
+        self.assertEqual(predict_tokens, [[301, 302, 303]])
+        self.assertEqual(req.kv.kv_committed_len, 3)
+        self.assertEqual(req.grammar.accepted, [301, 302])
+
+        # Later steps also commit their full run.
+        result = _make_result(4, [2], [304, 305, 0, 0])
+        predict_tokens = _decode_output_ids(proc, result, _FakeBatch([req]))
+
+        self.assertEqual(predict_tokens, [[304, 305]])
+        self.assertEqual(req.kv.kv_committed_len, 5)
+        self.assertEqual(req.grammar.accepted, [301, 302])
+
+
+# Real llguidance grammar over llguidance's byte tokenizer: the regex "ab"
+# stops the matcher after "a", "b"; its EOS (261) then terminates the grammar.
+_LL_A, _LL_B, _LL_EOS = 97, 98, 261
+_LL_VOCAB_SIZE = 262
+
+
+def _make_llguidance_req(ignore_eos: bool) -> Req:
+    req = _make_req(terminate_after=99, ignore_eos=ignore_eos)
+    req.grammar = GuidanceGrammar(
+        llguidance_tokenizer=LLTokenizer("byte"),
+        serialized_grammar=grammar_from("regex", "ab"),
+    )
+    return req
+
+
+def _spec_decode_step(proc, req, run, num_draft_tokens=4):
+    """One spec-v2 verify step as process_batch_result_decode settles it."""
+    flat = run + [0] * (num_draft_tokens - len(run))
+    result = _make_result(num_draft_tokens, [len(run)], flat)
+    (tokens,) = _decode_output_ids(proc, result, _FakeBatch([req]))
+    req.output_ids.extend(tokens)
+    req.update_finish_state(len(tokens))
+    # process_batch_result_decode syncs the grammar to the request's finish state.
+    req.grammar.finished = req.finished()
+    return tokens
+
+
+def _verify_mask(req, draft_tokens):
+    """The next verify step's grammar mask over a linear draft chain."""
+    grammar_mask = build_verify_grammar_mask(
+        grammars=[req.grammar],
+        tree=HostVerifyTree.from_block(torch.tensor([draft_tokens])),
+        vocab_size=_LL_VOCAB_SIZE,
+        device="cpu",
+    )
+    return grammar_mask.vocab_mask
+
+
+class TestSpecV2LLGuidanceIgnoreEos(CustomTestCase):
+    def test_terminated_grammar_stays_unconstrained_under_ignore_eos(self):
+        req = _make_llguidance_req(ignore_eos=True)
+        proc = _make_processor()
+
+        # The grammar terminates on EOS inside the run; the request keeps going.
+        tokens = _spec_decode_step(proc, req, [_LL_A, _LL_B, _LL_EOS, 120])
+        self.assertEqual(tokens, [_LL_A, _LL_B, _LL_EOS, 120])
+        self.assertFalse(req.finished())
+        self.assertTrue(req.grammar.is_terminated())
+
+        # The next verify step is not constrained by the stopped matcher: every
+        # row allows every token instead of forcing EOS.
+        mask = _verify_mask(req, [120, 121, 122])
+        self.assertTrue((mask == -1).all())
+
+        tokens = _spec_decode_step(proc, req, [121, 122])
+        self.assertEqual(tokens, [121, 122])
+        self.assertFalse(req.finished())
+        self.assertTrue(req.grammar.is_terminated())
+
+    def test_terminated_grammar_finishes_request_without_ignore_eos(self):
+        req = _make_llguidance_req(ignore_eos=False)
+        proc = _make_processor()
+
+        tokens = _spec_decode_step(proc, req, [_LL_A, _LL_B, _LL_EOS, 120])
+
+        self.assertEqual(tokens, [_LL_A, _LL_B, _LL_EOS])
+        self.assertTrue(req.finished())
+        self.assertTrue(req.grammar.is_terminated())
+
+    def test_rollback_past_eos_reopens_grammar(self):
+        req = _make_llguidance_req(ignore_eos=True)
+        for token in (_LL_A, _LL_B, _LL_EOS):
+            req.grammar.accept_token(token)
+        req.grammar.finished = False
+        self.assertTrue(req.grammar.is_terminated())
+
+        req.grammar.rollback(1)
+
+        self.assertFalse(req.grammar.is_terminated())
+        mask = _verify_mask(req, [_LL_EOS])
+        self.assertEqual(mask[0, _LL_EOS // 32].item() >> (_LL_EOS % 32) & 1, 1)
+        self.assertEqual(mask[0, _LL_A // 32].item() >> (_LL_A % 32) & 1, 0)
 
 
 class TestReasoningTokenAccounting(CustomTestCase):

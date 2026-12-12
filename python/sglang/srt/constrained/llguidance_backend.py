@@ -110,13 +110,19 @@ class GuidanceGrammar(BaseGrammarObject):
         self._check_err()
 
         self.eos_tokens = set(self.llguidance_tokenizer.eos_tokens)
-        # Whether the EOS that finished this grammar is in ll_matcher's history.
+        # Set when the grammar accepts its terminating EOS. Kept apart from
+        # `finished`, which the scheduler syncs to the request's finish state:
+        # an ignore_eos request keeps decoding past grammar termination, and
+        # resetting the terminal state would let the stopped matcher force EOS.
+        self.terminated = False
+        # Whether the EOS that terminated this grammar is in ll_matcher's history.
         self._eos_in_matcher = False
 
     def accept_token(self, token: int):
-        if self.finished:
+        if self.is_terminated():
             return
         if self.ll_matcher.is_stopped() and token in self.eos_tokens:
+            self.terminated = True
             self.finished = True
             self._eos_in_matcher = False
             return
@@ -130,6 +136,7 @@ class GuidanceGrammar(BaseGrammarObject):
             # The grammar consumed this EOS id itself (e.g. a lark `<[id]>`
             # literal that is also a model EOS), which ends it like an EOS
             # after stop does; stop here so tokens past it are never accepted.
+            self.terminated = True
             self.finished = True
             self._eos_in_matcher = True
 
@@ -143,9 +150,11 @@ class GuidanceGrammar(BaseGrammarObject):
         return bool(mask[token // 8] >> (token % 8) & 1)
 
     def try_accept_tokens(self, tokens: List[int]) -> bool:
+        if self.is_terminated():
+            return False
         # consume_token on a rejected token leaves the matcher in its error state,
         # so validate the whole sequence before consuming any of it.
-        if self.finished or self.ll_matcher.validate_tokens(tokens) != len(tokens):
+        if self.ll_matcher.validate_tokens(tokens) != len(tokens):
             return False
         for token in tokens:
             self.accept_token(token)
@@ -154,7 +163,8 @@ class GuidanceGrammar(BaseGrammarObject):
     def rollback(self, num_tokens: int) -> None:
         if num_tokens <= 0:
             return
-        if self.finished:
+        if self.terminated:
+            self.terminated = False
             self.finished = False
             if not self._eos_in_matcher:
                 # EOS token after stop isn't tracked in ll_matcher
@@ -164,7 +174,7 @@ class GuidanceGrammar(BaseGrammarObject):
         self._check_err()
 
     def is_terminated(self):
-        return self.finished
+        return self.terminated or self.finished
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
         fill_next_token_bitmask(self.ll_matcher, vocab_mask, idx)
