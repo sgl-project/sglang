@@ -140,7 +140,7 @@ def install_canary(
         is_eagle_draft_decode=model_runner.is_draft_worker,
     )
 
-    _patch_model_forward(model_runner=model_runner, manager=manager)
+    _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.
     # Disaggregation mode is included so PD logs are unambiguous about which side this is.
@@ -158,6 +158,15 @@ def install_canary(
         speculative_num_steps,
     )
     return manager
+
+
+def _attach_to_model_runner(
+    *, model_runner: ModelRunner, manager: CanaryManager
+) -> None:
+    _patch_model_forward(model_runner=model_runner, manager=manager)
+    # A decode graph runs its capture-head hooks ahead of its in-graph read-done
+    # marker; the patched forward's head then finds the forward resolved.
+    model_runner.capture_head_hooks.insert(0, manager.capture_head_hook)
 
 
 def _patch_model_forward(*, model_runner: ModelRunner, manager: CanaryManager) -> None:
