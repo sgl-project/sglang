@@ -38,6 +38,9 @@ class ExternalCorpusManager:
         ] = None
         self._load_result: Optional[AddExternalCorpusReqOutput] = None
 
+    def has_pending_load(self) -> bool:
+        return self._pending_load is not None
+
     def check_pending_load(self):
         """Poll from the scheduler event loop. Sends response when done."""
         if self._pending_load is None:
