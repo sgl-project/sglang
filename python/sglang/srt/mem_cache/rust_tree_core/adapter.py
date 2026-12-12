@@ -1050,6 +1050,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 swa_branching_seqlen=params.swa_branching_seqlen,
                 inserted_len=params.inserted_len,
                 priority=0 if params.priority is None else params.priority,
+                priority_boost=params.priority_boost,
                 track_adopted_ranges=params.track_adopted_ranges,
                 rotation_base=params.rotation_base,
             )
@@ -1168,6 +1169,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         host_value: torch.Tensor,
         hash_value: list[str],
         *,
+        priority: Optional[int] = None,
         rotation_base: Optional[int] = None,
     ) -> InsertResult:
         # Shared identity marks inheritance;
@@ -1187,6 +1189,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key.request_cache_salt if has_request_cache_salt else None
             ),
             has_request_cache_salt=has_request_cache_salt,
+            priority=priority,
             rotation_base=rotation_base,
             media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
         )

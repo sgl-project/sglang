@@ -193,9 +193,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
+        priority: Optional[int] = None,
     ) -> None:
         assert not media_identity.boundaries
-        del last_hash, prefix_keys, storage_hit_end, kv_hints
+        del last_hash, prefix_keys, storage_hit_end, kv_hints, priority
         req_id = request.rid
         if req_id in self._external_flows:
             return
@@ -854,7 +855,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 prev_prefix_len=prev_prefix_len,
                 component_evicted_seqlens=self.insert_window_cursors(req.kv),
                 inserted_len=len(key),
-                priority=req.priority or 0,
+                priority=(
+                    self._priority_sort_key(req.priority)
+                    if self.eviction_policy == "priority" and self.priority_sign < 0
+                    else req.priority or 0
+                ),
             )
         )
 

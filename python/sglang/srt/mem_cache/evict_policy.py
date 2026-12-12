@@ -40,11 +40,19 @@ class FILOStrategy(EvictionStrategy):
 
 
 class PriorityStrategy(EvictionStrategy):
-    """Priority-aware eviction: lower priority values evicted first, then LRU within same priority."""
+    """Priority-aware eviction: lower priority values evicted first, then
+    boosted nodes (prompts) within the same priority, then LRU.
 
-    def get_priority(self, node: TreeNode) -> Tuple[int, float]:
-        # Return (priority, last_access_time) so lower priority nodes are evicted first
-        return (node.priority, node.last_access_time)
+    The boost is a separate within-tier rank, not an increment on the sort
+    key: a +1 key boost would reorder prompts above the next tier up and,
+    saturating at INT64_MAX, collide the two most urgent tiers under
+    --schedule-low-priority-values-first."""
+
+    def get_priority(self, node: TreeNode) -> Tuple[int, int, float]:
+        # Return (priority, boost, last_access_time) so lower priority nodes
+        # are evicted first, prompts outlive tails within one priority tier,
+        # and LRU only breaks exact ties.
+        return (node.priority, node.priority_boost, node.last_access_time)
 
 
 class TLRUStrategy(EvictionStrategy):

@@ -2202,6 +2202,7 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     }
@@ -2706,6 +2707,7 @@ fn insert_priority_floor_applies_along_the_path() {
     tc.insert(&InsertParams {
         rotation_base: None,
         priority: 5,
+        priority_boost: 0,
         ..insert_params(&vec![1, 2], &[20, 21])
     });
     assert_eq!(
@@ -2713,6 +2715,100 @@ fn insert_priority_floor_applies_along_the_path() {
             .node(tc.arena.resolve(a).expect("live test node"))
             .priority,
         5
+    );
+}
+
+#[test]
+fn insert_priority_boost_maxes_along_the_path() {
+    let mut tc = core();
+    tc.insert(&InsertParams {
+        priority: 5,
+        priority_boost: 1,
+        ..insert_params(&vec![1, 2], &[10, 11])
+    });
+    let a = tc
+        .match_prefix(&match_params(&vec![1, 2]))
+        .best_match_node_id;
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(a).expect("live test node"))
+            .priority_boost,
+        1
+    );
+    // A later boost-free insert never lowers the historical boost.
+    tc.insert(&InsertParams {
+        priority: 5,
+        priority_boost: 0,
+        ..insert_params(&vec![1, 2], &[20, 21])
+    });
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(a).expect("live test node"))
+            .priority_boost,
+        1
+    );
+}
+
+#[test]
+fn insert_pairs_max_as_a_unit_along_the_path() {
+    // A priority-1 prompt reusing a priority-10 output must not raise the
+    // output's within-tier rank: the (priority, boost) pair maxes as a
+    // unit, so an older priority-10 prompt is not evicted first.
+    let mut tc = core();
+    tc.insert(&InsertParams {
+        priority: 10,
+        ..insert_params(&vec![1, 2, 3], &[10, 11, 12])
+    });
+    tc.insert(&InsertParams {
+        priority: 10,
+        priority_boost: 1,
+        ..insert_params(&vec![1], &[30])
+    });
+    // The priority-1 prompt re-insert walks the matched path with the boost.
+    tc.insert(&InsertParams {
+        priority: 1,
+        priority_boost: 1,
+        ..insert_params(&vec![1, 2, 3], &[40, 41, 42])
+    });
+    let head = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    let tail = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    let head = tc
+        .arena
+        .node(tc.arena.resolve(head).expect("live test node"));
+    assert_eq!((head.priority, head.priority_boost), (10, 1));
+    let tail = tc
+        .arena
+        .node(tc.arena.resolve(tail).expect("live test node"));
+    assert_eq!((tail.priority, tail.priority_boost), (10, 0));
+}
+
+#[test]
+fn split_node_inherits_priority_boost_and_the_suffix_keeps_its_own() {
+    let mut tc = core();
+    // The prompt-split flow: the full-path insert carries no boost, the
+    // shorter re-insert splits the leaf and raises the prefix's boost.
+    tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
+    tc.insert(&InsertParams {
+        priority_boost: 1,
+        ..insert_params(&vec![1], &[30])
+    });
+    let head = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    let tail = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(head).expect("live test node"))
+            .priority_boost,
+        1
+    );
+    assert_eq!(
+        tc.arena
+            .node(tc.arena.resolve(tail).expect("live test node"))
+            .priority_boost,
+        0
     );
 }
 
@@ -4139,6 +4235,7 @@ fn bigram_insert_events_carry_pair_token_payloads() {
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     });
@@ -4707,6 +4804,126 @@ fn prefix_hash_walk_stops_below_an_unhashed_ancestor() {
     assert_eq!(tc.arena.node(a).hash_value, None);
     assert_eq!(tc.arena.prefix_hash_values(Some(b)), vec!["b0".to_string()]);
     assert_eq!(tc.arena.prefix_hash_values(None), Vec::<String>::new());
+}
+
+#[test]
+fn insert_host_rematch_promotes_priority_before_host_eviction() {
+    for low_first in [false, true] {
+        for write_back in [false, true] {
+            let mut tc = UnifiedTreeCore::new(
+                CacheInitParams {
+                    eviction_policy: "priority".to_string(),
+                    ..Default::default()
+                },
+                vec![FULL],
+            );
+            tc.is_write_back = write_back;
+            let root = tc.arena.node(tc.arena.root()).id;
+            let (low, middle, high) = if low_first {
+                (!100, !50, !10)
+            } else {
+                (10, 50, 100)
+            };
+            let restore = |tc: &mut UnifiedTreeCore<Vec<i64>>, tokens, values: &[i64], priority| {
+                tc.insert_host_in_namespace(
+                    root,
+                    KeyNamespaceRef::default(),
+                    tokens,
+                    Tensor::from_slice(values),
+                    vec!["a".to_string(), "b".to_string()],
+                    Some(priority),
+                    None,
+                )
+                .unwrap()
+                .inserted_host_node
+                .unwrap()
+            };
+            let first = restore(&mut tc, vec![1, 2], &[10, 11], low);
+            restore(&mut tc, vec![3, 4], &[20, 21], middle);
+            restore(&mut tc, vec![1, 2], &[30, 31], high);
+            assert_eq!(
+                tc.arena.node(tc.arena.resolve(first).unwrap()).priority,
+                high
+            );
+            let result = tc.drive_host_eviction(FULL, 2);
+            assert!(
+                result.host_frees[&FULL]
+                    .iter()
+                    .any(|value| { value.equal(&Tensor::from_slice(&[20i64, 21])) })
+            );
+            assert!(tc.arena.resolve(first).is_ok());
+            tc.sanity_check(&[], &[]);
+        }
+    }
+}
+
+#[test]
+fn insert_host_split_promotes_only_the_matched_prefix() {
+    let mut tc = core();
+    let root = tc.arena.node(tc.arena.root()).id;
+    let mut restore = |anchor, tokens, values: &[i64], priority| {
+        tc.insert_host_in_namespace(
+            anchor,
+            KeyNamespaceRef::default(),
+            tokens,
+            Tensor::from_slice(values),
+            vec!["h".to_string(); values.len()],
+            Some(priority),
+            None,
+        )
+        .unwrap()
+        .inserted_host_node
+        .unwrap()
+    };
+    let suffix = restore(root, vec![1, 2], &[10, 11], !100);
+    let prefix = restore(root, vec![1], &[12], !10);
+    restore(prefix, vec![3], &[13], !0);
+    let suffix = tc.arena.resolve(suffix).unwrap();
+    let prefix = tc.arena.resolve(prefix).unwrap();
+    assert_eq!(tc.arena.node(suffix).priority, !100);
+    assert_eq!(tc.arena.node(prefix).priority, !0);
+    assert_eq!(tc.arena.node(tc.arena.root()).priority, !0);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn insert_host_request_priority_stamps_only_the_new_suffix() {
+    for priority in [i64::MIN, -100, 0, i64::MAX] {
+        let mut tc = core();
+        let root = tc.arena.node(tc.arena.root()).id;
+        let first = tc
+            .insert_host_in_namespace(
+                root,
+                KeyNamespaceRef::new(None, None),
+                vec![1, 2],
+                Tensor::from_slice(&[100i64, 101]),
+                vec!["h0".to_string(), "h1".to_string()],
+                Some(i64::MAX),
+                None,
+            )
+            .unwrap();
+        let second = tc
+            .insert_host_in_namespace(
+                root,
+                KeyNamespaceRef::new(None, None),
+                vec![1, 3],
+                Tensor::from_slice(&[102i64, 103]),
+                vec!["h0".to_string(), "h2".to_string()],
+                Some(priority),
+                None,
+            )
+            .unwrap();
+        let first_id = tc.arena.resolve(first.inserted_host_node.unwrap()).unwrap();
+        let second_id = tc
+            .arena
+            .resolve(second.inserted_host_node.unwrap())
+            .unwrap();
+        assert_eq!(tc.arena.node(first_id).priority, i64::MAX);
+        assert_eq!(tc.arena.node(second_id).priority, priority);
+        let shared = tc.arena.node(second_id).parent.unwrap();
+        assert_eq!(tc.arena.node(shared).priority, i64::MAX);
+        tc.sanity_check(&[], &[]);
+    }
 }
 
 #[test]
@@ -5437,6 +5654,7 @@ fn fallible_node_boundaries_reject_stale_handles() {
             Tensor::from_slice(&[10i64]),
             vec!["hash".to_string()],
             None,
+            None,
         ),
         Err(TreeCoreRuntimeError::NodeAccess(NodeAccessError { node_id }))
             if node_id == stale_root
@@ -5903,6 +6121,7 @@ fn insert_empty_key_still_touches_the_existing_root() {
     tc.insert(&InsertParams {
         rotation_base: None,
         priority: 7,
+        priority_boost: 0,
         ..insert_params(&vec![], &[])
     });
     assert_eq!(tc.arena.node(tc.arena.root()).priority, 7);
@@ -5911,6 +6130,7 @@ fn insert_empty_key_still_touches_the_existing_root() {
         rotation_base: None,
         namespace: KeyNamespaceRef::new(Some("chat"), None),
         priority: 9,
+        priority_boost: 0,
         ..insert_params(&vec![], &[])
     });
     assert_eq!(tc.arena.node(tc.arena.root()).priority, 9);
@@ -7179,7 +7399,7 @@ fn new_resolves_the_eviction_policy() {
     tc.arena.node_mut(a).creation_counter = 7;
     assert_eq!(
         tc.eviction_strategy.get_priority(tc.arena.node(a)),
-        crate::unified_lru_list::PriorityKey(7, 0)
+        crate::unified_lru_list::PriorityKey(7, 0, 0)
     );
 }
 
@@ -9125,6 +9345,7 @@ fn check_insert_query_snapshot<K: ChildKeyType>(with_media: bool) {
                 allow_missing_mamba: false,
                 inserted_len: 0,
                 priority: 0,
+                priority_boost: 0,
                 track_adopted_ranges: true,
             })
         };
@@ -9222,6 +9443,7 @@ fn check_cold_insert_moves_key_allocation<K: ChildKeyType>(
                 allow_missing_mamba: false,
                 inserted_len: 0,
                 priority: 0,
+                priority_boost: 0,
                 track_adopted_ranges: true,
             })
         };
@@ -9878,6 +10100,7 @@ fn sequence_insert_params<'k>(
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
+        priority_boost: 0,
         session_id: None,
         track_adopted_ranges: false,
     }

@@ -183,7 +183,24 @@ class FlexKVRadixCache(RadixCache):
             if params.req is None:
                 return base_res
             return self._mp_match_prefix(key, base_res, last_node, params.req)
-        return self._ip_match_prefix(key, base_res, last_node)
+        return self._ip_match_prefix(key, base_res, last_node, params.req)
+
+    def _restored_eviction_key(self, req: Optional[Req]) -> Optional[int]:
+        """The restoring request's eviction sort key, stamped on the suffix a
+        FlexKV load publishes. ``None`` when the request is unknown — the
+        suffix then inherits the anchor's key, the pre-fix behavior.
+
+        A default 0 (or the anchor's key) would mis-sort the restored
+        prefix in both directions: under low-values-first a priority-100
+        restore under a priority-0 anchor keeps the anchor's key and is
+        over-protected, while an urgent restore under a low-key anchor is
+        evicted first. The checkpoint insert can never repair either —
+        its max() propagation only raises keys."""
+        if req is None:
+            return None
+        if self.eviction_policy == "priority" and self.priority_sign < 0:
+            return self._priority_sort_key(req.priority)
+        return req.priority or 0
 
     def _mp_match_prefix(
         self,
@@ -238,6 +255,7 @@ class FlexKVRadixCache(RadixCache):
         key: RadixKey,
         base_res: MatchResult,
         last_node: TreeNode,
+        req: Optional[Req],
     ) -> MatchResult:
         """Layerwise path: allocate slots and fire ``start_load_kv_layerwise``
         immediately. Per-layer hook waits during forward."""
@@ -265,6 +283,7 @@ class FlexKVRadixCache(RadixCache):
             load_fn=lambda slot_mapping: self.flexkv_connector.start_load_kv_layerwise(
                 synthetic_handle, slot_mapping
             )[0],
+            priority=self._restored_eviction_key(req),
         )
         if result is None:
             return base_res
@@ -304,6 +323,7 @@ class FlexKVRadixCache(RadixCache):
             load_fn=lambda slot_mapping: self.flexkv_connector.retrieve_kv(
                 req.cache_request_handle, slot_mapping
             ),
+            priority=self._restored_eviction_key(req),
         )
         if result is None:
             # Allocation failed or load returned zero. ``retrieve_kv``
@@ -323,12 +343,17 @@ class FlexKVRadixCache(RadixCache):
         uncached_len: int,
         last_node: TreeNode,
         load_fn,
+        priority: Optional[int] = None,
     ) -> Optional[Tuple[torch.Tensor, TreeNode]]:
         """Shared allocator + post-load bookkeeping for MP/IP.
 
         Returns ``(token_slots[:fetched], new_node)`` on success.
         ``None`` on either allocation failure or zero retrieved (in
         which case all slots are freed).
+
+        ``priority`` is the restoring request's eviction sort key; the
+        published suffix is stamped with it. ``None`` falls back to the
+        pre-fix behavior of inheriting the anchor's key.
         """
         if uncached_len <= 0:
             return None
@@ -362,7 +387,9 @@ class FlexKVRadixCache(RadixCache):
         else:
             fetched_slots = token_slots
 
-        new_node = TreeNode(priority=last_node.priority)
+        new_node = TreeNode(
+            priority=last_node.priority if priority is None else priority
+        )
         start = value_numel
         end = start + num_retrieved
         new_node.key = key[start:end]
