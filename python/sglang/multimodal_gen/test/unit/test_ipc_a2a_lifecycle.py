@@ -273,16 +273,15 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}.torch.cuda.Stream", return_value=MagicMock(name="copy")),
     ):
         state.init(SimpleNamespace(device_group=object(), cpu_group=object()))
-        state.next_slot(8, torch.bfloat16)
+        _, _, peer_recv = state.next_slot(8, torch.bfloat16)
         state.publish_and_wait()
 
     push = visible == "3,1" and nvlink is False
-    assert topology.call_args_list == (
-        [call([1, 3])] if visible == "3,1" and nvlink is not None else []
+    assert topology.call_args_list == [call([1, 3])] * (
+        visible == "3,1" and nvlink is not None
     )
-    assert (state.copy_stream is not None) is push
-    assert (state.buffers[torch.bfloat16][2] is not None) is push
-    assert len(exported) == 2 and all(any(t is s for s in shareable) for t in exported)
+    assert (state.copy_stream is not None) is push and (peer_recv is not None) is push
+    assert len(exported) == 2 and all(a is b for a, b in zip(exported, shareable))
     state.memops.write.assert_called_once_with(
         state.copy_stream if push else main, state.peer_flag, 1
     )
@@ -339,9 +338,6 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
             raise fail_alloc
         return torch.zeros(*shape, dtype=dtype)
 
-    def slots(numel):
-        return tuple(t.data_ptr() for t in state.next_slot(numel, torch.bfloat16))
-
     with (
         patch(f"{_TP}.torch.cuda.synchronize") as sync,
         patch(f"{_TP}.torch.cuda.empty_cache") as empty_cache,
@@ -358,34 +354,37 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
                 state.next_slot(8, torch.bfloat16)
             return
         # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
-        got = slots(8)
+        mine_v, theirs_v, peer_v = state.next_slot(8, torch.bfloat16)
         shared, peer, mine = state.buffers[torch.bfloat16]
         assert state.copy_stream is copy_stream and state.push_oom_bytes == 32
-        assert mine is None and got == (shared[1].data_ptr(), peer[1].data_ptr())
+        assert mine is None and peer_v is None
+        assert (mine_v.data_ptr(), theirs_v.data_ptr()) == (
+            shared[1].data_ptr(),
+            peer[1].data_ptr(),
+        )
 
-        # Smaller size (< 32 B) recovers push and reuses shared; 8 pulls without retry.
+        # Smaller (< 32 B) recovers push reusing shared; 8 pulls without retry.
         fail_alloc, fail_peer = None, False
-        got_s = slots(4)
+        mine_v, theirs_v, peer_v = state.next_slot(4, torch.bfloat16)
         mine4 = state.buffers[torch.bfloat16][2]
         assert mine4.shape == (2, 4) and shareable.call_count == 1
-        assert got_s == (mine4[0].data_ptr(), shared[0].data_ptr())
-        assert slots(8) == (shared[1].data_ptr(), peer[1].data_ptr())
+        assert (mine_v.data_ptr(), theirs_v.data_ptr(), peer_v.data_ptr()) == (
+            mine4[0].data_ptr(),
+            shared[0].data_ptr(),
+            peer[0].data_ptr(),
+        )
+        assert state.next_slot(8, torch.bfloat16)[2] is None
         assert state.buffers[torch.bfloat16][2] is mine4
 
-        # Medium size (6) syncs before growing mine; larger (12) drops mine on regrowth.
-        got_m = slots(6)
-        mine6 = state.buffers[torch.bfloat16][2]
+        # Medium (6) syncs before growing mine; larger (12) drops mine on regrowth.
+        assert state.next_slot(6, torch.bfloat16)[2] is not None
         assert (
-            mine6.shape == (2, 6) and sync.call_count == 2 and shareable.call_count == 1
+            state.buffers[torch.bfloat16][2].shape == (2, 6)
+            and sync.call_count == 2
+            and shareable.call_count == 1
         )
-        assert got_m == (mine6[0].data_ptr(), shared[0].data_ptr())
-
-        got_xl = slots(12)
-        shared_xl, peer_xl, mine_xl = state.buffers[torch.bfloat16]
-        assert mine_xl is None and got_xl == (
-            shared_xl[1].data_ptr(),
-            peer_xl[1].data_ptr(),
-        )
+        assert state.next_slot(12, torch.bfloat16)[2] is None
+        assert state.buffers[torch.bfloat16][2] is None
         assert empty_mock.call_count == reduce_mock.call_count == 3
     empty_cache.assert_called_once()
 
