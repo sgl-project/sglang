@@ -940,7 +940,8 @@ def finalize_accept_lens(
     )
 
 
-@triton.jit
+# The batch size is not specialized on: one build serves every batch.
+@triton.jit(do_not_specialize=["bs"])
 def _finalize_accept_lens_kernel(
     correct_len_ptr,
     cap_trim_ptr,
