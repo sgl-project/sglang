@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Device-specific POSIX-fd VMM operations for the weight cache."""
 
+_GRANULARITY_PROBE_BYTES = 1 << 40  # above any real allocation, so the
+# driver reports its largest page size rather than one sized to a request.
+
 import ctypes
 import logging
 
 import torch
 
-from .vmm_layout import pack_slot
+from .vmm_layout import SLOT_ALIGNMENT, pack_slot
 
 logger = logging.getLogger(__name__)
 
 
 class CudaVmmDriver:
+    # cuMemMap takes its own reference to the memory, so an importer can drop
+    # its handle as soon as the mapping exists.
+    mapping_holds_reference = True
+
     def __init__(self):
         from sglang.srt.utils import cuda_vmm_utils
 
@@ -52,7 +59,7 @@ class CudaVmmDriver:
             )
         )
 
-    def import_fd(self, fd):
+    def import_fd(self, fd, size=None, device_id=None):
         return self.cuda.check_drv(
             self.cuda._get_cuda_driver().cuMemImportFromShareableHandle(
                 fd, self.handle_type()
@@ -70,6 +77,9 @@ class CudaVmmDriver:
 
 
 class HipVmmDriver:
+    # hipMemMap follows cuMemMap here.
+    mapping_holds_reference = True
+
     def __init__(self):
         from sglang.srt.utils import hip_vmm_utils
 
@@ -127,7 +137,7 @@ class HipVmmDriver:
     def export_fd(self, handle):
         return self.hip.export_hip_posix_fd(handle)
 
-    def import_fd(self, fd):
+    def import_fd(self, fd, size=None, device_id=None):
         return self.hip.import_hip_posix_fd(fd)
 
     def release(self, handle):
@@ -199,3 +209,181 @@ class HipReservation:
         self.base = None
         self.mapped.clear()
         self.handles.clear()
+
+
+class XpuVmmDriver:
+    """Level Zero physical memory shared as dma-buf file descriptors.
+
+    Intel XPU has no CUDA-style allocation property struct, so ``prop`` here is
+    just the device index that ``xpu_vmm_utils`` takes; the rest of the protocol
+    maps one-to-one onto Level Zero. Unlike CUDA and HIP, the import side needs
+    the allocation size, because ``zePhysicalMemCreate`` with an import fd takes
+    it as an argument rather than recovering it from the handle.
+    """
+
+    # zeVirtualMemMap does not take a reference: the physical handle is what
+    # keeps the dma-buf alive, so an importer must hold it for as long as the
+    # mapping lives. That is what lets the engine outlive the daemon.
+    mapping_holds_reference = False
+
+    def __init__(self):
+        from sglang.srt.utils import xpu_vmm_utils
+
+        self.xpu = xpu_vmm_utils
+        if reason := xpu_vmm_utils.vmm_unsupported_reason():
+            raise RuntimeError(f"Level Zero VMM weight sharing unavailable: {reason}")
+
+    def prepare_allocation(self, device, size, slots):
+        # No host staging: the daemon packs straight into the Level Zero
+        # allocation, and there is no cached-segment spill to work around.
+        pass
+
+    def prop(self, device_id):
+        return int(device_id)
+
+    def imported_prop(self, handle, device_id):
+        # Both sides allocate on this rank's device, so the device index that
+        # the reservation needs is all the "property" there is.
+        return int(device_id)
+
+    def granularity(self, prop):
+        granularity = self.xpu.query_page_size(
+            _GRANULARITY_PROBE_BYTES, device_index=prop
+        )
+        if granularity % SLOT_ALIGNMENT:
+            raise RuntimeError(
+                f"[weight_cache] vmm_fd: the Level Zero page size {granularity} "
+                f"is not a multiple of the {SLOT_ALIGNMENT}-byte slot "
+                f"alignment, so a packed tensor could not keep the alignment "
+                f"it was loaded with."
+            )
+        return granularity
+
+    def create(self, size, prop):
+        physical = self.xpu.PhysicalMemory.create(
+            size, device_index=prop, exportable=True
+        )
+        if physical.size != size:
+            # create() pads to its own page size. The padded bytes would be
+            # allocated but unmapped, and the fd would carry a buffer larger
+            # than the size the engine imports it with.
+            physical.close()
+            raise RuntimeError(
+                f"[weight_cache] vmm_fd: Level Zero padded a {size}-byte "
+                f"allocation to {physical.size} bytes, so the requested "
+                f"alignment is below its page size {physical.page_size}."
+            )
+        return physical
+
+    def export_fd(self, handle):
+        return handle.export_dma_buf()
+
+    def import_fd(self, fd, size=None, device_id=None):
+        # The device matters here, unlike on CUDA and HIP: zePhysicalMemCreate
+        # binds the imported allocation to a device, and the default would bind
+        # every import to device 0 while the reservation that maps it belongs to
+        # this rank's device. A kernel on any other device then faults
+        # (UR_RESULT_ERROR_DEVICE_LOST) rather than returning wrong numbers.
+        if size is None:
+            raise ValueError("Level Zero import needs the allocation size")
+        if device_id is None:
+            raise ValueError("Level Zero import needs the importing device")
+        return self.xpu.PhysicalMemory.from_dma_buf(
+            fd, size, device_index=int(device_id)
+        )
+
+    def release(self, handle):
+        # Closing only drops this process's reference. An engine holds its own
+        # imported handles for as long as it maps them, which is what lets it
+        # outlive the daemon.
+        try:
+            handle.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Level Zero physical memory close -> %s", exc)
+
+    def reserve(self, size, prop, device_id, granularity, *, importing=False):
+        # `prop` is the device index on XPU, and unlike `device_id` it is never
+        # None, so it is the authority for which card this reservation is on.
+        return XpuReservation(self, size, int(prop), granularity, importing)
+
+
+class XpuReservation:
+    """One Level Zero virtual range holding every packed allocation."""
+
+    def __init__(self, driver, size, device_index, granularity, importing):
+        self.driver = driver
+        self.size = size
+        self.device_index = device_index
+        self._access = (
+            driver.xpu.ACCESS_READONLY if importing else driver.xpu.ACCESS_READWRITE
+        )
+        self._reservation = driver.xpu.VirtualReservation(
+            size, device_index=device_index
+        )
+        if granularity % self._reservation.page_size:
+            self._reservation.close()
+            raise RuntimeError(
+                f"[weight_cache] vmm_fd: the Level Zero page size for a "
+                f"{size}-byte reservation is {self._reservation.page_size}, "
+                f"which does not divide the {granularity}-byte allocation "
+                f"alignment, so the allocations would not land on its pages."
+            )
+        self._physicals = []
+
+    @property
+    def base(self):
+        return self._reservation.ptr
+
+    def map(self, offset, size, *, retain_handle):
+        physical = self.driver.create(size, self.device_index)
+        try:
+            self.map_existing(offset, size, physical)
+        except self.driver.xpu.ZeVmmError as exc:
+            self.driver.release(physical)
+            # Only the packing side explains itself this way. Level Zero
+            # commits device memory at map time rather than at
+            # zePhysicalMemCreate, so create() succeeding said nothing about
+            # capacity and the first sign of a too-small card is here.
+            raise RuntimeError(
+                f"[weight_cache] vmm_fd: could not map a {size}-byte allocation "
+                f"at offset {offset} on XPU device {self.device_index} with "
+                f"{self._free_bytes()} bytes free. Level Zero commits device "
+                f"memory here, not at zePhysicalMemCreate, so the allocation "
+                f"succeeding said nothing about capacity: {exc}"
+            ) from exc
+        except BaseException:
+            self.driver.release(physical)
+            raise
+        return physical
+
+    def map_existing(self, offset, size, handle):
+        # The import side lets ZeVmmError through: transport.py unwinds the
+        # whole reservation around this call, and the driver's own message
+        # already names the failing Level Zero entry point.
+        self._reservation.map(handle, offset=offset, size=size, access=self._access)
+        self._physicals.append(handle)
+
+    def _free_bytes(self):
+        """Free device memory for the map-failure message, or "unknown".
+
+        Only ever called while raising, so it must not raise itself and mask
+        the real error -- a platform that cannot answer is not a failure here.
+        """
+        try:
+            from sglang.srt.platforms import current_platform
+
+            return current_platform.get_available_memory(self.device_index)[0]
+        except Exception:  # noqa: BLE001
+            return "an unknown number of"
+
+    def close(self):
+        if self._reservation is None:
+            return
+        try:
+            self._reservation.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Level Zero reservation close -> %s", exc)
+        for physical in self._physicals:
+            self.driver.release(physical)
+        self._reservation = None
+        self._physicals.clear()

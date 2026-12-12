@@ -15,13 +15,22 @@ from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
+from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu, is_xpu
 from sglang.srt.utils.device import tensor_from_pointer
 
 from .protocol import UnsupportedQuantForIPCError, hash_quant_config, send_msg
-from .vmm_driver import CudaVmmDriver, HipVmmDriver
-from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
+from .vmm_driver import CudaVmmDriver, HipVmmDriver, XpuVmmDriver
+from .vmm_layout import (
+    LAYOUT_VERSION,
+    check_layout_device,
+    check_layout_version,
+    pack_slot,
+    plan_vmm_pack,
+    validate_vmm_layout,
+    view_from_entry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +175,27 @@ class WeightCacheTransportBackend(ABC):
         """Release what the backend mapped or exported. Idempotent."""
 
 
+def _vmm_driver():
+    """The POSIX-fd VMM driver for the active device.
+
+    Selected here rather than per-platform subclasses: the packing, fd framing
+    and layout are device-neutral, and only the handful of driver calls differ.
+    """
+    if is_hip():
+        return HipVmmDriver()
+    if is_xpu():
+        return XpuVmmDriver()
+    if not current_platform.is_cuda_alike():
+        # Otherwise this would go on to load the CUDA driver on a device that
+        # has none, and fail with ctypes noise instead of the reason.
+        raise RuntimeError(
+            f"[weight_cache] The vmm_fd transport has no implementation for "
+            f"{current_platform.device_type!r}: it needs CUDA VMM, HIP VMM or "
+            f"Level Zero VMM. Use --weight-cache-transport torch_ipc."
+        )
+    return CudaVmmDriver()
+
+
 def _check_npu_zero_copy(
     state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]],
 ) -> None:
@@ -270,7 +300,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
     ):
-        self._driver = HipVmmDriver() if is_hip() else CudaVmmDriver()
+        self._driver = _vmm_driver()
         # Daemon-side allocation parameters, filled in by for_export().
         self._device = device
         self._prop = prop
@@ -285,6 +315,17 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         self.exported_bytes = 0
 
     @property
+    def _device_index(self) -> int:
+        """The index of the device these allocations live on.
+
+        ``torch.device("cuda")`` carries no index and means "the current
+        device", which the platform and driver calls cannot be handed as None.
+        """
+        if self._device is not None and self._device.index is not None:
+            return self._device.index
+        return torch.accelerator.current_device_index()
+
+    @property
     def num_allocations(self) -> int:
         """Allocations packed (daemon) or mapped (engine)."""
         return len(self._alloc_sizes)
@@ -296,7 +337,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         Creates and exports one granule as a probe, so a GPU or driver that
         cannot share POSIX-fd VMM memory fails before the model is loaded.
         """
-        backend = cls(device=torch.device("cuda", device_id))
+        backend = cls(device=current_platform.get_device(device_id))
         driver = backend._driver
         backend._prop = driver.prop(device_id)
         backend._granularity = driver.granularity(backend._prop)
@@ -331,15 +372,15 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             return plan.entries
         # Hand back what torch still caches (e.g. from the released model), so
         # that the free memory read here is what the first allocation can use.
-        torch.cuda.empty_cache()
-        free_bytes, _ = torch.cuda.mem_get_info(self._device)
+        current_platform.empty_cache()
+        free_bytes, _ = current_platform.get_available_memory(self._device_index)
         self._log_pack_plan(plan, free_bytes)
 
         offsets = _prefix_offsets(plan.alloc_sizes)
         self._reservation = self._driver.reserve(
             sum(plan.alloc_sizes),
             self._prop,
-            self._device.index,
+            self._device_index,
             self._granularity,
         )
         slots_by_alloc = [[] for _ in plan.alloc_sizes]
@@ -356,13 +397,13 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 dst = tensor_from_pointer(
                     alloc_base + slot.offset,
                     slot.nbytes,
-                    device_id=self._device.index,
+                    device_id=self._device_index,
                 )
                 pack_slot(slot, dst)
             # Wait for the copies, then hand the replaced originals back to
             # the driver so that they can back the next allocation.
-            torch.cuda.synchronize(self._device)
-            torch.cuda.empty_cache()
+            current_platform.synchronize()
+            current_platform.empty_cache()
 
         self._alloc_sizes = list(plan.alloc_sizes)
         self._alloc_offsets = offsets
@@ -450,6 +491,10 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             "transport_backend": self.name,
             "preloaded_weights_bytes": preloaded_weights_bytes,
             "allocation_sizes": list(self._alloc_sizes),
+            "layout_version": LAYOUT_VERSION,
+            # A packed layout is only mappable by the same device class: the
+            # handles and the page size are the driver's, not portable.
+            "device_type": current_platform.device_type,
         }
         fds = self._export_fds()
         try:
@@ -465,6 +510,10 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         sizes = result.get("allocation_sizes")
         # Reject a bad layout before reading any fd. Closing the socket makes
         # the kernel drop the fds still queued on it.
+        # A daemon that predates either field sends neither, and is read as
+        # version 1 on this device.
+        check_layout_version(result.get("layout_version"))
+        check_layout_device(result.get("device_type"), current_platform.device_type)
         validate_vmm_layout(result["entries"], sizes)
         fds = recv_fds(sock, len(sizes))
         try:
@@ -474,21 +523,33 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 os.close(fd)
         return result
 
+    def _release_imported(self, handles: Sequence[Any]) -> None:
+        """Drop import handles. Never raises: callers are cleaning up, often
+        while another exception is already on its way out."""
+        for handle in handles:
+            try:
+                self._driver.release(handle)
+            except RuntimeError as error:
+                logger.warning("vmm_fd: releasing imported handle: %s", error)
+
     def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
         """Import each allocation and map them into a contiguous address range."""
         driver = self._driver
         tic = time.perf_counter()
         if self._reservation is not None:
             raise RuntimeError("vmm_fd backend already holds a mapping")
-        device_id = torch.cuda.current_device()
-        self._device = torch.device("cuda", device_id)
+        # The engine maps into whichever accelerator it is running on. Same
+        # API DeviceMixin.memory_reserved() uses, so this stays correct for
+        # CUDA, HIP and XPU without a device import here.
+        device_id = torch.accelerator.current_device_index()
+        self._device = current_platform.get_device(device_id)
         if not sizes:
             return
         offsets = _prefix_offsets(sizes)
         handles = []
         try:
-            for fd in fds:
-                handles.append(driver.import_fd(fd))
+            for fd, size in zip(fds, sizes):
+                handles.append(driver.import_fd(fd, size, device_id=device_id))
             prop = driver.imported_prop(handles[0], device_id)
             granularity = driver.granularity(prop)
             if any(size % granularity for size in sizes):
@@ -505,14 +566,18 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             except BaseException:
                 reservation.close()
                 raise
-        finally:
-            # Each mapping holds its own reference to the memory, so the
-            # imported handles can go whether or not mapping succeeded.
-            for handle in handles:
-                try:
-                    driver.release(handle)
-                except RuntimeError as error:
-                    logger.warning("vmm_fd: releasing imported handle: %s", error)
+        except BaseException:
+            # Nothing is mapped, so nothing else can be holding these.
+            self._release_imported(handles)
+            raise
+        if driver.mapping_holds_reference:
+            # CUDA and HIP: the mapping took its own reference, so this
+            # process's import handles have done their job.
+            self._release_imported(handles)
+        else:
+            # Level Zero: the handle is the thing keeping the dma-buf alive, so
+            # it is retained until close(), which releases it after unmapping.
+            self._handles = handles
         self._reservation = reservation
         self._alloc_sizes = list(sizes)
         self._alloc_offsets = offsets
@@ -533,7 +598,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             alloc_index, offset, nbytes = key
             pointer = self._reservation.base + self._alloc_offsets[alloc_index]
             storage = tensor_from_pointer(
-                pointer + offset, nbytes, device_id=self._device.index
+                pointer + offset, nbytes, device_id=self._device_index
             ).untyped_storage()
             self._storages[key] = storage
         return view_from_entry(storage, entry, self._device)
@@ -550,13 +615,28 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
 
 
 def resolve_daemon_transport(requested: Optional[str]) -> str:
-    """The backend a daemon serves for ``--weight-cache-transport``."""
+    """The backend a daemon serves for ``--weight-cache-transport``.
+
+    ``auto`` keeps torch_ipc wherever the platform serves it, so CUDA stays on
+    torch_ipc until vmm_fd has GPU parity results, and a platform that serves
+    only vmm_fd gets the one transport it has. A platform that declares none is
+    left to the daemon's own gate, which names the problem properly.
+    """
+    transports = current_platform.weight_cache_transports()
     if requested in (None, "", AUTO_BACKEND):
-        # auto stays on torch_ipc until vmm_fd has GPU parity results.
-        return TORCH_IPC_BACKEND
-    if requested in (TORCH_IPC_BACKEND, VMM_FD_BACKEND):
-        return requested
-    raise ValueError(f"Unknown weight cache transport {requested!r}")
+        if TORCH_IPC_BACKEND in transports or not transports:
+            return TORCH_IPC_BACKEND
+        return transports[0]
+    if requested not in (TORCH_IPC_BACKEND, VMM_FD_BACKEND):
+        raise ValueError(f"Unknown weight cache transport {requested!r}")
+    if transports and requested not in transports:
+        raise ValueError(
+            f"[weight_cache] The {requested!r} transport is not available on "
+            f"{current_platform.device_type!r}, which serves "
+            f"{list(transports)}. Start the daemon with "
+            f"--weight-cache-transport {transports[0]} or auto."
+        )
+    return requested
 
 
 def create_daemon_transport_backend(

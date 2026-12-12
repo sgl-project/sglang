@@ -87,6 +87,11 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # Environment: the process that post-processes the weights.
     device_capability: str
     torch_version: str
+    # Identity a platform adds through DeviceMixin.weight_cache_env_stamp(), as
+    # compute_env_stamp() canonicalizes it: on XPU the architecture, driver and
+    # kernel package, which device_capability does not tell apart. Empty on a
+    # device that adds none.
+    platform_env: str
 
     def __post_init__(self):
         if not self.checkpoint_id:

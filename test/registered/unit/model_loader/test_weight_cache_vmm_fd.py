@@ -43,14 +43,20 @@ from sglang.srt.weight_cache import ipc_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.transport import (
+    TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
     VmmFdTransportBackend,
+    get_client_transport_backend,
     recv_fds,
+    resolve_daemon_transport,
     send_fds,
 )
 from sglang.srt.weight_cache.vmm_layout import (
+    LAYOUT_VERSION,
     SLOT_ALIGNMENT,
+    check_layout_device,
+    check_layout_version,
     plan_vmm_pack,
     validate_vmm_layout,
     view_from_entry,
@@ -62,6 +68,28 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 GRANULARITY = 4096
+
+# What each platform's weight_cache_transports() reports, as the selection
+# tests below fake it.
+CUDA_TRANSPORTS = ("vmm_fd", "torch_ipc")
+NPU_TRANSPORTS = ("torch_ipc",)
+XPU_TRANSPORTS = ("vmm_fd",)
+
+
+@contextlib.contextmanager
+def _fake_platform(device_type: str, transports):
+    """Run with a platform that is ``device_type`` and serves ``transports``."""
+    platform = SimpleNamespace(
+        device_type=device_type,
+        weight_cache_transports=lambda: transports,
+        is_xpu=lambda: device_type == "xpu",
+        is_cuda_alike=lambda: device_type in ("cuda", "rocm", "musa", "sail"),
+        # No test under this helper touches the device itself, and torch has no
+        # device type for some of the platforms named here.
+        get_device=lambda device_id=0: torch.device("cpu", device_id),
+    )
+    with mock.patch.object(transport, "current_platform", platform):
+        yield
 
 
 def _cpu_storage(pointer: int, nbytes: int) -> torch.UntypedStorage:
@@ -94,24 +122,65 @@ class _HostReservation:
         self.close_calls += 1
 
 
+class _CudaHostPlatform:
+    """Stand-in for ``current_platform`` while the backend packs into host
+    memory. The transport reaches the device through the platform now, so the
+    free-memory reading and the cache drops land here instead of on
+    ``torch.cuda``."""
+
+    device_type = "cuda"
+
+    def __init__(self, free_bytes: int):
+        self.free_bytes = free_bytes
+        self.empty_cache = mock.Mock()
+        self.synchronize = mock.Mock()
+
+    def get_device(self, device_id: int = 0) -> torch.device:
+        return torch.device("cuda", device_id)
+
+    def get_available_memory(self, device_id: int = 0):
+        return (self.free_bytes, self.free_bytes)
+
+    def is_cuda_alike(self) -> bool:
+        return True
+
+    def is_xpu(self) -> bool:
+        return False
+
+    def weight_cache_transports(self):
+        return CUDA_TRANSPORTS
+
+
 @contextlib.contextmanager
 def _host_vmm(free_bytes=1 << 40):
     """Run the vmm_fd backend's packing on host memory, with ``free_bytes`` of
     free device memory."""
+    platform = _CudaHostPlatform(free_bytes)
     with (
         mock.patch.object(cuda_vmm_utils, "VmmReservation", _HostReservation),
         mock.patch.object(transport, "tensor_from_pointer", _cpu_tensor_from_pointer),
+        mock.patch.object(transport, "current_platform", platform),
         mock.patch("torch.cuda.synchronize"),
-        mock.patch("torch.cuda.empty_cache") as empty_cache,
         mock.patch("torch.cuda.mem_get_info", return_value=(free_bytes, free_bytes)),
     ):
-        yield empty_cache
+        yield platform.empty_cache
 
 
 def setUpModule():
-    force_cuda_vmm = mock.patch.object(transport, "is_hip", return_value=False)
-    force_cuda_vmm.start()
-    unittest.addModuleCleanup(force_cuda_vmm.stop)
+    # Pin the driver this file is about, so it does not depend on the host the
+    # suite runs on: the selector reads both of these.
+    forced = [
+        mock.patch.object(transport, "is_hip", return_value=False),
+        mock.patch.object(transport, "is_xpu", return_value=False),
+        # The selector refuses vmm_fd on a device that has no VMM driver, so a
+        # CUDA-alike platform stands in for the host's own throughout. Tests
+        # about another device state it themselves with _fake_platform.
+        mock.patch.object(transport, "current_platform", _CudaHostPlatform(1 << 40)),
+        mock.patch.object(torch.accelerator, "current_device_index", return_value=0),
+    ]
+    for patcher in forced:
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 def _open_fd_count() -> int:
@@ -603,6 +672,59 @@ class TestValidateVmmLayout(CustomTestCase):
             lambda e: e["b"].__setitem__("offset", self.entries["w"]["offset"])
         )
 
+    def test_rejects_integers_that_would_overflow_a_driver_size(self):
+        """An empty view needs no bytes, so only the explicit bound stops a
+        storage_offset that ctypes would truncate modulo 2**64."""
+        self._assert_rejected(
+            lambda e: e["w"].update(shape=[0], stride=[1], storage_offset=1 << 70)
+        )
+        self._assert_rejected(lambda e: e["w"].update(shape=[1 << 70, 6]))
+        with self.assertRaises(ValueError):
+            validate_vmm_layout(self.entries, [1 << 70])
+
+    def test_rejects_entries_that_are_not_a_mapping_of_distinct_names(self):
+        """A pickled payload can hold any object here; read as pairs, a repeated
+        name would drop one tensor instead of being rejected."""
+        for entries in ([("w", self.entries["w"])], "w", None):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                validate_vmm_layout(entries, self.sizes)
+        with self.assertRaises(ValueError):
+            validate_vmm_layout({1: self.entries["w"]}, self.sizes)
+
+
+class TestLayoutCompatibility(CustomTestCase):
+    """The version and device stamped on a layout, which an engine checks
+    before it maps anything a daemon it cannot read sent."""
+
+    def test_the_current_version_and_a_daemon_that_predates_the_field_pass(self):
+        self.assertEqual(check_layout_version(LAYOUT_VERSION), LAYOUT_VERSION)
+        self.assertEqual(check_layout_version(None), 1)
+
+    def test_an_unknown_version_is_refused(self):
+        for version in (0, LAYOUT_VERSION + 1, "1", 1.0):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                check_layout_version(version)
+
+    def test_a_layout_from_another_device_type_is_refused(self):
+        check_layout_device("cuda", "cuda")
+        check_layout_device(None, "xpu")  # predates the field: CUDA-only then
+        with self.assertRaisesRegex(ValueError, "packed on a 'xpu' device"):
+            check_layout_device("xpu", "cuda")
+
+    def test_the_daemon_stamps_both_on_its_response(self):
+        with _fake_platform("cuda", CUDA_TRANSPORTS):
+            backend = VmmFdTransportBackend()
+            a, b = socket.socketpair()
+            try:
+                with mock.patch.object(backend, "_export_fds", return_value=[]):
+                    backend.send_fetch_state_response(a, config={}, entries={}, pid=1)
+                response = recv_msg(b)
+            finally:
+                a.close()
+                b.close()
+        self.assertEqual(response["layout_version"], LAYOUT_VERSION)
+        self.assertEqual(response["device_type"], "cuda")
+
 
 class TestFdPassing(CustomTestCase):
     def test_fds_arrive_in_order(self):
@@ -963,6 +1085,88 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                     torch.testing.assert_close(imported[name], tensor, rtol=0, atol=0)
 
 
+class TestTransportSelection(CustomTestCase):
+    """Which transport a daemon serves, and which implementation carries it.
+
+    The answers depend on the device, so each case states the platform it is
+    about instead of inheriting the host's.
+    """
+
+    def test_daemon_resolution_where_the_device_serves_both(self):
+        with _fake_platform("cuda", CUDA_TRANSPORTS):
+            self.assertEqual(resolve_daemon_transport("auto"), TORCH_IPC_BACKEND)
+            self.assertEqual(resolve_daemon_transport(None), TORCH_IPC_BACKEND)
+            self.assertEqual(resolve_daemon_transport("torch_ipc"), TORCH_IPC_BACKEND)
+            self.assertEqual(resolve_daemon_transport("vmm_fd"), VMM_FD_BACKEND)
+            with self.assertRaises(ValueError):
+                resolve_daemon_transport("nccl")
+
+    def test_auto_picks_the_only_transport_a_device_serves(self):
+        """XPU has no torch_ipc at all (torch-xpu registers no storage
+        reducer), so auto must not resolve to it there."""
+        with _fake_platform("xpu", XPU_TRANSPORTS):
+            self.assertEqual(resolve_daemon_transport("auto"), VMM_FD_BACKEND)
+            self.assertEqual(resolve_daemon_transport(None), VMM_FD_BACKEND)
+            self.assertEqual(resolve_daemon_transport("vmm_fd"), VMM_FD_BACKEND)
+            with self.assertRaisesRegex(ValueError, "not available on 'xpu'"):
+                resolve_daemon_transport("torch_ipc")
+
+    def test_a_transport_the_device_does_not_serve_is_refused(self):
+        with _fake_platform("npu", NPU_TRANSPORTS):
+            with self.assertRaisesRegex(ValueError, "not available on 'npu'"):
+                resolve_daemon_transport("vmm_fd")
+
+    def test_a_device_that_declares_nothing_is_left_to_the_daemons_gate(self):
+        """The daemon refuses to start on such a device with a message that
+        names it; resolution must not raise something vaguer first."""
+        with _fake_platform("cpu", ()):
+            self.assertEqual(resolve_daemon_transport("auto"), TORCH_IPC_BACKEND)
+            self.assertEqual(resolve_daemon_transport("vmm_fd"), VMM_FD_BACKEND)
+
+    def test_the_vmm_fd_driver_follows_the_platform(self):
+        """One backend, one driver per device.
+
+        Packing, fd framing and layout are device-neutral, so the backend class
+        is shared and only the driver differs -- CUDA cuMemCreate, HIP
+        hipMemCreate, or Level Zero physical memory on XPU. Asserted on the
+        driver rather than the backend type for that reason.
+        """
+        from sglang.srt.weight_cache import transport as transport_mod
+
+        sentinels = {"CudaVmmDriver": object(), "HipVmmDriver": object()}
+        sentinels["XpuVmmDriver"] = object()
+        for hip, xpu, device_type, expected in (
+            (False, False, "cuda", "CudaVmmDriver"),
+            (True, False, "rocm", "HipVmmDriver"),
+            (False, True, "xpu", "XpuVmmDriver"),
+        ):
+            with (
+                self.subTest(hip=hip, xpu=xpu),
+                _fake_platform(device_type, CUDA_TRANSPORTS),
+                mock.patch.object(transport_mod, "is_hip", lambda hip=hip: hip),
+                mock.patch.object(transport_mod, "is_xpu", lambda xpu=xpu: xpu),
+                # Constructing a real driver would need that device present.
+                mock.patch.object(
+                    transport_mod, "CudaVmmDriver", lambda: sentinels["CudaVmmDriver"]
+                ),
+                mock.patch.object(
+                    transport_mod, "HipVmmDriver", lambda: sentinels["HipVmmDriver"]
+                ),
+                mock.patch.object(
+                    transport_mod, "XpuVmmDriver", lambda: sentinels["XpuVmmDriver"]
+                ),
+            ):
+                self.assertIs(transport_mod._vmm_driver(), sentinels[expected])
+
+    def test_a_device_with_no_vmm_implementation_says_so(self):
+        """Before vmm_fd had an implementation per platform, asking for it on
+        NPU named the problem; a device without one must not fall through to
+        CUDA's and fail inside the driver instead."""
+        with _fake_platform("npu", NPU_TRANSPORTS):
+            with self.assertRaisesRegex(RuntimeError, "no implementation for 'npu'"):
+                get_client_transport_backend(VMM_FD_BACKEND)
+
+
 class TestLoadedModelKeepsItsMappings(CustomTestCase):
     def test_a_parameter_outliving_the_model_stays_mapped(self):
         """The imported tensors do not own the transport's mappings, and a
@@ -1002,6 +1206,97 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             self.assertEqual(weight.sum().item(), 18.0)
         finally:
             ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+
+
+class _StubReservation:
+    """A reservation that records what was mapped into it."""
+
+    base = 0x1000
+
+    def __init__(self, fail_at=None):
+        self.mapped = []
+        self.closed = False
+        self._fail_at = fail_at
+
+    def map_existing(self, offset, size, handle):
+        if self._fail_at is not None and len(self.mapped) >= self._fail_at:
+            raise RuntimeError("mapping refused")
+        self.mapped.append((offset, size, handle))
+
+    def close(self):
+        self.closed = True
+
+
+class _StubDriver:
+    """A driver that only answers what the import path asks of it."""
+
+    def __init__(self, mapping_holds_reference, fail_at=None):
+        self.mapping_holds_reference = mapping_holds_reference
+        self.released = []
+        self.imported_on = []
+        self.reservation = _StubReservation(fail_at)
+
+    def import_fd(self, fd, size=None, device_id=None):
+        self.imported_on.append(device_id)
+        return f"handle-{fd}"
+
+    def imported_prop(self, handle, device_id):
+        return None
+
+    def granularity(self, prop):
+        return 4096
+
+    def reserve(self, size, prop, device_id, granularity, *, importing=False):
+        return self.reservation
+
+    def release(self, handle):
+        self.released.append(handle)
+
+
+class TestImportedHandleOwnership(CustomTestCase):
+    """Who releases an imported allocation handle, and when.
+
+    cuMemMap and hipMemMap take their own reference to the memory, so the
+    importer may drop its handle once the mapping exists. zeVirtualMemMap does
+    not: on Intel XPU the handle is what keeps the dma-buf alive, and releasing
+    it would tear down the mapping the engine just made -- the engine would
+    then be reading freed memory, with nothing to report it. The driver
+    declares which of the two it is and the transport has to obey.
+    """
+
+    def _import(self, mapping_holds_reference, fail_at=None):
+        with _fake_platform("cuda", CUDA_TRANSPORTS):
+            backend = VmmFdTransportBackend()
+            driver = _StubDriver(mapping_holds_reference, fail_at)
+            backend._driver = driver
+            try:
+                backend._map_imported([7, 8], [4096, 4096])
+            except RuntimeError:
+                if fail_at is None:
+                    raise
+            return backend, driver
+
+    def test_a_mapping_that_holds_a_reference_frees_the_import_handles(self):
+        backend, driver = self._import(True)
+        self.assertEqual(driver.released, ["handle-7", "handle-8"])
+        self.assertEqual(backend._handles, [])
+        self.assertIsNotNone(backend._reservation)
+
+    def test_a_mapping_that_holds_none_keeps_them_for_the_mapping(self):
+        backend, driver = self._import(False)
+        self.assertEqual(driver.released, [])
+        self.assertEqual(backend._handles, ["handle-7", "handle-8"])
+        self.assertIsNotNone(backend._reservation)
+
+    def test_a_failed_map_frees_the_import_handles_either_way(self):
+        """Nothing is mapped, so nothing can be holding them."""
+        for mapping_holds_reference in (True, False):
+            with self.subTest(mapping_holds_reference=mapping_holds_reference):
+                backend, driver = self._import(mapping_holds_reference, fail_at=1)
+                self.assertEqual(driver.released, ["handle-7", "handle-8"])
+                self.assertTrue(driver.reservation.closed)
+                self.assertIsNone(backend._reservation)
+                self.assertEqual(backend._handles, [])
 
 
 if __name__ == "__main__":
