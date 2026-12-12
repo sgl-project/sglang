@@ -1,0 +1,36 @@
+name: Nightly Test (PPU)
+
+on:
+  schedule:
+    # Twice daily at 02:30 UTC (10:30 CST) and 14:30 UTC (22:30 CST).
+    - cron: "30 2,14 * * *"
+  workflow_dispatch:
+    inputs:
+      include_nightly_models:
+        description: "Include nightly PPU MoE model tests in addition to extra-test-1-gpu-ppu"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: nightly-test-ppu
+  cancel-in-progress: false
+
+jobs:
+  nightly-test-ppu:
+    if: >-
+      github.repository == 'sgl-project/sglang'
+      && github.ref == 'refs/heads/main'
+      && (github.event_name != 'schedule' || vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true')
+    uses: ./.github/workflows/pr-test-ppu.yml
+    with:
+      ref: ${{ github.sha }}
+      run_all_tests: true
+      suite: ${{ (github.event_name == 'schedule' || inputs.include_nightly_models != false) && 'extra-test-1-gpu-ppu,nightly-test-1-gpu-ppu' || 'extra-test-1-gpu-ppu' }}
+      timeout_per_file: "1800"
+    secrets: inherit

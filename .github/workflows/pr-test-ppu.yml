@@ -1,8 +1,6 @@
 name: PR Test (PPU)
 
 on:
-  push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
     types: [opened, synchronize, reopened]
@@ -25,6 +23,16 @@ on:
         required: false
         type: boolean
         default: false
+      suite:
+        description: "Comma-separated PPU CI suite(s) to run; defaults to extra-test-1-gpu-ppu"
+        required: false
+        type: string
+        default: ''
+      timeout_per_file:
+        description: "Per-file timeout in seconds; defaults to 1200"
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: pr-test-ppu-${{ inputs.ref || github.ref }}
@@ -40,12 +48,13 @@ env:
 jobs:
   check-changes:
     name: check-changes
+    if: github.repository == 'sgl-project/sglang'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      ppu: ${{ steps.filter.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
+      ppu: ${{ steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true' }}
       source-sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout code
@@ -74,13 +83,23 @@ jobs:
         uses: dorny/paths-filter@v3
         if: steps.run-mode.outputs.run_all_tests != 'true'
         with:
+          list-files: json
           filters: |
+            registered_tests:
+              - "test/registered/**/*.py"
             ppu:
               - ".github/workflows/pr-test-ppu.yml"
+              - ".github/workflows/nightly-test-ppu.yml"
               - "scripts/ci/ppu/**"
               - "python/pyproject_other.toml"
               - "python/sglang/srt/platforms/sail.py"
               - "python/sglang/srt/hardware_backend/sail/**"
+              - "python/sglang/srt/layers/deep_gemm_wrapper/**"
+              - "python/sglang/srt/layers/moe/**"
+              - "python/sglang/srt/layers/quantization/**"
+              - "python/sglang/kernels/ops/activation/**"
+              - "python/sglang/kernels/ops/moe/**"
+              - "python/sglang/kernels/ops/quantization/**"
               - "python/sglang/srt/layers/attention/flashmla_backend.py"
               - "python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py"
               - "python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py"
@@ -90,12 +109,25 @@ jobs:
               - "python/sglang/kernels/aot/setup_sail.py"
               - "python/sglang/kernels/aot/pyproject_sail.toml"
               - "python/sglang/kernels/aot/csrc/common_extension_sail.cc"
-              - "python/sglang/kernels/jit/utils/compile/sailify.py"
-              - "test/registered/core/test_basic_sanity_eagle3.py"
-              - "test/registered/core/test_basic_sanity_dflash.py"
-              - "test/registered/core/test_basic_sanity.py"
-              - "test/registered/radix_cache/test_radix_attention.py"
+              - "python/sglang/kernels/jit/utils/**"
+              - "python/sglang/kernels/jit/include/**"
+              - "python/sglang/kernels/jit/csrc/kimi_k3/situ_and_mul.cuh"
+              - "python/sglang/kernels/jit/csrc/sail/**"
               - "test/registered/ppu/**"
+
+      - name: Detect registered PPU test changes
+        id: ppu-tests
+        if: steps.run-mode.outputs.run_all_tests != 'true' && steps.filter.outputs.registered_tests == 'true'
+        env:
+          CHANGED_FILES: ${{ steps.filter.outputs.registered_tests_files }}
+        run: |
+          changed=$(python3 scripts/ci/ppu/detect_ppu_test_changes.py)
+          [[ "$changed" == "true" || "$changed" == "false" ]]
+          printf 'ppu=%s\n' "$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Run PPU CI unit tests
+        if: steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true'
+        run: python3 -m unittest scripts/ci/ppu/test_ppu_ci.py -v
 
   pr-gate:
     name: pr-gate
@@ -165,37 +197,32 @@ jobs:
           if-no-files-found: warn
 
   ppu-sanity:
-    name: ppu-sanity (${{ matrix.runner }})
+    name: ppu-sanity (${{ matrix.board }})
     needs: [check-changes, pr-gate, ppu-build]
     if: needs.check-changes.outputs.ppu == 'true' && needs.pr-gate.outputs.opted-in != 'false'
-    # Both PPU generations reuse the same wheels; each host supplies its own
-    # runtime image and device, while checkpoints come from the shared NAS.
+    # Both PPU generations reuse the same wheels; each node supplies its own
+    # device while checkpoints come from the shared NAS.
     strategy:
       # A failure on one generation must not hide the other generation's result.
       fail-fast: false
       matrix:
-        runner: [8-ppu-m890p, 16-ppu-zw810e]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+        board: [ZW-M890P, OAM-810E]
+    runs-on:
+      group: ppu-ci-runners
+      labels: ppu-linux-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: read
     env:
       PPU_CI_SOURCE_SHA: ${{ needs.check-changes.outputs.source-sha }}
+      PPU_CI_SUITE: ${{ inputs.suite }}
+      PPU_CI_TIMEOUT_PER_FILE: ${{ inputs.timeout_per_file }}
     steps:
-      - name: Initialize private runtime directories and Git configuration
-        run: |
-          work="$(mktemp -d "${RUNNER_TEMP}/ppu-runtime.XXXXXX")"
-          touch "$work/gitconfig"
-          mkdir "$work/wheels" "$work/artifacts"
-          {
-            printf 'GIT_CONFIG_GLOBAL=%s\n' "$work/gitconfig"
-            printf 'PPU_CI_WHEEL_DIR=%s\n' "$work/wheels"
-            printf 'PPU_CI_ARTIFACT_DIR=%s\n' "$work/artifacts"
-          } >> "$GITHUB_ENV"
-
-      # Same ref as check-changes; run_test.sh rejects any HEAD other than
-      # PPU_CI_SOURCE_SHA.
+      # Same ref as check-changes; Resolve runtime environment rejects any HEAD
+      # other than PPU_CI_SOURCE_SHA.
       - name: Checkout the triggering source revision
         timeout-minutes: 10
         uses: actions/checkout@v4
@@ -208,32 +235,74 @@ jobs:
         with:
           artifact-ids: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
           merge-multiple: true
-          path: ${{ env.PPU_CI_WHEEL_DIR }}
+          path: ${{ runner.temp }}/ppu-wheels
 
-      - name: Run the PPU model sanity suite in isolated Docker
+      - name: Resolve runtime environment
+        id: runtime
         env:
-          CONFIG_PPU_CI_DEVICE: ${{ vars.PPU_CI_DEVICE }}
-          CONFIG_PPU_CI_TARGET_MODEL_PATH: ${{ vars.PPU_CI_TARGET_MODEL_PATH }}
-          CONFIG_PPU_CI_EAGLE3_MODEL_PATH: ${{ vars.PPU_CI_EAGLE3_MODEL_PATH }}
-          CONFIG_PPU_CI_DFLASH_MODEL_PATH: ${{ vars.PPU_CI_DFLASH_MODEL_PATH }}
-          CONFIG_PPU_CI_MLA_MODEL_PATH: ${{ vars.PPU_CI_MLA_MODEL_PATH }}
-          CONFIG_PPU_CI_SMALL_MODEL_PATH: ${{ vars.PPU_CI_SMALL_MODEL_PATH }}
-          CONFIG_PPU_CI_EVAL_CACHE: ${{ vars.PPU_CI_EVAL_CACHE }}
+          PPU_CI_BOARD: ${{ matrix.board }}
         run: |
-          for key in PPU_CI_DEVICE PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH PPU_CI_EVAL_CACHE; do
-            override="CONFIG_$key"
-            if [[ -n "${!override}" ]]; then
-              export "$key=${!override}"
+          [[ "$(git rev-parse HEAD)" == "$PPU_CI_SOURCE_SHA" ]] || {
+            echo "::error::Source SHA mismatch"
+            exit 1
+          }
+          printf 'Runner PPU_CI_* keys: %s\n' "$(compgen -v PPU_CI_ | sort | paste -sd, -)"
+          : "${PPU_CI_RUNTIME_IMAGE:?Missing PPU_CI_RUNTIME_IMAGE from runner environment}"
+          printf '::add-mask::%s\n' "$PPU_CI_RUNTIME_IMAGE"
+          printf 'image=%s\n' "$PPU_CI_RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
+
+          # Forward runner-injected NAS paths into workflow env so cluster-run
+          # passes them to the worker pod without exposing values in logs.
+          # Do not forward PPU_CI_JIT_CACHE_ROOT: K8s pods use local ephemeral storage.
+          for key in PPU_CI_HF_HUB_DIR PPU_CI_EVAL_CACHE; do
+            val="${!key:-}"
+            if [[ -n "$val" ]]; then
+              printf '::add-mask::%s\n' "$val"
+              printf '%s=%s\n' "$key" "$val" >> "$GITHUB_ENV"
             fi
           done
-          exec bash scripts/ci/ppu/run_test.sh
+
+          # Use cluster-run's run-scoped rw NAS directory for worker artifacts.
+          # Do not pre-create the parent run dir so cluster-run initializes its 0777 mode.
+          nas_artifacts="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/ppu-artifacts-${PPU_CI_BOARD}"
+          pod_artifacts="/mnt/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/ppu-artifacts-${PPU_CI_BOARD}"
+          printf '::add-mask::%s\n' "$nas_artifacts"
+          printf '::add-mask::%s\n' "$pod_artifacts"
+          printf 'nas_artifacts=%s\n' "$nas_artifacts" >> "$GITHUB_OUTPUT"
+          printf 'PPU_CI_ARTIFACT_DIR=%s\n' "$pod_artifacts" >> "$GITHUB_ENV"
+
+      - name: Run the PPU model sanity suite on K8s cluster
+        uses: t-head/ci-infra/cluster-run@c93404fa493348de83747ea95e4eef76811cacca # main
+        with:
+          namespace: ppu-sglang
+          image: ${{ steps.runtime.outputs.image }}
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=${{ matrix.board }}
+          timeout_minutes: 165
+          artifact_paths: ${{ runner.temp }}/ppu-wheels
+          command: |
+            set -euo pipefail
+            export PPU_CI_WHEEL_DIR="$SOURCE_DIR/ppu-wheels"
+            exec bash "$SOURCE_DIR/scripts/ci/ppu/build_and_test.sh" test
+
+      - name: Collect runtime diagnostics
+        if: always() && steps.runtime.outputs.nas_artifacts != ''
+        env:
+          NAS_ARTIFACTS: ${{ steps.runtime.outputs.nas_artifacts }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ppu-artifacts"
+          if [[ -d "$NAS_ARTIFACTS" ]]; then
+            cp -a "$NAS_ARTIFACTS/." "${RUNNER_TEMP}/ppu-artifacts/" || true
+            rm -rf "$NAS_ARTIFACTS" || true
+          fi
 
       - name: Upload runtime diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-runtime-logs-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.PPU_CI_ARTIFACT_DIR }}
+          name: ppu-runtime-logs-${{ matrix.board }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ppu-artifacts
           if-no-files-found: warn
 
   pr-test-ppu-finish:
