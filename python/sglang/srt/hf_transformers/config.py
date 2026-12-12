@@ -19,6 +19,7 @@ from typing import Dict, Optional, Tuple
 
 from transformers import PretrainedConfig, Qwen3Config
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+from transformers.utils import logging
 
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import (
@@ -55,6 +56,8 @@ from .common import (
 )
 from .gguf_native import build_gguf_config, has_native_gguf_support
 from .mistral_utils import is_mistral_model, load_mistral_config
+
+logger = logging.get_logger(__name__)
 
 # The base and revision that get_config read for each Kev LoRA checkpoint, which
 # has no model config of its own, keyed by checkpoint path and revision.
@@ -265,12 +268,41 @@ class HfModelConfigParser(ModelConfigParserBase):
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:
-            config = AutoConfig.from_pretrained(
-                model,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-                **kwargs,
-            )
+            try:
+                config = AutoConfig.from_pretrained(
+                    model,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                    **kwargs,
+                )
+            except AttributeError as exc:
+                # Some older Nemotron remote-code configs expose layers_block_type
+                # as a read-only property. Newer transformers inject
+                # `layers_block_type` from config.json during __post_init__, which
+                # fails with "property ... has no setter". Fall back to SGLang's
+                # Nemotron config implementation for this known incompatibility.
+                msg = str(exc)
+                if "property 'layers_block_type'" in msg and "has no setter" in msg:
+                    config_dict, _ = PretrainedConfig.get_config_dict(
+                        model,
+                        revision=revision,
+                        **kwargs,
+                    )
+                    if config_dict.get("model_type") == "nemotron_h":
+                        logger.warning(
+                            "Falling back to SGLang NemotronHConfig because "
+                            "the remote config defines read-only "
+                            "layers_block_type."
+                        )
+                        config = _CONFIG_REGISTRY["nemotron_h"].from_pretrained(
+                            model,
+                            revision=revision,
+                            **kwargs,
+                        )
+                    else:
+                        raise
+                else:
+                    raise
 
         if config.model_type == "gemma4_text" and "gguf_file" in kwargs:
             from gguf import GGUFReader

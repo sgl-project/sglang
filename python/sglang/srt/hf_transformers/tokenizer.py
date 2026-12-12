@@ -174,12 +174,41 @@ def _resolve_tokenizer_name(tokenizer_name, kwargs):
     return tokenizer_name
 
 
+def _auto_tokenizer_load(tokenizer_name, *args, **kwargs):
+    """``AutoTokenizer.from_pretrained`` with a Nemotron-H config fallback.
+
+    AutoTokenizer loads the model config internally. Some Nemotron-H remote
+    configs define ``layers_block_type`` as a read-only property, which newer
+    transformers fail to set from config.json. Retry with SGLang's
+    NemotronHConfig passed in explicitly.
+    """
+    try:
+        return AutoTokenizer.from_pretrained(tokenizer_name, *args, **kwargs)
+    except AttributeError as e:
+        msg = str(e)
+        if (
+            "property 'layers_block_type'" not in msg
+            or "has no setter" not in msg
+            or "config" in kwargs
+        ):
+            raise
+        from transformers import PretrainedConfig
+
+        from .common import _CONFIG_REGISTRY
+
+        config_dict, _ = PretrainedConfig.get_config_dict(tokenizer_name)
+        if config_dict.get("model_type") != "nemotron_h":
+            raise
+        config = _CONFIG_REGISTRY["nemotron_h"].from_pretrained(tokenizer_name)
+        return AutoTokenizer.from_pretrained(
+            tokenizer_name, *args, config=config, **kwargs
+        )
+
+
 def _auto_tokenizer_from_pretrained(tokenizer_name, *args, **common_kwargs):
     """Call ``AutoTokenizer.from_pretrained`` with error handling."""
     try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_name, *args, **common_kwargs
-        )
+        tokenizer = _auto_tokenizer_load(tokenizer_name, *args, **common_kwargs)
         return tokenizer
     except TypeError as e:
         err_msg = (
@@ -227,9 +256,7 @@ def _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs):
     )
     common_kwargs = {**common_kwargs, "use_fast": False}
     try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_name, *args, **common_kwargs
-        )
+        tokenizer = _auto_tokenizer_load(tokenizer_name, *args, **common_kwargs)
     except (ValueError, TypeError, OSError, ImportError, RuntimeError) as e:
         raise RuntimeError(
             f"Retry with use_fast=False for {tokenizer_name} also failed "

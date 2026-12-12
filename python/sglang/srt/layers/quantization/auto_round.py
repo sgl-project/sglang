@@ -189,6 +189,58 @@ class AutoRoundConfig(QuantizationConfig):
             f"group_size={self.group_size}, sym={self.sym})"
         )
 
+    @staticmethod
+    def _normalize_block_path(path: str) -> str:
+        normalized = path.strip().strip(".")
+        while ".model.model." in normalized:
+            normalized = normalized.replace(".model.model.", ".model.")
+        if normalized.startswith("model.model."):
+            normalized = normalized.replace("model.model.", "model.", 1)
+        if normalized.startswith("language_model.model.model."):
+            normalized = normalized.replace(
+                "language_model.model.model.", "language_model.model.", 1
+            )
+        return normalized
+
+    @classmethod
+    def _path_aliases(cls, path: str) -> set[str]:
+        normalized = cls._normalize_block_path(path)
+        aliases = {normalized}
+
+        if normalized.startswith("language_model."):
+            aliases.add(normalized[len("language_model.") :])
+        else:
+            aliases.add(f"language_model.{normalized}")
+
+        if normalized.startswith("backbone."):
+            aliases.add(f"model.{normalized[len('backbone.') :]}")
+        if normalized.startswith("model."):
+            aliases.add(f"backbone.{normalized[len('model.') :]}")
+
+        aliases.update(name.replace(".backbone.", ".model.") for name in tuple(aliases))
+        aliases.update(name.replace(".model.", ".backbone.") for name in tuple(aliases))
+        return {alias for alias in aliases if alias}
+
+    @classmethod
+    def _matches_quant_block(cls, layer_name: str, block_name: str) -> bool:
+        layer_aliases = cls._path_aliases(layer_name)
+        block_aliases = cls._path_aliases(block_name)
+        return any(
+            layer_alias.startswith(block_alias)
+            for layer_alias in layer_aliases
+            for block_alias in block_aliases
+        )
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if self.block_name_to_quantize:
+            self.block_name_to_quantize = [
+                self._normalize_block_path(name)
+                for name in hf_to_sglang_mapper.apply_list(self.block_name_to_quantize)
+            ]
+
+        if self.extra_config:
+            self.extra_config = hf_to_sglang_mapper.apply_dict(self.extra_config)
+
     @classmethod
     def get_name(cls):
         return "auto-round"

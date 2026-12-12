@@ -679,6 +679,20 @@ class LlamaForCausalLM(nn.Module):
         ]
 
         params_dict = dict(self.named_parameters())
+        quant_tensor_suffixes = (".qweight", ".qzeros", ".scales", ".g_idx")
+
+        def _missing_quantized_module(name: str) -> bool:
+            if not (
+                name.startswith("model.layers.")
+                and name.endswith(quant_tensor_suffixes)
+            ):
+                return False
+            module_prefix = name.rsplit(".", 1)[0]
+            return not any(
+                param_name.startswith(f"{module_prefix}.")
+                and param_name.endswith(quant_tensor_suffixes)
+                for param_name in params_dict
+            )
 
         for name, loaded_weight in weights:
             if name.endswith(".activation_scale"):
