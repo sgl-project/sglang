@@ -68,7 +68,7 @@ from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
 from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=94, suite="base-a-test-cpu")
+register_cpu_ci(est_time=33, suite="base-a-test-cpu")
 
 
 class _StopLoop(Exception):

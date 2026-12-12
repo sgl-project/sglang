@@ -14,7 +14,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
 )
 
-register_cuda_ci(est_time=37, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=42, stage="extra-a", runner_config="1-gpu-small")
 
 
 class TestQwen35GDNMultiItemScoring(CustomTestCase):

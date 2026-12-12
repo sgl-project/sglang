@@ -26,7 +26,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.runtime_context import get_context
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 NUM_ROWS = 4
 

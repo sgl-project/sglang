@@ -9,7 +9,7 @@ import sglang.srt.models.gemma3n_causal  # noqa: F401
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestGemma3nKeepsHfAutoModelMapping(CustomTestCase):

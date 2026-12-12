@@ -14,7 +14,7 @@ from sglang.srt.layers.quantization import fp8 as fp8_module
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _backend(auto=True, none=True, value="none"):

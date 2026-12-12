@@ -9,7 +9,7 @@ import test_token_order_attention as boundary_fixture
 from sglang.srt.arg_groups import cp_tp_group_sharing_hook as hook
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def resolve(ep=2, tp=2, a2a="none", mode="prefill"):

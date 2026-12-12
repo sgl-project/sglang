@@ -19,7 +19,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.layers.sampler import Sampler
 
-register_cpu_ci(est_time=32, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 _GRAMMAR_BATCH = SimpleNamespace(grammars=[object()])
 

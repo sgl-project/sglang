@@ -19,7 +19,7 @@ from sglang.test.asr_utils import ASRTestBase, AudioTestCase
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import download_audio_bytes
 
-register_cuda_ci(est_time=119, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=121, stage="extra-a", runner_config="1-gpu-small")
 
 
 def long_audio_wav_bytes(case: AudioTestCase, prefix_silence_s: float = 30.0) -> bytes:

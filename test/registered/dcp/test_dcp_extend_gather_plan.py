@@ -39,7 +39,7 @@ from sglang.srt.layers.dcp.layout import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 DCP_SIZES = [1, 2, 3, 4, 16]
 # 1 is the round-robin rule; NPU serves at its page size.
