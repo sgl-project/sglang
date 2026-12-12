@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import hashlib
 import logging
@@ -507,6 +508,68 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
         req = ExpertDistributionReq(action=ExpertDistributionReqType.DUMP_RECORD)
         await self.expert_distribution_communicator(req)
+
+    def start_token_map_record_dumps(self: TokenizerManager) -> None:
+        """--speculative-token-map-record: dump finished requests from now on into
+        this run's own folder (called once the server is Up, so its warm-up
+        request is not dumped)."""
+        from sglang.srt.speculative.token_frequency import record_run_dump_folder
+
+        if self.dump_requests_folder:
+            return
+        self.dump_requests_folder = record_run_dump_folder(
+            get_spec().speculative_token_map_record_path
+        )
+        logger.info(
+            "Profiling run: dumping finished requests into %s; the token map "
+            "list is written at shutdown.",
+            self.dump_requests_folder,
+        )
+
+    def finish_token_map_record(self: TokenizerManager) -> None:
+        """Wait for the dump files still being written, then count this run's dumps
+        plus the batch not yet written into a --speculative-token-map list.
+        Synchronous (run it off the event loop); reached from SIGTERM draining,
+        the HTTP server's shutdown and ``Engine.shutdown``, written once."""
+        if (
+            getattr(self, "_token_map_record_written", False)
+            or not self.dump_requests_folder
+        ):
+            return
+        self._token_map_record_written = True
+        pending = dict(getattr(self, "dump_write_futures", {}))
+        concurrent.futures.wait(list(pending.values()))
+        # Checked on the futures too: wait() can return before their callbacks run.
+        # Both are keyed by the batch's own number, so no failure is counted twice
+        # or lost.
+        errors = dict(getattr(self, "dump_write_errors", {}))
+        for seq, f in pending.items():
+            if f.exception() is not None:
+                errors.setdefault(
+                    seq, f"{type(f.exception()).__name__}: {f.exception()}"
+                )
+        if errors:
+            raise RuntimeError(
+                f"{len(errors)} request dump write(s) failed, so the token map "
+                "would miss those requests; no token map was written. First error: "
+                + next(iter(errors.values()))
+            )
+        self._write_token_map_record()
+
+    def _write_token_map_record(self: TokenizerManager) -> None:
+        from sglang.srt.speculative.token_frequency import write_token_map_from_dumps
+
+        unwritten_requests = [(req[0], req[1]) for req in self.dump_request_list]
+        self.dump_request_list = []
+        write_token_map_from_dumps(
+            get_spec().speculative_token_map_record_path,
+            self.dump_requests_folder,
+            unwritten_requests,
+            self.model_config.vocab_size,
+            self.tokenizer,
+            get_serving().preferred_sampling_params,
+            get_spec().speculative_token_map_size,
+        )
 
     async def init_weights_update_group(
         self: TokenizerManager,

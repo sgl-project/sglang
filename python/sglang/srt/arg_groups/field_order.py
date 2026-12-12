@@ -608,5 +608,8 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "speculative_token_map_size",
+    "speculative_token_map_record",
+    "speculative_token_map_record_path",
 )
 # fmt: on

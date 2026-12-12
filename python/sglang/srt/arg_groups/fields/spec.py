@@ -131,6 +131,23 @@ class Spec(msgspec.Struct):
         Optional[str],
         "The path of the draft model's small vocab table.",
     ] = None
+    speculative_token_map_record: A[
+        bool,
+        "Profiling run: dump finished requests once the server is up and, at "
+        "graceful shutdown, write a --speculative-token-map list of their most "
+        "frequent generated token ids (plus the raw counts beside it).",
+    ] = False
+    speculative_token_map_record_path: A[
+        Optional[str],
+        "Where --speculative-token-map-record writes the token map list "
+        "(default: speculative_token_map.pt in the working directory); the counts "
+        "go to <path>.counts.pt.",
+    ] = None
+    speculative_token_map_size: A[
+        int,
+        "Number of token ids in the list --speculative-token-map-record writes "
+        "(at most the vocabulary).",
+    ] = 65536
     speculative_attention_mode: A[
         str,
         Arg(
