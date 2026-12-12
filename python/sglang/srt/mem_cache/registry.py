@@ -19,6 +19,10 @@ from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.kv.advance import (
+    retires_at_allocator_page,
+    retirement_page_size,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -356,6 +360,26 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
             "mamba state lives in UnifiedRadixCache. Please open an issue or a PR "
             "at https://github.com/sgl-project/sglang if you need this."
         )
+
+    # Window retirement follows a prefix-tree page that differs from the
+    # allocator's only on static pools (`tree_retirement_page_size`); release
+    # still aligns a prefill-aware window's eviction floor to the allocator page,
+    # and padded CP / DCP lay out window rows by the allocator page.
+    if cache.supports_swa() and cache.supports_prefix_sharing():
+        allocator = cache.token_to_kv_pool_allocator
+        if cache.page_size != allocator.page_size:
+            if (
+                allocator.storage is not None
+                or ctx.tp_worker.model_runner.prefill_aware_swa
+                or retires_at_allocator_page()
+            ):
+                raise NotImplementedError(
+                    f"A prefix-tree page size ({cache.page_size}) that differs from "
+                    f"the allocator page size ({allocator.page_size}) is not supported "
+                    "for sliding-window layers on unified memory pools, with "
+                    "prefill-aware sliding windows, or under padded CP / DCP."
+                )
+            retirement_page_size(allocator.page_size, cache.page_size)
 
     hicache_attached = cache.cache_controller is not None
     logger.info(
