@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
+    MHATokenToKVPool,
     layer_window_locs,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -186,6 +187,7 @@ _is_npu = is_npu()
 
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.speculative.fused_kv_materialize import FusedKVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
 
@@ -858,6 +860,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_index_cap: int = 0
         self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
         self._fused_kv_helper: Optional[object] = None
+        # Set once the draft KV pool exists (alloc_memory_pool).
+        self._fused_kv_cache: Optional[FusedKVCache] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
@@ -1134,6 +1138,36 @@ class DFlashWorkerV2(BaseSpecWorker):
                 pool=self.draft_model_runner.token_to_kv_pool,
                 req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
             )
+        self._fused_kv_cache = self._direct_fused_kv_cache()
+
+    def _direct_fused_kv_cache(self) -> Optional["FusedKVCache"]:
+        """The draft KV cache the fused helper stores into directly: one plain
+        unquantized MHA pool holding every draft layer, else None."""
+        pool = self.draft_model_runner.token_to_kv_pool
+        if (
+            self._fused_kv_helper is None
+            or type(pool) is not MHATokenToKVPool
+            or pool.is_quantized_kv_cache
+            or pool.store_dtype != pool.dtype
+            or pool.kv_cache_layout not in ("nhd", "hnd")
+        ):
+            return None
+        idx = [
+            layer.self_attn.attn.layer_id - pool.start_layer
+            for layer in self.draft_model.layers
+        ]
+        cache = self._fused_kv_helper.cache_for(
+            k_buffers=[pool.k_buffer[i] for i in idx],
+            v_buffers=[pool.v_buffer[i] for i in idx],
+            page_size=pool.page_size if pool.use_hnd else 1,
+        )
+        if cache is not None and get_parallel().tp_rank == 0:
+            logger.info(
+                "DFLASH fused KV materialization stores into the draft KV cache "
+                "directly (layout=%s).",
+                pool.kv_cache_layout,
+            )
+        return cache
 
     def _init_draft_kv_ring(self) -> None:
         parallel = get_parallel()
@@ -2924,6 +2958,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         token_to_kv_pool = self.draft_model_runner.token_to_kv_pool
         if self._fused_kv_helper is None:
             raise RuntimeError("DFLASH fused KV helper is not initialized.")
+        prefix_valid = ctx_cache_loc_2d is not None and commit_lens is not None
+        if self._fused_kv_cache is not None:
+            # Plain pool: both store paths below write at these ids untranslated.
+            self._fused_kv_helper.materialize_into_cache(
+                ctx_hidden=ctx_hidden,
+                positions=ctx_positions,
+                cache=self._fused_kv_cache,
+                loc=ctx_cache_loc_2d if prefix_valid else ctx_cache_loc,
+                commit_lens=commit_lens if prefix_valid else None,
+            )
+            return
 
         def _write_layer_kv(
             layer_idx: int,
@@ -2931,7 +2976,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             cache_v: torch.Tensor,
         ) -> None:
             attn = self.draft_model.layers[layer_idx].self_attn.attn
-            if ctx_cache_loc_2d is not None and commit_lens is not None:
+            if prefix_valid:
                 token_to_kv_pool.layer_router.layer(attn.layer_id).store_prefix(
                     attn,
                     KVWriteLoc(
