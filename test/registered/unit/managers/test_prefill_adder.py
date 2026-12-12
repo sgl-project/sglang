@@ -5,6 +5,11 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+try:
+    from opentelemetry import trace
+except ImportError:
+    trace = None
+
 import sglang.srt.managers.scheduler_components.prefill_admission as prefill_admission
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
@@ -48,6 +53,22 @@ from sglang.test.unified_allocator_fixtures import (
 )
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+
+
+def _parent(sampled=True):
+    return trace.set_span_in_context(
+        trace.NonRecordingSpan(
+            trace.SpanContext(
+                trace_id=1,
+                span_id=2,
+                is_remote=True,
+                trace_flags=trace.TraceFlags(
+                    trace.TraceFlags.SAMPLED if sampled else 0
+                ),
+            )
+        )
+    )
+
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
@@ -198,6 +219,90 @@ class TestPrefillAdder(CustomTestCase):
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
+
+    @unittest.skipIf(trace is None, "OpenTelemetry API not installed")
+    def test_max_requests_trace_does_not_change_admission(self):
+        cases = (
+            (False, 4, True),
+            (True, 3, True),
+            (True, 4, False),
+            (True, 4, True),
+        )
+        for tracing_enable, level, sampled in cases:
+            with self.subTest(
+                tracing_enable=tracing_enable, level=level, sampled=sampled
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(), prefill_max_requests=1
+                )
+                chosen = object()
+                adder.can_run_list.append(chosen)
+                ctx = SimpleNamespace(
+                    tracing_enable=tracing_enable,
+                    trace_level=level,
+                    root_span_context=_parent(sampled),
+                    trace_event=MagicMock(),
+                )
+                req = SimpleNamespace(time_stats=SimpleNamespace(trace_ctx=ctx))
+                for _ in range(2):
+                    self.assertEqual(
+                        adder.add_one_req(req, False, None), AddReqResult.OTHER
+                    )
+                self.assertEqual(adder.can_run_list, [chosen])
+                expected = int(tracing_enable and level >= 4 and sampled)
+                self.assertEqual(ctx.trace_event.call_count, expected)
+                if expected:
+                    args = ctx.trace_event.call_args.args
+                    self.assertEqual(args[0], "try_schedule")
+                    self.assertEqual(args[1], 4)
+                    self.assertEqual(
+                        args[3],
+                        {
+                            "reason": "prefill_max_requests",
+                            "selected_requests": 1,
+                            "max_requests": 1,
+                        },
+                    )
+
+    @unittest.skipIf(trace is None, "OpenTelemetry API not installed")
+    def test_input_budget_trace_preserves_rejected_request(self):
+        adder = self.create_adder(self.create_running_batch(), rem_input_tokens=10)
+        adder.can_run_list.append(object())
+        req = self.create_mock_req("waiting", 0, 4)
+        req.full_untruncated_fill_ids = [1] * 12
+        ctx = SimpleNamespace(
+            tracing_enable=True,
+            trace_level=4,
+            root_span_context=_parent(),
+            trace_event=MagicMock(),
+        )
+        req.time_stats.trace_ctx = ctx
+        with patch.object(adder, "_check_prefill_budget", return_value=(True, None)):
+            for _ in range(2):
+                verdict = adder._select_prefill_admission(
+                    req,
+                    total_tokens=17,
+                    host_hit_length=0,
+                    window_host_hit_lengths={},
+                    truncation_align_size=None,
+                )
+                self.assertEqual(verdict, AddReqResult.OTHER)
+        self.assertEqual(adder.rem_input_tokens, 10)
+        self.assertIsNone(req.extend_end)
+        self.assertEqual(len(adder.can_run_list), 1)
+        ctx.trace_event.assert_called_once()
+        args = ctx.trace_event.call_args.args
+        self.assertEqual(args[0], "try_schedule")
+        self.assertEqual(args[1], 4)
+        self.assertEqual(
+            args[3],
+            {
+                "reason": "prefill_input_budget",
+                "input_tokens": 12,
+                "remaining_input_tokens": 10,
+                "selected_requests": 1,
+            },
+        )
 
     def create_shared_adder(self, *, num_mixed_decode_tokens=0, total_bytes=2048):
         self.mock_tree_cache.supports_mamba.return_value = False
