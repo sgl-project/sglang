@@ -62,6 +62,7 @@ def _serving(
         lora_registry=None,
         generate_request=engine,
         create_abort_task=lambda request: None,
+        request_logger=SimpleNamespace(log_requests=False),
     )
     template_manager = SimpleNamespace(
         chat_template_name=None,
@@ -1017,6 +1018,307 @@ class TestNativeToolLoading(CustomTestCase):
         )
         anth_tool = next(t for t in converted.tools if t.function.name == "submit_tree")
         assert_preserved(anth_tool.function.parameters)
+
+    def _token_engine(self, token_ids, finish_reason, *, chunk_tokens=None):
+        step = chunk_tokens or len(token_ids)
+        ends = [*range(step, len(token_ids), step), len(token_ids)]
+
+        def engine(adapted_request, raw_request):
+            async def generate():
+                for end in ends:
+                    yield {
+                        "text": "",
+                        "output_ids": token_ids[:end],
+                        "meta_info": {
+                            "id": "rid-dsv41-trunc",
+                            "prompt_tokens": len(adapted_request.input_ids),
+                            "completion_tokens": end,
+                            "cached_tokens": 0,
+                            "weight_version": "default",
+                            "finish_reason": (
+                                finish_reason if end == len(token_ids) else None
+                            ),
+                        },
+                    }
+
+            return generate()
+
+        return engine
+
+    def test_dsv41_natural_stop_truncated_call_never_returns_completed_or_tool_calls(
+        self,
+    ):
+        """A DSML tool call truncated by a stop string on DeepSeek-V4.1 must
+        never report finish_reason='tool_calls', Responses status='completed',
+        or Anthropic stop_reason='tool_use' / silent input={}; length
+        truncation stays finish_reason='length' / status='incomplete'."""
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            ResponsesRequest,
+        )
+        from sglang.srt.entrypoints.openai.serving_responses import (
+            OpenAIServingResponses,
+        )
+
+        truncated = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">alpha ZZSTOPZZ'
+        )
+        token_ids = self.tokenizer.encode(truncated, add_special_tokens=False)
+        make_engine = lambda fr, *, chunk_tokens=None: self._token_engine(
+            token_ids, fr, chunk_tokens=chunk_tokens
+        )
+        stop_fr = {"type": "stop", "matched": "ZZSTOPZZ"}
+        length_fr = {"type": "length", "length": len(token_ids)}
+        chat_tool = {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+
+        # 1. Chat non-stream: stop -> HTTP 500 tool_call_parse_error; length -> finish_reason="length".
+        req = ChatCompletionRequest(
+            model="dummy",
+            messages=[{"role": "user", "content": "weather?"}],
+            tools=[chat_tool],
+            stop=["ZZSTOPZZ"],
+            stream=False,
+        )
+        resp = asyncio.run(
+            _serving(self, self.tokenizer, engine=make_engine(stop_fr)).handle_request(
+                req, None
+            )
+        )
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(json.loads(bytes(resp.body))["code"], "tool_call_parse_error")
+
+        len_resp = asyncio.run(
+            _serving(
+                self, self.tokenizer, engine=make_engine(length_fr)
+            ).handle_request(req, None)
+        )
+        self.assertEqual(len_resp.choices[0].finish_reason, "length")
+        self.assertIsNone(len_resp.choices[0].message.tool_calls)
+
+        def _chat_stream_payloads(finish_reason):
+            handler = _serving(
+                self, self.tokenizer, engine=make_engine(finish_reason, chunk_tokens=2)
+            )
+            req_stream = req.model_copy(update={"stream": True})
+
+            async def _run():
+                stream_resp = await handler.handle_request(req_stream, None)
+                return [chunk async for chunk in stream_resp.body_iterator]
+
+            return [
+                json.loads(line.removeprefix("data: "))
+                for chunk in asyncio.run(_run())
+                for line in chunk.splitlines()
+                if line.startswith("data: ") and line.strip() != "data: [DONE]"
+            ]
+
+        # 2. Chat stream: stop -> typed SSE error frame; length -> finish_reason="length".
+        payloads = _chat_stream_payloads(stop_fr)
+        errors = [p["error"] for p in payloads if "error" in p]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["code"], "tool_call_parse_error")
+        finishes = [
+            c["finish_reason"]
+            for p in payloads
+            for c in p.get("choices", [])
+            if c.get("finish_reason")
+        ]
+        self.assertEqual(finishes, [])
+
+        len_payloads = _chat_stream_payloads(length_fr)
+        self.assertFalse(any("error" in p for p in len_payloads))
+        len_finishes = [
+            c["finish_reason"]
+            for p in len_payloads
+            for c in p.get("choices", [])
+            if c.get("finish_reason")
+        ]
+        self.assertEqual(len_finishes, ["length"])
+
+        # 3. Responses non-stream & stream: stop -> failed (tool_call_parse_error); length -> incomplete.
+        for finish_reason, expected_status in (
+            (stop_fr, "failed"),
+            (length_fr, "incomplete"),
+        ):
+            for stream in (False, True):
+                with self.subTest(
+                    api="responses", status=expected_status, stream=stream
+                ):
+                    serving = _serving(
+                        self,
+                        self.tokenizer,
+                        handler=OpenAIServingResponses,
+                        engine=make_engine(
+                            finish_reason, chunk_tokens=2 if stream else None
+                        ),
+                        enable_response_store=True,
+                    )
+                    r_req = ResponsesRequest(
+                        model="dummy",
+                        input="weather?",
+                        tools=[WEATHER_TOOL],
+                        stop=["ZZSTOPZZ"],
+                        stream=stream,
+                    )
+
+                    async def _run_responses(handler=serving, request=r_req):
+                        res = await handler.create_responses(request)
+                        return await _sse_payloads(res) if request.stream else res
+
+                    result = asyncio.run(_run_responses())
+                    if stream:
+                        self.assertEqual(
+                            result[-1]["type"], f"response.{expected_status}"
+                        )
+                        final = result[-1]["response"]
+                    else:
+                        final = result.model_dump()
+                    self.assertEqual(final["status"], expected_status)
+                    self.assertEqual(final["output"][0]["status"], "incomplete")
+                    if expected_status == "failed":
+                        self.assertEqual(
+                            final["error"]["code"], "tool_call_parse_error"
+                        )
+
+        # 4. Anthropic non-stream & stream over DSV4.1: natural stop -> explicit error, never {} / tool_use.
+        anth_tool = {
+            "name": "get_weather",
+            "description": "Weather",
+            "input_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        }
+        anth_kwargs = dict(
+            model="dummy",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "weather?"}],
+            tools=[anth_tool],
+            stop_sequences=["ZZSTOPZZ"],
+        )
+        anth_resp = asyncio.run(
+            AnthropicServing(
+                _serving(self, self.tokenizer, engine=make_engine(stop_fr))
+            ).handle_messages(
+                AnthropicMessagesRequest(**anth_kwargs, stream=False), None
+            )
+        )
+        self.assertEqual(anth_resp.status_code, 500)
+        anth_body = json.loads(bytes(anth_resp.body))
+        self.assertEqual(anth_body["type"], "error")
+        self.assertEqual(anth_body["error"]["type"], "api_error")
+        self.assertIn("tool_call_parse_error", anth_body["error"]["message"])
+
+        anth_stream = AnthropicServing(
+            _serving(self, self.tokenizer, engine=make_engine(stop_fr, chunk_tokens=2))
+        )
+
+        async def _run_anth_stream():
+            resp = await anth_stream.handle_messages(
+                AnthropicMessagesRequest(**anth_kwargs, stream=True), None
+            )
+            return await _sse_payloads(resp.body_iterator)
+
+        anth_types = [ev["type"] for ev in asyncio.run(_run_anth_stream())]
+        self.assertIn("error", anth_types)
+        self.assertNotIn("message_delta", anth_types)
+        self.assertEqual(anth_types[-1], "message_stop")
+
+    def test_dsv41_responses_stream_two_valid_calls_both_complete(self):
+        """Two valid DeepSeek calls split across chunks must emit
+        output_item.done with status='completed' for both calls and preserve
+        status='completed' in response.completed.output[]; a valid first call
+        followed by a truncated second call still marks the first completed."""
+        from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
+        from sglang.srt.entrypoints.openai.serving_responses import (
+            OpenAIServingResponses,
+        )
+
+        first = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+        )
+        two_calls = (
+            first
+            + '<｜DSML｜ invoke name="get_weather">\n'
+            + '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
+            + "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        )
+        mixed_calls = (
+            first
+            + '<｜DSML｜ invoke name="get_weather">\n'
+            + '<｜DSML｜ parameter name="city" string="true">Par ZZSTOPZZ'
+        )
+
+        def run_stream(text, finish_reason):
+            token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+            serving = _serving(
+                self,
+                self.tokenizer,
+                handler=OpenAIServingResponses,
+                engine=self._token_engine(token_ids, finish_reason, chunk_tokens=3),
+                enable_response_store=True,
+            )
+            req = ResponsesRequest(
+                model="dummy",
+                input="weather in Tokyo and Paris?",
+                tools=[WEATHER_TOOL],
+                stop=["ZZSTOPZZ"],
+                stream=True,
+            )
+
+            async def _run():
+                return await _sse_payloads(await serving.create_responses(req))
+
+            return asyncio.run(_run())
+
+        events = run_stream(two_calls, {"type": "stop", "matched": None})
+        done_items = [
+            ev["item"] for ev in events if ev.get("type") == "response.output_item.done"
+        ]
+        self.assertEqual(len(done_items), 2)
+        self.assertEqual(
+            [item["status"] for item in done_items], ["completed", "completed"]
+        )
+        self.assertEqual(
+            [json.loads(item["arguments"]) for item in done_items],
+            [{"city": "Tokyo"}, {"city": "Paris"}],
+        )
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(
+            [item["status"] for item in events[-1]["response"]["output"]],
+            ["completed", "completed"],
+        )
+
+        mixed_events = run_stream(mixed_calls, {"type": "stop", "matched": "ZZSTOPZZ"})
+        mixed_done = [
+            ev["item"]
+            for ev in mixed_events
+            if ev.get("type") == "response.output_item.done"
+        ]
+        self.assertEqual(len(mixed_done), 2)
+        self.assertEqual(
+            [item["status"] for item in mixed_done], ["completed", "incomplete"]
+        )
+        self.assertEqual(mixed_events[-1]["type"], "response.failed")
+        self.assertEqual(
+            mixed_events[-1]["response"]["error"]["code"], "tool_call_parse_error"
+        )
 
 
 if __name__ == "__main__":

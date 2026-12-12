@@ -1778,6 +1778,217 @@ class TestAnthropicServing(unittest.TestCase):
             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
         )
 
+    def _static_non_stream_result(self, message, finish_reason, *, usage=None):
+        class _StaticChat(_FakeOpenAIServingChat):
+            def __init__(self, chat_response):
+                super().__init__()
+                self._chat_response = chat_response
+
+            def _validate_request(self, request):
+                return None
+
+            def _convert_to_internal_request(self, chat_request, raw_request):
+                return SimpleNamespace(), chat_request
+
+            async def _chat_completion_response(
+                self, adapted_request, processed_request, raw_request
+            ):
+                return self._chat_response
+
+        response = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-static",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", **message},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+                "usage": usage
+                or {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            }
+        )
+        serving = AnthropicServing(_StaticChat(response))
+        return asyncio.run(
+            serving.handle_messages(self._anthropic_request(stream=False), object())
+        )
+
+    def test_anthropic_non_stream_rejects_malformed_tool_args_no_silent_empty_dict(
+        self,
+    ):
+        """Malformed or non-object tool arguments must return an explicit
+        Anthropic error instead of silently substituting input={}."""
+
+        def _tc(call_id, name, args):
+            return {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            }
+
+        for bad_args in (
+            '{"text": "SECRET_PAYLOAD_DO_NOT_LOG ',
+            '["SECRET_PAYLOAD_DO_NOT_LOG"]',
+            '"scalar"',
+            '{"x": Infinity}',
+            '{"x": 1e309}',
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertLogs(
+                    "sglang.srt.entrypoints.anthropic.serving", level="WARNING"
+                ) as logs:
+                    result = self._static_non_stream_result(
+                        {
+                            "content": "",
+                            "tool_calls": [_tc("call_1", "write_note", bad_args)],
+                        },
+                        "tool_calls",
+                    )
+                self.assertEqual(result.status_code, 500)
+                payload = json.loads(result.body)
+                self.assertEqual(payload["type"], "error")
+                self.assertEqual(payload["error"]["type"], "api_error")
+                self.assertIn("tool_call_parse_error", payload["error"]["message"])
+                self.assertNotIn("SECRET_PAYLOAD_DO_NOT_LOG", "\n".join(logs.output))
+
+        # Empty arguments remain valid for zero-argument tools.
+        result = self._static_non_stream_result(
+            {"content": "", "tool_calls": [_tc("call_0", "ping", "")]},
+            "tool_calls",
+            usage={"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+        )
+        self.assertEqual(result.status_code, 200)
+        payload = json.loads(result.body)
+        self.assertEqual(payload["stop_reason"], "tool_use")
+        self.assertEqual(payload["content"][0]["input"], {})
+
+    def test_anthropic_stream_emits_error_on_truncated_tool_json_at_natural_stop(self):
+        """Streamed tool_use blocks with truncated JSON on natural stop must
+        emit event: error + message_stop instead of stop_reason='tool_use';
+        length truncation keeps stop_reason='max_tokens'."""
+        usage = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        tool_delta = {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "write_note", "arguments": '{"text": "alpha '},
+                }
+            ],
+        }
+
+        def _run_stream(finish_reason):
+            sse_lines = [
+                _chunk([_choice(tool_delta)], usage=usage),
+                _chunk([_choice({}, finish_reason=finish_reason)], usage=usage),
+                "data: [DONE]\n\n",
+            ]
+            return asyncio.run(
+                _collect_anthropic_events(
+                    self._serving(stream_lines=sse_lines),
+                    self._anthropic_request(stream=True),
+                )
+            )
+
+        for finish_reason in ("stop", "tool_calls"):
+            with self.subTest(finish_reason=finish_reason):
+                events = _run_stream(finish_reason)
+                event_types = [ev["type"] for ev in events]
+                self.assertIn("error", event_types)
+                self.assertNotIn("message_delta", event_types)
+                self.assertEqual(event_types[-1], "message_stop")
+                err = next(ev for ev in events if ev["type"] == "error")
+                self.assertEqual(err["error"]["type"], "api_error")
+                self.assertIn("tool_call_parse_error", err["error"]["message"])
+
+        events = _run_stream("length")
+        event_types = [ev["type"] for ev in events]
+        self.assertNotIn("error", event_types)
+        message_delta = next(ev for ev in events if ev["type"] == "message_delta")
+        self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
+
+    def test_anthropic_non_stream_length_truncation_drops_unfinished_tool_keeps_max_tokens(
+        self,
+    ):
+        """Unary conversion of a length-truncated Chat reply omits any
+        unfinished tool call block, preserves preceding thinking/text and
+        complete tool calls, and maps stop_reason='max_tokens' (not HTTP 500)."""
+        resp = self._static_non_stream_result(
+            {
+                "reasoning_content": "thinking first",
+                "content": "partial reply",
+                "tool_calls": [
+                    {
+                        "id": "call_ok",
+                        "index": 0,
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "Tokyo"}',
+                        },
+                    },
+                    {
+                        "id": "call_cut",
+                        "index": 1,
+                        "type": "function",
+                        "function": {
+                            "name": "write_note",
+                            "arguments": '{"text": "alpha ',
+                        },
+                    },
+                ],
+            },
+            "length",
+            usage={"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = json.loads(bytes(resp.body))
+        self.assertEqual(body["stop_reason"], "max_tokens")
+        self.assertEqual(
+            body["content"],
+            [
+                {"type": "thinking", "thinking": "thinking first"},
+                {"type": "text", "text": "partial reply"},
+                {
+                    "type": "tool_use",
+                    "id": "call_ok",
+                    "name": "get_weather",
+                    "input": {"city": "Tokyo"},
+                },
+            ],
+        )
+
+        # If the only block was an unfinished tool call on length, fall back to
+        # an empty text block with stop_reason="max_tokens".
+        only_resp = self._static_non_stream_result(
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_cut",
+                        "index": 0,
+                        "type": "function",
+                        "function": {
+                            "name": "write_note",
+                            "arguments": '{"text": "alpha ',
+                        },
+                    }
+                ],
+            },
+            "length",
+            usage={"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        )
+        self.assertEqual(only_resp.status_code, 200)
+        only_body = json.loads(bytes(only_resp.body))
+        self.assertEqual(only_body["stop_reason"], "max_tokens")
+        self.assertEqual(only_body["content"], [{"type": "text", "text": ""}])
+
     def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
         from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
 

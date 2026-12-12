@@ -116,7 +116,11 @@ class ErgoChatEncodingAdapter:
     def parse_responses_output(self, *, request, **kwargs):
         segs = self.parse_responses_segments(request=request, **kwargs)
         j = lambda k: "".join(v for t, v, _ in segs if t == k)
-        return j("reasoning"), j("content"), [v for k, v, _ in segs if k == "tool_call"]
+        return _cea.ResponsesOutputParseResult(
+            reasoning=j("reasoning"),
+            content=j("content"),
+            calls=[v for k, v, _ in segs if k == "tool_call"],
+        )
 
     def new_responses_stream(self, *, request, **kw) -> ErgoResponsesStream:
         s = _request_stops(request)
@@ -151,6 +155,10 @@ class ErgoChatEncodingAdapter:
 class ErgoResponsesStream:
     def __init__(self, parser: ErgoOutputParser):
         self._parser, self._inc = parser, get_serving().incremental_streaming_output
+
+    @property
+    def incomplete_tool_call_indices(self) -> set[int]:
+        return set()
 
     def _step_delta(self, chunk: dict[str, Any], fr: Optional[dict[str, Any]]):
         m, p = chunk["meta_info"], self._parser

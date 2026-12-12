@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any, Optional
 
@@ -49,6 +50,140 @@ class RecipeToolCall(msgspec.Struct, frozen=True):
     index: int
     name: str
     arguments: str
+
+
+def _is_valid_json_object(raw: str) -> bool:
+    try:
+        return isinstance(json.loads(raw), dict)
+    except (json.JSONDecodeError, TypeError):
+        return False
+
+
+_STRING_SCAN_RE = re.compile(r'[\\"]')
+_STRUCT_SCAN_RE = re.compile(r'["{}]')
+
+
+class _OpenToolCallTracker:
+    """Lightweight streaming tracker for a single open tool call's JSON object.
+
+    Tracks brace depth and string/escape state in C-speed regex hops while
+    holding argument fragments only until the outer ``{...}`` closes. On close
+    it validates once with ``json.loads`` and drops the buffered fragments, so
+    completed calls retain no fragments and unclosed calls never need a final
+    ``json.loads`` pass.
+    """
+
+    __slots__ = (
+        "index",
+        "fragments",
+        "depth",
+        "in_string",
+        "escape",
+        "saw_open",
+        "closed",
+        "valid",
+        "invalid",
+    )
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+        self.fragments: list[str] | None = []
+        self.depth = 0
+        self.in_string = False
+        self.escape = False
+        self.saw_open = False
+        self.closed = False
+        self.valid = False
+        self.invalid = False
+
+    def push(self, fragment: str) -> None:
+        if not fragment:
+            return
+        if self.invalid:
+            return
+        if self.closed:
+            if fragment.strip():
+                self.valid = False
+                self.invalid = True
+            return
+
+        if self.fragments is not None:
+            self.fragments.append(fragment)
+
+        pos = 0
+        n = len(fragment)
+        if self.escape:
+            self.escape = False
+            pos = 1
+
+        while pos < n:
+            if self.in_string:
+                match = _STRING_SCAN_RE.search(fragment, pos)
+                if match is None:
+                    return
+                idx = match.start()
+                if fragment[idx] == "\\":
+                    if idx + 1 < n:
+                        pos = idx + 2
+                    else:
+                        self.escape = True
+                        return
+                else:
+                    self.in_string = False
+                    pos = idx + 1
+            elif self.closed:
+                if fragment[pos:].strip():
+                    self.valid = False
+                    self.invalid = True
+                    self.fragments = None
+                return
+            else:
+                match = _STRUCT_SCAN_RE.search(fragment, pos)
+                if match is None:
+                    if not self.saw_open and fragment[pos:].strip():
+                        self.invalid = True
+                        self.fragments = None
+                    return
+                idx = match.start()
+                ch = fragment[idx]
+                if not self.saw_open:
+                    if fragment[pos:idx].strip() or ch != "{":
+                        self.invalid = True
+                        self.fragments = None
+                        return
+                    self.saw_open = True
+                    self.depth = 1
+                    pos = idx + 1
+                elif ch == '"':
+                    self.in_string = True
+                    pos = idx + 1
+                elif ch == "{":
+                    self.depth += 1
+                    pos = idx + 1
+                else:  # ch == "}"
+                    self.depth -= 1
+                    pos = idx + 1
+                    if self.depth < 0:
+                        self.invalid = True
+                        self.fragments = None
+                        return
+                    if self.depth == 0:
+                        self.closed = True
+
+        if self.closed and not self.invalid:
+            fragments = self.fragments
+            self.fragments = None
+            raw = (
+                ""
+                if not fragments
+                else fragments[0]
+                if len(fragments) == 1
+                else "".join(fragments)
+            )
+            if _is_valid_json_object(raw):
+                self.valid = True
+            else:
+                self.invalid = True
 
 
 def whole_tool_calls(delta: RecipeOutputDelta) -> list[RecipeToolCall]:
@@ -112,6 +247,8 @@ class DeepSeekRecipeOutputParser:
         # recipe's index of each call so far, mapped to the index it is reported
         # at; None for a dropped call.
         self._call_indices: dict[int, Optional[int]] = {}
+        self._open_call: Optional[_OpenToolCallTracker] = None
+        self.incomplete_tool_call_indices: set[int] = set()
         self.num_consumed_tokens = 0
 
     def feed(self, token_ids: Sequence[int]) -> RecipeOutputDelta:
@@ -160,6 +297,7 @@ class DeepSeekRecipeOutputParser:
         """The last engine chunk: its ids, less the matched stop, and its reason."""
         self.num_consumed_tokens += len(token_ids)
         if self._processor.finished:
+            self._open_call = None
             return RecipeOutputDelta()  # a sticky finish_reason re-sent
         token_ids = self._pending_ids + list(token_ids)
         self._pending_ids = []
@@ -192,7 +330,32 @@ class DeepSeekRecipeOutputParser:
                 chunks += self._processor.push(
                     self._recipe.InferenceChunk.finish(reason)
                 )
-        return self._deltas(chunks)
+        delta = self._deltas(chunks)
+        self._open_call = None
+        return delta
+
+    def _track_tool_call_delta(self, call: RecipeToolCallDelta) -> None:
+        if call.name is not None:
+            tracker = _OpenToolCallTracker(call.index)
+            self._open_call = tracker
+            self.incomplete_tool_call_indices.add(call.index)
+            if call.arguments:
+                tracker.push(call.arguments)
+                if tracker.valid:
+                    self.incomplete_tool_call_indices.discard(call.index)
+            return
+
+        tracker = self._open_call
+        if tracker is not None and tracker.index == call.index:
+            was_valid = tracker.valid
+            tracker.push(call.arguments)
+            if tracker.valid and not was_valid:
+                self.incomplete_tool_call_indices.discard(call.index)
+            elif was_valid and not tracker.valid:
+                self.incomplete_tool_call_indices.add(call.index)
+        elif call.arguments.strip():
+            # Trailing non-whitespace delta for an earlier already-closed call.
+            self.incomplete_tool_call_indices.add(call.index)
 
     def _without_split_char(self, token_ids: list[int]) -> list[int]:
         cut = self._char_boundary(token_ids, len(token_ids))
@@ -280,6 +443,8 @@ class DeepSeekRecipeOutputParser:
                 )
                 if call is not None
             )
+            for call in tool_calls:
+                self._track_tool_call_delta(call)
             if self._reasoning_as_content:
                 content, reasoning = reasoning + content, ""
             if self._hold_reasoning:

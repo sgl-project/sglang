@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
     OPENAI_CHAT_WIRE,
+    ResponsesOutputParseResult,
     select_new_output_ids,
     token_output_sse_chunks,
 )
@@ -214,7 +215,7 @@ class InklingChatEncodingAdapter:
         finish_reason: dict[str, Any] | None,
         separate_reasoning: bool,
         parse_tool_calls: bool,
-    ) -> tuple[str, str, list[ToolCallItem]]:
+    ) -> ResponsesOutputParseResult:
         parser = InklingOutputParser(
             separate_reasoning=separate_reasoning,
             parse_tool_calls=parse_tool_calls,
@@ -226,7 +227,11 @@ class InklingChatEncodingAdapter:
             finish_reason=finish_reason,
             keep_matched_stop=False,
         )
-        return delta.reasoning, delta.content, _tool_call_items(delta)
+        return ResponsesOutputParseResult(
+            reasoning=delta.reasoning,
+            content=delta.content,
+            calls=_tool_call_items(delta),
+        )
 
     def new_responses_stream(
         self,
@@ -282,6 +287,10 @@ class InklingResponsesStream:
             spec=spec,
         )
         self._incremental = get_serving().incremental_streaming_output
+
+    @property
+    def incomplete_tool_call_indices(self) -> set[int]:
+        return set()
 
     def step(
         self, chunk: dict[str, Any], finish_reason: dict[str, Any] | None

@@ -3,7 +3,7 @@
 //! `parser/deepseek_recipe_output.py` parse it: `</think>` and the DSML tags are
 //! recognized by token id, and tool-call arguments arrive as recipe streams them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -193,6 +193,8 @@ pub struct DeepSeekOutputParser {
     stop_hold_chars: usize,
     pending_ids: Vec<u32>,
     next_tool_call_index: usize,
+    tool_call_arguments: BTreeMap<usize, String>,
+    incomplete_tool_call_indices: BTreeSet<usize>,
     num_consumed_tokens: usize,
 }
 
@@ -232,6 +234,8 @@ impl DeepSeekOutputParser {
             stop_hold_chars: options.stop_hold_chars,
             pending_ids: Vec::new(),
             next_tool_call_index: 0,
+            tool_call_arguments: BTreeMap::new(),
+            incomplete_tool_call_indices: BTreeSet::new(),
             num_consumed_tokens: 0,
         }
     }
@@ -244,6 +248,24 @@ impl DeepSeekOutputParser {
     /// Whether the parse has named a tool call.
     pub fn has_tool_calls(&self) -> bool {
         self.next_tool_call_index > 0
+    }
+
+    /// Indices of opened tool calls that never completed valid JSON object arguments.
+    pub fn incomplete_tool_call_indices(&self) -> &BTreeSet<usize> {
+        &self.incomplete_tool_call_indices
+    }
+
+    /// Whether any opened tool call ended without valid JSON object arguments.
+    pub fn has_incomplete_tool_calls(&self) -> bool {
+        !self.incomplete_tool_call_indices.is_empty()
+    }
+
+    fn reconcile_incomplete_tool_calls(&mut self) {
+        self.incomplete_tool_call_indices.retain(|index| {
+            !self.tool_call_arguments.get(index).is_some_and(|args| {
+                serde_json::from_str::<Value>(args).is_ok_and(|value| value.is_object())
+            })
+        });
     }
 
     /// One engine chunk's new ids, with its finish when it is the last.
@@ -269,7 +291,11 @@ impl DeepSeekOutputParser {
             token_ids: ready,
             logprobs: None,
         });
-        self.deltas(chunks)
+        let delta = self.deltas(chunks);
+        if self.finished && !self.incomplete_tool_call_indices.is_empty() {
+            self.reconcile_incomplete_tool_calls();
+        }
+        delta
     }
 
     fn release_pending_ids(&mut self) -> Vec<u32> {
@@ -321,6 +347,7 @@ impl DeepSeekOutputParser {
     pub fn finish(&mut self, token_ids: &[i64], finish: DeepSeekFinish<'_>) -> DeepSeekDelta {
         self.num_consumed_tokens += token_ids.len();
         if self.finished {
+            self.reconcile_incomplete_tool_calls();
             return DeepSeekDelta::default();
         }
         let mut ids = std::mem::take(&mut self.pending_ids);
@@ -361,7 +388,9 @@ impl DeepSeekOutputParser {
             });
         }
         debug_assert!(self.finished, "recipe ends its stream at the finish");
-        self.deltas(chunks)
+        let delta = self.deltas(chunks);
+        self.reconcile_incomplete_tool_calls();
+        delta
     }
 
     /// The ids up to the stop string the scheduler matched: it ended on the
@@ -450,15 +479,23 @@ impl DeepSeekOutputParser {
                 (String::new(), String::new(), None, false);
             match chunk {
                 // The handler emits its own role chunk.
-                OutputChunk::Start { .. } | OutputChunk::ToolCallBegin => continue,
+                OutputChunk::Start { .. } => continue,
+                OutputChunk::ToolCallBegin => {
+                    self.incomplete_tool_call_indices
+                        .insert(self.next_tool_call_index);
+                    continue;
+                }
                 OutputChunk::Content { content: text, .. } => content = text,
                 OutputChunk::Reasoning { content: text, .. } if self.reasoning_as_content => {
                     content = text
                 }
                 OutputChunk::Reasoning { content: text, .. } => reasoning = text,
                 OutputChunk::ToolCallNamed { tool_name } => {
+                    let index = self.next_tool_call_index;
+                    self.tool_call_arguments.insert(index, String::new());
+                    self.incomplete_tool_call_indices.insert(index);
                     tool_call = Some(DeepSeekToolCallDelta {
-                        index: self.next_tool_call_index,
+                        index,
                         name: Some(tool_name),
                         arguments: String::new(),
                     });
@@ -469,6 +506,10 @@ impl DeepSeekOutputParser {
                     let Some(index) = self.next_tool_call_index.checked_sub(1) else {
                         continue;
                     };
+                    self.tool_call_arguments
+                        .entry(index)
+                        .or_default()
+                        .push_str(&arguments);
                     tool_call = Some(DeepSeekToolCallDelta {
                         index,
                         name: None,
@@ -568,5 +609,37 @@ mod tests {
         let mut content = parser.step(&[0, 2], None).content;
         content += &parser.finish(&[3], DeepSeekFinish::Length).content;
         assert_eq!(content, "xa¢");
+    }
+
+    #[test]
+    fn stop_cutting_first_dsml_invoke_before_name_marks_incomplete() {
+        let tokenizer = Tokenizer::from_bytes(
+            br#"{
+                "added_tokens": [{"id": 0, "content": "\uff5cDSML\uff5c", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+                "model": {"type": "BPE", "vocab": {"\uff5cDSML\uff5c": 0, "<": 1, "tool_calls>": 2, "invoke name=\"": 3, "write_": 4, "note": 5, "w": 6, "r": 7, "i": 8, "t": 9, "e": 10, "_": 11}, "merges": []},
+                "decoder": {"type": "Fuse"}
+            }"#,
+        )
+        .unwrap();
+        let mut parser = DeepSeekOutputOptions {
+            tokenizer: Arc::new(tokenizer),
+            special_tokens: Arc::new(deepseek_v4_special_tokens()),
+            thinking_stage: None,
+            parse_tool_calls: true,
+            parse_json_output: false,
+            separate_reasoning: true,
+            stream_reasoning: true,
+            keep_matched_stop: false,
+            stop_hold_chars: 0,
+        }
+        .parser();
+        // <｜DSML｜tool_calls><｜DSML｜invoke name="write_note cut at "note" before ToolCallNamed.
+        let delta = parser.finish(
+            &[1, 0, 2, 1, 0, 3, 4, 5],
+            DeepSeekFinish::Stop(Some(DeepSeekStopMatch::Text("note"))),
+        );
+        assert!(delta.tool_calls.is_empty());
+        assert!(parser.has_incomplete_tool_calls());
+        assert_eq!(parser.incomplete_tool_call_indices(), &BTreeSet::from([0]));
     }
 }

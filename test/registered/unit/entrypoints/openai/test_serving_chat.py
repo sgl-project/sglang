@@ -1100,12 +1100,15 @@ class ServingChatTestCase(CustomTestCase):
         for parser, tool_choice, output, expected in (
             ("beam", "required", stopped, weather),
             ("beam", "required", cut_off, []),
-            ("response_template", "auto", stopped, []),
+            ("response_template", "auto", cut_off, []),
         ):
             self._use_delimited_response_template(parser, tool_call_parser=parser)
             for stream, incremental in ((False, False), (True, False), (True, True)):
                 with self.subTest(
-                    choice=tool_choice, stream=stream, incremental=incremental
+                    parser=parser,
+                    choice=tool_choice,
+                    stream=stream,
+                    incremental=incremental,
                 ):
                     self.assertEqual(
                         self._served(
@@ -1117,6 +1120,44 @@ class ServingChatTestCase(CustomTestCase):
                         ),
                         ("Plan", "", expected),
                     )
+
+        # Without beam's stop-token closer, an unclosed response_template call
+        # on natural stop must emit a typed tool_call_parse_error in streaming.
+        self._use_delimited_response_template(
+            "response_template", tool_call_parser="response_template"
+        )
+        for incremental in (False, True):
+            with self.subTest(
+                parser="response_template",
+                choice="auto",
+                stream=True,
+                incremental=incremental,
+            ):
+                adapted, request = self._convert_rendered_as(
+                    "<assistant>",
+                    stream=True,
+                    tools=[_WEATHER_TOOL],
+                    tool_choice="auto",
+                )
+
+                async def generate():
+                    yield stopped
+
+                self.tm.generate_request = Mock(return_value=generate())
+                with get_context().override_server_args(
+                    incremental_streaming_output=incremental
+                ):
+                    parsed = self._parse_chunks(self._run_chat_stream(adapted, request))
+                errors = [c["error"] for c in parsed if "error" in c]
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(errors[0]["code"], "tool_call_parse_error")
+                finishes = [
+                    choice["finish_reason"]
+                    for chunk in parsed
+                    for choice in chunk.get("choices", [])
+                    if choice.get("finish_reason")
+                ]
+                self.assertEqual(finishes, [])
 
     def test_tool_call_is_parsed_under_delimited_template(self):
         """A call must not be lost when it ends on the tool closer that detokenization
@@ -2649,8 +2690,13 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertNotIn("Tool call parsing error", "\n".join(logs.output))
 
     def test_truncated_native_tool_call_logs_and_drops(self):
-        """A tools section cut off before its closing tag parses to zero calls
-        without raising; the sync path used to drop it with no log at all."""
+        """A truncated native tool call drops with a warning on length truncation,
+        and raises ToolCallParseError on natural stop instead of silently
+        returning finish_reason='stop' with empty tool_calls."""
+        from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
+            ToolCallParseError,
+        )
+
         self.chat.tool_call_parser = "kimi_k3"
         tools = [
             {
@@ -2666,8 +2712,8 @@ class ServingChatTestCase(CustomTestCase):
         ]
         truncated = TOOLS_OPEN + '<|open|>call tool="get_weather" index="1"<|sep|>'
         for choice in ("auto", "required"):
-            with self.subTest(tool_choice=choice):
-                finish_reason = {"type": "stop", "matched": None}
+            with self.subTest(tool_choice=choice, finish="length"):
+                finish_reason = {"type": "length", "length": 16}
                 with self.assertLogs(
                     "sglang.srt.entrypoints.openai.serving_chat", level="WARNING"
                 ) as logs:
@@ -2681,8 +2727,18 @@ class ServingChatTestCase(CustomTestCase):
                     )
                 self.assertIsNone(tool_calls)
                 self.assertEqual(remaining, "")
-                self.assertEqual(finish_reason["type"], "stop")
+                self.assertEqual(finish_reason["type"], "length")
                 self.assertIn("no complete call", "\n".join(logs.output))
+
+            with self.subTest(tool_choice=choice, finish="stop"):
+                finish_reason = {"type": "stop", "matched": None}
+                with self.assertRaises(ToolCallParseError):
+                    self.chat._process_tool_calls(
+                        text=truncated,
+                        tools=tools,
+                        finish_reason=finish_reason,
+                        tool_choice=choice,
+                    )
 
     def test_required_tool_choice_json_fallback_tolerates_odd_shapes(self):
         """Parsers without a structural tag keep the JSON array fallback, but a
@@ -3223,6 +3279,9 @@ class ServingChatTestCase(CustomTestCase):
         )
 
     def test_truncated_response_template_call_keeps_stop_without_arguments(self):
+        """A truncated response_template tool call keeps finish_reason='length'
+        on length truncation without synthesizing arguments, and emits a typed
+        tool_call_parse_error SSE frame on natural stop."""
         self.chat.tool_call_parser = "response_template"
         self.tm.tokenizer.response_template = _RESPONSE_TEMPLATE
         request = ChatCompletionRequest(
@@ -3241,45 +3300,108 @@ class ServingChatTestCase(CustomTestCase):
         )
         request._response_parser_prefix = "<assistant>"
 
-        async def generate():
-            yield {
-                "text": '<call:get_weather>{"city":',
-                "meta_info": {
-                    "id": "chatcmpl-truncated-call",
-                    "prompt_tokens": 5,
-                    "completion_tokens": 3,
-                    "cached_tokens": 0,
-                    "reasoning_tokens": 0,
-                    "finish_reason": {"type": "stop", "matched": "CUSTOM_STOP"},
-                },
-                "index": 0,
-            }
+        def run_with_finish(finish_reason):
+            async def generate():
+                yield {
+                    "text": '<call:get_weather>{"city":',
+                    "meta_info": {
+                        "id": "chatcmpl-truncated-call",
+                        "prompt_tokens": 5,
+                        "completion_tokens": 3,
+                        "cached_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "finish_reason": finish_reason,
+                    },
+                    "index": 0,
+                }
 
-        self.tm.generate_request = Mock(return_value=generate())
-        adapted_request = GenerateReqInput(
-            text="<assistant>",
-            sampling_params={},
-            stream=True,
-        )
+            self.tm.generate_request = Mock(return_value=generate())
+            adapted_request = GenerateReqInput(
+                text="<assistant>",
+                sampling_params={},
+                stream=True,
+            )
+            return self._parse_chunks(self._run_chat_stream(adapted_request, request))
 
-        chunks = self._run_chat_stream(adapted_request, request)
-        parsed = self._parse_chunks(chunks)
+        # Natural stop with truncated call emits typed parse error, never silent stop.
+        stop_parsed = run_with_finish({"type": "stop", "matched": "CUSTOM_STOP"})
+        stop_errors = [c["error"] for c in stop_parsed if "error" in c]
+        self.assertEqual(len(stop_errors), 1)
+        self.assertEqual(stop_errors[0]["code"], "tool_call_parse_error")
+        self.assertEqual(stop_errors[0]["type"], "tool_call_parse_error")
+        stop_finishes = [
+            choice["finish_reason"]
+            for chunk in stop_parsed
+            for choice in chunk.get("choices", [])
+            if choice.get("finish_reason") is not None
+        ]
+        self.assertEqual(stop_finishes, [])
+
+        # Length truncation remains valid and does not synthesize arguments.
+        length_parsed = run_with_finish({"type": "length", "length": 3})
         arguments = "".join(
             tool_call["function"]["arguments"]
-            for chunk in parsed
+            for chunk in length_parsed
             for choice in chunk.get("choices", [])
             for tool_call in choice.get("delta", {}).get("tool_calls", [])
         )
         finish = next(
             choice
-            for chunk in parsed
+            for chunk in length_parsed
             for choice in chunk.get("choices", [])
             if choice.get("finish_reason") is not None
         )
-
         self.assertEqual(arguments, "")
-        self.assertEqual(finish["finish_reason"], "stop")
-        self.assertEqual(finish["matched_stop"], "CUSTOM_STOP")
+        self.assertEqual(finish["finish_reason"], "length")
+        self.assertFalse(any("error" in c for c in length_parsed))
+
+        # Unary Chat must match streaming for the exact same cut:
+        # natural stop -> HTTP 500 tool_call_parse_error; length -> HTTP 200
+        # finish_reason="length" with unfinished call omitted.
+        def run_unary(finish_reason):
+            async def generate():
+                yield {
+                    "text": '<call:get_weather>{"city":',
+                    "meta_info": {
+                        "id": "chatcmpl-truncated-call",
+                        "prompt_tokens": 5,
+                        "completion_tokens": 3,
+                        "cached_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "weight_version": "v",
+                        "finish_reason": finish_reason,
+                    },
+                    "index": 0,
+                }
+
+            self.tm.generate_request = Mock(return_value=generate())
+            unary_req = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                stream=False,
+                tools=request.tools,
+            )
+            unary_req._response_parser_prefix = "<assistant>"
+            adapted = GenerateReqInput(
+                text="<assistant>",
+                sampling_params={},
+                stream=False,
+            )
+            return get_or_create_event_loop().run_until_complete(
+                self.chat._handle_non_streaming_request(
+                    adapted, unary_req, self.fastapi_request
+                )
+            )
+
+        stop_unary = run_unary({"type": "stop", "matched": "CUSTOM_STOP"})
+        self.assertEqual(stop_unary.status_code, 500)
+        stop_body = json.loads(bytes(stop_unary.body))
+        self.assertEqual(stop_body["code"], "tool_call_parse_error")
+        self.assertEqual(stop_body["type"], "tool_call_parse_error")
+
+        length_unary = run_unary({"type": "length", "length": 3})
+        self.assertEqual(length_unary.choices[0].finish_reason, "length")
+        self.assertIsNone(length_unary.choices[0].message.tool_calls)
 
     def _run_chat_stream(self, adapted_request, req):
         async def run_stream():
@@ -5450,6 +5572,157 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             if f["choices"] and f["choices"][0]["finish_reason"]
         ][0]
         self.assertEqual(terminal["finish_reason"], "length")
+
+    def test_kimik3_natural_stop_truncated_call_stream_and_non_stream_consistent(self):
+        """On K3 wire (errors_end_choices=True), a truncated tool call on
+        natural stop ends the affected choice with finish_reason='server_interrupted'
+        and choice usage (no error-only frame); ordinary OpenAI wire emits a
+        typed tool_call_parse_error SSE frame; non-streaming returns HTTP 500
+        tool_call_parse_error; length truncation keeps finish_reason='length'."""
+        self.chat.tool_call_parser = "kimi_k3"
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_note",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        truncated = (
+            TOOLS_OPEN
+            + '<|open|>call tool="write_note" index="1"<|sep|>'
+            + '<|open|>argument key="text" type="string"<|sep|>alpha '
+        )
+
+        # K3 streaming natural stop honors errors_end_choices: ends the choice
+        # with server_interrupted + usage and never emits an error-only frame.
+        req_stream = self._req(tools=tools, stream=True)
+        raw_chunks = self._stream(
+            [
+                self._event(
+                    text=truncated,
+                    finish={"type": "stop", "matched": "ZZSTOPZZ"},
+                )
+            ],
+            req_stream,
+        )
+        for chunk in raw_chunks:
+            self.assertNotIn('"error"', chunk, f"error-only frame on K3 wire: {chunk}")
+        frames = self._frames(raw_chunks)
+        ends = [
+            choice
+            for frame in frames
+            for choice in frame.get("choices", [])
+            if choice.get("finish_reason")
+        ]
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(ends[0]["index"], 0)
+        self.assertEqual(ends[0]["finish_reason"], "server_interrupted")
+        self.assertIsInstance(ends[0]["usage"], dict)
+
+        # K3 n=2: failed choice 0 gets server_interrupted + usage, while
+        # healthy choice 1 still completes normally with finish_reason='stop'.
+        req_n2 = self._req(tools=tools, stream=True, n=2)
+        n2_raw = self._stream(
+            [
+                self._event(
+                    index=0,
+                    text=truncated,
+                    finish={"type": "stop", "matched": "ZZSTOPZZ"},
+                ),
+                self._event(
+                    index=1,
+                    text="plain answer",
+                    finish={"type": "stop"},
+                ),
+            ],
+            req_n2,
+        )
+        for chunk in n2_raw:
+            self.assertNotIn('"error"', chunk, f"error-only frame on K3 wire: {chunk}")
+        n2_frames = self._frames(n2_raw)
+        n2_ends = {
+            choice["index"]: choice
+            for frame in n2_frames
+            for choice in frame.get("choices", [])
+            if choice.get("finish_reason")
+        }
+        self.assertEqual(
+            {idx: c["finish_reason"] for idx, c in n2_ends.items()},
+            {0: "server_interrupted", 1: "stop"},
+        )
+        for idx in (0, 1):
+            self.assertIsInstance(n2_ends[idx]["usage"], dict)
+
+        # Ordinary OpenAI wire (errors_end_choices=False, e.g. Anthropic
+        # Messages stream over K3) still emits the typed tool_call_parse_error frame.
+        req_messages_stream = self._req(tools=tools, stream=True)
+        req_messages_stream._is_anthropic_messages = True
+        msg_frames = self._frames(
+            self._stream(
+                [
+                    self._event(
+                        text=truncated,
+                        finish={"type": "stop", "matched": "ZZSTOPZZ"},
+                    )
+                ],
+                req_messages_stream,
+            )
+        )
+        errors = [f["error"] for f in msg_frames if "error" in f]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["code"], "tool_call_parse_error")
+        self.assertEqual(errors[0]["type"], "tool_call_parse_error")
+        finishes = [
+            c["finish_reason"]
+            for f in msg_frames
+            for c in f.get("choices", [])
+            if c.get("finish_reason")
+        ]
+        self.assertEqual(finishes, [])
+
+        # Non-streaming natural stop returns HTTP 500 with typed error envelope.
+        self._engine(
+            [
+                self._event(
+                    text=truncated,
+                    finish={"type": "stop", "matched": "ZZSTOPZZ"},
+                    weight_version="v",
+                )
+            ]
+        )
+        non_stream_resp = get_or_create_event_loop().run_until_complete(
+            self.chat._handle_non_streaming_request(
+                Mock(), self._req(tools=tools, stream=False), None
+            )
+        )
+        self.assertEqual(non_stream_resp.status_code, 500)
+        body = json.loads(bytes(non_stream_resp.body))
+        self.assertEqual(body["error"]["code"], "tool_call_parse_error")
+        self.assertEqual(body["error"]["type"], "tool_call_parse_error")
+
+        # Non-streaming length truncation keeps finish_reason='length' with no raw markup.
+        self._engine(
+            [
+                self._event(
+                    text=truncated,
+                    finish={"type": "length", "length": 16},
+                    weight_version="v",
+                )
+            ]
+        )
+        length_resp = get_or_create_event_loop().run_until_complete(
+            self.chat._handle_non_streaming_request(
+                Mock(), self._req(tools=tools, stream=False), None
+            )
+        )
+        self.assertEqual(length_resp.choices[0].finish_reason, "length")
+        self.assertIsNone(length_resp.choices[0].message.tool_calls)
+        self.assertNotIn(TOOLS_OPEN, length_resp.choices[0].message.content)
 
     def test_internal_content_is_ignored_outside_k3(self):
         _use_chat_encoding(self.chat, None)

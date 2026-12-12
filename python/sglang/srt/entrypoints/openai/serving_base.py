@@ -203,6 +203,7 @@ class OpenAIServingBase(ABC):
         err_type: str = "BadRequestError",
         status_code: int = 400,
         param: Optional[str] = None,
+        code: Optional[Union[int, str]] = None,
     ) -> ORJSONResponse:
         """Create an error response"""
         # TODO: remove fastapi dependency in openai and move response handling to the entrypoint
@@ -211,7 +212,7 @@ class OpenAIServingBase(ABC):
             message=message,
             type=err_type,
             param=param,
-            code=status_code,
+            code=status_code if code is None else code,
         )
         return ORJSONResponse(content=error.model_dump(), status_code=status_code)
 
@@ -220,6 +221,7 @@ class OpenAIServingBase(ABC):
         message: str,
         err_type: str = "BadRequestError",
         status_code: int = 400,
+        code: Optional[Union[int, str]] = None,
     ) -> str:
         """Create a streaming error response"""
         error = ErrorResponse(
@@ -227,7 +229,7 @@ class OpenAIServingBase(ABC):
             message=message,
             type=err_type,
             param=None,
-            code=status_code,
+            code=status_code if code is None else code,
         )
         return json.dumps({"error": error.model_dump()})
 

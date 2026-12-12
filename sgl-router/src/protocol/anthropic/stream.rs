@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 
-use super::{error_type, stop_reason, usage_from_chat, EchoContext};
+use super::{error_type, stop_reason, tool_input, usage_from_chat, EchoContext};
 use crate::protocol::sse::{data_payload, write_event, Data, LineBuffer, SseTransducer};
 use crate::protocol::{new_id, upstream_error};
 
@@ -31,6 +31,7 @@ pub struct MessagesStream {
     usage: Option<Value>,
     finish_reason: Option<String>,
     matched_stop: Option<Value>,
+    tool_args: Vec<(String, String)>,
 }
 
 impl MessagesStream {
@@ -47,6 +48,7 @@ impl MessagesStream {
             usage: None,
             finish_reason: None,
             matched_stop: None,
+            tool_args: Vec::new(),
         }
     }
 
@@ -166,6 +168,9 @@ impl MessagesStream {
             tracing::warn!("messages: dropping tool call arguments with no open tool_use block");
             return;
         }
+        if let Some((_, buf)) = self.tool_args.last_mut() {
+            buf.push_str(args);
+        }
         self.delta(
             json!({"type": "input_json_delta", "partial_json": args}),
             out,
@@ -189,14 +194,20 @@ impl MessagesStream {
         let block = match kind {
             Kind::Thinking => json!({"type": "thinking", "thinking": ""}),
             Kind::Text => json!({"type": "text", "text": ""}),
-            Kind::Tool => json!({
-                "type": "tool_use",
-                "id": call.and_then(|c| c.get("id")).and_then(Value::as_str)
-                    .map(str::to_owned).unwrap_or_else(|| new_id("toolu")),
-                "name": call.and_then(|c| c.pointer("/function/name"))
-                    .and_then(Value::as_str).unwrap_or(""),
-                "input": {},
-            }),
+            Kind::Tool => {
+                let name = call
+                    .and_then(|c| c.pointer("/function/name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.tool_args.push((name.to_owned(), String::new()));
+                json!({
+                    "type": "tool_use",
+                    "id": call.and_then(|c| c.get("id")).and_then(Value::as_str)
+                        .map(str::to_owned).unwrap_or_else(|| new_id("toolu")),
+                    "name": name,
+                    "input": {},
+                })
+            }
         };
         write_event(
             out,
@@ -254,6 +265,18 @@ impl MessagesStream {
         }
         self.ensure_started(out);
         self.close_block(out);
+        if self.finish_reason.as_deref() != Some("length") {
+            for (name, raw_args) in &self.tool_args {
+                if let Err(err) = tool_input(raw_args) {
+                    tracing::warn!(
+                        tool = %name,
+                        finish_reason = ?self.finish_reason,
+                        "messages: stream ended with invalid tool_use JSON"
+                    );
+                    return self.emit_error("api_error", &err, out);
+                }
+            }
+        }
         self.flush_held(out);
         self.close_block(out);
         let (reason, sequence) = stop_reason(
@@ -629,5 +652,52 @@ mod tests {
         ]);
         assert!(tool_inputs(&evs).is_empty());
         assert_eq!(text_deltas(&evs), ["a"]);
+    }
+
+    #[test]
+    fn truncated_tool_json_at_natural_stop_emits_error_not_tool_use() {
+        for finish in ["stop", "tool_calls"] {
+            let evs = run(&[
+                chunk(call(Some("write_note"), r#"{"text": "alpha "#), None, true),
+                chunk(json!({}), Some(finish), true),
+                "data: [DONE]\n\n".into(),
+            ]);
+            let event_names = names(&evs);
+            assert!(
+                event_names.contains(&"error"),
+                "expected error event for finish={finish}, got {event_names:?}"
+            );
+            assert!(
+                !event_names.contains(&"message_delta"),
+                "must not emit message_delta on invalid tool JSON for finish={finish}"
+            );
+            assert_eq!(event_names.last(), Some(&"message_stop"));
+            let err = &evs.iter().find(|(e, _)| e == "error").unwrap().1["error"];
+            assert_eq!(err["type"], "api_error");
+            assert!(err["message"]
+                .as_str()
+                .unwrap()
+                .contains("tool_call_parse_error"));
+        }
+
+        // Legitimate max_tokens ("length") truncation still emits max_tokens.
+        let evs = run(&[
+            chunk(call(Some("write_note"), r#"{"text": "alpha "#), None, true),
+            chunk(json!({}), Some("length"), true),
+            "data: [DONE]\n\n".into(),
+        ]);
+        let md = &evs.iter().find(|(e, _)| e == "message_delta").unwrap().1;
+        assert_eq!(md["delta"]["stop_reason"], "max_tokens");
+        assert!(!names(&evs).contains(&"error"));
+
+        // Zero-argument tool call with empty arguments still succeeds.
+        let evs = run(&[
+            chunk(call(Some("ping"), ""), None, true),
+            chunk(json!({}), Some("tool_calls"), true),
+            "data: [DONE]\n\n".into(),
+        ]);
+        let md = &evs.iter().find(|(e, _)| e == "message_delta").unwrap().1;
+        assert_eq!(md["delta"]["stop_reason"], "tool_use");
+        assert!(!names(&evs).contains(&"error"));
     }
 }
