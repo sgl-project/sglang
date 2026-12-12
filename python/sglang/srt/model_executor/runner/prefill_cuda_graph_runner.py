@@ -84,6 +84,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
@@ -2538,9 +2539,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "slot, and the model exposes no get_input_embeddings()"
             )
             ie = embed()(input_ids)
-        self.buffer_registry.get_slot("input_embeds").slice_for(1, static_num_tokens)[
-            : ie.shape[0]
-        ].copy_(ie)
+        slot_slice = self.buffer_registry.get_slot("input_embeds").slice_for(
+            1, static_num_tokens
+        )[: ie.shape[0]]
+        if slot_slice.data_ptr() != ie.data_ptr():
+            slot_slice.copy_(ie)
 
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
@@ -2719,15 +2722,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return _slice_output_rows(output, self.raw_num_tokens)
 
     def _wait_for_layer_loads(self) -> None:
-        # Full replay skips the pool accessors. BCG's dynamic KDA waits do not
-        # cover Full graph's KV/state reads, so Full still needs this barrier;
-        # so does a BCG replay of an external body, which reads the pools in-graph.
+        # Captured DSA broadcasts lack live load waits; BCG's dynamic KDA
+        # events do not cover them or Full/external-body pool reads.
+        pool = self.model_runner.token_to_kv_pool
         if not (
             self._is_full_backend
+            or isinstance(pool, LayerSplitDSATokenToKVPool)
             or external_prefill_body(self.model_runner.model) is not None
         ):
             return
-        counter = self.model_runner.token_to_kv_pool.layer_transfer_counter
+        counter = pool.layer_transfer_counter
         if counter is not None and counter.consumer_index >= 0:
             counter.wait_until(counter.num_layers - 1)
 

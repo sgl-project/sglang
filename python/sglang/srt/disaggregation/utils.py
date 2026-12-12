@@ -2039,6 +2039,7 @@ def setup_state_kv_args(
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2078,6 +2079,10 @@ def setup_state_kv_args(
         )
         if state_type == StateType.SWA:
             kv_args.swa_kv_cache_layout = region.kv_layout
+    if isinstance(storage, StaticKVStorage):
+        storage.reject_untransferred_kv_scales(
+            draft_token_to_kv_pool=draft_token_to_kv_pool
+        )
     if (
         StateType.DSA in kv_args.state_types
         and isinstance(owner_view, DSATokenToKVPool)

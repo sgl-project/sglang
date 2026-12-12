@@ -84,6 +84,28 @@ class TestFlashinferBmmBiasEpilogueGate(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertIs(self._uses_epilogue(rows), uses_epilogue)
 
+    def test_scaled_mm_opt_in_adds_small_batch_bias_after_matmul(self):
+        matmul_output = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.bfloat16)
+        bias = torch.tensor([1, -2, 3], dtype=torch.bfloat16)
+        with (
+            patch.object(fp8_utils, "flashinfer_bmm_fp8", create=True) as bmm,
+            patch.object(torch, "_scaled_mm", return_value=matmul_output) as scaled_mm,
+        ):
+            actual = fp8_utils.apply_fp8_linear_bmm_flashinfer(
+                input=torch.empty((2, 4), dtype=torch.float8_e4m3fn),
+                weight=torch.empty((4, 3), dtype=torch.float8_e4m3fn),
+                weight_scale=torch.tensor([0.01]),
+                input_scale=torch.tensor([0.02]),
+                bias=bias,
+                pre_quant_output_dtype=torch.bfloat16,
+                use_torch_scaled_mm=True,
+            )
+
+        bmm.assert_not_called()
+        scaled_mm.assert_called_once()
+        self.assertIsNone(scaled_mm.call_args.kwargs["bias"])
+        torch.testing.assert_close(actual, matmul_output + bias, atol=0, rtol=0)
+
     def _uses_epilogue(self, rows):
         output = torch.zeros((rows, 3), dtype=torch.bfloat16)
         with (
