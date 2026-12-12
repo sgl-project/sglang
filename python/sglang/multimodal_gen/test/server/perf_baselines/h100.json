@@ -3848,6 +3848,24 @@
             "expected_median_denoise_ms": 0.0,
             "estimated_full_test_time_s": 180
         },
+        "wan22_convrot_int8_t2v": {
+            "expected_load_ms": 178417.27,
+            "stages_ms": {},
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 8694.78,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "estimated_full_test_time_s": 200
+        },
+        "wan22_convrot_int8_i2v": {
+            "expected_load_ms": 167472.76,
+            "stages_ms": {},
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 11639.92,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0,
+            "estimated_full_test_time_s": 190
+        },
         "hunyuanvideo_modelopt_fp8_t2v": {
             "expected_load_ms": 31355.02,
             "stages_ms": {
