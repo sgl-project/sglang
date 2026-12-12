@@ -359,6 +359,13 @@ class TestSamplingParamsVerify(CustomTestCase):
         sp.verify(self.VOCAB_SIZE)  # should not raise
 
     # --- logit_bias ---
+    def test_logit_bias_requires_non_beam_sampling(self):
+        bias = {"5": -100.0}
+        with self.assertRaisesRegex(ValueError, "logit_bias.*beam search"):
+            self._make(beam_width=2, logit_bias=bias).verify(self.VOCAB_SIZE)
+        self._make(beam_width=1, logit_bias=bias).verify(self.VOCAB_SIZE)
+        self._make(beam_width=2, logit_bias={}).verify(self.VOCAB_SIZE)
+
     def test_logit_bias_token_exceeds_vocab_raises(self):
         """Test that verify() rejects logit_bias with token_id >= vocab_size."""
         sp = self._make(logit_bias={"99999": 1.0})
