@@ -69,7 +69,9 @@ class TestForwardSparseDcpGathered(CustomTestCase):
                 None,
                 SimpleNamespace(scaling=0.1),
                 torch.tensor([1, 2], dtype=torch.int32),
+                None,
                 self._dcp_meta(),
+                None,
             )
 
     def test_bf16_path_pads_topk(self):
@@ -84,7 +86,9 @@ class TestForwardSparseDcpGathered(CustomTestCase):
                 torch.zeros(2, 4, dtype=torch.long),
                 SimpleNamespace(scaling=0.1),
                 torch.tensor([1, 2], dtype=torch.int32),
+                None,
                 self._dcp_meta(),
+                None,
             )
         self.assertIs(result, out)
         kernel.assert_called_once()
@@ -104,7 +108,9 @@ class TestForwardSparseDcpGathered(CustomTestCase):
                 topk_3d,
                 SimpleNamespace(scaling=0.1),
                 torch.tensor([1, 2], dtype=torch.int32),
+                None,
                 self._dcp_meta(),
+                None,
             )
         _, kwargs = kernel.call_args
         self.assertEqual(kwargs["sparse_indices"].shape, (2, 1, 4))
