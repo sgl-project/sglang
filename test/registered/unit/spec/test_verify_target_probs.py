@@ -16,14 +16,16 @@ import torch.nn.functional as F
 
 import sglang.kernels.ops.sampling.topk as topk_ops
 from sglang.kernels.ops.speculative.dspark import dspark_accept
+from sglang.srt.layers import sampling_renorm
 from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torch
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.speculative import eagle_utils
+from sglang.srt.speculative import dflash_utils, eagle_utils
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
     _dflash_top_p_renorm_prob,
+    _verify_softmax,
     build_speculative_verify_target_probs,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -347,6 +349,266 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
     for got in (alone, batched):
         assert torch.equal(got > 0, want > 0)
         torch.testing.assert_close(got, want)
+
+
+class _FakeCudaTensor:
+    def __init__(self, tensor: torch.Tensor):
+        self._t = tensor
+        self.is_cuda = True
+        self.ndim = tensor.ndim
+        self.dtype = tensor.dtype
+        self.shape = tensor.shape
+        self.device = tensor.device
+
+    def is_contiguous(self) -> bool:
+        return self._t.is_contiguous()
+
+    def __truediv__(self, other):
+        return self._t / other
+
+
+def test_dflash_top_p_renorm_uses_shared_determinism_policy(monkeypatch):
+    """DFlash top-p verify routes directly through sampling_renorm's shared policy."""
+    det_calls = []
+    fast_calls = []
+    det_out = torch.tensor([[1.0, 0.0]])
+    fast_out = torch.tensor([[0.0, 1.0]])
+
+    def fake_fi_top_p(probs, top_p, *, is_deterministic=False):
+        det_calls.append((probs, top_p, is_deterministic))
+        return det_out
+
+    def fake_platform_top_p(probs, top_p):
+        fast_calls.append((probs, top_p))
+        return fast_out
+
+    monkeypatch.setattr(
+        dflash_utils, "top_p_renorm_prob", sampling_renorm._top_p_renorm_prob
+    )
+    monkeypatch.setattr(sampling_renorm, "_FI_TOP_P_DETERMINISTIC", True)
+    monkeypatch.setattr(
+        sampling_renorm,
+        "_flashinfer_sampling",
+        SimpleNamespace(top_p_renorm_probs=fake_fi_top_p),
+    )
+    monkeypatch.setattr(
+        sampling_renorm,
+        "_platform",
+        SimpleNamespace(top_p_renorm_prob=fake_platform_top_p),
+    )
+
+    probs = _FakeCudaTensor(torch.full((2, 8), 0.125, dtype=torch.float32))
+    top_ps = torch.tensor([0.9, 0.8], dtype=torch.float32)
+
+    with get_context().override_server_args(
+        tp_size=1, enable_deterministic_inference=True
+    ):
+        assert _dflash_top_p_renorm_prob(probs, top_ps) is det_out
+    assert len(det_calls) == 1 and det_calls[0][2] is True
+    assert not fast_calls
+
+    det_calls.clear()
+    with get_context().override_server_args(
+        tp_size=2, enable_deterministic_inference=False
+    ):
+        assert _dflash_top_p_renorm_prob(probs, top_ps) is det_out
+    assert len(det_calls) == 1 and det_calls[0][2] is True
+    assert not fast_calls
+
+    det_calls.clear()
+    with get_context().override_server_args(
+        tp_size=1, enable_deterministic_inference=False
+    ):
+        assert _dflash_top_p_renorm_prob(probs, top_ps) is fast_out
+    assert len(fast_calls) == 1
+    assert not det_calls
+
+    fast_calls.clear()
+    with get_context().override_server_args(
+        tp_size=8,
+        attn_dp_size=8,
+        enable_deterministic_inference=False,
+    ):
+        assert _dflash_top_p_renorm_prob(probs, top_ps) is fast_out
+    assert len(fast_calls) == 1
+    assert not det_calls
+
+
+def test_verify_softmax_ergo_fast_path_and_fallback(monkeypatch):
+    """Ergo SM103 2D FP32 logits use FlashInfer softmax; ineligible inputs fall back."""
+    raw = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.5]], dtype=torch.float32)
+    logits = _FakeCudaTensor(raw)
+    temps = torch.tensor([[0.5], [1.5]], dtype=torch.float16)
+    expected = F.softmax(raw / temps, dim=-1)
+
+    fi_calls = []
+
+    def fake_fi_softmax(x, *, temperature):
+        fi_calls.append((x, temperature))
+        return F.softmax(x._t / temperature.unsqueeze(-1), dim=-1)
+
+    ergo_cfg = SimpleNamespace(hf_config=SimpleNamespace(model_type="ergo"))
+    dflash_utils._ergo_fast_probs_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(dflash_utils, "_flashinfer_softmax", fake_fi_softmax)
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+        monkeypatch.setattr(dflash_utils, "process_model_config", lambda: ergo_cfg)
+
+        with get_context().override_server_args(model_path="ergo-test"):
+            out = _verify_softmax(logits, temps)
+            torch.testing.assert_close(out, expected)
+            torch.testing.assert_close(out.sum(dim=-1), torch.ones(2))
+            assert len(fi_calls) == 1
+            assert fi_calls[0][1].shape == (2,)
+            assert fi_calls[0][1].dtype == torch.float32
+            assert fi_calls[0][1].is_contiguous()
+
+            monkeypatch.setattr(
+                dflash_utils,
+                "_flashinfer_softmax",
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    TypeError("unsupported signature")
+                ),
+            )
+            torch.testing.assert_close(_verify_softmax(logits, temps), expected)
+
+        fi_calls.clear()
+        monkeypatch.setattr(dflash_utils, "_flashinfer_softmax", fake_fi_softmax)
+        monkeypatch.setattr(
+            dflash_utils,
+            "process_model_config",
+            lambda: (_ for _ in ()).throw(OSError("dummy is not a local folder")),
+        )
+        with get_context().override_server_args(model_path="dummy"):
+            torch.testing.assert_close(_verify_softmax(logits, temps), expected)
+        assert not fi_calls
+
+        monkeypatch.setattr(
+            dflash_utils,
+            "process_model_config",
+            lambda: SimpleNamespace(hf_config=SimpleNamespace(model_type="llama")),
+        )
+        with get_context().override_server_args(model_path="llama-test"):
+            torch.testing.assert_close(_verify_softmax(logits, temps), expected)
+        assert not fi_calls
+
+        dflash_utils._ergo_fast_probs_device_supported.cache_clear()
+        monkeypatch.setattr(dflash_utils, "process_model_config", lambda: ergo_cfg)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+        with get_context().override_server_args(model_path="ergo-sm90"):
+            torch.testing.assert_close(_verify_softmax(logits, temps), expected)
+        assert not fi_calls
+    finally:
+        dflash_utils._ergo_fast_probs_device_supported.cache_clear()
+
+
+def test_verify_softmax_caches_model_and_device_decision_per_context(monkeypatch):
+    """Non-Ergo and Ergo runners resolve device capability once and model config per config."""
+    raw = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.5]], dtype=torch.float32)
+    logits = _FakeCudaTensor(raw)
+    temps = torch.tensor([[0.5], [1.5]], dtype=torch.float32)
+    expected = F.softmax(raw / temps, dim=-1)
+
+    cap_calls = 0
+    cfg_calls = 0
+    fi_calls = 0
+    model_type = "llama"
+
+    def fake_capability(_dev):
+        nonlocal cap_calls
+        cap_calls += 1
+        return (10, 0)
+
+    def fake_model_config():
+        nonlocal cfg_calls
+        cfg_calls += 1
+        return SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
+
+    def fake_fi_softmax(x, *, temperature):
+        nonlocal fi_calls
+        fi_calls += 1
+        return F.softmax(x._t / temperature.unsqueeze(-1), dim=-1)
+
+    dflash_utils._ergo_fast_probs_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(dflash_utils, "_flashinfer_softmax", fake_fi_softmax)
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", fake_capability)
+        monkeypatch.setattr(dflash_utils, "process_model_config", fake_model_config)
+
+        with get_context().override_server_args(model_path="non-ergo-b200"):
+            for _ in range(4):
+                torch.testing.assert_close(_verify_softmax(logits, temps), expected)
+            assert cap_calls == 1
+            assert cfg_calls == 1
+            assert fi_calls == 0
+
+            model_type = "ergo"
+            get_context().override("test_reload", model_path="ergo-b200")
+            for _ in range(4):
+                torch.testing.assert_close(_verify_softmax(logits, temps), expected)
+            assert cap_calls == 1
+            assert cfg_calls == 2
+            assert fi_calls == 4
+    finally:
+        dflash_utils._ergo_fast_probs_device_supported.cache_clear()
+
+
+def test_verify_softmax_caches_unsupported_device_before_model_lookup(monkeypatch):
+    """Unsupported GPUs cache capability and return before reading model or resources."""
+    raw = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.5]], dtype=torch.float32)
+    logits = _FakeCudaTensor(raw)
+    temps = torch.tensor([[0.5]], dtype=torch.float32)
+    expected = F.softmax(raw / temps.repeat_interleave(2, dim=0), dim=-1).view(1, 2, 3)
+
+    cap_calls = 0
+    fi_calls = 0
+
+    def fake_capability(_dev):
+        nonlocal cap_calls
+        cap_calls += 1
+        return (9, 0)
+
+    def fake_fi_softmax(*_a, **_kw):
+        nonlocal fi_calls
+        fi_calls += 1
+        raise AssertionError("FlashInfer softmax must not run on SM90")
+
+    def fail_lookup(*_a, **_kw):
+        raise AssertionError("unsupported GPU must return before model/resource lookup")
+
+    dflash_utils._ergo_fast_probs_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(dflash_utils, "_flashinfer_softmax", fake_fi_softmax)
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", fake_capability)
+        monkeypatch.setattr(dflash_utils, "get_context", fail_lookup)
+        monkeypatch.setattr(dflash_utils, "get_model", fail_lookup)
+        monkeypatch.setattr(dflash_utils, "get_resources", fail_lookup)
+        monkeypatch.setattr(dflash_utils, "process_model_config", fail_lookup)
+        monkeypatch.setattr(
+            dflash_utils, "_dflash_top_p_renorm_prob", lambda probs, _top_ps: probs
+        )
+
+        info = SimpleNamespace(
+            temperatures=temps,
+            top_ps=torch.tensor([0.9], dtype=torch.float32),
+            facts=SamplingFacts(need_top_k=False, need_top_p=True),
+            sampling_seeds=None,
+        )
+        for _ in range(4):
+            got = build_speculative_verify_target_probs(
+                next_token_logits=logits,
+                sampling_info=info,
+                draft_token_num=2,
+                bs=1,
+            )
+            torch.testing.assert_close(got, expected)
+        assert cap_calls == 1
+        assert fi_calls == 0
+    finally:
+        dflash_utils._ergo_fast_probs_device_supported.cache_clear()
 
 
 if __name__ == "__main__":
