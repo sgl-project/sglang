@@ -10,6 +10,8 @@
 // MI325X (gfx942) are inferred-supported from their same-arch siblings.
 // Hopper (H200) cannot run the MXFP8 kernels, so it serves the bf16 build
 // (MiniMaxAI/MiniMax-M3) at tp8 — validated on 8xH200. See §2.4 on the page.
+// Ascend NPU (A3 Series) serves the ModelSlim W8A8 build
+// (Eco-Tech/MiniMax-M3-w8a8) with EAGLE3 on one node's 16 dies. See §2.5.
 
 export const config = {
   modelName: "MiniMax-M3",
@@ -17,7 +19,7 @@ export const config = {
   // TTFT/TPOT were recorded as Mean (no percentile restated in the source runs).
   latencyPercentile: "Mean",
 
-  supportedHardware: ["b200", "b300", "gb200", "gb300", "mi300x", "mi325x", "mi350x", "mi355x", "h200"],
+  supportedHardware: ["b200", "b300", "gb200", "gb300", "mi300x", "mi325x", "mi350x", "mi355x", "h200", "a3"],
 
   variants: [
     { id: "default", label: "Default" },
@@ -25,6 +27,7 @@ export const config = {
   quantizations: [
     { id: "mxfp8", label: "MXFP8" },
     { id: "bf16", label: "BF16" },
+    { id: "w8a8", label: "W8A8" },
   ],
   strategies: [
     { id: "balanced", label: "Balanced" },
@@ -36,12 +39,20 @@ export const config = {
   modelNames: {
     "default|mxfp8": "MiniMaxAI/MiniMax-M3-MXFP8",
     "default|bf16": "MiniMaxAI/MiniMax-M3",
+    "a3|w8a8": "Eco-Tech/MiniMax-M3-w8a8",
   },
 
   placeholders: {
     HOST_IP:   { target: "command", label: "Bind host",        default: "0.0.0.0"        },
     PORT:      { target: "command", label: "Bind port",        default: "30000"          },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    // Defaults are the paths the §2.5 download commands write and the container mounts.
+    MAIN_MODEL_PATH:  { target: "command", label: "Main model directory (Ascend)",
+      default: "/models/MiniMax-M3-w8a8", showWhen: (sel) => sel.hw === "a3" },
+    DRAFT_MODEL_PATH: { target: "command", label: "EAGLE3 draft model directory (Ascend)",
+      default: "/models/MiniMax-M3-EAGLE3", showWhen: (sel) => sel.hw === "a3" },
+    MODELS_HOST_DIR:  { target: "command", label: "Host models directory (Ascend, Docker)",
+      default: "/path/to/models", showWhen: (sel) => sel.hw === "a3" },
     CURL_HOST: { target: "curl",    label: "Server host",      default: "localhost"      },
     CURL_PORT: { target: "curl",    label: "Server port",      default: "30000"          },
   },
@@ -52,7 +63,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -105,7 +116,17 @@ sgl-eval run mmmu_pro \\
     mi325x: "aigmkt/minimax-m3-sglang-rocm700-mi30x",
     mi350x: "aigmkt/minimax-m3-sglang-rocm720-mi35x",
     mi355x: "aigmkt/minimax-m3-sglang-rocm720-mi35x",
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.0.0-a3-20260901.post1",
   },
+
+  dockerMounts: (sel) => sel.hw === "a3" ? ["{{MODELS_HOST_DIR}}:/models"] : [],
+
+  // `unset` cannot ride in `env` (it would swallow the `sglang serve` that
+  // follows on the same continued line), so it goes in the setup prefix.
+  pythonSetupCommand: (sel) => sel.hw === "a3"
+    ? "# Verified on the SGLang build in the cann9.0.0-a3-20260901.post1 image\n"
+      + "unset ASCEND_LAUNCH_BLOCKING"
+    : "",
 
   github: {
     cookbookModel: "MiniMaxAI/MiniMax-M3-MXFP8",
@@ -113,12 +134,16 @@ sgl-eval run mmmu_pro \\
 
   playgroundFeatures: {
 
+    // The A3 recipe fixes its parallelism, MoE backend, PD shape and KV-cache
+    // tier, so those cards are hidden on Ascend; only Parsers stays.
+
     // ----- Attention Parallelism -----
     // No CP knob: prefill Context Parallel needs model-side integration in
     // SGLang (DeepSeek-family / Qwen-MoE / Mellum have it) and
     // MiniMaxM3SparseForCausalLM has none — the engine's CP knob would emit
     // --enable-prefill-cp flags that don't work on this model.
     attention: {
+      showWhen: (base) => base.hw !== "a3",
       knobs: [
         { id: "tp",     label: "TP", values: [null, 1, 2, 4, 8] },
         { id: "dpAttn", label: "DP-Attention",
@@ -129,6 +154,7 @@ sgl-eval run mmmu_pro \\
 
     // ----- MoE Parallelism -----
     moe: {
+      showWhen: (base) => base.hw !== "a3",
       backend: {
         options: [
           { id: null,     label: "Inherited" },
@@ -148,6 +174,7 @@ sgl-eval run mmmu_pro \\
 
     // ----- PD Disaggregation -----
     pdDisagg: {
+      showWhen: (base) => base.hw !== "a3",
       modes: [
         { id: "off",     label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -178,6 +205,7 @@ sgl-eval run mmmu_pro \\
 
     // ----- Hierarchical KV Cache -----
     hicache: {
+      showWhen: (base) => base.hw !== "a3",
       backends: [
         { id: null,        label: "Auto" },
         { id: "file",      label: "File" },
@@ -384,6 +412,57 @@ sgl-eval run mmmu_pro \\
         "--tool-call-parser auto",
         "--tp 8",
         "--mem-fraction-static 0.75",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      // Ascend A3 Series: one node, 8 cards / 16 dies, --tp-size 16 with DP
+      // attention over 4 groups, EAGLE3, PD mixed. See §2.5. env / flags are the
+      // verified launch script verbatim, in its order.
+      match: { hw: "a3", variant: "default", quant: "w8a8", strategy: "balanced", nodes: "single" },
+      verified: true,
+      warn: "One Ascend A3 node: 8 cards / 16 dies. Set both model directories, then run the command inside the NPU container. See [Ascend NPU](#2-5-ascend-npu-a3-series).",
+      env: [
+        "HCCL_BUFFSIZE=1024",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "DEEP_NORMAL_MODE_USE_INT8_QUANT=1",
+        "SGLANG_MINIMAX_NPU_TRITON=1",
+        "SGLANG_MINIMAX_NPU_TRITON_PREFILL=0",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "SGLANG_NPU_USE_MULTI_STREAM=1",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "STREAMS_PER_DEVICE=32",
+      ],
+      flags: [
+        '--model-path "{{MAIN_MODEL_PATH}}"',
+        "--tp-size 16",
+        "--device npu",
+        "--attention-backend ascend",
+        "--quantization modelslim",
+        "--trust-remote-code",
+        "--dtype bfloat16",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--max-running-requests 64",
+        "--cuda-graph-max-bs-decode 64",
+        "--context-length 10240",
+        "--mem-fraction-static 0.79",
+        "--reasoning-parser minimax-m3",
+        "--chunked-prefill-size 8192",
+        "--max-prefill-tokens 280000",
+        "--watchdog-timeout 1800",
+        "--speculative-algorithm EAGLE3",
+        '--speculative-draft-model-path "{{DRAFT_MODEL_PATH}}"',
+        "--speculative-draft-model-quantization unquant",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--dp-size 4",
+        "--enable-dp-attention",
+        "--enable-dp-lm-head",
+        "--load-balance-method round_robin",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

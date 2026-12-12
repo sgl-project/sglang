@@ -243,11 +243,10 @@ exact erf GELU, or expert parallelism), as well as an explicit
 
 ## Benchmarking with Requests
 
-You can benchmark the performance via the `bench_serving` script.
-Run the command in another terminal.
+Benchmark from another terminal with `sglang.benchmark.server_traffic`:
 
 ```bash
-python -m sglang.benchmark.serving   \
+python -m sglang.benchmark.server_traffic   \
     --dataset-name random        \
     --random-input-len 1024      \
     --random-output-len 1024     \
@@ -259,7 +258,7 @@ python -m sglang.benchmark.serving   \
 The detail explanations of the parameters can be looked up by the command:
 
 ```bash
-python -m sglang.benchmark.serving -h
+python -m sglang.benchmark.server_traffic -h
 ```
 
 Additionally, the requests can be formed with

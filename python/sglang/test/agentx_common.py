@@ -43,7 +43,7 @@ from sglang.test.test_utils import (
 from sglang.utils import wait_for_http_ready
 
 INFERENCEX_REPO = "https://github.com/SemiAnalysisAI/InferenceX.git"
-INFERENCEX_COMMIT = "4538f1bc9784426ae92da31b7e8daae4ba637b84"
+INFERENCEX_COMMIT = "32da29d820e322e142c192a939f5c26b949e2888"
 # What InferenceX's benchmark workflow sets for every AgentX point.
 THINKING_MODE = "thinking_on"
 
@@ -101,7 +101,6 @@ def _matrix_entry(master: dict, point: str, label: str) -> tuple:
 def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
     """``(variant, recipe, environment)`` for ``point``, bound by InferenceX's planner."""
     sys.path.insert(0, str(e2e))
-    from infx.matrix.generate import agentic_dram_offload_gb
     from infx.matrix.validation import DEFAULT_AGENTIC_DURATION_SECONDS, srt_recipe_path
     from infx.srt_slurm.single_node import select_recipe
     from infx.srt_slurm.synthetic_acceptance import build_overrides
@@ -111,13 +110,6 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
     master = master[config_key]
     scenario, entry, tp, dp_attention, dcp, conc = _matrix_entry(
         master=master, point=point, label=f"{config_key} at InferenceX {commit}"
-    )
-    # The host-DRAM budget InferenceX's matrix gives a KV-offload point; 0 otherwise.
-    total_cpu_dram_gb, _ = agentic_dram_offload_gb(
-        scenario,
-        entry,
-        master["runner"],
-        yaml.safe_load((e2e / "configs" / "runners.yaml").read_text()),
     )
     offload_backend = entry.get("kv-offload-backend")
     # The inputs InferenceX's benchmark template gives a single-node AgentX point.
@@ -142,7 +134,6 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
         "KV_OFFLOAD_BACKEND_METADATA": (
             json.dumps(offload_backend) if offload_backend else ""
         ),
-        "TOTAL_CPU_DRAM_GB": str(total_cpu_dram_gb),
         "IS_AGENTIC": "1",
         "SCENARIO_TYPE": "agentic-coding",
         "IS_MULTINODE": "false",
@@ -153,6 +144,19 @@ def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
         "DURATION": str(DEFAULT_AGENTIC_DURATION_SECONDS),
         "AIPERF_EXPERIMENTAL_FAST": "0",
     }
+    try:
+        from infx.matrix.generate import agentic_dram_offload_gb
+    except ImportError:  # InferenceX #4766 dropped the budget; recipes size HiCache.
+        pass
+    else:
+        # The host-DRAM budget InferenceX's matrix gives a KV-offload point; 0 otherwise.
+        total_cpu_dram_gb, _ = agentic_dram_offload_gb(
+            scenario,
+            entry,
+            master["runner"],
+            yaml.safe_load((e2e / "configs" / "runners.yaml").read_text()),
+        )
+        environment["TOTAL_CPU_DRAM_GB"] = str(total_cpu_dram_gb)
     path = e2e / srt_recipe_path(False, master["srt-recipe-dir"], entry["srt-recipe"])
     variant, recipe = select_recipe(
         str(path), environment, root=e2e, expand=expand_variants
@@ -255,10 +259,61 @@ def _router_cli_args(config: dict) -> list:
     return args
 
 
+# Engine options SGLang 1.0 removed (sglang#51074) that pinned InferenceX recipes
+# still set. A recipe's own value for the replacement wins.
+_REMOVED_MONOKERNEL_BACKENDS = {
+    "amd": "enable-amd-monokernel",
+    "msa": "enable-nvidia-megakernel",
+}
+
+
+_TRUTHY = ("1", "true", "yes", "y", "on")  # what EnvBool accepts
+
+
+def _migrate_removed_options(args: dict, env: dict) -> None:
+    """Rewrite removed engine flags and env vars in ``args`` / ``env`` in place."""
+    # _engine_cli_args also accepts underscore spellings of a flag.
+    for key in list(args):
+        if "_" in key:
+            args.setdefault(key.replace("_", "-"), args.pop(key))
+
+    backend = args.pop("monokernel-backend", None)
+    if backend is not None:
+        if backend not in _REMOVED_MONOKERNEL_BACKENDS:
+            raise ValueError(f"No SGLang 1.0 flag for monokernel-backend {backend!r}")
+        args.setdefault(_REMOVED_MONOKERNEL_BACKENDS[backend], True)
+
+    # --dp-size N --enable-dp-attention is now --attn-dp-size N.
+    if args.pop("enable-dp-attention", False):
+        for key in ("dp-size", "data-parallel-size"):
+            if key in args:
+                args.setdefault("attn-dp-size", args.pop(key))
+
+    engram = {}
+    if env.pop("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "0").lower() in _TRUTHY:
+        engram["placement"] = "cpu"
+    layout = env.pop("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", None)
+    # Legacy LAYOUT=shared (pre-1.0) meant replication per_node; any other
+    # value (including per_node, which was never valid) kept per_rank tables.
+    if engram and layout == "shared":
+        engram["replication"] = "per_node"
+    # Before 1.0 this took effect only on CUDA.
+    env.pop("SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS", None)
+    # As before 1.0, a recipe's own --engram-config makes the env vars moot.
+    if engram and "engram-config" not in args:
+        args["engram-config"] = json.dumps(engram)
+
+
 def _server_launch(recipe: dict) -> tuple:
     """``(model, served_model_name, other_args, env)`` of the recipe's sglang worker."""
     role = recipe["roles"]["agg"]
     args = dict(role["args"])
+    # Models stay in the CI's hub cache when a recipe moves HF_HOME, as they stay
+    # in srt-slurm's shared HF_HUB_CACHE.
+    env = {"HF_HUB_CACHE": huggingface_hub.constants.HF_HUB_CACHE, **os.environ}
+    for scope in (recipe.get("environment") or {}, role.get("env") or {}):
+        env.update((key, str(value)) for key, value in scope.items())
+    _migrate_removed_options(args, env)
     model = recipe["model"]["path"].removeprefix("hf:")
     served_model_name = args.pop("served-model-name", model)
     other_args = ["--served-model-name", served_model_name]
@@ -276,11 +331,6 @@ def _server_launch(recipe: dict) -> tuple:
             "--load-publish-endpoint",
             "auto",
         ]
-    # Models stay in the CI's hub cache when a recipe moves HF_HOME, as they stay
-    # in srt-slurm's shared HF_HUB_CACHE.
-    env = {"HF_HUB_CACHE": huggingface_hub.constants.HF_HUB_CACHE, **os.environ}
-    for scope in (recipe.get("environment") or {}, role.get("env") or {}):
-        env.update((key, str(value)) for key, value in scope.items())
     return model, served_model_name, other_args, env
 
 

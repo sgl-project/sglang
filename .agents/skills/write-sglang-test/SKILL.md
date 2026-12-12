@@ -156,7 +156,7 @@ if __name__ == "__main__":
     unittest.main(verbosity=3)
 ```
 
-Copy the `tearDownClass` above verbatim. For an 8B performance test, use `DEFAULT_MODEL_NAME_FOR_TEST` and `runner_config="1-gpu-large"`; `run_bench_serving` in `test_utils.py` launches a server and benchmarks it.
+Copy the `tearDownClass` above verbatim. For an 8B performance test, use `DEFAULT_MODEL_NAME_FOR_TEST` and `runner_config="1-gpu-large"`; `run_bench_server_traffic` in `test_utils.py` launches a server and benchmarks it.
 
 ### Server fixtures
 

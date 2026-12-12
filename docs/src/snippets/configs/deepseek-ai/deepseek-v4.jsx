@@ -229,7 +229,7 @@ export const config = {
   // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -4202,6 +4202,7 @@ sgl-eval run mmmu_pro \\
         "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
         "SGLANG_OPT_FP8_WO_A_GEMM=False",
         "SGLANG_ENABLE_SPEC_V2=1",
+        "SGLANG_DSPARK_FAST_KERNEL=0",
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
         "SGLANG_ENABLE_WAR_BARRIER=1",
         "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -4221,7 +4222,6 @@ sgl-eval run mmmu_pro \\
         "--cuda-graph-bs-decode 1 2 4 8 10 16",
         "--kv-cache-dtype auto",
         "--enable-dp-lm-head",
-        "--disable-radix-cache",
         "--attn-dp-size 4",
         "--reasoning-parser deepseek-v4",
         "--speculative-algorithm DSPARK",
