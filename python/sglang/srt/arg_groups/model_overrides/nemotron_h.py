@@ -289,7 +289,9 @@ def _lora_may_allocate_routed_experts(cfg: Any) -> bool:
         return True
     if isinstance(targets, str):
         targets = {targets}
-    return bool(set(targets) & _ROUTED_EXPERT_LORA_TARGETS)
+    from sglang.srt.lora.lora_config import get_normalized_target_modules
+
+    return bool(get_normalized_target_modules(targets) & _ROUTED_EXPERT_LORA_TARGETS)
 
 
 def _validate_puzzle_modes(cfg: Any, puzzle_layout: Any) -> None:

@@ -548,6 +548,44 @@ class TestPuzzleExpertLocation(CustomTestCase):
             lora_target_modules=["down_proj"],
         )
 
+    def test_lora_gate_up_aliases_are_routed_expert_targets(self):
+        """gate_proj/up_proj normalize to the same routed target as gate_up_proj."""
+        for alias in ("gate_proj", "up_proj"):
+            for kind, config in (
+                ("direct", lambda: puzzle_config(block_configs())),
+                ("omni", self.bolt_wrapper_config),
+            ):
+                with self.subTest(alias=alias, kind=kind):
+                    with self.assertRaisesRegex(
+                        ValueError, "top-level moe_intermediate_size"
+                    ):
+                        self.server_args_for(
+                            config(),
+                            enable_lora=True,
+                            max_lora_rank=16,
+                            lora_target_modules=[alias],
+                        )
+        # Normalization must not turn attention-only or disabled LoRA into routed LoRA.
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["qkv_proj", "o_proj"],
+        )
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_lora=False,
+            max_lora_rank=16,
+            lora_target_modules=["gate_proj"],
+        )
+        # The alias still reaches the real routed check on a uniform-width layout.
+        self.server_args_for(
+            puzzle_config(homogeneous_block_configs(1280), moe_intermediate_size=1280),
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["gate_proj"],
+        )
+
     def test_return_routed_experts_startup_rejects_a_per_layer_top_k(self):
         """The capturer allocates one top-k width for every layer."""
         with self.assertRaisesRegex(ValueError, "one top-k width"):
