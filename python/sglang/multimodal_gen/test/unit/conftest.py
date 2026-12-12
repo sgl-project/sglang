@@ -8,8 +8,10 @@ import pytest
 
 from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_tp_group,
     maybe_init_distributed_environment_and_model_parallel,
     model_parallel_is_initialized,
+    use_tensor_parallel_group,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
 from sglang.srt.utils.network import get_free_port_below_ephemeral
@@ -28,6 +30,22 @@ def single_process_model_parallel():
             ).items():
                 patch.setenv(key, value)
             maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+        yield
+
+
+@pytest.fixture(scope="module")
+def srt_runtime(single_process_model_parallel):
+    """Bind the active single-rank group to a test-local SRT context."""
+    from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+    from sglang.srt.server_args import ServerArgs as SrtServerArgs
+
+    group = get_tp_group()
+    context = create_context(
+        SrtServerArgs(model_path="dummy", tp_size=1),
+        role="diffusion_gpu_worker",
+        ranks=SpawnRanks(world_rank=0),
+    )
+    with use_context(context), use_tensor_parallel_group(group):
         yield
 
 

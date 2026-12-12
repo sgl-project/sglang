@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
@@ -24,6 +24,13 @@ from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    Qwen3VLTextModel as SrtQwen3VLTextModel,
+)
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    SrtTextWeightLoader,
+    fused_text_target,
+)
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,
     resolve_weight,
@@ -216,6 +223,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
 
     supports_dp_encode = True
     param_names_mapping = _PARAM_NAMES_MAPPING
+    weight_updates_use_load_weights = True
     _vision_attention_kernels_built = False
     # Comfy packs the vision tower across whole tensors rather than rows. Keep
     # its language/vocabulary matrices packed and restore this smaller tower.
@@ -271,7 +279,9 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             and not _is_unconsumed_checkpoint_weight(name, self.selected_lm_layer)
         )
 
-    def __init__(self, config: MiniMaxH3Qwen3VLConfig) -> None:
+    def __init__(
+        self, config: MiniMaxH3Qwen3VLConfig, *, map_text_layers: bool = False
+    ) -> None:
         super().__init__(config)
         arch = config.arch_config
         selected_layer = int(arch.text_config.num_hidden_layers)
@@ -283,7 +293,8 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
         self.model = Qwen3VLModel(
             arch,
             quant_config=config.quant_config,
-            use_tensor_parallel=True,
+            # On one rank, unfused text projections can keep their checkpoint views.
+            use_tensor_parallel=not map_text_layers,
             prefix="model",
             vision_replicated=config.vision_replicated,
         )
@@ -291,7 +302,11 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             # stream the three full-width mergers along with the replicated blocks
             self.layer_names = [*self.layer_names, "model.visual.deepstack_merger_list"]
         # H3 and ClipProj consume an unnormalized intermediate residual stream.
-        self.model.language_model.norm = nn.Identity()
+        language_model = self.model.language_model
+        if isinstance(language_model, SrtQwen3VLTextModel):
+            language_model.drop_final_norm()
+        else:
+            language_model.norm = nn.Identity()
         self.image_token_id = int(arch.image_token_id)
         self.video_token_id = int(arch.video_token_id)
         self.selected_lm_layer = selected_layer
@@ -484,12 +499,35 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        params: Mapping | None = None,
     ) -> set[str]:
-        params = dict(self.named_parameters(remove_duplicate=False))
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
+        # only the startup load places parameters on the checkpoint's storage
+        keep_mapping = params is None and getattr(
+            self, "_keep_checkpoint_mapping", False
+        )
+        if params is None:
+            params = dict(self.named_parameters(remove_duplicate=False))
         loaded: set[str] = set()
+        language_model = getattr(self.model, "language_model", None)
+        load_fused = None
+        whole_table = None
+        if isinstance(language_model, SrtQwen3VLTextModel):
+            load_fused = SrtTextWeightLoader(params)
+            if language_model.embed_tokens.tp_size == 1:
+                whole_table = language_model.embed_tokens.weight
         for name, loaded_weight in weights:
             name = _map_checkpoint_name(name)
             if not self.should_materialize_checkpoint_weight(name):
+                continue
+            if (
+                load_fused is not None
+                and name.startswith("model.language_model.")
+                and fused_text_target(name) is not None
+            ):
+                if (param_name := load_fused(name, loaded_weight)) is not None:
+                    loaded.add(param_name)
                 continue
             param_name = name
             param = params.get(param_name)
@@ -509,8 +547,8 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                     # H3 GGUF folds the Conv3D output and input channel axes.
                     loaded_weight = loaded_weight.reshape(param.shape)
                 can_keep_checkpoint_tensor = bool(
-                    getattr(self, "_keep_checkpoint_mapping", False)
-                    and weight_loader is default_weight_loader
+                    keep_mapping
+                    and (weight_loader is default_weight_loader or param is whole_table)
                     and param.device.type == "cpu"
                     and loaded_weight.device.type == "cpu"
                     and loaded_weight.dtype == param.dtype
