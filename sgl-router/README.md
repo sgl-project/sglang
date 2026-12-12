@@ -20,7 +20,8 @@ configuration), [REFERENCE.md](REFERENCE.md) (detailed feature behavior),
 [monitoring/README.md](monitoring/README.md) (metrics and
 Grafana), [BENCHMARKS.md](BENCHMARKS.md),
 [sgl-kv-indexer/README.md](sgl-kv-indexer/README.md) (external KV indexer),
-[EXAMPLES.md](EXAMPLES.md) (GLM-5.3-Flash and DeepSeek-V4.1-Flash, end to end).
+[EXAMPLES.md](EXAMPLES.md) (GLM-5.3-Flash and DeepSeek-V4.1-Flash, end to end),
+and [MIGRATION.md](MIGRATION.md) (upgrading from sgl-model-gateway).
 
 ## Architecture
 
