@@ -2537,7 +2537,11 @@ class TestErgoServingBundle(CustomTestCase):
                 patch(target, return_value=tok),
             ):
                 dkv = "fp8_e4m3" if ex else None
-                kw = {"enable_strict_thinking": strict} if ex else {}
+                kw = (
+                    {"enable_strict_thinking": strict, "moe_a2a_backend": "none"}
+                    if ex
+                    else {}
+                )
                 kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
                 kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
                 sa = ServerArgs(model_path="dummy", **kw)
@@ -2546,8 +2550,35 @@ class TestErgoServingBundle(CustomTestCase):
                 validate_declarations(sa, decls)
                 sa._resolved_overrides.extend(decls)
                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
-                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
+                vals += [expected_strict, "deep_gemm"]
+                vals += ["none" if ex else "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
+
+    def test_flashinfer_mxfp4_requires_allreduce_ep(self):
+        tok = SimpleNamespace(control_protocol=object())
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        with patch(target, return_value=tok):
+            for a2a in (None, "deepep_v2"):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    ep_size=4,
+                    moe_runner_backend="flashinfer_mxfp4",
+                    moe_a2a_backend=a2a,
+                )
+                sa.resolve_once()
+                with self.assertRaisesRegex(
+                    ValueError, "requires --moe-a2a-backend none"
+                ):
+                    collect_model_override_declarations("ErgoForCausalLM", sa, None)
+            sa = ServerArgs(
+                model_path="dummy",
+                ep_size=4,
+                moe_runner_backend="flashinfer_mxfp4",
+                moe_a2a_backend="none",
+            )
+            sa.resolve_once()
+            decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+            validate_declarations(sa, decls)
 
 
 if __name__ == "__main__":
