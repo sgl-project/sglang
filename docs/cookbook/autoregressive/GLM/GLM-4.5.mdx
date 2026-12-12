@@ -359,7 +359,7 @@ python -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -372,7 +372,7 @@ python -m sglang.benchmark.serving \
 
 - Medium Concurrency (Balanced)
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -385,7 +385,7 @@ python -m sglang.benchmark.serving \
 
 - High Concurrency (Throughput-Optimized)
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -401,7 +401,7 @@ python -m sglang.benchmark.serving \
 - Low Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -414,7 +414,7 @@ python -m sglang.benchmark.serving \
 
 - Medium Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -427,7 +427,7 @@ python -m sglang.benchmark.serving \
 
 - High Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -442,7 +442,7 @@ python -m sglang.benchmark.serving \
 
 - Low Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -455,7 +455,7 @@ python -m sglang.benchmark.serving \
 
 - Medium Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \
@@ -468,7 +468,7 @@ python -m sglang.benchmark.serving \
 
 - High Concurrency
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.5 \
   --dataset-name random \

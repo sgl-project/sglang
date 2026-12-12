@@ -48,7 +48,8 @@ impl CoreHandle {
     /// A native `/generate` body as the request log and the crash dump see
     /// it, captured before the adapter merges launch-time defaults into it;
     /// `None` when neither is on.
-    /// `raw` is the body as received, for a body that came over HTTP.
+    /// `raw` is the body as received, for a body that came over HTTP; without
+    /// it the crash dump serializes `body`.
     pub(crate) fn snapshot_body(
         &self,
         body: &serde_json::Value,

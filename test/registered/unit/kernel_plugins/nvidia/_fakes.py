@@ -132,6 +132,7 @@ class FakeDFlashRuntime:
 
     bindings = frozenset({"block_size", "mask_token_id"})
     guards = {"block_size": 8, "selector_sampling": True, "tp_size": 4}
+    draft_graph_tail_hook = None
 
     def __init__(self, binding, built):
         self.binding, self.built = binding, built

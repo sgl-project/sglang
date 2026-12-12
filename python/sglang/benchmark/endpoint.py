@@ -111,12 +111,12 @@ class BenchEndpoint:
 
 def acquire_endpoint(
     server_args: ServerArgs,
-    base_url: str = "",
+    base_url: Optional[str] = None,
     launch_server_func: Callable = launch_server,
 ) -> BenchEndpoint:
     """Resolve the benchmark target -- the single launch-vs-connect decision.
 
-    base_url given: connect to it (server_args is ignored). base_url empty:
+    base_url given: connect to it (server_args is ignored). base_url unset:
     launch a server from server_args. Caller must close() the result.
     """
     if base_url:

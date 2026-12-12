@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+from torch.nn.attention import SDPBackend
 
 from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.layernorm.norm import (
@@ -123,6 +124,37 @@ FLASHINFER_MAX_SEQLEN_BUCKETS = [
     64 * 1024,
     128 * 1024,
 ]
+
+
+@functools.lru_cache(maxsize=1024)
+def _flash_keeps_segment_unsplit(
+    num_heads: int, head_dim: int, length: int, device_index: int
+) -> bool:
+    """Whether PyTorch's flash forward runs one ``length``-token segment without split-KV.
+
+    Mirrors num_splits_heuristic in aten/src/ATen/native/transformers/cuda/
+    flash_attn/flash_api.cpp: one split when the keys fit in one block, or when
+    batch * heads * ceil(seqlen_q / 64) reaches 0.8f * 2 * SMs. A batch of such
+    segments only has more blocks, so it runs unsplit as well.
+    """
+    key_block = 256 if head_dim <= 64 else 128 if head_dim <= 128 else 64
+    if length <= key_block:
+        return True
+    num_sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    # +1 keeps clear of the float rounding of torch's 0.8f threshold.
+    return num_heads * -(-length // 64) >= 1.6 * num_sms + 1
+
+
+def _segment_batch(
+    *tensors: torch.Tensor, count: int, length: int
+) -> List[torch.Tensor]:
+    # [count * length, h, d] --> [count, h, length, d]
+    return [x.unflatten(0, (count, length)).transpose(1, 2) for x in tensors]
+
+
+# Asking SDPA for its choice costs 15-20 us where cuDNN is preferred (H200, B200), so
+# the blocks of one vision forward (same cu_seqlens) reuse the answer for one layout.
+_segment_batching: tuple[Optional[torch.Tensor], tuple, bool] = (None, (), False)
 
 
 @dataclasses.dataclass
@@ -383,10 +415,15 @@ class VisionSdpaAttention(nn.Module):
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
     def _maskless_seq_lens(
-        self, s: int, bsz: int, cu_seqlens: Optional[torch.Tensor]
+        self,
+        s: int,
+        bsz: int,
+        cu_seqlens: Optional[torch.Tensor],
+        host_seq_ends: Optional[List[int]] = None,
     ) -> Optional[List[int]]:
         """Per-sequence lengths when the patch mask would be all-True or block-diagonal,
         so one unmasked SDPA per sequence is equivalent; None when the mask is needed.
+        ``host_seq_ends`` is ``cu_seqlens[1:]`` already on the host, if the caller has it.
         """
         if (
             cu_seqlens is None
@@ -395,7 +432,7 @@ class VisionSdpaAttention(nn.Module):
             or self.num_kv_heads != self.num_heads
         ):
             return None
-        cu = cu_seqlens.tolist()
+        cu = cu_seqlens.tolist() if host_seq_ends is None else [0, *host_seq_ends]
         if cu[0] != 0 or cu[-1] != s or (len(cu) > 2 and not self.flatten_batch):
             return None
         seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
@@ -430,6 +467,72 @@ class VisionSdpaAttention(nn.Module):
         # [1, h, s, head_size] --> [s, h, head_size]
         return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
 
+    def _sdpa_equal_segments(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        seq_lens: List[int],
+        cu_seqlens: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """One flash SDPA call over equal segments, bit-identical to ``_sdpa_per_sequence``
+        since flash keeps each segment's arithmetic while it does not split keys; else None.
+        """
+        count = len(seq_lens)
+        if count < 2:
+            return None
+        length = seq_lens[0]
+        if (
+            min(seq_lens) != max(seq_lens)
+            or self.dropout
+            or not q.is_cuda
+            or torch.version.hip is not None
+            or q.dtype not in (torch.float16, torch.bfloat16)
+            or torch.compiler.is_compiling()
+            or not _flash_keeps_segment_unsplit(
+                num_heads=self.num_heads,
+                head_dim=self.head_size,
+                length=length,
+                device_index=q.get_device(),
+            )
+        ):
+            return None
+        global _segment_batching
+        layout = (
+            q.device,
+            q.dtype,
+            self.num_heads,
+            self.head_size,
+            self.scale,
+            count,
+            length,
+            q.stride(),
+            k.stride(),
+            v.stride(),
+            torch.backends.cuda.flash_sdp_enabled(),
+            torch.backends.cuda.cudnn_sdp_enabled(),
+        )
+        cached_cu_seqlens, cached_layout, batches = _segment_batching
+        if cached_cu_seqlens is not cu_seqlens or cached_layout != layout:
+            flash = int(SDPBackend.FLASH_ATTENTION)
+            batch = _segment_batch(q, k, v, count=count, length=length)
+            # The first segment alone is what each call of _sdpa_per_sequence sees.
+            batches = all(
+                torch._fused_sdp_choice(*xs, None, 0.0, False, scale=self.scale)
+                == flash
+                for xs in ([x[:1] for x in batch], batch)
+            )
+            _segment_batching = (cu_seqlens, layout, batches)
+        if not batches:
+            return None
+        output = F.scaled_dot_product_attention(
+            *_segment_batch(q, k, v, count=count, length=length),
+            is_causal=False,
+            scale=self.scale,
+        )
+        # [count, h, length, d] --> [s, h, d], a view of flash's [count, length, h, d]
+        return output.transpose(1, 2).reshape(-1, self.num_heads, self.head_size)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -438,6 +541,7 @@ class VisionSdpaAttention(nn.Module):
         bsz: int,
         cu_seqlens: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -455,8 +559,24 @@ class VisionSdpaAttention(nn.Module):
 
         # A mask, even an all-True one, keeps SDPA off its flash kernels.
         if attention_mask is None:
-            seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
+            host_seq_ends = None
+            # Host offsets the caller prepared for these very cu_seqlens skip the readback.
+            if (
+                forward_metadata is not None
+                and forward_metadata.cu_seqlens is cu_seqlens
+            ):
+                host_seq_ends = forward_metadata.actual_seq_lengths_cpu
+            seq_lens = self._maskless_seq_lens(
+                s=s, bsz=bsz, cu_seqlens=cu_seqlens, host_seq_ends=host_seq_ends
+            )
             if seq_lens is not None:
+                # Only where the readback was skipped, which more than pays for the check.
+                if host_seq_ends is not None:
+                    output = self._sdpa_equal_segments(
+                        q=q, k=k, v=v, seq_lens=seq_lens, cu_seqlens=cu_seqlens
+                    )
+                    if output is not None:
+                        return output
                 return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
 
         # [b, 1, s, s]

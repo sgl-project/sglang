@@ -208,13 +208,13 @@ sgl-router \
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 32` client parallelism); the command below is the equivalent `bench_serving` `generated-shared-prefix` reproduction with a 90% shared prefix:
+The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 32` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
 `--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \

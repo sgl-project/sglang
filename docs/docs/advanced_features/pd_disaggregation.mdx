@@ -612,13 +612,15 @@ To use per-GPU CLI selection, unset `UCX_NET_DEVICES`; keep it configured on hos
 
 ### Usage
 
-Use ascend backend with [memfabric_hybrid](https://gitcode.com/Ascend/memfabric_hybrid) and ASCEND_MF_STORE_URL being set
+A2 supports only the `ascend` transfer backend for PD disaggregation. Set `--disaggregation-transfer-backend ascend` in both the prefill and decode launch commands.
+
+For the `ascend` backend, install [MemFabric Hybrid](https://gitcode.com/Ascend/memfabric_hybrid) and set `ASCEND_MF_STORE_URL`.
 
 ```bash Command
 pip install "memfabric-hybrid==1.5.0.dev20261127"
 export ASCEND_MF_STORE_URL="tcp://xxx.xx.xxx.xxx:xxxx"
 ```
-For the Mooncake backend, see [Mooncake backend with TENT and MemFabric](#mooncake-backend-with-tent-and-memfabric).
+On A3 and 950PR/DT Series, you can use [Mooncake with TENT and MemFabric](#mooncake-backend-with-tent-and-memfabric) for PD transfer.
 
 ASCEND_NPU_PHY_ID need to be set in container env
 ```bash
@@ -627,7 +629,9 @@ export ASCEND_NPU_PHY_ID=xxx
 
 ### Mooncake backend with TENT and MemFabric
 
-Use Mooncake with TENT and MemFabric to transfer KV cache between prefill and decode services on Ascend NPU. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) on each node and ensure the service process can load the MemFabric library `libmf_smem.so`.
+On A3 and 950PR/DT Series, Mooncake with TENT and MemFabric transfers KV cache between the prefill and decode services. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) on each node and ensure the service process can load the MemFabric library `libmf_smem.so`.
+
+The A3 example uses `device_sdma`. For a 950PR/DT Series (A5) example with `MF_PROTOCOL=device_urma`, select that hardware tab in the [DeepSeek-V4.1-Flash Mooncake PD tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#mooncake-pd-disaggregation). Check the protocols supported by your device in [MemFabric Hybrid hardware support](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/).
 
 1. Select the Mooncake transfer backend in both the prefill and decode launch commands.
 
@@ -679,9 +683,9 @@ Use Mooncake with TENT and MemFabric to transfer KV cache between prefill and de
 
    Replace the example address `192.0.2.10` with a local IP of the service that peer services can reach. On multiple nodes, set `rpc_server_hostname` to each service's own node or pod IP. With `rpc_server_port` set to `0`, Mooncake selects an available port.
 
-After startup, check the prefill and decode logs for the loaded TENT configuration and `data_op_type=device_sdma`.
+After startup, check the prefill and decode logs for the loaded TENT configuration and the selected protocol. The A3 example logs `data_op_type=device_sdma`.
 
-To also use Mooncake Store for HiCache L3, set `--hicache-storage-backend mooncake` and configure the [Store connection](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake).
+To add HiCache L3 storage to your deployment, see [Deployment with Mooncake on Ascend NPU](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake-on-ascend-npu).
 
 ### MIMO Single Node
 

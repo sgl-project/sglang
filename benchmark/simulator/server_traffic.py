@@ -13,6 +13,7 @@ User datasets must not contain simulator metadata.
 
 import argparse
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -23,18 +24,29 @@ from typing import AsyncGenerator, List, Optional
 
 import aiohttp
 import numpy as np
-from sglang_simulator.compat import validate_benchmark_runtime
+from sglang_simulator.compat import (
+    serving_benchmark_module_name,
+    serving_benchmark_takes_hooks,
+    validate_benchmark_runtime,
+)
 from sglang_simulator.dataset.autobench import register_autobench_dataset
 
 register_autobench_dataset()
 
-from sglang.benchmark import serving
 from sglang.benchmark.datasets.common import DatasetRow
 
+server_traffic = importlib.import_module(serving_benchmark_module_name())
+_TAKES_HOOKS = serving_benchmark_takes_hooks(server_traffic)
+if _TAKES_HOOKS:
+    from sglang.benchmark import traffic_metrics
+else:
+    # Older releases define the metrics in the traffic module itself.
+    traffic_metrics = server_traffic
+
 _ORIGINAL_AIOHTTP_REQUEST = None
-_ORIGINAL_CALCULATE_METRICS = serving.calculate_metrics
-_ORIGINAL_GET_REQUEST = serving.get_request
-_ORIGINAL_RUN_BENCHMARK = serving.run_benchmark
+_ORIGINAL_CALCULATE_METRICS = traffic_metrics.calculate_metrics
+_ORIGINAL_GET_REQUEST = server_traffic.get_request
+_ORIGINAL_RUN_BENCHMARK = server_traffic.run_benchmark
 _SIMULATOR_MODE = "offline"
 _USE_TRACE_TIMESTAMPS = False
 
@@ -172,9 +184,9 @@ def simulator_calculate_metrics(*args, **kwargs):
         )
         return client_metrics, output_lens
 
-    metric_names = {field.name for field in fields(serving.BenchmarkMetrics)}
+    metric_names = {field.name for field in fields(traffic_metrics.BenchmarkMetrics)}
     values = {name: backend_metrics.get(name, -1) for name in metric_names}
-    return serving.BenchmarkMetrics(**values), output_lens
+    return traffic_metrics.BenchmarkMetrics(**values), output_lens
 
 
 def _replace_output_file_duration(
@@ -199,7 +211,7 @@ def simulator_run_benchmark(args: argparse.Namespace):
     global _USE_TRACE_TIMESTAMPS
     if args.backend != "sglang":
         raise ValueError(
-            "benchmark/simulator/bench_serving.py requires --backend sglang"
+            "benchmark/simulator/server_traffic.py requires --backend sglang"
         )
     if args.dataset_name == "mooncake":
         raise ValueError(
@@ -209,7 +221,14 @@ def simulator_run_benchmark(args: argparse.Namespace):
     _USE_TRACE_TIMESTAMPS = getattr(args, "use_trace_timestamps", False)
     args.profile = True
     with contextlib.redirect_stdout(_DurationReplacingStream(sys.stdout)):
-        result = _ORIGINAL_RUN_BENCHMARK(args)
+        if _TAKES_HOOKS:
+            result = server_traffic.run_benchmark(
+                args,
+                get_request=simulator_get_request,
+                calculate_metrics=simulator_calculate_metrics,
+            )
+        else:
+            result = _ORIGINAL_RUN_BENCHMARK(args)
 
     backend_metrics = _load_backend_metrics()
     if backend_metrics is not None and "duration" in backend_metrics:
@@ -261,19 +280,23 @@ def cli_main() -> None:
         )
     _SIMULATOR_MODE, remaining = _extract_simulator_args(sys.argv[1:])
     sys.argv = [sys.argv[0], *remaining]
-
-    serving.get_request = simulator_get_request
-    serving.calculate_metrics = simulator_calculate_metrics
-    serving.run_benchmark = simulator_run_benchmark
     install_aiohttp_json_hijack()
-
     print(f"SGLang Simulator benchmark mode: {_SIMULATOR_MODE.upper()}")
-    original_parser = serving.ArgumentParser
-    serving.ArgumentParser = _simulator_argument_parser(original_parser)
+
+    if _TAKES_HOOKS:
+        parser_class = _simulator_argument_parser(argparse.ArgumentParser)
+        simulator_run_benchmark(server_traffic.parse_cli_args(parser_class))
+        return
+
+    server_traffic.get_request = simulator_get_request
+    server_traffic.calculate_metrics = simulator_calculate_metrics
+    server_traffic.run_benchmark = simulator_run_benchmark
+    original_parser = server_traffic.ArgumentParser
+    server_traffic.ArgumentParser = _simulator_argument_parser(original_parser)
     try:
-        serving.cli_main()
+        server_traffic.cli_main()
     finally:
-        serving.ArgumentParser = original_parser
+        server_traffic.ArgumentParser = original_parser
 
 
 if __name__ == "__main__":

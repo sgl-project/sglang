@@ -607,7 +607,7 @@ sglang serve --model-path google/gemma-4-E2B-it
 **Latency Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 10 --max-concurrency 1
 ```
@@ -634,7 +634,7 @@ Median ITL (ms):                         4.05
 **Latency Benchmark (Image)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang-oai-chat \
+python3 -m sglang.benchmark.server_traffic --backend sglang-oai-chat \
   --host 0.0.0.0 --port 30000 \
   --dataset-name image --image-count 2 --image-resolution 720p \
   --random-input-len 128 --random-output-len 1024 \
@@ -664,7 +664,7 @@ Median ITL (ms):                         4.04
 **Throughput Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 1000 --max-concurrency 100
 ```
@@ -691,7 +691,7 @@ Median ITL (ms):                         5.99
 **Throughput Benchmark (Image)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang-oai-chat \
+python3 -m sglang.benchmark.server_traffic --backend sglang-oai-chat \
   --host 0.0.0.0 --port 30000 \
   --dataset-name image --image-count 2 --image-resolution 720p \
   --random-input-len 128 --random-output-len 1024 \
@@ -1011,7 +1011,7 @@ sglang serve --model-path google/gemma-4-31B-it
 **Latency Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 10 --max-concurrency 1
 ```
@@ -1038,7 +1038,7 @@ Median ITL (ms):                         24.23
 **Throughput Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 1000 --max-concurrency 100
 ```
@@ -1072,7 +1072,7 @@ sglang serve --model-path google/gemma-4-26B-A4B-it
 **Latency Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 10 --max-concurrency 1
 ```
@@ -1099,7 +1099,7 @@ Median ITL (ms):                         9.57
 **Throughput Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 1000 --max-concurrency 100
 ```
@@ -1133,7 +1133,7 @@ sglang serve --model-path google/gemma-4-12B-it
 **Latency Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 10 --max-concurrency 1
 ```
@@ -1159,7 +1159,7 @@ Median ITL (ms):                         9.19
 **Latency Benchmark (Image)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang-oai-chat \
+python3 -m sglang.benchmark.server_traffic --backend sglang-oai-chat \
   --host 0.0.0.0 --port 30000 \
   --dataset-name image --image-count 2 --image-resolution 720p \
   --random-input-len 128 --random-output-len 1024 \
@@ -1187,7 +1187,7 @@ Median ITL (ms):                         9.17
 **Throughput Benchmark (Text)**
 
 ```bash Command
-python3 -m sglang.benchmark.serving --backend sglang \
+python3 -m sglang.benchmark.server_traffic --backend sglang \
   --host 0.0.0.0 --port 30000 \
   --dataset-name random --num-prompts 1000 --max-concurrency 100
 ```
@@ -1650,7 +1650,7 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
 
 **gemma-4-E2B-it**
 ```shell Command
-$ python -m sglang.benchmark.one_batch --correct --model google/gemma-4-E2B-it ....
+$ python -m sglang.benchmark.model_batch --correct --model google/gemma-4-E2B-it ....
 prefill logits (final): tensor([[-25.3063,  -2.5718, -10.3674,  ..., -25.3779, -25.5181, -25.2337]],
        device='cuda:0')
 ....
@@ -1665,7 +1665,7 @@ prefill logits (final) tensor([-25.3281,  -2.1367, -10.2266,  ..., -25.4375, -25
 **gemma-4-E4B-it**
 
 ```shell Command
-$ python -m sglang.benchmark.one_batch --correct --model google/gemma-4-E4B-it ....
+$ python -m sglang.benchmark.model_batch --correct --model google/gemma-4-E4B-it ....
 prefill logits (final): tensor([[-17.6478,   7.9901,  -5.6505,  ..., -17.5658, -17.6478, -17.7293]],
        device='cuda:0')
 ....
@@ -1679,7 +1679,7 @@ prefill logits (final) tensor([-17.5625,   8.0469,  -5.5742,  ..., -17.4688, -17
 
 **gemma-4-31B-it**
 ```shell Command
-$ python -m sglang.benchmark.one_batch --correct --model google/gemma-4-31B-it ....
+$ python -m sglang.benchmark.model_batch --correct --model google/gemma-4-31B-it ....
 prefill logits (final): tensor([[-2.0748,  1.1245, -7.4356,  ..., -2.1059, -2.1525, -2.2303]],
        device='cuda:0')
 ....

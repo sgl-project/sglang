@@ -6,7 +6,7 @@
 # salloc's (prefill_workers + decode_workers) nodes -- one server per node --
 # and runs the Docker harness: prefill server(s) on the first nodes, decode
 # server(s) on the rest, a standalone load balancer on the prefill node, then an
-# sglang.benchmark.serving concurrency sweep over MORI. Default recipe is 1P1D (2
+# sglang.benchmark.server_traffic concurrency sweep over MORI. Default recipe is 1P1D (2
 # nodes); see the drive.sh note on reserving 2P2D / 1P3D / 3P1D.
 #
 # Required environment variables (set by the GitHub Actions workflow):
@@ -1112,7 +1112,7 @@ $PREFILL_WAIT_ROUTER
       echo "=== concurrency=\$C ==="
       OUT=/host_home/.mi355x_ci/${MATRIX_CONFIG_NAME}/raw_conc\${C}.json
       rm -f \$OUT
-      python3 -m sglang.benchmark.serving --backend sglang \
+      python3 -m sglang.benchmark.server_traffic --backend sglang \
         --host 127.0.0.1 --port $LBPORT --model \$MODEL_PATH \
         --dataset-name random --random-input-len $ISL --random-output-len $OSL \
         --random-range-ratio $RRR --max-concurrency \$C \
@@ -2037,14 +2037,14 @@ if [[ "$ACC_ENABLED" == "1" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Normalize raw bench_serving output -> process_result.py schema.
+# Normalize raw server_traffic output -> process_result.py schema.
 #
-# bench_serving and process_result.py disagree on field names, so we remap the
-# last JSON line of each raw file. If bench_serving ever renames an output
+# server_traffic and process_result.py disagree on field names, so we remap the
+# last JSON line of each raw file. If server_traffic ever renames an output
 # field, the KeyError raised here (rather than a silently wrong table) is the
 # signal to update this mapping. Field-by-field:
 #
-#   bench_serving key          ->  process_result.py key       (purpose)
+#   server_traffic key         ->  process_result.py key       (purpose)
 #   --------------------------     ------------------------     -------------------------
 #   max_concurrency            ->  max_concurrency             (sweep point; falls back to $C)
 #   total_throughput           ->  total_token_throughput      (in+out tok/s, tput_per_gpu)

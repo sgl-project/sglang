@@ -160,7 +160,7 @@ def _draft_worker(runner):
 
 
 def _prefill_batch(runner, extend_lens):
-    from sglang.benchmark.one_batch import TreeCacheNamespace
+    from sglang.benchmark.model_batch import TreeCacheNamespace
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.runtime_context import get_schedule

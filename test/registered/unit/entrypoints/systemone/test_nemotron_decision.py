@@ -24,6 +24,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_attention_layout,
 )
 from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
+from sglang.srt.runtime_context import get_context, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -278,6 +279,79 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             ):
                 nemotron_decision_attention_layout(self.config)
 
+    def test_separator_packing_keeps_each_question_private_when_groups_split(self):
+        from sglang.srt.entrypoints.systemone.nemotron_packing import (
+            pack_decision_prompts,
+        )
+
+        self.config.state_end_token_id = self.tokenizer.convert_tokens_to_ids(
+            "<SPECIAL_101>"
+        )
+        self.config.decision_attention_layout = "state_sees_no_questions"
+        encoder = NemotronDecisionEncoder(
+            config=self.config,
+            metadata=self.metadata,
+            tokenizer=self.tokenizer,
+            max_prompt_tokens=4096,
+        )
+        prompts = [
+            encoder.encode(
+                {"literal": "<SPECIAL_101>", "city": "Montréal"},
+                SimpleNamespace(
+                    type="choice",
+                    instructions=text,
+                    criteria={"a": "Paris", "b": "Berlin"},
+                ),
+                {},
+            )[0]
+            for text in (
+                "Shared question wording. First?",
+                "Shared question wording. Second?",
+                "Third?",
+            )
+        ]
+        prefix = encoder.packing_prefix(prompts[0])
+        self.assertEqual(prefix[-1], self.config.state_end_token_id)
+        budget = len(prompts[0]) + len(prompts[1]) - len(prefix)
+        groups = pack_decision_prompts(prompts, budget, prefix)
+        self.assertEqual([indices for _, _, indices in groups], [[0, 1], [2]])
+        for ids, layout, indices in groups:
+            self.assertEqual(layout[0], len(prefix))
+            at = len(prefix)
+            for length, index in zip(layout[1:], indices):
+                self.assertEqual(prefix + ids[at : at + length], prompts[index])
+                at += length
+        ((ids, layout, indices),) = pack_decision_prompts([prompts[0]], budget, prefix)
+        self.assertEqual(
+            (ids, layout, indices),
+            (prompts[0], [len(prefix), len(prompts[0]) - len(prefix)], [0]),
+        )
+        with self.assertRaisesRegex(ValueError, "input token limit"):
+            pack_decision_prompts(prompts, len(prompts[0]) - 1, prefix)
+
+    def test_packing_rejects_a_mismatched_boundary_instead_of_falling_back(self):
+        from sglang.srt.entrypoints.systemone.nemotron_packing import (
+            pack_decision_prompts,
+        )
+
+        self.assertEqual(
+            pack_decision_prompts([[1, 2, 3]], 3, [1, 2]), [([1, 2, 3], [2, 1], [0])]
+        )
+        for prompts, prefix in (
+            ([[1, 2, 3], [1, 9, 4]], [1, 2]),
+            ([[1, 2, 3]], []),
+            ([[1, 2]], [1, 2]),
+        ):
+            with (
+                self.subTest(prompts=prompts, prefix=prefix),
+                self.assertRaisesRegex(ValueError, "exact state-end boundary"),
+            ):
+                pack_decision_prompts(prompts, 8, prefix)
+        with self.assertRaisesRegex(ValueError, "At least one"):
+            pack_decision_prompts([], 8, [1])
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            pack_decision_prompts([[]], 8, [1])
+
     def test_read_kwargs_are_validated_on_both_apis(self):
         from sglang.srt.entrypoints.openai.serving_decisions import (
             OpenAIServingDecisions,
@@ -342,7 +416,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 ),
                 (
                     {"decision_attention_layout": "state_sees_no_questions"},
-                    "does not support packed",
+                    "require state_end_token_id",
                 ),
             ):
                 with self.subTest(api=cls.route, options=options):
@@ -361,6 +435,166 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             self.assertIn(
                 "does not support read_kwargs", handler._validate_request(request)
             )
+
+    def test_packing_capability_uses_activation_dtype_and_separator_not_default_layout(
+        self,
+    ):
+        import torch
+
+        from sglang.srt.entrypoints.systemone.nemotron_decision import (
+            create_decision_encoder,
+        )
+
+        self.enterContext(override_platform(is_cuda=True))
+        self.enterContext(
+            patch(
+                "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
+                return_value=True,
+            )
+        )
+        self.enterContext(get_context().override_server_args(device="cuda"))
+        self._separator_encoder()
+        model_config = SimpleNamespace(
+            hf_config=self.config,
+            nemotron_decision_config=self.metadata,
+            dtype=torch.bfloat16,
+        )
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            model_config.dtype = dtype
+            encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
+            self.assertEqual(
+                encoder.resolve_attention_layout(None), "state_sees_own_question"
+            )
+            if dtype == torch.float32:
+                with self.assertRaisesRegex(ValueError, "activations"):
+                    encoder.resolve_attention_layout(
+                        {"decision_attention_layout": "state_sees_no_questions"}
+                    )
+            else:
+                self.assertEqual(
+                    encoder.resolve_attention_layout(
+                        {"decision_attention_layout": "state_sees_no_questions"}
+                    ),
+                    "state_sees_no_questions",
+                )
+        self.config.decision_attention_layout = "state_sees_no_questions"
+        with self.assertRaisesRegex(ValueError, "activations"):
+            create_decision_encoder(model_config, self.tokenizer, 4096)
+
+    def test_separate_default_rejects_packed_request_on_non_cuda(self):
+        import torch
+
+        from sglang.srt.entrypoints.systemone.nemotron_decision import (
+            create_decision_encoder,
+        )
+
+        self._separator_encoder()
+        model_config = SimpleNamespace(
+            hf_config=self.config,
+            nemotron_decision_config=self.metadata,
+            dtype=torch.bfloat16,
+        )
+        for is_cuda, device, flashinfer in (
+            (False, "xpu", True),
+            (True, "cuda", False),
+        ):
+            with (
+                self.subTest(is_cuda=is_cuda, device=device, flashinfer=flashinfer),
+                override_platform(is_cuda=is_cuda),
+                patch(
+                    "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
+                    return_value=flashinfer,
+                ),
+                get_context().override_server_args(device=device),
+            ):
+                encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
+            self.assertEqual(
+                encoder.resolve_attention_layout(None), "state_sees_own_question"
+            )
+            with self.assertRaisesRegex(ValueError, "require CUDA and FlashInfer"):
+                encoder.resolve_attention_layout(
+                    {"decision_attention_layout": "state_sees_no_questions"}
+                )
+
+    def test_layout_selection_stays_with_each_concurrent_request(self):
+        from sglang.srt.entrypoints.openai.serving_decisions import (
+            OpenAIServingDecisions,
+        )
+        from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
+        from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+
+        request = NemotronDecisionRequest(
+            model="test",
+            state="Paris",
+            questions={"q": {"type": "noul", "instructions": "In France?"}},
+        )
+        packed_path = (
+            "sglang.srt.entrypoints.systemone.nemotron_decision.score_packed_decisions"
+        )
+        for default in ("state_sees_own_question", "state_sees_no_questions"):
+            self.config.decision_attention_layout = default
+            encoder = self._separator_encoder()
+            handler = object.__new__(SystemOneServing)
+            handler.question_encoder = encoder
+            handler.decision_config = handler.joint_head_config = (
+                handler.pointer_head
+            ) = None
+            handler.default_chat_template_kwargs = {}
+            handler.tokenizer_manager = SimpleNamespace(
+                score_prompts=AsyncMock(return_value="separate")
+            )
+            options = [
+                None,
+                {"decision_attention_layout": "state_sees_no_questions"},
+                {"decision_attention_layout": "state_sees_own_question"},
+                {},
+            ]
+
+            async def score(option):
+                adapted, _ = handler._convert_to_internal_request(request)
+                return (await handler._score(adapted, None, read_kwargs=option))[2]
+
+            async def score_all():
+                return await asyncio.gather(*(score(option) for option in options))
+
+            with patch(
+                packed_path, new_callable=AsyncMock, return_value="packed"
+            ) as packed:
+                result = asyncio.run(score_all())
+                expected = [
+                    "packed"
+                    if (option or {}).get("decision_attention_layout", default)
+                    == "state_sees_no_questions"
+                    else "separate"
+                    for option in options
+                ]
+                self.assertEqual(result, expected)
+                self.assertEqual(packed.await_count, expected.count("packed"))
+                self.assertEqual(
+                    handler.tokenizer_manager.score_prompts.await_count,
+                    expected.count("separate"),
+                )
+                self.assertEqual(encoder.default_attention_layout, default)
+                # Prompt replay is refused only for the layout selected by this request.
+                replay = SimpleNamespace(
+                    model="test",
+                    images=[],
+                    return_prompt_token_ids=True,
+                    prompt_format_version=None,
+                    chat_template_kwargs={},
+                    read_kwargs=options[1],
+                )
+                handler.prompt_format_version = encoder.prompt_format_version
+                handler._validate_server = lambda model: None
+                handler._validate_images = lambda images: None
+                self.assertIn(
+                    "cannot replay shared attention",
+                    OpenAIServingDecisions._validate_request(handler, replay),
+                )
+                replay.read_kwargs = options[2]
+                self.assertIsNone(
+                    OpenAIServingDecisions._validate_request(handler, replay)
+                )
 
     def test_checkpoint_label_order_and_template_override_the_generic_chat_template(
         self,
