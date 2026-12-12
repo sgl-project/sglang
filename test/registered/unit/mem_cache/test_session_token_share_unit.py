@@ -34,6 +34,8 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+from sglang.srt.observability.trace import TraceReqContext
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session, SessionController
@@ -109,6 +111,21 @@ class TestSessionTokenShare(CustomTestCase):
         req.refresh_fill_ids()
         req.output_ids.extend(output[baked:])
         self.session.finish_req(req)
+
+    def test_session_turns_keep_their_own_trace_context(self):
+        first_trace = MagicMock(spec=TraceReqContext, tracing_enable=True)
+        first_input = _recv("first", [1, 2])
+        first_input.time_stats = APIServerReqTimeStats(trace_ctx=first_trace)
+        first = self.session.create_req(first_input, tokenizer=None, vocab_size=VOCAB)
+        self._decode_and_finish(first, [3])
+
+        second_trace = MagicMock(spec=TraceReqContext, tracing_enable=True)
+        second_input = _recv("second", [4])
+        second_input.time_stats = APIServerReqTimeStats(trace_ctx=second_trace)
+        second = self.session.create_req(second_input, tokenizer=None, vocab_size=VOCAB)
+
+        self.assertIs(first.time_stats.trace_ctx, first_trace)
+        self.assertIs(second.time_stats.trace_ctx, second_trace)
 
     def test_offset_branch_keeps_only_whole_media_before_the_cut(self):
         session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
