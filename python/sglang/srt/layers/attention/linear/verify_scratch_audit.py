@@ -34,12 +34,14 @@ logger = logging.getLogger(__name__)
 
 
 def _scratch_parts(state_pool) -> List[torch.Tensor]:
-    """The per-step verify scratch, each ``[L, units, steps, ...]``."""
+    """The per-step verify scratch, each ``[L, units, steps, ...]``, without
+    the parts that hold no element (a kernel-1 conv window), which no writer
+    can write."""
     cache = state_pool.mamba_cache
     parts = list(cache.intermediate_conv_window)
     if cache.intermediate_ssm is not None:
         parts.append(cache.intermediate_ssm)
-    return parts
+    return [p for p in parts if p.numel()]
 
 
 def _entries(part: torch.Tensor) -> torch.Tensor:
@@ -82,9 +84,11 @@ def audit_request_scratch(
     units and slots, unowned during warmup, are poisoned again afterwards."""
     parts = _scratch_parts(state_pool)
     cache = state_pool.mamba_cache
-    committed = [cache.temporal, *cache.conv]
+    committed = [t for t in (cache.temporal, *cache.conv) if t.numel()]
+    if not parts or not committed:
+        return
     entries = _entries(parts[0])
-    slot_entries = _entries(cache.temporal)
+    slot_entries = _entries(committed[0])
     units, unit_bytes = entries.shape
     slot_bytes = slot_entries.shape[1]
     lo = max(-(-sink_bytes // unit_bytes), units // 2 - 2 * bs)

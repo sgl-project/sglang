@@ -223,7 +223,8 @@ class StateView:
     their virtual-to-physical tables are the chain allocator's state band.
 
     The speculative-decoding work space (per draft token, per running request)
-    is not per slot, so it lives beside the arena.
+    is not per slot: it is request-sub-pool entries in the same arena, indexed
+    by request unit, passed in as ``request_parts``.
     """
 
     # The state containers the attention backends read (`mamba_cache`).

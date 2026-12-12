@@ -1,5 +1,6 @@
 """Declared payloads preserve identity through reset, relocation and checkpointing."""
 
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -104,19 +105,21 @@ def _build(
     lazy_compaction=True,
     enable_mamba_extra_buffer=False,
     setup=True,
+    geometry=None,
 ):
     if setup:
         setup_allocator_context()
     dense = MHAGeometry(
         head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
     )
-    geometry = StateGeometry(
-        conv_state_shapes=((3, 8),),
-        conv_dtype=torch.bfloat16,
-        temporal_state_shape=(1, 4, 8),
-        temporal_dtype=torch.float32,
-        extra_parts=extra,
-    )
+    if geometry is None:
+        geometry = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+            extra_parts=extra,
+        )
     if replay is not None:
         geometry = with_state_replay(
             geometry, replay, layer_ids=(1, 2), speculative_num_draft_tokens=gamma
@@ -3325,6 +3328,44 @@ class TestDeclaredParts(CustomTestCase):
                     host.destroy()
         finally:
             allocator.free(ids)
+
+    def test_conv_only_state_has_no_ssm_verify_scratch(self):
+        """Inkling's short convs and LFM2's ShortConv declare a zero-element SSM
+        state: their verify scratch is the conv windows and the accept count,
+        with no per-step SSM part to size the entry pitch by."""
+        from sglang.srt.configs.inkling import InklingModelConfig
+        from sglang.srt.configs.lfm2 import Lfm2Config
+
+        configs = {
+            "inkling": InklingModelConfig,
+            # Lfm2Config's defaults declare no conv layer.
+            "lfm2": lambda: Lfm2Config(
+                num_hidden_layers=3, layer_types=["full_attention", "conv", "conv"]
+            ),
+        }
+        for name, config in configs.items():
+            with self.subTest(model=name):
+                setup_allocator_context()
+                geometry = StateGeometry.of(config().mamba2_cache_params)
+                self.assertEqual(math.prod(geometry.temporal_state_shape), 0)
+                storage, plan, _ = _build(
+                    state=True, gamma=3, geometry=geometry, setup=False
+                )
+                (request,) = plan.requests()
+                windows = [
+                    f"mamba.intermediate_conv_window.{i}"
+                    for i in range(len(geometry.conv_state_shapes))
+                ]
+                self.assertEqual(
+                    [part.name for part in request.spec.parts],
+                    [*windows, "mamba.accept_count"],
+                )
+                cache = storage.allocator.state.pool.mamba_cache
+                self.assertIsNone(cache.intermediate_ssm)
+                for window, shape in zip(
+                    cache.intermediate_conv_window, geometry.conv_state_shapes
+                ):
+                    self.assertEqual(tuple(window.shape[2:]), (3, *shape))
 
     def test_unified_refuses_side_state_verify_scratch(self):
         # Per-layer-embedding side states keep their verify scratch per batch

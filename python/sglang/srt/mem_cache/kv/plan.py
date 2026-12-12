@@ -490,9 +490,10 @@ def _verify_scratch_parts(
     geometry: StateGeometry, steps: int, layer_ids: Tuple[int, ...]
 ) -> Tuple[TensorPartDecl, ...]:
     """A state's per-request verify scratch: per-step SSM states (not under the
-    ReplaySSM speculative ring, which replaces them), per-step conv windows,
-    and the fused-accept count (accepted drafts of the last verify, zero-based:
-    a fresh request reads step 0)."""
+    ReplaySSM speculative ring, which replaces them, nor for a conv-only state,
+    which has none), per-step conv windows, and the fused-accept count
+    (accepted drafts of the last verify, zero-based: a fresh request reads
+    step 0)."""
     if geometry.scratch_parts:
         raise ValueError(
             "--enable-unified-memory keeps verify scratch per request, but the "
@@ -501,7 +502,9 @@ def _verify_scratch_parts(
             "this model without --enable-unified-memory"
         )
     parts = []
-    if geometry.replay is None or not geometry.replay.speculative:
+    if math.prod(geometry.temporal_state_shape) and (
+        geometry.replay is None or not geometry.replay.speculative
+    ):
         parts.append(
             TensorPartDecl(
                 name="intermediate_ssm",

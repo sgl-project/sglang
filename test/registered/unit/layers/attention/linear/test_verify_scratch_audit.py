@@ -10,9 +10,12 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.layers.attention.linear import verify_scratch_audit as audit
+from sglang.srt.mem_cache.kv.decl import StateGeometry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "mem_cache" / "kv"))
 from test_declared_parts import _build  # noqa: E402
@@ -22,8 +25,10 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 _BS = 3
 
 
-def _pool():
-    storage, _, _ = _build(state=True, gamma=3)
+def _pool(geometry=None, full_tokens=256):
+    storage, _, _ = _build(
+        state=True, gamma=3, geometry=geometry, full_tokens=full_tokens
+    )
     alloc = storage.allocator
     alloc.state.bind_routes(alloc.get_kvcache().layer_router)
     return alloc.state.pool
@@ -122,6 +127,47 @@ class TestVerifyScratchAudit(CustomTestCase):
             with self.subTest(name):
                 with self.assertRaisesRegex(RuntimeError, message):
                     self._audit(place)
+
+    def test_zero_element_scratch_parts_are_not_audited(self):
+        """Lightning's state has no conv (kernel 1): its conv windows hold no
+        element, so no writer writes them, and the audit checks only the
+        per-step SSM states."""
+        setup_allocator_context()
+        shape = Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=0,
+            n_groups=0,
+            num_heads=2,
+            head_dim=8,
+            state_size=8,
+            conv_kernel=1,
+        )
+        geometry = StateGeometry.of(Mamba2CacheParams(shape=shape, layers=[1, 2]))
+        # Enough arena to place the audited units past the state slots.
+        pool = _pool(geometry, full_tokens=8192)
+        cache = pool.mamba_cache
+        self.assertTrue(all(w.numel() == 0 for w in cache.intermediate_conv_window))
+        parts = audit._scratch_parts(pool)
+        self.assertEqual(len(parts), 1)
+        self.assertIs(parts[0], cache.intermediate_ssm)
+
+        backend = _backend()
+        audit.audit_request_scratch(
+            [backend],
+            pool,
+            _BS,
+            _writer(pool, backend, _at_units),
+            pool._arena.sink_bytes,
+        )
+        missing = _backend()
+        with self.assertRaisesRegex(RuntimeError, "not written for requests \\[2\\]"):
+            audit.audit_request_scratch(
+                [missing],
+                pool,
+                _BS,
+                _writer(pool, missing, lambda rows: _at_units(rows)[:-1]),
+                pool._arena.sink_bytes,
+            )
 
     def test_only_under_the_poison_pool(self):
         attn = SimpleNamespace()
