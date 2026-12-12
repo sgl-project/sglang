@@ -814,7 +814,9 @@ def _inreg_attention(
         BLK=BLOCK,
         UCAP_=UCAP,
         SUBK=ATTN_CFG["SUBK"],
-        NUM_STAGES=ATTN_CFG["NUM_STAGES"],
+        # Triton 3.9's pipeliner asserts on the union walk's dependent loads
+        # ("Op used before defined"); one stage is as fast there on 3.8 (H200).
+        NUM_STAGES=ATTN_CFG["NUM_STAGES"] if plan.trivial else 1,
         TRIVIAL=plan.trivial,
         TOPK_=TOPK,
         SPLIT=split,
