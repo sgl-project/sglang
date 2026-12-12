@@ -863,8 +863,12 @@ def run_dp_sharded_vision_model_on_items(
     instead of when the request finishes.
     """
     parallel = get_parallel()
-    # Only a CUDA IPC proxy is reconstructed on the encoding rank alone.
-    if parallel.attn_tp_size == 1 or get_mm().mm_feature_transport != "cuda_ipc":
+    # Deferred VMM items are excluded from packing, so each skipped feature
+    # has its own lease, just like a deferred IPC feature.
+    if parallel.attn_tp_size == 1 or get_mm().mm_feature_transport not in (
+        "cuda_ipc",
+        "cuda_vmm",
+    ):
         return run_dp_sharded_mrope_vision_model(
             vision_model, None, grid_thw_list, **kwargs
         )

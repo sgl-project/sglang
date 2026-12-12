@@ -163,6 +163,38 @@ class TestDeferredItemsKeepTheirEncoderRank(CustomTestCase):
             pixel_values_dtype=torch.float32,
         )
 
+    def test_skipped_vmm_feature_releases_only_the_local_rank_slot(self):
+        from sglang.srt.multimodal.transport import cuda_vmm as vmm
+
+        pool = SimpleNamespace(memory=torch.zeros(72, dtype=torch.uint8))
+        proxy = vmm.CudaVmmTensorTransportProxy(
+            fabric_handle=None,
+            posix_socket_path=None,
+            allocation_size=72,
+            data_offset=8,
+            data_nbytes=64,
+            control_offset=0,
+            consumer_count=2,
+            shape=(16, 1),
+            dtype=torch.float32,
+        )
+        skipped = _item(16, feature=proxy)
+        with (
+            patch(
+                "sglang.srt.multimodal.mm_utils.get_mm",
+                return_value=SimpleNamespace(mm_feature_transport="cuda_vmm"),
+            ),
+            patch.object(vmm, "get_parallel", return_value=SimpleNamespace(tp_rank=1)),
+            patch.object(proxy, "_pool", return_value=pool),
+            patch.object(torch.cuda, "current_device", return_value=1),
+            patch.object(torch.cuda, "device"),
+        ):
+            self._encode([skipped], [[1, 4, 4]])
+
+        self.assertIsNone(skipped.feature)
+        self.assertEqual(skipped.model_specific_data[DP_ENCODER_RANK_KEY], 0)
+        self.assertEqual(pool.memory[:8].view(torch.int32).tolist(), [0, 1])
+
     def test_rank_releases_a_deferred_item_once_another_rank_encodes_it(self):
         """A rank that does not encode a deferred item must release its pool lease
         then, not hold it until the request finishes; others keep their feature."""
