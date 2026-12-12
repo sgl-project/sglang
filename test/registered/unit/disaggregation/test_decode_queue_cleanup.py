@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.decode import (
     DecodeRequest,
     DecodeTransferQueue,
     _PendingPublish,
+    _resolve_defer_publish,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodePrefixMatch,
@@ -402,16 +403,67 @@ class _HoldingStorage:
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
 
 
+def _defer_publish(
+    *,
+    device="xpu",
+    flag=True,
+    war_barrier=True,
+    overlap=True,
+    hisparse=False,
+    staging=False,
+    available=True,
+):
+    decode = "sglang.srt.disaggregation.decode"
+    with (
+        envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.override(flag),
+        patch(f"{decode}.get_device", return_value=SimpleNamespace(device=device)),
+        patch(
+            f"{decode}.get_schedule",
+            return_value=SimpleNamespace(launches_before_result=overlap),
+        ),
+        patch(f"{decode}.is_war_barrier_enabled", return_value=war_barrier),
+    ):
+        return bool(
+            _resolve_defer_publish(
+                enable_hisparse=hisparse,
+                enable_staging=staging,
+                device_available=available,
+            )
+        )
+
+
+class TestDeferredPublishGate(CustomTestCase):
+    """XPU takes the deferred publish only with both the flag and the WAR barrier,
+    which is on by default only on CUDA; the flag defaults to on, so the XPU e2e
+    classes cannot tell whether it is still read."""
+
+    def test_xpu_needs_the_flag_and_the_war_barrier(self):
+        self.assertTrue(_defer_publish())
+        self.assertFalse(_defer_publish(flag=False))
+        self.assertFalse(_defer_publish(war_barrier=False))
+
+    def test_cuda_keeps_the_path(self):
+        self.assertTrue(_defer_publish(device="cuda"))
+
+    def test_any_blocker_keeps_the_publish_inline(self):
+        for blocker in (
+            {"overlap": False},
+            {"hisparse": True},
+            {"staging": True},
+            {"available": False},
+            {"device": "npu"},
+            {"device": "cpu"},
+        ):
+            with self.subTest(**blocker):
+                self.assertFalse(_defer_publish(**blocker))
+
+
 def _patch_decode_queue_env(test: unittest.TestCase) -> None:
-    """Publish a dummy server config, stub the CUDA stream calls, and route
-    kv_storage_of to ``test.storage``, which a test may replace."""
+    """Publish a dummy server config and route kv_storage_of to
+    ``test.storage``, which a test may replace."""
     reset_context()
     test.addCleanup(reset_context)
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
-    for target in ("stream", "current_stream", "Event"):
-        patcher = patch(f"sglang.srt.disaggregation.decode.torch.cuda.{target}")
-        patcher.start()
-        test.addCleanup(patcher.stop)
     test.storage = _HoldingStorage()
     patcher = patch(
         "sglang.srt.disaggregation.decode.kv_storage_of",
@@ -432,6 +484,7 @@ def _deferring_queue(decode_reqs):
     queue._defer_publish = True
     queue._pending_publish = []
     queue._publish_stream = MagicMock()
+    queue._device_module = MagicMock()
     queue._resolve_pending_reqs = MagicMock()
     queue._update_handshake_waiters = MagicMock()
     queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
@@ -607,7 +660,10 @@ class TestDeferredDestinationPublish(CustomTestCase):
             queue._defer_publish = False
             forward_done, readback_done = MagicMock(), MagicMock()
             forward_done.query.return_value = readback_done.query.return_value = False
-            queue.scheduler.device_module = SimpleNamespace(Event=lambda: forward_done)
+            events = iter((forward_done, readback_done))
+            queue.scheduler.device_module = SimpleNamespace(
+                Event=lambda: next(events), current_stream=MagicMock()
+            )
             queue.scheduler.forward_stream = object()
             queue.transfer_queue.enable_staging = staging
             queue.transfer_queue.staging_handler = MagicMock()
@@ -637,16 +693,16 @@ class TestDeferredDestinationPublish(CustomTestCase):
                     return_value=True,
                 ),
                 patch(
-                    "sglang.srt.disaggregation.decode.torch.cuda.Event",
-                    return_value=readback_done,
-                ),
-                patch(
                     "sglang.srt.disaggregation.decode.torch.empty",
                     side_effect=pinned_empty,
                 ),
                 patch.object(torch.Tensor, "copy_", copy),
             ):
                 queue.move_preallocated(queue.transfer_queue.queue)
+            if master and staging:
+                # The readback is fenced after the in-flight forward.
+                wait_event = queue.scheduler.device_module.current_stream()
+                wait_event.wait_event.assert_called_once_with(forward_done)
             transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
             transfer.queue = queue.transfer_queue.queue
             transfer.gloo_group = object()

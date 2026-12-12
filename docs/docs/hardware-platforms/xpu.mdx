@@ -606,3 +606,9 @@ curl http://127.0.0.1:8000/v1/completions \
 ```
 
 > **Note:** If UCX's shared-memory transport fails to attach a peer's segment (it opens `/proc/<pid>/fd/<fd>`, which needs ptrace rights), set `UCX_POSIX_USE_PROC_LINK=n` to have it open the segment by its `/dev/shm` path instead.
+
+### Decode radix cache
+
+`--disaggregation-decode-enable-radix-cache` works on XPU with both Mooncake and NIXL: decode reports the prefix it already holds, and prefill sends only the KV pages after it. The XPU nightly P/D test covers it.
+
+The decode server can also publish KV destinations off the schedule stream (deferred destination publish). On XPU this needs `SGLANG_ENABLE_WAR_BARRIER=1` on the decode server, because the WAR barrier is on by default only on CUDA. The decode log shows `Decode deferred destination publish: enabled|disabled` at startup.

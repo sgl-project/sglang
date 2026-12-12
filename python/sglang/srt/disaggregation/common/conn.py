@@ -258,6 +258,15 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+def _new_success_times(
+    *, reports_transfer_latency: bool, disaggregation_mode: DisaggregationMode
+) -> Optional[Dict[int, float]]:
+    """Only a prefill sender that reports its own latency times its transfers."""
+    if reports_transfer_latency and disaggregation_mode == DisaggregationMode.PREFILL:
+        return {}
+    return None
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -289,6 +298,9 @@ class CommonKVManager(BaseKVManager):
     # Sender reports transfer_latency_s (first enqueue -> Success). Otherwise
     # the metric keeps its last-chunk fallback, so dashboards do not move.
     reports_transfer_latency: bool = False
+    # Room -> perf_counter() when its transfer finished (Success with no staging
+    # chunk outstanding); None when this manager does not time its transfers.
+    _success_times: Optional[Dict[int, float]] = None
 
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
@@ -447,6 +459,10 @@ class CommonKVManager(BaseKVManager):
         # under PP they also sync the room's held flag, under _staging_lock.
         self._staging_outstanding: Dict[int, int] = {}
         self._staging_lock = threading.Lock()
+        self._success_times = _new_success_times(
+            reports_transfer_latency=self.reports_transfer_latency,
+            disaggregation_mode=disaggregation_mode,
+        )
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
@@ -1124,6 +1140,7 @@ class CommonKVManager(BaseKVManager):
                     self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
                     self._pop_staging_outstanding(bootstrap_room)
                     self._forget_sends(bootstrap_room)
+                    self.pop_success_time(bootstrap_room)
                     if isinstance(self.request_status, PPConsensusStore):
                         self.request_status.pop(_pp_abort_key(bootstrap_room), None)
                         self.request_status.pop(_pp_held_key(bootstrap_room), None)
@@ -1132,13 +1149,32 @@ class CommonKVManager(BaseKVManager):
             if status != KVPoll.Failed:
                 if current != KVPoll.Failed:
                     # Failed is terminal and sorts lowest, so max() must not see it.
-                    self.request_status[bootstrap_room] = max(current, status)
+                    new_status = max(current, status)
+                    # Stamp before publishing Success. A chunk still staging
+                    # stamps when it drains instead.
+                    if (
+                        self._success_times is not None
+                        and new_status == KVPoll.Success
+                        and self._staging_outstanding.get(bootstrap_room, 0) <= 0
+                    ):
+                        self.record_success_time(bootstrap_room)
+                    self.request_status[bootstrap_room] = new_status
                 return
             self.request_status[bootstrap_room] = KVPoll.Failed
             if self.deferred_bootstrap is None:
                 return
             notification = self.deferred_bootstrap.fail(bootstrap_room)
         self._notify_bootstrap(bootstrap_room, notification)
+
+    def record_success_time(self, bootstrap_room: int) -> None:
+        """Stamp the room's transfer end; the first stamp wins."""
+        if self._success_times is not None:
+            self._success_times.setdefault(bootstrap_room, time.perf_counter())
+
+    def pop_success_time(self, bootstrap_room: int) -> Optional[float]:
+        if self._success_times is None:
+            return None
+        return self._success_times.pop(bootstrap_room, None)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -3072,8 +3108,13 @@ class CommonKVSender(BaseKVSender):
                 and self.kv_mgr.reports_transfer_latency
                 and self._transfer_start_time is not None
             ):
+                # Under PP this is the stage's own transfer, not the release wait.
+                success_time = self.kv_mgr.pop_success_time(self.bootstrap_room)
+                end_time = (
+                    success_time if success_time is not None else time.perf_counter()
+                )
                 self._transfer_metric.transfer_latency_s = (
-                    time.perf_counter() - self._transfer_start_time
+                    end_time - self._transfer_start_time
                 )
             self.trace_ctx.trace_req_finish()
         return status
@@ -3144,6 +3185,7 @@ class CommonKVSender(BaseKVSender):
                     )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            self.kv_mgr.pop_success_time(self.bootstrap_room)
         self._retire_sends()
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
@@ -3710,6 +3752,7 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            self.kv_mgr.pop_success_time(self.bootstrap_room)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

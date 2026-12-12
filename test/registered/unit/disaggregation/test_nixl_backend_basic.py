@@ -1,6 +1,7 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
 import contextlib
+import queue
 import sys
 import threading
 import types
@@ -15,12 +16,17 @@ import requests
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVSender,
+    _new_success_times,
+)
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, WATERMARK_TAG
 from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.nixl.buffers import (
     BufferKeys,
     BufferKind,
@@ -1740,6 +1746,119 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(len(puts), 2)
         self.assertIs(puts[1][1], threading.current_thread())
         self.assertEqual(mgr.send_counts(2), (1, 0))
+
+
+def _make_sender(manager_type, *, room=42, mode=DisaggregationMode.PREFILL):
+    """A sender over a manager built without __init__, as in the control-path
+    tests above; only the fields send(), poll() and clear() read are set."""
+    manager = object.__new__(manager_type)
+    manager.disaggregation_mode = mode
+    manager._success_times = _new_success_times(
+        reports_transfer_latency=manager_type.reports_transfer_latency,
+        disaggregation_mode=mode,
+    )
+    manager.request_status = {}
+    manager.transfer_infos = {room: {"127.0.0.1:1234": SimpleNamespace(dst_port=1234)}}
+    manager.is_dummy_cp_rank = False
+    manager.enable_all_cp_ranks_for_transfer = False
+    manager.attn_cp_size = 1
+    manager.attn_cp_rank = 0
+    manager.enable_staging = False
+    manager._staging_outstanding = {}
+    manager._deferred_ack_targets = {}
+    manager._deferred_ack_poisoned_rooms = set()
+    manager._num_shards = 1
+    manager.transfer_queues = [queue.Queue()]
+    manager._transfer_queues = manager.transfer_queues
+    manager.req_to_decode_prefix_len = {}
+    manager.failure_lock = threading.Lock()
+    manager.failure_records = {}
+    manager._staging_ctx = None
+    with get_context().override_server_args(dp_size=1, enable_trace=False):
+        sender = CommonKVSender(manager, "unused", room)
+    return sender, manager
+
+
+class TestNixlTransferLatency(CustomTestCase):
+    """NIXL reports its own transfer latency; it must end when the transfer
+    worker finished, not when a busy scheduler next polls."""
+
+    CLOCK = "sglang.srt.disaggregation.common.conn.time.perf_counter"
+
+    def _sent_sender(self):
+        sender, manager = _make_sender(NixlKVManager)
+        manager.request_status[42] = KVPoll.WaitingForInput
+        sender.init(2, aux_index=0)
+        with patch(self.CLOCK, return_value=10.0):
+            sender.send(np.array([10, 11], dtype=np.int32), num_kv_tokens=128)
+        return sender, manager
+
+    def test_latency_ends_at_worker_success_not_at_poll(self):
+        sender, manager = self._sent_sender()
+        with patch(self.CLOCK, return_value=10.5):
+            manager.update_status(42, KVPoll.Success)
+        with patch(self.CLOCK, return_value=13.0):
+            self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertAlmostEqual(sender._transfer_metric.transfer_latency_s, 0.5)
+
+    def test_latency_includes_a_staging_chunk_drained_after_success(self):
+        """A staging chunk deferred past the last one ends the transfer at its
+        drain, even when no poll lands while it is outstanding."""
+        sender, manager = self._sent_sender()
+        chunks = [SimpleNamespace(send_record=None, staging_counted=True)] * 2
+        manager._staging_outstanding[42] = 2
+        # Finishing a chunk before Success does not end the transfer.
+        with patch(self.CLOCK, return_value=10.2):
+            manager._finish_chunk(42, chunks[0])
+        with patch(self.CLOCK, return_value=10.5):
+            manager.update_status(42, KVPoll.Success)
+        self.assertEqual(sender.poll(), KVPoll.Transferring)
+        with patch(self.CLOCK, return_value=12.0):
+            manager._finish_chunk(42, chunks[1])
+        self.assertEqual(manager._staging_outstanding[42], 0)
+        with patch(self.CLOCK, return_value=13.0):
+            self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertAlmostEqual(sender._transfer_metric.transfer_latency_s, 2.0)
+
+    def test_success_time_is_not_recorded_for_failed_or_untimed_rooms(self):
+        _, manager = _make_sender(NixlKVManager)
+        manager.request_status[42] = KVPoll.Transferring
+        manager.update_status(42, KVPoll.Failed)
+        self.assertIsNone(manager.pop_success_time(42))
+        # Decode never reads a stamp, so its NIXL manager keeps none.
+        _, decode = _make_sender(NixlKVManager, mode=DisaggregationMode.DECODE)
+        decode.request_status[42] = KVPoll.Transferring
+        decode.update_status(42, KVPoll.Success)
+        self.assertIsNone(decode._success_times)
+
+    def test_untimed_connector_keeps_its_fallback_latency(self):
+        """A connector that does not report its own latency (Mooncake) records
+        no stamp and leaves transfer_latency_s to its last-chunk fallback."""
+        sender, untimed = _make_sender(MooncakeKVManager)
+        untimed.request_status[42] = KVPoll.WaitingForInput
+        sender.init(2, aux_index=0)
+        sender.send(np.array([10, 11], dtype=np.int32), num_kv_tokens=128)
+        untimed.update_status(42, KVPoll.Success)
+        self.assertIsNone(untimed._success_times)
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertIsNone(sender._transfer_metric.transfer_latency_s)
+
+    def test_reused_room_drops_a_stale_success_time(self):
+        _, manager = _make_sender(NixlKVManager)
+        manager.request_status[42] = KVPoll.Transferring
+        manager.update_status(42, KVPoll.Success)
+        manager.request_status.pop(42)
+        manager.update_status(42, KVPoll.Bootstrapping)
+        self.assertIsNone(manager.pop_success_time(42))
+
+    def test_cleared_sender_drops_its_success_time(self):
+        """A room cleared before its poll concludes must not leave a stamp for
+        the room's next request."""
+        sender, manager = _make_sender(NixlKVManager)
+        manager.request_status[42] = KVPoll.Transferring
+        manager.update_status(42, KVPoll.Success)
+        sender.clear()
+        self.assertIsNone(manager.pop_success_time(42))
 
 
 if __name__ == "__main__":

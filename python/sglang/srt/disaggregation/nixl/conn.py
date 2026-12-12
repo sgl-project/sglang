@@ -982,6 +982,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if upto_tokens is None:
             self._staging_ctx.prefetched_rooms.add(room)
 
+    def _finish_chunk(self, room: int, kv_chunk: TransferKVChunk) -> None:
+        """Uncount a sent chunk; the last one outstanding after Success (deferred
+        past the last chunk) ends the room's transfer."""
+        # Rooms shard to one worker, so the count cannot drop between the check
+        # and the decrement; stamp before the decrement releases Success.
+        if (
+            self._staging_outstanding.get(room, 0) == 1
+            and self.check_status(room) == KVPoll.Success
+        ):
+            self.record_success_time(room)
+        # Clear with the decrement: the worker's failure path reads this flag,
+        # so a raise after this point must not uncount twice.
+        self.note_send_finished(room, kv_chunk.send_record)
+        kv_chunk.staging_counted = False
+        self._add_staging_outstanding(room, -1)
+
     def check_status(self, bootstrap_room: int):
         return self.request_status.get(bootstrap_room, KVPoll.WaitingForInput)
 
@@ -1821,11 +1837,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # Drain posted writes before the retry reuses this worker's
                     # packing buffers; the re-enqueued chunk stays counted.
                     continue
-                # Clear with the decrement: the failure path below reads this
-                # flag, so a raise after this point must not uncount twice.
-                self.note_send_finished(room, kv_chunk.send_record)
-                kv_chunk.staging_counted = False
-                self._add_staging_outstanding(room, -1)
+                self._finish_chunk(room, kv_chunk)
                 if self.enable_deferred_decode_kv_release:
                     # Handles all DONE => this room's writes landed; ack if it
                     # was aborted and nothing else is outstanding.
