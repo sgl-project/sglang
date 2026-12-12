@@ -416,7 +416,7 @@ class TestConnectWithBaseUrl(CustomTestCase):
         ):
             server_batch.cli_main()
         self.assertEqual(raised.exception.code, 2)
-        self.assertIn("required: --model-path/--model", stderr.getvalue())
+        self.assertIn("--model-path is required unless --base-url", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -27,15 +27,10 @@ from sglang.benchmark.traffic_requests import (
 )
 
 
-def dataset_specific_args(args: argparse.Namespace) -> Dict[str, Any]:
-    """Return dataset-shaping args relevant to ``args.dataset_name``.
-
-    For programmatic/manual namespaces, missing dataset-relevant fields are
-    tolerated and surfaced as ``None`` instead of raising ``AttributeError``.
-    """
-    dataset_name = getattr(args, "dataset_name", None)
-    result_keys = DATASET_RESULT_ARG_KEYS.get(dataset_name, ())
-    return {key: getattr(args, key, None) for key in result_keys}
+def dataset_specific_args(args: "TrafficArgs") -> Dict[str, Any]:
+    """Return dataset-shaping args relevant to ``args.dataset_name``."""
+    result_keys = DATASET_RESULT_ARG_KEYS.get(args.dataset_name, ())
+    return {key: getattr(args, key) for key in result_keys}
 
 
 def _unit_interval_float(value) -> float:

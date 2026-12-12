@@ -13,6 +13,7 @@ python3 -m sglang.benchmark.server_traffic --backend sglang --dataset-name rando
 
 import asyncio
 import copy
+import importlib
 import json
 import random
 import sys
@@ -62,11 +63,40 @@ from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.environ import envs
 from sglang.srt.utils.network import resolve_base_url, resolve_host_port
 
-# isort: split
-# Re-exported for one release: callers imported these from this module before
-# they moved.
-from sglang.benchmark.traffic_metrics import BenchmarkMetrics  # noqa: F401
-from sglang.benchmark.traffic_requests import set_global_args  # noqa: F401
+# Names this module defined before they moved; importing one from here warns
+# for one release.
+_MOVED_NAMES = {
+    "BenchmarkMetrics": "sglang.benchmark.traffic_metrics",
+    "TERM_PLOTLIB_AVAILABLE": "sglang.benchmark.traffic_metrics",
+    **dict.fromkeys(
+        (
+            "async_request_gserver",
+            "async_request_openai_chat_completions",
+            "async_request_openai_completions",
+            "async_request_openai_embeddings",
+            "async_request_sglang_generate",
+            "async_request_trt_llm",
+            "async_request_truss",
+            "get_request_headers",
+            "set_global_args",
+        ),
+        "sglang.benchmark.traffic_requests",
+    ),
+}
+
+
+def __getattr__(name: str):
+    module = _MOVED_NAMES.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    warnings.warn(
+        f"{__name__}.{name} moved to {module}; importing it from here will stop "
+        "working in the next release.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return getattr(importlib.import_module(module), name)
+
 
 _EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "mooncake"}
 

@@ -22,6 +22,7 @@ import random
 import re
 import threading
 import time
+import warnings
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from functools import lru_cache
@@ -169,7 +170,7 @@ class ServerBatchArgs(
     gsp_num_groups: int = 1
 
     # Accepted for one release; server_batch benchmarks an SGLang server only.
-    backend: str = "sglang"
+    backend: Optional[str] = None
 
     client_stream_interval: int = 1
     input_len_step_percentage: float = 0.0
@@ -1174,6 +1175,18 @@ def run_benchmark_internal(
     launch_server_func: Callable = launch_server,
 ):
     # Validate flags that depend only on bench_args before launching a server.
+    if bench_args.backend is not None:
+        warnings.warn(
+            "server_batch --backend is deprecated and will be removed in the next "
+            "release; server_batch benchmarks an SGLang server only.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        if bench_args.backend != "sglang":
+            raise ValueError(
+                f"server_batch benchmarks an SGLang server only, got backend="
+                f"{bench_args.backend!r}."
+            )
     if bench_args.disable_ignore_eos:
         if bench_args.fake_prefill:
             raise ValueError(
@@ -1560,7 +1573,7 @@ def cli_main():
     model_path_action.required = False
     args = parser.parse_args()
     if args.base_url is None and args.model_path is None:
-        parser.error("the following arguments are required: --model-path/--model")
+        parser.error("--model-path is required unless --base-url is given")
 
     server_args = ServerArgs.from_cli_args(args)
     if server_args.model_path is not None:
