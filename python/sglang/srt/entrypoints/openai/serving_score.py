@@ -77,6 +77,7 @@ class OpenAIServingScore(OpenAIServingBase):
                     )
                 )
 
+            _, lora_path = self._parse_model_parameter(request.model)
             result = await self.tokenizer_manager.score_request(
                 query=request.query,
                 items=request.items,
@@ -92,6 +93,7 @@ class OpenAIServingScore(OpenAIServingBase):
                 temperature=request.temperature,
                 return_token_logprobs=request.return_token_logprobs,
                 rid=request.rid,
+                lora_path=lora_path,
             )
 
             # pooled_hidden_states is flat (pointwise / single-set setwise) or

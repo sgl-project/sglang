@@ -258,7 +258,7 @@ class GenerateSampler(SamplerBase):
     """
     Sample from SGLang's native ``/generate`` endpoint (not the OpenAI-compatible
     API). Sends raw text prompts with `sampling_params`, so it exercises the same
-    path as `bench_serving` rather than the `/v1/completions` wrapper.
+    path as `server_traffic` rather than the `/v1/completions` wrapper.
 
     `base_url` is the OpenAI-style URL the eval harness builds (``.../v1``); the
     trailing ``/v1`` is stripped to reach the server root's ``/generate``.

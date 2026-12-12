@@ -150,6 +150,7 @@ mod tests {
             server_args,
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         for (method, uri, body, message) in [
