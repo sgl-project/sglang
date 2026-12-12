@@ -53,7 +53,7 @@ RELEASE_USES = [
         preferred_ready_after_request=True,
         start_at_stage_entry=False,
     ),
-    ComponentUse("", "video_vae"),
+    ComponentUse("", "video_vae", start_at_stage_entry=False),
     ComponentUse("", "transformer"),
     ComponentUse("", "video_vae", target_dtype=torch.float32),
 ]
