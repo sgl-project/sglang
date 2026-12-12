@@ -906,6 +906,7 @@ class KVStorage:
         *,
         token_start: int,
         token_boundary: int,
+        keep_insert_boundary: bool = False,
     ) -> ResumeUnits:
         """The units of ``sub_pool`` a peer continues ``req`` from. A window
         sends the tail a running request keeps of it
@@ -927,7 +928,13 @@ class KVStorage:
         begin = token_start
         if isinstance(planned.lifetime, WindowLifetime):
             retained = self.retained_window_lengths()[sub_pool]
-            begin = max(begin, token_boundary - retained)
+            tail = window_tail_len(
+                token_boundary,
+                retained,
+                planned.unit,
+                keep_insert_boundary=keep_insert_boundary,
+            )
+            begin = max(begin, token_boundary - tail)
         begin = begin // planned.unit * planned.unit
         tokens = self.requests.req_to_token[req.kv.req_pool_idx, begin:token_boundary]
         physical = (

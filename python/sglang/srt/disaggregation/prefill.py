@@ -2321,6 +2321,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req,
                     token_start=req.disagg_decode_prefix_len,
                     token_boundary=seq_len,
+                    keep_insert_boundary=True,
                 )
                 units = resume.unit_ids
                 return _DeviceRows(units) if host_indices else units.cpu().numpy()

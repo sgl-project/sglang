@@ -2241,6 +2241,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req,
                 token_start=total_prefix_len,
                 token_boundary=seq_len,
+                keep_insert_boundary=self._keep_insert_boundary(),
             )
             return resume.unit_ids.cpu().numpy()
 
