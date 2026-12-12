@@ -355,7 +355,8 @@ __global__ void Marlin(
     bool has_bias,
     bool use_atomic_add,   // whether to use atomic add to reduce
     bool use_fp32_reduce,  // whether to use fp32 global reduce
-    int max_shared_mem) {
+    int max_shared_mem,
+    bool whole_k_per_block) {  // one threadblock reduces each output tile over all of K
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
   // `thread_n_blocks`). Stripes are defined as shown in the 3x3 matrix 5 SM
@@ -488,6 +489,11 @@ __global__ void Marlin(
       // in the middle of group.
       iters = (group_blocks / thread_k_blocks) * div_ceil(iters, (group_blocks / thread_k_blocks));
     }
+  }
+  if (whole_k_per_block) {
+    // Deterministic inference: stripes of whole columns, so no tile is split over K across
+    // threadblocks and a row's sums do not depend on how many routing blocks the launch has.
+    iters = k_tiles * div_ceil(n_tiles * parallel, gridDim.x);
   }
 
   int slice_row = (iters * blockIdx.x) % k_tiles;
