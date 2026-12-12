@@ -258,6 +258,7 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                 get_attn_backend().forward_metadata.custom_mask = (
                     bidirectional_attn_masks
                 )
+                get_attn_backend().forward_metadata.custom_mask_bidirectional = True
         elif is_xpu():
             # XPU takes a per extend-token image-block id (image index, -1 for
             # text); the sgl-kernel-xpu FMHA prefill turns it into bidirectional
