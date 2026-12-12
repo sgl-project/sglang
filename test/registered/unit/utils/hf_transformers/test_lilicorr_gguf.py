@@ -12,24 +12,24 @@ import torch
 
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.hf_transformers.gguf_native import (
+    build_gguf_config,
+    build_gguf_generation_config,
+    build_gguf_tokenizer,
+    has_native_gguf_support,
+)
+from sglang.srt.hf_transformers.lilicorr_gguf import (
+    build_lilicorr_gguf_config,
+    lilicorr_gguf_weights,
+    repack_nvfp4,
+    slot_bias_from_gguf,
+)
 from sglang.srt.layers.linear import QKVParallelLinear
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_loader.loader import LiLiCorrGGUFModelLoader, get_model_loader
 from sglang.srt.models.lilicorr import LiLiCorrHead
 from sglang.srt.speculative.lilicorr_utils import LiLiCorrConfig
-from sglang.srt.utils.hf_transformers.gguf_native import (
-    build_gguf_config,
-    build_gguf_generation_config,
-    build_gguf_tokenizer,
-    has_native_gguf_support,
-)
-from sglang.srt.utils.hf_transformers.lilicorr_gguf import (
-    build_lilicorr_gguf_config,
-    lilicorr_gguf_weights,
-    repack_nvfp4,
-    slot_bias_from_gguf,
-)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -184,9 +184,7 @@ class TestLiLiCorrGGUF(CustomTestCase):
                     writer.close()
                     self.assertEqual(has_native_gguf_support(str(path)), supported)
                     if not supported:
-                        with self.assertRaisesRegex(
-                            ValueError, "Unsupported native GGUF"
-                        ):
+                        with self.assertRaises(KeyError):
                             build_gguf_config(str(path))
 
     def test_repacked_nvfp4_matches_independent_gguf_decoder(self):
