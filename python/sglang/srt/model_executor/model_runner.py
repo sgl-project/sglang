@@ -48,7 +48,7 @@ from sglang.srt.configs.model_execution import (
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
-from sglang.srt.distributed import bootstrap
+from sglang.srt.distributed import bootstrap, pp_partition_auto
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
@@ -850,6 +850,7 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
+        self.maybe_apply_pp_partition_auto()
         self.load_model()
         self._prepare_loaded_model()
 
@@ -963,6 +964,16 @@ class ModelRunner:
             return
         self._token_oracle_manager = install_token_oracle_from_env(
             vocab_size=self.model_config.vocab_size,
+        )
+
+    def maybe_apply_pp_partition_auto(self):
+        """Choose the PP layer split from measured GPU speed before the weights load."""
+        pp_partition_auto.maybe_apply(
+            model_config=self.model_config,
+            is_draft_worker=self.is_draft_worker,
+            use_mla_backend=self.use_mla_backend,
+            mem_fraction_static=self.mem_fraction_static,
+            pre_model_load_memory=self.pre_model_load_memory,
         )
 
     def maybe_init_expert_backup_client(self):
