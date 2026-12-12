@@ -164,11 +164,132 @@ jobs:
     if: github.event_name != 'schedule'
     uses: ./.github/workflows/pr-gate.yml
     secrets: inherit
-  check-changes:
+
+  # A PR that changes docker/rocm.Dockerfile is tested on images built from it,
+  # not on the nightly image, which predates the change. The GPU jobs get the
+  # image prefix as AMD_CI_PR_IMAGE (see amd_ci_start_container.sh); it is
+  # empty when the Dockerfile is unchanged. The tag hashes the Dockerfile, so
+  # pushes that leave it alone reuse the images.
+  check-dockerfile-change:
+    name: Does this PR change docker/rocm.Dockerfile?
     needs: [call-gate]
-    if: always() && needs.call-gate.outputs.opted-in != 'false'
+    if: |
+      always() && !cancelled() && needs.call-gate.result == 'success'
+      && (github.event_name == 'pull_request' || inputs.pr_head_sha)
+      && !inputs.amd_ci_image
+      && needs.call-gate.outputs.opted-in != 'false'
     runs-on: ubuntu-latest
     outputs:
+      image: ${{ steps.detect.outputs.image }}
+      builds: ${{ steps.detect.outputs.builds }}
+    steps:
+      - name: Detect a Dockerfile change
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.pr_head_sha || github.sha }}
+          ROCM_VERSIONS: ${{ inputs.rocm_version == 'all' && 'rocm10 rocm724 rocm720' || inputs.rocm_version || 'rocm10' }}
+          PR_HEAD_SHA: ${{ inputs.pr_head_sha }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          # pull_request tests the merge commit, whose first parent is the base it
+          # merged onto; a pr_head_sha dispatch tests the head against its merge base.
+          if [[ -z "$PR_HEAD_SHA" ]]; then
+            base=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${REF}" --jq '.parents[0].sha')
+          else
+            base=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${REF}" --jq .merge_base_commit.sha)
+          fi
+          blob() { gh api "repos/${GITHUB_REPOSITORY}/contents/docker/rocm.Dockerfile?ref=$1" --jq .sha; }
+          pr_blob=$(blob "$REF")
+          base_blob=$(blob "$base")
+          if [[ "$pr_blob" == "$base_blob" ]]; then
+            echo "Dockerfile unchanged: testing on the nightly image."
+            exit 0
+          fi
+          image="bingxche/sgl-test:rocm-dockerfile-${pr_blob:0:12}"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "AMD_CI_PR_IMAGE=${image} (pass it as pr_image to a Nightly Test (AMD) dispatch on this branch)"
+          builds=()
+          for rocm in $ROCM_VERSIONS; do
+            for arch in mi30x mi35x; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${image%%:*}/tags/${image#*:}-${rocm}-${arch}/")
+              if [[ "$code" == 200 ]]; then
+                echo "Reusing ${image}-${rocm}-${arch}"
+                continue
+              elif [[ "$code" != 404 ]]; then
+                echo "::error::Docker Hub tag lookup returned HTTP ${code}; rerun this job."
+                exit 1
+              fi
+              # GPU_ARCH and BUILD_UTLX as in the nightly release-docker-amd-*.yml builds.
+              gfx=$([[ "$arch" == mi30x ]] && echo gfx942 || echo gfx950)
+              suffix=$([[ "$rocm" == rocm10 ]] && echo rocm1000 || echo "$rocm")
+              utlx=$([[ "$gfx-$suffix" == gfx950-rocm1000 ]] && echo 1 || echo 0)
+              builds+=("{\"gpu_arch\":\"${gfx}-${suffix}\",\"tag\":\"${rocm}-${arch}\",\"build_utlx\":${utlx}}")
+            done
+          done
+          if [[ "$FORK_PR" == "true" && ${#builds[@]} -gt 0 ]]; then
+            echo "::error::A fork PR cannot push the images for its Dockerfile change. A maintainer can build them by dispatching PR Test (AMD) with pr_head_sha=${{ github.event.pull_request.head.sha }}, then rerun this job. If main has also changed the Dockerfile since the PR branched, merge main into the PR first, or the dispatch builds a different Dockerfile than this run tests."
+            exit 1
+          fi
+          echo "builds=[$(IFS=,; echo "${builds[*]}")]" >> "$GITHUB_OUTPUT"
+
+  build-pr-image:
+    name: Build ${{ matrix.tag }} image from this PR's Dockerfile
+    needs: [check-dockerfile-change]
+    if: ${{ !cancelled() && needs.check-dockerfile-change.outputs.builds != '' && needs.check-dockerfile-change.outputs.builds != '[]' }}
+    runs-on: amd-docker-scale
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.check-dockerfile-change.outputs.builds) }}
+    env:
+      IMAGE: ${{ needs.check-dockerfile-change.outputs.image }}-${{ matrix.tag }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_head_sha || github.sha }}
+          # The checkout is the build context and ends up in a public image.
+          persist-credentials: false
+
+      # Same build args as the nightly images, but from the checkout. Logging in
+      # only after the build keeps the credentials out of the PR's build steps.
+      - name: Build the image from this PR's Dockerfile
+        run: |
+          docker build . \
+            -f docker/rocm.Dockerfile \
+            --build-arg BRANCH_TYPE=local \
+            --build-arg BUILD_TYPE=all \
+            --build-arg GPU_ARCH=${{ matrix.gpu_arch }} \
+            --build-arg BUILD_UTLX=${{ matrix.build_utlx }} \
+            --build-arg ENABLE_MORI=1 \
+            --build-arg ENABLE_NIXL=1 \
+            --build-arg SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 \
+            --build-arg UBUNTU_MIRROR=https://archive.ubuntu.com \
+            -t "${IMAGE}" \
+            --no-cache
+
+      - name: Login to Docker Hub (test repo)
+        uses: docker/login-action@v3
+        with:
+          username: bingxche
+          password: ${{ secrets.DOCKERHUB_AMD_TEST_TOKEN_BX }}
+
+      - name: Push
+        run: docker push "${IMAGE}"
+
+  check-changes:
+    needs: [call-gate, check-dockerfile-change, build-pr-image]
+    # Skipped when the PR's image could not be built, which skips every GPU job;
+    # pr-test-amd-finish then fails on the image jobs.
+    if: |
+      always() && needs.call-gate.outputs.opted-in != 'false'
+      && !contains(fromJSON('["failure","cancelled"]'), needs.check-dockerfile-change.result)
+      && !contains(fromJSON('["failure","cancelled"]'), needs.build-pr-image.result)
+    runs-on: ubuntu-latest
+    outputs:
+      pr_image: ${{ needs.check-dockerfile-change.outputs.image }}
       main_package: ${{ steps.filter.outputs.main_package || steps.run-mode.outputs.run_all_tests }}
       sgl_kernel: ${{ steps.filter.outputs.sgl_kernel || steps.run-mode.outputs.run_all_tests }}
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
@@ -321,6 +442,7 @@ jobs:
       rocm_version: ${{ matrix.rocm_version }}
       aiter_ref: ${{ inputs.aiter_ref }}
       amd_ci_image: ${{ inputs.amd_ci_image }}
+      pr_image: ${{ needs.check-changes.outputs.pr_image }}
       continue_on_error: true
     secrets: inherit
 
@@ -343,6 +465,8 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -398,6 +522,8 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -436,6 +562,8 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -471,6 +599,8 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -505,6 +635,8 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -568,6 +700,8 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -606,6 +740,8 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -652,6 +788,8 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_head_sha)) && endsWith(github.workflow_ref, '/.github/workflows/pr-test-amd.yml@refs/heads/main') && '["linux-sglang-mi35x-spur"]' || '["linux-mi35x-gpu-1"]') }}
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{matrix.runner}}
     steps:
       - name: Checkout code
@@ -719,6 +857,8 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -754,6 +894,8 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -790,6 +932,8 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -946,6 +1090,8 @@ jobs:
         # 180 min step timeout, and halve the ~2h per-job container pull plus
         # dependency install.
         part: [0, 1]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -1117,6 +1263,8 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
@@ -1164,6 +1312,7 @@ jobs:
       ))
       && needs.call-gate.outputs.opted-in != 'false'
     env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
       RUNNER_LABELS: ${{ format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
     strategy:
       fail-fast: false
@@ -1219,6 +1368,8 @@ jobs:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_head_sha)) && endsWith(github.workflow_ref, '/.github/workflows/pr-test-amd.yml@refs/heads/main') && '["linux-sglang-mi35x-spur"]' || '["linux-mi35x-gpu-8"]') }}
         part: [0]
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{matrix.runner}}
     steps:
       - name: Checkout code
@@ -1289,6 +1440,8 @@ jobs:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: [linux-mi35x-gpu-8.fabric]
 
+    env:
+      AMD_CI_PR_IMAGE: ${{ needs.check-changes.outputs.pr_image }}
     runs-on: ${{matrix.runner}}
 
     steps:
@@ -1423,6 +1576,8 @@ jobs:
     needs:
       [
         call-gate,
+        check-dockerfile-change,
+        build-pr-image,
         check-changes,
 
         base-a-sgl-kernel-unit-test-amd,
