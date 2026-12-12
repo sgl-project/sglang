@@ -1,5 +1,5 @@
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from typing import Dict, Optional, Union
 
 from sglang_simulator.spec.data_type import DataType
@@ -84,9 +84,34 @@ class AcceleratorInfo:
         return _all_accs_
 
     @classmethod
-    def from_config(cls, config: Dict):
-        hw_info = cls.find_by_hw_name(config["name"])
-        return cls(**config) if hw_info is None else hw_info
+    def from_config(cls, config: Dict) -> "AcceleratorInfo":
+        """Build the accelerator named in ``config``.
+
+        A registered name starts from its profile, and every other non-null
+        field in ``config`` overrides that profile, so a variant such as the
+        141 GB H20 needs only ``hbm_capacity_gb``. ``tflops`` entries merge
+        per data type. An unregistered name builds the accelerator from
+        ``config`` alone, and an omitted optional field keeps its default.
+        """
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(config) - known)
+        if unknown:
+            raise ValueError(
+                f"Unknown accelerator fields {unknown}; expected a subset of "
+                f"{sorted(known)}"
+            )
+        overrides = {k: v for k, v in config.items() if v is not None}
+        name = config.get("name")
+        hw_info = cls.find_by_hw_name(name) if name else None
+        if hw_info is None:
+            for required in ("vendor", "hbm_capacity_gb", "hbm_bandwidth_gb"):
+                overrides.setdefault(required, None)
+            return cls(**overrides)
+        overrides.pop("name", None)
+        if "tflops" in overrides:
+            overrides["tflops"] = {**hw_info.tflops, **overrides["tflops"]}
+        # The registry owns ``hw_info`` for a canonical name: never mutate it.
+        return replace(hw_info, **overrides)
 
     def __eq__(self, value):
         if isinstance(value, str):

@@ -357,6 +357,10 @@ A minimal simulator configuration looks like this:
 ```
 
 - `platform` describes the simulated accelerator and storage bandwidth.
+  `accelerator.name` selects a built-in profile such as `h20_sxm`. Other
+  `accelerator` fields override the profile, for example
+  `{"name": "h20_sxm", "hbm_capacity_gb": 141}`; `tflops` entries merge per
+  data type.
 - `predictor` selects forward-latency prediction. For debugging, use
   `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
   Both coefficients are optional. The predictor adds the base to the per-token
