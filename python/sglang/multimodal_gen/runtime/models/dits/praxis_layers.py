@@ -24,6 +24,7 @@ from sglang.kernels.ops.diffusion.sites.bitexact_gate import (
 )
 from sglang.multimodal_gen.configs.models.dits.praxis import PraxisArchConfig
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.numerics_policy import uses_aten_rms_norm
 
 logger = init_logger(__name__)
 
@@ -190,6 +191,7 @@ class GatedAttention(nn.Module):
         self._backend = backend
         self.head_dim = head_dim
         self.num_heads = dim // head_dim
+        self._fuse_qk = head_dim == 128 and uses_aten_rms_norm()
         self.in_proj = QKVProjection(dim, head_dim, self.num_heads, num_kv_heads)
         self.gate_proj = nn.Linear(dim, self.num_heads, bias=False)
         self.q_norm = Fp32RMSNorm(head_dim)
@@ -207,7 +209,7 @@ class GatedAttention(nn.Module):
 
     def _prepare_qk(self, q: Tensor, k: Tensor, rope: Tensor) -> tuple[Tensor, Tensor]:
         if (
-            self.head_dim == 128
+            self._fuse_qk
             and self.q_norm.eps == self.k_norm.eps
             and _GATED_ATTN_QK_GATE.can_attempt_once()
         ):

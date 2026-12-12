@@ -50,7 +50,9 @@ def _sum_sq_half64_fp32_aten(r, rows: tl.constexpr):
     a02, a13 = tl.split(vec)
     a0, a2 = tl.split(a02)
     a1, a3 = tl.split(a13)
-    s = a0 * a0
+    # Multiplies go through mul_rn_f32 so the compiler emits scalar mul.rn.f32
+    # rather than packed f32x2 forms (Triton 3.9 on sm_120).
+    s = mul_rn_f32(a0, a0)
     s = tl.fma(a1, a1, s)
     s = tl.fma(a2, a2, s)
     s = tl.fma(a3, a3, s)
@@ -132,10 +134,13 @@ def _praxis_qk_rope_fp32_rmsnorm128_kernel(
     acc = _fold_sum(acc, BLOCK_H, 4)
     acc = _fold_sum(acc, BLOCK_H, 2)
     acc = _fold_sum(acc, BLOCK_H, 1)
-    rstd = cuda_rsqrtf(acc * (1.0 / HEAD_DIM) + eps)
+    rstd = cuda_rsqrtf(
+        mul_rn_f32(acc, tl.full(acc.shape, 1.0 / HEAD_DIM, tl.float32)) + eps
+    )
 
-    y0 = (r0 * rstd) * w0[None, :]
-    y1 = (r1 * rstd) * w1[None, :]
+    rstd_b = tl.broadcast_to(rstd, r0.shape)
+    y0 = mul_rn_f32(mul_rn_f32(r0, rstd_b), tl.broadcast_to(w0[None, :], r0.shape))
+    y1 = mul_rn_f32(mul_rn_f32(r1, rstd_b), tl.broadcast_to(w1[None, :], r1.shape))
 
     if is_k:
         out_base = ((b * Hkv + hs.to(tl.int64)) * S + s) * HEAD_DIM
@@ -197,11 +202,22 @@ def _praxis_rope_action_rmsnorm64_kernel(
     acc = _fold_sum(acc, BLOCK_H, 4)
     acc = _fold_sum(acc, BLOCK_H, 2)
     acc = _fold_sum(acc, BLOCK_H, 1)
-    rstd = cuda_rsqrtf(acc * (1.0 / HEAD_DIM) + eps)
+    rstd = cuda_rsqrtf(
+        mul_rn_f32(acc, tl.full(acc.shape, 1.0 / HEAD_DIM, tl.float32)) + eps
+    )
 
+    rstd_b = tl.broadcast_to(rstd, r0.shape)
     out_base = ((b * H + hs.to(tl.int64)) * S + s) * HEAD_DIM
-    tl.store(X_out + out_base[:, None] + half_offs[None, :], r0 * rstd, mask)
-    tl.store(X_out + out_base[:, None] + HALF + half_offs[None, :], r1 * rstd, mask)
+    tl.store(
+        X_out + out_base[:, None] + half_offs[None, :],
+        mul_rn_f32(r0, rstd_b),
+        mask,
+    )
+    tl.store(
+        X_out + out_base[:, None] + HALF + half_offs[None, :],
+        mul_rn_f32(r1, rstd_b),
+        mask,
+    )
 
 
 def can_use_praxis_qk_rope_rmsnorm(

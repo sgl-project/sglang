@@ -1,6 +1,7 @@
 """Bit-exact Praxis-1 fused RoPE + RMSNorm + head-transpose tests."""
 
 import sys
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -30,6 +31,14 @@ from sglang.test.kernels.praxis import (
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+def _worker_rms_norm():
+    try:
+        from torch.backends import python_native
+    except ImportError:
+        return nullcontext()
+    return python_native.operations_disabled("_fused_rms_norm")
 
 
 @pytest.fixture
@@ -64,7 +73,10 @@ def test_praxis_qk_rope_rmsnorm_matches_eager(b, s, b_rope, hq, hkv, w_dtype, sc
 
     assert can_use_praxis_qk_rope_rmsnorm(q, k, rope, q_norm.weight, k_norm.weight)
     q_got, k_got = praxis_qk_rope_rmsnorm(q, k, rope, q_norm.weight, k_norm.weight)
-    q_ref, k_ref = eager_gated_qk(q, k, rope, q_norm, k_norm)
+    # The kernel implements ATen's reduction order, not PyTorch's optional
+    # Quack replacement. Change only the oracle, not the kernel under test.
+    with _worker_rms_norm():
+        q_ref, k_ref = eager_gated_qk(q, k, rope, q_norm, k_norm)
     assert q_got.is_contiguous() and k_got.is_contiguous()
     assert torch.equal(q_got, q_ref)
     assert torch.equal(k_got, k_ref)
@@ -101,28 +113,66 @@ def test_praxis_rope_rmsnorm_matches_eager(b, s, b_rope, heads, strided, scale):
     assert torch.equal(got, ref)
 
 
+@pytest.mark.parametrize("worker_policy", [True, False])
 @torch.inference_mode()
-def test_praxis_gated_attention_and_action_expert_fast_path(fresh_gates):
+def test_praxis_gated_attention_fast_path(worker_policy, fresh_gates):
     torch.manual_seed(2)
     device = torch.device("cuda")
 
     # GatedAttention (production head_dim=128, GQA 24:8)
+    with _worker_rms_norm() if worker_policy else nullcontext():
+        attn = (
+            GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
+            .to(device=device, dtype=torch.bfloat16)
+            .eval()
+        )
+        for param in attn.parameters():
+            param.normal_(std=0.05)
+        x = torch.randn(1, 64, 3072, device=device, dtype=torch.bfloat16)
+        rope = praxis_rope_table(1, 64, 128, device)
+        mask = torch.ones(64, 64, device=device, dtype=torch.bool)
+        with patch.object(_GATED_ATTN_QK_GATE, "disabled", True):
+            eager_out = attn(x, rope=rope, mask=mask)
+        fused_out = attn(x, rope=rope, mask=mask)
+    if worker_policy:
+        assert attn._fuse_qk
+        assert _GATED_ATTN_QK_GATE.verified
+    else:
+        assert bool(_GATED_ATTN_QK_GATE.verified) == attn._fuse_qk
+    assert not _GATED_ATTN_QK_GATE.disabled
+    assert torch.equal(fused_out, eager_out)
+
+
+@torch.inference_mode()
+def test_praxis_gated_attention_skips_fusion_when_not_aten_rmsnorm(
+    monkeypatch, fresh_gates
+):
+    from sglang.multimodal_gen.runtime.models.dits import praxis_layers
+
+    monkeypatch.setattr(praxis_layers, "uses_aten_rms_norm", lambda: False)
+    device = torch.device("cuda")
     attn = (
         GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
         .to(device=device, dtype=torch.bfloat16)
         .eval()
     )
+    assert not attn._fuse_qk
     for param in attn.parameters():
         param.normal_(std=0.05)
-    x = torch.randn(1, 64, 3072, device=device, dtype=torch.bfloat16)
-    rope = praxis_rope_table(1, 64, 128, device)
-    mask = torch.ones(64, 64, device=device, dtype=torch.bool)
-    with patch.object(_GATED_ATTN_QK_GATE, "disabled", True):
-        eager_out = attn(x, rope=rope, mask=mask)
-    fused_out = attn(x, rope=rope, mask=mask)
-    assert _GATED_ATTN_QK_GATE.verified
-    assert not _GATED_ATTN_QK_GATE.disabled
-    assert torch.equal(fused_out, eager_out)
+    x = torch.randn(1, 16, 3072, device=device, dtype=torch.bfloat16)
+    rope = praxis_rope_table(1, 16, 128, device)
+    q, k, _ = attn.in_proj(x)
+    expected = attn._eager_qk(q, k, rope)
+    actual = attn._prepare_qk(q, k, rope)
+    assert not _GATED_ATTN_QK_GATE.verified
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a, b)
+
+
+@torch.inference_mode()
+def test_praxis_action_expert_fast_path(fresh_gates):
+    torch.manual_seed(2)
+    device = torch.device("cuda")
 
     # ActionExpertBlock (cross-attention with q_len != kv_len and self-attention)
     for is_cross in (True, False):
@@ -217,7 +267,8 @@ def test_praxis_replay_launches_and_cuda_graph(monkeypatch):
         q_got, k_got = praxis_qk_rope_rmsnorm(
             q2, k2, rope128, q_norm.weight, k_norm.weight
         )
-    q_ref, k_ref = eager_gated_qk(q2, k2, rope128, q_norm, k_norm)
+    with _worker_rms_norm():
+        q_ref, k_ref = eager_gated_qk(q2, k2, rope128, q_norm, k_norm)
     assert torch.equal(q_got, q_ref)
     assert torch.equal(k_got, k_ref)
 
@@ -249,21 +300,22 @@ def test_praxis_gate_skips_first_sight_verify_during_graph_capture(
     monkeypatch, fresh_gates
 ):
     device = torch.device("cuda")
-    attn = (
-        GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
-        .to(device=device, dtype=torch.bfloat16)
-        .eval()
-    )
-    # QKVProjection allocates with torch.empty; garbage NaNs would fail torch.equal.
-    for param in attn.parameters():
-        param.normal_(std=0.05)
-    x = torch.randn(1, 16, 3072, device=device, dtype=torch.bfloat16)
-    rope = praxis_rope_table(1, 16, 128, device)
-    q, k, _ = attn.in_proj(x)
-    expected = attn._eager_qk(q, k, rope)
+    with _worker_rms_norm():
+        attn = (
+            GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
+            .to(device=device, dtype=torch.bfloat16)
+            .eval()
+        )
+        # QKVProjection allocates with torch.empty; garbage NaNs would fail torch.equal.
+        for param in attn.parameters():
+            param.normal_(std=0.05)
+        x = torch.randn(1, 16, 3072, device=device, dtype=torch.bfloat16)
+        rope = praxis_rope_table(1, 16, 128, device)
+        q, k, _ = attn.in_proj(x)
+        expected = attn._eager_qk(q, k, rope)
 
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    actual = attn._prepare_qk(q, k, rope)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        actual = attn._prepare_qk(q, k, rope)
     assert not _GATED_ATTN_QK_GATE.verified
     assert not _GATED_ATTN_QK_GATE.disabled
     for a, b in zip(actual, expected, strict=True):
