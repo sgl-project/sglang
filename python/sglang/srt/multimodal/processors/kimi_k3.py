@@ -741,9 +741,11 @@ class KimiK3ImageProcessor(
 
         # 2. preprocess CPU eager inputs as one batch
         if eager_images:
-            features, sizes, configs, grids = processor.prepare_image_features(
-                eager_images
-            )
+            # Both image paths must cache the normalization tensors on one GPU.
+            with self._on_base_gpu():
+                features, sizes, configs, grids = processor.prepare_image_features(
+                    eager_images
+                )
             for index, feature, size, resize_config, grid in zip(
                 eager_entry_indices, features, sizes, configs, grids
             ):
@@ -996,7 +998,12 @@ class KimiK3ImageProcessor(
 
     def _prepare_image_features(self, images, *, processor=None):
         processor = processor or self._processor
-        features, *rest = processor.prepare_image_features(unwrap_kimi_images(images))
+        # Inline, this runs on the event-loop thread, where the bare "cuda" of
+        # Kimi's GPU preprocessing is cuda:0.
+        with self._on_base_gpu():
+            features, *rest = processor.prepare_image_features(
+                unwrap_kimi_images(images)
+            )
         return [self._cast_pixel_values(feature) for feature in features], *rest
 
     async def process_mm_data_async(
