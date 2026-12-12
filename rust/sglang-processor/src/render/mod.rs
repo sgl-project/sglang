@@ -15,7 +15,7 @@ mod legacy;
 mod loader;
 mod media;
 mod models;
-mod reasoning;
+pub(crate) mod reasoning;
 mod selection;
 mod template;
 mod thinking;
