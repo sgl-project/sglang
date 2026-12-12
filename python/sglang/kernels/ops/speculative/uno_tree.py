@@ -88,7 +88,8 @@ def _candidate_lse_partials_kernel(
         row_inverse_temperature = inverse_temperature
     values *= row_inverse_temperature
     maximum = tl.max(values, axis=0)
-    total = tl.sum(tl.exp(values - maximum), axis=0)
+    safe_maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
+    total = tl.sum(tl.exp(values - safe_maximum), axis=0)
     output = row * NUM_BLOCKS + block
     tl.store(partial_max + output, maximum)
     tl.store(partial_sum + output, total)
