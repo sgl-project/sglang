@@ -37,9 +37,18 @@ class Mm(msgspec.Struct):
     mm_attention_backend: A[
         Optional[str],
         Arg(
-            help="Set multimodal attention backend.",
+            help="Set multimodal attention backend. `auto` (CUDA) times the platform "
+            "default against the other kernels this GPU runs in a vision model's "
+            "first forward, normally the startup warmup, on representative image, "
+            "video and window layouts, and per shape bucket switches only to a kernel "
+            "at least 5% faster back to back and no slower on the GPU, also at the "
+            "bucket's extremes. A bucket first met later runs the default until the "
+            "next start; decisions are kept in SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR. "
+            "`fa2` is PyTorch's bundled FlashAttention-2.",
             choices=[
+                "auto",
                 "sdpa",
+                "fa2",
                 "fa3",
                 "fa4",
                 "triton_attn",
