@@ -283,6 +283,36 @@ SGLang supports various environment variables that can be used to configure its 
 </table>
 
 
+### Idle power on NVIDIA GPUs (`CUDA_DISABLE_PERF_BOOST`)
+
+By default, while a process holds a CUDA context, the NVIDIA driver keeps the GPU's SM clock at its boost frequency, even at 0% utilization. A server with a model loaded therefore draws tens of watts more per idle GPU than an empty GPU does. NVIDIA driver 580 added `CUDA_DISABLE_PERF_BOOST` to turn this off. Set it in the environment that launches SGLang:
+
+```bash
+CUDA_DISABLE_PERF_BOOST=1 sglang serve --model-path MODEL_PATH --port PORT
+```
+
+<Note>
+Set the variable before the server process starts: in the shell, the container environment, or a systemd `Environment=` line. Setting it from Python after importing `sglang` has no effect, because the driver reads it when CUDA initializes in each process. Drivers older than 580 ignore it, and it has no effect on non-NVIDIA devices.
+</Note>
+
+Measured on one H100 SXM (driver 580.178.04, SGLang 1.0.0, Qwen3.8-27B, `--tp 1`, one-token requests):
+
+| Condition | Idle power | Idle SM clock | Warm TTFT (p50) | First request after 30 s idle |
+|---|---|---|---|---|
+| Empty GPU, no server | 72 W | 345 MHz | - | - |
+| SGLang, default | 119 W | 1980 MHz | 49 ms | 55 ms |
+| SGLang, `CUDA_DISABLE_PERF_BOOST=1` | 72 W | 345 MHz | 46 ms | 75 ms |
+
+The trade-off is a short clock ramp: the first requests after an idle period take longer (about +20 ms in this test) while the SM clock returns to boost. Steady-state latency is unchanged. If your traffic is bursty with strict time-to-first-token targets, measure before enabling it.
+
+To see whether a running server is affected, check an idle GPU:
+
+```bash
+nvidia-smi --query-gpu=power.draw,clocks.sm,utilization.gpu --format=csv
+```
+
+An idle GPU at 0% utilization that reports its maximum SM clock is paying this overhead. For measurements on A100, L40S and B200 and on multi-GPU nodes, see [The Model Parking Tax (arXiv:2605.23918)](https://arxiv.org/abs/2605.23918).
+
 ## DeepGEMM Configuration (Advanced Optimization)
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
