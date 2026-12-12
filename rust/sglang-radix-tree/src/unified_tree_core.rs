@@ -196,6 +196,8 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub swa_evicted_seqlen: usize,
     /// The Full-KV-derived boundary whose SWA window this insert should materialize.
     pub swa_branching_seqlen: Option<usize>,
+    /// The insert ends at the page-aligned end of a running request's prompt.
+    pub swa_prompt_end: bool,
     /// The donated mamba slot for the insert target leaf; None on non-mamba trees.
     pub mamba_value: Option<Tensor>,
     /// Host-pool index for a checkpoint that keeps no GPU slot. Mutually
@@ -218,6 +220,7 @@ pub struct InsertCommitParams<'a> {
     pub aligned_key_len: usize,
     pub swa_evicted_seqlen: usize,
     pub swa_branching_seqlen: Option<usize>,
+    pub swa_prompt_end: bool,
     pub mamba_value: Option<&'a Tensor>,
     pub mamba_host_value: Option<&'a Tensor>,
     pub allow_missing_mamba: bool,
@@ -315,6 +318,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     pub(crate) prev_prefix_len: usize,
     swa_evicted_seqlen: usize,
     swa_branching_seqlen: Option<usize>,
+    swa_prompt_end: bool,
     mamba_value: Option<Tensor>,
     mamba_host_value: Option<Tensor>,
     allow_missing_mamba: bool,
@@ -522,6 +526,14 @@ pub struct ComponentState {
     pub(crate) evict_device_pending_num_tokens: usize,
     /// Token budget for the current eviction walk.
     pub(crate) evict_device_request_cnt: usize,
+    /// Whether the SWA walk still passes over branch tails.
+    pub(crate) evict_device_spares_tails: bool,
+    /// Spared nodes to recheck once the running walk ends.
+    pub(crate) evict_device_pending_recheck: Vec<NodeIdx_>,
+    /// The leaf the first pass last handed out, passed if the caller could not free it.
+    pub(crate) evict_device_offered: Option<NodeId>,
+    /// Leaves the caller could not free; the rest of the walk skips them.
+    pub(crate) evict_device_declined: Vec<NodeId>,
     /// The walk evicts this component alone from device leaves, never collapsing
     /// a leaf with its Full value (a joint walk's SWA side).
     pub(crate) evict_device_strip_only: bool,
@@ -886,6 +898,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         state.is_evict_device_ongoing = true;
         state.evict_device_request_cnt = request_cnt;
+        state.evict_device_spares_tails = true;
+        state.evict_device_offered = None;
+        state.evict_device_declined.clear();
         state.evict_device_cursor = None;
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;
@@ -2021,6 +2036,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             prev_prefix_len: params.prev_prefix_len,
             swa_evicted_seqlen: params.swa_evicted_seqlen,
             swa_branching_seqlen: params.swa_branching_seqlen,
+            swa_prompt_end: params.swa_prompt_end,
             mamba_value: params.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: params.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: params.allow_missing_mamba,
@@ -2198,6 +2214,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             prev_prefix_len: state.prev_prefix_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
             swa_branching_seqlen: state.swa_branching_seqlen,
+            swa_prompt_end: state.swa_prompt_end,
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
@@ -2256,6 +2273,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             prev_prefix_len: state.prev_prefix_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
             swa_branching_seqlen: state.swa_branching_seqlen,
+            swa_prompt_end: state.swa_prompt_end,
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
             allow_missing_mamba: state.allow_missing_mamba,
@@ -2394,6 +2412,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             aligned_key_len: state.aligned_key_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
             swa_branching_seqlen: state.swa_branching_seqlen,
+            swa_prompt_end: state.swa_prompt_end,
             mamba_value: state.mamba_value.as_ref(),
             mamba_host_value: state.mamba_host_value.as_ref(),
             allow_missing_mamba: state.allow_missing_mamba,
@@ -3018,7 +3037,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         // SWA victims evict through the SWA walk without collapsing Full leaves.
         self.evict_device_start(SWA, usize::MAX);
-        self.component_state_mut(SWA).evict_device_strip_only = true;
+        let swa = self.component_state_mut(SWA);
+        swa.evict_device_strip_only = true;
+        // The joint order picks each SWA victim, so the walk must not skip past one.
+        swa.evict_device_spares_tails = false;
         let mut heap = BinaryHeap::new();
         for idx in self.evictable_device_leaves.iter() {
             let rank = self.arena.node(idx).id;
@@ -3674,6 +3696,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             "deleting node {node_id} while it is queued for a write-back demote"
         );
         let node_handle = self.arena.node(node_id).id;
+        let parent = self.arena.node(node_id).parent();
         // Arena slots are reused, so discard tracking before freeing the node.
         self.full_coexisting_host_nodes.discard(node_id);
         if let Some(joint_lru) = &mut self.joint_lru {
@@ -3687,6 +3710,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .expect("remove_leaf_from_parent_: a deletable leaf");
         for component in &self.components {
             component.on_node_removed(node_handle);
+        }
+        if let Some(window) = self.try_component_by_type_(SWA) {
+            window.on_leaf_removed(self, parent);
         }
     }
 

@@ -400,6 +400,9 @@ class TreeComponent(ABC):
             self._unmark_session_leaf(session_id, leaf)
         return len(leaves)
 
+    def on_leaf_removed(self, parent: UnifiedTreeNode) -> None:
+        """React to a leaf leaving ``parent``; a no-op unless overridden."""
+
     def discard_deleted_session_leaf(self, node: UnifiedTreeNode) -> None:
         cd = node.component_data[self.component_type]
         for session_id in tuple(cd.session_ids or ()):

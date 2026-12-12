@@ -274,6 +274,7 @@ class UnifiedLRUList:
         tree_components: tuple[ComponentType, ...],
         use_host_ptr: bool = False,
         is_referenced: Optional[Callable[[UnifiedTreeNode], bool]] = None,
+        spare_partition: bool = False,
     ):
         self.component_type = component_type
         # Pointer slot: host LRU uses offset slots so device/host pointers
@@ -297,6 +298,16 @@ class UnifiedLRUList:
                     node.component_data[ct].lock_ref = 1
                     node.component_data[ct].host_lock_ref = 1
             self._add_node_after(self.head, self.mid)
+        # Spare partition: (spared .. tail] holds the nodes a walk passed over,
+        # so the next walk's first pass starts at `spared` instead of rechecking them.
+        self.spared: Optional[UnifiedTreeNode] = None
+        self._spared_ids: set[int] = set()
+        if spare_partition:
+            self.spared = UnifiedTreeNode(tree_components)
+            for ct in tree_components:
+                self.spared.component_data[ct].lock_ref = 1
+                self.spared.component_data[ct].host_lock_ref = 1
+            self._add_node_after(self.tail.lru_prev[self._pt], self.spared)
 
     def _add_node_after(self, prev_node: UnifiedTreeNode, new_node: UnifiedTreeNode):
         pt = self._pt
@@ -318,6 +329,7 @@ class UnifiedLRUList:
         # Clear self pointers to break reference cycles among evicted nodes.
         node.lru_prev[pt] = None
         node.lru_next[pt] = None
+        self._spared_ids.discard(node.id)
 
     def insert_mru(self, node: UnifiedTreeNode):
         assert node.id not in self.cache
@@ -329,6 +341,8 @@ class UnifiedLRUList:
         assert node.id not in self.cache
         self.cache[node.id] = node
         self._add_node_after(prev_node, node)
+        if prev_node.id in self._spared_ids:
+            self._spared_ids.add(node.id)
 
     def remove_node(self, node: UnifiedTreeNode):
         assert node.id in self.cache
@@ -344,6 +358,29 @@ class UnifiedLRUList:
         if self.cursor.lru_prev[self._pt] is not None:
             self._remove_node(self.cursor)
         self._add_node_after(self.tail.lru_prev[self._pt], self.cursor)
+
+    def spare(self, node: UnifiedTreeNode):
+        """Move ``node`` to the most recent end of the spare partition."""
+        self._remove_node(node)
+        self._add_node_after(self.spared, node)
+        self._spared_ids.add(node.id)
+
+    def unspare(self, node: UnifiedTreeNode):
+        """Move a spared ``node`` to the least recent end of the rest of the list."""
+        if node.id in self._spared_ids:
+            self._remove_node(node)
+            self._add_node_after(self.spared.lru_prev[self._pt], node)
+
+    def is_spared(self, node: UnifiedTreeNode) -> bool:
+        return node.id in self._spared_ids
+
+    def first_unspared(self) -> Optional[UnifiedTreeNode]:
+        """The member right after the spare marker toward the head, locked or not;
+        None at the head or at the session partition sentinel."""
+        x = self.spared.lru_prev[self._pt]
+        if x is self.cursor:
+            x = x.lru_prev[self._pt]
+        return None if x is self.head or x is self.mid else x
 
     def cursor_next(self, *, host_lock: bool = False):
         pt = self._pt
@@ -498,6 +535,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for slot in params.tree_slots:
             self._family_slot_ids.setdefault(slot.family, slot_ids[slot.component])
         self._independent_windows = windows_stand_alone(params.tree_slots)
+        self._window_slot_ids = tuple(
+            slot_ids[slot.component]
+            for slot in params.tree_slots
+            if slot.family == TREE_WINDOW
+        )
         self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
@@ -591,7 +633,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self.lru_lists = {
             ct: UnifiedLRUList(
-                ct, self.component_types, is_referenced=self._session_lru_predicate(ct)
+                ct,
+                self.component_types,
+                is_referenced=self._session_lru_predicate(ct),
+                spare_partition=ct in self._window_slot_ids,
             )
             for ct in self.component_types
         }
@@ -1860,6 +1905,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.components_by_type[window].evict_device_start(
             2**63 - 1, collapse_leaves=False
         )
+        # The joint order picks each window victim, so the walk must not skip past one.
+        self.components_by_type[window]._evict_device_spares_tails = False
         heap = [
             self._joint_eviction_entry(node, BASE_COMPONENT_TYPE, node.id)
             for node in self.evictable_device_leaves
@@ -2538,11 +2585,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             component.discard_deleted_session_leaf(node)
 
         key = node.key.child_key(self.page_size)
-        v = node.parent.children.pop(key, None)
+        parent = node.parent
+        v = parent.children.pop(key, None)
         assert v == node
         # Deleted nodes must not linger in duplicate tracking as ghosts.
         self.full_host_duplicates.pop(node.id, None)
         self._unregister_node(node)
+        for window in self._window_slot_ids:
+            self.components_by_type[window].on_leaf_removed(parent)
 
     def _evict_component_and_detach_lru(
         self,
@@ -3707,15 +3757,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         visited: set[int] = set()
         x = lru.head.lru_next[pt]
         prev = lru.head
+        past_spared = False
         while x is not None and x != lru.tail:
             if x.lru_prev[pt] != prev:
                 errors.append(f"[{label}][{ct}] broken prev at node {x.id}")
-            if x is lru.mid or x is lru.cursor:
+            if x is lru.mid or x is lru.cursor or x is lru.spared:
+                past_spared = past_spared or x is lru.spared
                 prev = x
                 x = x.lru_next[pt]
                 continue
             if x.id not in lru.cache:
                 errors.append(f"[{label}][{ct}] node {x.id} in list not cache")
+            if (x.id in lru._spared_ids) != past_spared:
+                errors.append(f"[{label}][{ct}] node {x.id} spare flag mismatch")
             if x.id in visited:
                 errors.append(f"[{label}][{ct}] cycle at node {x.id}")
                 break

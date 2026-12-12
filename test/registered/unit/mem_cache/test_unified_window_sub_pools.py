@@ -442,6 +442,35 @@ class TestThreeWindowTree(CustomTestCase):
         )
         return storage, cache
 
+    def test_a_window_rechecks_a_leaf_another_window_capped_below(self):
+        """Another window's cap splits a new leaf before this window commits it;
+        the leaf it hangs from is still rechecked, so its stale window goes first."""
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        storage, cache = self._cache()
+        a = storage.allocator
+        swa_4 = cache.window_slots()[2]
+
+        def insert(tokens):
+            key = RadixKey(array("q", tokens))
+            value = a.alloc(len(tokens)).clone()
+            return cache.insert(InsertParams(key=key, value=value)).last_device_node
+
+        older_id = insert(list(range(100, 104)))
+        leaf = list(range(200, 204))
+        leaf_id = insert(leaf)
+        insert(list(range(300, 308)))
+        # Spares both one-page windows and frees the stale one, in window_4 only.
+        cache.evict(EvictParams(window_num_tokens={"window_4": 4}))
+        insert(leaf + list(range(400, 432)))
+
+        cache.evict(EvictParams(window_num_tokens={"window_4": 4}))
+        node_of = cache.tree_core.node_by_id
+        self.assertIsNone(node_of(leaf_id).component_data[swa_4].value)
+        self.assertIsNotNone(node_of(older_id).component_data[swa_4].value)
+        cache.sanity_check()
+
     def test_each_window_slot_matches_locks_and_evicts_alone(self):
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,

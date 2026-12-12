@@ -1435,6 +1435,7 @@ class UnifiedRadixCache(BasePrefixCache):
         takes another entry."""
         pending: list[NodeId] = []
         pending_tokens = 0
+        declined_at_full_tokens: Optional[int] = None
         # Nodes whose device slots the queued copies read.
         copied: set[NodeId] = set()
 
@@ -1462,7 +1463,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 tracker[ct] -= pending_tokens
                 if node_id is None:
                     if not made_progress:
-                        break
+                        if (
+                            declined_at_full_tokens is None
+                            or tracker[ct] >= walk_quota
+                            or tracker[BASE_COMPONENT_TYPE] == declined_at_full_tokens
+                        ):
+                            break
+                        # A later leaf eviction may have made host space reclaimable.
+                        self.tree_core.evict_device_end(ct)
+                        self.tree_core.evict_device_start(ct, walk_quota)
+                        declined_at_full_tokens = None
+                        continue
                 elif (
                     pending
                     and self.tree_core.is_backuped(node_id)
@@ -1511,6 +1522,11 @@ class UnifiedRadixCache(BasePrefixCache):
                                 node_id,
                             )
                         else:
+                            if (
+                                declined_at_full_tokens is None
+                                and ct in self.window_slots()
+                            ):
+                                declined_at_full_tokens = tracker[BASE_COMPONENT_TYPE]
                             logger.warning(
                                 "write_back: backup failed under host memory "
                                 "pressure but subtree drop declined (node "
@@ -1897,6 +1913,16 @@ class UnifiedRadixCache(BasePrefixCache):
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+        prompt_key = RadixKey.from_req(
+            req,
+            req.origin_input_ids,
+            is_bigram=self.tree_core.is_eagle,
+        ).page_aligned(self.page_size)
+        # A follow-up that re-renders the reply resumes at the prompt end;
+        # the chunk before the last ends there too when the last is under a page.
+        insert_params.swa_prompt_end = not is_finished and page_aligned_len == len(
+            prompt_key
+        )
 
         insert_params.key = radix_key
         insert_params.value = values
@@ -1949,11 +1975,6 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey.from_req(
-            req,
-            req.origin_input_ids,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE

@@ -18,8 +18,11 @@ struct CellId(usize);
 const HEAD: CellId = CellId(0);
 /// Tail sentinel cell.
 const TAIL: CellId = CellId(1);
+/// Spare sentinel cell: members between it and the tail were passed over by a walk,
+/// so the next walk can start past them.
+const SPARED: CellId = CellId(2);
 /// Table offset: node ids map to cells after the sentinels.
-const OFFSET: usize = 2;
+const OFFSET: usize = 3;
 
 /// One doubly-linked cell; a node's cell lives at `NodeIdx_ + OFFSET`.
 #[derive(Clone, Copy, Default)]
@@ -27,6 +30,8 @@ struct Cell {
     prev: CellId,
     next: CellId,
     in_list: bool,
+    /// Linked inside the spare partition.
+    spared: bool,
 }
 
 /// LRU list over `NodeIdx_`s, with head/tail sentinel cells keeping the link
@@ -35,7 +40,7 @@ struct Cell {
 pub struct UnifiedLRUList {
     /// The (component × tier) value slot whose lock gates this list's walkers.
     slot: ValueSlotIdx,
-    /// Cell table indexed by `NodeIdx_ + OFFSET`; cells 0/1 are the sentinels.
+    /// Cell table indexed by `NodeIdx_ + OFFSET`; cells 0-2 are the sentinels.
     cells: Vec<Cell>,
     /// Number of member cells, excluding the sentinels.
     len: usize,
@@ -50,13 +55,21 @@ impl UnifiedLRUList {
                 // the gated cell accessors admit them.
                 Cell {
                     prev: HEAD,
+                    next: SPARED,
+                    in_list: true,
+                    spared: false,
+                },
+                Cell {
+                    prev: SPARED,
                     next: TAIL,
                     in_list: true,
+                    spared: false,
                 },
                 Cell {
                     prev: HEAD,
                     next: TAIL,
                     in_list: true,
+                    spared: false,
                 },
             ],
             len: 0,
@@ -80,7 +93,9 @@ impl UnifiedLRUList {
         let Cell { prev, next, .. } = *self.cell_(cell);
         self.connect_(prev, next);
         // Unflag the cell; the stale prev/next are never read while unlisted.
-        self.cell_mut_(cell).in_list = false;
+        let unlinked = self.cell_mut_(cell);
+        unlinked.in_list = false;
+        unlinked.spared = false;
         self.len -= 1;
     }
 
@@ -151,7 +166,9 @@ impl UnifiedLRUList {
 
     /// Insert beside an existing member without refreshing its recency.
     pub fn insert_after(&mut self, prev_node_id: NodeIdx_, node_id: NodeIdx_) {
-        self.add_node_after_(Self::cell_of_(prev_node_id), Self::cell_of_(node_id));
+        let (prev, cell) = (Self::cell_of_(prev_node_id), Self::cell_of_(node_id));
+        self.add_node_after_(prev, cell);
+        self.cell_mut_(cell).spared = self.cell_(prev).spared;
     }
 
     /// Remove a member node, resetting its cell; panics if not a member.
@@ -164,6 +181,36 @@ impl UnifiedLRUList {
         let cell = Self::cell_of_(node_id);
         self.remove_node_(cell);
         self.add_node_(cell);
+    }
+
+    /// Move a member node to the most-recent end of the spare partition.
+    pub fn spare(&mut self, node_id: NodeIdx_) {
+        let cell = Self::cell_of_(node_id);
+        self.remove_node_(cell);
+        self.add_node_after_(SPARED, cell);
+        self.cell_mut_(cell).spared = true;
+    }
+
+    /// Move a spared member to the least-recent end of the rest of the list.
+    pub fn unspare(&mut self, node_id: NodeIdx_) {
+        let cell = Self::cell_of_(node_id);
+        if self.in_list_(cell) && self.cell_(cell).spared {
+            self.remove_node_(cell);
+            let prev = self.cell_(SPARED).prev;
+            self.add_node_after_(prev, cell);
+        }
+    }
+
+    /// Whether a member sits in the spare partition.
+    pub fn is_spared(&self, node_id: NodeIdx_) -> bool {
+        let cell = Self::cell_of_(node_id);
+        self.in_list_(cell) && self.cell_(cell).spared
+    }
+
+    /// The member right after the spare marker toward the head, locked or not.
+    pub fn first_unspared(&self) -> Option<NodeIdx_> {
+        let prev = self.cell_(SPARED).prev;
+        (prev != HEAD).then(|| Self::node_of_(prev))
     }
 
     /// Re-rank the `should_include` nodes from `node_id` up to its root
@@ -233,9 +280,11 @@ impl UnifiedLRUList {
     ) -> Option<NodeIdx_> {
         let mut cell = self.cell_(cell).prev;
         while cell != HEAD {
-            let node = Self::node_of_(cell);
-            if pred(node) {
-                return Some(node);
+            if cell != SPARED {
+                let node = Self::node_of_(cell);
+                if pred(node) {
+                    return Some(node);
+                }
             }
             cell = self.cell_(cell).prev;
         }
@@ -285,7 +334,9 @@ impl UnifiedLRUList {
         let mut node_ids = Vec::with_capacity(self.len);
         let mut cell = self.cell_(HEAD).next;
         while cell != TAIL {
-            node_ids.push(Self::node_of_(cell));
+            if cell != SPARED {
+                node_ids.push(Self::node_of_(cell));
+            }
             cell = self.cell_(cell).next;
         }
         node_ids
@@ -298,6 +349,9 @@ impl UnifiedLRUList {
     pub fn iter(&self) -> impl Iterator<Item = NodeIdx_> + '_ {
         let mut cell = self.cell_(HEAD).next;
         std::iter::from_fn(move || {
+            if cell == SPARED {
+                cell = self.cell_(cell).next;
+            }
             if cell == TAIL {
                 return None;
             }
@@ -315,7 +369,18 @@ impl UnifiedLRUList {
         let mut count = 0;
         let mut prev = HEAD;
         let mut cell = self.cells[HEAD.0].next;
+        let mut spared_seen = false;
         while cell != TAIL {
+            if cell == SPARED && !spared_seen {
+                spared_seen = true;
+                assert_eq!(
+                    self.cells[cell.0].prev, prev,
+                    "validate: broken prev link at the spare sentinel"
+                );
+                prev = cell;
+                cell = self.cells[cell.0].next;
+                continue;
+            }
             assert!(
                 cell.0 >= OFFSET && cell.0 < self.cells.len(),
                 "validate: cell {cell:?} out of bounds"
@@ -328,12 +393,17 @@ impl UnifiedLRUList {
                 self.cells[cell.0].in_list,
                 "validate: membership mismatch at cell {cell:?}"
             );
+            assert_eq!(
+                self.cells[cell.0].spared, spared_seen,
+                "validate: spare flag mismatch at cell {cell:?}"
+            );
             count += 1;
             assert!(count <= self.len, "validate: cycle detected");
             prev = cell;
             cell = self.cells[cell.0].next;
         }
         assert_eq!(self.cells[TAIL.0].prev, prev, "validate: broken tail link");
+        assert!(spared_seen, "validate: spare sentinel unlinked");
         assert_eq!(count, self.len, "validate: length mismatch");
         let flagged = self
             .cells
@@ -354,7 +424,17 @@ impl UnifiedLRUList {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut prev = HEAD;
         let mut x = self.cells[HEAD.0].next;
+        let mut spared_seen = false;
         while x != TAIL {
+            if x == SPARED && !spared_seen {
+                spared_seen = true;
+                if self.cells[x.0].prev != prev {
+                    errors.push(format!("{label} broken prev at the spare sentinel"));
+                }
+                prev = x;
+                x = self.cells[x.0].next;
+                continue;
+            }
             if x.0 < OFFSET {
                 errors.push(format!("{label} broken chain: link points at a sentinel"));
                 break;
@@ -372,6 +452,12 @@ impl UnifiedLRUList {
                     Self::node_of_(x)
                 ));
             }
+            if cell.spared != spared_seen {
+                errors.push(format!(
+                    "{label} node {} spare flag mismatch",
+                    Self::node_of_(x)
+                ));
+            }
             if !visited.insert(x.0) {
                 errors.push(format!("{label} cycle at node {}", Self::node_of_(x)));
                 break;
@@ -382,6 +468,9 @@ impl UnifiedLRUList {
         // The tail backlink closes the list onto the last visited member.
         if x == TAIL && self.cells[TAIL.0].prev != prev {
             errors.push(format!("{label} broken tail backlink"));
+        }
+        if x == TAIL && !spared_seen {
+            errors.push(format!("{label} spare sentinel unlinked"));
         }
         // Every flagged member cell must be reachable from the head.
         for (idx, cell) in self.cells.iter().enumerate().skip(OFFSET) {
