@@ -430,6 +430,76 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
         self.assertIs(manager.decode_kv_args_table["decode"], bad)
 
+    def test_mooncake_unified_memory_rejects_mismatched_decode_attn_tp(self):
+        """A unified-memory decode with a different attention TP size must be
+        rejected at registration: with unequal TP the transfer worker takes
+        `send_kvcache_slice`, which splits the single whole-envelope region
+        into `1 // 2 == 0` layers, so no copy is issued and the send reports
+        success with the decode KV never written (sglang#56527)."""
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[0x10000],
+            kv_item_lens=[2 * 1024],
+            kv_layer_ids=[],
+            page_size=2,
+            state_types=[],
+            state_data_ptrs=[],
+            state_item_lens=[],
+            state_layer_ids=[],
+            aux_data_ptrs=[],
+        )
+        manager.is_mla_backend = False
+        manager.is_hybrid_mla_backend = False
+        manager.attn_tp_size = 1
+        manager.pp_size = 1
+        manager.session_lock = threading.Lock()
+        manager.failed_sessions = set()
+        manager.session_failures = defaultdict(int)
+        manager.failed_session_probes = {}
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager.decode_kv_args_table = {}
+        # A Mock transport is enough: `_import_peer` only calls
+        # `import_registration` on it.
+        manager.transport = Mock()
+        manager._peers = {}
+
+        def register(dst_attn_tp_size, requires_dcp_relayout=False):
+            info = SimpleNamespace(
+                mooncake_session_id="decode",
+                dst_kv_ptrs=[0x90000],
+                dst_kv_item_lens=[2 * 512],
+                dst_kv_layer_ids=[],
+                staging_base_ptr=0,
+                dst_state_data_ptrs=[],
+                dst_state_item_lens=[],
+                dst_state_layer_ids=[],
+                dst_aux_ptrs=[],
+                dst_attn_tp_size=dst_attn_tp_size,
+                requires_dcp_relayout=requires_dcp_relayout,
+            )
+            with get_context().override_server_args(enable_unified_memory=True):
+                return manager._publish_peer_registration("decode", info)
+
+        mismatch = register(dst_attn_tp_size=2)
+        self.assertIn("different prefill / decode attention TP sizes", mismatch)
+        self.assertIn("prefill=1", mismatch)
+        self.assertIn("decode=2", mismatch)
+        self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
+        self.assertFalse(manager.state_strides_validated)
+
+        # Same attention TP size still registers cleanly.
+        manager.state_layout_rejections = {}
+        self.assertIsNone(register(dst_attn_tp_size=1))
+        self.assertFalse(manager.state_layout_rejections)
+        self.assertEqual(manager.state_strides_validated, {"decode"})
+
+        # DCP-relayout peers keep their existing exemption.
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        self.assertIsNone(register(dst_attn_tp_size=2, requires_dcp_relayout=True))
+        self.assertFalse(manager.state_layout_rejections)
+
     def test_mooncake_dflash_tp_mismatch_allows_dcp_collapsed_mla_draft(self):
         for collapsed in (False, True):
             with self.subTest(collapsed=collapsed):

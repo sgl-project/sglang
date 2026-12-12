@@ -1015,7 +1015,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
+
+        Unified-memory peers are also rejected here when the decode runs a
+        different attention TP size: a non-MLA decode with unequal TP takes
+        ``send_kvcache_slice``, which splits the single whole-envelope region
+        into ``len(kv_data_ptrs) // 2 == 0`` layers, so no copy is issued and
+        the send reports success with the decode KV never written. MLA
+        decodes take ``send_kvcache`` instead, whose envelope check raises
+        for the same mismatch, so rejecting at registration is consistent
+        for every unified peer. DCP-relayout peers keep their existing
+        exemption: they transfer via ``send_kvcache_dcp``, not the slice
+        path. DSA-layer-split peers keep theirs too: their entries are not
+        paired by this check, as before.
         """
+        if (
+            get_memory().enable_unified_memory
+            and not getattr(info, "requires_dcp_relayout", False)
+            and not get_parallel().enable_dsa_cache_layer_split
+            and getattr(info, "dst_attn_tp_size", None) is not None
+            and self.attn_tp_size != info.dst_attn_tp_size
+        ):
+            return (
+                "--enable-unified-memory does not support different prefill / "
+                f"decode attention TP sizes (prefill={self.attn_tp_size}, "
+                f"decode={info.dst_attn_tp_size}): the whole-envelope state "
+                "cannot be TP-resliced."
+            )
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
