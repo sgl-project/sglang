@@ -274,7 +274,13 @@ class HiCacheFastFile(HiCacheFile):
         ):
             return False
         probe = torch.arange(host_pool.page_size, dtype=torch.int64)
-        return host_pool.get_page_buffer_meta(probe) is not None
+        try:
+            return host_pool.get_page_buffer_meta(probe) is not None
+        except NotImplementedError:
+            # Capability probe: pools that cannot zero-copy (e.g. the Mamba host
+            # pool with registered slot side states) must fall back to the staged
+            # whole-page path, not abort startup.
+            return False
 
     # ----- buffers and vectored I/O ------------------------------------------
 
