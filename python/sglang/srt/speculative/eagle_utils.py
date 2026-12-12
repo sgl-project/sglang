@@ -1361,3 +1361,19 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
         num_needed_tokens=num_new_tokens,
         batch=batch,
     )
+
+
+def eagle_tree_jit_prewarm_builders(inputs) -> list:
+    """`jit_prewarm` provider: the tree build/verify module EAGLE loads on CUDA.
+
+    The module has no template arguments, so its key is known from the algorithm.
+    """
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.srt.utils import is_cuda
+
+    algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+    if not is_cuda() or not algo.is_eagle():
+        return []
+    from sglang.kernels.ops.speculative.tree import _jit_tree_module
+
+    return [_jit_tree_module]
