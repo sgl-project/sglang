@@ -70,7 +70,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -137,15 +137,43 @@ class SchedulerWeightUpdaterManager:
     is_fully_idle: Callable[..., bool]
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
+    # from server args, so the same on every rank
+    has_speculative_draft: bool = False
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
+    # agreed by every TP and PP rank at startup; a stage without the draft sees it too
+    _draft_update_error: Optional[str] = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+        self._draft_update_error = self._shared_draft_update_error()
+
+    def _shared_draft_update_error(self) -> Optional[str]:
+        """The draft's QuACK W4A16 restriction, shared by every rank at startup."""
+        # Gated on server args only, so every rank enters the reduce or none does.
+        # An elastic-EP joiner starts while its peers serve, so it reduces with no one.
+        if (
+            not self.has_speculative_draft
+            or get_device().device != "cuda"
+            or get_exec().moe.is_ep_joiner
+        ):
+            return None
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            quack_w4a16_draft_update_error,
+        )
+
+        parallel = get_parallel()
+        return quack_w4a16_draft_update_error(
+            draft_models=[
+                runner.weight_updater.get_model()
+                for _, runner in self._select_runners("draft")
+            ],
+            groups=(parallel.tp_group, parallel.pp_group),
+        )
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -239,6 +267,9 @@ class SchedulerWeightUpdaterManager:
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
                 return error
+            # a stage that holds no draft has no draft runner to reject below
+            if self._draft_update_error is not None:
+                return self._draft_update_error
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -444,10 +475,10 @@ class SchedulerWeightUpdaterManager:
         runners = self._select_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("plugin_weight_update")
-            if rejection is not None:
-                return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        if error := self._weight_update_error(
+            "plugin_weight_update", recv_req.selector
+        ):
+            return PluginWeightUpdateReqOutput(success=False, message=error)
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,

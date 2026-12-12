@@ -2938,6 +2938,7 @@ class Scheduler(
             is_fully_idle=self.is_fully_idle,
             scheduler=self,
             metrics_collector=self.metrics_collector,
+            has_speculative_draft=not self.spec_algorithm.is_none(),
         )
 
     def init_checkpoint_manager(self) -> None:

@@ -473,6 +473,24 @@ def load_model_with_memory_saver(
     if _is_npu:
         torch.npu.empty_cache()
     monkey_patch_vllm_parallel_state(reverse=True)
+    if device == "cuda":
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        # A draft lives on the last pipeline stage only, so only the target reduces
+        # here (the scheduler shares the draft's flag once both are loaded). An
+        # elastic-EP joiner loads while its peers serve, so it reduces with no one.
+        reduce_over = not is_draft_worker and not get_exec().moe.is_ep_joiner
+        mark_quack_w4a16_model(
+            model=model,
+            groups=(
+                (get_parallel().tp_group, get_parallel().pp_group)
+                if reduce_over
+                else ()
+            ),
+            quantization=model_config.quantization,
+        )
 
     return LoadedModel(
         loader=loader,
