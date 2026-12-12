@@ -741,7 +741,6 @@ class DsparkStepObservers:
     ) -> None:
         self._planner = planner
         self._gamma = int(gamma)
-        self._verify_num_draft_tokens = int(verify_num_draft_tokens)
         self._simulate_acc_len = float(simulate_acc_len)
 
         self._confidence_probe = ConfidenceMetricsProbe(
@@ -767,7 +766,13 @@ class DsparkStepObservers:
                 "SGLANG_SIMULATE_ACC_LEN (simulated correct_len breaks the "
                 "accept-probability bookkeeping of the estimator)."
             )
-        self._sts_collect_path = envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        sts_collect_path = envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        if sts_collect_path and self._simulate_acc_len > 0:
+            raise ValueError(
+                "SGLANG_DSPARK_STS_COLLECT_PATH requires real acceptance results. "
+                "Disable SGLANG_SIMULATE_ACC_LEN to collect STS data."
+            )
+        self._sts_collect_path = sts_collect_path if tp_rank == 0 else ""
         self._sts_recorder: Optional[StsDataRecorder] = None
 
     # --- step lifecycle -------------------------------------------------
@@ -843,9 +848,8 @@ class DsparkStepObservers:
         planner = self._planner
         self._maybe_record_sts_collect(
             confidence_raw=confidence_raw,
-            verify_ids_2d=verify_ids_2d,
-            target_logits=target_logits,
-            bs=bs,
+            num_correct_drafts=num_correct_drafts,
+            verify_lens=layout.verify_lens if layout is not None else None,
         )
         self._confidence_probe.maybe_observe(
             carries_confidence=planner.carries_confidence,
@@ -930,13 +934,10 @@ class DsparkStepObservers:
         self,
         *,
         confidence_raw: Optional[torch.Tensor],
-        verify_ids_2d: torch.Tensor,
-        target_logits: Optional[torch.Tensor],
-        bs: int,
+        num_correct_drafts: torch.Tensor,
+        verify_lens: Optional[torch.Tensor],
     ) -> None:
-        if not self._sts_collect_path:
-            return
-        if confidence_raw is None:
+        if not self._sts_collect_path or confidence_raw is None:
             return
         if self._sts_recorder is None:
             self._sts_recorder = StsDataRecorder(
@@ -944,14 +945,8 @@ class DsparkStepObservers:
                 gamma=self._gamma,
                 flush_every=_STS_COLLECT_FLUSH_EVERY,
             )
-        target_predict = torch.argmax(target_logits, dim=-1).view(
-            bs, self._verify_num_draft_tokens
-        )
-        num_correct_drafts, _ = compute_dflash_correct_drafts_and_bonus(
-            candidates=verify_ids_2d,
-            target_predict=target_predict,
-        )
         self._sts_recorder.record(
             confidence_raw=confidence_raw,
             num_correct_drafts=num_correct_drafts,
+            verify_lens=verify_lens,
         )
