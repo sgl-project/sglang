@@ -1345,17 +1345,21 @@ class TestRustServerExtension(CustomTestCase):
             patch.object(RustServer, "_load_extension", return_value=extension),
             patch.object(RustServer, "_resolve_multimodal") as resolve_mm,
         ):
-            # The scheduler only starts its receiver for this backend.
+            # The scheduler starts no receiver for this backend.
             with self.assertRaisesRegex(RuntimeError, "zmq_to_scheduler"):
                 RustServer.launch(scheduler)
             extension.Server.assert_not_called()
 
-            disagg.encoder_transfer_backend = "zmq_to_scheduler"
-            instance = RustServer.launch(scheduler)
-            self.assertFalse(instance._multimodal_enabled)
-            self.assertEqual(instance._allowed_encoder_urls, {"http://e1:30000"})
-            instance.server.start_mm_workers.assert_not_called()
-            resolve_mm.assert_not_called()
+            for backend in ("zmq_to_scheduler", "mooncake", "nixl"):
+                with self.subTest(backend=backend):
+                    disagg.encoder_transfer_backend = backend
+                    instance = RustServer.launch(scheduler)
+                    self.assertFalse(instance._multimodal_enabled)
+                    self.assertEqual(
+                        instance._allowed_encoder_urls, {"http://e1:30000"}
+                    )
+                    instance.server.start_mm_workers.assert_not_called()
+                    resolve_mm.assert_not_called()
 
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality

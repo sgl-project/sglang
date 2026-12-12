@@ -6537,9 +6537,12 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
     def test_external_encoder_handoff_allows_language_only_on_the_rust_server(self):
         with envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.override(True):
             self._resolve(["--language-only"])
-            self._resolve(
-                ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
-            )
+            # Every backend whose receiver runs on the scheduler ranks.
+            for backend in ("zmq_to_scheduler", "mooncake", "nixl"):
+                with self.subTest(backend=backend):
+                    self._resolve(
+                        ["--language-only", "--encoder-transfer-backend", backend]
+                    )
             for flags, rust, error in (
                 ([], True, "requires --language-only"),
                 (["--language-only"], False, "requires --language-only"),
