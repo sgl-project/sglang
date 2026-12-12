@@ -12,6 +12,7 @@ from sglang.multimodal_gen.configs.sample.minimax_h3 import PiH3SamplingParams
 from sglang.multimodal_gen.registry import get_model_info
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _diffusers_h3_checkpoint,
+    _dwd_varlen_attention_available,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_dwd import (
     MiniMaxH3DWDNormOut,
@@ -120,7 +121,10 @@ def test_dwd_norm_out_takes_scale_then_shift() -> None:
     torch.testing.assert_close(out, expected.to(torch.bfloat16))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="varlen attention needs CUDA")
+@pytest.mark.skipif(
+    not _dwd_varlen_attention_available(),
+    reason="the DWD head needs torch's CUDA varlen attention",
+)
 def test_dwd_refiner_frame_layout() -> None:
     refiner = MiniMaxH3DWDPixelRefiner(64, (4, 32, 32), 5, num_layers=2)
     for param in refiner.parameters():
