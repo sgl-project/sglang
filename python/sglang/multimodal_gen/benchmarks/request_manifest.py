@@ -70,7 +70,7 @@ def _is_url(value: str) -> bool:
 
 
 def _resolve_image_paths(value: Any, base_dir: Path, line_number: int) -> Any:
-    if isinstance(value, str):
+    if isinstance(value, str) and value:
         image_paths = [value]
         return_scalar = True
     elif (
@@ -86,10 +86,18 @@ def _resolve_image_paths(value: Any, base_dir: Path, line_number: int) -> Any:
             "string or list of strings"
         )
 
-    resolved = [
-        item if _is_url(item) else str((base_dir / item).resolve())
-        for item in image_paths
-    ]
+    resolved = []
+    for item in image_paths:
+        if _is_url(item):
+            resolved.append(item)
+            continue
+        image_path = (base_dir / item).resolve()
+        if not image_path.is_file():
+            raise ValueError(
+                f"Manifest line {line_number}: image_paths entry {item!r} is not "
+                f"an existing file: {image_path}"
+            )
+        resolved.append(str(image_path))
     return resolved[0] if return_scalar else resolved
 
 
