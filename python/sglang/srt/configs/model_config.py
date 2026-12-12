@@ -1637,25 +1637,11 @@ class ModelConfig:
     @cached_property
     def draft_full_attention_layer_ids(self) -> list[int]:
         """Draft layers routed to the attention backend, including sliding-window layers."""
-        if not self.is_draft_model:
-            return []
-        if self._is_dflash_draft:
-            from sglang.srt.configs.hybrid_arch import mambaish_config
+        if not self.draft_state_layer_ids:
+            return [0]
+        from sglang.srt.configs.hybrid_arch import mambaish_config
 
-            state_config = mambaish_config(self)
-            if state_config is not None:
-                return sorted(state_config.full_attention_layer_ids)
-            return list(range(self.hf_text_config.num_hidden_layers))
-
-        if _is_listed_hybrid_swa_model(
-            self.hf_config.architectures, self.hf_text_config
-        ):
-            swa_ids, full_ids = get_hybrid_layer_ids(
-                self.hf_config.architectures, self.hf_text_config
-            )
-            if swa_ids is not None:
-                return sorted(full_ids + swa_ids)
-        return [0]
+        return sorted(mambaish_config(self).full_attention_layer_ids)
 
     @property
     def has_asymmetric_kv(self) -> bool:

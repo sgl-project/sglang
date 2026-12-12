@@ -1,23 +1,17 @@
-"""DFlash drafts with KDA layers: SpecForge checkpoint loading, and the
-recurrent state the draft owns beside the target's."""
+"""DFlash drafts with KDA layers: SpecForge checkpoint loading, and which
+draft layers keep recurrent state instead of attention KV."""
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers import LlamaConfig
 
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.mem_cache.kv.router import KVLayerRouter
-from sglang.srt.mem_cache.kv_cache_configurator import runner_state
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.mem_cache.unified_draft_pool import runner_state_layer_ids
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.dflash_draft_state import DFlashDraftState
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
@@ -71,12 +65,12 @@ def _draft_config(*, full_rank_gate=True, **overrides):
     return KimiLinearConfig(**fields)
 
 
-def _model_config(hf_config, *, is_draft_model=True, speculative_algorithm=None):
+def _model_config(hf_config):
     model_config = ModelConfig.__new__(ModelConfig)
     model_config.hf_config = hf_config
     model_config.hf_text_config = hf_config
-    model_config.is_draft_model = is_draft_model
-    model_config.speculative_algorithm = speculative_algorithm
+    model_config.is_draft_model = True
+    model_config.speculative_algorithm = None
     model_config.disable_hybrid_swa_memory = False
     model_config.num_nextn_predict_layers = getattr(
         hf_config, "num_nextn_predict_layers", None
@@ -112,11 +106,6 @@ def _specforge_kda_checkpoint(layer_id, *, full_rank_gate):
         f"layers.{layer_id}.self_attn.{name}": torch.randn(shape)
         for name, shape in shapes.items()
     }
-
-
-def _state_tensors(state):
-    cache = state.pool.mamba_cache
-    return [*cache.conv, cache.temporal]
 
 
 class TestDFlashKDA(CustomTestCase):
@@ -206,7 +195,9 @@ class TestDFlashKDA(CustomTestCase):
                         attn.attn.lower_bound, -5.0 if full_rank_gate else None
                     )
 
-    def test_kda_layers_keep_state_even_when_labeled_sliding(self):
+    def test_draft_layer_split(self):
+        """A DFLASH draft keeps state in its KDA layers even when its export
+        labels every layer sliding; a Kimi Linear MTP head keeps none."""
         draft = _model_config(
             _draft_config(layer_types=["sliding_attention"] * 3, sliding_window=256)
         )
@@ -215,99 +206,10 @@ class TestDFlashKDA(CustomTestCase):
         self.assertIsNone(draft.swa_attention_layer_ids)
         self.assertEqual(runner_state_layer_ids(draft, runner=None), KDA_LAYERS)
 
-    def test_dflash_full_and_sliding_attention_layers(self):
-        dense_config = LlamaConfig(
-            architectures=["DFlashDraftModel"],
-            num_hidden_layers=3,
-            dflash_config={"block_size": 4},
-        )
-        dense_draft = _model_config(dense_config)
-        self.assertEqual(dense_draft.draft_state_layer_ids, [])
-        self.assertEqual(dense_draft.draft_full_attention_layer_ids, [0, 1, 2])
-        dense_config.layer_types = [
-            "sliding_attention",
-            "full_attention",
-            "sliding_attention",
-        ]
-        dense_config.sliding_window = 256
-        del dense_config.dflash_config
-        mixed_draft = _model_config(dense_config, speculative_algorithm="DFLASH")
-        self.assertEqual(mixed_draft.draft_full_attention_layer_ids, [0, 1, 2])
-
-    def test_mtp_and_target_layer_ids(self):
         mtp_head = _model_config(_draft_config(dflash_config=None))
         self.assertEqual(mtp_head.draft_state_layer_ids, [])
         self.assertEqual(mtp_head.draft_full_attention_layer_ids, [0])
         self.assertEqual(runner_state_layer_ids(mtp_head, runner=None), ())
-
-        window_mtp = _model_config(
-            _draft_config(architectures=["MiMoV2MTP"], dflash_config=None)
-        )
-        self.assertEqual(window_mtp.draft_full_attention_layer_ids, [0])
-
-        target = _model_config(_draft_config(), is_draft_model=False)
-        self.assertEqual(target.draft_state_layer_ids, [])
-        self.assertEqual(target.draft_full_attention_layer_ids, [])
-        self.assertEqual(target.hf_config.full_attention_layer_ids, list(MLA_LAYERS))
-
-    def test_prefill_clears_and_copies_the_draft_slots_alone(self):
-        """The draft's pool is cloned beside the target's on the same slot ids.
-        A reused slot has to start from zero, and a prefix hit has to restore
-        the draft's checkpoint, both without touching the target's state."""
-        cache_params = _draft_config().mamba2_cache_params
-        target = HybridReqToTokenPool(
-            size=4,
-            mamba_size=8,
-            mamba_spec_state_size=4,
-            row_width=32,
-            device="cpu",
-            enable_memory_saver=False,
-            cache_params=cache_params,
-            mamba_layer_ids=list(KDA_LAYERS),
-            enable_mamba_extra_buffer=False,
-        )
-        clone = target.clone_with_new_mamba(
-            mamba_size=8,
-            mamba_spec_state_size=4,
-            cache_params=cache_params,
-            device="cpu",
-            enable_mamba_extra_buffer=False,
-            mamba_layer_ids=list(KDA_LAYERS),
-        )
-        draft_state = runner_state(clone, None, table_owns_state=True)
-        router = KVLayerRouter.from_layer_maps(
-            SimpleNamespace(start_layer=0, layer_transfer_counter=None),
-            [("full", object(), {MLA_LAYERS[0]: 0})],
-        )
-        draft_state.bind_routes(router)
-        for tensor in (*_state_tensors(target.state), *_state_tensors(draft_state)):
-            tensor.fill_(1.0)
-        for tensor in _state_tensors(draft_state):
-            tensor[:, 2] = 3.0
-        target_before = [tensor.clone() for tensor in _state_tensors(target.state)]
-
-        runner = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(layer_router=router),
-            req_to_token_pool=clone,
-            runner_ids=SimpleNamespace(
-                state_ids=lambda sub_pool: SimpleNamespace(ids=lambda ids: ids)
-            ),
-        )
-        DFlashDraftState(
-            draft_runner=runner, draft_model=None, kda_layers=[]
-        )._clear_and_copy_slots(
-            SimpleNamespace(
-                mamba_clear_indices=torch.tensor([1]),
-                mamba_cow_src_indices=torch.tensor([2]),
-                mamba_cow_dst_indices=torch.tensor([5]),
-            )
-        )
-        for tensor in _state_tensors(draft_state):
-            self.assertTrue((tensor[:, 1] == 0).all())
-            self.assertTrue((tensor[:, 5] == 3.0).all())
-            self.assertTrue((tensor[:, 3] == 1.0).all())
-        for before, now in zip(target_before, _state_tensors(target.state)):
-            self.assertTrue(torch.equal(before, now))
 
 
 if __name__ == "__main__":

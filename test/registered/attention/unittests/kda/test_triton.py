@@ -158,9 +158,9 @@ class TestTritonKDABackendCorrectness(CustomTestCase):
         ),
     )
 
-    # A DFLASH draft's KDA layers: (case, rows of the block the target commits).
-    DFLASH_DRAFT_ROUND_CASES = (
-        (
+    def test_dflash_draft_round(self):
+        run_kda_dflash_draft_round_case(
+            self,
             KDAAttentionCase(
                 name="runner_dflash_draft_round_kda",
                 backend="triton",
@@ -171,14 +171,8 @@ class TestTritonKDABackendCorrectness(CustomTestCase):
                 prefix_lens=(0, 5, 9),
                 extend_lens=(4, 4, 4),
             ),
-            (4, 1, 3),
-        ),
-    )
-
-    def test_dflash_draft_round_cases(self):
-        for case, commit_lens in self.DFLASH_DRAFT_ROUND_CASES:
-            with self.subTest(case=case.name, commit_lens=commit_lens):
-                run_kda_dflash_draft_round_case(self, case, commit_lens=commit_lens)
+            commit_lens=(4, 1, 3),
+        )
 
     def test_projected_kda_attention_cases(self):
         for case in self.CASES:
