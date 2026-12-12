@@ -16,6 +16,13 @@ from typing import Optional, Sequence, Tuple
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.layout.token_major import (
+    ROW_ALIGN_BYTES,
+    DenseEntryLayout,
+    align_entry_bytes,
+    align_part_offset,
+)
+
 # How the planner lays a unit out: token entries side by side; token entries
 # holding a draft replicated over DCP ranks; a page of one region per layer and
 # family; one typed slot (state and request sub-pools).
@@ -264,3 +271,62 @@ def identity(
         body["producer"] = producer
     encoded = msgspec.json.encode(body, enc_hook=encode_dtype)
     return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def _check_row_alignment(sub_pool: str, **row_bytes: int) -> None:
+    """Entry parts are laid out in ROW_ALIGN_BYTES units; a model whose
+    per-rank rows are not cannot use the unified pool."""
+    for part, nbytes in row_bytes.items():
+        if nbytes % ROW_ALIGN_BYTES:
+            raise ValueError(
+                f"--enable-unified-memory needs every per-rank KV row to be a "
+                f"multiple of {ROW_ALIGN_BYTES} bytes; sub-pool {sub_pool!r} has a "
+                f"{nbytes}-byte {part} row. Run this model without "
+                "--enable-unified-memory."
+            )
+
+
+def replicated_token_layout(parts, region):
+    """Keep target rows intact across equal-width replicated draft entries.
+
+    Target rows are greedily balanced across the replicas' padding prefixes.
+    A target token strides over every replica; draft tokens stride over one.
+    """
+    replicas = region.token_replicas
+    used = [0] * replicas
+    offsets = {p.name: [None] * p.layer_num for p in parts}
+    rows = sorted(
+        (
+            (p.row_bytes(), p.name, layer, p)
+            for p in parts
+            for layer in range(p.layer_num)
+        ),
+        key=lambda row: (-row[0], row[1], row[2]),
+    )
+    for nbytes, name, layer, part in rows:
+        bucket = min(range(replicas), key=used.__getitem__)
+        offsets[name][layer] = (bucket, used[bucket])
+        used[bucket] += align_part_offset(nbytes)
+    prefix = max(used)
+    stride = align_entry_bytes(prefix + region.entry_bytes())
+    target = tuple(
+        msgspec.structs.replace(
+            p,
+            layer_offsets=tuple(
+                bucket * stride + offset for bucket, offset in offsets[p.name]
+            ),
+        )
+        for p in parts
+    )
+    draft = region.parts(prefix)
+    all_draft = tuple(
+        msgspec.structs.replace(
+            p, name=f"{p.name}.{r}", offset_bytes=p.offset_bytes + r * stride
+        )
+        for r in range(replicas)
+        for p in draft
+    )
+    return (
+        DenseEntryLayout(entry_bytes=stride * replicas, parts=target + all_draft),
+        DenseEntryLayout(entry_bytes=stride, parts=draft),
+    )

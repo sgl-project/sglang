@@ -14,27 +14,13 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     TypeRows,
     UnitLayout,
     flat_rows,
+    replicated_token_layout,
 )
 from sglang.srt.mem_cache.layout.fused_draft import DraftRegion, MLADraftRegion
 from sglang.srt.mem_cache.layout.token_major import (
-    ROW_ALIGN_BYTES,
     DensePart,
-    replicated_token_layout,
     store_dtype_for,
 )
-
-
-def _check_row_alignment(sub_pool: str, **row_bytes: int) -> None:
-    """Entry parts are laid out in ROW_ALIGN_BYTES units; a model whose
-    per-rank rows are not cannot use the unified pool."""
-    for part, nbytes in row_bytes.items():
-        if nbytes % ROW_ALIGN_BYTES:
-            raise ValueError(
-                f"--enable-unified-memory needs every per-rank KV row to be a "
-                f"multiple of {ROW_ALIGN_BYTES} bytes; sub-pool {sub_pool!r} has a "
-                f"{nbytes}-byte {part} row. Run this model without "
-                "--enable-unified-memory."
-            )
 
 
 def check_physical_id_bound(*, sub_pool: str, n_rows: int) -> None:
