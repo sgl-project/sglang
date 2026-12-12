@@ -1,6 +1,6 @@
 """Run the benchmark through the Rust client (``sglang-bench``).
 
-The Python client in :mod:`sglang.benchmark.serving` drives every request and
+The Python client in :mod:`sglang.benchmark.server_traffic` drives every request and
 parses every response stream on one asyncio thread, so past a few thousand
 concurrent streams it, not the server, caps the measured throughput. The Rust
 client parses each stream on a Tokio worker thread instead. It reports the same
@@ -12,7 +12,7 @@ Two ways in:
 * ``python -m sglang.benchmark.rust_client --help`` forwards the command line
   to the Rust client, which owns the flag definitions. This path imports no
   model tooling, so it starts in well under a second.
-* ``python -m sglang.benchmark.serving --rust-client ...`` routes an
+* ``python -m sglang.benchmark.server_traffic --rust-client ...`` routes an
   already-parsed argument namespace here, for callers on the existing entry
   point.
 
@@ -53,7 +53,7 @@ SUPPORTED_DATASETS = frozenset({"random", "random-ids", "sharegpt"})
 #: needing conversion is handled in :func:`build_config`.
 _DIRECT_FIELDS = (
     "backend",
-    # Rust-only: ``http`` (default) or ``grpc``. `serving.py` has no such
+    # Rust-only: ``http`` (default) or ``grpc``. `server_traffic.py` has no such
     # flag, so this arrives only from a programmatic caller.
     "protocol",
     "base_url",
@@ -158,7 +158,7 @@ def build_config(args: Any) -> Dict[str, Any]:
 
     # The Rust flag takes a string so it can carry `inf`, which JSON cannot.
     rate = getattr(args, "request_rate", float("inf"))
-    config["request_rate"] = "inf" if rate is None or math.isinf(rate) else str(rate)
+    config["request_rate"] = "inf" if rate is None or rate == math.inf else str(rate)
 
     # The Python flag spells a header `Key=Value`; the Rust one `Key: Value`.
     config["headers"] = list(_as_headers(getattr(args, "header", None)))

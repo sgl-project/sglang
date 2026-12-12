@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import torch
@@ -81,6 +82,57 @@ def _align_fp4_moe_weights_for_flashinfer_trtllm(layer) -> None:
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c.contiguous())
 
 
+logger = logging.getLogger(__name__)
+_LOGGED_EXPERT_PATHS = set()
+# Devices with a repacked fused W4A16 layer whose kernels' shared workspace is not
+# allocated yet: init_fused_w4a16_runtime() allocates it once loading has ended.
+_PENDING_RUNTIME_DEVICES = set()
+
+
+def init_fused_w4a16_runtime() -> None:
+    """Allocate the fused W4A16 kernels' shared workspace (~1 GiB) once per device
+    that repacked a layer, sized for the largest SP chunk. The model calls it after
+    loading, when every post-load staging context has released its layer's native
+    expert weights, so it never adds to a layer's two copies, for any number of
+    fused layers."""
+    if not _PENDING_RUNTIME_DEVICES:
+        return
+    from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
+        init_runtime,
+    )
+    from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+    from sglang.srt.layers.muse_spark.muse_spark_sp_experts import max_tokens
+    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+    saver = TorchMemorySaverAdapter.create(
+        enable=get_exec().features.enable_memory_saver
+    )
+    for device in _PENDING_RUNTIME_DEVICES:
+        init_runtime(
+            device, max_tokens(), scratch_region=saver.region(GPU_MEMORY_TYPE_WEIGHTS)
+        )
+    _PENDING_RUNTIME_DEVICES.clear()
+
+
+def _log_expert_path(layer) -> None:
+    """Once per path on TP rank 0: which kernels the Muse Spark routed experts run
+    (every MoE layer shares the shape, so one line covers the model)."""
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+    from sglang.srt.runtime_context import get_parallel
+
+    if not isinstance(layer, MuseSpark1xFp4Experts) or get_parallel().tp_rank != 0:
+        return
+    path = (
+        "fused W4A16"
+        if layer.use_fused_w4a16
+        else f"Marlin W4A16, not the fused W4A16 kernels: {layer.fused_w4a16_blocker}"
+    )
+    if path not in _LOGGED_EXPERT_PATHS:
+        _LOGGED_EXPERT_PATHS.add(path)
+        logger.info("Muse Spark routed experts: %s", path)
+
+
 class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     """Prepare Muse FP4 experts without process-global mutation or duplication."""
 
@@ -138,10 +190,82 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 delattr(layer, native)
         return result
 
+    def _process_weights_for_fused_w4a16(self, layer) -> bool:
+        """False: unsupported. Gate/up use the gate's BF16-rounded global scale, as Marlin."""
+        from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
+            repack_nvfp4_experts,
+            scales_supported,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        w13_scale, w2_scale = (
+            layer.gate_up_proj_weight_scale,
+            layer.down_proj_weight_scale,
+        )
+        device = w13_scale.device
+        # Return the previous fused layer's native experts (freed when its staging
+        # context exited) to the driver before this repack allocates; reused for the
+        # repacked copies instead, their segments fragment (~13 GB less free memory).
+        torch.cuda.empty_cache()
+        # one path on all ranks
+        ok = torch.tensor(
+            [int(scales_supported(w13_scale, w2_scale))], device=w13_scale.device
+        )
+        torch.distributed.all_reduce(
+            ok,
+            op=torch.distributed.ReduceOp.MIN,
+            group=get_parallel().tp_group.device_group,
+        )
+        if not ok.item():
+            return False
+        w13 = repack_nvfp4_experts(layer.gate_up_proj, w13_scale, gate_up=True)
+        w2 = repack_nvfp4_experts(layer.down_proj, w2_scale, gate_up=False)
+        gs13 = layer.gate_up_proj_weight_scale_2
+        gs13 = (
+            (gs13[:, 0] if gs13.dim() == 2 else gs13)
+            .to(torch.bfloat16)
+            .float()
+            .contiguous()
+        )
+        gs2 = layer.down_proj_weight_scale_2.to(torch.bfloat16).float().contiguous()
+        for _, native in self._MARLIN_PARAM_ALIASES:
+            # The post-load staging context still references the native weight; it
+            # is freed when that context exits, right after this hook. The repack
+            # above already held both copies, so freeing it here lowers no peak.
+            layer._parameters.pop(native)
+        for name, value in (
+            ("w13_weight", w13),
+            ("w2_weight", w2),
+            ("w13_weight_scale_2", gs13),
+            ("w2_weight_scale_2", gs2),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(value, requires_grad=False)
+            )
+        setup = layer.dynamic_guest_setup
+        torch.cuda.empty_cache()
+        _PENDING_RUNTIME_DEVICES.add(device)
+        if setup is not None:
+            setup.on_repacked()
+        return True
+
     def process_weights_after_loading(self, layer):
         """Prepare the TRT-LLM layout from native HF parameters in place."""
         backend = getattr(self, "_moe_runner_backend", None)
+        if getattr(layer, "use_fused_w4a16", False):
+            layer.set_post_expert_norm(layer.post_expert_norm)
+            if not layer._fused_w4a16_ready():
+                layer.fused_w4a16_blocker = "the post-expert norm is not the fused form"
+            elif not self._process_weights_for_fused_w4a16(layer):
+                layer.fused_w4a16_blocker = (
+                    "the expert weight scales are outside the fused kernel's range"
+                )
+            layer.use_fused_w4a16 = layer.fused_w4a16_blocker is None
+            if layer.use_fused_w4a16:
+                _log_expert_path(layer)
+                return None
         if backend is not None and backend.is_marlin():
+            _log_expert_path(layer)
             return self._process_weights_for_marlin(layer)
         input_scale = layer.gate_up_proj_input_scale.max().float()
         output_scale = layer.down_proj_input_scale.max().float()

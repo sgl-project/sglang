@@ -15,9 +15,11 @@ from sglang.srt.layers.moe.topk import (
     apply_routing_simulation,
     routing_simulation_enabled,
 )
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils import get_device_sm
+
+_device_sm = get_device_sm()
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
@@ -149,6 +151,9 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         num_tokens,
         id(bound) if bound is not None else None,
         id(image_input_ids) if image_input_ids is not None else None,
+        # A graph captured inside a forward (decoder replay tail) builds its own
+        # masks; ones from its eager warm-up runs would not be rebuilt on replay.
+        isinstance(cache, dict) and torch.cuda.is_current_stream_capturing(),
     )
     if isinstance(cache, dict):
         hit = cache.get(key)

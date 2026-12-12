@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.sampling import softmax_sample as sampling_softmax_sample
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -123,11 +124,14 @@ class MultiLayerEagleDraftExtendInputBuffers(ForwardInputBuffers):
     next_token_logits_buffer: torch.Tensor
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
-    # Rejection sampling with the single-CG runner only, else None (the presence
-    # of draft_probs selects the in-graph proposal branch in _run_step_body).
+    # Set when the graphs sample the rejection-sampling proposal (see
+    # samples_in_graph), else None; draft_probs selects that branch in
+    # _run_step_body. sampling_seeds is also None without deterministic inference.
     temperatures: Optional[torch.Tensor]
     draft_probs: Optional[torch.Tensor]
-    sampling_seed: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
+    # Only with the fused proposal (the worker's use_fused_draft_sample), else None.
+    top_ks: Optional[torch.Tensor]
 
 
 class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
@@ -374,12 +378,20 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         ret.topk_p, ret.topk_index = fast_topk(probs, self.topk, dim=-1)
 
     def _sample_draft_proposal(self, ret, bs: int):
-        """In-graph Leviathan proposal (single-CG runner + rejection sampling):
+        """In-graph Leviathan proposal (rejection sampling with topk 1):
         q = softmax(logits / T) written straight into this step's draft_probs
         slot, then X ~ q. The accept test coin*q(X) < p(X) is unbiased only if
         q is exactly the distribution X was drawn from -- q here IS the
         stashed tensor."""
         buffers = self.buffers
+        if self.eagle_worker.use_fused_draft_sample:
+            _, ret.topk_p, ret.topk_index = sampling_softmax_sample(
+                self._select_step_logits(ret, bs),
+                buffers.temperatures[:bs],
+                top_ks=buffers.top_ks[:bs],
+                out=buffers.draft_probs[:bs, self.step],
+            )
+            return
         probs = wide_row_softmax_triton(
             self._select_step_logits(ret, bs),
             buffers.temperatures[:bs],
@@ -388,9 +400,9 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         ret.topk_p, ret.topk_index = fast_sample(
             probs,
             num_samples=1,
-            sampling_seed=(
-                buffers.sampling_seed[:bs]
-                if buffers.sampling_seed is not None
+            sampling_seeds=(
+                buffers.sampling_seeds[:bs]
+                if buffers.sampling_seeds is not None
                 else None
             ),
             positions=buffers.seq_lens[:bs],
@@ -540,11 +552,21 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 
     Not itself a DecodeCudaGraphRunner -- it only routes work to the per-step
     runners.
+
+    Under rejection sampling with topk 1, each step's graph also draws the
+    proposal X ~ q (_sample_draft_proposal) and writes q into
+    buffers.draft_probs; prepare() stages the temperatures and sampling seeds
+    sampling_info cannot deliver in-graph. Seeded draws are keyed by request
+    position and draft step; unseeded draws use the graph-registered Philox
+    generator, so each replay gets fresh draws.
     """
 
     rotates_in_graph = False
+    captures_proposal = True
 
     def __init__(self, eagle_worker: MultiLayerEagleDraftWorker):
+        if is_npu():
+            self.captures_proposal = False
         self.eagle_worker = eagle_worker
         self.device = eagle_worker.device
         self.gpu_id = eagle_worker.gpu_id
@@ -562,8 +584,15 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
         self._out_cache_loc_virtual = None
         self._iteration_ids = None
         self._iteration_cols = None
+        self.buffers: Optional[MultiLayerEagleDraftExtendInputBuffers] = None
 
         self._init_and_capture()
+
+    @property
+    def samples_in_graph(self) -> bool:
+        """Whether the graphs draw the proposal X ~ q and write q; the worker
+        then neither resamples nor recomputes q."""
+        return self.buffers is not None and self.buffers.draft_probs is not None
 
     def _create_runner(self, step: int) -> MultiLayerEagleDraftExtendCudaGraphRunner:
         return MultiLayerEagleDraftExtendCudaGraphRunner(self.eagle_worker, step)
@@ -687,7 +716,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             )
 
             if (
-                self.rotates_in_graph
+                (self.rotates_in_graph or self.captures_proposal)
                 and self.eagle_worker.use_rejection_sampling
                 and self.eagle_worker.topk == 1
             ):
@@ -696,15 +725,21 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
                     (max_bs, self.speculative_num_steps, vocab_size),
                     dtype=torch.float,
                 )
-                sampling_seed = (
+                sampling_seeds = (
                     torch.zeros((max_bs,), dtype=torch.int64)
                     if get_exec().deterministic.enable_deterministic_inference
+                    else None
+                )
+                top_ks = (
+                    torch.ones((max_bs,), dtype=torch.int32)
+                    if self.eagle_worker.use_fused_draft_sample
                     else None
                 )
             else:
                 temperatures = None
                 draft_probs = None
-                sampling_seed = None
+                sampling_seeds = None
+                top_ks = None
 
             if self.require_gathered_buffer:
                 if self.require_mlp_tp_gather:
@@ -748,7 +783,8 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             temperatures=temperatures,
             draft_probs=draft_probs,
-            sampling_seed=sampling_seed,
+            sampling_seeds=sampling_seeds,
+            top_ks=top_ks,
         )
 
     def _prepare_extra(self, forward_batch: ForwardBatch) -> None:
@@ -809,7 +845,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             iteration_cols=self._iteration_cols,
         )
         for backend in backends:
-            backend.init_forward_metadata_out_graph(batch)
+            backend.stage_draft_extend_metadata(batch)
 
     def prepare(self, forward_batch: ForwardBatch, *, staged: bool = False):
         """Populate the shared buffers once from ``forward_batch`` and bucketize
@@ -878,10 +914,12 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             self.seq_len_fill_value,
         )
 
-        if buffers.sampling_seed is not None:
-            buffers.sampling_seed[:raw_bs].copy_(
-                forward_batch.sampling_info.sampling_seed[:raw_bs]
+        if buffers.sampling_seeds is not None:
+            buffers.sampling_seeds[:raw_bs].copy_(
+                forward_batch.sampling_info.sampling_seeds[:raw_bs]
             )
+        if buffers.top_ks is not None:
+            buffers.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
 
         # Refresh the host mirror only when published; hand replay None
         # otherwise so no consumer reads a stale buffer.
@@ -978,13 +1016,8 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
     may run between captured steps. seq_lens / req_pool_indices / extend_seq_lens
     are chain-constant (only input_ids rotates).
 
-    Rejection sampling is supported by sampling X ~ q inside the graph
-    (_sample_draft_proposal, selected by the draft_probs buffer's presence):
-    the captured rotation then carries the sampled token, prepare() stages the
-    temperatures and sampling seeds cannot be delivered in-graph, and the
-    worker clones the per-step q off buffers.draft_probs after replay. Seeded
-    draws are keyed by request position and draft step; unseeded draws keep
-    using the graph-registered Philox generator.
+    Under rejection sampling each step samples X ~ q in-graph, as the per-step
+    graphs do, and the captured rotation carries the sampled token.
     """
 
     rotates_in_graph = True
