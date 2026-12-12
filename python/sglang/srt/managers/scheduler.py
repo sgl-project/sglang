@@ -572,6 +572,8 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    # Class-level default so stub schedulers built via __new__ skip the GC freeze.
+    gc_controller: Optional[GCController] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
@@ -3224,10 +3226,14 @@ class Scheduler(
         )
 
     def init_gc_controller(self) -> None:
-        """Freeze the heap when idle; warn on heap growth and frozen garbage; with
-        attention-DP gathers, run full collections on every rank at once."""
+        """Freeze the heap when idle or every N batches; warn on heap growth and
+        frozen garbage; with attention-DP gathers, run automatic full collections
+        on every rank at once."""
+        device = get_device()
         self.gc_controller = GCController(
-            freeze_on_idle_secs=get_device().gc_freeze_on_idle_secs,
+            freeze_on_idle_secs=device.gc_freeze_on_idle_secs,
+            freeze_after_batches=device.gc_freeze_after_batches,
+            freeze_every_batches=device.gc_freeze_every_batches,
             sync_full_gc=not should_skip_scheduler_all_gather(
                 get_parallel().num_dp_ranks
             ),
@@ -5850,6 +5856,8 @@ class Scheduler(
         carries to `_on_step_processed`."""
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
+        if self.gc_controller is not None:
+            self.gc_controller.on_batch(self.forward_ct)
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
         batch.after_idle_gap = self._sched_idled

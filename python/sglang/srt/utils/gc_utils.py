@@ -54,7 +54,8 @@ def configure_gc_logging(process_name: str) -> None:
                 f"Duration: {duration:.4f}s | Collected: {info['collected']} | "
                 f"Thread: {threading.current_thread().name} | "
                 f"This may cause latency jitter. Long-lived objects keep each full pass slow; "
-                f"in the scheduler, --gc-freeze-on-idle-secs freezes them."
+                f"in the scheduler, --gc-freeze-on-idle-secs (idle) or "
+                f"--gc-freeze-after-batches (busy) freezes them."
             )
 
     gc.callbacks.append(gc_callback)

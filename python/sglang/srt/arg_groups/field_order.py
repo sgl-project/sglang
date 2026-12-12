@@ -608,5 +608,7 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "gc_freeze_after_batches",
+    "gc_freeze_every_batches",
 )
 # fmt: on
