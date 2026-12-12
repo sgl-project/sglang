@@ -10,6 +10,8 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <type_traits>
+
 namespace sglang {
 
 struct HcCombineParams {
@@ -372,9 +374,292 @@ struct HcCombineSplitKernel {
     };
 
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
+    if (num_tokens == 0) return;
     LaunchKernel(dim3(num_tokens, kSplit * kHcCount, 1), kGateThreads, device.unwrap())
         .enable_pdl(kUsePDL)(gate_kernel, params);
     LaunchKernel(dim3(num_tokens, kSplit, 1), kApplyThreads, device.unwrap()).enable_pdl(kUsePDL)(apply_kernel, params);
+  }
+};
+
+struct HcCombineLogitsParams {
+  const void* block_output;  // [M, H]
+  const void* residual;      // [M, HC * H]
+  const void* gate_logits;   // [M, HC] with row stride gate_stride
+  int64_t gate_stride;
+  const void* norm_weight;  // [HC * H] or nullptr
+  void* combined;           // [M, HC * H]
+  void* normalized;         // [M, HC * H] or nullptr
+  float eps;
+};
+
+namespace hc_combine_logits_detail {
+
+template <int64_t kHiddenSize>
+constexpr bool use_32b_vec() {
+  return (device::kMaxVecBytes >= 32) && (kHiddenSize % 16 == 0) && ((kHiddenSize / 16) % device::kWarpThreads == 0) &&
+         ((kHiddenSize / 16) <= 256);
+}
+
+template <int64_t kHiddenSize>
+constexpr uint32_t select_vec_len() {
+  return use_32b_vec<kHiddenSize>() ? 16u : 8u;
+}
+
+template <int64_t kHiddenSize>
+constexpr uint32_t select_num_threads() {
+  constexpr uint32_t vecs = static_cast<uint32_t>(kHiddenSize / select_vec_len<kHiddenSize>());
+  if constexpr (use_32b_vec<kHiddenSize>()) {
+    return vecs;
+  } else if constexpr (vecs <= 256u && (vecs % device::kWarpThreads == 0u)) {
+    return vecs;
+  } else {
+    return 256u;
+  }
+}
+
+}  // namespace hc_combine_logits_detail
+
+// Fused HyperConnection combine (+ optional GroupedGemmaRMSNorm) from gate logits [M, HC].
+template <
+    int64_t kHcCount,
+    int64_t kHiddenSize,
+    bool kFuseNorm,
+    bool kUsePDL,
+    typename Float,
+    typename GateFloat = Float>
+__global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHiddenSize>()) void hc_combine_logits_kernel(
+    const HcCombineLogitsParams __grid_constant__ params) {
+  using namespace device;
+  using Float2 = packed_t<Float>;
+  constexpr uint32_t kVecLen = hc_combine_logits_detail::select_vec_len<kHiddenSize>();
+  constexpr uint32_t kPairsPerVec = kVecLen / 2;
+  using Storage = AlignedVector<Float2, kPairsPerVec>;
+  constexpr uint32_t kNumThreads = hc_combine_logits_detail::select_num_threads<kHiddenSize>();
+  constexpr uint32_t kVecsPerBranch = static_cast<uint32_t>(kHiddenSize / kVecLen);
+  constexpr uint32_t kIters = (kVecsPerBranch + kNumThreads - 1) / kNumThreads;
+  constexpr uint32_t kNumWarps = kNumThreads / kWarpThreads;
+  static_assert(kNumWarps <= kWarpThreads, "kNumThreads must not exceed 1024");
+
+  const uint32_t row = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+
+  const auto y_ptr = pointer::offset<Float>(params.block_output, static_cast<int64_t>(row) * kHiddenSize);
+  const auto logits_ptr = static_cast<const GateFloat*>(params.gate_logits);
+  const int64_t row_base = static_cast<int64_t>(row) * kHcCount * kHiddenSize;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  // Load block_output once into registers and reuse across all kHcCount branches.
+  Storage y_reg[kIters];
+#pragma unroll
+  for (uint32_t j = 0; j < kIters; ++j) {
+    const uint32_t vec_idx = tid + j * kNumThreads;
+    if (kVecsPerBranch % kNumThreads == 0 || vec_idx < kVecsPerBranch) {
+      y_reg[j].load(y_ptr, vec_idx);
+    }
+  }
+
+  float gates[kHcCount];
+  const int64_t logit_row_offset = static_cast<int64_t>(row) * params.gate_stride;
+#pragma unroll
+  for (uint32_t b = 0; b < static_cast<uint32_t>(kHcCount); ++b) {
+    float logit;
+    if constexpr (std::is_same_v<GateFloat, float>) {
+      logit = logits_ptr[logit_row_offset + b];
+    } else {
+      logit = cast<float>(logits_ptr[logit_row_offset + b]);
+    }
+    gates[b] = 2.0f / (1.0f + math::exp(-logit / static_cast<float>(kHcCount)));
+  }
+
+  __shared__ float warp_sums[kNumWarps];
+  __shared__ float inv_rms_shared;
+  const uint32_t warp_id = tid / kWarpThreads;
+  const uint32_t lane = tid % kWarpThreads;
+
+#pragma unroll
+  for (uint32_t branch = 0; branch < static_cast<uint32_t>(kHcCount); ++branch) {
+    const int64_t branch_offset = row_base + static_cast<int64_t>(branch) * kHiddenSize;
+    const auto r_ptr = pointer::offset<Float>(params.residual, branch_offset);
+    const auto out_ptr = pointer::offset<Float>(params.combined, branch_offset);
+    const float gate = gates[branch];
+
+    Storage combined_reg[kIters];
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kIters; ++j) {
+      const uint32_t vec_idx = tid + j * kNumThreads;
+      if (kVecsPerBranch % kNumThreads == 0 || vec_idx < kVecsPerBranch) {
+        Storage r_vec, c_vec;
+        r_vec.load(r_ptr, vec_idx);
+#pragma unroll
+        for (uint32_t i = 0; i < kPairsPerVec; ++i) {
+          const auto [rx, ry] = cast<fp32x2_t>(r_vec[i]);
+          const auto [yx, yy] = cast<fp32x2_t>(y_reg[j][i]);
+          c_vec[i] = cast<Float2>(fp32x2_t{rx + gate * yx, ry + gate * yy});
+          if constexpr (kFuseNorm) {
+            const auto [cx, cy] = cast<fp32x2_t>(c_vec[i]);
+            sum += cx * cx + cy * cy;
+          }
+        }
+        c_vec.store(out_ptr, vec_idx);
+        if constexpr (kFuseNorm) {
+          combined_reg[j] = c_vec;
+        }
+      }
+    }
+    if constexpr (kFuseNorm) {
+      const auto w_ptr = pointer::offset<Float>(params.norm_weight, static_cast<int64_t>(branch) * kHiddenSize);
+      const auto norm_ptr = pointer::offset<Float>(params.normalized, branch_offset);
+      sum = warp::reduce_sum(sum);
+      if (lane == 0) warp_sums[warp_id] = sum;
+      __syncthreads();
+      if (warp_id == 0) {
+        const float total = warp::reduce_sum(lane < kNumWarps ? warp_sums[lane] : 0.0f);
+        if (lane == 0) inv_rms_shared = math::rsqrt(total / static_cast<float>(kHiddenSize) + params.eps);
+      }
+      __syncthreads();
+      const float inv_rms = inv_rms_shared;
+#pragma unroll
+      for (uint32_t j = 0; j < kIters; ++j) {
+        const uint32_t vec_idx = tid + j * kNumThreads;
+        if (kVecsPerBranch % kNumThreads == 0 || vec_idx < kVecsPerBranch) {
+          Storage w_vec, n_vec;
+          w_vec.load(w_ptr, vec_idx);
+#pragma unroll
+          for (uint32_t i = 0; i < kPairsPerVec; ++i) {
+            const auto [cx, cy] = cast<fp32x2_t>(combined_reg[j][i]);
+            const auto [wx, wy] = cast<fp32x2_t>(w_vec[i]);
+            n_vec[i] = cast<Float2>(fp32x2_t{cx * inv_rms * (1.0f + wx), cy * inv_rms * (1.0f + wy)});
+          }
+          n_vec.store(norm_ptr, vec_idx);
+        }
+      }
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename DType>
+struct HcCombineLogitsKernel {
+  static_assert(sizeof(DType) == 2, "HcCombineLogits only supports 2-byte dtypes");
+  static_assert(kHcCount > 0, "kHcCount must be positive");
+  static_assert(kHiddenSize > 0 && kHiddenSize % 8 == 0, "kHiddenSize must be a multiple of 8");
+  static constexpr uint32_t kNumThreads = hc_combine_logits_detail::select_num_threads<kHiddenSize>();
+  static constexpr size_t kVecBytes = hc_combine_logits_detail::select_vec_len<kHiddenSize>() * sizeof(DType);
+
+  static bool verify_gate_logits(
+      const tvm::ffi::TensorView gate_logits,
+      host::SymbolicSize& M,
+      host::SymbolicSize& gate_stride,
+      host::SymbolicDevice& device) {
+    using namespace host;
+    const auto gate_dtype = gate_logits.dtype();
+    const bool fp32_logits = gate_dtype.code == kDLFloat && gate_dtype.bits == 32 && gate_dtype.lanes == 1;
+    if (fp32_logits) {
+      TensorMatcher({M, kHcCount})
+          .with_strides({gate_stride, 1})
+          .with_dtype<float>()
+          .with_device(device)
+          .verify(gate_logits);
+    } else {
+      TensorMatcher({M, kHcCount})
+          .with_strides({gate_stride, 1})
+          .with_dtype<DType>()
+          .with_device(device)
+          .verify(gate_logits);
+    }
+    return fp32_logits;
+  }
+
+  template <bool kFusedNorm>
+  static void launch_typed(uint32_t num_tokens, DLDevice dev, bool fp32_logits, const HcCombineLogitsParams& params) {
+    using namespace host;
+    if (fp32_logits) {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, dev)
+          .enable_pdl(kUsePDL)(
+              hc_combine_logits_kernel<kHcCount, kHiddenSize, kFusedNorm, kUsePDL, DType, float>, params);
+    } else {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, dev)
+          .enable_pdl(kUsePDL)(
+              hc_combine_logits_kernel<kHcCount, kHiddenSize, kFusedNorm, kUsePDL, DType, DType>, params);
+    }
+  }
+
+  template <bool kFusedNorm>
+  static void run_impl(
+      const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView gate_logits,
+      const tvm::ffi::TensorView combined,
+      const tvm::ffi::TensorView* norm_weight,
+      const tvm::ffi::TensorView* normalized,
+      float eps) {
+    using namespace host;
+    auto M = SymbolicSize{"num_tokens"};
+    auto gate_stride = SymbolicSize{"gate_stride"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+
+    TensorMatcher({M, kHiddenSize}).with_dtype<DType>().with_device(device).verify(block_output);
+    if constexpr (kFusedNorm) {
+      TensorMatcher({M, kHcCount * kHiddenSize})
+          .with_dtype<DType>()
+          .with_device(device)
+          .verify(residual)
+          .verify(combined)
+          .verify(*normalized);
+      TensorMatcher({kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(*norm_weight);
+    } else {
+      TensorMatcher({M, kHcCount * kHiddenSize})
+          .with_dtype<DType>()
+          .with_device(device)
+          .verify(residual)
+          .verify(combined);
+    }
+    const bool fp32_logits = verify_gate_logits(gate_logits, M, gate_stride, device);
+    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
+    if (num_tokens == 0) return;
+
+    auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % kVecBytes == 0; };
+    RuntimeCheck(
+        aligned(block_output.data_ptr()) && aligned(residual.data_ptr()) && aligned(combined.data_ptr()) &&
+            (!kFusedNorm || (aligned(norm_weight->data_ptr()) && aligned(normalized->data_ptr()))),
+        "HcCombineLogits tensors must be ",
+        kVecBytes,
+        "-byte aligned");
+
+    const HcCombineLogitsParams params{
+        block_output.data_ptr(),
+        residual.data_ptr(),
+        gate_logits.data_ptr(),
+        gate_stride.unwrap(),
+        kFusedNorm ? norm_weight->data_ptr() : nullptr,
+        combined.data_ptr(),
+        kFusedNorm ? normalized->data_ptr() : nullptr,
+        eps,
+    };
+    launch_typed<kFusedNorm>(num_tokens, device.unwrap(), fp32_logits, params);
+  }
+
+  static void
+  run(const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView gate_logits,
+      const tvm::ffi::TensorView combined) {
+    run_impl<false>(block_output, residual, gate_logits, combined, nullptr, nullptr, 0.0f);
+  }
+
+  static void run_norm(
+      const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView gate_logits,
+      const tvm::ffi::TensorView norm_weight,
+      const tvm::ffi::TensorView combined,
+      const tvm::ffi::TensorView normalized,
+      float eps) {
+    run_impl<true>(block_output, residual, gate_logits, combined, &norm_weight, &normalized, eps);
   }
 };
 

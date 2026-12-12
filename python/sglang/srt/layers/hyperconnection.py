@@ -13,6 +13,14 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_sm100 import (
+    hc_mix_sm100,
+    hc_mix_sm100_supported,
+    hc_mix_sm100_weights_supported,
+    pack_hc_down_inject_weight,
+    pack_hc_up_interleaved_weight,
+)
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -20,9 +28,12 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.log_utils import print_info_once
 
+_is_hip = is_hip()
 _use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_hip = is_hip()
@@ -32,6 +43,21 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+
+
+_DIRECT_WEIGHT_UPDATE_ERR = (
+    "load_format='direct' does not refresh HyperConnection packed "
+    "weights; update weights with the default load format."
+)
+
+
+def _is_deterministic_inference() -> bool:
+    if is_batch_invariant_mode_enabled():
+        return True
+    try:
+        return bool(get_exec().deterministic.enable_deterministic_inference)
+    except ValueError:
+        return False
 
 
 @lru_cache(None)
@@ -139,6 +165,12 @@ class GatedResidual(nn.Module):
             norm_dim, eps=self.config.rms_norm_eps, group_size=norm_group_size
         )
 
+        self._sm100_hc_weight_key = None
+        self._sm100_w_down_packed = None
+        self._sm100_w_up_interleaved = None
+        self._sm100_mix_ok = False
+        self._mix_up_weight_padded = None
+        self._mix_up_weight_padded_key = None
         if use_mix:
             self.input_mix_weight_down = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -163,7 +195,16 @@ class GatedResidual(nn.Module):
                 and lowrank > 0
                 and lowrank % 8 == 0
             )
-            self._mix_up_weight_padded = None
+            self._sm100_mix_ok = (
+                self._jit_mix_ok
+                and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+                and self.hc_count == 4
+                and self.hidden_size > 0
+                and self.hidden_size % 512 == 0
+                and lowrank > 0
+                and lowrank % 64 == 0
+                and lowrank <= 320
+            )
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
             self._mix_flydsl_weights = None
@@ -191,6 +232,8 @@ class GatedResidual(nn.Module):
         self._fused_hc_weight_key = None
 
         self._gate_stream = None
+        self._direct_weight_update_error: Optional[str] = None
+        self._jit_combine_logits_ok = False
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -202,6 +245,9 @@ class GatedResidual(nn.Module):
             self._jit_combine_ok = (
                 self.hidden_size % 8 == 0
                 and (self.hc_count * self.hidden_size) % 2048 == 0
+            )
+            self._jit_combine_logits_ok = (
+                not _is_npu and not _is_hip and use_mix and self.hidden_size % 8 == 0
             )
             vecs = self.hc_count * self.hidden_size // 8
             self._split_combine_ok = (
@@ -265,6 +311,131 @@ class GatedResidual(nn.Module):
         # on NPU with compatible dependencies.
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+
+    def _sm100_weight_cache_key(self):
+        w_down = self.input_mix_weight_down.weight
+        w_up = self.input_mix_weight_up.weight
+        w_inject = (
+            self.block_inject_weight.weight
+            if self.block_inject_weight is not None
+            else None
+        )
+        inject_key = (
+            None
+            if w_inject is None
+            else (
+                w_inject.data_ptr(),
+                None if w_inject.is_inference() else w_inject._version,
+            )
+        )
+        return (weight_cache_key(w_down, w_up), inject_key)
+
+    def prepare_sm100_hc_weights(self, *, force: bool = False) -> bool:
+        """Pre-pack or refresh SM100 HC weights in place (preserving data_ptr)."""
+        if (
+            _is_deterministic_inference()
+            or not self._sm100_mix_ok
+            or not hasattr(self, "input_mix_weight_down")
+        ):
+            return False
+        w_down = self.input_mix_weight_down.weight
+        w_up = self.input_mix_weight_up.weight
+        w_inject = (
+            self.block_inject_weight.weight
+            if self.block_inject_weight is not None
+            else None
+        )
+        if not hc_mix_sm100_weights_supported(
+            w_down, w_up, w_inject, self.hc_count, self.hidden_size
+        ):
+            self._sm100_hc_weight_key = None
+            return False
+        key = self._sm100_weight_cache_key()
+        ready = (
+            self._sm100_w_down_packed is not None
+            and self._sm100_w_up_interleaved is not None
+        )
+        if not force and ready and self._sm100_hc_weight_key == key:
+            return True
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        # Allocate outside inference_mode so later in-place refreshes (e.g. RL
+        # weight reload under no_grad or inference_mode) reuse the exact same data_ptr().
+        with torch.inference_mode(False), torch.no_grad():
+            self._sm100_w_down_packed = pack_hc_down_inject_weight(
+                w_down, w_inject, out=self._sm100_w_down_packed
+            )
+            self._sm100_w_up_interleaved = pack_hc_up_interleaved_weight(
+                w_up, self.hc_count, out=self._sm100_w_up_interleaved
+            )
+        self._sm100_hc_weight_key = key
+        self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERR
+        return True
+
+    def _get_sm100_hc_weights(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if not self.prepare_sm100_hc_weights():
+            return None
+        return self._sm100_w_down_packed, self._sm100_w_up_interleaved
+
+    def _get_mix_up_weight_padded(self, *, force_refresh: bool = False) -> torch.Tensor:
+        from sglang.kernels.ops.gemm.hc_mix_splitk import permute_pad_up_weight
+
+        w_up = self.input_mix_weight_up.weight
+        key = weight_cache_key(w_up, w_up)
+        if (
+            not force_refresh
+            and self._mix_up_weight_padded is not None
+            and self._mix_up_weight_padded_key == key
+        ):
+            return self._mix_up_weight_padded
+        if torch.cuda.is_current_stream_capturing():
+            # Never return stale weights or mutate a cache referenced by earlier graphs.
+            return permute_pad_up_weight(w_up, self.hc_count)
+        with torch.inference_mode(False), torch.no_grad():
+            self._mix_up_weight_padded = permute_pad_up_weight(
+                w_up, self.hc_count, out=self._mix_up_weight_padded
+            )
+        self._mix_up_weight_padded_key = key
+        self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERR
+        return self._mix_up_weight_padded
+
+    def prepare_fused_weights(self, *, refresh_only: bool = False) -> None:
+        """Allocate or refresh packed HC weights in place after weight load."""
+        if _is_deterministic_inference() or (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        if not refresh_only and self._sm100_mix_ok:
+            packed = (
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                *(
+                    (self.block_inject_weight.weight,)
+                    if self.block_inject_weight is not None
+                    else ()
+                ),
+            )
+            if not all(w.is_cuda for w in packed):
+                self._sm100_mix_ok = False
+                print_info_once(
+                    "Disabling SM100 tcgen05 hc_mix on CPU-offloaded "
+                    "HyperConnection layers."
+                )
+        if getattr(self, "_jit_mix_ok", False) and hasattr(self, "input_mix_weight_up"):
+            w_up = self.input_mix_weight_up.weight
+            if (
+                w_up.is_cuda
+                and w_up.dtype in (torch.bfloat16, torch.float16)
+                and (not refresh_only or self._mix_up_weight_padded is not None)
+            ):
+                self._get_mix_up_weight_padded(force_refresh=True)
+            elif self._mix_up_weight_padded is not None:
+                self._mix_up_weight_padded_key = None
+        if not refresh_only or (
+            self._sm100_w_down_packed is not None
+            or self._sm100_w_up_interleaved is not None
+        ):
+            self.prepare_sm100_hc_weights(force=True)
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -354,6 +525,7 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
+        gate_state = None
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
@@ -366,26 +538,49 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_mix_ok
+            and hyper_input_normed.shape[0] <= 24
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-            and hyper_input_normed.shape[0] <= 24
+            and not is_batch_invariant_mode_enabled()
         ):
-            from sglang.kernels.ops.gemm.hc_mix_splitk import (
-                hc_mix,
-                permute_pad_up_weight,
-            )
+            from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix
 
-            if self._mix_up_weight_padded is None:
-                self._mix_up_weight_padded = permute_pad_up_weight(
-                    self.input_mix_weight_up.weight, self.hc_count
-                )
+            w_up_padded = self._get_mix_up_weight_padded()
             mixed_input = hc_mix(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight.data,
-                self._mix_up_weight_padded,
+                w_up_padded,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            self._sm100_mix_ok
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and hc_mix_sm100_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+                w_inject=(
+                    self.block_inject_weight.weight
+                    if self.block_inject_weight is not None
+                    else None
+                ),
+            )
+            and (w_sm100 := self._get_sm100_hc_weights()) is not None
+        ):
+            w_down_packed, w_up_interleaved = w_sm100
+            mixed_input, gate_state = hc_mix_sm100(
+                hyper_input_normed,
+                w_down_packed,
+                w_up_interleaved,
+                lowrank=self.config.hc_lowrank,
+                hc_count=self.hc_count,
+                hidden_size=self.hidden_size,
+                compute_inject_logits=self.block_inject_weight is not None,
+            )
         elif flydsl_hc_mix_supported(hyper_input_normed, self._flydsl_mix_ok()):
             from aiter.ops.flydsl.hc_mix import hc_mix, pack_hc_weights
 
@@ -398,10 +593,13 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
-        elif fused_hc_mix_supported(
-            hyper_input_normed,
-            self.input_mix_weight_down.weight,
-            self.input_mix_weight_up.weight,
+        elif (
+            fused_hc_mix_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+            and not is_batch_invariant_mode_enabled()
         ):
             mixed_input = fused_hc_mix(
                 hyper_input_normed,
@@ -436,10 +634,10 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        partials = None
         stream = self._gate_stream
         if (
-            stream is not None
+            gate_state is None
+            and stream is not None
             and hyper_input.shape[0] == 1
             and hyper_input.dtype == torch.bfloat16
             and not torch.compiler.is_compiling()
@@ -448,11 +646,49 @@ class GatedResidual(nn.Module):
 
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                partials = hc_combine_gate(
+                gate_state = hc_combine_gate(
                     hyper_input_normed, self.block_inject_weight.weight
                 )
             hyper_input_normed.record_stream(stream)
-        return mixed_input, (hyper_input, hyper_input_normed, partials)
+        return mixed_input, (hyper_input, hyper_input_normed, gate_state)
+
+    def _can_use_jit_combine_logits(
+        self,
+        block_output: torch.Tensor,
+        hyper_input: torch.Tensor,
+        gate_state: Optional[torch.Tensor],
+        next_norm: Optional[GroupedGemmaRMSNorm] = None,
+    ) -> bool:
+        if (
+            gate_state is None
+            or gate_state.ndim != 2
+            or not self._jit_combine_logits_ok
+            or torch.compiler.is_compiling()
+            or block_output.shape[0] == 0
+            or not block_output.is_cuda
+            or not hyper_input.is_cuda
+            or not gate_state.is_cuda
+            or block_output.device != hyper_input.device
+            or block_output.device != gate_state.device
+            or block_output.dtype not in (torch.bfloat16, torch.float16)
+            or not (block_output.is_contiguous() and hyper_input.is_contiguous())
+            or block_output.dtype != hyper_input.dtype
+            or gate_state.dtype not in (block_output.dtype, torch.float32)
+            or block_output.data_ptr() % 32 != 0
+            or hyper_input.data_ptr() % 32 != 0
+        ):
+            return False
+        if next_norm is not None:
+            return (
+                next_norm.group_size == self.hidden_size
+                and next_norm.weight.is_cuda
+                and next_norm.weight.device == block_output.device
+                and next_norm.weight.dtype == block_output.dtype
+                and next_norm.weight.shape == (self.hc_count * self.hidden_size,)
+                and next_norm.weight.is_contiguous()
+                and next_norm.weight.data_ptr() % 32 == 0
+            )
+        return True
 
     def combine_and_normalize(
         self,
@@ -467,41 +703,57 @@ class GatedResidual(nn.Module):
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
-        hyper_input, _, partials = residuals
-        # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
-        # This check tells them apart only because ROCm never sets _gate_stream.
-        if self._fused_hc_ok and partials is not None:
+        hyper_input, _, gate_state = residuals
+        # Fused mix: gate_state is [M, HC] inject logits; SM100 decode: [M, 8, 4]
+        # gate partials; CUDA prefill: [M, HC] inject logits (disabled on ROCm).
+        if self._fused_hc_ok and gate_state is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
             out, sumsq = hc_apply_inject(
-                h=hyper_input, y=block_output.contiguous(), g=partials
+                h=hyper_input, y=block_output.contiguous(), g=gate_state
             )
             return out, (sumsq if next_norm is not None else None)
-        if (
-            partials is not None
-            and next_norm is not None
-            and next_norm.group_size == self.hidden_size
-            and next_norm.weight.dtype == torch.bfloat16
-            and block_output.dtype == torch.bfloat16
-        ):
-            from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                hc_combine_apply_norm,
-            )
+        if gate_state is not None and next_norm is not None:
+            if (
+                gate_state.ndim == 3
+                and next_norm.group_size == self.hidden_size
+                and next_norm.weight.dtype == torch.bfloat16
+                and block_output.dtype == torch.bfloat16
+            ):
+                from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                    hc_combine_apply_norm,
+                )
 
-            current = torch.cuda.current_stream()
-            current.wait_stream(self._gate_stream)
-            partials.record_stream(current)
-            return hc_combine_apply_norm(
-                block_output,
-                hyper_input,
-                partials,
-                next_norm.weight,
-                next_norm.variance_epsilon,
-            )
+                current = torch.cuda.current_stream()
+                current.wait_stream(self._gate_stream)
+                gate_state.record_stream(current)
+                return hc_combine_apply_norm(
+                    block_output,
+                    hyper_input,
+                    gate_state,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
+            if self._can_use_jit_combine_logits(
+                block_output, hyper_input, gate_state, next_norm
+            ):
+                from sglang.kernels.ops.elementwise.hc_combine import (
+                    hc_combine_logits_norm,
+                )
+
+                return hc_combine_logits_norm(
+                    block_output,
+                    hyper_input,
+                    gate_state,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                    self.hc_count,
+                    self.hidden_size,
+                )
         hyper_input_normed = residuals[1]
         if (
             _is_hip
-            and partials is None
+            and gate_state is None
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and 0 < hyper_input.shape[0] <= _HIP_COMBINE_NORM_MAX_ROWS
@@ -526,26 +778,37 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
-        hyper_input, hyper_input_normed, partials = residuals
-        if self._fused_hc_ok and partials is not None:
+        hyper_input, hyper_input_normed, gate_state = residuals
+        if self._fused_hc_ok and gate_state is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
             return hc_apply_inject(
-                h=hyper_input, y=block_output.contiguous(), g=partials
+                h=hyper_input, y=block_output.contiguous(), g=gate_state
             )[0]
-        if partials is not None:
+        if gate_state is not None and gate_state.ndim == 3:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
             )
 
             current = torch.cuda.current_stream()
             current.wait_stream(self._gate_stream)
-            partials.record_stream(current)
-            return hc_combine_apply(block_output, hyper_input, partials)
+            gate_state.record_stream(current)
+            return hc_combine_apply(block_output, hyper_input, gate_state)
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         assert block_output.shape[-1] == self.hidden_size
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
+
+        if self._can_use_jit_combine_logits(block_output, hyper_input, gate_state):
+            from sglang.kernels.ops.elementwise.hc_combine import hc_combine_logits
+
+            return hc_combine_logits(
+                block_output,
+                hyper_input,
+                gate_state,
+                self.hc_count,
+                self.hidden_size,
+            )
 
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_combine
@@ -598,3 +861,29 @@ class GatedResidual(nn.Module):
             self.hidden_size,
         ).to(self.params_dtype)
         return updated_residuals
+
+
+_HC_PACKED_PARAM_SUFFIXES = (
+    "input_mix_weight_down.weight",
+    "input_mix_weight_up.weight",
+    "block_inject_weight.weight",
+)
+
+
+def prepare_hc_weights(
+    model: nn.Module,
+    *,
+    refresh_only: bool = False,
+    loaded_params: Optional[set[str]] = None,
+) -> None:
+    """Prepare or refresh packed HyperConnection weights across ``model``."""
+    if loaded_params is not None and not loaded_params:
+        return
+    for mod_name, module in model.named_modules():
+        if not isinstance(module, GatedResidual):
+            continue
+        prefix = f"{mod_name}." if mod_name else ""
+        if loaded_params is None or any(
+            f"{prefix}{s}" in loaded_params for s in _HC_PACKED_PARAM_SUFFIXES
+        ):
+            module.prepare_fused_weights(refresh_only=refresh_only)

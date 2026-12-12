@@ -47,6 +47,7 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    prepare_hc_weights,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -3047,8 +3048,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+        self.post_load_weights(loaded_params=loaded_params)
 
         return loaded_params
+
+    def post_load_weights(self, loaded_params: Optional[Set[str]] = None) -> None:
+        prepare_hc_weights(self, refresh_only=True, loaded_params=loaded_params)
+
+    def prepare_serving_weights(self) -> None:
+        prepare_hc_weights(self, refresh_only=False)
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
