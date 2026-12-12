@@ -59,6 +59,7 @@ class PDDisaggregationServerBase(CustomTestCase):
     extra_prefill_env: ClassVar[dict[str, str]] = {}
     extra_decode_env: ClassVar[dict[str, str]] = {}
     prefill_tp_size: ClassVar[int] = 1
+    prefill_pp_size: ClassVar[int] = 1
     decode_tp_size: ClassVar[int] = 1
     decode_base_gpu_id: ClassVar[int] = 1
     # False for runners without RDMA NICs (e.g. Intel XPU): CI mode then skips the
@@ -158,9 +159,12 @@ class PDDisaggregationServerBase(CustomTestCase):
             cls.prefill_nccl_port,
             "--tp",
             str(cls.prefill_tp_size),
-        ] + list(cls.extra_prefill_args)
+        ]
+        if cls.prefill_pp_size > 1:
+            prefill_args += ["--pp-size", str(cls.prefill_pp_size)]
+        prefill_args += list(cls.extra_prefill_args)
         prefill_args += cls.transfer_backend + cls.rdma_devices_for(
-            range(cls.prefill_tp_size)
+            range(cls.prefill_tp_size * cls.prefill_pp_size)
         )
         cls.process_prefill = popen_launch_pd_server(
             cls.model,

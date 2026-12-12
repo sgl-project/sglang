@@ -86,6 +86,8 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     request_scoped_state_transfer_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.stage_spans import EntryLayers
 from sglang.srt.mem_cache.qsa_kv_pool import (
     QSA_ROPE_STATE_LAYER_ID,
     QSATokenToKVPool,
@@ -950,6 +952,52 @@ class TestDisaggregationWire(unittest.TestCase):
             manager.validate_aux_buffers(src_ptrs, src_lens)
             with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
                 manager.validate_aux_buffers(dst_ptrs, dst_lens)
+
+    def test_unified_pp_advertises_only_the_legacy_wire(self):
+        class VersionedManager(CommonKVManager):
+            supported_versions = MooncakeKVManager.supported_versions
+
+        both = {0: (0, 0), 1: (1, 1)}
+        legacy = {0: (0, 0)}
+        for unified, pp_size, env, expected in (
+            (True, 2, None, legacy),
+            (True, 2, 1, legacy),
+            (True, 1, None, both),
+            (False, 2, None, both),
+            (False, 2, 0, legacy),
+        ):
+            with (
+                self.subTest(unified=unified, pp_size=pp_size, env=env),
+                get_context().override_server_args(
+                    enable_unified_memory=unified
+                ) as server_args,
+                get_context().parallel.override(
+                    attn_tp_rank=0,
+                    attn_cp_rank=0,
+                    attn_dcp_rank=0,
+                    attn_dp_rank=0,
+                    pp_rank=0,
+                    pp_size=pp_size,
+                ),
+                envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.override(env),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                    return_value=(0, None),
+                ),
+            ):
+                args = SimpleNamespace(
+                    aux_data_ptrs=[],
+                    aux_item_lens=[],
+                    kv_cache_dtype_str="auto",
+                    kv_layout=None,
+                    kv_item_lens=[],
+                    state_item_lens=[],
+                    system_dp_rank=0,
+                    pp_rank=0,
+                )
+                manager = VersionedManager(args, DisaggregationMode.DECODE, server_args)
+                self.addCleanup(manager._zmq_ctx.term)
+                self.assertEqual(manager.supported_versions, expected)
 
     def test_mooncake_aux_transfer_uses_destination_row_stride(self):
         source = np.arange(192, dtype=np.uint8).reshape(3, 64)
@@ -2614,6 +2662,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=num_draft_entries,
             draft_rows_dcp_collapsed=False,
+            entry_layers=(),
         )
         manager.attn_tp_size = 1
         manager.dcp_size = 1
@@ -2634,6 +2683,31 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+
+    def test_registration_carries_each_entry_layers(self):
+        """A PP prefill stage places its rows by the layers each decode entry
+        holds; a decode that predates the frame publishes none."""
+        spec = MHASubPoolSpec(
+            name="full",
+            layer_num=2,
+            grow_direction="up",
+            head_num=1,
+            head_dim=8,
+            store_dtype=torch.bfloat16,
+        )
+        manager = self._manager(0)
+        manager.kv_args.entry_layers = (
+            EntryLayers(spec=spec, layer_ids=(0, 3), unit_tokens=4),
+            None,
+        )
+        msg = manager.build_receiver_registration_message()
+
+        self.assertEqual(
+            mooncake_legacy.parse_register(msg).dst_entry_layer_ids, [[0, 3], []]
+        )
+        self.assertEqual(
+            mooncake_legacy.parse_register(msg[:24]).dst_entry_layer_ids, []
+        )
 
 
 def _wire_type_name(kind):
@@ -2685,6 +2759,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=0,
             draft_rows_dcp_collapsed=False,
+            entry_layers=(),
         )
         manager.attn_tp_size = 2
         manager.dcp_size = 1
