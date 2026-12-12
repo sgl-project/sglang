@@ -9,10 +9,11 @@ import triton.language as tl
 
 @triton.jit
 def page_blocks(page_words, BLOCK: tl.constexpr):
-    """Blocks of ``BLOCK`` words in a page, in 64 bits: Triton passes a page
-    under 2**31 words as int32, and ``cdiv`` adds ``BLOCK - 1`` first, which
-    wraps negative for a page within ``BLOCK`` words of 2**31."""
-    return tl.cdiv(page_words.to(tl.int64), BLOCK)
+    """Blocks of ``BLOCK`` words in a page. Triton passes a page under 2**31
+    words as int32, so ``cdiv``, which adds ``BLOCK - 1`` first, would wrap
+    negative for a page within ``BLOCK`` words of 2**31; count without the
+    addition."""
+    return page_words // BLOCK + (page_words % BLOCK != 0)
 
 
 # Callers pass page-id slices at any element offset (compaction launches a long
