@@ -1322,4 +1322,48 @@ class Qwen2_5_VLForConditionalGeneration(TextEncoder):
         return loaded_params
 
 
-EntryClass = Qwen2_5_VLForConditionalGeneration
+class Qwen2_5_VLTextEncoder(TextEncoder):
+    """A text-only Qwen2.5-VL checkpoint (``Qwen2_5_VLTextModel``), such as the
+    HunyuanVideo-1.5 prompt encoder."""
+
+    _aliases = ["Qwen2_5_VLTextModel"]
+    layer_names = ["model.layers"]
+
+    def __init__(self, config: Qwen2_5VLConfig) -> None:
+        super().__init__(config)
+        # The loader copied the checkpoint config's fields onto arch_config;
+        # rebuild the transformers config object the language model reads.
+        text_config = Qwen2_5_VLTextConfig()
+        for key, default in list(text_config.__dict__.items()):
+            text_config.__dict__[key] = getattr(config.arch_config, key, default)
+        self.model = Qwen2_5_VLTextModel(text_config)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        output_hidden_states: Optional[bool] = None,
+        **kwargs,
+    ) -> BaseModelOutputWithPast:
+        return self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_hidden_states=output_hidden_states,
+            use_cache=False,
+            return_dict=True,
+        )
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
+        for name, loaded_weight in weights:
+            name = f"model.{name}"
+            param = params_dict[name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, loaded_weight.to(param.dtype))
+            loaded_params.add(name)
+        return loaded_params
+
+
+EntryClass = [Qwen2_5_VLForConditionalGeneration, Qwen2_5_VLTextEncoder]

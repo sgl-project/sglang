@@ -959,6 +959,21 @@ TI2V_sampling_params = DiffusionSamplingParams(
     direct_url_test=True,
 )
 
+HUNYUANVIDEO15_T2V_CI_sampling_params = DiffusionSamplingParams(
+    # the quoted text exercises the ByT5 glyph encoder
+    prompt='A neon sign reading "OPEN" flickers above a rainy street at night',
+    output_size="848x480",
+    num_frames=33,
+    extras={"num_inference_steps": 8, "seed": 42},
+)
+
+HUNYUANVIDEO15_I2V_CI_sampling_params = DiffusionSamplingParams(
+    prompt=TI2V_sampling_params.prompt,
+    image_path=TI2V_sampling_params.image_path,
+    num_frames=33,
+    extras={"seed": 42},
+)
+
 SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     prompt=TI2V_sampling_params.prompt,
     image_path=TI2V_sampling_params.image_path,
