@@ -441,7 +441,7 @@ def fused_marlin_moe(
 
     # Under EP, hidden_states keeps all M tokens and non-local routes are -1,
     # so tile sizing uses the global expert count.
-    if tile_num_experts is None or tile_num_experts <= 0:
+    if tile_num_experts is None:
         tile_num_experts = global_num_experts if expert_map is not None else E
     block_size_m = select_marlin_block_size_m(M, topk, tile_num_experts)
 
