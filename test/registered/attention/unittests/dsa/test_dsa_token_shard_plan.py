@@ -31,7 +31,11 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+    NPUDecodeContextParallelMetadata,
+)
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    _build_dsa_token_shard_plan,
     dsa_token_shard_key_lens,
     dsa_token_shard_redistribute_heads,
     dsa_token_shard_restore_tokens,
@@ -147,6 +151,156 @@ class TestDsaTokenShardPlan(CustomTestCase):
             with prefill_graph_scope(full_graph=False, raw_num_tokens=512):
                 self.assertIsNone(get_dsa_token_shard_plan(batch))
             self.assertIs(get_dsa_token_shard_plan(batch), eager_plan)
+
+
+class TestTokenShardUnderDcp(CustomTestCase):
+    """A DCP extend that gathers the query expects every token's head-sharded
+    row, so a token slice would be merged wrong; one that gathers the KV (the
+    NPU metadata carries a gather plan) leaves the query free to shard. The
+    gathered KV's lengths are cumulative, so several requests shard only
+    crop-free, when every prefix reaches index_topk."""
+
+    def _plan(self, dcp_enabled, metadata=None, extend_lens=(16384,), prefix_lens=None):
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=list(extend_lens),
+            extend_prefix_lens_cpu=prefix_lens or [0] * len(extend_lens),
+            input_ids=torch.zeros(sum(extend_lens), dtype=torch.int64),
+            attn_cp_metadata=None,
+            attn_dcp_metadata=metadata,
+        )
+        with get_parallel().override(
+            attn_tp_size=16, attn_tp_rank=3, dcp_enabled=dcp_enabled
+        ):
+            return _build_dsa_token_shard_plan(batch)
+
+    def test_planned_without_dcp(self):
+        self.assertIsNotNone(self._plan(dcp_enabled=False))
+
+    def test_refused_when_dcp_gathers_the_query(self):
+        self.assertIsNone(self._plan(dcp_enabled=True))
+
+    def test_refused_when_the_extend_gathers_nothing(self):
+        # Target verify carries the metadata without a gather plan; the plan
+        # field, not the metadata's presence, is what admits the shard.
+        self.assertIsNone(
+            self._plan(dcp_enabled=True, metadata=NPUDecodeContextParallelMetadata())
+        )
+
+    def test_planned_when_dcp_gathers_the_kv(self):
+        # A single request keeps the causal crop and shortens its key length
+        # to this rank's last attended token.
+        metadata = NPUDecodeContextParallelMetadata(extend_gather_plan=object())
+        self.assertIsNotNone(self._plan(dcp_enabled=True, metadata=metadata))
+
+    def test_multi_request_needs_the_extend_crop_free(self):
+        # Without the crop, shortened cumulative lengths would move the next
+        # request's start; with it, full lengths stay causal.
+        crop_free = NPUDecodeContextParallelMetadata(
+            extend_gather_plan=object(), extend_crop_free=True
+        )
+        self.assertIsNotNone(
+            self._plan(dcp_enabled=True, metadata=crop_free, extend_lens=(16384, 16384))
+        )
+        cropped = NPUDecodeContextParallelMetadata(extend_gather_plan=object())
+        self.assertIsNone(
+            self._plan(dcp_enabled=True, metadata=cropped, extend_lens=(16384, 16384))
+        )
+
+    def test_refused_when_a_prefix_only_request_occupies_kv_rows(self):
+        metadata = NPUDecodeContextParallelMetadata(extend_gather_plan=object())
+        self.assertIsNone(
+            self._plan(
+                dcp_enabled=True,
+                metadata=metadata,
+                extend_lens=(0, 16384),
+                prefix_lens=[128, 0],
+            )
+        )
+
+
+class TestTokenShardRefusesPrefillCp(CustomTestCase):
+    """Prefill CP hands attention its own prev/next query layout; the plan's
+    cumulative query lengths would replace it and the core would slice a
+    second time."""
+
+    def _plan(self, prefill_cp):
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[16384],
+            extend_prefix_lens_cpu=[0],
+            input_ids=torch.zeros(16384, dtype=torch.int64),
+            attn_cp_metadata=object() if prefill_cp else None,
+        )
+        with (
+            mock.patch(
+                "sglang.srt.layers.attention.dsa.dsa_token_shard.is_dsa_enable_prefill_cp",
+                return_value=prefill_cp,
+            ),
+            get_parallel().override(attn_tp_size=16, attn_tp_rank=3, dcp_enabled=False),
+        ):
+            return _build_dsa_token_shard_plan(batch)
+
+    def test_planned_without_prefill_cp(self):
+        self.assertIsNotNone(self._plan(prefill_cp=False))
+
+    def test_refused_under_prefill_cp(self):
+        self.assertIsNone(self._plan(prefill_cp=True))
+
+
+class TestTokenShardRefusesScatteredInput(CustomTestCase):
+    """The attention input is already sliced across the TP group; slicing it
+    again would cut every rank's share twice."""
+
+    def _plan(self, input_scattered):
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[16384],
+            extend_prefix_lens_cpu=[0],
+            input_ids=torch.zeros(16384, dtype=torch.int64),
+            attn_cp_metadata=None,
+        )
+        ctx = types.SimpleNamespace(input_scattered=input_scattered)
+        with (
+            mock.patch(
+                "sglang.srt.layers.attention.dsa.dsa_token_shard.get_attn_tp_context",
+                return_value=ctx,
+            ),
+            get_parallel().override(attn_tp_size=16, attn_tp_rank=3, dcp_enabled=False),
+        ):
+            return _build_dsa_token_shard_plan(batch)
+
+    def test_planned_with_a_full_width_input(self):
+        self.assertIsNotNone(self._plan(input_scattered=False))
+
+    def test_refused_with_a_scattered_input(self):
+        self.assertIsNone(self._plan(input_scattered=True))
+
+
+class TestTokenShardRefusesDpMaxLenPadding(CustomTestCase):
+    """Attention-DP MAX_LEN pads a rank to the widest DP rank. The plan is cut
+    from real extend lengths, so a wider batch would trip the redistribute's
+    width assert after the indexer had already kept only its local top-k."""
+
+    def _plan(self, num_rows):
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[1000],
+            extend_prefix_lens_cpu=[0],
+            input_ids=torch.zeros(num_rows, dtype=torch.int64),
+            attn_cp_metadata=None,
+        )
+        with get_parallel().override(
+            attn_tp_size=16, attn_tp_rank=3, dcp_enabled=False
+        ):
+            return _build_dsa_token_shard_plan(batch)
+
+    def test_attn_tp_alignment_is_planned(self):
+        # SUM_LEN pads only to a multiple of attn_tp_size: 1000 -> 1008.
+        self.assertIsNotNone(self._plan(num_rows=1008))
+
+    def test_max_len_padding_is_refused(self):
+        self.assertIsNone(self._plan(num_rows=2000))
 
 
 class _ScriptedAllToAllGroup:

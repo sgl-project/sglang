@@ -3639,6 +3639,37 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        if (
+            self.device == "npu"
+            and not self.is_draft_worker
+            and get_parallel().dcp_enabled
+            and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
+            and is_deepseek_dsa(self.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dcp_memory import (
+                runtime_gather_reserve_bytes,
+            )
+
+            context_tokens = self.model_config.context_len
+            if (max_total_tokens := get_schedule().max_total_tokens) is not None:
+                context_tokens = min(
+                    context_tokens,
+                    self.logical_token_capacity(max_total_num_tokens=max_total_tokens),
+                )
+            gather_bytes = runtime_gather_reserve_bytes(
+                self.model,
+                max(
+                    get_schedule().chunked_prefill_size or 0,
+                    get_schedule().max_prefill_tokens or 0,
+                ),
+                context_tokens=context_tokens,
+                kv_element_size=self.kv_cache_dtype.itemsize,
+                page_size=get_schedule().page_size,
+            )
+            slack_gb += gather_bytes / (1 << 30)
+            logger.info(
+                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
+            )
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
