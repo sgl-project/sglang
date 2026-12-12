@@ -958,6 +958,34 @@ class TestRealKvHash:
         assert slot7[3] == to_signed_int64(_hand_fold_all(pattern_slot7))
         assert slot3[3] != slot7[3]
 
+    def test_a_slot_folds_its_bytes_of_each_segment_in_order(self) -> None:
+        """Contract A's HND example: with 4 slots, 2 heads and 16 bytes per head,
+        token 1 of a page sits at bytes [16, 32) and [80, 96) of it. Its
+        fingerprint folds exactly those bytes, head 0 first."""
+        (source,) = make_real_kv_sources(
+            count=1,
+            page_size=4,
+            num_slots=8,
+            num_segments=2,
+            device=_DEVICE,
+            fill_strategy="random_bytes",
+        )
+        assert source.segment_stride_bytes == 64
+
+        _run_write(
+            buf_pair=self.buf_pair,
+            input_ids=[42],
+            positions=[0],
+            # Token 1 of page 1.
+            out_cache_loc=[5],
+            real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
+            real_kv_hash_mode=consts.RealKvHashMode.ALL,
+        )
+
+        page = bytes(source.tensor[1].tolist())
+        _, _, _, stored = read_slot_fields(canary_buf=self.buf_pair[0], slot_idx=5)
+        assert stored == to_signed_int64(_hand_fold_all(page[16:32] + page[80:96]))
+
     def test_multi_source_real_kv_fold_order_matters(self) -> None:
         """Two sources folded in reverse order yields a different real_kv_hash (fold is ordered)."""
         sources_a = make_real_kv_sources(

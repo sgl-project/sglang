@@ -201,7 +201,8 @@ class _MaterializedRealKvSource(NamedTuple):
     """A ``RealKvSource`` narrowed to the rows one launch reads, on ``work_device``.
 
     ``row_lookup`` maps a source row (``slot_idx // page_size``) to its index in
-    ``tensor_u8``, which holds only the gathered rows.
+    ``tensor_u8``, which holds only the gathered rows. The ``effective_*`` fields
+    are what the launch's hash mode reads of each slot.
     """
 
     tensor_u8: torch.Tensor
@@ -209,6 +210,8 @@ class _MaterializedRealKvSource(NamedTuple):
     page_size: int
     num_bytes_per_token: int
     effective_read_bytes: int
+    effective_num_segments: int
+    segment_stride_bytes: int
 
 
 def materialize_real_kv_sources(
@@ -242,16 +245,17 @@ def materialize_real_kv_sources(
             .contiguous()
             .view(torch.uint8)
         )
-        effective_read_bytes = (
-            16 if mode == int(consts.RealKvHashMode.PARTIAL) else source.read_bytes
-        )
+        # PARTIAL mode reads the first 16 bytes of a slot's first segment.
+        partial = mode == int(consts.RealKvHashMode.PARTIAL)
         materialized.append(
             _MaterializedRealKvSource(
                 tensor_u8=tensor_u8,
                 row_lookup={row: i for i, row in enumerate(rows)},
                 page_size=source.page_size,
                 num_bytes_per_token=source.num_bytes_per_token,
-                effective_read_bytes=effective_read_bytes,
+                effective_read_bytes=16 if partial else source.read_bytes,
+                effective_num_segments=1 if partial else source.num_segments,
+                segment_stride_bytes=source.segment_stride_bytes,
             )
         )
     return tuple(materialized)
@@ -272,9 +276,14 @@ def _compute_real_kv_hash_scalar(
         col_within_page = slot_idx % source.page_size
         col_start = col_within_page * source.num_bytes_per_token
 
-        raw_bytes = source.tensor_u8[
-            row, col_start : col_start + source.effective_read_bytes
-        ].tolist()
+        # A slot's segments fold as one run of bytes: each is a multiple of 16
+        # bytes, so no 8-byte word straddles two of them.
+        raw_bytes: list[int] = []
+        for segment in range(source.effective_num_segments):
+            start = segment * source.segment_stride_bytes + col_start
+            raw_bytes += source.tensor_u8[
+                row, start : start + source.effective_read_bytes
+            ].tolist()
 
         source_hash = _splitmix64_fold_bytes_scalar(raw_bytes=raw_bytes)
 
