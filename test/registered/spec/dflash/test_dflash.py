@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=400, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=480, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=250, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
@@ -203,6 +203,21 @@ class TestDFlashServerGraphPoolBorrow(
     # Measured over 4x200 examples per arm: score 0.7525 (sd 0.021) and accept
     # length 2.80, borrowing on or off. Corruption collapses accept length
     # toward 1.0; the accuracy floor is loose to absorb other hardware.
+    gsm8k_accuracy_thres = 0.60
+    gsm8k_accept_length_thres = 2.0
+
+
+@unittest.skipIf(is_hip(), "the DFLASH round graphs are CUDA-only")
+class TestDFlashServerRoundGraph(DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin):
+    """The accept (and, by default, the aux append) replayed from CUDA graphs. A
+    graph replaying stale inputs collapses accept length toward 1.0; the sampled
+    GSM8K takes the sampled accept, the branch with the most graph inputs."""
+
+    extra_env_overrides = ((envs.SGLANG_OPT_DFLASH_ROUND_GRAPH, 1),)
+    disable_overlap = False
+    gsm8k_temperature = 0.6
+    gsm8k_top_p = 0.95
+    # The graphs replay the eager kernels, so the eager sampled thresholds hold.
     gsm8k_accuracy_thres = 0.60
     gsm8k_accept_length_thres = 2.0
 

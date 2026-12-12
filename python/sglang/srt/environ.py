@@ -295,6 +295,10 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+def _any_on(*flags: EnvBool) -> Callable[[], bool]:
+    return lambda: any(flag.get() for flag in flags)
+
+
 def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     return lambda: (
         best
@@ -2060,13 +2064,23 @@ class Envs:
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Replay the DFLASH round's accept and KDA commit from per-batch-size CUDA
+    # graphs (dflash_round_graphs.py); AUX_OVERLAP and BATCHED_SMALL_COPY follow
+    # it. Off unless the K31 GB optimization is on: its static FP32 verify
+    # logits are not charged to the KV budget.
+    SGLANG_OPT_DFLASH_ROUND_GRAPH = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+    )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _any_on(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION,
+            SGLANG_OPT_DFLASH_ROUND_GRAPH,
+        )
     )
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
@@ -2081,7 +2095,10 @@ class Envs:
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _any_on(
+            SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION,
+            SGLANG_OPT_DFLASH_ROUND_GRAPH,
+        )
     )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
