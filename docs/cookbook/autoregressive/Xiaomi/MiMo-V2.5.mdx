@@ -356,7 +356,7 @@ The user wants to know the weather in Beijing. I have a function available calle
 
 ## 5. Benchmark
 
-Accuracy numbers come from `sglang.test.run_eval` (GSM8K standard 5-shot, MMMU validation split). Speed numbers come from `sglang.benchmark.serving` with generated random prompts; text runs use 1024 input tokens and 1024 output tokens per request, and the image run uses 2 random 720p images per request.
+Accuracy numbers come from `sglang.test.run_eval` (GSM8K standard 5-shot, MMMU validation split). Speed numbers come from `sglang.benchmark.server_traffic` with generated random prompts; text runs use 1024 input tokens and 1024 output tokens per request, and the image run uses 2 random 720p images per request.
 
 ### 5.1 Accuracy Benchmark
 
@@ -431,7 +431,7 @@ python3 benchmark/mmmu/bench_sglang.py \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -490,7 +490,7 @@ Max ITL (ms):                            19.80
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -559,7 +559,7 @@ Max ITL (ms):                            1600.00
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -619,7 +619,7 @@ Max ITL (ms):                            74.37
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -679,7 +679,7 @@ Max ITL (ms):                            969.61
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -784,12 +784,12 @@ Reference numbers from the [day0 enablement PR](https://github.com/sgl-project/s
 
 #### 5.5.1 Long-Context Prefill Throughput
 
-Test setting: `chunked_prefill_size=32K`, `random_output_len=1`, cache flushed before every run. For input lengths ≥ 512K the workload was split into two requests routed to distinct DP ranks and the per-node throughput was read from `bench_serving` output.
+Test setting: `chunked_prefill_size=32K`, `random_output_len=1`, cache flushed before every run. For input lengths ≥ 512K the workload was split into two requests routed to distinct DP ranks and the per-node throughput was read from `server_traffic` output.
 
 - **Benchmark Command:**
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model XiaomiMiMo/MiMo-V2.5-Pro \
   --host 0.0.0.0 \
