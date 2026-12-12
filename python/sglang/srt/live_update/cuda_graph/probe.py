@@ -115,6 +115,114 @@ def verify_swap(
     return msgspec.structs.replace(swap, mismatches=mismatches, canary_verified=True)
 
 
+@dataclass(frozen=True)
+class StatefulSample:
+    """One isolated scratch fixture. Both preloaded launchers use the same fixed addresses.
+
+    ``reset`` restores the initial state in place, including any indirect bindings. ``observe``
+    returns fixed views of all outputs and mutable state, not just the launcher's return value.
+    The fixture owns its buffers (including any pinned host storage) for the entire check.
+    """
+
+    label: str
+    old: Callable[[], object]
+    new: Callable[[], object]
+    reset: Callable[[], None]
+    observe: Callable[[], tuple[torch.Tensor, ...]]
+
+
+def _stateful_node(
+    fn: Callable, ref: KernelRef
+) -> tuple[torch.cuda.CUDAGraph, driver.KernelNode]:
+    """Inspect the launch before running it. A state reset must never be captured as a second node."""
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with get_registry().suspended(), torch.cuda.graph(g):
+        fn()
+    nodes = driver.nodes(driver.as_graph(g.raw_cuda_graph()))
+    if len(nodes) != 1 or not driver.is_kernel_node(nodes[0]):
+        raise GraphUpdateRefused("expected a single kernel launch")
+    k = driver.kernel_node_at(nodes[0])
+    if k.func != ref.func or k.name != ref.name or is_collective(k.name):
+        raise GraphUpdateRefused("unexpected or collective kernel")
+    return g, k
+
+
+def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> bool:
+    sample.reset()
+    state = sample.observe()
+    if not state:
+        return False
+
+    def bindings(tensors):
+        return tuple(
+            (t.data_ptr(), t.shape, t.stride(), t.dtype, t.device) for t in tensors
+        )
+
+    def snapshot():
+        return tuple(t.clone(memory_format=torch.contiguous_format) for t in state)
+
+    def matches(expected):
+        return bindings(sample.observe()) == addresses and all(
+            _same_bytes(t.contiguous(), ref) for t, ref in zip(state, expected)
+        )
+
+    # Keep the original storage alive and reject resets that rebind it or leave
+    # mutations behind. A captured launch always uses the original pointers.
+    addresses = bindings(state)
+    initial = snapshot()
+    old_graph, old = _stateful_node(sample.old, swap.old)
+    _new_graph, new = _stateful_node(sample.new, swap.new)
+    launch = swap.launch.resolve(old.launch) if swap.launch else old.launch
+    if launch != new.launch or driver.swap_incompatibilities(
+        old.func, new.func, name=new.name, smem=launch.smem, block=launch.block
+    ):
+        return False
+    args = driver.OwnedArgs(old)
+    driver.set_params(
+        old.node, driver.node_params(old, args, func=new.func, launch=swap.launch)
+    )
+    executable = driver.instantiate(driver.as_graph(old_graph.raw_cuda_graph()))
+    try:
+        sample.reset()
+        if not matches(initial):
+            return False
+        sample.new()
+        torch.cuda.synchronize()
+        if bindings(sample.observe()) != addresses:
+            return False
+        want = snapshot()
+        torch.cuda.synchronize()
+        sample.reset()
+        if not matches(initial):
+            return False
+        driver.launch(executable, torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return matches(want)
+    finally:
+        driver.destroy_exec(executable)
+
+
+def verify_stateful_swap(
+    swap: KernelSwap, samples: Sequence[StatefulSample]
+) -> KernelSwap:
+    """Canary non-collective kernels with side effects, without zeroing their input/output buffers."""
+    if not samples or is_collective(swap.old.name) or is_collective(swap.new.name):
+        raise GraphUpdateRefused("stateful verification needs local, nonempty samples")
+    bad = []
+    for sample in samples:
+        try:
+            if not _check_stateful(swap, sample):
+                bad.append(sample.label)
+        except (GraphUpdateRefused, RuntimeError, ValueError) as exc:
+            bad.append(f"{sample.label}: {exc}")
+        finally:
+            # A reset failure leaves the fixture unusable; propagate it instead of certifying the swap.
+            torch.cuda.synchronize()
+            sample.reset()
+            torch.cuda.synchronize()
+    return msgspec.structs.replace(swap, mismatches=tuple(bad), canary_verified=True)
+
+
 def _single(fn_or_launches) -> tuple[KernelRef, Launch]:
     launches = (
         fn_or_launches
