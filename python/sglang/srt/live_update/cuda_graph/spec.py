@@ -27,10 +27,20 @@ class GraphAction(str, enum.Enum):
 
 ORDER = tuple(GraphAction)
 
-# Kernels that talk to other ranks. Changing one on some ranks but not others, or launching one rank's copy alone
-# (the canary), can hang every rank, so a commit that touches one recaptures. Matched in the lowercased name.
-COLLECTIVE_MARKERS = (
+# External prebuilt or host-proxy / symmetric-heap collectives that can never be patched in place,
+# even with all-rank coordination (e.g. libnccl.so internal proxy/channel state, NVSHMEM/DeepEP).
+UNPATCHABLE_COLLECTIVE_MARKERS = (
     "nccl",
+    "deepep",
+    "deep_ep",
+    "nvshmem",
+)
+
+# Kernels that talk to other ranks. Changing one on some ranks but not others, or launching one rank's copy alone
+# (the canary), can hang every rank, so a commit that touches one recaptures unless verified by an all-rank
+# collective canary (``collective_verified=True``) and not in ``UNPATCHABLE_COLLECTIVE_MARKERS``.
+COLLECTIVE_MARKERS = (
+    *UNPATCHABLE_COLLECTIVE_MARKERS,
     "allreduce",
     "all_reduce",
     "allgather",
@@ -44,13 +54,16 @@ COLLECTIVE_MARKERS = (
     "symm_mem",
     "lamport",
     "mnnvl",
-    "deepep",
-    "deep_ep",
-    "nvshmem",
     "dcp_topk",
     "multicast",
     "nvls",
 )
+
+
+def is_unpatchable_collective(name: str) -> bool:
+    """Whether ``name`` is an external/host-proxy collective that must always recapture."""
+    lowered = name.lower()
+    return any(marker in lowered for marker in UNPATCHABLE_COLLECTIVE_MARKERS)
 
 
 def is_collective(name: str) -> bool:
@@ -195,8 +208,11 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Canary (probe.canary): shapes at which an old launch repointed at ``new`` computes something else than
     # ``new``'s own launch on the same inputs. Any entry means the arguments do not mean the same to ``new``.
     mismatches: tuple[str, ...] = ()
-    # True once ``probe.verify_swap`` ran ``probe.canary`` for this swap.
+    # True once ``probe.verify_swap`` or ``probe.verify_collective_swap`` ran a canary for this swap.
     canary_verified: bool = False
+    # True once ``probe.verify_collective_swap`` verified this JIT collective across all ranks in lockstep.
+    # Unverified collectives (and all ``UNPATCHABLE_COLLECTIVE_MARKERS``) still vote RECAPTURE.
+    collective_verified: bool = False
     # Python wrapper functions (in ``Plan.functions`` format) that this swap's old/new wrapper probes cover.
     # Only functions claimed here — and only when the swap is kept and ``canary_verified`` with no mismatches —
     # are exempted from forcing RECAPTURE on Stage.GRAPHS; any other changed Stage.GRAPHS function recaptures.
@@ -216,9 +232,12 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     op: str
     # ``new`` waits for its producer (griddepcontrol.wait), so programmatic (PDL) in-edges stay valid.
     pdl_safe: bool = False
-    # Canary (probe.verify_op_swap): sample labels at which re-launching the new host launcher differed.
+    # Canary (probe.verify_op_swap / verify_collective_op_swap): sample labels at which replay differed.
     mismatches: tuple[str, ...] = ()
     canary_verified: bool = False
+    # True once ``probe.verify_collective_op_swap`` warmed up and verified this JIT collective across all ranks
+    # in lockstep. Allows ``capture_op_params`` to capture (without executing) non-unpatchable collective kernels.
+    collective_verified: bool = False
     # Thin Python wrapper functions owned by this op; exempted from Stage.GRAPHS RECAPTURE when verified.
     covered_functions: tuple[str, ...] = ()
 
