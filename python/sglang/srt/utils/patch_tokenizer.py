@@ -14,7 +14,12 @@ def patch_tokenizer(tokenizer):
         logger.info(
             f"Applying special tokens cache patch for Kimi tokenizer: {type(tokenizer)}"
         )
-        return _SpecialTokensCachePatcher.patch(tokenizer)
+        tokenizer = _SpecialTokensCachePatcher.patch(tokenizer)
+        # Exact segment-encoding memo + linear-time run check; no-op unless
+        # SGLANG_KIMI_ENCODE_CACHE is set (see kimi_encode_fast.py).
+        from sglang.srt.utils.kimi_encode_fast import KimiEncodeFastPatcher
+
+        return KimiEncodeFastPatcher.patch(tokenizer)
 
     if _needs_pad_padding_side_shim(tokenizer):
         logger.info(
@@ -40,6 +45,9 @@ def _needs_pad_padding_side_shim(tokenizer) -> bool:
 
 
 def unpatch_tokenizer(tokenizer):
+    from sglang.srt.utils.kimi_encode_fast import KimiEncodeFastPatcher
+
+    tokenizer = KimiEncodeFastPatcher.unpatch(tokenizer)
     tokenizer = _PadPaddingSideShim.unpatch(tokenizer)
     return _SpecialTokensCachePatcher.unpatch(tokenizer)
 
