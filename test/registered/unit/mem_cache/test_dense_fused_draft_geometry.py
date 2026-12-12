@@ -696,6 +696,8 @@ class TestRoutedDraftPool(CustomTestCase):
         worker.draft_model_runner = SimpleNamespace(token_to_kv_pool=pool)
         worker.draft_parallel_layout = None
         worker.lilicorr = None
+        # A routed SWA pool never takes the direct fused store.
+        worker._fused_kv_cache = None
         worker.draft_model = SimpleNamespace(
             layers=self._draft_layers(values),
             project_target_hidden=lambda hidden: hidden,
