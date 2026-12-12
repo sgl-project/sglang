@@ -247,6 +247,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
@@ -2338,6 +2339,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "max_new_tokens" not in obj.sampling_params
         ):
             sampling_kwargs["max_new_tokens"] = None
+        if get_spec().speculative_algorithm == "DFLY":
+            sampling_kwargs = resolve_hy4_dfly_sampling_defaults(
+                sampling_kwargs,
+                request_sampling=sampling_kwargs,
+                architectures=self.model_config.hf_config.architectures,
+            )
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(

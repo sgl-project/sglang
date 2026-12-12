@@ -918,8 +918,6 @@ register_kernel(
         ),
     )
 )
-
-
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     register_kernel(
         KernelSpec(
@@ -930,3 +928,12 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
         )
     )
 del _name
+
+register_kernel(
+    KernelSpec(
+        op="attention.build_dfly_sparse_indices_stacked",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dfly:build_dfly_sparse_indices_stacked",
+        capabilities=CUDA_ONLY,
+    )
+)
