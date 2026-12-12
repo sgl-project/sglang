@@ -94,6 +94,49 @@ class TestGenerateRouteGate(CustomTestCase):
         finally:
             http_server._global_state = prior_state
 
+    def test_vertex_route_checks_sampling_params(self):
+        """`/vertex_generate` carries `/generate` fields inside `instances` and
+        `parameters`. A `json_schema` object there used to reach the scheduler
+        and stop the server; the route must refuse it as `/generate` does."""
+        served = []
+
+        class FakeTokenizerManager:
+            async def generate_request(self, obj, request):
+                served.append(obj)
+                yield [{"text": "ok"}]
+
+        def body(sampling_params):
+            return {
+                "instances": [{"text": "hi"}],
+                "parameters": {"sampling_params": sampling_params},
+            }
+
+        app = FastAPI()
+        app.add_api_route(
+            "/vertex_generate", http_server.vertex_generate, methods=["POST"]
+        )
+        prior_state = http_server.get_global_state()
+        http_server.set_global_state(
+            SimpleNamespace(tokenizer_manager=FakeTokenizerManager())
+        )
+        try:
+            client = TestClient(app)
+            response = client.post(
+                "/vertex_generate", json=body({"json_schema": {"type": "object"}})
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("expected a string", response.json()["error"])
+            self.assertEqual(served, [])
+
+            response = client.post(
+                "/vertex_generate", json=body({"json_schema": '{"type": "object"}'})
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"predictions": [{"text": "ok"}]})
+            self.assertEqual(len(served), 1)
+        finally:
+            http_server._global_state = prior_state
+
     def test_route_drops_the_parsed_body_before_serving(self):
         """The stream holds `request` to the end; its cached body must not
         keep the prompt list alive."""
