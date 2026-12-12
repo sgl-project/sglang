@@ -49,13 +49,13 @@ def create_arg_parser() -> argparse.ArgumentParser:
     # Shared synthetic arguments
     parser.add_argument("--synth-seed", type=int, default=None)
 
-    # Random dataset arguments (aligned with bench_serving.py --random-* options)
+    # Random dataset arguments (aligned with server_traffic.py --random-* options)
     parser.add_argument("--synth-random-num-requests", type=int, default=1000)
     parser.add_argument("--synth-random-input-len", type=int, default=1024)
     parser.add_argument("--synth-random-output-len", type=int, default=256)
     parser.add_argument("--synth-random-range-ratio", type=float, default=0.0)
 
-    # GSP dataset arguments (aligned with bench_serving.py --gsp-* options)
+    # GSP dataset arguments (aligned with server_traffic.py --gsp-* options)
     parser.add_argument("--synth-gsp-num-groups", type=int, default=64)
     parser.add_argument("--synth-gsp-prompts-per-group", type=int, default=16)
     parser.add_argument("--synth-gsp-system-prompt-len", type=int, default=2048)

@@ -489,6 +489,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 return_value=183000,
             ),
         ):
+            # Rust-server mode refuses --enable-lora before the MoE runner choice this
+            # test checks, so pin the mode against an inherited SGLANG_RUST_SERVER=1.
+            self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
             self._write_nvfp4_checkpoint(Path(model))
             args = ServerArgs(
                 model_path=model,
