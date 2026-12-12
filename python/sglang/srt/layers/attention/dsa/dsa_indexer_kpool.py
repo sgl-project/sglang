@@ -9,8 +9,12 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.dsa.flashtopk import (
+    flashtopk_kpool_indexer_topk,
+)
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
+    resolve_flashtopk_prefill_thresholds,
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
@@ -39,6 +43,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_npu,
+    print_info_once,
 )
 
 if is_cuda():
@@ -252,6 +257,21 @@ class IndexerKPool(MultiPlatformOp):
         self.block_size = block_size
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
+        group_topk = self.index_topk // self.index_kpool
+        self.flashtopk_min_keys, self.flashtopk_min_rows = (
+            resolve_flashtopk_prefill_thresholds(
+                n_heads=self.n_heads,
+                head_dim=self.head_dim,
+                topk=group_topk,
+            )
+        )
+        if self.flashtopk_min_keys is not None:
+            print_info_once(
+                "Enabled FlashTopK KPool prefill indexer backend "
+                f"(pool top-k {group_topk}, kpool {self.index_kpool}, "
+                f"min_keys={self.flashtopk_min_keys}, "
+                f"min_rows={self.flashtopk_min_rows})."
+            )
 
     @torch.compile(dynamic=True)
     def _get_logits_head_gate(self, x: torch.Tensor, q_scale: torch.Tensor):
@@ -1235,7 +1255,43 @@ class IndexerKPool(MultiPlatformOp):
         topk_row_starts: Optional[torch.Tensor],
         row_chunks: Tuple[slice, ...],
         out_rows: Optional[int],
+        max_pool_len: int,
     ) -> torch.Tensor:
+        flashtopk_min_keys = getattr(self, "flashtopk_min_keys", None)
+        flashtopk_min_rows = getattr(self, "flashtopk_min_rows", None)
+        if (
+            flashtopk_min_keys is not None
+            and flashtopk_min_rows is not None
+            and kv_fp8 is not None
+            and kv_fp8[0].shape[0] >= flashtopk_min_keys
+            and max_pool_len >= flashtopk_min_keys
+            and pool_lens.shape[0] >= flashtopk_min_rows
+        ):
+            assert logits_starts is not None
+            n_real = pool_lens.shape[0]
+            k_fp8, k_scale = kv_fp8
+            return flashtopk_kpool_indexer_topk(
+                q_fp8=q_fp8[:n_real],
+                weights=weights[:n_real],
+                kv_fp8=k_fp8,
+                kv_scale=k_scale,
+                starts=logits_starts,
+                ends=logits_ends,
+                pool_lens=pool_lens,
+                kpool=self.index_kpool,
+                topk=self.index_topk,
+                seq_lens=seq_lens,
+                page_table=(
+                    page_table[:n_real]
+                    if page_table is not None and page_table_row_index is None
+                    else page_table
+                ),
+                page_table_row_index=page_table_row_index,
+                topk_offsets=(
+                    topk_offsets[:n_real] if topk_offsets is not None else None
+                ),
+                out_rows=out_rows,
+            )
         # Each row's top-k reads only its own logits row, pooled length and
         # page-table row, so row chunks select the same pages as one pass.
         single_chunk = len(row_chunks) == 1
@@ -1356,6 +1412,13 @@ class IndexerKPool(MultiPlatformOp):
         # The plan's table is req_to_token, indexed by request-pool ID.
         assert page_table_all is None or page_table_row_index_all is not None
 
+        max_pool_len = (
+            int(forward_batch.seq_lens_cpu.max().item()) // self.index_kpool
+            if getattr(self, "flashtopk_min_keys", None) is not None
+            and forward_batch.seq_lens_cpu is not None
+            and forward_batch.seq_lens_cpu.numel() > 0
+            else total_k_rows
+        )
         return self._kpool_topk_by_row_chunks(
             q_fp8=q_fp8,
             weights=weights,
@@ -1372,6 +1435,7 @@ class IndexerKPool(MultiPlatformOp):
                 num_rows=n_real, num_cols=total_k_rows, device=device
             ),
             out_rows=total_q,
+            max_pool_len=max_pool_len,
         )
 
     def _get_topk_ragged_kpool(
@@ -1588,6 +1652,7 @@ class IndexerKPool(MultiPlatformOp):
                     num_rows=q_len, num_cols=pool_seq_len, device=q_fp8.device
                 ),
                 out_rows=None,
+                max_pool_len=pool_seq_len,
             )
 
             topk_result[q_slice] = local_topk
