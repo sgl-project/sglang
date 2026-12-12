@@ -382,6 +382,17 @@ mod tests {
         assert!(requests[1].mm.is_none());
     }
 
+    /// Every JPEG's base64 starts "/9j/": a '/' source that names no file
+    /// decodes as bare base64, as in Python.
+    #[tokio::test]
+    async fn slash_leading_base64_decodes_when_no_file_exists() {
+        let fetched = fetch_for_test(vec!["/9j/4A==".into()], MAX_REQUEST_BYTES).await;
+        assert_eq!(
+            fetched.unwrap(),
+            [Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xE0])]
+        );
+    }
+
     #[tokio::test]
     async fn failed_download_rejects() {
         let mut requests = vec![mm_request(vec![src("http://127.0.0.1:1/nope.png")])];
