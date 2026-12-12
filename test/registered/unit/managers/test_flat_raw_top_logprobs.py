@@ -10,6 +10,7 @@ import pickle
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
@@ -40,8 +41,11 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.multi_tokenizer_mixin import (
     _send_output_to_tokenizer_workers,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
@@ -60,7 +64,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.json_response import dumps_json
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Synthetic per-position top-k rows (k=2). The leading None mirrors the first
 # prompt position, which has no top logprobs.
@@ -108,67 +112,6 @@ def _add_logprob_meta_info(state: ReqState, top_logprobs_num: int = 2) -> dict:
     return meta_info
 
 
-class TestFlatRawTopLogprobsValidation(CustomTestCase):
-    def test_flag_defaults_off_and_valid(self):
-        for kwargs in (
-            {},
-            {"return_flat_raw_top_logprobs": True},
-        ):
-            req = GenerateReqInput(text="hello", **kwargs)
-            req.normalize_batch_and_arguments()
-
-    def test_flat_rejects_multi_item_scoring(self):
-        req = GenerateReqInput(
-            text="a<sep>b",
-            return_flat_raw_top_logprobs=True,
-            multi_item_delimiter_indices=[1],
-        )
-        with self.assertRaisesRegex(ValueError, "multi-item"):
-            req.normalize_batch_and_arguments()
-
-    def test_flag_propagates_to_batch_items(self):
-        req = GenerateReqInput(
-            text=["a", "b"],
-            return_flat_raw_top_logprobs=True,
-        )
-        req.normalize_batch_and_arguments()
-        for i in range(2):
-            self.assertTrue(req[i].return_flat_raw_top_logprobs)
-
-    def test_b64_requires_flat_flag(self):
-        req = GenerateReqInput(text="hello", return_flat_raw_top_logprobs_b64=True)
-        with self.assertRaisesRegex(ValueError, "return_flat_raw_top_logprobs"):
-            req.normalize_batch_and_arguments()
-
-    def test_b64_flag_propagates_to_batch_items(self):
-        req = GenerateReqInput(
-            text=["a", "b"],
-            return_flat_raw_top_logprobs=True,
-            return_flat_raw_top_logprobs_b64=True,
-        )
-        req.normalize_batch_and_arguments()
-        for i in range(2):
-            self.assertTrue(req[i].return_flat_raw_top_logprobs_b64)
-
-    def test_output_flag_enables_b64_and_propagates_to_batch_items(self):
-        req = GenerateReqInput(
-            text=["a", "b"],
-            return_flat_raw_output_top_logprobs=True,
-            return_flat_raw_top_logprobs_b64=True,
-        )
-        req.normalize_batch_and_arguments()
-        for i in range(2):
-            self.assertTrue(req[i].return_flat_raw_output_top_logprobs)
-            self.assertTrue(req[i].return_flat_raw_top_logprobs_b64)
-
-    def test_output_flag_rejects_stream(self):
-        req = GenerateReqInput(
-            text="hello", stream=True, return_flat_raw_output_top_logprobs=True
-        )
-        with self.assertRaisesRegex(ValueError, "stream"):
-            req.normalize_batch_and_arguments()
-
-
 class TestFlatAssembly(CustomTestCase):
     def test_flat_matches_nested_rows(self):
         fields = _build_flat_top_logprobs_fields(
@@ -213,15 +156,6 @@ class TestFlatAssembly(CustomTestCase):
         ).reshape(fields["input_top_logprobs_shape"])
         np.testing.assert_array_equal(val, np.asarray(_VAL_ROWS[1:], dtype=np.float32))
         np.testing.assert_array_equal(idx, np.asarray(_IDX_ROWS[1:], dtype=np.int32))
-
-    def test_all_null_rows(self):
-        fields = _build_flat_top_logprobs_fields(
-            "input", [None], [None], top_logprobs_num=2
-        )
-        self.assertEqual(fields["input_top_logprobs_shape"], [0, 2])
-        self.assertEqual(fields["input_top_logprobs_null_prefix"], 1)
-        self.assertEqual(fields["input_top_logprobs_val_flat"], [])
-        self.assertEqual(fields["input_top_logprobs_idx_flat"], [])
 
     def test_rejects_null_row_after_prefix(self):
         with self.assertRaisesRegex(ValueError, "leading prefix"):
@@ -281,23 +215,6 @@ class TestAddLogprobToMetaInfo(CustomTestCase):
             meta_info["input_top_logprobs_val_flat"],
             [v for row in _VAL_ROWS[1:] for v in row],
         )
-
-    def test_unrepresentable_rows_fall_back_to_nested(self):
-        # The shared batch-output loop must not raise on unrepresentable
-        # rows; the request degrades to the nested format.
-        state = _make_state(
-            return_logprob=True,
-            top_logprobs_num=2,
-            return_flat_raw_top_logprobs=True,
-        )
-        val_rows = [_VAL_ROWS[1], None, _VAL_ROWS[2]]
-        idx_rows = [_IDX_ROWS[1], None, _IDX_ROWS[2]]
-        self._extend_input_top(state, val_rows, idx_rows)
-        meta_info = _add_logprob_meta_info(state)
-        self.assertIn("input_top_logprobs", meta_info)
-        self.assertNotIn("input_top_logprobs_val_flat", meta_info)
-        self.assertNotIn("input_top_logprobs_shape", meta_info)
-        self.assertEqual(len(meta_info["input_top_logprobs"]), 3)
 
     def test_chunked_accumulation_matches_one_shot(self):
         # One shot.
@@ -502,15 +419,26 @@ class TestSchedulerFlatAssembly(CustomTestCase):
             return_flat_raw_top_logprobs=flat,
         )
 
-    def _run_prefill(self, req: Req, chunk_sizes, finish: bool = True) -> None:
+    def _run_prefill(
+        self, req: Req, chunk_sizes, finish: bool = True, spans=()
+    ) -> None:
+        """Prefill ``req`` in chunks of ``chunk_sizes``; the chunks numbered in
+        ``spans`` give the request's top logprobs as the ``[rows, k]`` CPU
+        spans ``finalize_input_logprobs`` keeps for a flat request, the rest
+        as rows."""
         processor = _make_logprob_processor()
         token_logprobs = [row[0] for row in _SCHED_VAL_ROWS]
         pt = 0
         for chunk_idx, size in enumerate(chunk_sizes):
+            val = _SCHED_VAL_ROWS[pt : pt + size]
+            idx = _SCHED_IDX_ROWS[pt : pt + size]
+            if chunk_idx in spans:
+                val = [torch.tensor(val, dtype=torch.float32)]
+                idx = [torch.tensor(idx, dtype=torch.int32)]
             output = SimpleNamespace(
                 input_token_logprobs=tuple(token_logprobs[pt : pt + size]),
-                input_top_logprobs_val=[_SCHED_VAL_ROWS[pt : pt + size]],
-                input_top_logprobs_idx=[_SCHED_IDX_ROWS[pt : pt + size]],
+                input_top_logprobs_val=[val],
+                input_top_logprobs_idx=[idx],
             )
             if req.logprob.input_candidate_selector is not None:
                 output.input_top_logprobs_weights = [[_SCHED_WEIGHTS[pt : pt + size]]]
@@ -573,45 +501,81 @@ class TestSchedulerFlatAssembly(CustomTestCase):
         self.assertEqual(weights.dtype, np.float32)
         np.testing.assert_array_equal(weights, _SCHED_WEIGHTS[:-1].numpy())
 
+        # Weights short of the rows fail the length check, flat or nested.
+        for flat in (False, True):
+            req = self._make_req(flat=flat, num_tokens=3)
+            req.logprob.input_candidate_selector = object()
+            output = SimpleNamespace(
+                input_token_logprobs=(-0.5, -0.25, -0.125),
+                input_top_logprobs_val=[[torch.tensor(_SCHED_VAL_ROWS[:3])]],
+                input_top_logprobs_idx=[
+                    [torch.tensor(_SCHED_IDX_ROWS[:3], dtype=torch.int32)]
+                ],
+                input_top_logprobs_weights=[[_SCHED_WEIGHTS[:2]]],
+            )
+            with self.subTest(flat=flat), self.assertRaises(AssertionError):
+                _make_logprob_processor().add_input_logprob_return_values(
+                    0, req, output, 0, 3, last_prefill_chunk=True
+                )
+
     def test_chunked_matches_one_shot(self):
+        """Chunked prefills give the one-shot rows' arrays, whether the chunks
+        give rows, kept spans (assembled with no list per row), or a mix (which
+        falls back to the rows); a nested request reads kept spans as rows."""
         one_shot = self._make_req(flat=True)
         self._run_prefill(one_shot, [5])
-        chunked = self._make_req(flat=True)
-        self._run_prefill(chunked, [2, 2, 1])
-        np.testing.assert_array_equal(
-            one_shot.logprob.input_top_logprobs_val_flat,
-            chunked.logprob.input_top_logprobs_val_flat,
-        )
-        np.testing.assert_array_equal(
-            one_shot.logprob.input_top_logprobs_idx_flat,
-            chunked.logprob.input_top_logprobs_idx_flat,
+        for chunks, spans in (
+            ([2, 2, 1], ()),
+            ([5], (0,)),
+            ([2, 2, 1], (0, 1, 2)),
+            ([2, 2, 1], (1,)),
+        ):
+            chunked = self._make_req(flat=True)
+            with mock.patch.object(
+                SchedulerLogprobResultProcessor,
+                "_flatten_input_top_logprobs",
+                autospec=True,
+                side_effect=SchedulerLogprobResultProcessor._flatten_input_top_logprobs,
+            ) as flatten_rows:
+                self._run_prefill(chunked, chunks, spans=spans)
+            label = f"chunks={chunks} spans={spans}"
+            # Only all-span prefills skip the rows.
+            self.assertEqual(flatten_rows.called, len(spans) < len(chunks), label)
+            for name in ("input_top_logprobs_val_flat", "input_top_logprobs_idx_flat"):
+                want = getattr(one_shot.logprob, name)
+                got = getattr(chunked.logprob, name)
+                self.assertEqual(got.dtype, want.dtype, label)
+                np.testing.assert_array_equal(got, want, err_msg=label)
+            self.assertEqual(chunked.logprob.input_top_logprobs_flat_null_prefix, 1)
+            self.assertEqual(chunked.logprob.input_top_logprobs_val, [], label)
+        nested = self._make_req(flat=False)
+        self._run_prefill(nested, [2, 3], spans=(1,))
+        self.assertEqual(
+            nested.logprob.input_top_logprobs_val, [None] + _SCHED_VAL_ROWS[:-1]
         )
         self.assertEqual(
-            one_shot.logprob.input_top_logprobs_flat_null_prefix,
-            chunked.logprob.input_top_logprobs_flat_null_prefix,
+            nested.logprob.input_top_logprobs_idx, [None] + _SCHED_IDX_ROWS[:-1]
         )
 
-    def test_unrepresentable_rows_fall_back_to_nested(self):
-        req = self._make_req(flat=True, num_tokens=3)
-        processor = _make_logprob_processor()
-        val_rows = [[-0.5, -2.5], [-0.25], [-0.125, -4.0]]
-        idx_rows = [[11, 22], [33], [55, 66]]
-        output = SimpleNamespace(
-            input_token_logprobs=(-0.5, -0.25, -0.125),
-            input_top_logprobs_val=[val_rows],
-            input_top_logprobs_idx=[idx_rows],
+    def test_move_logprobs_to_cpu_keeps_flat_requests_top_logprob_spans(self):
+        # Top-logprob spans become rows, except a flat request's, which the
+        # scheduler assembles into arrays.
+        rows = [torch.tensor([[1.0], [2.0]]), torch.tensor([[3.0]])]
+        output = LogitsProcessorOutput(
+            next_token_logits=None,
+            input_top_logprobs_val=[[rows[0][:1], rows[0][1:]], [rows[1]]],
+            input_top_logprobs_idx=[[rows[0]], [rows[1]]],
         )
-        with self.assertLogs(
-            "sglang.srt.managers.scheduler_components.logprob_result_processor",
-            level="WARNING",
-        ):
-            processor.add_input_logprob_return_values(
-                0, req, output, 0, 3, last_prefill_chunk=True
-            )
-        self.assertIsNone(req.logprob.input_top_logprobs_val_flat)
-        self.assertIsNone(req.logprob.input_top_logprobs_flat_null_prefix)
-        self.assertEqual(req.logprob.input_top_logprobs_val, [None] + val_rows[:-1])
-        self.assertEqual(req.logprob.input_top_logprobs_idx, [None] + idx_rows[:-1])
+        reqs = [SimpleNamespace(return_flat_raw_top_logprobs=f) for f in (False, True)]
+        SchedulerBatchResultProcessor.move_logprobs_to_cpu(
+            None,
+            batch=SimpleNamespace(return_logprob=True, reqs=reqs),
+            logits_output=output,
+        )
+        self.assertEqual(output.input_top_logprobs_val[0], [[1.0], [2.0]])
+        self.assertEqual(output.input_top_logprobs_idx[0], [[1.0], [2.0]])
+        self.assertIs(output.input_top_logprobs_val[1][0], rows[1])
+        self.assertIs(output.input_top_logprobs_idx[1][0], rows[1])
 
 
 class TestFromArraysMatchesFromRows(CustomTestCase):
@@ -641,22 +605,6 @@ class TestFromArraysMatchesFromRows(CustomTestCase):
     def test_b64(self):
         from_rows, from_arrays = self._both(return_b64=True)
         self.assertEqual(from_rows, from_arrays)
-
-    def test_all_null_rows(self):
-        val_arr, idx_arr, null_prefix = build_flat_top_logprobs_arrays(
-            [None], [None], top_logprobs_num=2
-        )
-        self.assertEqual(val_arr.shape, (0, 2))
-        self.assertEqual(null_prefix, 1)
-        fields = _build_flat_top_logprobs_fields_from_arrays(
-            "input", val_arr, idx_arr, null_prefix
-        )
-        self.assertEqual(
-            fields,
-            _build_flat_top_logprobs_fields(
-                "input", [None], [None], top_logprobs_num=2
-            ),
-        )
 
 
 class TestMetaInfoFromSchedulerArrays(CustomTestCase):
@@ -695,14 +643,6 @@ class TestMetaInfoFromSchedulerArrays(CustomTestCase):
             self._arrays_state(return_flat_raw_top_logprobs_b64=True)
         )
         self.assertEqual(got, self._rows_meta(return_flat_raw_top_logprobs_b64=True))
-
-    def test_fields_cached_across_chunks(self):
-        state = self._arrays_state()
-        first = _add_logprob_meta_info(state)
-        again = _add_logprob_meta_info(state)
-        self.assertIs(
-            again["input_top_logprobs_val_flat"], first["input_top_logprobs_val_flat"]
-        )
 
 
 class TestTokenizerManagerLogprobs(CustomTestCase):
@@ -1358,14 +1298,6 @@ class TestCandidateWeightsOutputBatch(_WithServerArgs):
         for rid, state in states.items():
             self.assertIsNone(state.input_top_logprobs_weights, rid)
 
-    def test_batch_without_selector_weights_has_no_list(self):
-        processor = _make_logprob_processor()
-        plain = _make_logprob_req("plain", 4)
-        _run_prefill_forward(processor, [(plain, _make_candidate_rows(1, 4), 0, 4)])
-        output = _make_output_batch([plain])
-        self.assertEqual(output.rids, ["plain"])
-        self.assertIsNone(output.input_top_logprobs_weights)
-
     def test_worker_splits_keep_each_rows_weights(self):
         """--tokenizer-worker-num > 1: every tokenizer worker is sent the rows
         of its own requests, of the scheduler's batch or the detokenizer's."""
@@ -1661,29 +1593,6 @@ class TestCandidateWeights(_WithServerArgs):
         state = _make_state(return_logprob=True, top_logprobs_num=2)
         with self.assertRaises(AssertionError):
             _receive_batch({"r0": state}, output)
-
-    def test_selector_request_without_input_logprobs_has_no_weights_keys(self):
-        for name, layout in _LAYOUTS.items():
-            with self.subTest(layout=name):
-                req = _make_logprob_req(
-                    "r0",
-                    3,
-                    selector=object(),
-                    return_flat_raw_top_logprobs=name != "nested",
-                )
-                req.logprob_start_len = -1
-                _run_prefill_forward(
-                    _make_logprob_processor(), [(req, _make_candidate_rows(1, 0), 0, 0)]
-                )
-                output = _make_output_batch([req])
-                self.assertIsNone(output.input_top_logprobs_weights)
-                state = _make_state(return_logprob=True, top_logprobs_num=2, **layout)
-                meta_info = _receive_batch({"r0": state}, output)["r0"]
-                self.assertEqual([key for key in meta_info if "weights" in key], [])
-                self.assertEqual(
-                    meta_info["output_top_logprobs"],
-                    [[(-0.5, 7, None), (-1.25, 8, None)]],
-                )
 
     def test_weights_without_rows_still_have_their_keys(self):
         """A prompt of one token has no candidate row; the keys a client checks

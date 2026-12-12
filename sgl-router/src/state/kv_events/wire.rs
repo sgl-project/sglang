@@ -72,6 +72,8 @@ pub struct BlockStored {
     pub lora_id: Option<i64>,
     pub lora_name: Option<String>,
     pub cache_salt: Option<String>,
+    /// Whether `token_ids` arrived as `[t_i, t_{i+1}]` pairs, i.e. the worker's
+    /// block-hash mode; the index uses it to pick the query hasher.
     pub is_bigram: bool,
     /// Storage tier (`"GPU"`, `"CPU_PINNED"`, `"DISK"`, `"EXTERNAL"`).
     /// Optional in the Python schema (`= None` default), so it may be
@@ -355,9 +357,10 @@ impl<'de> Deserialize<'de> for KvEventBatch {
                 let ts: f64 = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("ts"))?;
-                let events: Vec<KvCacheEvent> = seq
+                let events: Vec<WireEvent> = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("events"))?;
+                let events = events.into_iter().filter_map(|event| event.0).collect();
                 // attn_dp_rank may be present-as-nil, present-as-int, or
                 // omitted entirely under msgspec's `omit_defaults`.
                 let attn_dp_rank: Option<u32> = seq.next_element()?.unwrap_or(None);
@@ -376,7 +379,11 @@ impl<'de> Deserialize<'de> for KvEventBatch {
     }
 }
 
-impl<'de> Deserialize<'de> for KvCacheEvent {
+/// One decoded event, or `None` when `ownership` names a storage backend
+/// (e.g. KVCR DRAM): that is not the worker's GPU or host cache, so it is dropped.
+struct WireEvent(Option<KvCacheEvent>);
+
+impl<'de> Deserialize<'de> for WireEvent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -393,6 +400,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
             LoraName,
             CacheSalt,
             Medium,
+            Ownership,
             Other,
         }
 
@@ -418,6 +426,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                             "lora_name" => EventField::LoraName,
                             "cache_salt" => EventField::CacheSalt,
                             "medium" => EventField::Medium,
+                            "ownership" => EventField::Ownership,
                             _ => EventField::Other,
                         })
                     }
@@ -429,13 +438,13 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
         struct EventVisitor;
 
         impl<'de> Visitor<'de> for EventVisitor {
-            type Value = KvCacheEvent;
+            type Value = WireEvent;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a tagged msgpack map {\"type\": class_name, ...fields}")
             }
 
-            fn visit_map<A>(self, mut map: A) -> Result<KvCacheEvent, A::Error>
+            fn visit_map<A>(self, mut map: A) -> Result<WireEvent, A::Error>
             where
                 A: MapAccess<'de>,
             {
@@ -448,6 +457,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                 let mut lora_name: Option<String> = None;
                 let mut cache_salt: Option<String> = None;
                 let mut medium: Option<String> = None;
+                let mut ownership: Option<String> = None;
                 while let Some(field) = map.next_key::<EventField>()? {
                     match field {
                         EventField::Type => tag = Some(map.next_value()?),
@@ -460,6 +470,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                         EventField::LoraName => lora_name = map.next_value()?,
                         EventField::CacheSalt => cache_salt = map.next_value()?,
                         EventField::Medium => medium = map.next_value()?,
+                        EventField::Ownership => ownership = map.next_value()?,
                         EventField::Other => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -467,7 +478,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                 }
                 let tag = tag.ok_or_else(|| de::Error::missing_field("type"))?;
                 let is_bigram = token_ids.as_ref().is_some_and(|tokens| tokens.1);
-                match tag.as_str() {
+                let event = match tag.as_str() {
                     "BlockStored" => Ok(KvCacheEvent::BlockStored(BlockStored {
                         block_hashes: block_hashes
                             .ok_or_else(|| de::Error::missing_field("block_hashes"))?
@@ -495,7 +506,8 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                         other,
                         &["BlockStored", "BlockRemoved", "AllBlocksCleared"],
                     )),
-                }
+                }?;
+                Ok(WireEvent(ownership.is_none().then_some(event)))
             }
         }
 
@@ -748,6 +760,7 @@ mod tests {
                 assert_eq!(b.parent_block_hash, None);
                 assert_eq!(b.block_size, 2);
                 assert_eq!(b.token_ids, vec![10, 20, 20, 30]);
+                assert!(b.is_bigram);
             }
             other => panic!("expected BlockStored, got {other:?}"),
         }
@@ -774,6 +787,7 @@ mod tests {
                 assert_eq!(b.block_hashes, vec![1234567890123_i64, -987654321_i64]);
                 assert_eq!(b.parent_block_hash, Some(42));
                 assert_eq!(b.token_ids, vec![10, 20, 30, 40]);
+                assert!(!b.is_bigram);
                 assert_eq!(b.block_size, 4);
                 assert_eq!(b.lora_id, Some(7));
                 assert_eq!(b.medium.as_deref(), Some("GPU"));
@@ -842,6 +856,36 @@ mod tests {
                 assert_eq!(r.medium.as_deref(), Some("DISK"));
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backend_owned_events_are_dropped() {
+        let owned = [("ownership", "kvcr")];
+        let own_store = build_block_stored_bytes_with_extra(
+            &[1],
+            None,
+            &[10],
+            1,
+            None,
+            Some("CPU_PINNED"),
+            &owned,
+        );
+        let mut own_remove = Vec::new();
+        write_event_map(&mut own_remove, "BlockRemoved", 3);
+        write_key(&mut own_remove, "block_hashes");
+        write_i64_array(&mut own_remove, &[1]);
+        write_key(&mut own_remove, "medium");
+        mp::write_str(&mut own_remove, "CPU_PINNED").unwrap();
+        write_key(&mut own_remove, "ownership");
+        mp::write_str(&mut own_remove, "kvcr").unwrap();
+        let framework = build_block_removed_bytes(&[2], Some("CPU_PINNED"));
+        let bytes = build_batch_bytes(1.0, &[own_store, own_remove, framework], Some(0), true);
+
+        let batch = decode_event_batch(&bytes).expect("decode");
+        match batch.events.as_slice() {
+            [KvCacheEvent::BlockRemoved(r)] => assert_eq!(r.block_hashes, vec![2]),
+            other => panic!("unexpected events: {other:?}"),
         }
     }
 

@@ -39,6 +39,7 @@ def _sconv_kernel(
     Partial,
     Attention,
     Out,
+    X_ROWS,
     SX: tl.constexpr,
     SW0: tl.constexpr,
     SW1: tl.constexpr,
@@ -63,6 +64,8 @@ def _sconv_kernel(
     WINDOW: tl.constexpr = False,
     ROUND_BF16: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    WindowRows=None,
+    WINDOW_ROWS: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -71,6 +74,10 @@ def _sconv_kernel(
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     valid = col < D
     seq = row if DECODE else tl.load(Seq + row)
+    if WINDOW_ROWS:
+        window_row = tl.load(WindowRows + seq).to(tl.int64)
+    else:
+        window_row = seq.to(tl.int64)
     bos = row if DECODE else tl.load(Cu + seq)
     slot = tl.load(Indices + seq).to(tl.int64)
     # Every CUDA-graph padding row maps to the reserved slot 0; sharing its state
@@ -80,7 +87,15 @@ def _sconv_kernel(
         gathered = tl.zeros([BLOCK], dtype=tl.float32)
         for k in tl.static_range(TOP_K):
             dst = tl.load(Src2Dst + row * TOP_K + k).to(tl.int64)
-            gathered += tl.load(X + dst * SX + col, valid) * 1.0
+            dst_ok = (dst >= 0) & (dst < X_ROWS)
+            gathered += (
+                tl.load(
+                    X + tl.where(dst_ok, dst, 0) * SX + col,
+                    valid & dst_ok,
+                    other=0,
+                )
+                * 1.0
+            )
         current = gathered.to(X.dtype.element_ty).to(tl.float32)
         if ROUND_BF16:
             current = current.to(tl.bfloat16).to(tl.float32)
@@ -96,8 +111,16 @@ def _sconv_kernel(
         elif TOP_K:
             gathered = tl.zeros([BLOCK], dtype=tl.float32)
             for k in tl.static_range(TOP_K):
-                dst = tl.load(Src2Dst + src * TOP_K + k, from_x, other=0).to(tl.int64)
-                gathered += tl.load(X + dst * SX + col, valid & from_x, other=0) * 1.0
+                dst = tl.load(Src2Dst + src * TOP_K + k, from_x, other=-1).to(tl.int64)
+                dst_ok = from_x & (dst >= 0) & (dst < X_ROWS)
+                gathered += (
+                    tl.load(
+                        X + tl.where(dst_ok, dst, 0) * SX + col,
+                        valid & dst_ok,
+                        other=0,
+                    )
+                    * 1.0
+                )
             value = gathered.to(X.dtype.element_ty).to(tl.float32)
             if ROUND_BF16:
                 value = value.to(tl.bfloat16).to(tl.float32)
@@ -119,7 +142,11 @@ def _sconv_kernel(
                 other=0,
             ).to(tl.float32)
             tl.store(
-                Window + seq * SWB + (row - bos) * SWT + (W - 2 - lag) * SWW + col,
+                Window
+                + window_row * SWB
+                + (row - bos) * SWT
+                + (W - 2 - lag) * SWW
+                + col,
                 tl.where(from_x, value, raw_prefix),
                 valid & in_pool,
             )
@@ -309,6 +336,7 @@ def _cuda_sconv(
     attention=None,
     out=None,
     window=None,
+    window_rows=None,
     round_bf16=False,
 ):
     """_sconv_kernel in CUDA; False when an operand layout or dtype is unsupported.
@@ -340,6 +368,7 @@ def _cuda_sconv(
         and weight.dtype in _CUDA_TYPES
         and cache.dtype in _CUDA_TYPES
         and (window is None or window.dtype == cache.dtype)
+        and (window_rows is None or window_rows.dtype == torch.int32)
         and (output is None or output.dtype == torch.bfloat16)
         and (attention is None or attention.dtype in _CUDA_TYPES)
         and (out is None or out.dtype in _CUDA_TYPES)
@@ -404,6 +433,7 @@ def _cuda_sconv(
         ptr(out),
         ptr(window),
         *(window.stride()[:3] if window is not None else (0, 0, 0)),
+        ptr(window_rows),
         d,
         head_dim,
         scale,
@@ -423,9 +453,11 @@ def short_convolution(
     track_mask: torch.Tensor | None = None,
     track_indices: torch.Tensor | None = None,
     window: torch.Tensor | None = None,
+    window_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """With window (MTP verify, [batch, tokens, W - 1, D]), also saves each row's
-    conv window like save_intermediate_conv_windows."""
+    conv window like save_intermediate_conv_windows: at window[window_rows[seq]]
+    (int32), or window[seq] when window_rows is None."""
     dynamic = dynamic_weights is not None
     assert window is None or (not decode and window.stride(-1) == 1)
     width = weight.shape[0] if dynamic else weight.shape[1]
@@ -484,6 +516,7 @@ def short_convolution(
             track_mask=track_mask,
             track_indices=track_indices,
             window=window,
+            window_rows=window_rows,
         ):
             return output
         _sconv_kernel[(x.shape[0], triton.cdiv(x.shape[1], 256))](
@@ -502,6 +535,7 @@ def short_convolution(
             None,
             None,
             None,
+            x.shape[0],
             x.stride(0),
             *weight.stride(),
             *cache.stride(),
@@ -519,6 +553,8 @@ def short_convolution(
             SWT=window.stride(1) if window is not None else 0,
             SWW=window.stride(2) if window is not None else 0,
             WINDOW=window is not None,
+            WindowRows=window_rows,
+            WINDOW_ROWS=window_rows is not None,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
@@ -538,6 +574,7 @@ def routed_sconv_epilogue(
     track_mask=None,
     track_indices=None,
     window=None,
+    window_rows=None,
     round_bf16=False,
 ):
     """Fusion of the routed-expert combine (unit weights, rounded like
@@ -572,6 +609,7 @@ def routed_sconv_epilogue(
             attention=attention,
             out=out,
             window=window,
+            window_rows=window_rows,
             round_bf16=round_bf16,
         ):
             return out
@@ -591,6 +629,7 @@ def routed_sconv_epilogue(
             partial,
             attention,
             out,
+            down.shape[0],
             down.stride(0),
             *weight.stride(),
             *cache.stride(),
@@ -611,6 +650,8 @@ def routed_sconv_epilogue(
             SWT=window.stride(1) if window is not None else 0,
             SWW=window.stride(2) if window is not None else 0,
             WINDOW=window is not None,
+            WindowRows=window_rows,
+            WINDOW_ROWS=window_rows is not None,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )

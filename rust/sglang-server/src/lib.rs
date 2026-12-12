@@ -9,7 +9,7 @@
 //! [`IngressRequest`] and [`ShmBuffer`]. Everything behind that boundary --
 //! receiving requests, encoding multimodal inputs, tokenizing, detokenizing,
 //! SSE streaming, and so on — is implemented purely in Rust and never touches
-//! a `PyObject`.
+//! a `PyObject`, except `PythonMmProcessor`, the multimodal fallback here.
 
 mod api_server;
 mod message;
@@ -20,6 +20,7 @@ mod utils;
 pub use api_server::core::GenerateValidator;
 pub use api_server::core::{AbortHook, ExtensionCounter, ExtensionHistogram};
 pub use api_server::handlers::{AbortEnding, Aborted};
+pub use api_server::http::generate_body_hook::{GenerateBodyHook, RecordServedBody};
 pub use api_server::http::generate_hook::{
     GenerateFrameHook, GenerateFrameInfo, GenerateFrameKeys, GenerateHook, GenerateMetaInfo,
     GenerateTerminal,
@@ -33,22 +34,27 @@ pub mod test_support {
 }
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
-    DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily, MmResample,
-    MmSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
+    AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
+    MmResample, MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs,
+    ServerArgs,
 };
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
-    DispatchFinishTime, GenerateRequest, MediaAdmission, MmCancellation, MmData, ProcessorFetch,
+    DispatchFinishTime, FlatTopLogprobs, GenerateRequest, MediaAdmission, MmCancellation, MmData,
+    ProcessorFetch,
 };
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
     MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
 };
-pub use multi_modality::payload::{ResolvedMediaWork, resolve_media_work};
+pub use multi_modality::payload::{
+    ResolvedMediaWork, resolve_media_work, resolve_media_work_with_budget,
+};
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
+pub use tokenizer_manager::channel::PushedCounters;
 
 use std::sync::Arc;
 
@@ -60,11 +66,14 @@ use crate::message::config::RuntimeConfig;
 use crate::utils::startup::{advertise_listener_ports, grpc_listen_addr, listen_addr, value_error};
 use crate::utils::{logging, runtime, shm::ShmSegment};
 
+/// Data past which `push_decode_result_batch` builds its frame without the GIL.
+const DETACHED_FRAME_BYTES: usize = 1 << 20;
+
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
 /// `input_ids`, `token_ids_logprob`, and for a multimodal request the
-/// `mm.*` set (`mm.feature.{i}` per item, `mm.mrope`, and the `mm.meta`
-/// msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
+/// `mm.*` set (`mm.feature.{i}` per item, `mm.aux.{i}.{j}` per auxiliary tensor,
+/// `mm.mrope`, and the `mm.meta` msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
 /// package's wrapper consumes. An inline buffer is a numpy array, shaped, that
 /// **owns** the Rust vector (no copy); a shm buffer is a [`ShmBuffer`] naming
 /// the segment to map; an external buffer is the object its processor's
@@ -187,6 +196,72 @@ pub type HttpLayer = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStart(pub std::time::Instant);
 
+/// Per-request data for the scheduler, as a request extension: a msgpack
+/// map an [`HttpLayer`] or a [`GenerateBodyHook`] encodes and inserts (the
+/// hook's replaces the layer's). `/generate` attaches it to the request it
+/// decodes, and the request carries it to the scheduler as its `ext` buffer,
+/// which an embedding package's `RustServer._admit_ext` reads. A client
+/// cannot send one: only code in this process can set an extension.
+/// `/generate` refuses a batch body that carries one; other routes ignore it.
+#[derive(Clone, Debug)]
+pub struct GenerateExt(pub Vec<u8>);
+
+/// `process(input_ids, images, videos, audios) -> (input_ids, payload)`, called
+/// with the GIL on each MM worker: the Python processor's expanded ids and its
+/// pickled `MultimodalProcessorOutput`. A `ValueError` is the client's (400).
+/// The payload rides the ring as the zero-padded i64 feature of one opaque item
+/// (`pickle.loads` ignores the padding), so it lives exactly as long as its request.
+struct PythonMmProcessor {
+    process: Py<PyAny>,
+}
+
+impl MmProcessor for PythonMmProcessor {
+    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+        let media = resolve_media_work(input_ids, mm)?;
+        let (input_ids, payload): (TokenIds, PyBackedBytes) = Python::attach(|py| {
+            let bytes = |items: &[bytes::Bytes]| -> Vec<Bound<'_, PyBytes>> {
+                items.iter().map(|item| PyBytes::new(py, item)).collect()
+            };
+            let args = (
+                media.input_ids,
+                bytes(&media.images),
+                bytes(&media.videos),
+                bytes(&media.audios),
+            );
+            (self.process.call1(py, args).and_then(|out| out.extract(py))).map_err(|e| {
+                if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+                    MediaError::Client(e.to_string())
+                } else {
+                    MediaError::Server(e.to_string())
+                }
+            })
+        })?;
+        let mut words = vec![0i64; payload.len().div_ceil(8)];
+        bytemuck::cast_slice_mut::<i64, u8>(&mut words)[..payload.len()].copy_from_slice(&payload);
+        let item = MmEncodedItem {
+            modality: MmModality::Image,
+            feature: Tensor {
+                shape: vec![words.len()],
+                data: TensorData::I64(words),
+            },
+            hash: 0,
+            identity: None,
+            offsets: Vec::new(),
+            model_specific_data: Default::default(),
+            auxiliary_tensors: Default::default(),
+        };
+        Ok(MmProcessOutput {
+            input_ids,
+            result: MmEncodedEntry {
+                items: vec![item],
+                token_ids: None,
+                mrope: None,
+            },
+            extension: None,
+        })
+    }
+}
+
 /// Handle owned by the Python scheduler process. Construct once via
 /// [`Server::start`], then poll it from the scheduler event loop.
 #[pyclass]
@@ -230,7 +305,9 @@ impl Server {
             None,
             None,
             None,
+            None,
             Vec::new(),
+            std::collections::HashMap::new(),
         )
     }
 
@@ -277,10 +354,17 @@ impl Server {
         data_cols: Vec<PyBackedBytes>,
     ) -> bool {
         let cols: Vec<&[u8]> = data_cols.iter().map(|d| d.as_ref()).collect();
-        self.push_frame(
-            py,
-            crate::message::response::frame_decode_batch_cols(header, &cols),
-        )
+        let frame = || crate::message::response::frame_decode_batch_cols(header, &cols);
+        // A frame of prompt logprobs can carry hundreds of MiB, whose copy
+        // would hold the scheduler's GIL. A decode step's small frame is copied
+        // in place: releasing the GIL would make the scheduler wait to take it
+        // back on every step.
+        let frame = if cols.iter().map(|c| c.len()).sum::<usize>() > DETACHED_FRAME_BYTES {
+            py.detach(frame)
+        } else {
+            frame()
+        };
+        self.push_frame(py, frame)
     }
 
     /// Push a control-request result. Blocks for backpressure; `False` only on
@@ -309,18 +393,28 @@ impl Server {
     /// `RustServer._build_mm_spec`). Image-only requests are processed entirely
     /// in Rust; their buffers ride the ring with the request (the `mm.*` set of
     /// [`IngressRequest::buffers`]). Anything the pipeline cannot serve is
-    /// rejected back to the client -- there is no Python fallback.
+    /// rejected back to the client -- there is no per-request Python fallback.
     pub fn start_mm_workers(&self, spec: MmSpec, workers: usize) -> PyResult<()> {
         self.rt
             .start_mm_workers(spec, workers)
             .map_err(|e| value_error("mm spec", e))
     }
 
-    /// Block, without the GIL, until the startup warmup fails (its error) or
-    /// the server shuts down (`None`, whether the warmup succeeded, was
-    /// skipped, or never finished).
-    pub fn wait_startup_failure(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.rt.wait_startup_failure())
+    /// Spawn the MM worker pool over SGLang's Python multimodal processor, for
+    /// a model with no Rust pipeline (see `PythonMmProcessor`).
+    pub fn start_python_mm_workers(&self, process: Py<PyAny>, workers: usize) {
+        self.rt.start_mm_workers_with_processor(
+            Arc::new(PythonMmProcessor { process }),
+            workers,
+            false,
+        );
+    }
+
+    /// Block, without the GIL, until the server fails fatally (the error: a
+    /// failed startup warmup, or the panic of a stage it cannot serve
+    /// without) or shuts down (`None`).
+    pub fn wait_fatal_failure(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.rt.wait_fatal_failure())
     }
 
     /// The requests a crash dump writes, as JSON: the finished requests of the
@@ -418,16 +512,21 @@ impl Server {
     /// [`Server::start`] with a model package's extensions, the boot of the
     /// package's own server class: `http_layer` wraps the HTTP app (see
     /// [`HttpLayer`]), `generate_hook` adds the package's keys to native
-    /// `/generate` frames (see [`GenerateHook`]), `generate_validator`
-    /// refuses generations from every ingress (see [`GenerateValidator`]),
-    /// `abort_hook` is told of every abort that names live requests (see
-    /// [`AbortHook`]), and `server_info_state_keys` names the package
-    /// scheduler's own `internal_state` fields, which `/server_info` reports
-    /// as the scheduler set them; a name it already reports, or one given
-    /// twice, fails the start.
+    /// `/generate` frames (see [`GenerateHook`]), `generate_body_hook` checks
+    /// or edits native `/generate` bodies before they are decoded (see
+    /// [`GenerateBodyHook`]), `generate_validator` refuses generations from
+    /// every ingress (see [`GenerateValidator`]), `abort_hook` is told of
+    /// every abort that names live requests (see [`AbortHook`]), and
+    /// `server_info_state_keys` names the package scheduler's own
+    /// `internal_state` fields, which `/server_info` reports as the scheduler
+    /// set them; a name it already reports, or one given twice, fails the
+    /// start. `auth_levels` are the package's own declarations of a route's
+    /// auth level, by the route's path: a declared level wins over the
+    /// route's entry in `auth_levels.json`, as a level that the package
+    /// writes to Python's `AUTH_LEVELS` at install does on the Python server.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
-        server_args: ServerArgs,
+        mut server_args: ServerArgs,
         port_offset: Option<u16>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
@@ -435,10 +534,13 @@ impl Server {
         cores: Option<Vec<usize>>,
         http_layer: Option<HttpLayer>,
         generate_hook: Option<Arc<dyn GenerateHook>>,
+        generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
         generate_validator: Option<Arc<dyn GenerateValidator>>,
         abort_hook: Option<Arc<dyn AbortHook>>,
         server_info_state_keys: Vec<String>,
+        auth_levels: std::collections::HashMap<String, AuthLevel>,
     ) -> PyResult<Self> {
+        server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
@@ -466,6 +568,7 @@ impl Server {
             },
             server_args: std::sync::Arc::new(server_args),
             generate_hook,
+            generate_body_hook,
             generate_validator,
             abort_hook,
             server_info_state_keys,
@@ -473,6 +576,13 @@ impl Server {
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
         Ok(Self { rt })
+    }
+
+    /// The generation requests this listener pushed to its scheduler and the
+    /// ones it accepted and has not pushed yet (in media fetch,
+    /// preprocessing or tokenization), which `/v1/loads` reports.
+    pub fn pushed_counters(&self) -> Arc<PushedCounters> {
+        self.rt.pushed.clone()
     }
 
     /// Start the shared worker pool with a processor supplied by an external
@@ -517,6 +627,7 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MmFamily>()?;
     m.add_class::<MmResample>()?;
     m.add_class::<MmSpec>()?;
+    m.add_class::<MmVideoSpec>()?;
     m.add_class::<IngressRequest>()?;
     m.add_class::<ShmBuffer>()?;
     Ok(())

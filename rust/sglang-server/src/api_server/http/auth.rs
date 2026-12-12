@@ -14,19 +14,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::MethodRouter,
 };
-use serde::Deserialize;
 
 use crate::api_server::handlers::ADMIN_KEY_MISSING;
-use crate::message::config::ApiKeys;
-
-/// Python's `AuthLevel`.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AuthLevel {
-    Normal,
-    AdminOptional,
-    AdminForce,
-}
+use crate::message::config::{ApiKeys, AuthLevel};
 
 /// Every HTTP route sglang serves and its auth level, the table the Python
 /// server reads too.
@@ -37,10 +27,14 @@ static ROUTE_LEVELS: LazyLock<HashMap<String, AuthLevel>> = LazyLock::new(|| {
     .expect("auth_levels.json")
 });
 
-/// The level of a served `path`: its exact entry, else the declared template
-/// it matches (`{name}` takes one segment, `{name:path}` the rest), as
-/// FastAPI's route match gives Python; `NORMAL` when nothing declares it.
-fn level(path: &str) -> AuthLevel {
+/// The level of a served `path`: the level an embedding package declared for
+/// it (`ApiKeys::declared_levels`), else its exact entry, else the declared
+/// template it matches (`{name}` takes one segment, `{name:path}` the rest),
+/// as FastAPI's route match gives Python; `NORMAL` when nothing declares it.
+fn level(path: &str, keys: &ApiKeys) -> AuthLevel {
+    if let Some(level) = keys.declared_levels.get(path) {
+        return *level;
+    }
     if let Some(level) = ROUTE_LEVELS.get(path) {
         return *level;
     }
@@ -69,8 +63,8 @@ fn template_matches(template: &str, path: &str) -> bool {
     segments.next().is_none()
 }
 
-pub(super) fn is_admin_force(path: &str) -> bool {
-    level(path) == AuthLevel::AdminForce
+pub(super) fn is_admin_force(path: &str, keys: &ApiKeys) -> bool {
+    level(path, keys) == AuthLevel::AdminForce
 }
 
 /// Whether `auth_levels.json` declares `path` as `level` looks it up.
@@ -150,7 +144,7 @@ pub(super) fn admin_key_missing() -> Response {
 }
 
 async fn check(State(keys): State<Arc<ApiKeys>>, request: Request, next: Next) -> Response {
-    let level = level(request.uri().path());
+    let level = level(request.uri().path(), &keys);
     check_at(level, &keys, request, next).await
 }
 
@@ -249,6 +243,7 @@ pub(super) fn secret_matches(presented: &[u8], secret: &str) -> bool {
 mod tests {
     use super::*;
     use axum::{body::Body, routing::get};
+    use serde::Deserialize;
     use std::future::IntoFuture;
     use tower::ServiceExt;
 
@@ -308,6 +303,7 @@ mod tests {
 
     #[test]
     fn levels_come_from_the_shared_table() {
+        let level = |path: &str| level(path, &ApiKeys::default());
         assert_eq!(level("/start_profile"), AuthLevel::AdminForce);
         assert_eq!(level("/flush_cache"), AuthLevel::AdminOptional);
         assert_eq!(level("/generate"), AuthLevel::Normal);
@@ -328,6 +324,81 @@ mod tests {
         );
         assert_eq!(declared_level("/metrics/{*path}"), Some(AuthLevel::Normal));
         assert_eq!(declared_level("/nope"), None);
+    }
+
+    /// An embedding package's declared level wins over the table's, for that
+    /// path alone, as a level written to Python's `AUTH_LEVELS` does.
+    #[test]
+    fn a_declared_level_wins_over_the_table() {
+        let mut keys = ApiKeys::default();
+        keys.declared_levels
+            .insert("/start_profile".into(), AuthLevel::AdminOptional);
+        keys.declared_levels
+            .insert("/generate".into(), AuthLevel::AdminForce);
+        assert_eq!(level("/start_profile", &keys), AuthLevel::AdminOptional);
+        assert!(!is_admin_force("/start_profile", &keys));
+        assert_eq!(level("/generate", &keys), AuthLevel::AdminForce);
+        // A route the package did not declare keeps the table's level.
+        assert_eq!(level("/stop_profile", &keys), AuthLevel::AdminForce);
+        assert_eq!(level("/flush_cache", &keys), AuthLevel::AdminOptional);
+    }
+
+    /// A route declared `ADMIN_OPTIONAL` is served as the table's optional
+    /// routes are: with no key on a server without keys, and with the admin
+    /// key alone once one is configured. The table's forced route beside it
+    /// stays refused.
+    #[tokio::test]
+    async fn a_route_declared_optional_is_served_without_an_admin_key() {
+        let app = || {
+            Router::new()
+                .route("/start_profile", get(|| async { "ok" }))
+                .route("/stop_profile", get(|| async { "ok" }))
+        };
+        let declared = |mut keys: ApiKeys| {
+            keys.declared_levels
+                .insert("/start_profile".into(), AuthLevel::AdminOptional);
+            keys
+        };
+        let status = |keys: ApiKeys, uri: &'static str, authorization: Option<&'static str>| {
+            let app = apply(app(), &keys);
+            async move {
+                let mut request = Request::builder().uri(uri);
+                if let Some(value) = authorization {
+                    request = request.header(AUTHORIZATION, format!("Bearer {value}"));
+                }
+                let request = request.body(Body::empty()).unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        let no_keys = declared(ApiKeys::default());
+        assert_eq!(
+            status(no_keys.clone(), "/start_profile", None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(no_keys, "/stop_profile", None).await,
+            StatusCode::FORBIDDEN
+        );
+        // Without the declaration the table's level holds.
+        assert_eq!(
+            status(ApiKeys::default(), "/start_profile", None).await,
+            StatusCode::FORBIDDEN
+        );
+
+        let admin = declared(keys(Some(API), Some(ADMIN)));
+        assert_eq!(
+            status(admin.clone(), "/start_profile", Some(ADMIN)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(admin.clone(), "/start_profile", Some(API)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(admin, "/start_profile", None).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]
