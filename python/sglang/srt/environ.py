@@ -2786,6 +2786,42 @@ class Envs:
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)
+    # MiniMax-M3 decode under attention DP with the MegaMoE all-to-all, where no boundary
+    # kernel runs: a sparse-attention layer's input norm (residual add + Gemma RMSNorm)
+    # also writes the QKV + index GEMM's MXFP8 input, so that GEMM skips its quantize
+    # launch. Decode and target-verify, 1-128 rows. Same bytes as the two launches.
+    SGLANG_MINIMAX_M3_DEP_NORM_MXFP8 = EnvBool(False)
+    # That kernel releases its PDL dependent (the QKV + index GEMM, which waits before
+    # it reads its input) when it starts, not after its last store.
+    SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE = EnvBool(False)
+    # Threads per row of the norm kernels above: 0 is FlashInfer's own geometry (64 at
+    # hidden 6144, two rows per CTA); 128 or 256 gives every row its own CTA, for
+    # the MXFP8-writing input norm and for the layers' other residual add + norms at
+    # 1-128 rows. Same bytes either way. Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
+    SGLANG_MINIMAX_M3_DEP_NORM_THREADS_PER_ROW = EnvInt(0)
+    # Debug: also run the stock norm and mxfp8_quantize on eager calls and log the
+    # byte agreement.
+    SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
+    # The combined kernel triggers the next launch when it starts, not after its
+    # last store (the next kernel's own PDL wait still covers the cache writes).
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE = EnvBool(True)
+    # Debug: also run the two stock kernels on eager calls and log the byte agreement.
+    SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_COMPARE = EnvBool(False)
+    # MiniMax-M3 decode at 1-128 rows, when the input norm wrote MXFP8
+    # (SGLANG_MINIMAX_M3_DEP_NORM_MXFP8): the fused QKV + index projection runs as one
+    # GEMM whose epilogue does the head norms, RoPE, FP8 queries and the NVFP4
+    # K / V / index-K store.
+    #   off   (default)
+    #   exact the bytes of the plain GEMM followed by the norm and store kernels: the
+    #         epilogue rounds the projection to BF16 first, as that GEMM stores it
+    #   f32   the epilogue works on the f32 accumulator. Same output formats, but NOT
+    #         the bytes of the unfused chain (its inputs skip that BF16 rounding)
+    SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
+    # Debug: also run the unfused chain on eager calls and log the byte agreement.
+    SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
