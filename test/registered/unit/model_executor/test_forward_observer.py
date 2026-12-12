@@ -2,15 +2,21 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.auxiliary_output import CompositeHostAuxiliaryOutput
+from sglang.srt.managers.auxiliary_output import (
+    CompositeDeviceAuxiliaryOutput,
+    CompositeHostAuxiliaryOutput,
+)
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
@@ -80,6 +86,78 @@ def test_scheduler_copies_forward_output_for_non_overlap_results(has_forward_out
     else:
         assert result.copy_done is None
         result.copy_to_cpu.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("has_observer", "can_run_graph", "observer_has_output"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (True, True, True),
+    ],
+)
+@pytest.mark.parametrize("has_forward_output", [False, True])
+def test_tp_worker_attaches_observer_output_to_the_result(
+    has_observer, can_run_graph, observer_has_output, has_forward_output
+):
+    logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
+    device_output = DeviceOutput(torch.tensor([1.0])) if observer_has_output else None
+    forward_output = DeviceOutput(torch.tensor([2.0])) if has_forward_output else None
+    observer = Mock(after_forward=Mock(return_value=device_output))
+    runner = SimpleNamespace(
+        forward=Mock(
+            return_value=ModelRunnerOutput(
+                logits_output=logits_output,
+                can_run_graph=can_run_graph,
+                forward_auxiliary_output=forward_output,
+            )
+        ),
+        forward_observer=observer if has_observer else None,
+        sample=Mock(return_value=torch.tensor([3])),
+        _elastic_cuda_graph_enabled=Mock(return_value=False),
+    )
+    worker = object.__new__(TpModelWorker)
+    worker._model_runner = runner
+    worker.hicache_layer_transfer_counter = None
+    worker.dllm_algorithm = None
+    worker.pp_group = SimpleNamespace(is_last_rank=True)
+    worker.enable_overlap = False
+    worker.enable_spec = False
+    worker.sampling_barrier = None
+    batch = SimpleNamespace(hicache_consumer_index=0)
+    forward_batch = SimpleNamespace(
+        is_prefill_only=False,
+        apply_deprecated_skip_attn_backend_init=Mock(),
+    )
+
+    with (
+        published_topology(),
+        patch.object(ForwardBatch, "init_new", return_value=forward_batch),
+        patch("sglang.srt.managers.tp_worker.capture_pre_sample_logits"),
+        patch("sglang.srt.managers.tp_worker.is_beam_only_batch", return_value=False),
+    ):
+        result = worker.forward_batch_generation(batch)
+
+    if has_observer:
+        observer.after_forward.assert_called_once_with(
+            batch, forward_batch, logits_output, can_run_graph=can_run_graph
+        )
+    else:
+        observer.after_forward.assert_not_called()
+    if forward_output is not None and device_output is not None:
+        assert isinstance(
+            result.forward_auxiliary_output, CompositeDeviceAuxiliaryOutput
+        )
+        assert result.forward_auxiliary_output.outputs == (
+            forward_output,
+            device_output,
+        )
+    elif device_output is not None and has_observer:
+        assert result.forward_auxiliary_output is device_output
+    else:
+        assert result.forward_auxiliary_output is forward_output
 
 
 if __name__ == "__main__":

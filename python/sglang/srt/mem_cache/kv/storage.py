@@ -215,6 +215,10 @@ class KVStorage:
         if factor != 1:
             from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
 
+            if getattr(self.view(name), "token_origins", None) is not None:
+                raise ValueError(
+                    "Page-envelope HiCache does not carry computation origins"
+                )
             view = self.view(name)
             capacity = (
                 view.size
@@ -942,6 +946,15 @@ class KVStorage:
         )
 
     def regions(self, sub_pool: str, *, part: Optional[str] = None) -> Region:
+        derived = [
+            d.part
+            for d in self._plan.derived_parts
+            if d.sub_pool == sub_pool
+            and (d.part.name == part or d.wire == part)
+            and part is not None
+        ]
+        if derived:
+            return self._allocator.arena.page_parts[sub_pool].regions(derived)
         if part not in (None, "kv", "state"):
             raise KeyError(f"sub-pool {sub_pool!r} has no transfer part {part!r}")
         view = self._views[sub_pool]

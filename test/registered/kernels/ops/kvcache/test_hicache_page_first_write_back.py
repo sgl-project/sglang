@@ -12,6 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -132,6 +134,170 @@ def _assert_pages_equal(host_ref, device_ref, host_pages, device_pages) -> None:
             host_ref[host_start : host_start + PAGE_SIZE].cpu(),
             device_ref[device_start : device_start + PAGE_SIZE].cpu(),
         )
+
+
+@pytest.mark.parametrize(
+    "layout,io_backend",
+    [
+        ("layer_first", "kernel"),
+        ("page_first", "kernel"),
+        *[
+            pytest.param(
+                layout,
+                backend,
+                marks=pytest.mark.skipif(
+                    not is_cuda(),
+                    reason="Additional origin paths require CUDA qualification",
+                ),
+            )
+            for layout, backend in (
+                ("page_head", "kernel"),
+                ("layer_first", "direct"),
+                ("page_first_direct", "direct"),
+            )
+        ],
+    ],
+)
+def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
+    from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
+    from sglang.srt.managers.cache_controller import LayerDoneCounter
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    head_num = 2  # Exercise the head dimension in page_head's permutation.
+    pool = MHATokenToKVPool(
+        size=PAGE_SIZE * 4,
+        page_size=PAGE_SIZE,
+        head_num=head_num,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        layer_num=NUM_LAYERS,
+        device=DEVICE,
+        enable_memory_saver=False,
+        enable_kv_cache_copy=True,
+    )
+    origins = torch.arange((pool.size + PAGE_SIZE) * 2, device=DEVICE).reshape(-1, 2)
+    origins[0].zero_()
+    pool.token_origins = origins
+    host = _registered_host_pool(
+        MHATokenToKVPoolHost,
+        buffer_info=pool.get_device_pool_infos()[0].buffer_info,
+        device_capacity_tokens=pool.size,
+        start_layer=pool.start_layer,
+        end_layer=pool.end_layer,
+        layout=layout,
+        token_origins=origins,
+        write_back_staging=pool.hicache_write_back_staging,
+    )
+    try:
+        src = _token_indices_for_pages(torch.tensor([1, 3]))
+        # The staged page-first path deliberately leaves host indices on CPU.
+        host_ids = _token_indices_for_pages(torch.tensor([2, 0]), device="cpu")
+        backup_ids = (
+            host_ids
+            if layout == "page_first" or io_backend == "direct"
+            else host_ids.to(DEVICE)
+        )
+        load_ids = host_ids if io_backend == "direct" else host_ids.to(DEVICE)
+        # Direct IO consumes CPU indices; avoid a D2H sync masking the load fence.
+        backup_src = src.cpu() if io_backend == "direct" else src
+        expected = origins[src].clone()
+        for layer in range(NUM_LAYERS):
+            _fill_with_offset(pool.k_buffer[layer], layer)
+            _fill_with_offset(pool.v_buffer[layer], layer + 100)
+        buffers = [*pool.k_buffer, *pool.v_buffer]
+        expected_kv = [buffer[src].clone() for buffer in buffers]
+        padding = [buffer[0].clone() for buffer in buffers]
+        cpu_copy = pool.get_cpu_copy(src)
+        assert torch.equal(cpu_copy.origins, expected.cpu())
+        # Match HiCache's dedicated transfer stream, including direct CUDA copies.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            host.backup_from_device_all_layer(pool, backup_ids, backup_src, io_backend)
+        torch.cuda.synchronize()
+        assert torch.equal(host.token_origins[host_ids], expected.cpu())
+        assert host.get_size_per_token() == NUM_LAYERS * 2 * head_num * 128 * 2 + 16
+        assert host.storage_format_tag == "kv-origins-v1"
+        assert host.supports_storage_backend("mooncake")
+        assert not host.supports_storage_backend("file")
+        _, sizes = host.get_page_buffer_meta(host_ids)
+        assert sum(sizes) == host.get_size_per_token() * len(host_ids)
+        # A different computation can have valid origins at the same token slots.
+        origins[:, 0].add_(1_000_000)
+        origins[0].zero_()
+        dst = _token_indices_for_pages(torch.tensor([2, 4]))
+        load_dst = dst.cpu() if io_backend == "direct" else dst
+        stale_src, stale_dst = origins[src].clone(), origins[dst].clone()
+        # Negative control: restoring KV alone must leave detectable stale origins.
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), patch.object(host, "_transfer_token_origins"):
+            for layer in range(NUM_LAYERS):
+                host.load_to_device_per_layer(
+                    pool, load_ids, load_dst, layer, io_backend
+                )
+        torch.cuda.synchronize()
+        assert torch.equal(origins[dst], stale_dst)
+        assert not torch.equal(origins[dst], expected)
+        for buffer, value in zip(buffers, expected_kv, strict=True):
+            torch.testing.assert_close(buffer[dst], value, rtol=0, atol=0)
+            buffer[dst] = 0
+        counter = LayerDoneCounter(NUM_LAYERS)
+        pool.register_layer_transfer_counter(counter)
+        counter.set_consumer(counter.update_producer())
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if is_cuda():
+                torch.cuda._sleep(20_000_000)
+            for layer in range(NUM_LAYERS):
+                host.load_to_device_per_layer(
+                    pool, load_ids, load_dst, layer, io_backend
+                )
+                counter.events[counter.producer_index].complete(layer)
+        binding = object.__new__(SidecarBinding)
+        binding.cache_owner, binding.origin_load_layer = pool, 0
+        binding.token_origins, binding.history_window = origins, 2
+        binding.history_v2p, binding.input_scores = None, False
+        binding.req_to_token = dst[:2].view(1, -1)
+        binding.prepare(
+            SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                input_ids=torch.tensor([7], device=DEVICE),
+                req_pool_indices=torch.tensor([0], device=DEVICE),
+                seq_lens=torch.tensor([3], device=DEVICE),
+                extend_seq_lens=torch.tensor([1], device=DEVICE),
+            )
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(binding.history[0], expected[:2], rtol=0, atol=0)
+        assert torch.equal(origins[dst], expected)
+        assert torch.equal(origins[src], stale_src)
+        for buffer, value in zip(buffers, expected_kv, strict=True):
+            torch.testing.assert_close(buffer[dst], value, rtol=0, atol=0)
+            buffer[src] = 0
+        with pytest.raises(ValueError, match="missing computation identities"):
+            pool.load_cpu_copy(cpu_copy.kv, src)
+        pool.load_cpu_copy(cpu_copy, src)
+        origins[dst] = -2
+        for buffer in buffers:
+            buffer[dst] = 0
+        # Move accepted slots as speculative compaction does. Padding is a
+        # self-copy; existing live source slots must remain untouched.
+        padding_slot = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+        pool.move_kv_cache(
+            torch.cat((padding_slot, dst)), torch.cat((padding_slot, src))
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(origins[src], expected)
+        assert torch.equal(origins[dst], expected)
+        assert torch.count_nonzero(origins[0]) == 0
+        for buffer, value, zero in zip(buffers, expected_kv, padding, strict=True):
+            torch.testing.assert_close(buffer[src], value, rtol=0, atol=0)
+            torch.testing.assert_close(buffer[dst], value, rtol=0, atol=0)
+            torch.testing.assert_close(buffer[0], zero, rtol=0, atol=0)
+    finally:
+        host.destroy()
 
 
 def _run_mha(element_dim: int, page_count: int) -> None:

@@ -84,7 +84,7 @@ class _SharedPageEnvelopeHostBacking:
         if len(shared_regions) != 1:
             raise ValueError("Unified full and SWA pools must share one device region.")
 
-        page_bytes = [int(buffer.shape[1]) for buffer in device_buffers]
+        page_bytes = [info.host_page_bytes for info in buffer_infos]
         if host_size > 0:
             token_capacities = [
                 int(host_size * 1e9 * pool.page_size // item_bytes)

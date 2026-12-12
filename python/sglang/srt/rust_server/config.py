@@ -144,6 +144,7 @@ def _build_server_args(
     return ext.ServerArgs(
         model_path=get_model().model_path,
         served_model_name=get_serving().served_model_name,
+        activation_monitor_score_owner=get_serving().activation_monitor_score_owner,
         tokenizer_path=scheduler.rust_server_tokenizer_path(),
         public_tokenizer_path=get_serving().tokenizer_path,
         revision=get_model().revision,

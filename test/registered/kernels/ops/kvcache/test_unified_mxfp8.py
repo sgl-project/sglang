@@ -46,6 +46,53 @@ def _make_unified_pool(heads, page_size=PS):
     )
 
 
+@pytest.mark.parametrize("backend", ["direct", "kernel"])
+def test_hicache_roundtrip_preserves_mxfp8_and_page_parts(backend):
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
+    from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
+
+    view = _make_unified_pool(2)
+    pages = view.get_page_envelope_buffer()
+    memory = FixedMemory(
+        [TensorPartDecl(name="token_origins", shape=(PS, 2), dtype=torch.int64)],
+        rows=pages.shape[0],
+        device="cuda",
+    )
+    view._arena.page_parts["full"] = memory
+    view.token_origins = memory.tensors["token_origins"].view(-1, 2)
+    host = view.host_layout().build(
+        HostPoolOptions(
+            ratio=1,
+            size=0,
+            page_size=PS,
+            layout="page_first_direct" if backend == "direct" else "page_first",
+            allocator_type="default",
+            pool_label="full",
+        )
+    )
+    try:
+        source = torch.arange(PS, 2 * PS, device="cuda")
+        dest = source + PS
+        indices = host.alloc(PS)
+        # Distinct bytes cover K/V, both scales, padding, and the derived IDs.
+        for rows in host._device_page_parts:
+            rows[1].copy_(torch.arange(rows.shape[1], device="cuda").to(torch.uint8))
+            rows[2].zero_()
+        transfer_stream = torch.cuda.Stream()
+        transfer_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(transfer_stream):
+            host.backup_from_device_all_layer(view, indices, source, backend)
+            host.load_to_device_per_layer(view, indices, dest, 0, backend)
+        rows_to_check = host._device_page_parts
+        host.destroy()
+        transfer_stream.synchronize()
+        for rows in rows_to_check:
+            assert torch.equal(rows[1], rows[2])
+    finally:
+        host.destroy()
+
+
 @pytest.mark.parametrize("pack_gqa", [False, True], ids=["unpacked", "packed"])
 @pytest.mark.parametrize(
     "relative_bias,bias_dtype",

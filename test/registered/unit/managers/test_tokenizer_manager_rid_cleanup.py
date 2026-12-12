@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import itertools
 import pickle
+import struct
 import sys
 import time
 import unittest
@@ -40,6 +41,11 @@ import torch  # noqa: E402
 import zmq.asyncio  # noqa: E402
 from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
+from sglang.srt.activation_monitors.base import OutputSpec  # noqa: E402
+from sglang.srt.activation_monitors.output import (  # noqa: E402
+    MonitorOutputChunk,
+    format_monitor_output,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
@@ -353,6 +359,7 @@ def _make_req_state(rid: str = "test_rid") -> ReqState:
     obj.rid = rid
     obj.stream = False
     obj.return_logprob = False
+    obj.return_activation_monitors = False
     obj.return_routed_experts = False
     obj.return_sampling_mask = False
     obj.lora_path = None
@@ -799,6 +806,36 @@ class TestAbortOutputPayload(CustomTestCase):
 class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
     """Test that _handle_batch_output removes rid from rid_to_state on completion."""
 
+    def test_bad_monitor_chunk_does_not_stop_tokenizer_output_delivery(self):
+        """A malformed score payload must not escape the shared receive loop."""
+        tm = _make_tokenizer_manager(self)
+        descriptors = (("probe", (OutputSpec("risk", "logit"),)),)
+        for rid, payload, expected in (
+            ("bad_scores", b"bad", [None]),
+            ("good_scores", struct.pack("f", 2.0), [[2.0]]),
+        ):
+            state = _make_req_state(rid)
+            tm.rid_to_state[rid] = state
+            output = _make_batch_str_output(rid)
+            output.output_ids_flat = array("q", [42])
+            output.output_ids_offsets = [0, 1]
+            output.completion_tokens = [1]
+            output.activation_monitor_output = [
+                MonitorOutputChunk(0, payload, b"\1", descriptors)
+            ]
+            asyncio.run(tm._handle_batch_output(output))
+            self.assertTrue(state.finished)
+            self.assertEqual(state.out_list[-1]["output_ids"], [42])
+            meta = state.out_list[-1]["meta_info"]
+            format_monitor_output(
+                meta,
+                state.activation_monitor_output,
+                requested=True,
+                stream=False,
+                token_start=0,
+            )
+            self.assertEqual(meta["activation_monitors"]["probe"]["scores"], expected)
+
     def test_batch_output_removes_rid_on_finish(self):
         """When a request finishes in _handle_batch_output, rid should be removed."""
         tm = _make_tokenizer_manager(self)
@@ -1232,6 +1269,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
 
 def _make_generate_obj(rid, is_single):
     obj = MagicMock(spec=GenerateReqInput)
+    obj.return_activation_monitors = False
     obj.routed_dp_rank = None
     obj.is_single = is_single
     obj.rid = rid

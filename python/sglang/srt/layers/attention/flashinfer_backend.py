@@ -1077,18 +1077,24 @@ class FlashInferAttnBackend(AttentionBackend):
         # Refill the SWA write-target buffer from the live out_cache_loc before
         # replay (bound onto the metadata at capture below).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+            swa_out_cache_loc = (
+                self.full_cg_prefill_swa_out_cache_loc
+                if forward_mode.is_extend_or_draft_extend_or_mixed()
+                else self.cuda_graph_swa_out_cache_loc
+            )
             n = forward_batch.out_cache_loc.shape[0]
-            self.cuda_graph_swa_out_cache_loc[n:].zero_()
+            assert_buffer_fits(
+                n, swa_out_cache_loc.shape[0], "CUDA graph SWA write-location buffer"
+            )
+            swa_out_cache_loc[n:].zero_()
             if in_capture:
-                self.cuda_graph_swa_out_cache_loc[:n].zero_()
+                swa_out_cache_loc[:n].zero_()
             else:
-                self.cuda_graph_swa_out_cache_loc[:n].copy_(
+                swa_out_cache_loc[:n].copy_(
                     self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
                 )
             if in_capture:
-                self.forward_metadata.swa_out_cache_loc = (
-                    self.cuda_graph_swa_out_cache_loc[:n]
-                )
+                self.forward_metadata.swa_out_cache_loc = swa_out_cache_loc[:n]
 
     def _prepare_dequant_workspace_metadata_for_extend(
         self, forward_batch: ForwardBatch, use_ragged: bool = False
@@ -1467,6 +1473,12 @@ class FlashInferAttnBackend(AttentionBackend):
         )
         self.full_cg_prefill_workspace_buffer = torch.empty(
             workspace_bytes, dtype=torch.uint8, device=device
+        )
+        # Prefill captures before decode and has a separate token capacity.
+        self.full_cg_prefill_swa_out_cache_loc = (
+            torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
+            if self.use_sliding_window_kv_pool
+            else None
         )
         self.full_cg_prefill_qo_indptr = [
             torch.zeros((num_slots + 1,), dtype=torch.int32, device=device)

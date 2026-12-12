@@ -122,6 +122,7 @@ class _StreamedReq(FakeReq):
         self.return_routed_experts = False
         self.return_indexer_topk = False
         self.return_sampling_mask = False
+        self.return_activation_monitors = False
 
     def finished(self):
         return self._finished

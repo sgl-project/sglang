@@ -34,7 +34,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
+from sglang.srt.mem_cache.kv.decl import TensorPartDecl
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
+from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
@@ -677,7 +679,64 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                 )
 
 
+def _add_page_parts(bundle):
+    view = bundle.storage.view(bundle.storage.owner)
+    memory = FixedMemory(
+        [
+            TensorPartDecl(
+                name="token_origins", shape=(view.page_size, 2), dtype=torch.int64
+            )
+        ],
+        rows=view.get_page_envelope_buffer().shape[0],
+        device="cpu",
+    )
+    bundle.arena.page_parts[bundle.storage.owner] = memory
+    view.token_origins = memory.tensors["token_origins"].view(-1, 2)
+    return view
+
+
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
+    def test_page_parts_survive_host_compaction_and_restore(self):
+        region = DenseDraftRegion(
+            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
+        for fused in (None, placement):
+            with self.subTest(fused=fused is not None):
+                bundle = _build_unified_swa_pool(page_size=2, fused_draft=fused)
+                view = _add_page_parts(bundle)
+                host, swa_host = _build_unified_host_pair(bundle)
+                self.addCleanup(host.destroy)
+                self.addCleanup(swa_host.destroy)
+                ps = view.page_size
+                info = view._page_envelope_info()
+                self.assertEqual(host.item_bytes, info.pages.shape[1] + ps * 16)
+                self.assertEqual(host.get_size_per_token(), host.item_bytes // ps)
+                self.assertFalse(host.supports_storage_backend("file"))
+                hole, kept = host.alloc(ps), host.alloc(ps)
+                source, dest = torch.arange(ps, 2 * ps), torch.arange(2 * ps, 3 * ps)
+                for i, rows in enumerate(host._device_page_parts, 1):
+                    rows[1].fill_(i * 17)
+                    rows[2].zero_()
+                host.backup_from_device_all_layer(view, kept, source, "kernel")
+                before = host._shared_backing.translate_index("full", int(kept[0]))
+                host.free(hole)
+                with host._shared_backing.lock:
+                    host._shared_backing._compact()
+                after = host._shared_backing.translate_index("full", int(kept[0]))
+                self.assertNotEqual(before, after)
+                host.load_to_device_per_layer(view, kept, dest, 0, "kernel")
+                for i, rows in enumerate(host._device_page_parts, 1):
+                    self.assertTrue(torch.all(rows[2] == i * 17))
+                # The standalone fused/MXFP8 host factory consumes the same parts.
+                if fused is not None:
+                    layout = bundle.storage.host_layout("full")
+                    self.assertEqual(
+                        layout.page_parts[0].data_ptr(), info.page_parts[0].data_ptr()
+                    )
+
     def test_shared_hosts_use_one_captured_description_per_device_pool(self):
         """Shared backing and both hosts must consume the same captured views."""
         bundle = _build_unified_swa_pool()
@@ -964,6 +1023,66 @@ class TestUnifiedPageEnvelopeSelection(CustomTestCase):
                         storage_backend=backend,
                     )
                 self.assertEqual(str(raised.exception), expected)
+
+    def test_origins_use_envelopes_only_for_l2(self):
+        bundle = _build_unified_swa_pool()
+        view = _add_page_parts(bundle)
+        storage = bundle.storage
+        seen = []
+
+        def build(layout, options, **_):
+            seen.append(layout.token_origins)
+            raise NotImplementedError("kv host")
+
+        for backend in (None, "file", "mooncake"):
+            with (
+                self.subTest(backend=backend),
+                patch(_ASSEMBLER + "get_memory", return_value=_unified_memory(backend)),
+                patch(
+                    _ASSEMBLER + "get_parallel",
+                    return_value=SimpleNamespace(dcp_enabled=False),
+                ),
+                patch(_ASSEMBLER + "_get_allocator_type", return_value="default"),
+                patch.object(MHAHostLayout, "build", new=build),
+                patch.object(
+                    UnifiedPageEnvelopeHostPool,
+                    "build_hybrid_swa_pool_pair",
+                    side_effect=NotImplementedError("pair"),
+                ),
+            ):
+                with self.assertRaises(NotImplementedError) as raised:
+                    build_unified_host_stack(
+                        storage=storage,
+                        params=_unified_params(storage),
+                        cache=None,
+                        load_cache_event=None,
+                        storage_backend=backend,
+                    )
+                self.assertEqual(
+                    str(raised.exception), "pair" if backend is None else "kv host"
+                )
+        self.assertTrue(any(origins is view.token_origins for origins in seen))
+
+    def test_origin_pd_suffix_uses_full_physical_pages(self):
+        from sglang.srt.disaggregation.utils import cache_origin_page_indices
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        alloc = _build_unified_swa_pool().token_to_kv_pool_allocator
+        ps = alloc.page_size
+        # The prefix is not resident on this peer; only its suffix is translated.
+        tokens = torch.arange(ps * 3).view(1, -1)
+        alloc.full_v2p_page_table[:3] = torch.tensor([-1, 5, 2])
+        self.assertEqual(
+            cache_origin_page_indices(alloc, tokens, 0, ps, ps * 3).tolist(), [5, 2]
+        )
+        self.assertEqual(
+            cache_origin_page_indices(alloc, tokens, 0, ps * 3, ps * 3).tolist(), []
+        )
+        static = object.__new__(PagedTokenToKVPoolAllocator)
+        static.page_size = ps
+        self.assertEqual(
+            cache_origin_page_indices(static, tokens, 0, ps, ps * 3).tolist(), [1, 2]
+        )
 
 
 def _unified_memory(backend):

@@ -613,10 +613,17 @@ impl Server {
     }
 }
 
+/// Recover the public ID from a scheduler ID using the frontend's own rules.
+#[pyfunction]
+fn client_facing_request_id(rid: &str) -> String {
+    message::ids::Rid::from(rid).client_facing().to_owned()
+}
+
 /// Register all Python boundary types used by [`Server`]. External
 /// model-package modules call this before exposing their wrapper server.
 pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::init_tracing();
+    m.add_function(wrap_pyfunction!(client_facing_request_id, m)?)?;
     m.add_class::<DisaggregationMode>()?;
     m.add_class::<DefaultSamplingParams>()?;
     m.add_class::<ModelConfig>()?;
@@ -638,6 +645,23 @@ fn _server(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Server>()?;
     register_boundary_types(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::client_facing_request_id;
+    use crate::message::ids::Rid;
+
+    #[test]
+    fn python_boundary_preserves_public_request_ids() {
+        for public in ["request", "", "abc#0123456789abcdef", "réq-π-🎉"] {
+            let internal = Rid::from_client(public);
+            assert_eq!(client_facing_request_id(internal.as_str()), public);
+        }
+        for minted in [Rid::new(), Rid::new_health_check()] {
+            assert_eq!(client_facing_request_id(minted.as_str()), minted.as_str());
+        }
+    }
 }
 
 #[cfg(test)]

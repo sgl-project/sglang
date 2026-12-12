@@ -367,6 +367,18 @@ class ScratchDecl(msgspec.Struct, frozen=True, kw_only=True):
     part: TensorPartDecl
 
 
+class DerivedPartDecl(msgspec.Struct, frozen=True, kw_only=True):
+    """Contiguous payload per physical page of a sub-pool.
+
+    Its shape describes one complete page blob; it is not interleaved with
+    token entries. Relocation and reset follow the owning physical page.
+    """
+
+    sub_pool: str
+    part: TensorPartDecl
+    wire: Optional[str] = None
+
+
 def with_state_replay(
     geometry: StateGeometry,
     replay: StateReplay,
@@ -530,7 +542,7 @@ def with_state_ple(
     )
 
 
-# The part every token KV view holds; other parts get their own names.
+# The part every token KV view holds; derived parts get their own names.
 KV_PART = "kv"
 # A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool.
 INDEX_K_PART = "index_k"

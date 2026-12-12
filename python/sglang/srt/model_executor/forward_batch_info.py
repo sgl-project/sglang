@@ -677,6 +677,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     full_prefill_cuda_graph_capture: bool = False
     # For hidden states before normal
     return_hidden_states_before_norm: bool = False
+    return_activation_monitors: bool = False
 
     # Gate for reusing the first MTP draft step's indexer topk across steps;
     # the carried topk lives on spec_info (see EagleDraftInput.dsa_topk_indices).
@@ -1114,6 +1115,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             req_pool_indices=batch.req_pool_indices,
             seq_lens=batch.seq_lens,
             out_cache_loc=batch.out_cache_loc,
+            return_activation_monitors=batch.return_activation_monitors,
             seq_lens_sum=batch.seq_lens_sum,
             # MLU mixed request boundary derived from scheduler identity
             mixed_prefill_reqs=(

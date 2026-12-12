@@ -17,9 +17,9 @@ still match eager sampling. A round's outputs must survive the next round's repl
 and the async host copy must read the round it was handed."""
 
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import msgspec
 import torch
@@ -27,12 +27,15 @@ import torch
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
     eagle_utils,
+    eagle_worker_common,
     eagle_worker_v2,
     spec_utils,
 )
@@ -196,6 +199,92 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
 
 
 class TestPostVerifyGraphs(CustomTestCase):
+    def test_a_replayed_round_selects_the_accepted_activation_monitor_rows(self):
+        """When the post-verify graphs replay a round, activation monitor rows from the
+        verify forward follow the accepted path."""
+        accept_index = torch.tensor([[0, 2, -1]])
+        graphs = MagicMock()
+        graphs.run.return_value = (None, None, accept_index, None, None, None)
+        monitor_output = MagicMock()
+        forward_output = ModelRunnerOutput(
+            logits_output=SimpleNamespace(
+                next_token_logits=torch.zeros(7, 8),
+                next_token_logits_vocab_shard=None,
+            ),
+            can_run_graph=True,
+            forward_auxiliary_output=monitor_output,
+        )
+        batch = SimpleNamespace(
+            spec_info=SimpleNamespace(
+                max_tree_depth=7,
+                draft_token=torch.zeros(7, dtype=torch.int64),
+                draft_token_num=7,
+                positions=torch.zeros(7, dtype=torch.int64),
+                retrieve_next_token=torch.full((1, 7), -1, dtype=torch.int64),
+                retrieve_next_sibling=torch.full((1, 7), -1, dtype=torch.int64),
+                custom_mask=None,
+            ),
+            seq_lens=torch.zeros(1),
+            req_pool_indices=torch.zeros(1),
+            input_ids=None,
+            out_cache_loc=None,
+            has_grammar=False,
+            device="cpu",
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            sampling_info=SimpleNamespace(
+                facts=SamplingFacts(all_greedy=True),
+                penalties=None,
+                step_penalties=None,
+                logit_bias=None,
+                has_custom_logit_processor=False,
+                sampling_seed=None,
+                need_min_p_sampling=False,
+                watermark=None,
+                is_all_greedy=True,
+                need_top_k_sampling=False,
+                need_top_p_sampling=False,
+            ),
+            return_logprob=False,
+        )
+        target_worker = SimpleNamespace(
+            forward_batch_generation=lambda **_: forward_output,
+            model_runner=SimpleNamespace(
+                sampling_pipeline=SamplingPipeline(sampler=None, watermark=None),
+                attn_backend=SimpleNamespace(verify_mask=None),
+                canary_manager=None,
+            ),
+        )
+        with (
+            patch.object(eagle_worker_common, "record_stream_for_v2_verify"),
+            patch.object(eagle_worker_common, "record_stream_each"),
+            patch.object(
+                eagle_worker_common,
+                "eagle_prepare_for_verify",
+                return_value=(SimpleNamespace(), True),
+            ),
+        ):
+            result = eagle_worker_common.run_eagle_verify(
+                batch,
+                speculative_runtime_hooks=None,
+                target_worker=target_worker,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=SimpleNamespace(
+                    get_kvcache=lambda: SimpleNamespace()
+                ),
+                plan_stream=None,
+                plan_stream_ctx=nullcontext(),
+                topk=1,
+                num_draft_tokens=7,
+                device="cpu",
+                finalize_tree_path=True,
+                post_verify_graphs=graphs,
+            )
+
+        monitor_output.select_rows.assert_called_once_with(accept_index)
+        self.assertIs(
+            result.forward_auxiliary_output, monitor_output.select_rows.return_value
+        )
+
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:

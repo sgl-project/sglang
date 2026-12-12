@@ -2199,11 +2199,19 @@ class KvBufferDesc:
         return (page_size // self.tokens_per_row) * self.row_bytes
 
 
+@dataclass
+class KVCacheCPUCopy:
+    kv: list
+    origins: torch.Tensor
+
+
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
     # Only the MLA pool's own door can be written by an external kernel.
     supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
+    # Optional computation identities, sharing the full-token KV slot map.
+    token_origins: Optional[torch.Tensor] = None
     rows_are_dcp_collapsed: bool = False
 
     @property
@@ -3226,6 +3234,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         ),
                     ]
                 kv_cache_cpu[-1].append(entry)
+        if self.token_origins is not None:
+            kv_cache_cpu = KVCacheCPUCopy(
+                kv_cache_cpu, self.token_origins[indices].to("cpu", non_blocking=True)
+            )
         current_platform.synchronize()
         return kv_cache_cpu
 
@@ -3237,6 +3249,17 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             "(SGLANG_USE_HND_KVCACHE) is not supported with CPU offload yet."
         )
         current_platform.synchronize()
+        if isinstance(kv_cache_cpu, KVCacheCPUCopy):
+            if self.token_origins is None:
+                raise ValueError(
+                    "KV backup contains unsupported computation identities"
+                )
+            self.token_origins[indices] = kv_cache_cpu.origins.to(
+                self.token_origins.device, non_blocking=True
+            )
+            kv_cache_cpu = kv_cache_cpu.kv
+        elif self.token_origins is not None:
+            raise ValueError("KV backup is missing computation identities")
         chunk_size = self.cpu_offloading_chunk_size
         for layer_id in range(self.layer_num):
             for i in range(0, len(indices), chunk_size):
@@ -3774,6 +3797,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         # Zero-layer pool (e.g. all-SWA model's full sub-pool) has no buffers.
         if self.layer_num == 0:
             return
+
+        if self.token_origins is not None:
+            self.token_origins.index_copy_(
+                0, tgt_loc.long(), self.token_origins.index_select(0, src_loc.long())
+            )
 
         # Catch stale indices here instead of as illegal-addr or silent KV corruption.
         size_limit = self.size + self.page_size

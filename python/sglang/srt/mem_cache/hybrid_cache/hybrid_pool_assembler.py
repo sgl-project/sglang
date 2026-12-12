@@ -201,6 +201,9 @@ def build_kv_host_pool(
         )
     else:
         kwargs.update(mha_kwargs)
+        token_origins = getattr(kv_pool, "token_origins", None)
+        if token_origins is not None:
+            kwargs["token_origins"] = token_origins
     if parallel.dcp_enabled:
         assert use_mla, (
             "HiCache + DCP is only wired for the MLA host pool; the MHA host "
@@ -1744,6 +1747,11 @@ def build_unified_host_stack(
     if envelope is not None and (
         any(token_drafts.values())
         or owner_id_drafts
+        # Derived page parts are qualified for L2; L3 uses per-layer hosts.
+        or (
+            storage.allocator.arena.page_parts
+            and memory.hicache_storage_backend is not None
+        )
         or not HybridCacheController.supports_page_envelope_host(
             memory.hicache_storage_backend
         )

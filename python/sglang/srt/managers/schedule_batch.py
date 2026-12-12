@@ -97,6 +97,7 @@ from sglang.srt.sampling.sampling_params_pool import SamplingRows
 if TYPE_CHECKING:
     from typing import Any
 
+    from sglang.srt.activation_monitors.output import MonitorOutputBuffer
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.engram_staging import StagedRows
@@ -670,6 +671,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # For processing logprobs
     return_logprob: bool = False
+    return_activation_monitors: bool = False
 
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
@@ -757,6 +759,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             tree_cache=tree_cache,
             model_config=model_config,
             return_logprob=return_logprob,
+            return_activation_monitors=any(
+                req.return_activation_monitors for req in reqs
+            ),
             has_grammar=any(req.grammar for req in reqs),
             has_bidir_reqs=(
                 any(req.bidir_prefix_len >= 0 for req in reqs)
@@ -1849,6 +1854,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self.return_activation_monitors = False
             self.has_bidir_reqs = False
             # Release the requests the decode rows hold.
             self.decode_rows = None
@@ -1899,6 +1905,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_cow_dst_indices = None
         self.mamba_clear_indices = None
         self.return_logprob = any(req.return_logprob for req in self.reqs)
+        self.return_activation_monitors = any(
+            req.return_activation_monitors for req in self.reqs
+        )
         if self.return_logprob:
             self.top_logprobs_nums = [self.top_logprobs_nums[i] for i in keep_indices]
             self.token_ids_logprobs = [self.token_ids_logprobs[i] for i in keep_indices]
@@ -1975,6 +1984,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.multimodal_inputs = self.multimodal_inputs + other.multimodal_inputs
 
         self.return_logprob = self.return_logprob or other.return_logprob
+        self.return_activation_monitors |= other.return_activation_monitors
         self.has_grammar = self.has_grammar or other.has_grammar
         self.has_bidir_reqs = self.has_bidir_reqs or other.has_bidir_reqs
         self.return_hidden_states_mode = max(
@@ -2007,6 +2017,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             forward_mode=self.forward_mode,
             out_cache_loc=self.out_cache_loc,
             return_logprob=self.return_logprob,
+            return_activation_monitors=self.return_activation_monitors,
             has_grammar=self.has_grammar,
             has_bidir_reqs=self.has_bidir_reqs,
             return_hidden_states=self.return_hidden_states,
