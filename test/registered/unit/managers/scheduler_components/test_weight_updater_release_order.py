@@ -70,14 +70,17 @@ class TestReleaseMemoryOccupationSynchronize(CustomTestCase):
                 lambda model: events.append(("export", None)),
             ),
             patch.object(
-                weight_updater_module,
-                "get_model",
-                lambda: SimpleNamespace(weight_cache_mode="off"),
+                weight_updater_module, "assert_weight_cache_inactive", lambda op: None
             ),
-            patch("torch.distributed.all_reduce", lambda *args, **kwargs: None),
-            patch(
-                "torch.distributed.barrier",
-                lambda *args, **kwargs: events.append(("barrier", None)),
+            patch.object(
+                weight_updater_module,
+                "control_request_all_gather_object",
+                lambda obj: [obj],
+            ),
+            patch.object(
+                weight_updater_module,
+                "control_request_barrier",
+                lambda: events.append(("barrier", None)),
             ),
             patch.object(adapter_module, "get_device_module") as adapter_device,
             patch.object(
