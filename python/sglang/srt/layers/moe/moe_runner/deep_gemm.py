@@ -15,9 +15,6 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
 from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
 from sglang.kernels.ops.quantization.per_token_group_quant import per_token_group_quant
-
-logger = logging.getLogger(__name__)
-
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -49,6 +46,8 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
@@ -97,6 +96,26 @@ def _silu_and_mul_clamp(
 
 _masked_standard_layout_memory_budget_bytes: Optional[int] = None
 _masked_standard_layout_budget_is_all_rank = False
+
+
+def _is_fused_activation_quant_shape(num_rows: int, intermediate_size: int) -> bool:
+    """Enable the fused tail only over the measured prefill shape range.
+
+    Small/decode batches and unmeasured widths keep the original path. Width
+    is local to this MoE rank, after SwiGLU, rather than the model hidden size.
+    """
+    max_rows = 294912 if intermediate_size in (512, 2048) else 65536
+    return 8192 <= num_rows <= max_rows and intermediate_size in (
+        256,
+        512,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        4096,
+        8192,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -556,6 +575,19 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
+        fused_bf16_quant = (
+            self.config.is_gated
+            and _is_cuda
+            and self.config.activation == "silu"
+            and self.swiglu_limit == 10.0
+            and not self.config.silu_mul_keep_fp32
+            and not self.use_swizzle
+            and quant_info.w13_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.use_mxfp8
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and scale_block_size == 128
+            and _is_fused_activation_quant_shape(all_tokens, N // 2)
+        )
         if not self.config.is_gated:
             from sglang.kernels.ops.quantization import fp8_kernel as _fk
 
@@ -564,6 +596,34 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             kw = dict(column_major_scales=u, scale_tma_aligned=u, scale_ue8m0=u)
             down_input_fp8, down_input_scale = _fk.sglang_per_token_group_quant_fp8(
                 gateup_output, scale_block_size, **kw
+            )
+            del gateup_output
+        elif fused_bf16_quant:
+            half_n = N // 2
+            # A row uses half_n / 8 threads. Keep every CTA within 1024
+            # threads even when another model has wider intermediate states.
+            rows_per_cta = 4 if half_n <= 2048 else 2 if half_n <= 4096 else 1
+            down_input_fp8 = torch.empty(
+                (all_tokens, half_n),
+                device=gateup_output.device,
+                dtype=torch.float8_e4m3fn,
+            )
+            down_input_scale = create_per_token_group_quant_fp8_output_scale(
+                (all_tokens, half_n),
+                gateup_output.device,
+                scale_block_size,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=False,
+            )
+            silu_and_mul_contig_post_quant(
+                gateup_output,
+                down_input_fp8,
+                down_input_scale,
+                scale_block_size,
+                swiglu_limit=self.swiglu_limit,
+                round_to_bf16=True,
+                rows_per_cta=rows_per_cta,
             )
             del gateup_output
         elif self.config.activation == "situ":
@@ -743,7 +803,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=hidden_states_device,
                 dtype=torch.bfloat16,
             )
-        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES and not fused_bf16_quant:
             down_input_scale = tma_align_input_scale(down_input_scale)
 
         # The down activation is quantized here, independently of dispatch.
@@ -1527,21 +1587,18 @@ def pre_permute_deepep_ll_to_deep_gemm(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> DeepGemmRunnerInput:
-    hidden_states, hidden_states_scale, topk_ids, topk_weights, masked_m, expected_m = (
-        dispatch_output
-    )
-
-    running_state["topk_ids"] = topk_ids
-    running_state["topk_weights"] = topk_weights
+    hidden_states = dispatch_output.hidden_states
+    running_state["topk_ids"] = dispatch_output.topk_ids
+    running_state["topk_weights"] = dispatch_output.topk_weights
     running_state["hidden_states_shape"] = hidden_states.shape
     running_state["hidden_states_dtype"] = hidden_states.dtype
     running_state["hidden_states_device"] = hidden_states.device
     return DeepGemmRunnerInput(
         hidden_states=hidden_states,
-        hidden_states_scale=hidden_states_scale,
+        hidden_states_scale=dispatch_output.hidden_states_scale,
         use_masked_gemm=True,
-        masked_m=masked_m,
-        expected_m=expected_m,
+        masked_m=dispatch_output.masked_m,
+        expected_m=dispatch_output.expected_m,
         activation_scale_block_size=128,
     )
 
