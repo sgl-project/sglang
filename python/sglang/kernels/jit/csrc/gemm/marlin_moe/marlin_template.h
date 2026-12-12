@@ -1789,6 +1789,12 @@ __global__ void Marlin(
       for (int pipe = 0; pipe < stages;) {
 #pragma unroll
         for (int k = 0; k < b_sh_wr_iters; k++) {
+          // The fetch issued in the next pipe iteration refills slot (pipe - 1),
+          // i.e. the slot this iteration is reading. Without a block-wide sync
+          // here a warp that finishes the k pair early starts that fetch while a
+          // lagging warp is still reading the slot, so the lagging warp consumes
+          // half-overwritten weights.
+          if (k == 0) __syncthreads();
           int idx = (pipe >= stages && stage_group_id == max_num_stage_groups - 1) ? (pipe - stages)
                                                                                    : (pipe + stage_group_id * stages);
           fetch_to_registers(k + 1, pipe % stages, idx);
