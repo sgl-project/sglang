@@ -48,9 +48,12 @@ def block_config(head_dim):
 def _active_splits(seqlen, num_splits, BLOCK_N: tl.constexpr):
     """
     The launched split count, capped by ``seqlen // BLOCK_N``.
-    Floor partitioning keeps every active split non-empty.
+    Floor partitioning keeps every active split non-empty; an empty prefix has
+    zero active splits.
     """
-    return tl.maximum(1, tl.minimum(num_splits, seqlen // BLOCK_N))
+    return tl.where(
+        seqlen > 0, tl.maximum(1, tl.minimum(num_splits, seqlen // BLOCK_N)), 0
+    )
 
 
 @triton.jit
@@ -316,6 +319,7 @@ def _verify_mla_combine_stage2(
             mask=mask_l,
             other=float("-inf"),
         )
+        valid_s = lse_s > float("-inf")
         o_s = tl.load(
             Att_Out
             + cur_batch * stride_ob
@@ -323,17 +327,21 @@ def _verify_mla_combine_stage2(
             + s * stride_os
             + offs_l[:, None] * stride_ol
             + offs_dv[None, :],
-            mask=mask_l[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
+            mask=valid_s[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
             other=0.0,
         ).to(tl.float32)
         new_m = tl.maximum(m, lse_s)
-        alpha = tl.exp(m - new_m)
-        beta = tl.exp(lse_s - new_m)
+        new_m_safe = tl.where(new_m > float("-inf"), new_m, 0.0)
+        alpha = tl.exp(m - new_m_safe)
+        beta = tl.exp(lse_s - new_m_safe)
         acc = acc * alpha[:, None] + o_s * beta[:, None]
         l_acc = l_acc * alpha + beta
         m = new_m
-    o_prefix = acc / l_acc[:, None]
-    lse_prefix = m + tl.log(l_acc)
+    has_prefix = l_acc > 0.0
+    o_prefix = tl.where(
+        has_prefix[:, None], acc / tl.where(has_prefix, l_acc, 1.0)[:, None], 0.0
+    )
+    lse_prefix = tl.where(has_prefix, m + tl.log(l_acc), float("-inf"))
 
     # ---- (b) draft-draft causal attention (L_EXT x L_EXT) -----------------
     # load draft queries [L_EXT, D], draft K/V [L_EXT, D]/[L_EXT, Dv]
