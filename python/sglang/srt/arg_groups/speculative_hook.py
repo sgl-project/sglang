@@ -1536,6 +1536,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "HYV4ForCausalLM",
         # Qwen4-Exp ships its NEXTN draft layer inside the target checkpoint.
         "Qwen4ExpForConditionalGeneration",
+        # Jina-OCR ships its FastMTP head inside the target checkpoint.
+        "JinaOCRForCausalLM",
     ]:
         if cfg.speculative_draft_model_path is None:
             declare_resolution(
