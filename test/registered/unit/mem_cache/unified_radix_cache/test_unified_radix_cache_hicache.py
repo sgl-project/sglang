@@ -1446,5 +1446,48 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         cache.sanity_check()
 
 
+class TestHiCacheWriteBackHitCount(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
+    """Under write-back, inserts still count hits, so lfu/slru rank a reused
+    prefix above a newer one-shot prefix; the count fires no insert backup."""
+
+    cfg = CacheConfig()
+
+    def _evict_one_shot_before_reused(self, eviction_policy):
+        cfg = replace(self.cfg, eviction_policy=eviction_policy)
+        cache, allocator, req_to_token_pool = build_fixture(cfg)
+        self._init_hicache(cache, write_policy="write_back")
+        # The fixture disables hit-triggered backup; restore the write-back
+        # default so a wrong count would show up as a backup.
+        cache.write_through_threshold = 2
+
+        reused = self._make_seq(1, 4)
+        one_shot = self._make_seq(1000, 4)
+        self._insert(cache, allocator, req_to_token_pool, reused)
+        self._insert(cache, allocator, req_to_token_pool, reused)
+        reused_node = match_prefix(cache, reused).last_device_node
+        # Inserted last, so plain recency would evict reused first.
+        self._insert(cache, allocator, req_to_token_pool, one_shot)
+        one_shot_node = match_prefix(cache, one_shot).last_device_node
+
+        self.assertEqual(cache.tree_core.get_node_hit_count(reused_node), 2)
+        self.assertEqual(cache.tree_core.get_node_hit_count(one_shot_node), 1)
+        self.assertFalse(cache.tree_core.is_backuped(reused_node))
+        self.assertFalse(cache.tree_core.is_backuped(one_shot_node))
+
+        cache.evict(EvictParams(num_tokens=len(one_shot)))
+        cache.writing_check(write_back=True)
+
+        self.assertTrue(cache.tree_core.is_full_device_evicted(one_shot_node))
+        self.assertTrue(cache.tree_core.is_backuped(one_shot_node))
+        self.assertFalse(cache.tree_core.is_full_device_evicted(reused_node))
+        cache.sanity_check()
+
+    def test_slru_protects_reused_prefix_under_write_back(self):
+        self._evict_one_shot_before_reused("slru")
+
+    def test_lfu_protects_reused_prefix_under_write_back(self):
+        self._evict_one_shot_before_reused("lfu")
+
+
 if __name__ == "__main__":
     unittest.main()

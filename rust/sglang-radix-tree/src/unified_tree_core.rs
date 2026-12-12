@@ -1897,10 +1897,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if node.evicted() {
             return false;
         }
+        node.hit_count += 1;
+        // Write-back backs up on eviction, never on a hit; the count still
+        // feeds the eviction policy (lfu, slru).
         if self.is_write_back {
             return false;
         }
-        node.hit_count += 1;
 
         if self.enable_external_cache_linker {
             return Self::needs_external_linker_offload_(node)
@@ -2427,13 +2429,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state: &InsertWalkState<K>,
         target_node_id: NodeIdx_,
     ) -> bool {
-        if self.is_write_back {
-            return false;
-        }
         if state.is_new_leaf {
-            // The new leaf runs to the end of the aligned key.
+            // The new leaf runs to the end of the aligned key. Under write-back
+            // this only counts the hit and returns false.
             return state.aligned_key_len > state.inserted_len
                 && self.inc_hit_count_and_check_(target_node_id);
+        }
+        if self.is_write_back {
+            return false;
         }
 
         let node = self.arena.node(target_node_id);

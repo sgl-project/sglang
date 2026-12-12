@@ -7073,7 +7073,7 @@ fn inc_hit_count_skips_evicted_nodes() {
 }
 
 #[test]
-fn inc_hit_count_is_a_noop_in_write_back_mode() {
+fn inc_hit_count_counts_but_never_backs_up_in_write_back_mode() {
     let params = CacheInitParams {
         is_write_back: true,
         ..Default::default()
@@ -7091,8 +7091,13 @@ fn inc_hit_count_is_a_noop_in_write_back_mode() {
         .unwrap();
     tc.arena
         .set_device_value(a, FULL, Tensor::from_slice(&[0i64]));
+    tc.set_hicache_enabled();
+    tc.write_through_threshold = 1;
+    // The count feeds lfu/slru eviction; write-back never backs up on a hit.
     assert!(!tc.inc_hit_count_and_check_(a));
-    assert_eq!(tc.arena.node(a).hit_count, 0);
+    assert_eq!(tc.arena.node(a).hit_count, 1);
+    assert!(!tc.inc_hit_count_and_check_(a));
+    assert_eq!(tc.arena.node(a).hit_count, 2);
 }
 
 #[test]
