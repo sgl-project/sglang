@@ -42,6 +42,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -134,7 +135,23 @@ class KimiMoE(nn.Module):
             torch.empty(num_experts, dtype=torch.float32)
         )
 
-        self.experts = get_moe_impl_class(quant_config)(
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "kimi_linear",
+                layer_id=self.layer_idx,
+                num_experts=config.n_routed_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=config.num_experts_per_token,
+                activation=config.hidden_act,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                routed_scaling_factor=self.routed_scaling_factor,
+            ),
+        )
+        self.experts = experts_type(
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_token,
             hidden_size=config.hidden_size,
@@ -145,7 +162,7 @@ class KimiMoE(nn.Module):
             activation=config.hidden_act,
             gemm1_alpha=config.activation_situ_beta,
             gemm1_clamp_limit=config.activation_situ_linear_beta,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
         )
 
         self.topk = TopK(
@@ -158,7 +175,9 @@ class KimiMoE(nn.Module):
             correction_bias=self.gate.e_score_correction_bias,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=getattr(
+                self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+            ),
             # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
             # and requires the output format to be standard. We use quant_config to determine the output format.
             output_format=TopKOutputFormat.STANDARD if quant_config is None else None,

@@ -49,6 +49,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
@@ -274,15 +275,34 @@ class NemotronHMoE(nn.Module):
             torch.empty(config.n_routed_experts, dtype=torch.float32)
         )
 
-        self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.n_routed_experts
-            + get_exec().moe.ep_num_redundant_experts,
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        experts_prefix = f"{prefix}.experts"
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "nemotron_h",
+                layer_id=layer_idx,
+                num_experts=config.n_routed_experts,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=self.moe_hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=config.num_experts_per_tok,
+                activation=config.mlp_hidden_act,
+                reduce_results=False,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                is_gated=False,
+                routed_scaling_factor=self.routed_scaling_factor,
+            ),
+        )
+        self.experts = experts_type(
+            num_experts=config.n_routed_experts + num_redundant_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=self.moe_hidden_size,
             intermediate_size=config.moe_intermediate_size,
             reduce_results=False,
             quant_config=quant_config,
-            prefix=f"{prefix}.experts",
+            prefix=experts_prefix,
             activation=config.mlp_hidden_act,
             layer_id=layer_idx,
             is_gated=False,
@@ -299,11 +319,15 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=getattr(
+                self.experts, "should_fuse_routed_scaling_factor_in_topk", False
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", RoutingMethodType.DeepSeekV3
+            ),
         )
         if config.n_shared_experts:
             self.shared_experts = NemotronHMLP(

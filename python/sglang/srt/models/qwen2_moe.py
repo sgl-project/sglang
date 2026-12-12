@@ -69,6 +69,7 @@ from sglang.srt.layers.moe import (
     reduce_moe_output,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.expert_executor import build_moe_expert_executor_context
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
@@ -374,24 +375,41 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             config.shared_expert_intermediate_size > 0
             and not self.enable_shared_expert_fusion
         )
-        self.experts = get_moe_impl_class(quant_config)(
+        num_redundant_experts = get_exec().moe.ep_num_redundant_experts
+        num_experts_for_moe = (
+            config.num_experts
+            if not self.enable_shared_expert_fusion
+            else config.num_experts + self.num_fused_shared_experts
+        )
+        top_k_for_moe = (
+            config.num_experts_per_tok
+            if not self.enable_shared_expert_fusion
+            else config.num_experts_per_tok + self.num_fused_shared_experts
+        )
+        experts_prefix = add_prefix("experts", prefix)
+        experts_type = get_moe_impl_class(
+            quant_config,
+            context=build_moe_expert_executor_context(
+                model_family=getattr(config, "model_type", None) or "qwen2_moe",
+                layer_id=self.layer_id,
+                num_experts=num_experts_for_moe,
+                num_redundant_experts=num_redundant_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                top_k=top_k_for_moe,
+                quant_config=quant_config,
+                prefix=experts_prefix,
+                num_fused_shared_experts=self.num_fused_shared_experts,
+            ),
+        )
+        self.experts = experts_type(
             layer_id=self.layer_id,
-            top_k=(
-                config.num_experts_per_tok
-                if not self.enable_shared_expert_fusion
-                else config.num_experts_per_tok + self.num_fused_shared_experts
-            ),
-            num_experts=(
-                config.num_experts + get_exec().moe.ep_num_redundant_experts
-                if not self.enable_shared_expert_fusion
-                else config.num_experts
-                + get_exec().moe.ep_num_redundant_experts
-                + self.num_fused_shared_experts
-            ),
+            top_k=top_k_for_moe,
+            num_experts=num_experts_for_moe + num_redundant_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             quant_config=quant_config,
-            prefix=add_prefix("experts", prefix),
+            prefix=experts_prefix,
             routing_method_type=RoutingMethodType.RenormalizeNaive,
             num_fused_shared_experts=self.num_fused_shared_experts,
             inplace=not _needs_hidden_after_experts,
@@ -401,7 +419,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
+            routing_method_type=getattr(
+                self.experts, "routing_method_type", RoutingMethodType.RenormalizeNaive
+            ),
         )
 
         self.gate = ReplicatedLinear(
@@ -747,7 +767,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     @property
     def supports_deferred_finalize(self) -> bool:
         return bool(
-            self.experts.supports_deferred_finalize and self.shared_expert is not None
+            getattr(self.experts, "supports_deferred_finalize", False)
+            and self.shared_expert is not None
         )
 
     def _forward_router_experts(
