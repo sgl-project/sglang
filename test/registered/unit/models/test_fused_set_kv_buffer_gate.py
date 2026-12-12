@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PublicSubPool
 from sglang.srt.models import utils as model_utils
@@ -91,7 +92,9 @@ def _hip_write_slots(pool, layer, out_cache_loc):
     return slots
 
 
-def _hip_gate(pool, dcp_kv_mask=None) -> bool:
+def _hip_gate(pool, dcp_kv_mask=None, *, rotary_emb=None) -> bool:
+    if rotary_emb is None:
+        rotary_emb = torch.nn.Identity()
     with (
         patch.object(model_utils, "_is_hip", True),
         patch.object(model_utils, "_is_cuda", False),
@@ -103,7 +106,7 @@ def _hip_gate(pool, dcp_kv_mask=None) -> bool:
         patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
     ):
         return model_utils.enable_fused_set_kv_buffer(
-            SimpleNamespace(dcp_kv_mask=dcp_kv_mask), rotary_emb=torch.nn.Identity()
+            SimpleNamespace(dcp_kv_mask=dcp_kv_mask), rotary_emb=rotary_emb
         )
 
 
@@ -129,6 +132,21 @@ class TestHipFusedStoreGate(CustomTestCase):
 
     def test_static_window_pool_stays_fused(self):
         self.assertTrue(_hip_gate(_static_window_pool()))
+
+    def test_attention_writes_kv_while_rope_is_compiled(self):
+        """While RoPE is compiled, attention owns the KV write."""
+
+        class Rope(BaseFusedOp):
+            def forward_native(self, x):
+                return x
+
+        pool = _static_window_pool()
+        rope = Rope()
+        self.assertTrue(_hip_gate(pool, rotary_emb=rope))
+        rope.enter_torch_compile(num_tokens=1)
+        self.assertFalse(_hip_gate(pool, rotary_emb=rope))
+        rope.leave_torch_compile()
+        self.assertTrue(_hip_gate(pool, rotary_emb=rope))
 
     def test_each_layer_of_a_static_window_pool_writes_at_its_own_ids(self):
         """Full and window layers of one batch: the full layer writes at the
