@@ -180,7 +180,9 @@ class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
     def __init__(self):
-        self.model_config = Mock(is_multimodal=False, vocab_size=32000)
+        self.model_config = Mock(
+            is_multimodal=False, vocab_size=32000, hf_eos_token_id=set()
+        )
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
             revision=None,
@@ -4678,6 +4680,27 @@ class ServingChatTestCase(CustomTestCase):
                         ),
                         (*expected, []),
                     )
+
+    def test_glm45_skipped_think_finish_metadata(self):
+        self.chat.reasoning_parser = "glm45"
+        self.chat.tool_call_parser = None
+        self.template_manager.force_reasoning = True
+        self.tm.model_config.hf_eos_token_id = {4}
+        for stream, stop_ids, expected in (
+            (False, [], ("", "answer", [])),
+            (True, [], ("answer", "answer", [])),
+            (False, [4], ("answer", "", [])),
+            (True, [4], ("answer", "", [])),
+        ):
+            with self.subTest(stream=stream, stop_ids=stop_ids):
+                self.assertEqual(
+                    self._served(
+                        self._stopped_on_token("answer", 4),
+                        stream,
+                        stop_token_ids=stop_ids,
+                    ),
+                    expected,
+                )
 
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
