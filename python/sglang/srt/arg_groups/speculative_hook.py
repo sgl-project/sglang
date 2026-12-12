@@ -1089,7 +1089,12 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "a no-op.",
             ragged_mode.value,
         )
-    if cfg.speculative_dspark_sps_table_path and ragged_mode is RaggedVerifyMode.STATIC:
+    if (
+        cfg.speculative_dspark_sps_table_path
+        and ragged_mode is RaggedVerifyMode.STATIC
+        and not envs.SGLANG_DSPARK_VERIFY_WIDTHS.get()
+    ):
+        # SGLANG_DSPARK_VERIFY_WIDTHS's width policy reads the table under static.
         logger.warning(
             "--speculative-dspark-sps-table-path feeds the ragged-verify budget "
             "scheduler, which is off under SGLANG_RAGGED_VERIFY_MODE=static; it "

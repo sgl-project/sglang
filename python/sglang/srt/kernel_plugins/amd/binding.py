@@ -46,6 +46,10 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.speculative.dspark_components.dspark_verify_width import (
+    narrow_capture_bs,
+    parse_verify_widths,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -441,15 +445,31 @@ def install_monokernel_forward(
     mode, tokens = _server_step()
     if spec.tokens_per_request is not None:
         tokens = spec.tokens_per_request(model)
-    capture_keys = _capture_keys(mode=mode, tokens=tokens)
-    capture_rows = {k.rows for k in capture_keys}
+        step_widths = [(tokens, None)]
+    else:
+        step_widths = _step_widths(mode=mode, tokens=tokens)
+    keys_of = {
+        t: _capture_keys(mode=mode, tokens=t, max_bs=max_bs)
+        for t, max_bs in step_widths
+    }
+    capture_keys = [k for keys in keys_of.values() for k in keys]
     # Eager execution can use every supported width.
+    widths_of = {
+        t: tuple(
+            w
+            for w in spec.widths(isa)
+            if w % t == 0
+            and (w in {k.rows for k in keys_of[t]} if capture_keys else True)
+            and (max_bs is None or w // t <= max_bs)
+        )
+        for t, max_bs in step_widths
+    }
     widths = tuple(
-        w
-        for w in spec.widths(isa)
-        if w % tokens == 0 and (not capture_keys or w in capture_rows)
+        w for w in spec.widths(isa) if any(w in ws for ws in widths_of.values())
     )
-    served = _served_keys(mode=mode, widths=widths, tokens=tokens)
+    served = frozenset().union(
+        *(_served_keys(mode=mode, widths=ws, tokens=t) for t, ws in widths_of.items())
+    )
     # Different routes would leave ranks waiting in incompatible collectives.
     if any(other != served for other in _gather_tp(served)):
         raise RuntimeError(f"{_flag()}: the ranks route different graph keys")
@@ -499,13 +519,15 @@ class _CaptureCheck:
     """Check the captured decode graphs, not the configured sizes, once all are in.
 
     Logs the steps that run the monokernels, captured and eager, and refuses a
-    runner none of whose graphs run them.
+    runner none of whose graphs run them. Each verify width (tokens a request) has
+    its own runner, checked when its graphs are in.
     """
 
     def __init__(self, *, spec: MonoSpec, isa: str, served: frozenset):
         self.spec, self.isa, self.served = spec, isa, served
-        self.captured: dict[int, Optional[ShapeKey]] = {}
-        self.is_done = False
+        # (tokens a request, batch size) -> the captured step's key
+        self.captured: dict[tuple[int, int], Optional[ShapeKey]] = {}
+        self.done: set[int] = set()
 
     def __call__(
         self,
@@ -514,26 +536,32 @@ class _CaptureCheck:
         forward_batch: ForwardBatch,
         num_tokens: int,
     ) -> None:
-        if self.is_done or not torch.cuda.is_current_stream_capturing():
-            return  # the runner's warmup runs, and any recapture
+        if not torch.cuda.is_current_stream_capturing():
+            return  # the runner's warmup runs
         if getattr(runner.model_runner, "is_draft_worker", False):
             # The draft decode and draft extend runners run the capture tail hooks too.
             # A draft spec serves other steps than the target's decode or verify keys
             # checked here (a draft decode is 1 token a request, a draft extend is no
             # decode or verify step) and routes and reports its own steps.
             return
-        self.captured[int(forward_batch.batch_size)] = shape_key(forward_batch)
-        if not set(runner.capture_bs) <= set(self.captured):
+        bs, key = int(forward_batch.batch_size), shape_key(forward_batch)
+        tokens = num_tokens // bs if key is None else key.tokens_per_request
+        if tokens in self.done:
+            return  # a recapture
+        self.captured[tokens, bs] = key
+        captured = {b: k for (t, b), k in self.captured.items() if t == tokens}
+        if not set(runner.capture_bs) <= set(captured):
             return
-        self.is_done = True
-        routed = [k for k in self.captured.values() if k in self.served]
+        self.done.add(tokens)
+        routed = [k for k in captured.values() if k in self.served]
         if not routed:
             raise ValueError(
                 f"{_flag()}: none of the "
-                f"{len(self.captured)} captured decode graphs (batch sizes "
-                f"{sorted(self.captured)}) runs {self.spec.name}'s monokernels"
+                f"{len(captured)} captured decode graphs (batch sizes "
+                f"{sorted(captured)}) runs {self.spec.name}'s monokernels"
             )
-        eager = _eager_keys(served=self.served, captured=self.captured.values())
+        served = frozenset(k for k in self.served if k.tokens_per_request == tokens)
+        eager = _eager_keys(served=served, captured=captured.values())
         logger.info(
             "monokernel %s on %s runs %s (%d of %d captured decode graphs)%s; every "
             "other step runs the standard path",
@@ -541,7 +569,7 @@ class _CaptureCheck:
             self.isa,
             _format_steps(routed),
             len(routed),
-            len(self.captured),
+            len(captured),
             f", and eagerly {_format_steps(eager)}" if eager else "",
         )
 
@@ -647,12 +675,31 @@ def _server_step() -> tuple[str, int]:
     return "target_verify", int(spec_config.speculative_num_draft_tokens or 1)
 
 
-def _capture_keys(*, mode: str, tokens: int) -> list[ShapeKey]:
+def _step_widths(*, mode: str, tokens: int) -> list[tuple[int, Optional[int]]]:
+    """The tokens a request of each step width, with the largest batch it serves (None:
+    every batch): the server's, then DSpark's extra static verify widths."""
+    widths: list[tuple[int, Optional[int]]] = [(tokens, None)]
+    if mode == "target_verify" and get_spec().speculative_algorithm == "DSPARK":
+        max_bs = envs.SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS.get()
+        widths += [
+            (w, max_bs)
+            for w in parse_verify_widths(
+                envs.SGLANG_DSPARK_VERIFY_WIDTHS.get(), full_width=tokens
+            )
+        ]
+    return widths
+
+
+def _capture_keys(
+    *, mode: str, tokens: int, max_bs: Optional[int] = None
+) -> list[ShapeKey]:
     """Return configured decode or verify graph keys, or [] when graphs are disabled."""
     graph = get_exec().graph.cuda_graph_config
     if graph is None or graph.decode.backend == Backend.DISABLED:
         return []
     sizes = sorted(set(graph.decode.bs or []))
+    if max_bs is not None:
+        sizes = narrow_capture_bs(sizes, max_bs=max_bs)
     return [
         ShapeKey(forward_mode=mode, batch_size=bs, tokens_per_request=tokens)
         for bs in sizes

@@ -59,6 +59,9 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
+from sglang.srt.speculative.dspark_components.dspark_verify_width import (
+    narrow_draft_block,
+)
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -190,16 +193,29 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        verify_width: Optional[int] = None,
+        epilogue: Optional[DsparkVerifyEpilogue] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
-        the target-verify cuda graph (DsparkVerifyEpilogue); read its buffers.
-        Eager path: run them here. Both apply the SGLANG_SIMULATE_ACC_LEN
-        override drawn by begin_simulated_step.
+        the target-verify cuda graph (``epilogue``, default the full-width one);
+        read its buffers. Eager path: run them here. Both apply the
+        SGLANG_SIMULATE_ACC_LEN override drawn by begin_simulated_step. A
+        ``verify_width`` below the full width verifies only the first
+        ``verify_width - 1`` drafts; the out tokens have that width.
         """
         if folded_accept:
-            return self.verify_epilogue.read_accept(bs)
+            return (self.verify_epilogue if epilogue is None else epilogue).read_accept(
+                bs
+            )
+
+        gamma, width = self.gamma, self.verify_num_draft_tokens
+        if verify_width is not None and verify_width != width:
+            gamma, width = verify_width - 1, verify_width
+            verify_ids_2d = verify_ids_2d[:, :width].contiguous()
+            draft_tokens = draft_tokens[:, :gamma].contiguous()
+            draft_block = narrow_draft_block(draft_block, gamma)
 
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
@@ -207,8 +223,8 @@ class TargetVerifyExecutor:
             draft_block=draft_block,
             sampling_info=sampling_info,
             draft_input=draft_input,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            gamma=gamma,
+            verify_num_draft_tokens=width,
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
@@ -227,8 +243,8 @@ class TargetVerifyExecutor:
             cap_trim_lens=cap_trim_lens,
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            gamma=gamma,
+            verify_num_draft_tokens=width,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
@@ -310,8 +326,19 @@ class TargetVerifyExecutor:
         draft_input: DFlashDraftInputV2,
         verify_ids_2d: torch.Tensor,
         verify_window: VerifyWindow,
+        verify_width: Optional[int] = None,
     ) -> TargetVerifyResult:
+        """``verify_width`` below the full width: ``verify_window`` is already the
+        narrowed window (``narrow_verify_window``); the ids are narrowed here."""
         verify_w = self.verify_num_draft_tokens
+        if verify_width is not None and verify_width != verify_w:
+            verify_w = verify_width
+            verify_ids_2d = verify_ids_2d[:, :verify_w].contiguous()
+            if verify_window.positions_2d.shape[1] != verify_w:
+                raise ValueError(
+                    f"a width-{verify_w} verify got a window of "
+                    f"{verify_window.positions_2d.shape[1]} positions a request"
+                )
         positions_2d = verify_window.positions_2d
         verify_cache_loc = verify_window.verify_cache_loc
 
@@ -323,6 +350,7 @@ class TargetVerifyExecutor:
             capture_hidden_mode=CaptureHiddenMode.FULL,
             live_seq_lens_cpu=batch.seq_lens_cpu,
             iteration_ids=verify_window.iteration_ids,
+            iteration_cols=verify_window.iteration_cols,
         )
         batch.out_cache_loc = verify_cache_loc
         if batch.hisparse_coordinator is not None and not batch.forward_mode.is_idle():
@@ -405,18 +433,21 @@ class TargetVerifyExecutor:
         hidden = logits_output.hidden_states
         if hidden is None:
             raise RuntimeError("DSpark verify requires target hidden states, got None.")
-        hidden = hidden.view(bs, self.verify_num_draft_tokens, -1)
+        # Rows a request = the window's width: a narrowed window verifies fewer.
+        vlen = verify_window.verify_cache_loc_2d.shape[1]
+        hidden = hidden.view(bs, vlen, -1)
         state_slot = None
         if self.kv_injector.swa_ring_size is not None:
             # A SWA ring needs the per-token draft req slot to address it
             # (state_slot * ring + pos % ring). Verify tokens are the latest in each
             # req so they always fall in the window; the commit gate (via commit_lens
             # + cache_loc_2d) drops rejected tokens, so no final_pos skip is needed.
-            vlen = verify_window.verify_cache_loc_2d.shape[1]
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        cache_loc = self.kv_injector.ids_for(
+            verify_window.iteration_ids, cols=verify_window.iteration_cols
+        )
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -426,6 +457,7 @@ class TargetVerifyExecutor:
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
             batch=batch,
+            iteration_cols=verify_window.iteration_cols,
         )
 
     def _run_ragged(

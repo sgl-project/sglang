@@ -657,6 +657,13 @@ class Envs:
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
+    # Extra uniform verify widths (tokens per request, below gamma + 1) for the static
+    # verify: each gets its own target attention backend, decode graphs and epilogue.
+    SGLANG_DSPARK_VERIFY_WIDTHS = EnvTuple(tuple())
+    # Verify every eligible step at this captured width.
+    SGLANG_DSPARK_FORCE_VERIFY_WIDTH = EnvInt(None)
+    # Largest batch the extra widths capture and serve; larger steps keep the full width.
+    SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS = EnvInt(64)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
     # greedy accept and its bookkeeping as one kernel.
     SGLANG_DSPARK_FUSED_ACCEPT_TAIL = EnvBool(
