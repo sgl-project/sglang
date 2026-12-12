@@ -38,7 +38,7 @@ class TestMoeFinalizeGateAdd(CustomTestCase):
         )
 
         gemm2, perm, weights, hidden, gate, shared, top_k = args
-        # The CUDA reference uses size(1) as its row stride.
+        # Compare padded GEMM rows against an independently packed reference.
         out = moe_finalize_fuse_shared(gemm2.contiguous(), perm, weights, None, top_k)
         fused_gate_sigmoid_mul_add(hidden, gate, shared, out)
         return out
@@ -83,6 +83,16 @@ class TestMoeFinalizeGateAdd(CustomTestCase):
                                 replayed.view(torch.int16),
                             )
                         )
+
+    def test_strided_routing_inputs(self):
+        from sglang.kernels.ops.moe.moe_finalize_gate_add import moe_finalize_gate_add
+
+        args = self.inputs(64, torch.bfloat16, padded=True)
+        gemm2, perm, weights, *rest = args
+        strided_perm = torch.stack((perm, torch.zeros_like(perm)), dim=1)[:, 0]
+        strided_weights = weights.T.contiguous().T
+        actual = moe_finalize_gate_add(gemm2, strided_perm, strided_weights, *rest)
+        self.assertTrue(torch.equal(self.reference(args), actual))
 
     def test_fp32_weights_use_reference_rounding(self):
         from sglang.kernels.ops.moe.moe_finalize_gate_add import moe_finalize_gate_add

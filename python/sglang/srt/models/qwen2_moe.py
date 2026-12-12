@@ -968,6 +968,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             or self.shared_expert_gate is None
             or torch.cuda.is_current_stream_capturing()
             or get_exec().features.enable_memory_saver
+            or get_lora().enable_lora
+            or get_lora().lora_paths
         ):
             return False
         gate_up = self.shared_expert.gate_up_proj.weight

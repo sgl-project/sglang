@@ -602,7 +602,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
             self.assertEqual(len(eligibility), calls)
 
-    def test_gated_shared_expert_skips_folding_under_memory_saver(self):
+    def test_gated_shared_expert_skips_folding_for_memory_saver_or_lora(self):
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
         moe._gated_gate_up_weight = None
         moe.shared_expert = SimpleNamespace(
@@ -611,18 +611,31 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         moe.shared_expert_gate = SimpleNamespace(
             weight=torch.zeros(1, 8, dtype=torch.bfloat16)
         )
-        with (
-            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
-            patch.object(
-                qwen2_moe,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    features=SimpleNamespace(enable_memory_saver=True)
-                ),
-            ),
+        for saver, enabled, paths in (
+            (True, False, None),
+            (False, True, None),
+            (False, False, ["adapter"]),
         ):
-            self.assertFalse(moe._gated_shared_expert_ready())
-            self.assertIsNone(moe._gated_gate_up_weight)
+            with (
+                self.subTest(saver=saver, enabled=enabled, paths=paths),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+                patch.object(
+                    qwen2_moe,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        features=SimpleNamespace(enable_memory_saver=saver)
+                    ),
+                ),
+                patch.object(
+                    qwen2_moe,
+                    "get_lora",
+                    return_value=SimpleNamespace(enable_lora=enabled, lora_paths=paths),
+                ),
+            ):
+                self.assertFalse(moe._gated_shared_expert_ready())
+                self.assertIsNone(moe._gated_gate_up_weight)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,8 @@ def moe_finalize_gate_add(
     top_k: int,
 ) -> torch.Tensor:
     num_tokens, hidden_dim = shared_output.shape
+    expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.contiguous()
+    expert_weights = expert_weights.contiguous()
     if expert_weights.dtype != torch.bfloat16:
         from sglang.kernels.ops.elementwise.elementwise import (
             fused_gate_sigmoid_mul_add,
@@ -83,7 +85,7 @@ def moe_finalize_gate_add(
         )
 
         out = moe_finalize_fuse_shared(
-            gemm2_out.contiguous(),
+            gemm2_out,
             expanded_idx_to_permuted_idx,
             expert_weights,
             None,
