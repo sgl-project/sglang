@@ -1426,6 +1426,28 @@ def draft_kv_ring_row_pairs(
     return [a for a, _ in pairs], [b for _, b in pairs]
 
 
+def is_replicated_draft_ring_peer(
+    *,
+    src_replicated: bool,
+    num_dst_ptrs: int,
+    dst_dims: Sequence[int],
+) -> bool:
+    """Whether both peers advertise a replicated paged DRAFT_RING.
+
+    Decode advertises a replicated paged ring by sending a zero slice dim per
+    DRAFT_RING buffer in ``state_dim_per_tensor`` (matching the 0 = replicated
+    convention used for Mamba state). Head-sharded MHA/GQA decodes and older
+    peers send an empty list, so heterogeneous attention TP is relaxed only
+    when both peers agree.
+    """
+    return (
+        src_replicated
+        and num_dst_ptrs > 0
+        and len(dst_dims) == num_dst_ptrs
+        and all(dim == 0 for dim in dst_dims)
+    )
+
+
 def compute_mamba_state_slice_blocks(
     src_dim: int,
     dst_dim: int,
@@ -2108,8 +2130,22 @@ def setup_state_kv_args(
         kv_args.draft_kv_ring_replicated = getattr(
             draft_kv_ring, "is_replicated_kv_heads", False
         )
+        ring_ptrs, ring_lens, ring_item_lens = draft_kv_ring.ring_buf_infos()
+        # Advertise slice dim 0 (= replicated across attention TP) on the
+        # existing state_dim_per_tensor wire field so prefill requires decode
+        # to also confirm a replicated paged ring before relaxing the TP guard.
+        ring_dims = (
+            [0] * len(ring_ptrs)
+            if kv_args.draft_kv_ring_paged and kv_args.draft_kv_ring_replicated
+            else None
+        )
         append_state_component(
-            kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
+            kv_args,
+            StateType.DRAFT_RING,
+            ring_ptrs,
+            ring_lens,
+            ring_item_lens,
+            dim_per_tensor=ring_dims,
         )
         append_state_component(
             kv_args, StateType.REQUEST_ROW, *draft_kv_ring.floor_buf_infos()

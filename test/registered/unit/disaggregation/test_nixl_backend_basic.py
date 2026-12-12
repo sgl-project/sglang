@@ -210,7 +210,15 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         )
         return mgr
 
-    def _send(self, mgr, src_rows, dst_rows, decode_tp_size=4, dst_lens=None):
+    def _send(
+        self,
+        mgr,
+        src_rows,
+        dst_rows,
+        decode_tp_size=4,
+        dst_lens=None,
+        dst_dims=None,
+    ):
         return list(
             mgr.maybe_send_extra(
                 peer_name="decode",
@@ -219,6 +227,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 dst_state_indices=[dst_rows, [2]],
                 decode_tp_size=decode_tp_size,
                 dst_state_item_lens=dst_lens or [[16, 16], [4]],
+                dst_state_dim_per_tensor=dst_dims,
             )
         )
 
@@ -265,10 +274,18 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
     def test_replicated_mqa_paged_ring_allows_heterogeneous_tp_and_elects_writer(self):
-        # Aggregation (prefill TP=4 -> decode TP=1) and CP-TP group sharing
-        # (attn_tp=1, attn_cp=4 -> decode TP=1): only rank 0 sends.
+        replicated_dims = [[0, 0], []]
+        # Aggregation (prefill TP=4 -> decode TP=2) and CP-TP group sharing
+        # (attn_tp=1, attn_cp=4 -> decode TP=2): ranks 0 and 2 write (decode
+        # ranks 0 and 1), ranks 1 and 3 skip — even if a concurrent
+        # draft_tp_context clears enable_cp_tp_group_sharing on the main thread.
         for cp_sharing in (False, True):
-            for rank, expects_writes in ((0, True), (1, False), (3, False)):
+            for rank, expects_writes in (
+                (0, True),
+                (1, False),
+                (2, True),
+                (3, False),
+            ):
                 with self.subTest(cp_sharing=cp_sharing, rank=rank):
                     mgr = self._manager(
                         paged=True,
@@ -281,24 +298,47 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                     with get_context().override_server_args(
                         enable_cp_tp_group_sharing=cp_sharing,
                     ):
-                        self._send(mgr, [5, 6], [9, 10], decode_tp_size=1)
+                        mgr._captured_registered_attn_tp_cp = (
+                            mgr._registered_attn_tp_cp()
+                        )
+                    # Simulate concurrent draft_tp_context clearing CP-TP sharing.
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=False,
+                    ):
+                        self._send(
+                            mgr,
+                            [5, 6],
+                            [9, 10],
+                            decode_tp_size=2,
+                            dst_dims=replicated_dims,
+                        )
                     self.assertEqual(
                         bool(mgr.agent.get_xfer_descs_calls), expects_writes
                     )
 
-        # Scatter (prefill TP=2 -> decode TP=4): every rank sends to its decode peers.
-        for rank in (0, 1):
-            with self.subTest(mode="scatter", rank=rank):
-                mgr = self._manager(
-                    paged=True, replicated=True, attn_tp_size=2, attn_tp_rank=rank
-                )
-                self._send(mgr, [5, 6], [9, 10], decode_tp_size=4)
-                self.assertEqual(len(mgr.agent.get_xfer_descs_calls), 4)
+        # Scatter (prefill TP=1 -> decode TP=2) when BOTH advertise replicated.
+        mgr = self._manager(paged=True, replicated=True, attn_tp_size=1, attn_tp_rank=0)
+        self._send(mgr, [5, 6], [9, 10], decode_tp_size=2, dst_dims=replicated_dims)
+        self.assertEqual(len(mgr.agent.get_xfer_descs_calls), 4)
+
+        # TP1 MQA prefill + TP2 decode that does NOT advertise replication
+        # (e.g. 2 global KV heads -> 1 head/rank, identical stride): reject.
+        mgr = self._manager(paged=True, replicated=True, attn_tp_size=1, attn_tp_rank=0)
+        with self.assertRaisesRegex(RuntimeError, "same attention TP size"):
+            self._send(mgr, [5, 6], [9, 10], decode_tp_size=2, dst_dims=[[], []])
+        self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
         # Non-elected rank still rejects layout mismatches before skipping.
         mgr = self._manager(paged=True, replicated=True, attn_tp_size=4, attn_tp_rank=1)
         with self.assertRaisesRegex(RuntimeError, "buffer layout mismatch"):
-            self._send(mgr, [5, 6], [9, 10], decode_tp_size=1, dst_lens=[[8, 8], [4]])
+            self._send(
+                mgr,
+                [5, 6],
+                [9, 10],
+                decode_tp_size=1,
+                dst_lens=[[8, 8], [4]],
+                dst_dims=replicated_dims,
+            )
         self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
 

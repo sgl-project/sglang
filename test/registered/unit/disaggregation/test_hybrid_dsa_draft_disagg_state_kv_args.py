@@ -135,6 +135,22 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         self.assertTrue(kv_args.draft_kv_ring_paged)
         self.assertTrue(kv_args.draft_kv_ring_replicated)
+        # Replicated paged DRAFT_RING advertises slice dim 0 per buffer on the wire.
+        self.assertEqual(kv_args.state_dim_per_tensor[-2:], [[0], []])
+
+        sharded_ring = SimpleNamespace(
+            paged=True,
+            is_replicated_kv_heads=False,
+            ring_buf_infos=lambda: (["ring"], [64], [8]),
+            floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
+        )
+        kv_args = KVArgs()
+        setup_state_kv_args(
+            kv_args, storage, total_kv_layers=NUM_LAYERS, draft_kv_ring=sharded_ring
+        )
+        self.assertTrue(kv_args.draft_kv_ring_paged)
+        self.assertFalse(kv_args.draft_kv_ring_replicated)
+        self.assertEqual(kv_args.state_dim_per_tensor[-2:], [[], []])
 
 
 if __name__ == "__main__":

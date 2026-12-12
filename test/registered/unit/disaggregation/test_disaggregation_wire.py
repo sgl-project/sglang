@@ -507,21 +507,59 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        for paged, replicated, dst_tp, dst_lens, rejected in (
-            (True, False, 2, [[256, 256], [4]], False),
-            (True, False, 4, [[256, 256], [4]], True),
-            # MQA (total_kv_heads == 1) replicates its single KV head identically
-            # on every rank, so heterogeneous attn_tp is allowed when strides match.
-            (True, True, 4, [[256, 256], [4]], False),
-            (True, True, 1, [[256, 256], [4]], False),
-            # Even when replicated, mismatched entry strides are still rejected.
-            (True, True, 1, [[512, 512], [4]], True),
+        for (
+            src_tp,
+            paged,
+            src_replicated,
+            dst_tp,
+            dst_lens,
+            dst_dims,
+            expected_err,
+        ) in (
+            (2, True, False, 2, [[256, 256], [4]], [[], []], None),
+            (
+                2,
+                True,
+                False,
+                4,
+                [[256, 256], [4]],
+                [[], []],
+                "same attention TP size",
+            ),
+            # Both peers advertise a replicated MQA paged ring (dim 0 per buffer)
+            # -> heterogeneous attn_tp is allowed when strides match.
+            (2, True, True, 4, [[256, 256], [4]], [[0, 0], []], None),
+            (2, True, True, 1, [[256, 256], [4]], [[0, 0], []], None),
+            # TP1 MQA prefill + TP2 decode with 2 global KV heads (1 head/rank):
+            # strides match ([256, 256]), but decode does NOT advertise dim 0 ->
+            # must reject instead of writing head 0 into decode rank 1.
+            (
+                1,
+                True,
+                True,
+                2,
+                [[256, 256], [4]],
+                [[], []],
+                "same attention TP size",
+            ),
+            # Even when both peers advertise replication, stride mismatches fail.
+            (
+                2,
+                True,
+                True,
+                1,
+                [[512, 512], [4]],
+                [[0, 0], []],
+                "item length mismatch",
+            ),
         ):
             with self.subTest(
+                src_tp=src_tp,
                 paged=paged,
-                replicated=replicated,
+                src_replicated=src_replicated,
                 dst_tp=dst_tp,
                 dst_lens=dst_lens,
+                dst_dims=dst_dims,
             ):
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
@@ -533,13 +571,13 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_layer_ids=[],
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
-                    draft_kv_ring_replicated=replicated,
+                    draft_kv_ring_replicated=src_replicated,
                 )
                 manager.is_mla_backend = False
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
-                manager.state_tp_size = 2
-                manager.attn_tp_size = 2
+                manager.state_tp_size = src_tp
+                manager.attn_tp_size = src_tp
                 manager.attn_tp_rank = 0
                 manager.attn_cp_size = 1
                 manager.attn_cp_rank = 0
@@ -551,6 +589,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     dst_kv_item_lens=[],
                     dst_state_data_ptrs=[[2000, 2100], [3000]],
                     dst_state_item_lens=dst_lens,
+                    dst_state_dim_per_tensor=dst_dims,
                     dst_state_layer_ids=[[], []],
                     dst_dcp_size=1,
                     requires_dcp_relayout=False,
@@ -562,14 +601,9 @@ class TestDisaggregationWire(unittest.TestCase):
                     fully_checked, reason = manager._validate_peer_state_layout(
                         registration_info
                     )
-                if rejected:
+                if expected_err is not None:
                     self.assertFalse(fully_checked)
-                    expected_msg = (
-                        "same attention TP size"
-                        if not replicated
-                        else "item length mismatch"
-                    )
-                    self.assertIn(expected_msg, reason)
+                    self.assertIn(expected_err, reason)
                 else:
                     self.assertTrue(fully_checked)
                     self.assertIsNone(reason)
@@ -1897,17 +1931,25 @@ class TestQwen4StateWire(unittest.TestCase):
             mooncake_session_id="session",
             dst_state_indices=[[5, 6], [3]],
         )
+        # CP4 / TP4 prefill -> TP2 decode: ranks 0 and 2 write (decode ranks 0
+        # and 1); ranks 1 and 3 skip. Under CP-TP sharing, capture topology at
+        # registration and then flip enable_cp_tp_group_sharing=False to
+        # simulate a concurrent draft_tp_context on the main thread: CP rank 2
+        # must still neither skip CP state nor drop decode rank 1's ring.
         decode_info = SimpleNamespace(
-            dst_attn_tp_size=1,
+            dst_attn_tp_size=2,
             dst_state_data_ptrs=[[2000, 2100], [3000]],
             dst_state_item_lens=[[256, 256], [4]],
-            dst_state_dim_per_tensor=[[], []],
+            dst_state_dim_per_tensor=[[0, 0], []],
             dst_state_layer_ids=[[], []],
         )
-        # Standard heterogeneous TP (attn_tp=4 -> decode_tp=1) and CP-TP group
-        # sharing (attn_tp=1, attn_cp=4 -> decode_tp=1): only rank 0 writes.
         for cp_sharing in (False, True):
-            for rank, expected in ((0, state_types), (1, []), (3, [])):
+            for rank, expected in (
+                (0, state_types),
+                (1, []),
+                (2, state_types),
+                (3, []),
+            ):
                 with self.subTest(cp_sharing=cp_sharing, rank=rank):
                     manager = self._qsa_compressed_manager(src_item_len=256)
                     if cp_sharing:
@@ -1925,7 +1967,7 @@ class TestQwen4StateWire(unittest.TestCase):
                         state_types=state_types,
                         state_data_ptrs=[[1000, 1100], [1200]],
                         state_item_lens=[[256, 256], [4]],
-                        state_dim_per_tensor=[[], []],
+                        state_dim_per_tensor=[[0, 0], []],
                         state_layer_ids=[[], []],
                         draft_kv_ring_paged=True,
                         draft_kv_ring_replicated=True,
@@ -1936,9 +1978,20 @@ class TestQwen4StateWire(unittest.TestCase):
                         state=manager.kv_args.state_data_ptrs,
                         peer_state=decode_info.dst_state_data_ptrs,
                     )
+                    # Capture registration topology before any draft_tp_context.
                     with get_context().override_server_args(
                         enable_cp_tp_group_sharing=cp_sharing,
                     ):
+                        manager._captured_registered_attn_tp_cp = (
+                            manager._registered_attn_tp_cp()
+                        )
+                    # Simulate a concurrent draft_tp_context clearing the flag.
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=False,
+                    ):
+                        self.assertFalse(
+                            manager._should_skip_cp_replicated_state_transfer()
+                        )
                         rc = MooncakeKVManager.maybe_send_extra(
                             manager,
                             req,

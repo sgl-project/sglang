@@ -107,6 +107,7 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
     is_elided_entry,
+    is_replicated_draft_ring_peer,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -1156,25 +1157,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"decode={registration_info.dst_attn_tp_size}"
                 )
         state_types = getattr(self.kv_args, "state_types", [])
-        if (
-            StateType.DRAFT_RING in state_types
-            and self.kv_args.draft_kv_ring_paged
-            and not getattr(self.kv_args, "draft_kv_ring_replicated", False)
-        ):
-            # An MHA/GQA draft's ring rows hold this rank's head shard, sent unsliced.
-            # Under CP-TP group sharing the registered TP is the CP size: decode
-            # pairs its TP rank r with CP rank r, whose plain-TP draft holds
-            # head shard r. An MQA draft (draft_kv_ring_replicated=True) replicates
-            # its single KV head identically on every rank and skips this guard.
-            registered_attn_tp_size = self.attn_tp_size
-            if registration_info.dst_attn_tp_size != registered_attn_tp_size:
-                (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
-            if registration_info.dst_attn_tp_size != registered_attn_tp_size:
-                return False, (
-                    "A DFLASH MHA draft KV ring needs the same attention TP size: "
-                    f"prefill={registered_attn_tp_size}, "
-                    f"decode={registration_info.dst_attn_tp_size}"
-                )
+        if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
+            ring_idx = state_types.index(StateType.DRAFT_RING)
+            dst_ring_ptrs = (
+                registration_info.dst_state_data_ptrs[ring_idx]
+                if ring_idx < len(registration_info.dst_state_data_ptrs)
+                else []
+            )
+            dst_dims_all = (
+                getattr(registration_info, "dst_state_dim_per_tensor", None) or []
+            )
+            dst_ring_dims = (
+                dst_dims_all[ring_idx] if ring_idx < len(dst_dims_all) else []
+            )
+            both_replicated = is_replicated_draft_ring_peer(
+                src_replicated=getattr(self.kv_args, "draft_kv_ring_replicated", False),
+                num_dst_ptrs=len(dst_ring_ptrs),
+                dst_dims=dst_ring_dims,
+            )
+            if dst_ring_ptrs and not both_replicated:
+                # An MHA/GQA draft's ring rows hold this rank's head shard, sent
+                # unsliced. Under CP-TP group sharing the registered TP is the CP
+                # size: decode pairs its TP rank r with CP rank r, whose plain-TP
+                # draft holds head shard r. Heterogeneous attention TP is only
+                # allowed when BOTH peers advertise a replicated MQA paged ring.
+                registered_attn_tp_size = self._replicated_state_src_tp()[0]
+                if registration_info.dst_attn_tp_size != registered_attn_tp_size:
+                    return False, (
+                        "A DFLASH MHA draft KV ring needs the same attention TP size: "
+                        f"prefill={registered_attn_tp_size}, "
+                        f"decode={registration_info.dst_attn_tp_size}"
+                    )
         fully_checked = True
         for i, st in enumerate(state_types):
             if not self._is_generic_kvcache_state_type(st):
@@ -2727,10 +2740,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 )
+                is_replicated_paged_draft_ring = (
+                    st == StateType.DRAFT_RING
+                    and getattr(self.kv_args, "draft_kv_ring_paged", False)
+                    and is_replicated_draft_ring_peer(
+                        src_replicated=getattr(
+                            self.kv_args, "draft_kv_ring_replicated", False
+                        ),
+                        num_dst_ptrs=len(dst_keys),
+                        dst_dims=dst_dim_per_tensor,
+                    )
+                )
                 is_head_sharded_draft_ring = (
                     st == StateType.DRAFT_RING
                     and getattr(self.kv_args, "draft_kv_ring_paged", False)
-                    and not getattr(self.kv_args, "draft_kv_ring_replicated", False)
+                    and not is_replicated_paged_draft_ring
                 )
                 if is_head_sharded_draft_ring:
                     # An MHA/GQA draft's ring is head-sharded: pairing checked equal
@@ -2778,18 +2802,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and not is_head_sharded_draft_ring
                     and target_rank_registration_info is not None
                 ):
-                    if (
-                        getattr(self, "attn_cp_size", 1) > 1
-                        and get_parallel().enable_cp_tp_group_sharing
-                    ):
-                        (src_tp_size, local_tp_rank_in_group), _ = (
-                            self._registered_attn_tp_cp()
-                        )
-                    else:
-                        src_tp_size = self.attn_tp_size
-                        local_tp_rank_in_group = (
-                            self.kv_args.engine_rank % self.attn_tp_size
-                        )
+                    src_tp_size, local_tp_rank_in_group = (
+                        self._replicated_state_src_tp()
+                    )
                     if (
                         src_tp_size != target_rank_registration_info.dst_attn_tp_size
                         and not should_send_replicated_state(
