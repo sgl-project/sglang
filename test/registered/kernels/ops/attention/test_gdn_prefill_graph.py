@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -70,7 +71,7 @@ def _backend(conv_pool, ssm_pool):
     """The production backend on test pools: slot of request i is i + 1."""
     backend = GDNAttnBackend.__new__(GDNAttnBackend)
     backend.state_pool = None
-    cache = SimpleNamespace(conv=[conv_pool], temporal=ssm_pool)
+    cache = MambaPool.State(conv=[conv_pool], temporal=ssm_pool)
     backend.req_to_token_pool = SimpleNamespace(
         get_mamba_indices=lambda req_pool_indices: (req_pool_indices + 1).to(
             torch.int32

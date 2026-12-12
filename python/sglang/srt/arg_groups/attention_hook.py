@@ -307,6 +307,7 @@ def ssm_state_dtype(server_args: Any) -> str:
         torch.float32: "float32",
         torch.bfloat16: "bfloat16",
         torch.float16: "float16",
+        torch.int8: "int8",
     }[dtype]
 
 
@@ -340,15 +341,21 @@ def handle_linear_attn_backend(server_args: Any):
             mamba_ssm_dtype="float32",
         )
 
+    from sglang.srt.configs.mamba_utils import get_gdn_state_quant_mode
+
+    gdn_state_quant_mode = get_gdn_state_quant_mode()
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
-    # ReplaySSM decodes on Triton (or Helion), so no default overrides it.
+    # ReplaySSM and INT8 GDN state quantization decode on Triton, so no default
+    # overrides them.
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
         and not cfg.enable_linear_replayssm
+        and gdn_state_quant_mode != "int8"
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
         # FlashInfer's recurrent_kda computes slot offsets in 32 bits, which a
@@ -397,6 +404,76 @@ def handle_linear_attn_backend(server_args: Any):
             "FlyDSL supports linear-attention prefill only. Use "
             "--linear-attn-prefill-backend flydsl and keep decode/verify on triton."
         )
+
+    if gdn_state_quant_mode == "int8":
+        if not get_platform().is_cuda:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is only supported on CUDA platforms."
+            )
+        if decode != "triton":
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 requires --linear-attn-decode-backend triton; "
+                f"got {decode!r}."
+            )
+        if cfg.enable_linear_replayssm or cfg.enable_linear_replayssm_spec:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-linear-replayssm / --enable-linear-replayssm-spec."
+            )
+        if cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported under PD disaggregation; "
+                f"got --disaggregation-mode={cfg.disaggregation_mode!r}."
+            )
+        if cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-hierarchical-cache (HiCache)."
+            )
+        if cfg.enable_unified_memory:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-unified-memory."
+            )
+        if cfg.enable_lmcache:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with --enable-lmcache."
+            )
+        if cfg.radix_cache_backend is not None:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 only supports the built-in mamba "
+                f"radix cache; got --radix-cache-backend={cfg.radix_cache_backend!r}."
+            )
+        if cfg.enable_mis:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with --enable-mis."
+            )
+        if envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get():
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND."
+            )
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with speculative decoding; "
+                f"got --speculative-algorithm={cfg.speculative_algorithm!r}."
+            )
+        if cfg.enable_int8_mamba_checkpoint:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is mutually exclusive with "
+                "--enable-int8-mamba-checkpoint."
+            )
+        if cfg.enable_deterministic_inference:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-deterministic-inference (INT8 requantization across "
+                "extend/radix boundaries is not batch/split invariant)."
+            )
+        if cfg.enable_unified_cache_external_linker:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-unified-cache-external-linker."
+            )
 
     if (
         decode == "flashinfer"
