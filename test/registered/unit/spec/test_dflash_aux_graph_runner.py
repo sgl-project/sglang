@@ -86,8 +86,17 @@ class TestDFlashAuxGraphRunner(CustomTestCase):
 
 
 class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
-    def _worker(self, *, decode_bs, max_running_requests, projected=False):
+    def _worker(
+        self, *, decode_bs, max_running_requests, projected=False, window=False
+    ):
         worker = dw.DFlashWorkerV2.__new__(dw.DFlashWorkerV2)
+        # One draft layer; a window draft's layer writes a non-owner sub-pool.
+        kv_layer = SimpleNamespace(plain=False, owner=not window)
+        worker.draft_model_runner = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(layer=lambda layer_id: kv_layer)
+            )
+        )
         worker._aux_graph_runner = None
         worker._batched_small_copy = False
         worker.corrector = None
@@ -99,6 +108,11 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
             fc_tp_columns=(0, _PROJECTED_WIDTH) if projected else None,
             # Like serving: runs under inference mode and returns a new tensor.
             project_target_hidden=lambda h: h[:, :_PROJECTED_WIDTH] * 2,
+            layers=[
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(attn=SimpleNamespace(layer_id=0))
+                )
+            ],
         )
         worker._target_runner = SimpleNamespace(
             decode_cuda_graph_capture_bs=list(decode_bs),
@@ -146,6 +160,12 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
 
     def test_no_runner_without_decode_graphs(self):
         worker = self._worker(decode_bs=[], max_running_requests=8)
+        self.assertEqual(self._init(worker), [])
+        self.assertIsNone(worker._aux_graph_runner)
+
+    def test_no_runner_for_a_window_draft(self):
+        # The aux graphs hold no window write ids; such drafts append eagerly.
+        worker = self._worker(decode_bs=[1, 2, 4], max_running_requests=4, window=True)
         self.assertEqual(self._init(worker), [])
         self.assertIsNone(worker._aux_graph_runner)
 

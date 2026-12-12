@@ -2721,11 +2721,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    def _draft_writes_window_kv(self) -> bool:
+        """Whether a draft layer writes a window sub-pool, at write ids the
+        attention backend bundles per batch rather than the request's token ids."""
+        router = self.draft_model_runner.token_to_kv_pool.layer_router
+        for layer in self.draft_model.layers:
+            kv_layer = router.layer(layer.self_attn.attn.layer_id)
+            if not kv_layer.plain and not kv_layer.owner:
+                return True
+        return False
+
     @in_draft_model_scope
     def _init_aux_graph_runner(self) -> None:
         target_runner = self.target_worker.model_runner
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
+            return
+        if self._draft_writes_window_kv():
+            # The aux graphs hold no sliding-window write ids, and such drafts
+            # append eagerly when serving; capturing would write a window layer
+            # without its ids.
+            logger.info(
+                "DFLASH aux CUDA graphs skipped: the draft writes sliding-window KV"
+            )
             return
         # A verify step holds at most the running limit of this rank; past the
         # largest decode bucket the target decode is eager and so is the append.
