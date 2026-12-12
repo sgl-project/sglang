@@ -31,7 +31,12 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
-from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, PrefillBudget
+from sglang.srt.mem_cache.prefill_budget import (
+    ChainPrefillBudget,
+    DecodeProjection,
+    DecodingRequest,
+    PrefillBudget,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -317,15 +322,18 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         self.assertLess(limit, 16)
 
     def test_shared_stats_pair_available_tokens_with_current_capacity(self):
-        self.assertIsNotNone(self.allocator.alloc(12))
-        owner, (window,), _ = self.allocator.sub_pool_roles()
-        usage = self.allocator.usage()
-        (full_capacity, full_free), (swa_capacity, swa_free) = (
-            usage[owner],
-            usage[window],
-        )
-        self.assertEqual(full_capacity - full_free, 12)
-        self.assertEqual(swa_capacity - swa_free, 12)
+        # Sub-pools whose free counts differ: the token pools and a state pool.
+        storage = _multi_window_state_allocator(tokens=64)
+        allocator = storage.allocator
+        self.assertIsNotNone(allocator.alloc(12))
+        owner, windows, state = allocator.sub_pool_roles()
+        stats = {u.name: (u.capacity, u.available) for u in storage.usage()}
+        held = {owner: 12, **dict.fromkeys(windows, 12), state: 0}
+        for usage in (allocator.usage(), stats):
+            for name, rows in held.items():
+                capacity, free = usage[name]
+                self.assertEqual(capacity - free, rows, name)
+                self.assertEqual(free, allocator.estimated_units_available(name), name)
 
 
 class TestSharedPrefillAdmission(unittest.TestCase):
@@ -371,6 +379,10 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             supports_mamba=lambda: False,
+            # A disabled cache locks and accounts nothing.
+            lock=lambda node: None,
+            unlock=lambda lock: None,
+            finish_storage_prefetch_admission=lambda *args, **kwargs: None,
         )
         adder = PrefillAdder(
             page_size=page_size,
@@ -390,14 +402,16 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             with self.subTest(page_size=page_size, ignore_eos=False):
                 allocator, req, adder = self._new_admission(page_size, pool_pages=6)
                 req.prefix_len = len(allocator.alloc(page_size))
-                self.assertTrue(
-                    allocator.admits(
-                        KVDemand(
-                            page_size + 2,
-                            demand_windows(allocator, page_size + 2, page_size + 2),
-                        ),
-                    )
+                last_chunk = KVDemand(
+                    page_size + 2,
+                    demand_windows(allocator, page_size + 2, page_size + 2),
                 )
+                self.assertTrue(allocator.admits(last_chunk))
+                # Hold pages until the last chunk's demand just fits.
+                while (filler := allocator.alloc(page_size)) is not None:
+                    if not allocator.admits(last_chunk):
+                        allocator.free(filler)
+                        break
 
                 self.assertIsNone(adder.add_chunked_req(req))
                 self.assertEqual(adder.can_run_list, [req])
@@ -497,11 +511,14 @@ def _random_passes(allocator, cache, rng, *, passes=12, steps=8):
             trace.append(
                 (
                     "decode",
-                    budget.ignore_eos_decode_fits(
-                        [(8, 16)],
-                        paged_input=extend + 4,
-                        reserve_tokens=2,
+                    budget._decode_peak_fits(
+                        DecodeProjection(
+                            [DecodingRequest(8, 16)],
+                            paged_input=extend + 4,
+                            reserve_tokens=2,
+                        ),
                         cached_tokens=r["cached"],
+                        request_rows=0,
                         **shape,
                     ),
                 )
@@ -664,11 +681,12 @@ class TestRunningDecodeReservation(CustomTestCase):
                     SamplingParams(max_new_tokens=400, ignore_eos=ignore_eos),
                 )
                 running.output_ids.extend([1] * decoded)
+                # An ignore-EOS candidate would project the decodes instead.
                 waiting = Req(
                     "waiting",
                     None,
                     array("q", [2] * 600),
-                    SamplingParams(max_new_tokens=100, ignore_eos=True),
+                    SamplingParams(max_new_tokens=100),
                 )
                 waiting.init_next_round_input(cache)
                 adder = PrefillAdder(
@@ -746,64 +764,167 @@ class TestRunningDecodeReservation(CustomTestCase):
 
     def test_running_windows_cover_what_retirement_still_adds(self):
         # Each running reservation covers future retirement, with and without a
-        # replay tail.
-        page, interval, prompt, new_tokens = 1, 8, 12, 96
-        windows = {"near": 8, "far": 20}
-        for replay_tail in (0, max(windows.values())):
-            cache = _RetiringWindows(
-                windows,
-                page_size=page,
-                rows=prompt + new_tokens,
-                reprefill_tail=replay_tail,
-            )
-            req = SimpleNamespace(
-                seqlen=0, decode_batch_idx=0, kv=ReqKvInfo(req_pool_idx=0)
-            )
-            req.kv.set_row_len(prompt)
-            batch = ScheduleBatch(
-                reqs=[req],
-                tree_cache=cache,
-                req_to_token_pool=cache.req_to_token_pool,
-                token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                forward_mode=ForwardMode.DECODE,
-            )
-
-            def held():
-                rows = -(-req.kv.kv_allocated_len // page) * page
-                return {name: rows - freed for name, freed in cache.freed.items()}
-
-            states, commitments = [held()], []
-            with (
-                envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
-                envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
-                patch.object(
-                    prefill_budget,
-                    "window_retirement",
-                    return_value=WindowRetirement(0, 1, interval),
-                ),
-            ):
-                for step in range(new_tokens):
-                    # The last forward's token is pending: `step` tokens are out,
-                    # and the last step runs ahead of the pending token's finish.
-                    budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
-                    budget.reserve_running_windows(
-                        [req], max_new_tokens=[new_tokens - step]
+        # replay tail, without holding more than a retirement cycle beyond it.
+        near_far = {"near": 8, "far": 20}
+        for page, interval, lag, prompt, new_tokens, windows in (
+            (1, 8, 1, 12, 96, near_far),
+            (4, 1, 1, 16, 96, near_far),
+            (1, 8, 3, 12, 40, {"big": 200}),
+        ):
+            for replay_tail in (0, max(windows.values())):
+                with self.subTest(
+                    page=page, interval=interval, lag=lag, tail=replay_tail
+                ):
+                    self._check_running_windows(
+                        page, interval, lag, prompt, new_tokens, windows, replay_tail
                     )
-                    commitments.append(dict(budget.window_offsets))
-                    if step == 0:
-                        # The prefill's result comes in after the first pass.
-                        req.kv.protect_prefix(prompt)
-                    req.decode_batch_idx = step
-                    req.seqlen = req.kv.kv_allocated_len
-                    batch.maybe_evict_swa()
-                    req.kv.allocate_decode(1)
-                    req.decode_batch_idx = step + 1
-                    states.append(held())
-            for step, committed in enumerate(commitments):
-                for name in windows:
-                    adds = max(s[name] for s in states[step:]) - states[step][name]
-                    at = f"window {name}, pass {step}, tail {replay_tail}"
-                    self.assertGreaterEqual(committed[name], adds, at)
+
+    def _check_running_windows(
+        self, page, interval, lag, prompt, new_tokens, windows, replay_tail
+    ):
+        cache = _RetiringWindows(
+            windows,
+            page_size=page,
+            rows=prompt + new_tokens + lag,
+            reprefill_tail=replay_tail,
+        )
+        req = SimpleNamespace(
+            seqlen=0, decode_batch_idx=0, kv=ReqKvInfo(req_pool_idx=0)
+        )
+        req.kv.set_row_len(prompt)
+        batch = ScheduleBatch(
+            reqs=[req],
+            tree_cache=cache,
+            req_to_token_pool=cache.req_to_token_pool,
+            token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+            forward_mode=ForwardMode.DECODE,
+        )
+
+        def held():
+            rows = -(-req.kv.kv_allocated_len // page) * page
+            return {name: rows - freed for name, freed in cache.freed.items()}
+
+        states, commitments = [held()], []
+        with (
+            envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
+            envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+            patch.object(
+                prefill_budget,
+                "window_retirement",
+                return_value=WindowRetirement(0, lag, interval),
+            ),
+        ):
+            for step in range(new_tokens):
+                # The last forward's token is pending: `step` tokens are out,
+                # and the allocation leads the processed length by `lag`.
+                budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
+                budget.reserve_running_windows(
+                    [req], max_new_tokens=[new_tokens - step]
+                )
+                commitments.append(dict(budget.window_offsets))
+                if step == 0:
+                    # The prefill's result comes in after the first pass.
+                    req.kv.protect_prefix(prompt)
+                req.decode_batch_idx = step
+                req.seqlen = req.kv.kv_allocated_len - (lag - 1 if step else 0)
+                batch.maybe_evict_swa()
+                req.kv.allocate_decode(lag if step == 0 else 1)
+                req.decode_batch_idx = step + 1
+                states.append(held())
+        for step, committed in enumerate(commitments):
+            for name in windows:
+                adds = max(s[name] for s in states[step:]) - states[step][name]
+                at = f"window {name}, pass {step}"
+                self.assertGreaterEqual(committed[name], adds, at)
+                self.assertLessEqual(committed[name], adds + interval + lag + page, at)
+
+
+class TestDecodeProjection(unittest.TestCase):
+    """An exact-length request's future-memory check: every decode beside it
+    runs to its end, fewest tokens left first, instead of the total."""
+
+    def _admits(self, projection):
+        """Whether a fixed pool of 1000 rows admits by ``projection`` alone;
+        the total check would refuse it."""
+        budget = PrefillBudget(
+            SimpleNamespace(state=None, page_size=1, available_size=lambda: 1000),
+            SimpleNamespace(supports_mamba=lambda: False, evictable_size=lambda: 0),
+        )
+        admitted, _ = budget.check_prefill(
+            extend_input_len=1,
+            total_tokens=1 << 30,
+            max_new_tokens=1,
+            input_tokens=1,
+            chunk_limit=None,
+            decode_projection=projection,
+        )
+        return admitted
+
+    def _fits(self, available, *requests, upfront_tokens=0, headroom=1.0):
+        """With ``available`` rows left after the candidate's prompt."""
+        return self._admits(
+            DecodeProjection(
+                list(requests),
+                paged_input=1000 - available,
+                reserve_tokens=1,
+                upfront_tokens=upfront_tokens,
+                headroom=headroom,
+            )
+        )
+
+    def test_shared_prefix_is_counted_once_and_freed_at_its_last_user(self):
+        node = ("prefix", 100)
+        # The prefix stays held until the later of its users finishes.
+        first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
+        self.assertTrue(self._fits(47, first, last))
+        self.assertFalse(self._fits(46, first, last))
+        # It comes back once, not once per user.
+        users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
+        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+
+    def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
+        rng = random.Random(1)
+        nodes = (("a", 100), ("b", 40), ("c", 7))
+        bound_admits = 0
+        for _ in range(2000):
+            requests = [
+                DecodingRequest(
+                    rng.choice((4, 50, 400)) - rng.randint(0, 60),
+                    rng.randint(0, 300),
+                    tuple(rng.sample(nodes, rng.randint(0, 3))),
+                )
+                for _ in range(rng.randint(0, 8))
+            ]
+            upfront_tokens = rng.choice((0, rng.randint(0, 500)))
+            headroom = rng.choice((1.0, 1.3))
+            decode_tokens = upfront_tokens + sum(
+                r.tokens_left + 1 for r in requests if r.tokens_left > 0
+            )
+            # Half land within a few rows of the bound, where an undercount shows.
+            available = rng.choice(
+                (
+                    rng.randint(-50, 3000),
+                    round(headroom * decode_tokens) + rng.randint(-3, 3),
+                )
+            )
+            bound = DecodeProjection.at_once(
+                decode_tokens,
+                paged_input=1000 - available,
+                reserve_tokens=1,
+                headroom=headroom,
+            )
+            if self._admits(bound):
+                bound_admits += 1
+                self.assertTrue(
+                    self._fits(
+                        available,
+                        *requests,
+                        upfront_tokens=upfront_tokens,
+                        headroom=headroom,
+                    )
+                )
+        self.assertGreater(bound_admits, 100)
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):

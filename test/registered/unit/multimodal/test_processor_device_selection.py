@@ -248,8 +248,12 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
             pass
 
         class Feature:
-            def to(self, device):
-                events.append(("copy", device))
+            device = SimpleNamespace(type="cuda")
+            nbytes = 4
+
+            def cpu(self):
+                events.append(("copy", "cpu"))
+                return self
 
         feature = Feature()
 
