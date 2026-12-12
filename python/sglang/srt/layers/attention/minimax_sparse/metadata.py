@@ -23,3 +23,6 @@ class MiniMaxSparseForwardMetadata(msgspec.Struct):
     msa_v1_decode_plan: Any = None
     msa_v1_attention_plan: Any = None
     msa_v1_prefill_plan: Any = None
+    # SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN: the step's page list and row
+    # records when the low-batch kernels take the decode step.
+    low_batch_sparse_step: Any = None
