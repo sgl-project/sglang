@@ -145,6 +145,7 @@ class ForwardMetadata:
     cu_seqlens_q: Optional[torch.Tensor] = None  # Query offsets, including leading 0.
     actual_seq_lengths_q: Optional[torch.Tensor] = None
     dsa_verify_bsnd_query_lengths: Optional[torch.Tensor] = None
+    dsa_draft_bsnd_query_width: int = 0
     actual_seq_lengths_q_pa: Optional[torch.Tensor] = None
     # CPU mirror of actual_seq_lengths_q_pa for host-side padding trims.
     actual_seq_lengths_q_pa_cpu: Optional[torch.Tensor] = None
@@ -2416,12 +2417,20 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 bsnd_query_lengths = None
                 candidate = self.forward_metadata.dsa_verify_bsnd_query_lengths
+                mode = forward_batch.forward_mode
+                draft_width = self.forward_metadata.dsa_draft_bsnd_query_width
+                width = draft_width or self.speculative_num_draft_tokens
                 if (
                     candidate is not None
-                    and forward_batch.forward_mode.is_target_verify()
+                    and (
+                        mode.is_target_verify()
+                        or (
+                            draft_width != 0 and self.is_draft_worker
+                            and (mode.is_decode_or_idle() or mode.is_draft_extend_v2())
+                        )
+                    )
                     and forward_batch.ragged_verify_layout is None
-                    and q_nope.shape[0]
-                    == candidate.numel() * self.speculative_num_draft_tokens
+                    and q_nope.shape[0] == candidate.numel() * width
                 ):
                     bsnd_query_lengths = candidate
                 attn_out = self._forward_unquantized_sparse(

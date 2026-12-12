@@ -143,7 +143,11 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if (
             layout_query == "BSND"
             and envs.SGLANG_NPU_DSA_COALESCED_DMA.get()
-            and query.shape[1:] == (5, 8, 512)
+            and (
+                query.shape[1] in (3, 4, 5, 6)
+                or (self.is_draft_worker and query.shape[1] == 1)
+            )
+            and query.shape[2:] == (8, 512)
             and query.dtype == torch.bfloat16
             and key.shape[1:] == (128, 1, 512)
             and key.dtype == torch.bfloat16
@@ -198,6 +202,22 @@ class AscendDSAAttnBackend(AscendAttnBackend):
                 metadata.actual_seq_lengths_q, self.speculative_num_draft_tokens
             )
             logger.info("DSA sparse attention uses BSND for target verify bs=%d", bs)
+        if (
+            envs.SGLANG_NPU_DSA_DRAFT_BSND.get()
+            and self.is_draft_worker
+            and bs >= 8
+            and not self.dsa_dcp_target
+            and self.dsa_index_kpool == 4
+            and self.qk_rope_head_dim == 0
+            and self.kv_cache_dtype == torch.bfloat16
+            and is_npu_arch35()
+            and (forward_mode.is_decode() or forward_mode.is_draft_extend_v2())
+        ):
+            width = self.speculative_num_draft_tokens if forward_mode.is_draft_extend_v2() else 1
+            if width in (1, 3, 4, 5, 6):
+                metadata.dsa_verify_bsnd_query_lengths = torch.full_like(metadata.actual_seq_lengths_q, width)
+                metadata.dsa_draft_bsnd_query_width = width
+                logger.info("DSA draft uses BSND for %s bs=%d width=%d", forward_mode, bs, width)
         return metadata
 
     def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
