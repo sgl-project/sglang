@@ -278,9 +278,11 @@ class TestForwardBatchPrefillCompletion(unittest.TestCase):
                 )
 
 
-class TestMonitorDeliveryBatch(CustomTestCase):
+class TestMonitorDeliveryBatch(unittest.TestCase):
     def test_delivery_opt_in_follows_merge_filter_and_overlap_snapshot(self):
-        self.enterContext(get_context().override_server_args())
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         batches = []
         for requested in (False, True):
             req = Req(
@@ -298,7 +300,6 @@ class TestMonitorDeliveryBatch(CustomTestCase):
                 types.SimpleNamespace(
                     is_encoder_decoder=False, vocab_size=32, token_id_vocab_size=32
                 ),
-                enable_overlap=False,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
             )
             for name in (

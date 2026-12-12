@@ -258,7 +258,6 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         controller._scheduler_init_infos = []
         controller.scheduler_procs = []
         controller.local_kv_hint_sources = []
-        controller.local_kv_event_sources = []
         controller.attn_replica_size = 1
         controller.prelaunched_schedulers = None
         return controller

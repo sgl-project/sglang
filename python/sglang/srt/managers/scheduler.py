@@ -2356,12 +2356,9 @@ class Scheduler(
         ):
             result_dict["kv_hint_sources"] = hint_sources
 
-        # A backend publishing its own residency (or gRPC) needs a discoverable
-        # raw event source (e.g. for Dynamo's in-process engine).
-        if (
-            get_serving().grpc_port is not None
-            or self.tree_cache.storage_kv_events_enabled
-        ):
+        # A backend publishing its own residency needs a discoverable raw
+        # event source (e.g. for Dynamo's in-process engine).
+        if self.tree_cache.storage_kv_events_enabled:
             result_dict["kv_event_sources"] = (
                 self.kv_events_publisher.local_kv_event_sources(
                     self.page_size * get_parallel().dcp_size
