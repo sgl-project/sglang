@@ -48,8 +48,8 @@ def providers(family, row_mode, vendor):
     """One provider on the module's weights, with the weights it serves."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if torch.cuda.get_device_capability()[0] not in (9, 10):
-        pytest.skip("CuTe provider requires SM90 or SM100")
+    if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
+        pytest.skip("CuTe provider requires SM90, SM100, or SM120")
     pytest.importorskip("cutlass")
     pytest.importorskip("cuda.bindings.driver")
     from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls

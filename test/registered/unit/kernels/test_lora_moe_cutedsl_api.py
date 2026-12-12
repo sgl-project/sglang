@@ -26,13 +26,20 @@ _API = (
 _KERNELS = {
     ("bf16", 9): ("kernel_sm90_bf16", "GroupedGemmKernelSm90Bf16"),
     ("bf16", 10): ("kernel_sm100_bf16", "GroupedGemmKernelSm100Bf16"),
+    ("bf16", 12): ("kernel_sm120_bf16", "GroupedGemmKernelSm120Bf16"),
     ("fp8", 9): ("kernel_sm90_fp8", "GroupedGemmKernelSm90Fp8"),
     ("fp8", 10): ("kernel_sm100_fp8", "GroupedGemmKernelSm100Fp8"),
+    ("fp8", 12): ("kernel_sm120_fp8", "GroupedGemmKernelSm120Fp8"),
     ("fp8_rowwise", 9): ("kernel_sm90_fp8", "GroupedGemmKernelSm90Fp8Rowwise"),
     ("fp8_rowwise", 10): ("kernel_sm100_fp8", "GroupedGemmKernelSm100Fp8Rowwise"),
+    ("fp8_rowwise", 12): ("kernel_sm120_fp8", "GroupedGemmKernelSm120Fp8Rowwise"),
     ("blockscaled", 10): (
         "kernel_sm100_blockscaled",
         "GroupedGemmKernelSm100BlockScaled",
+    ),
+    ("blockscaled", 12): (
+        "kernel_sm120_blockscaled",
+        "GroupedGemmKernelSm120BlockScaled",
     ),
 }
 
@@ -143,15 +150,20 @@ class TestGroupedGemmKernelSelection(CustomTestCase):
         """Kernel selection asks the operand's device, not the current one."""
         device = torch.device("cuda:1")
         with _api_module() as (api, classes):
-            for family, major in (*_KERNELS, ("blockscaled", 9), ("blockscaled", 12)):
-                capability = (major, 3 if (family, major) == ("fp8_rowwise", 10) else 0)
+            for family, major in (*_KERNELS, ("blockscaled", 9), ("blockscaled", 8)):
+                minor = (
+                    9
+                    if major == 8
+                    else (3 if (family, major) == ("fp8_rowwise", 10) else 0)
+                )
+                capability = (major, minor)
                 with (
                     self.subTest(family=family, capability=capability),
                     mock.patch.object(
                         torch.cuda,
                         "get_device_capability",
                         side_effect=lambda target=None, capability=capability: (
-                            capability if target == device else (12, 0)
+                            capability if target == device else (8, 9)
                         ),
                     ),
                 ):

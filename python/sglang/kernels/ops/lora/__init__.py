@@ -105,7 +105,8 @@ for _mod, _fn, _op in _ENGINE_TRITON_KERNELS:
 del _mod, _fn, _op
 
 # CuTeDSL grouped GEMMs: each compiles once and returns the launchable kernel.
-# Their kernel classes exist for SM90 (WGMMA) and SM100 (tcgen05) only.
+# Their kernel classes exist for SM90 (WGMMA), SM100 (tcgen05), and SM120
+# (Blackwell GeForce/Workstation warp MMA).
 _ENGINE_CUTE_DSL_KERNELS = (
     "prepare_masked_bf16",
     "prepare_contiguous_bf16",
@@ -119,7 +120,10 @@ for _fn in _ENGINE_CUTE_DSL_KERNELS:
             backend=KernelBackend.CUTE_DSL,
             target=f"sglang.kernels.ops.lora.moe.cutedsl.api:{_fn}",
             capabilities=frozenset(
-                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
+                {
+                    CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9)),
+                    CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9)),
+                }
             ),
         )
     )

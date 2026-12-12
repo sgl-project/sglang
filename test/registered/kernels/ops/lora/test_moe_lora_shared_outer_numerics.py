@@ -214,9 +214,9 @@ def _run_once(runner, gpu, use_cuda_graph=False, is_prefill=False):
 
 
 def _skip_unless_supported(device):
-    # The runner admits SM90 and SM100 only; the table mapper itself never raises.
+    # The runner admits SM90, SM100, and SM120; the table mapper itself never raises.
     major, minor = torch.cuda.get_device_capability(device)
-    if major not in (9, 10):
+    if major not in (9, 10, 12):
         pytest.skip(f"MoE LoRA does not support SM{major}{minor}")
 
 
