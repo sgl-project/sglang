@@ -146,7 +146,7 @@ export const config = {
   // --random-range-ratio 1 pins ISL exactly; --flush-cache measures cache-cold.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
