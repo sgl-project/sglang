@@ -13,12 +13,17 @@ from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.layernorm import GemmaRMSNorm
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
@@ -201,6 +206,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        selected_rows = self._selected_layer_rows(forward_batch)
+        if selected_rows is not None:
+            return self._forward_selected_rows(
+                input_ids, positions, forward_batch, selected_rows
+            )
         with self._npu_quant_context():
             input_embeds = self._prepare_input_embeds(
                 input_ids, forward_batch, input_embeds
@@ -223,6 +233,73 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch
         )
+        return logits_output
+
+    def _selected_layer_rows(self, forward_batch: ForwardBatch):
+        from sglang.srt.layers.dp_attention import require_gathered_buffer
+        from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
+
+        if (
+            forward_batch.forward_mode.is_idle()
+            or self.model.end_layer - self.model.start_layer != 1
+            or forward_batch.attn_cp_metadata is not None
+            or get_parallel().attn_dp_enabled
+            or require_gathered_buffer()
+            or input_scattered_configured()
+        ):
+            return None
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
+
+        sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        if not isinstance(sparse_backend, QwenSparseAttnBackend):
+            return None
+        return sparse_backend.selected_draft_extend_rows(forward_batch)
+
+    def _forward_selected_rows(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        selected_rows: torch.Tensor,
+    ) -> LogitsProcessorOutput:
+        """Write K/V and index keys for all rows, then run the layer on selected_rows."""
+        spec_info = forward_batch.spec_info
+        with self._npu_quant_context():
+            input_embeds = self._prepare_input_embeds(input_ids, forward_batch, None)
+            hidden_states = self._mtp_input_fusion(
+                input_embeds, spec_info.hidden_states
+            )
+            self.model.forward_kv_only(
+                positions=positions,
+                forward_batch=forward_batch,
+                hidden_states=hidden_states,
+            )
+            selected_positions = (
+                positions[:, selected_rows]
+                if positions.ndim == 2
+                else positions[selected_rows]
+            )
+            spec_info.kv_cached_rows = hidden_states.shape[0]
+            try:
+                with get_global_expert_distribution_recorder().disable_this_region():
+                    hidden_states, hc_hidden_states, _ = self.model(
+                        input_ids[selected_rows],
+                        selected_positions,
+                        forward_batch,
+                        hidden_states[selected_rows],
+                    )
+            finally:
+                spec_info.kv_cached_rows = 0
+        logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+        logits_metadata.draft_extend_select_index = None
+        logits_output = self.logits_processor(
+            input_ids[selected_rows], hidden_states, self.lm_head, logits_metadata
+        )
+        if hc_hidden_states is not None:
+            assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
+            logits_output.hidden_states = hc_hidden_states
         return logits_output
 
 
