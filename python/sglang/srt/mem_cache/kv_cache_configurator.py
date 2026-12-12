@@ -3960,6 +3960,13 @@ class KVCacheConfigurator:
             req_to_token_row_width=get_req_to_token_row_width(
                 self.model_config.context_len
             ),
+            # Each canary manager runs one single-forward manager per draft step.
+            forward_managers_per_runner=max(
+                1, int(get_spec().speculative_num_steps or 1) - 1
+            ),
+            swa_divergence_report=(
+                envs.SGLANG_KV_CANARY_SWA_DIVERGENCE_STATS_INTERVAL.get() > 0
+            ),
         )
 
     def config_from_budget(

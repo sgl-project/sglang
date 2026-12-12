@@ -13,7 +13,10 @@ from sglang.srt.kv_canary.capacities import (
     pool_proportional_bytes,
 )
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import alloc_canary_buf
-from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
+from sglang.srt.kv_canary.single_forward_manager.data import (
+    ForwardWorkspace,
+    PostOpsInsideGraphOutputBuffer,
+)
 from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -21,6 +24,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.phase_checker import SimplePhaseChecker
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kv_canary.fixtures import make_base_config
 from sglang.test.test_utils import CustomTestCase
@@ -113,7 +117,16 @@ class TestComputeLaunchCapacities(CustomTestCase):
                         alloc_canary_buf(num_slots=n + page_size, device=device)
                         for n in band_slots
                     ]
-                    allocated += _nbytes((workspace, state, labels))
+                    # The one single-forward manager of a runner without draft steps.
+                    output = PostOpsInsideGraphOutputBuffer.allocate(
+                        num_kernel_tags=len(CanaryLaunchTag),
+                        num_slot_tags=len(CanaryLaunchTag),
+                        swa_verify_total_count_shape=None,
+                        device=device,
+                    )
+                    checker = SimplePhaseChecker(initial_phase=0, device=device)
+                    allocated += _nbytes((workspace, state, labels, output))
+                    allocated += _nbytes(list(vars(checker).values()))
                 reserved = pool_proportional_bytes(
                     full_slots=slots,
                     window_slots=window_slots,
@@ -126,6 +139,8 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     req_pool_size=req_rows,
                     req_to_token_rows=req_rows + 1,
                     req_to_token_row_width=row_width,
+                    forward_managers_per_runner=1,
+                    swa_divergence_report=False,
                 )
                 self.assertEqual(reserved, allocated)
 

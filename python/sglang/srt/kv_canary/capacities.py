@@ -9,7 +9,12 @@ from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
     VerifyPlan,
 )
+from sglang.srt.kv_canary.runner.swa_divergence import (
+    VERIFY_TOTAL_COUNT_SHAPE,
+    SwaDivergenceReporter,
+)
 from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
+from sglang.srt.kv_canary.single_forward_manager.manager import SingleForwardManager
 from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.runtime_context import (
     get_exec,
@@ -56,7 +61,15 @@ def size_pool_beside_canary(
             page_size=page_size,
         )
 
-    budget = available_bytes - fixed_bytes(config_from_budget(available_bytes))
+    fixed = fixed_bytes(config_from_budget(available_bytes))
+    budget = available_bytes - fixed
+    if budget <= 0:
+        raise ValueError(
+            f"kv-canary: its fixed allocations ({fixed} bytes, sized by the request "
+            f"count) leave nothing of the {available_bytes}-byte KV budget for the "
+            "pool; raise --mem-fraction-static or lower --max-running-requests, or "
+            "run without --kv-canary"
+        )
     share = budget * budget // (budget + grows(config_from_budget(budget)))
     return config_from_budget(min(share, budget - grows(config_from_budget(share))))
 
@@ -84,11 +97,15 @@ def fixed_canary_bytes(
     req_pool_size: int,
     req_to_token_rows: int,
     req_to_token_row_width: int,
+    forward_managers_per_runner: int,
+    swa_divergence_report: bool,
 ) -> int:
     """The canary's device bytes that do not grow with the pool's slots, beside
     a request table of ``req_pool_size`` requests: each canary manager's (the
     target's, and a labelled draft pool's) forward workspace but its verify
-    plans, and its device state, the expected-token table included."""
+    plans, its device state, the expected-token table included, its
+    ``forward_managers_per_runner`` single-forward managers, and the window
+    divergence reporter when its statistics are on."""
     capacities = CanaryLaunchCapacities.from_args(
         req_to_token_pool_size=req_pool_size,
         max_seq_len_per_req=req_to_token_row_width,
@@ -101,6 +118,14 @@ def fixed_canary_bytes(
         req_to_token_alloc_size=req_to_token_rows,
         req_to_token_row_width=req_to_token_row_width,
     )
+    per_runner = forward_managers_per_runner * SingleForwardManager.allocation_bytes(
+        num_tags=len(CanaryLaunchTag),
+        swa_verify_total_count_shape=(
+            VERIFY_TOTAL_COUNT_SHAPE if swa_divergence_report else None
+        ),
+    )
+    if swa_divergence_report:
+        per_runner += SwaDivergenceReporter.allocation_bytes()
     bands_per_manager = (num_target_bands, *((1,) if labels_draft_pool else ()))
     return sum(
         ForwardWorkspace.request_bytes(
@@ -109,6 +134,7 @@ def fixed_canary_bytes(
             write_entry_capacity=capacities.per_forward_write_entry_capacity,
         )
         + state
+        + per_runner
         for num_bands in bands_per_manager
     )
 

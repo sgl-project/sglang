@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import msgspec
@@ -96,6 +97,22 @@ class PostOpsInsideGraphOutputBuffer:
                 )
             ),
         )
+
+    @staticmethod
+    def allocation_bytes(
+        *,
+        num_kernel_tags: int,
+        num_slot_tags: int,
+        swa_verify_total_count_shape: tuple[int, ...] | None,
+    ) -> int:
+        """The device bytes `allocate` takes for these sizes."""
+        int32, int64 = torch.int32.itemsize, torch.int64.itemsize
+        swa = (
+            0
+            if swa_verify_total_count_shape is None
+            else math.prod(swa_verify_total_count_shape) * int32
+        )
+        return 2 * int32 + (num_kernel_tags + num_slot_tags) * int64 + swa
 
     def copy_from(
         self,

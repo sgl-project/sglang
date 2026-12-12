@@ -1,11 +1,14 @@
+import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.kv_canary.capacities import (
+    fixed_canary_bytes,
     pool_proportional_bytes,
     size_pool_beside_canary,
 )
+from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -272,6 +275,85 @@ class TestCanaryBesideAPrecapturePool(CustomTestCase):
         )
         self.assertLessEqual(used, available)
         self.assertGreater(used, 0.999 * available)
+
+
+class TestCanaryFixedCostsNearTheCap(CustomTestCase):
+    """The canary's fixed allocations, priced by fixed_canary_bytes itself, come
+    off a budget a capped pool nearly fills, with the sweep off: no sweep
+    workspace's overestimate is there to hide a missing count."""
+
+    def setUp(self):
+        override = get_context().override_server_args(
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.FULL, max_bs=8)
+            ),
+            speculative_num_draft_tokens=0,
+            chunked_prefill_size=None,
+            max_prefill_tokens=4096,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    @staticmethod
+    def _fixed(config) -> int:
+        return fixed_canary_bytes(
+            config=dataclasses.replace(
+                CanaryConfig.from_env(), enable_verify_token_assert=True
+            ),
+            num_target_bands=1,
+            labels_draft_pool=False,
+            req_pool_size=64,
+            req_to_token_rows=66,
+            req_to_token_row_width=4096,
+            forward_managers_per_runner=2,
+            swa_divergence_report=True,
+        )
+
+    def test_a_near_cap_budget_fits_the_fixed_costs(self):
+        slot_bytes, cap = 1024, 4096
+        fixed = self._fixed(None)
+        available = (
+            cap * slot_bytes
+            + fixed
+            + pool_proportional_bytes(
+                full_slots=cap, window_slots=0, draft_slots=0, page_size=16
+            )
+            - 1
+        )
+
+        def capped(budget: int) -> MemoryPoolConfig:
+            return MemoryPoolConfig(max_total_num_tokens=min(budget // slot_bytes, cap))
+
+        config = size_pool_beside_canary(
+            capped,
+            available_bytes=available,
+            labels_draft_pool=False,
+            page_size=16,
+            fixed_bytes=self._fixed,
+        )
+        tokens = config.max_total_num_tokens
+        used = (
+            tokens * slot_bytes
+            + fixed
+            + pool_proportional_bytes(
+                full_slots=tokens, window_slots=0, draft_slots=0, page_size=16
+            )
+        )
+        self.assertLessEqual(used, available)
+        self.assertGreater(tokens, 0)
+
+    def test_fixed_costs_that_exhaust_the_budget_are_refused(self):
+        def config_from_budget(budget: int) -> MemoryPoolConfig:
+            return MemoryPoolConfig(max_total_num_tokens=max(budget, 0) // 1024)
+
+        with self.assertRaisesRegex(ValueError, "fixed allocations .* leave nothing"):
+            size_pool_beside_canary(
+                config_from_budget,
+                available_bytes=self._fixed(None),
+                labels_draft_pool=False,
+                page_size=16,
+                fixed_bytes=self._fixed,
+            )
 
 
 if __name__ == "__main__":
