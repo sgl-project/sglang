@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     count_pool_hits,
     merge_source_transfers,
 )
+from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
@@ -453,12 +454,19 @@ class HybridCacheController(BaseHiCacheController):
         )
         # Hybrid transfer IDs span every component pool, including holes for
         # uncached layers that the anchor pool alone cannot describe.
+        part_names = (STATE_PART,) if PoolName.MAMBA in mem_pool_host.entry_map else ()
         if (
             transfer_layer_id_max is not None
             and transfer_layer_id_max != self.transfer_layer_id_max
         ):
             self.transfer_layer_id_max = transfer_layer_id_max
-            self.layer_done_counter = LayerDoneCounter(self.transfer_layer_id_max)
+            self.layer_done_counter = LayerDoneCounter(
+                self.transfer_layer_id_max, part_names=part_names
+            )
+        elif part_names:
+            self.layer_done_counter = LayerDoneCounter(
+                self.transfer_layer_id_max, part_names=part_names
+            )
 
         self.storage_host_pool = mem_pool_host.anchor_entry.host_pool
         if startup_storage_backend is not None:
@@ -1164,6 +1172,7 @@ class HybridCacheController(BaseHiCacheController):
                     device_indices=device_indices,
                     layer_mapper=anchor.layer_mapper,
                     device_translate=anchor.device_translate,
+                    part_name=STATE_PART if anchor.name == PoolName.MAMBA else None,
                 )
             )
         for pool_transfer in pool_transfers or []:
@@ -1186,6 +1195,9 @@ class HybridCacheController(BaseHiCacheController):
                     device_indices=pool_transfer.device_indices,
                     layer_mapper=entry.layer_mapper,
                     device_translate=entry.device_translate,
+                    part_name=(
+                        STATE_PART if pool_transfer.name == PoolName.MAMBA else None
+                    ),
                 )
             )
         return transfers
@@ -1233,6 +1245,7 @@ class HybridCacheController(BaseHiCacheController):
                         device_indices=target_transfer.device_indices,
                         layer_mapper=draft_layer_mapper,
                         is_draft=True,
+                        part_name=target_transfer.part_name,
                     )
                 )
         return transfers

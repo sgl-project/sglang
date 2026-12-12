@@ -100,18 +100,25 @@ class LayerWiseLoadCounter:
         self,
         num_layers: int,
         on_layer_ready: Optional[Callable[[int, int], None]] = None,
+        part_names: tuple[str, ...] = (),
     ):
         self.num_layers = num_layers
         self.on_layer_ready = on_layer_ready
+        self.part_names = tuple(dict.fromkeys(part_names))
         self.producer_index = -1
         self.consumer_index = -1
         self.futures: dict[int, list[Future]] = {}
-        # Seconds the consumer spent blocked on unfinished layers, per batch.
+        self.part_futures: dict[int, dict[str, Future]] = {}
+        # Seconds the consumer spent blocked on unfinished layers or parts, per batch.
         self.blocked_seconds: dict[int, float] = {}
 
     def update_producer(self) -> int:
         self.producer_index += 1
         self.futures[self.producer_index] = [Future() for _ in range(self.num_layers)]
+        if self.part_names:
+            self.part_futures[self.producer_index] = {
+                part: Future() for part in self.part_names
+            }
         return self.producer_index
 
     def set_consumer(self, index: int) -> None:
@@ -120,10 +127,33 @@ class LayerWiseLoadCounter:
     def complete(self, index: int, layer: int) -> None:
         self.futures[index][layer].set_result(None)
 
+    def complete_part(self, index: int, part: str) -> None:
+        future = self.part_futures.get(index, {}).get(part)
+        if future is not None and not future.done():
+            future.set_result(None)
+
+    def complete_all_parts(self, index: int) -> None:
+        for future in self.part_futures.get(index, {}).values():
+            if not future.done():
+                future.set_result(None)
+
     def fail(self, index: int, error: BaseException) -> None:
         for future in self.futures.get(index, ()):
             if not future.done():
                 future.set_exception(error)
+        for future in self.part_futures.get(index, {}).values():
+            if not future.done():
+                future.set_exception(error)
+
+    def _await_future(self, index: int, future: Future) -> None:
+        if future.done():
+            future.exception()
+            return
+        start = time.perf_counter()
+        future.exception()
+        self.blocked_seconds[index] = (
+            self.blocked_seconds.get(index, 0.0) + time.perf_counter() - start
+        )
 
     def wait_until(self, threshold: int) -> None:
         index = self.consumer_index
@@ -131,30 +161,49 @@ class LayerWiseLoadCounter:
         if futures is None:
             return
         # Blocks until the layer resolves; a failure is reported by finish().
-        future = futures[threshold]
-        if future.done():
-            future.exception()
-        else:
-            start = time.perf_counter()
-            future.exception()
-            self.blocked_seconds[index] = (
-                self.blocked_seconds.get(index, 0.0) + time.perf_counter() - start
-            )
+        self._await_future(index, futures[threshold])
         # Runs on failure too: an MLA dedup source must still issue the layer
         # broadcast its peers are waiting for.
         if self.on_layer_ready is not None:
             self.on_layer_ready(index, threshold)
 
-    def finish(self, index: int) -> bool:
-        """Wait for every layer of batch ``index``; True when all of them landed."""
-        futures = self.futures.get(index)
-        if futures is None:
+    def wait_part(self, part: str) -> bool:
+        """Wait for an independently published part barrier without invoking
+        ``on_layer_ready`` (which assumes contiguous layers ``0..threshold``).
+        Returns False when ``part`` is not registered on this counter."""
+        if part not in self.part_names:
+            return False
+        index = self.consumer_index
+        parts = self.part_futures.get(index)
+        if parts is None:
             return True
-        # Wait before dropping the entry: the load thread still completes the
-        # layers the forward never waited on through it.
-        landed = all(future.exception() is None for future in futures)
-        del self.futures[index]
-        return landed
+        future = parts.get(part)
+        if future is None:
+            return False
+        self._await_future(index, future)
+        return True
+
+    def finish(self, index: int) -> bool:
+        """Wait for every layer and part of batch ``index``; True when all landed."""
+        futures = self.futures.get(index)
+        parts = self.part_futures.get(index)
+        if futures is None and parts is None:
+            return True
+        # Wait before dropping entries: the load thread still completes futures
+        # the forward never waited on through them.
+        layers_ok = (
+            all(future.exception() is None for future in futures)
+            if futures is not None
+            else True
+        )
+        parts_ok = (
+            all(future.exception() is None for future in parts.values())
+            if parts is not None
+            else True
+        )
+        self.futures.pop(index, None)
+        self.part_futures.pop(index, None)
+        return layers_ok and parts_ok
 
     def pop_blocked_seconds(self, index: int) -> float:
         """Seconds the consumer of batch ``index`` waited on unfinished layers."""
@@ -164,6 +213,7 @@ class LayerWiseLoadCounter:
         self.producer_index = -1
         self.consumer_index = -1
         self.futures.clear()
+        self.part_futures.clear()
         self.blocked_seconds.clear()
 
 
@@ -176,6 +226,10 @@ class OffsetLayerCounter:
 
     def wait_until(self, threshold: int) -> None:
         self.counter.wait_until(self.offset + threshold)
+
+    def wait_part(self, part: str) -> bool:
+        wait_part = getattr(self.counter, "wait_part", None)
+        return bool(wait_part(part)) if wait_part is not None else False
 
 
 class TransferReady(NamedTuple):

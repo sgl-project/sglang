@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
+from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     UnifiedCacheLinker,
@@ -297,6 +298,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.layer_done_counter = LayerWiseLoadCounter(
             self.num_layers,
             self._broadcast_loaded_layers if self.mla_broadcaster else None,
+            part_names=(STATE_PART,) if PoolName.MAMBA in self.pools else (),
         )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
@@ -573,6 +575,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 device_module.current_stream(),
             )
             if not broadcaster.is_src:
+                self.layer_done_counter.complete_all_parts(counter_index)
                 for layer in range(self.num_layers):
                     self.layer_done_counter.complete(counter_index, layer)
         ready = self.record_transfer_ready()
@@ -654,6 +657,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ready_event=None,
     ) -> None:
         session_keys = []
+        state_futures: list[Future] = []
         futures: list[list[Future]] = []
         try:
             batches: dict[PoolName, tuple[list[str], list[int]]] = {}
@@ -685,12 +689,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
+            state_part_enabled = STATE_PART in getattr(
+                self.layer_done_counter, "part_names", ()
+            )
+            state_reads = []
             reads = []
             if self.staging is None:
+                if state_part_enabled and PoolName.MAMBA in batches:
+                    state_keys, state_locations = batches[PoolName.MAMBA]
+                    state_reads = self._range_get_reads(
+                        PoolName.MAMBA,
+                        state_keys,
+                        state_locations,
+                        range(self.num_layers),
+                    )
                 reads = [
                     [
                         read
                         for name, (keys, locations) in batches.items()
+                        if not (state_part_enabled and name == PoolName.MAMBA)
                         for read in self._range_get_reads(name, keys, locations, group)
                     ]
                     for group in groups
@@ -710,9 +727,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     )
             if self.staging is not None:
                 self._load_staged(batches)
+                self.layer_done_counter.complete_all_parts(counter_index)
                 for layer in range(self.num_layers):
                     self.layer_done_counter.complete(counter_index, layer)
                 return
+            if state_part_enabled:
+                for read in state_reads:
+                    state_futures.append(
+                        self.load_io_executor.submit(self._range_get, *read)
+                    )
+                for future in state_futures:
+                    future.result()
+                self.layer_done_counter.complete_part(counter_index, STATE_PART)
             completed = 0
             for group_reads in reads:
                 group_futures = []
@@ -731,7 +757,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         except BaseException as error:
             # Failure wakes consumers, which may release the destination rows.
             # Stop every submitted write before publishing it.
-            pending = [future for group_futures in futures for future in group_futures]
+            pending = [
+                *state_futures,
+                *(future for group_futures in futures for future in group_futures),
+            ]
             for future in pending:
                 future.cancel()
             wait(pending)
@@ -853,11 +882,27 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if meta is None or not keys:
             return []
         ptrs, sizes, offsets = meta
+        budget = max(1, MAX_RANGES_PER_READ)
+        ranges_per_key = max((len(entry) for entry in sizes), default=0)
+        if ranges_per_key == 0:
+            return []
         # Mooncake's RDMA submit is quadratic in queued ranges, so bound each read.
         # TODO(alphabetc1): remove once Mooncake fixes its submit path.
+        if ranges_per_key > budget:
+            return [
+                (
+                    name,
+                    keys[i : i + 1],
+                    [ptrs[i][r : r + budget]],
+                    [sizes[i][r : r + budget]],
+                    [offsets[i][r : r + budget]],
+                )
+                for i in range(len(keys))
+                for r in range(0, len(sizes[i]), budget)
+            ]
         step = min(
             -(-len(keys) // self.load_threads),
-            max(1, MAX_RANGES_PER_READ // len(sizes[0])),
+            max(1, budget // ranges_per_key),
         )
         return [
             (

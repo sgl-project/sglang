@@ -87,37 +87,63 @@ def storage_model_name(
 
 
 class LayerLoadingEvent:
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, part_names: tuple[str, ...] = ()):
         self._num_layers = num_layers
         self.load_events = [device_module.Event() for _ in range(num_layers)]
+        self.part_events = {part: device_module.Event() for part in part_names}
+        self._finish_event = device_module.Event()
+        self._has_finish_event = False
         self.start_event = device_module.Event()  # start event on controller stream
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
         self.load_events[layer_index].record()
 
+    def complete_part(self, part: str):
+        self.part_events[part].record()
+
+    def complete_finish(self):
+        self._finish_event.record()
+        self._has_finish_event = True
+
+    def reset_finish(self):
+        self._has_finish_event = False
+
     def wait(self, layer_index: int):
         device_module.current_stream().wait_event(self.load_events[layer_index])
 
+    def wait_part(self, part: str) -> bool:
+        event = self.part_events.get(part)
+        if event is None:
+            return False
+        device_module.current_stream().wait_event(event)
+        return True
+
     @property
     def finish_event(self):
-        return self.load_events[-1]
+        return self._finish_event if self._has_finish_event else self.load_events[-1]
 
 
 class LayerDoneCounter:
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, part_names: tuple[str, ...] = ()):
         self.num_layers = num_layers
+        self.part_names = tuple(dict.fromkeys(part_names))
         # extra producer and consumer counters for overlap mode
         self.num_counters = 3
-        self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
+        self.events = [
+            LayerLoadingEvent(num_layers, part_names=self.part_names)
+            for _ in range(self.num_counters)
+        ]
         self.producer_index = -1
         self.consumer_index = -1
 
     def update_producer(self):
         self.producer_index = (self.producer_index + 1) % self.num_counters
-        assert self.events[self.producer_index].finish_event.query(), (
+        event = self.events[self.producer_index]
+        assert event.finish_event.query(), (
             "Producer finish event should be ready before being reused."
         )
+        event.reset_finish()
         return self.producer_index
 
     def set_consumer(self, index: int):
@@ -127,6 +153,13 @@ class LayerDoneCounter:
         if self.consumer_index < 0:
             return
         self.events[self.consumer_index].wait(threshold)
+
+    def wait_part(self, part: str) -> bool:
+        if part not in self.part_names:
+            return False
+        if self.consumer_index < 0:
+            return True
+        return self.events[self.consumer_index].wait_part(part)
 
     def reset(self):
         self.producer_index = -1
@@ -1348,11 +1381,22 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
+        part_names = getattr(self.layer_done_counter, "part_names", ())
+        part_kwargs = (
+            {
+                "on_part_done": producer_event.complete_part,
+                "part_names": part_names,
+                "on_finish": producer_event.complete_finish,
+            }
+            if part_names
+            else {}
+        )
         completion = self.l2_transfer_engine.submit_host_to_device(
             transfers,
             start_event=producer_event.start_event,
             on_layer_done=producer_event.complete,
             transfer_layer_id_max=self.transfer_layer_id_max,
+            **part_kwargs,
         )
 
         if self.kv_storage is not None:
