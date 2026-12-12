@@ -8,6 +8,7 @@ survive one bad request and, when it really cannot go on, be visible.
 
 import asyncio
 import threading
+import time
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -38,7 +39,11 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ServerStatus,
     TokenizerManager,
 )
-from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
+from sglang.srt.runtime_context import (  # noqa: E402
+    get_parallel,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -390,15 +395,17 @@ class TestPrefillHealthProbe(CustomTestCase):
                 "get_mm",
                 return_value=SimpleNamespace(mm_feature_transport=""),
             ),
+            get_parallel().override(dp_rank=0),
         ):
             scheduler.process_input_requests([probe])
 
-    def _sent_reason(self, scheduler):
+    def _sent_verdict(self, scheduler):
         output, probe = (
             scheduler.ipc_channels.send_to_tokenizer.send_output.call_args.args
         )
         self.assertIsInstance(output, HealthCheckOutput)
         self.assertEqual(output.rid, probe.rid)
+        self.assertEqual(output.dp_rank, 0)
         # The sender copies the probe's return route onto the output.
         self.assertEqual(probe.http_worker_ipc, "ipc://w0")
         return output.unhealthy_reason
@@ -409,7 +416,7 @@ class TestPrefillHealthProbe(CustomTestCase):
 
         self._probe(scheduler)
 
-        self.assertEqual(self._sent_reason(scheduler), "KV transfer worker 0 is dead")
+        self.assertEqual(self._sent_verdict(scheduler), "KV transfer worker 0 is dead")
         self.assertEqual(scheduler.return_health_check_ipcs, [])
 
     def test_a_dead_worker_on_another_rank_fails_the_probe(self):
@@ -417,14 +424,16 @@ class TestPrefillHealthProbe(CustomTestCase):
 
         self._probe(scheduler, peer_flag=1)
 
-        self.assertIn("another rank", self._sent_reason(scheduler))
+        self.assertIn("another rank", self._sent_verdict(scheduler))
 
-    def test_healthy_workers_leave_the_probe_alone(self):
+    def test_healthy_workers_answer_the_probe_and_keep_the_busy_ack(self):
+        """A healthy verdict is what clears a rank's earlier failure, so a
+        prefill scheduler sends one on every probe before the usual ack."""
         scheduler = _prefill_scheduler(None)
 
         self._probe(scheduler)
 
-        scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
+        self.assertIsNone(self._sent_verdict(scheduler))
         self.assertEqual(scheduler.return_health_check_ipcs, ["ipc://w0"])
 
 
@@ -433,11 +442,19 @@ def _tokenizer_manager():
     tm._engine_state_changed_callback = None
     tm._server_status = ServerStatus.Up
     tm._gracefully_exit = False
-    tm.scheduler_unhealthy_reason = None
+    tm.unhealthy_dp_ranks = {}
+    tm.health_check_verdicts = {}
     tm.last_receive_tstamp = 0.0
     tm.rid_to_state = {}
     tm.is_generation = True
     return tm
+
+
+def _verdict(tm, rid, dp_rank, reason):
+    tm.rid_to_state.setdefault(rid, object())
+    tm._handle_health_check_output(
+        HealthCheckOutput(rid=rid, dp_rank=dp_rank, unhealthy_reason=reason)
+    )
 
 
 class TestHealthEndpoint(CustomTestCase):
@@ -446,43 +463,93 @@ class TestHealthEndpoint(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
-    def test_tokenizer_manager_keeps_the_first_failure(self):
+    def test_tokenizer_manager_tracks_each_ranks_latest_verdict(self):
         tm = _tokenizer_manager()
 
-        tm._handle_health_check_output(HealthCheckOutput())
-        self.assertIsNone(tm.scheduler_unhealthy_reason)
+        # The busy ack carries no verdict.
+        tm._handle_health_check_output(HealthCheckOutput(http_worker_ipc="ipc://w0"))
+        self.assertEqual(tm.unhealthy_dp_ranks, {})
         self.assertTrue(tm.is_healthy())
 
-        tm._handle_health_check_output(HealthCheckOutput(unhealthy_reason="dead"))
-        tm._handle_health_check_output(HealthCheckOutput(unhealthy_reason="later"))
-        tm._handle_health_check_output(HealthCheckOutput())
-        self.assertEqual(tm.scheduler_unhealthy_reason, "dead")
+        _verdict(tm, "p1", 0, "worker 0 is dead")
         self.assertFalse(tm.is_healthy())
+        # Another rank's healthy verdict does not clear rank 0.
+        _verdict(tm, "p2", 1, None)
+        self.assertEqual(tm.unhealthy_dp_ranks, {0: "worker 0 is dead"})
+        # Rank 0's own healthy verdict does (a stall that ended).
+        _verdict(tm, "p3", 0, None)
+        self.assertEqual(tm.unhealthy_dp_ranks, {})
+        self.assertEqual(
+            tm.health_check_verdicts, {"p1": "worker 0 is dead", "p2": None, "p3": None}
+        )
 
-    def test_health_returns_503_once_a_scheduler_reported_a_failure(self):
+    def test_a_late_verdict_for_a_finished_probe_is_dropped(self):
+        tm = _tokenizer_manager()
+
+        tm._handle_health_check_output(
+            HealthCheckOutput(rid="gone", dp_rank=0, unhealthy_reason=None)
+        )
+
+        self.assertEqual(tm.health_check_verdicts, {})
+
+    def _health(self, tm, deliver, path="/health", timeout=None):
+        """One /health call whose probe is answered by `deliver(rid)`."""
         from sglang.srt.entrypoints import http_server
 
-        tm = _tokenizer_manager()
-        request = SimpleNamespace(url=SimpleNamespace(path="/health"))
-
         async def generate_request(obj, request):
-            # The probe's failure and another request's output land together.
-            tm._handle_health_check_output(HealthCheckOutput(unhealthy_reason="dead"))
-            tm.last_receive_tstamp = float("inf")
+            tm.rid_to_state[obj.rid] = object()
+            deliver(obj.rid)
             yield {}
 
         tm.generate_request = generate_request
-        with patch.object(
-            http_server, "_global_state", SimpleNamespace(tokenizer_manager=tm)
+        request = SimpleNamespace(url=SimpleNamespace(path=path))
+        with (
+            patch.object(
+                http_server, "_global_state", SimpleNamespace(tokenizer_manager=tm)
+            ),
+            patch.object(
+                http_server,
+                "HEALTH_CHECK_TIMEOUT",
+                http_server.HEALTH_CHECK_TIMEOUT if timeout is None else timeout,
+            ),
         ):
-            first = asyncio.run(http_server.health_generate(request))
-            # Sticky: later probes fail without reaching a scheduler.
-            tm.generate_request = MagicMock()
-            second = asyncio.run(http_server.health_generate(request))
+            return asyncio.run(http_server.health_generate(request)).status_code
 
-        self.assertEqual(first.status_code, 503)
-        self.assertEqual(second.status_code, 503)
-        tm.generate_request.assert_not_called()
+    def test_health_follows_the_probed_ranks_verdict_not_traffic(self):
+        """REGRESSION: a stall past the limit made /health 503 for good; the
+        server had to be restarted after a network blip that recovered."""
+        tm = _tokenizer_manager()
+
+        def stalled(rid):
+            # The probe's failure and another request's output land together.
+            _verdict(tm, rid, 0, "worker 2 has been on one chunk for 601s")
+            tm.last_receive_tstamp = time.time() + 3600
+
+        def traffic_only(rid):
+            tm.last_receive_tstamp = time.time() + 3600
+
+        def recovered(rid):
+            _verdict(tm, rid, 0, None)
+
+        self.assertEqual(self._health(tm, stalled), 503)
+        # Other requests' output does not pass the probe while rank 0 is out.
+        self.assertEqual(self._health(tm, traffic_only, timeout=2), 503)
+        self.assertFalse(tm.is_healthy())
+        # The chunk finished: rank 0's next verdict is healthy and /health is 200.
+        self.assertEqual(self._health(tm, recovered), 200)
+        self.assertTrue(tm.is_healthy())
+        self.assertEqual(tm.health_check_verdicts, {})
+
+    def test_a_healthy_rank_does_not_clear_another_ranks_failure(self):
+        tm = _tokenizer_manager()
+        _verdict(tm, "earlier", 0, "worker 0 is dead")
+        tm.health_check_verdicts.clear()
+
+        def rank_1_healthy(rid):
+            _verdict(tm, rid, 1, None)
+
+        self.assertEqual(self._health(tm, rank_1_healthy), 503)
+        self.assertEqual(tm.unhealthy_dp_ranks, {0: "worker 0 is dead"})
 
     def test_probes_rotate_the_fake_room_to_reach_every_dp_rank(self):
         # PD prefill dispatches DP ranks by bootstrap_room % dp_size.
@@ -493,7 +560,7 @@ class TestHealthEndpoint(CustomTestCase):
 
         async def generate_request(obj, request):
             rooms.append(obj.bootstrap_room)
-            tm.last_receive_tstamp = float("inf")
+            tm.last_receive_tstamp = time.time() + 3600
             yield {}
 
         tm.generate_request = generate_request

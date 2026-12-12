@@ -2680,15 +2680,16 @@ class Scheduler(
             # Anything but a plain generate request is an ordering barrier.
             self._flush_linker_ingress_batch()
 
-        # A dead PD transfer worker strands its queue while other requests
-        # still finish, so answering the probe from traffic would hide it.
+        # A dead or stuck PD transfer worker strands its queue while other
+        # requests still finish, so a prefill scheduler answers the probe
+        # itself; answering it from traffic would hide the worker.
         if (
             is_health_check_generate_req(recv_req)
             and self.disaggregation_mode == DisaggregationMode.PREFILL
         ):
             unhealthy_reason = self.disagg_prefill_unhealthy_reason()
+            self.send_health_check_verdict(recv_req, unhealthy_reason)
             if unhealthy_reason is not None:
-                self.send_unhealthy_health_check(recv_req, unhealthy_reason)
                 return
 
         # Skip health check when server is busy — ongoing requests already carry health info.
@@ -6749,12 +6750,21 @@ class Scheduler(
             probe.finish_outside_step(FINISH_ABORT())
             self.request_retirer.release(probe, checkpoint=False)
 
-    def send_unhealthy_health_check(self, recv_req, reason: str) -> None:
+    def send_health_check_verdict(
+        self, recv_req, unhealthy_reason: Optional[str]
+    ) -> None:
         if self.rust_server is not None:
-            # The Rust heartbeat carries no reason: leave the probe unanswered.
+            # The Rust heartbeat carries no verdict: an unhealthy probe is left
+            # unanswered and a healthy one is acknowledged as usual.
             return
+        dp_rank = get_parallel().dp_rank
         self.ipc_channels.send_to_tokenizer.send_output(
-            HealthCheckOutput(rid=recv_req.rid, unhealthy_reason=reason), recv_req
+            HealthCheckOutput(
+                rid=recv_req.rid,
+                dp_rank=0 if dp_rank is None else dp_rank,
+                unhealthy_reason=unhealthy_reason,
+            ),
+            recv_req,
         )
 
     def maybe_send_health_check_signal(self):

@@ -59,9 +59,9 @@ class TransferWorkerHealth:
     """Thread-safe record of which transfer workers died or are stuck on one chunk.
 
     A death is permanent: the thread is gone and its queue is never drained
-    again. A stall clears here once the worker finishes the chunk, but the
-    server stays unhealthy once one was reported: a chunk stuck past the limit
-    has outlived the waiting timeout of every request behind it.
+    again. A stall clears once the worker finishes the chunk (a network that
+    recovers, as the failed-session probe assumes), and the next health probe
+    passes again.
     """
 
     def __init__(

@@ -987,8 +987,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.server_status = ServerStatus.Starting
         self.gracefully_exit = False
         self.last_receive_tstamp = real_time()
-        # Sticky: a scheduler reported a failure that does not clear by itself.
-        self.scheduler_unhealthy_reason: Optional[str] = None
+        # Per DP rank, why a PD prefill scheduler last answered a probe
+        # unhealthy. A rank clears itself by answering a later probe healthy;
+        # a role switch clears every rank.
+        self.unhealthy_dp_ranks: Dict[int, str] = {}
+        # Verdicts of pending probes, by rid, for /health to read.
+        self.health_check_verdicts: Dict[str, Optional[str]] = {}
 
         # Session
         self.session_futures = {}  # session_id -> asyncio event
@@ -997,12 +1001,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._subprocess_watchdog = None
 
     def _handle_health_check_output(self, recv_obj: HealthCheckOutput) -> None:
-        reason = recv_obj.unhealthy_reason
-        if reason is None or self.scheduler_unhealthy_reason is not None:
+        dp_rank = recv_obj.dp_rank
+        if dp_rank is None:
+            # The acknowledgement a busy scheduler sends; traffic answers it.
             return
-        logger.error(f"Scheduler reported the server unhealthy: {reason}")
-        self.scheduler_unhealthy_reason = reason
-        self.server_status = ServerStatus.UnHealthy
+        reason = recv_obj.unhealthy_reason
+        if reason is None:
+            if self.unhealthy_dp_ranks.pop(dp_rank, None) is not None:
+                logger.info(f"DP rank {dp_rank} reported its KV transfer healthy again")
+        else:
+            # Once per outage: a stall's reason carries its growing duration.
+            if dp_rank not in self.unhealthy_dp_ranks:
+                logger.error(
+                    f"DP rank {dp_rank} reported the server unhealthy: {reason}"
+                )
+            self.unhealthy_dp_ranks[dp_rank] = reason
+            self.server_status = ServerStatus.UnHealthy
+        # Only a pending probe reads its verdict; a late one would leak.
+        if recv_obj.rid in self.rid_to_state:
+            self.health_check_verdicts[recv_obj.rid] = reason
 
     def is_healthy(self) -> bool:
         """Return whether startup completed and the server is neither unhealthy nor shutting down."""

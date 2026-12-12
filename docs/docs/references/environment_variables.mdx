@@ -1587,7 +1587,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DISAGGREGATION_TRANSFER_WORKER_STALL_TIMEOUT</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Seconds a prefill KV transfer worker may spend on one chunk before the health check fails. A dead worker always fails it. <code>0</code> disables the stall check.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Seconds a prefill KV transfer worker may spend on one chunk before the health check fails; it passes again once the chunk finishes. A dead worker always fails it. <code>0</code> disables the stall check.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>600.0</code></td>
     </tr>
     <tr>
