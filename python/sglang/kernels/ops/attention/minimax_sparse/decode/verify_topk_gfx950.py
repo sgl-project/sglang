@@ -29,6 +29,8 @@ _WARPS = 4
 # the NVFP4 score kernel is slower, so fusing it pays off at fewer requests).
 VERIFY_FUSED_MIN_REQS = 16
 VERIFY_FUSED_MIN_REQS_NVFP4 = 3
+
+
 # Splits per request; doubled below 8 requests, which leave CUs idle with 32.
 _MAX_SPLITS = 32
 
@@ -583,6 +585,375 @@ def _verify_index_topk_merge_kernel(
     ids = _select_block_ids(key, n_blocks, topk, init_blocks, local_blocks, KT)
     t = tl.arange(0, KT)
     tl.store(topk_ptr + r.to(tl.int64) * stride_t + t, ids, mask=t < topk)
+
+
+@gluon.jit
+def _score_tile_nvfp4(
+    k,
+    q_even,
+    q_odd,
+    grp,
+    qk_scale,
+    scale_layout: gl.constexpr,
+    group_layout: gl.constexpr,
+    mfma_layout: gl.constexpr,
+    dot_k: gl.constexpr,
+    row_layout: gl.constexpr,
+    M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+):
+    """Each warp's block max of the scaled scores, [W, M] in ``row_layout``.
+
+    The even-dim MFMA chain then the odd-dim one, as tl.dot(k_even) + tl.dot(k_odd) of
+    _verify_score_nvfp4_kernel; scaling the max equals the max of the scaled scores.
+    """
+    payload, srow = k
+    W: gl.constexpr = payload.shape[0]
+    scales = _scale_bytes(srow, grp, scale_layout)
+    k_even, k_odd = nvfp4_even_odd_w(payload, scales, group_layout)
+    s = gl.zeros([W, M, BLOCK_N], gl.float32, mfma_layout)
+    s = mfma(q_even, gl.convert_layout(k_even, dot_k), s)
+    s = mfma(q_odd, gl.convert_layout(k_odd, dot_k), s)
+    return gl.convert_layout(gl.max(s, axis=2), row_layout) * qk_scale
+
+
+@gluon.jit
+def _load_k_block(
+    k_cache_ptr,
+    k_scale_ptr,
+    base,
+    k_offsets,
+    sc_offsets,
+    strides,
+    PAGE_SIZE: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    TILE_N: gl.constexpr,
+):
+    """A block's NVFP4 K as BLOCK_N // TILE_N (1, 2 or 4) token tiles (``_load_k_tile``)."""
+    NT: gl.constexpr = BLOCK_N // TILE_N
+    t0 = _load_k_tile(
+        k_cache_ptr, k_scale_ptr, base, k_offsets, sc_offsets, strides, PAGE_SIZE, True
+    )
+    if NT == 1:
+        return (t0,)
+    t1 = _load_k_tile(
+        k_cache_ptr, k_scale_ptr, base + TILE_N, k_offsets, sc_offsets, strides,
+        PAGE_SIZE, True,
+    )  # fmt: skip
+    if NT == 2:
+        return t0, t1
+    t2 = _load_k_tile(
+        k_cache_ptr, k_scale_ptr, base + 2 * TILE_N, k_offsets, sc_offsets, strides,
+        PAGE_SIZE, True,
+    )  # fmt: skip
+    t3 = _load_k_tile(
+        k_cache_ptr, k_scale_ptr, base + 3 * TILE_N, k_offsets, sc_offsets, strides,
+        PAGE_SIZE, True,
+    )  # fmt: skip
+    return t0, t1, t2, t3
+
+
+@gluon.jit
+def _score_plan(
+    seq_lens_ptr,
+    num_reqs,
+    topk,
+    NUM_DRAFT: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    R_P2: gl.constexpr,
+    ND_P2: gl.constexpr,
+    PROGRAMS: gl.constexpr,
+    W: gl.constexpr,
+    SKIP_TRIVIAL_TOPK_SCORE: gl.constexpr,
+):
+    """This program's (request, chunk, blocks per warp cw); request >= num_reqs when idle.
+
+    Every warp takes cw = cdiv(all requests' blocks, PROGRAMS * W) consecutive blocks
+    and request r gets cdiv(blocks_r, cw * W) programs, in request order, so the
+    requests together need at most PROGRAMS + num_reqs programs. A request whose
+    blocks fit the top-k gets none when SKIP_TRIVIAL_TOPK_SCORE (nothing is written).
+    """
+    plan_l: gl.constexpr = gl.BlockedLayout([1, ND_P2], [64, 1], [W, 1], [1, 0])
+    r = gl.arange(0, R_P2, layout=gl.SliceLayout(1, plan_l))
+    d = gl.arange(0, ND_P2, layout=gl.SliceLayout(0, plan_l))
+    valid = r < num_reqs
+    ok = valid[:, None] & (d < NUM_DRAFT)[None, :]
+    lens = gl.load(seq_lens_ptr + r[:, None] * NUM_DRAFT + d[None, :], mask=ok, other=0)
+    nb = gl.max((lens.to(gl.int32) + BLOCK_N - 1) // BLOCK_N, axis=1)
+    if SKIP_TRIVIAL_TOPK_SCORE:
+        nb = gl.where(nb <= topk, 0, nb)
+    cw = gl.maximum(gl.cdiv(gl.sum(nb, axis=0), PROGRAMS * W), 1)
+    n = gl.cdiv(nb, cw * W)
+    scan_l: gl.constexpr = gl.BlockedLayout([1], [64], [W], [0])
+    n = gl.convert_layout(n, scan_l)
+    ends = gl.associative_scan(n, 0, _add)
+    p = gl.program_id(0)
+    req = gl.sum((ends <= p).to(gl.int32), axis=0)
+    mine = gl.arange(0, R_P2, layout=scan_l) == req
+    chunk = p - gl.sum(gl.where(mine, ends - n, 0), axis=0)
+    return req, chunk, cw
+
+
+@gluon.jit
+def _verify_score_nvfp4_gfx950_kernel(
+    q_ptr,  # [rows, num_heads, HEAD_DIM] bf16/fp16, rows = num_reqs * NUM_DRAFT
+    k_cache_ptr,  # NVFP4 u16 payload
+    k_scale_ptr,  # E4M3 scale rows viewed as u32
+    req_to_token_ptr,  # [max_reqs, max_kv_len]
+    score_ptr,  # [num_heads, rows, max_seqblock] fp32
+    seq_lens_ptr,  # [rows]
+    slot_ids_ptr,  # [rows]
+    num_reqs,
+    max_slots,
+    sm_scale,
+    topk,
+    init_blocks,
+    local_blocks,
+    gqa_group_size,
+    stride_q_r,
+    stride_q_h,
+    stride_k_page,
+    stride_k_h,
+    stride_k_s,
+    stride_sc_page,
+    stride_sc_h,
+    stride_r2t_b,
+    stride_s_h,
+    stride_s_b,
+    NUM_DRAFT: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    PAGE_SIZE: gl.constexpr,
+    PROGRAMS: gl.constexpr,
+    R_P2: gl.constexpr,
+    ND_P2: gl.constexpr,
+    W: gl.constexpr,
+    SKIP_TRIVIAL_TOPK_SCORE: gl.constexpr,
+    TILE_N: gl.constexpr,
+    num_warps: gl.constexpr,
+    M: gl.constexpr = 16,
+):
+    """_verify_score_nvfp4_kernel's scores, one index-K block per warp per round.
+
+    Each warp scores cw consecutive blocks of one request for all its draft rows (see
+    _score_plan). Needs local_blocks >= 1: a row's partial last block is local, so no
+    token mask.
+    """
+    req, chunk, cw = _score_plan(
+        seq_lens_ptr, num_reqs, topk, NUM_DRAFT, BLOCK_N, R_P2, ND_P2, PROGRAMS, W,
+        SKIP_TRIVIAL_TOPK_SCORE,
+    )  # fmt: skip
+    if req >= num_reqs:
+        return
+    pid_kh = gl.program_id(1)
+
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[W, 1, 1]
+    )
+    dot_q: gl.constexpr = gl.DotOperandLayout(
+        operand_index=0, parent=mfma_layout, k_width=8
+    )
+    dot_k: gl.constexpr = gl.DotOperandLayout(
+        operand_index=1, parent=mfma_layout, k_width=8
+    )
+    q_load: gl.constexpr = gl.BlockedLayout([1, 1, 8], [1, 4, 16], [W, 1, 1], [2, 1, 0])
+    k_load: gl.constexpr = gl.BlockedLayout([1, 4, 1], [1, 4, 16], [W, 1, 1], [2, 1, 0])
+    group_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 4, 1], [1, 4, 1, 16], [W, 1, 1, 1], [3, 2, 1, 0]
+    )
+    scale_layout: gl.constexpr = gl.SliceLayout(2, group_layout)
+    srow_layout: gl.constexpr = gl.SliceLayout(
+        2, gl.BlockedLayout([1, 2, 1, 1], [1, 1, 4, 16], [W, 1, 1, 1], [1, 3, 2, 0])
+    )
+    row_layout: gl.constexpr = gl.SliceLayout(
+        2, gl.BlockedLayout([1, 1, 4], [1, 16, 4], [W, 1, 1], [1, 2, 0])
+    )
+
+    # Row m holds draft m // gqa of the request, index head pid_kh * gqa + m % gqa.
+    m = gl.arange(0, M, layout=gl.SliceLayout(0, row_layout))
+    m_ok = m < NUM_DRAFT * gqa_group_size
+    m_row = req * NUM_DRAFT + gl.minimum(m // gqa_group_size, NUM_DRAFT - 1)
+    m_head = pid_kh * gqa_group_size + m % gqa_group_size
+    m_nb = (gl.load(seq_lens_ptr + m_row).to(gl.int32) + BLOCK_N - 1) // BLOCK_N
+    nb = gl.max(gl.where(m_ok, m_nb, 0), axis=0)
+    m_local_start = gl.maximum(m_nb - local_blocks, 0)
+    s_off = (m_head * stride_s_h + m_row.to(gl.int64) * stride_s_b)[None, :]
+    qk_scale = sm_scale * 1.4426950409
+
+    qw = gl.arange(0, W, layout=gl.SliceLayout(1, gl.SliceLayout(2, q_load)))
+    qm = gl.arange(0, M, layout=gl.SliceLayout(0, gl.SliceLayout(2, q_load)))
+    qd = gl.arange(0, HEAD_DIM, layout=gl.SliceLayout(0, gl.SliceLayout(1, q_load)))
+    q_row = req * NUM_DRAFT + gl.minimum(qm // gqa_group_size, NUM_DRAFT - 1)
+    q_head = pid_kh * gqa_group_size + qm % gqa_group_size
+    q = gl.load(
+        q_ptr
+        + qw[:, None, None] * 0
+        + (q_row.to(gl.int64) * stride_q_r + q_head * stride_q_h)[None, :, None]
+        + qd[None, None, :],
+        mask=(qm < NUM_DRAFT * gqa_group_size)[None, :, None],
+        other=0.0,
+    )
+    q_even, q_odd = gl.split(gl.reshape(q, [W, M, HEAD_DIM // 2, 2]))
+    q_even = gl.convert_layout(q_even.to(gl.float16), dot_q)
+    q_odd = gl.convert_layout(q_odd.to(gl.float16), dot_q)
+
+    kw = gl.arange(0, W, layout=gl.SliceLayout(1, gl.SliceLayout(2, k_load)))
+    kd = gl.arange(
+        0, HEAD_DIM // 4, layout=gl.SliceLayout(0, gl.SliceLayout(2, k_load))
+    )
+    # A block is scored as BLOCK_N // TILE_N token tiles, all loaded up front; scoring a
+    # tile at a time keeps fewer dequantized registers live (the max is the same).
+    kt = gl.arange(0, TILE_N, layout=gl.SliceLayout(0, gl.SliceLayout(1, k_load)))
+    k_offsets = pid_kh * stride_k_h + kd[None, :, None] + kt[None, None, :] * stride_k_s
+    grp = gl.arange(
+        0, HEAD_DIM // 16, layout=gl.SliceLayout(0, gl.SliceLayout(2, scale_layout))
+    )
+    sw = gl.arange(0, 2, layout=gl.SliceLayout(0, gl.SliceLayout(2, srow_layout)))
+    st = gl.arange(0, TILE_N, layout=gl.SliceLayout(0, gl.SliceLayout(1, srow_layout)))
+    sc_offsets = pid_kh * stride_sc_h + sw[None, :, None] + st[None, None, :] * 2
+    strides = (stride_k_page, stride_k_s, stride_sc_page)
+    # Draft rows of a request share one req_to_token row.
+    sid = (gl.load(slot_ids_ptr + req * NUM_DRAFT).to(gl.int64) + max_slots) % max_slots
+    r2t_row = req_to_token_ptr + sid * stride_r2t_b
+
+    warp = gl.arange(0, W, layout=gl.SliceLayout(1, row_layout))
+    lo = (chunk * W + warp) * cw
+    hi = gl.minimum(lo + cw, nb)
+    k_lo = (chunk * W + kw) * cw
+    base = gl.load(r2t_row + gl.minimum(k_lo, nb - 1) * BLOCK_N)
+    k_next = _load_k_block(
+        k_cache_ptr, k_scale_ptr, (base + max_slots) % max_slots, k_offsets,
+        sc_offsets, strides, PAGE_SIZE, BLOCK_N, TILE_N,
+    )  # fmt: skip
+    # The next block's K is in flight while this one is scored; the last round has no
+    # successor to fetch.
+    for it in range(cw):
+        k = k_next
+        if it + 1 < cw:
+            base = gl.load(r2t_row + gl.minimum(k_lo + it + 1, nb - 1) * BLOCK_N)
+            k_next = _load_k_block(
+                k_cache_ptr, k_scale_ptr, (base + max_slots) % max_slots, k_offsets,
+                sc_offsets, strides, PAGE_SIZE, BLOCK_N, TILE_N,
+            )  # fmt: skip
+        mx = _score_tile_nvfp4(
+            k[0], q_even, q_odd, grp, qk_scale, scale_layout, group_layout,
+            mfma_layout, dot_k, row_layout, M, TILE_N,
+        )  # fmt: skip
+        for t in gl.static_range(1, BLOCK_N // TILE_N):
+            mx = gl.maximum(
+                mx,
+                _score_tile_nvfp4(
+                    k[t], q_even, q_odd, grp, qk_scale, scale_layout, group_layout,
+                    mfma_layout, dot_k, row_layout, M, TILE_N,
+                ),
+            )  # fmt: skip
+        blk = (lo + it)[:, None]
+        is_init = blk < init_blocks
+        is_local = (blk >= m_local_start[None, :]) & (blk < m_nb[None, :])
+        mx = gl.where(is_local, 1e29, gl.where(is_init, 1e30, mx))
+        gl.store(
+            score_ptr + s_off + blk,
+            mx,
+            mask=m_ok[None, :] & (blk < m_nb[None, :]) & (blk < hi[:, None]),
+        )
+
+
+# gfx950 (MI355X) tunables. Warps per launch: one block each up to 8192 blocks of context in
+# all; one warp per program (W = 1, the only value built and tested), which holds at most
+# 64 requests.
+_SCORE_WARPS_TOTAL = 8192
+_SCORE_W = 1
+_SCORE_MAX_REQS = 64 * _SCORE_W
+
+
+def can_score_nvfp4_gfx950(
+    q: torch.Tensor,
+    k_cache: Nvfp4Cache,
+    num_draft: int,
+    local_blocks: int,
+    block_size: int,
+) -> bool:
+    """Whether verify_score_nvfp4_gfx950 can stand in for _verify_score_nvfp4_kernel."""
+    return (
+        nvfp4_buffer_loadable(k_cache)
+        and _scale_rows_loadable(k_cache)
+        and k_cache.page_size % block_size == 0
+        and k_cache.payload.shape[0] * k_cache.page_size < 2**31
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[-1] == 128
+        and q.stride(-1) == 1
+        and num_draft * (q.shape[1] // k_cache.num_heads) <= 16
+        and block_size == 128
+        # _score_plan lays the requests out over 64 lanes per warp (R_P2 <= 64 * W).
+        and q.shape[0] // num_draft <= _SCORE_MAX_REQS
+        # A row's partial last block is then forced, so its scores need no token mask.
+        and local_blocks >= 1
+    )
+
+
+def verify_score_nvfp4_gfx950(
+    q: torch.Tensor,  # [rows, num_heads, 128]
+    k_cache: Nvfp4Cache,
+    req_to_token: torch.Tensor,
+    score: torch.Tensor,  # [num_heads, rows, max_seqblock] fp32, written in place
+    seq_lens: torch.Tensor,  # [rows]
+    slot_ids: torch.Tensor,  # [rows]
+    num_draft: int,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    sm_scale: float,  # q and k scales folded in, as _verify_score_nvfp4_kernel takes it
+    skip_trivial_topk_score: bool,
+    warps_total: int = _SCORE_WARPS_TOTAL,
+    tile_n: int = 64,
+) -> torch.Tensor:
+    w = _SCORE_W
+    rows, num_heads, head_dim = q.shape
+    assert score.stride(2) == 1
+    num_reqs = rows // num_draft
+    num_kv_heads = k_cache.num_heads
+    programs = max(1, warps_total // (w * num_kv_heads))
+    pay_page, pay_head, pay_row = k_cache.payload_strides()
+    sc_page, sc_head, _ = k_cache.scale_strides()
+    _verify_score_nvfp4_gfx950_kernel[(programs + num_reqs, num_kv_heads)](
+        q,
+        k_cache.payload.view(torch.int16),
+        k_cache.scales.view(torch.int32),
+        req_to_token,
+        score,
+        seq_lens,
+        slot_ids,
+        num_reqs,
+        k_cache.payload.shape[0] * k_cache.page_size,
+        sm_scale,
+        topk,
+        init_blocks,
+        local_blocks,
+        num_heads // num_kv_heads,
+        q.stride(0),
+        q.stride(1),
+        pay_page // 2,
+        pay_head // 2,
+        pay_row // 2,
+        sc_page // 4,
+        sc_head // 4,
+        req_to_token.stride(0),
+        score.stride(0),
+        score.stride(1),
+        NUM_DRAFT=num_draft,
+        HEAD_DIM=head_dim,
+        BLOCK_N=block_size,
+        PAGE_SIZE=k_cache.page_size,
+        PROGRAMS=programs,
+        R_P2=triton.next_power_of_2(num_reqs),
+        ND_P2=triton.next_power_of_2(num_draft),
+        W=w,
+        SKIP_TRIVIAL_TOPK_SCORE=skip_trivial_topk_score,
+        TILE_N=tile_n,
+        num_warps=w,
+    )
+    return score
 
 
 def _scale_rows_loadable(cache: Nvfp4Cache) -> bool:
