@@ -1,4 +1,4 @@
-"""Inkling-2 image preprocessing: --mm-image-encode-threads (default 8).
+"""Inkling-2 image preprocessing: --mm-image-encode-threads (default auto).
 
 The images of one request are encoded on a pool. The pool path must produce exactly
 the tensors of the sequential path, in the same order."""
@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image, UnidentifiedImageError
+
 from sglang.srt.arg_groups.fields.mm import Mm
 from sglang.srt.multimodal.inkling2 import (
     Inkling2ImageProcessor,
