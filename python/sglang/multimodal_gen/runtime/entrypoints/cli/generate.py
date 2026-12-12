@@ -49,6 +49,7 @@ def _resolve_cli_sampling_params_cls(server_args: ServerArgs) -> type[SamplingPa
             server_args.model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=getattr(server_args, "revision", None),
         )
         if model_info is not None:
             return model_info.sampling_param_cls

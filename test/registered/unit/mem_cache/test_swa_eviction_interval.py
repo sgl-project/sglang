@@ -20,12 +20,13 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _SwaCache(RadixCache):
-    def __init__(self):
+    def __init__(self, window=128, page=16, rows=1, width=1024):
         self.disable = False
-        self.sliding_window_size = 128
-        self.page_size = 16
+        self.sliding_window_size = window
+        self.page_size = page
         self.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.arange(1024).reshape(1, -1)
+            req_to_token=torch.arange(rows * width).reshape(rows, -1),
+            row_width=width,
         )
         self.token_to_kv_pool_allocator = Mock(
             spec=[
@@ -37,17 +38,20 @@ class _SwaCache(RadixCache):
                 "window_pool_names",
                 "target_window_pool",
                 "get_kvcache",
+                "pools_share_memory",
+                "available_size",
             ]
         )
         allocator = self.token_to_kv_pool_allocator
-        allocator.page_size = 16
+        allocator.page_size = page
         allocator.storage = None
-        # A static window pool keeping the 128-token window.
+        allocator.pools_share_memory = False
+        # A static window pool keeping the window.
         allocator.window_pool_names = lambda: ("swa",)
         allocator.target_window_pool = lambda: "swa"
         allocator.get_kvcache = lambda: SimpleNamespace(request_window=None)
         kv_storage_of(self.req_to_token_pool, allocator).bind_window_retention(
-            128, None
+            window, None
         )
         self.trim_calls = 0
 
@@ -113,6 +117,29 @@ class TestSWAEvictionInterval(unittest.TestCase):
                     torch.equal(free.call_args.args[0], torch.arange(272, 400))
                 )
 
+    def test_retirement_passes_the_tree_replay_tail(self):
+        # Without the tail, the window behind the replay-trimmed match is freed.
+        for tail, cursor in ((0, 272), (16, 256)):
+            with (
+                self.subTest(tail=tail),
+                envs.SGLANG_SWA_EVICTION_INTERVAL.override(128),
+                envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+            ):
+                cache = _SwaCache()
+                cache.window_reprefill_tail_tokens = lambda req=None, t=tail: t
+                req = SimpleNamespace(
+                    seqlen=401, decode_batch_idx=1, kv=ReqKvInfo(req_pool_idx=0)
+                )
+                batch = ScheduleBatch(
+                    reqs=[req],
+                    tree_cache=cache,
+                    req_to_token_pool=cache.req_to_token_pool,
+                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+                    forward_mode=ForwardMode.DECODE,
+                )
+                batch.maybe_evict_swa()
+                self.assertEqual(req.kv.get_evicted_seqlen("swa"), cursor)
+
     def test_forward_cadence_is_not_gated_again_by_token_interval(self):
         cache = _SwaCache()
         req = SimpleNamespace(
@@ -146,6 +173,227 @@ class TestSWAEvictionInterval(unittest.TestCase):
 
 
 class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
+    def test_the_request_cap_reserves_what_the_demand_keeps(self):
+        """A decode node's per-request cap takes the retirement's rows (the
+        interval where windows retire by rows, every draft token of the interval's
+        forwards where they retire by forward) and the headroom pages of the
+        algorithms that take them; a unified server keeps a draft step per
+        interval row beside its prefill chunks in flight."""
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.runtime_context import get_context
+
+        window, page, requests, slots, chunk = 2047, 128, 6, 4, 4096
+        for mode, by_forward, algorithm, kept, headroom in (
+            ("decode", False, "EAGLE", 128, 0),
+            ("decode", True, "EAGLE", 128 * 8, 0),
+            ("decode", False, "DFLASH", 128, 2 * page),
+            ("null", False, "EAGLE", 128 * 8, 0),
+            ("null", False, "DFLASH", 128 * 8, 0),
+        ):
+            with (
+                self.subTest(mode=mode, by_forward=by_forward, algorithm=algorithm),
+                patch("sglang.srt.utils.is_hip", return_value=by_forward),
+                get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+                envs.SGLANG_SWA_EVICTION_INTERVAL.override(128),
+                envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.override(2),
+                get_context().override_server_args(
+                    speculative_algorithm=algorithm,
+                    speculative_num_draft_tokens=8,
+                    page_size=page,
+                    disaggregation_mode=mode,
+                    disaggregation_decode_extra_slots=slots,
+                    chunked_prefill_size=chunk,
+                ),
+                # The rows a decode step allocates ahead (their own term).
+                patch(
+                    "sglang.srt.mem_cache.allocation_sizing.get_decode_ahead",
+                    return_value=16,
+                ),
+                patch(
+                    "sglang.srt.model_executor.pool_configurator.get_max_decode_ahead",
+                    return_value=143,
+                ),
+            ):
+                cap = compute_swa_request_cap(
+                    page_size=page,
+                    window=window,
+                    attn_dp_size=1,
+                    max_running_requests=requests,
+                )
+                self.assertEqual(
+                    cap,
+                    requests * (window + kept + page + 143 + headroom)
+                    + (
+                        (window + page) * slots
+                        if mode == "decode"
+                        else 2 * chunk + page
+                    ),
+                )
+
+    def test_the_request_cap_prices_the_page_size_it_is_given(self):
+        """The cap takes the pool's page size from its argument, like the
+        decode-ahead beside it: a decode node whose server arguments carry no page
+        size is sized without one, and headroom pages count in the given page."""
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.runtime_context import get_context
+
+        window, page, interval = 8, 4, 4
+        for algorithm, headroom_pages in ((None, 0), ("DFLASH", 2)):
+            server_args = dict(disaggregation_mode="decode")
+            if algorithm is not None:
+                server_args.update(
+                    speculative_algorithm=algorithm, speculative_num_draft_tokens=8
+                )
+            with (
+                self.subTest(algorithm=algorithm),
+                envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
+                envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.override(2),
+                get_context().override_server_args(
+                    disaggregation_decode_extra_slots=0, **server_args
+                ),
+                patch(
+                    "sglang.srt.mem_cache.allocation_sizing.get_decode_ahead",
+                    return_value=1,
+                ),
+            ):
+                cap = compute_swa_request_cap(
+                    page_size=page,
+                    window=window,
+                    attn_dp_size=1,
+                    max_running_requests=2,
+                )
+                # window + interval + page, the decode-ahead rounded up to a page
+                # (1 + page - 1), and the headroom pages.
+                self.assertEqual(
+                    cap, 2 * (window + interval + 2 * page + headroom_pages * page)
+                )
+
+    def test_a_pool_of_the_request_cap_serves_every_decode_step(self):
+        """Decodes driven through the scheduler's retirement and each algorithm's
+        allocation targets, on a pool of exactly the request cap: no request holds
+        more than the cap reserves for it and no step's allocation runs short,
+        whatever the accepted lengths, with the step's result processed before or
+        after the next step is prepared, and while transfers wait preallocated."""
+        import random
+
+        from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+        from sglang.srt.mem_cache.kv.storage import window_tail_len
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative import dflash_info_v2
+
+        def ceil_page(tokens, page):
+            return -(-tokens // page) * page
+
+        cases = [
+            # algorithm, window, page, interval, draft tokens, headroom pages
+            ("EAGLE", 2047, 128, 128, 8, 2),
+            ("EAGLE", 2047, 128, 16, 8, 2),
+            ("EAGLE", 127, 16, 512, 4, 2),
+            ("DFLASH", 2047, 128, 128, 16, 2),
+            ("DFLASH", 2047, 128, 16, 16, 8),
+            ("DFLASH", 127, 16, 16, 4, 8),
+        ]
+        requests, slots, width = 6, 2, 1 << 15
+        for (algorithm, window, page, interval, draft, pages), overlap in product(
+            cases, (True, False)
+        ):
+            rng = random.Random(f"{algorithm}{window}{page}{interval}{overlap}")
+            with (
+                self.subTest(
+                    algorithm=algorithm, page=page, interval=interval, overlap=overlap
+                ),
+                envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
+                envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+                envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.override(pages),
+                get_context().override_server_args(
+                    speculative_algorithm=algorithm,
+                    speculative_num_steps=draft - 1,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=draft,
+                    page_size=page,
+                    disaggregation_mode="decode",
+                    disaggregation_decode_extra_slots=slots,
+                ),
+            ):
+                dflash_info_v2._prealloc_pages.cache_clear()
+                cap = lambda n: compute_swa_request_cap(
+                    page_size=page,
+                    window=window,
+                    attn_dp_size=1,
+                    max_running_requests=n,
+                )
+                pool, per_request = ceil_page(cap(requests), page), cap(2) - cap(1)
+                cache = _SwaCache(window, page, rows=requests, width=width)
+                allocator = cache.token_to_kv_pool_allocator
+
+                def arrive(row):
+                    # A transferred request: its prompt's tail of the window.
+                    prompt = rng.randrange(window + 1, window + 12 * page)
+                    req = SimpleNamespace(
+                        seqlen=prompt + 1,
+                        decode_batch_idx=0,
+                        kv=ReqKvInfo(req_pool_idx=row),
+                        left=rng.randrange(draft, 60 * draft),
+                        result=0,
+                    )
+                    req.kv.set_row_len(prompt)
+                    tail = window_tail_len(
+                        prompt, window, page, keep_insert_boundary=False
+                    )
+                    req.kv.set_evicted_seqlen("swa", prompt - tail)
+                    return req
+
+                def held(req):
+                    return ceil_page(
+                        req.kv.kv_allocated_len, page
+                    ) - req.kv.get_evicted_seqlen("swa")
+
+                waiting, reqs, arriving = [], [], True
+                batch = ScheduleBatch(
+                    reqs=reqs,
+                    tree_cache=cache,
+                    req_to_token_pool=cache.req_to_token_pool,
+                    token_to_kv_pool_allocator=allocator,
+                    forward_mode=ForwardMode.DECODE,
+                )
+                free = lambda: pool - sum(map(held, reqs)) - sum(map(held, waiting))
+                allocator.available_size = free
+                for step in range(2500):
+                    # Load comes and goes, so steps also run on a pool with room
+                    # (where headroom pages are taken) before the server fills up.
+                    if step % 150 == 0:
+                        arriving = rng.random() < 0.6
+                    while arriving and len(waiting) < slots:
+                        waiting.append(arrive(0))
+                        self.assertGreaterEqual(free(), 0)
+                    rows = set(range(requests)) - {r.kv.req_pool_idx for r in reqs}
+                    while waiting and rows:
+                        reqs.append(waiting.pop(0))
+                        reqs[-1].kv.req_pool_idx = rows.pop()
+                    batch.maybe_evict_swa()
+                    _, targets, needed = decode_alloc_targets(reqs, page_size=page)
+                    self.assertLessEqual(needed, free())
+                    if algorithm == "DFLASH":
+                        targets, _ = dflash_info_v2._add_prealloc_pages(
+                            batch, targets, needed
+                        )
+                    for req, target in zip(reqs, targets):
+                        req.kv.allocate_spec_decode(target)
+                        req.decode_batch_idx += 1
+                        self.assertLessEqual(held(req), per_request)
+                    for req in reqs:
+                        accepted = rng.choice((1, draft, rng.randrange(1, draft + 1)))
+                        # Under overlap a step's result lands after the next prepare.
+                        accepted, req.result = (
+                            (req.result, accepted) if overlap else (accepted, 0)
+                        )
+                        req.kv.commit_decode(accepted)
+                        req.seqlen += accepted
+                        req.left -= accepted
+                    reqs[:] = [req for req in reqs if req.left > 0]
+            dflash_info_v2._prealloc_pages.cache_clear()
+
     def test_extend_retires_window_for_streaming_session_rows(self):
         # A streaming session chunk extends its own row on a prefix-sharing cache;
         # without retirement every SWA row it ever wrote stays allocated. A later

@@ -194,6 +194,20 @@ Used by the built-in PyTorch Profiler — see
   </tbody>
 </table>
 
+## Mooncake TENT and MemFabric
+
+Set these variables on each prefill and decode service when you use Mooncake for PD KV cache transfer on Ascend NPU. This example uses SGLang's default `te` interface and enables TENT in the Mooncake library with `MC_USE_TENT`.
+
+| Environment variable | Example value | Description |
+| --- | --- | --- |
+| `MC_USE_TENT` | `1` | Enables TENT mode in Mooncake. |
+| `MC_TENT_CONF` | `/etc/sglang/memfabric_tent.json` | Path to the TENT JSON configuration readable by the service process. |
+| `MF_PROTOCOL` | `device_sdma` | Selects the MemFabric protocol for PD transfers. This example uses device-side SDMA. |
+| `MF_TRANSFER_TIMEOUT` | `10000` | Sets the timeout in milliseconds for `quiesce()` to poll outstanding MemFabric transfers. Mooncake defaults to `10000`. |
+| `ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE` | `true` | Enables the Ascend initialization path for Mooncake transfers in SGLang. |
+
+See the [Mooncake PD setup](/docs/advanced_features/pd_disaggregation#mooncake-backend-with-tent-and-memfabric) for the launch environment and TENT configuration, and the [MemFabric transport reference](https://kvcache-ai.github.io/Mooncake/design/transfer-engine/transport/memfabric_transport.html#environment-variables) for Mooncake settings.
+
 ## Others
 
 <table>
