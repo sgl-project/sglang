@@ -204,6 +204,7 @@ def test_native_tower_rejects_an_image_past_its_rope_table(native_tower):
         native_tower([torch.randn(1, 3, 32, 72, device="cuda")])
 
 
+@pytest.mark.skipif(torch.version.cuda is None, reason="Fused RoPE requires CUDA")
 def test_fallback_rope_matches_the_fused_kernel():
     """Without the in-place kernel (fp32 model, ROCm, torch.compile), RoPE runs from
     complex frequencies prepared once per forward and must match the fused result."""
