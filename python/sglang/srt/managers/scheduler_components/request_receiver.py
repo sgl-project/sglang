@@ -166,6 +166,13 @@ class SchedulerRequestReceiver:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
 
     def _pull_raw_reqs(self) -> tuple[Optional[List], RequestHeader]:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().pull_raw_reqs(
+            self, lambda: SchedulerRequestReceiver._pull_raw_reqs_native(self)
+        )
+
+    def _pull_raw_reqs_native(self) -> tuple[Optional[List], RequestHeader]:
         parallel = get_parallel()
         if not is_shard_leader(parallel):
             return None, EMPTY_HEADER
@@ -204,6 +211,26 @@ class SchedulerRequestReceiver:
                     self.received.add(num_input_tokens(req))
 
     def _broadcast_reqs_across_ranks(
+        self,
+        recv_reqs: Optional[List],
+        local_reqs: Optional[List] = None,
+        header: RequestHeader = EMPTY_HEADER,
+    ) -> List:
+        from sglang.srt.disaggregation.role_switch import extension
+
+        return extension.active().broadcast_reqs(
+            self,
+            recv_reqs,
+            local_reqs,
+            header,
+            lambda recv, local, frame_header: (
+                SchedulerRequestReceiver._broadcast_reqs_across_ranks_native(
+                    self, recv, local, header=frame_header
+                )
+            ),
+        )
+
+    def _broadcast_reqs_across_ranks_native(
         self,
         recv_reqs: Optional[List],
         local_reqs: Optional[List] = None,

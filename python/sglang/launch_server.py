@@ -66,6 +66,9 @@ if __name__ == "__main__":
     )
 
     load_plugins()
+    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
+
+    role_switch_bootstrap.install()
 
     server_args = prepare_server_args(sys.argv[1:])
 

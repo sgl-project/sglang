@@ -30,6 +30,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     Deque,
     Dict,
     List,
@@ -125,6 +126,7 @@ from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
 )
+from sglang.srt.disaggregation.role_switch import extension as role_switch_extension
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
@@ -997,6 +999,7 @@ class Scheduler(
     def init_ipc_channels(
         self, port_args: PortArgs, output_sink: Optional[SchedulerOutputCallback] = None
     ):
+        role_switch_extension.active().init_ipc_channels(self, port_args)
         is_rank_zero = is_scheduler_io_rank()
         self.ipc_channels = SchedulerIpcChannels.create(
             port_args=port_args,
@@ -1693,6 +1696,7 @@ class Scheduler(
             ),
         )
         self.forward_sleep_time = None
+        role_switch_extension.active().init_running_status(self)
 
     def init_pause_state(self):
         self.pause_state = PauseState()
@@ -1931,6 +1935,11 @@ class Scheduler(
         return current_disaggregation_mode()
 
     def init_disaggregation(self):
+        return role_switch_extension.active().init_disaggregation(
+            self, self._init_disaggregation_native
+        )
+
+    def _init_disaggregation_native(self):
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_transfer_queue = IndexedReqList(
@@ -2463,6 +2472,11 @@ class Scheduler(
                 ),
             ]
         )
+        self._request_dispatcher = (
+            role_switch_extension.active().extend_request_dispatcher(
+                self, self._request_dispatcher
+            )
+        )
 
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.
@@ -2508,6 +2522,11 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
+        return role_switch_extension.active().release_host_resources(
+            self, self._release_host_resources_native
+        )
+
+    def _release_host_resources_native(self) -> None:
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
@@ -2971,6 +2990,8 @@ class Scheduler(
         if get_disagg().enable_pd_role_switch and self._event_loop_should_restart:
             self._event_loop_should_restart = False
             raise role_switch.PdRoleSwitchRestart()
+
+        role_switch_extension.active().after_process_inputs(self)
 
     def send_abort_output(self, abort_req: AbortReq, req: Req) -> None:
         """Report a request the scheduler ends outside the output stream
@@ -3532,6 +3553,7 @@ class Scheduler(
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
         )
+        role_switch_extension.active().init_request_receiver(self)
 
     def init_dp_attn_adapter(self) -> None:
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
@@ -3886,21 +3908,28 @@ class Scheduler(
             record_step_time=RECORD_STEP_TIME,
         )
 
+    def uses_prefill_handoff_budget(self, req) -> bool:
+        """Whether this request only budgets a token for an external decode peer."""
+        native = self.disaggregation_mode == DisaggregationMode.PREFILL
+        return role_switch_extension.active().uses_prefill_handoff_budget(
+            self, req, native
+        )
+
     def init_req_max_new_tokens(self, req):
         # PD prefill never decodes: budget the single handoff token and, for a
         # causal prompt, return before the clamps, which could only lower it to a
         # dummy prefill-only 0. Constant output: every PP rank must derive the
         # same sampling_params (rank consensus hashes them).
         prefill_server = self.disaggregation_mode == DisaggregationMode.PREFILL
+        prefill_handoff = self.uses_prefill_handoff_budget(req)
         # No decode takes a handoff from a request prefill answers alone,
         # so it keeps the budget it asked for.
         answered_alone = (
-            prefill_server
+            prefill_handoff
             and self._lacks_decode_peer(req)
             and req.sampling_params.max_new_tokens in (0, 1)
         )
-        prefill_handoff = prefill_server and not answered_alone
-        if prefill_handoff:
+        if prefill_handoff and not answered_alone:
             req.sampling_params.max_new_tokens = 1
             # min <= max invariant; EOS stays legal as the handoff token
             # unless the user set min_new_tokens.
@@ -5068,6 +5097,10 @@ class Scheduler(
         """Queue a request, moving it out of the list it is in, if any. One
         refused at the door (an abort, the queue limit, the KV capacity) is
         finished and leaves for no list."""
+        if role_switch_extension.active().enqueue_during_decode(
+            self, req, is_retracted
+        ):
+            return
         # Earlier arrivals queue first, before a rejected request's error.
         self._flush_linker_ingress_batch()
         if self._uses_pp_linker_boundary():
@@ -5122,13 +5155,16 @@ class Scheduler(
 
     def _lacks_decode_peer(self, req: Req) -> bool:
         # Only a prefill server consults its transfer backend for this.
-        if self.disaggregation_mode != DisaggregationMode.PREFILL:
-            return False
-        return lacks_decode_peer(
-            req,
-            disaggregation_mode=self.disaggregation_mode,
-            transfer_backend=self.transfer_backend,
-        )
+        def native() -> bool:
+            if self.disaggregation_mode != DisaggregationMode.PREFILL:
+                return False
+            return lacks_decode_peer(
+                req,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
+
+        return role_switch_extension.active().lacks_decode_peer(self, req, native)
 
     def _reject_over_mm_patch_budget(self, req: Req) -> bool:
         mm = req.multimodal_inputs
@@ -5294,7 +5330,7 @@ class Scheduler(
                             )
                         )
 
-        return aborts
+        return role_switch_extension.active().poll_timeout_aborts(self, aborts)
 
     def handle_embedding_request(
         self,
@@ -5892,6 +5928,8 @@ class Scheduler(
             # The next chunk runs ahead of the verdict; a failed load aborts both.
             chunked_req.prefix_len = chunked_req.kv.kv_committed_len
         self.prefill_admission_no_token = False
+        if role_switch_extension.active().prefill_quiesced(self):
+            return None, running_batch
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -6095,7 +6133,7 @@ class Scheduler(
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
         schedule = get_schedule()
-        return PrefillAdder(
+        adder = PrefillAdder(
             self.page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
@@ -6114,6 +6152,8 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
+        role_switch_extension.active().on_prefill_adder(self, adder)
+        return adder
 
     def _prefill_running_loras(
         self, *, adder: PrefillAdder, running_batch: ScheduleBatch
@@ -6613,6 +6653,7 @@ class Scheduler(
                 lists.keys() & component_lists.keys()
             )
             lists.update(component_lists)
+        role_switch_extension.active().extend_request_lists(self, lists)
         return lists
 
     def still_in_batch(self, req: Req) -> bool:
@@ -7801,8 +7842,35 @@ class Scheduler(
         return sum(1 for step in self.inflight_steps if not step.batch.is_empty())
 
     def is_fully_idle(
-        self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
+        self,
+        for_health_check=False,
+        ignore_waiting=False,
+        ignore_idle_batches=False,
+        *,
+        exclude_busy_kinds: Collection[Any] = (),
     ) -> bool:
+        """Check execution and resource idle state.
+
+        ``exclude_busy_kinds`` may hold extension list keys, or the core queues an
+        extension parks without GPU work (WAITING, PD_BOOTSTRAP,
+        PD_ROOM_WAITERS). Other core kinds gate flush/weight-update safety and
+        are rejected.
+        """
+        excludable_core = {
+            ListKind.WAITING,
+            ListKind.PD_BOOTSTRAP,
+            ListKind.PD_ROOM_WAITERS,
+        }
+        invalid = [
+            k
+            for k in exclude_busy_kinds
+            if isinstance(k, ListKind) and k not in excludable_core
+        ]
+        if invalid:
+            raise ValueError(
+                f"exclude_busy_kinds may not exclude busy core lists: {invalid}"
+            )
+        excluded_busy_kinds = set(exclude_busy_kinds)
         # Health check piggybacks on running requests in process_output.
         # Only running_batch + waiting_queue guarantee active GPU processing;
         # disagg queues (bootstrap/prealloc/transfer) may have items without
@@ -7843,7 +7911,11 @@ class Scheduler(
             for kind in (ListKind.WAITING, ListKind.DLLM):
                 busy_lists.discard(kind)
                 idle &= not any(r.kv.holds_kv for r in lists.get(kind, ()))
-        idle &= not any(lists.get(name) for name in busy_lists)
+        idle &= not any(lists.get(name) for name in busy_lists - excluded_busy_kinds)
+        if ListKind.WAITING in excluded_busy_kinds and not ignore_waiting:
+            # Skipping the queue must not skip the row a transferred-KV request
+            # still owns; same guard as ignore_waiting.
+            idle &= not any(r.kv.holds_kv for r in self.waiting_queue)
 
         if not for_health_check:
             if self.uocr_runtime is not None:
@@ -8734,7 +8806,7 @@ class Scheduler(
         return SlowDownReqOutput()
 
     def handle_pd_role_switch(self, recv_req: PdRoleSwitchReqInput):
-        return role_switch.handle_pd_role_switch(self, recv_req)
+        return role_switch_extension.active().handle_role_switch(self, recv_req)
 
     def expert_distribution_handle(self, recv_req: ExpertDistributionReq):
         action = recv_req.action
@@ -8967,6 +9039,9 @@ def run_scheduler_process(
 ):
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
+    from sglang.srt.disaggregation.role_switch import bootstrap as role_switch_bootstrap
+
+    role_switch_bootstrap.install()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
     activate_foundry(server_args)
     dp_rank = resolve_spawn_dp_rank(dp_rank)
@@ -9010,6 +9085,7 @@ def run_scheduler_process(
     try:
         install_megakernel_hooks(server_args, gpu_id=gpu_id)
         scheduler = Scheduler(server_args, port_args)
+        role_switch_extension.active().after_scheduler_init(scheduler)
         get_foundry_adapter().log_init_summary()
 
         # Send initialization info back to the parent process

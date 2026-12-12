@@ -132,6 +132,9 @@ class RequestRetirer:
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
         """Release the row, make room for pending decode steps and report resumability."""
+        from sglang.srt.disaggregation.role_switch import extension
+
+        extension.active().on_retract(self, req)
         self._prepare_retraction(req)
         action = self._prepare_resume(req=req, offload_kv=offload_kv)
         self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
