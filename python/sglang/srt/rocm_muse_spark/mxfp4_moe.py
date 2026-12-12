@@ -69,10 +69,61 @@ if GFX1250_A8W4:
     os.environ["AITER_CONFIG_GROUPED_FMOE"] = os.pathsep.join(
         p for p in (os.environ.get("AITER_CONFIG_GROUPED_FMOE"), _LOCAL_IDS_CSV) if p
     )
-# Stage-1 launch (tile_n, async copy, waves per EU), MI355X prefill widths.
-_S1_TILE_N = 128
+# a4w4 prefill launches on MI355X (H = I = 4096, 64 / 32 local experts; GPU microbenchmarks over 256..16384
+# rows with skewed top-8 routing). Every _A4W4_PLAN row gives bitwise-identical per-slot rows: the tiles only
+# change the M / N blocking and the stage-2 persistent grid, never a K-reduction order.
+#   rows <= 1024: sort block 32, stage 1 64-wide N tiles, stage 2 32x128 tiles;
+#   rows <= 2560: sort block 64, stage 2 64x128 tiles;
+#   larger:       sort block 64, stage 2 64x256 tiles.
+# Stage 2 always runs persistent over 3 x CUs with async A loads at 4 waves per EU.
 _S1_ASYNC = True
 _S1_WAVES = 3
+_S2_PERSIST = dict(persist=True, use_async_copy=True, waves_per_eu=4, cu_num_mul=3)
+_A4W4_PLAN = (  # (max rows, sort block, stage-1 tile_n, stage-2 tile_n)
+    (1024, 32, 64, 128),
+    (2560, 64, 128, 128),
+    (1 << 62, 64, 128, 256),
+)
+
+
+def _a4w4_plan(rows: int):
+    for max_rows, block_m, s1_tile_n, s2_tile_n in _A4W4_PLAN:
+        if rows <= max_rows:
+            return block_m, s1_tile_n, s2_tile_n
+    raise AssertionError(rows)
+
+
+# Optional (SGLANG_ROCM_MUSE_A4W4_MXMOE): aiter's FlyDSL mxmoe GEMM1 (expert-sorted MXFP4 rows) and layout GEMM2
+# (per-slot "reduce" rows). Not bitwise identical to the plan above: GEMM1 picks the e8m0 group scale as
+# ceil_pow2(amax / 6) where the mixed GEMM1 rounds amax to the nearest power of two (minus 2); the two differ
+# only for a group whose amax sits on the 1.5 * 2^e tie, about one row per layer per 4K-16K rows, where the
+# mxmoe scale is the finer one (no value saturates: amax / scale = 6). GEMM2 is bitwise identical.
+_A4W4_MXMOE = os.environ.get("SGLANG_ROCM_MUSE_A4W4_MXMOE", "0") == "1"
+_MXMOE_G2 = "flydsl_moe2_layout_afp4_wfp4_bf16_"
+_MXMOE_PLAN = (  # (max rows, sort block, GEMM1 kernel, GEMM2 kernel)
+    (1024, 32, "flydsl_mxmoe_g1_a4w4_32x128x256", _MXMOE_G2 + "t32x128x256_reduce_sbm32_sp201"),
+    (2560, 64, "flydsl_mxmoe_g1_a4w4_64x128x256", _MXMOE_G2 + "t64x128x256_reduce_sbm64_sp201"),
+    (3072, 128, "flydsl_mxmoe_g1_a4w4_128x128x256", _MXMOE_G2 + "t128x256x256_reduce_sbm128_sp202"),
+    (1 << 62, 128, "flydsl_mxmoe_g1_a4w4_128x256x256", _MXMOE_G2 + "t128x256x256_reduce_sbm128_sp201"),
+)
+
+# Rank masks over the 256 global experts, built once per (device, first local expert, local experts) outside graph
+# capture (a mask first built inside a capture would never be filled for eager calls).
+_EP_MASKS: dict = {}
+_NO_MOE_BUF: dict = {}
+_ONES: dict = {}
+
+
+def _unit_weights(rows: int, device):
+    """FP32 ones for the layout GEMM2's sorted_weights: its "reduce" epilog scales each row by them, and Muse's
+    finalize applies the route weights itself after the per-expert norm."""
+    ones = _ONES.get(device)
+    if ones is None or ones.numel() < rows:
+        ones = torch.ones(max(rows, 1 << 16), dtype=torch.float32, device=device)
+        if torch.cuda.is_current_stream_capturing():
+            return ones[:rows]
+        _ONES[device] = ones
+    return ones[:rows]
 
 __all__ = [
     "A4W4_ENABLED",
@@ -85,6 +136,7 @@ __all__ = [
     "prepare_a4w4_weights",
     "quantize_rows",
     "run_a4w4",
+    "run_a4w4_experts",
     "run_compact_a4",
 ]
 
@@ -185,23 +237,58 @@ def quantize_rows(x):
     return mxfp4_quant_rows(x)
 
 
-def run_a4w4(
-    x, scores, ids, experts, local_start, norm_weight, eps, gain, *, quantized=None
-):
-    """a4w4 prefill experts of this rank, finalized; ``quantized`` = (fp4, scales) replaces ``x``."""
-    from aiter.fused_moe import moe_sorting
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+def _ep_mask(device, local_start: int, e_local: int):
+    key = (device, local_start, e_local)
+    mask = _EP_MASKS.get(key)
+    if mask is None:
+        mask = torch.zeros(256, dtype=torch.int32, device=device)
+        mask[local_start : local_start + e_local] = 1
+        if not torch.cuda.is_current_stream_capturing():
+            _EP_MASKS[key] = mask
+    return mask
+
+
+def _sort_routes(ids, scores, block_m: int, mask, m_indices: bool = False):
+    """aiter's opus MoE sort (moe_sorting's kernels and outputs) without its [M, H] moe_buf: the per-slot stage 2
+    never reads that buffer, so the sort's fused zeroing pass over M x H bf16 is skipped. ``m_indices`` also has the
+    sort write each sorted row's token id (the mxmoe GEMM1 row index; padding rows hold M)."""
+    import aiter
+
+    m, topk = ids.shape
+    dev = ids.device
+    blocks = (ids.numel() + 256 * block_m - topk + block_m - 1) // block_m
+    sorted_ids = torch.empty(blocks * block_m, dtype=torch.int32, device=dev)
+    sorted_weights = torch.empty(blocks * block_m, dtype=torch.float32, device=dev)
+    sorted_eids = torch.empty(blocks, dtype=torch.int32, device=dev)
+    num_valid = torch.empty(2, dtype=torch.int32, device=dev)
+    no_buf = _NO_MOE_BUF.get(dev)
+    if no_buf is None:
+        no_buf = _NO_MOE_BUF[dev] = torch.empty((0, 0), dtype=torch.bfloat16, device=dev)
+    ws_size = aiter.moe_sorting_opus_get_workspace_size(m, 256, topk, 0, dev.index)
+    ws = torch.empty(ws_size, dtype=torch.uint8, device=dev) if ws_size > 0 else None
+    rows = torch.empty(blocks * block_m, dtype=torch.int32, device=dev) if m_indices else None
+    aiter.moe_sorting_opus_fwd(
+        ids, scores, sorted_ids, sorted_weights, sorted_eids, num_valid, no_buf, 256, block_m, mask, None, ws, 0,
+        None, rows, None,
+    )  # fmt: skip
+    if m_indices:
+        return sorted_ids, sorted_weights, sorted_eids, num_valid, rows
+    return sorted_ids, sorted_weights, sorted_eids, num_valid
+
+
+def run_a4w4_experts(x, scores, ids, experts, local_start, *, quantized=None):
+    """a4w4 prefill experts of this rank, unweighted per-slot bf16 rows ``[M * topk, H]`` before finalize."""
     from aiter.utility.fp4_utils import moe_mxfp4_sort
 
     w1s, w2s, s1s, s2s = experts.a4w4_weights
     m, h = ids.shape[0], experts.expert_hidden_size
     topk = ids.shape[1]
     e_local = experts.num_local_experts
-    block_m = 32 if m <= 1024 else 64
-    mask = torch.zeros(256, dtype=torch.int32, device=ids.device)
-    mask[local_start : local_start + e_local] = 1
-    sorted_ids, _, sorted_eids, num_valid, _ = moe_sorting(
-        ids, scores, 256, h, torch.bfloat16, block_m, expert_mask=mask
+    if _A4W4_MXMOE:
+        return _run_mxmoe_experts(x, scores, ids, experts, local_start, quantized)
+    block_m, s1_tile_n, s2_tile_n = _a4w4_plan(m)
+    sorted_ids, _, sorted_eids, num_valid = _sort_routes(
+        ids, scores, block_m, _ep_mask(ids.device, local_start, e_local)
     )
     a1, a1s = quantize_rows(x) if quantized is None else quantized
     a1s = moe_mxfp4_sort(
@@ -211,6 +298,8 @@ def run_a4w4(
         token_num=m,
         block_size=block_m,
     )
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
     a2, a2s = flydsl_moe_stage1(
         a1,
         w1s,
@@ -219,7 +308,7 @@ def run_a4w4(
         num_valid,
         topk=topk,
         tile_m=block_m,
-        tile_n=_S1_TILE_N,
+        tile_n=s1_tile_n,
         tile_k=256,
         a_dtype="fp4",
         b_dtype="fp4",
@@ -238,7 +327,7 @@ def run_a4w4(
         num_valid,
         topk=topk,
         tile_m=block_m,
-        tile_n=256,
+        tile_n=s2_tile_n,
         tile_k=256,
         a_dtype="fp4",
         b_dtype="fp4",
@@ -246,9 +335,61 @@ def run_a4w4(
         w2_scale=s2s,
         a2_scale=a2s,
         return_per_slot=True,
+        **_S2_PERSIST,
     )
+    return y.view(m * topk, h)
+
+
+def _run_mxmoe_experts(x, scores, ids, experts, local_start, quantized):
+    """SGLANG_ROCM_MUSE_A4W4_MXMOE: run_a4w4_experts on aiter's mxmoe GEMM1 + layout GEMM2 (see _MXMOE_PLAN)."""
+    from aiter.fused_moe import _flydsl_v2_stage2_per_slot, _mxfp4_a4w4_stage1_fw
+    from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+    from aiter.utility.fp4_utils import moe_mxfp4_sort
+
+    w1s, w2s, s1s, s2s = experts.a4w4_weights
+    m, h = ids.shape[0], experts.expert_hidden_size
+    topk = ids.shape[1]
+    e_local = experts.num_local_experts
+    block_m, g1, g2 = next(p[1:] for p in _MXMOE_PLAN if m <= p[0])
+    sorted_ids, _, sorted_eids, num_valid, rows = _sort_routes(
+        ids, scores, block_m, _ep_mask(ids.device, local_start, e_local), m_indices=True
+    )
+    a1, a1s = quantize_rows(x) if quantized is None else quantized
+    a1s = moe_mxfp4_sort(
+        a1s[:m].view(m, 1, -1),
+        sorted_ids=sorted_ids,
+        num_valid_ids=num_valid,
+        token_num=m,
+        block_size=block_m,
+    )
+    inter, inter_scale = _mxfp4_a4w4_stage1_fw(
+        a1, w1s, w2s, sorted_ids, sorted_eids, num_valid, None, topk, block_m=block_m, a1_scale=a1s,
+        w1_scale=s1s, kernelName1=g1, m_indices=rows,
+    )  # fmt: skip
+    y = torch.empty((m, topk, h), dtype=torch.bfloat16, device=ids.device)
+    _flydsl_v2_stage2_per_slot(
+        y, parse_flydsl_v2_gemm2_kernel(g2), inter, w2s, sorted_ids, sorted_eids, num_valid, topk, model_dim=h,
+        inter_dim=experts.intermediate_size, num_experts=e_local, w2_scale=s2s, a2_scale=inter_scale,
+        sorted_weights=_unit_weights(sorted_ids.numel(), ids.device), bias2=None, block_m=block_m, is_ep=True,
+        use_valid_token_count=False,
+    )  # fmt: skip
+    return y.view(m * topk, h)
+
+
+def run_a4w4(
+    x, scores, ids, experts, local_start, norm_weight, eps, gain, *, quantized=None
+):
+    """a4w4 prefill experts of this rank, finalized; ``quantized`` = (fp4, scales) replaces ``x``."""
+    y = run_a4w4_experts(x, scores, ids, experts, local_start, quantized=quantized)
     return _finalize_per_slot(
-        y, norm_weight, scores, ids, local_start, e_local, eps, gain
+        y,
+        norm_weight,
+        scores,
+        ids,
+        local_start,
+        experts.num_local_experts,
+        eps,
+        gain,
     )
 
 
