@@ -3595,10 +3595,18 @@ def test_internal_eviction_cleanup_discards_the_pending_request(
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
-@pytest.mark.parametrize("pin_ancestor", [False, True])
+@pytest.mark.parametrize(
+    "component, pin_ancestor, restore_parent",
+    [
+        (ComponentType.MAMBA, False, False),
+        (ComponentType.MAMBA, True, False),
+        (ComponentType.MAMBA, False, True),
+        (ComponentType.SWA, False, False),
+        (ComponentType.SWA, True, False),
+    ],
+)
 def test_aux_host_reclaim_uses_its_own_load_back_sources(
-    backend, component, pin_ancestor
+    backend, component, pin_ancestor, restore_parent
 ):
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -3646,7 +3654,7 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     core.is_write_back = True
     _, parent_aux = _complete_backup(core, parent)
     expected_free = parent_aux[component][0].host_indices.tolist()
-    _complete_backup(core, child)
+    _, child_aux = _complete_backup(core, child)
     for node in (child, parent):
         _accumulate_step(core.demote(node), {}, {}, {})
     assert core.component_has_host_value_only(parent, component)
@@ -3667,6 +3675,9 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     extra_lock = (
         core.inc_host_lock_ref(parent).to_dec_params() if pin_ancestor else None
     )
+    if restore_parent:
+        # Another request restores the checkpoint while Full is still in flight.
+        _mamba_insert(core, [1, 2], [301, 302], 203)
     core.sanity_check([], [(child, child)])
 
     tracker, host_frees = {}, {}
@@ -3677,6 +3688,9 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     assert [value.tolist() for value in host_frees.get(component, [])] == (
         [] if pin_ancestor else [expected_free]
     )
+    if restore_parent:
+        assert core.get_component_device_value(parent, component).tolist() == [203]
+        assert core.write_back_duplicate_reclaim_digest == (parent + 1) * 3 + component
     assert core.is_backuped(parent) and core.is_backuped(child)
     core.sanity_check([], [(child, child)])
 
@@ -3685,6 +3699,23 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     core.finish_load_back(child)
     if extra_lock is not None:
         core.dec_host_lock_ref(parent, extra_lock)
+    if component == ComponentType.MAMBA:
+        # The child now owns a device copy. Only its redundant slot should
+        # be returned, even when the ancestor's sole host copy is available.
+        tracker, device_frees, host_frees = {}, {}, {}
+        _accumulate_step(
+            core.drive_host_eviction(component, amount),
+            tracker,
+            device_frees,
+            host_frees,
+        )
+        assert tracker[component] == amount
+        assert not device_frees
+        assert [value.tolist() for value in host_frees[component]] == [
+            child_aux[component][0].host_indices.tolist()
+        ]
+        core.sanity_check([], [])
+
     tracker, host_frees = {}, {}
     _accumulate_step(
         core.drive_host_eviction(component, amount), tracker, {}, host_frees

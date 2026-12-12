@@ -576,6 +576,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         let node = tree_core.arena.node(node_id);
         let mut freed = 0;
         let mut host_freed = 0;
+        if node.has_device_value(MAMBA) && node.has_host_value(MAMBA) {
+            tree_core.mamba_host_duplicates -= 1;
+        }
 
         // Device layer
         if target.contains(EvictLayer::Device) && node.has_device_value(MAMBA) {
@@ -931,6 +934,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     let node = tree_core.arena.node_mut(node_id);
                     if !node.has_host_value(MAMBA) {
                         node.set_host_value(MAMBA, host_indices.copy());
+                        if node.has_device_value(MAMBA) {
+                            tree_core.mamba_host_duplicates += 1;
+                        }
                     }
                 }
             }
@@ -1001,7 +1007,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 tree_core
                     .arena
                     .set_host_value(target, MAMBA, host_indices.copy());
-                if !tree_core.arena.has_device_value(target, MAMBA) {
+                if tree_core.arena.has_device_value(target, MAMBA) {
+                    tree_core.mamba_host_duplicates += 1;
+                } else {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {
                         host_lru.insert_mru(target);
@@ -1010,6 +1018,55 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 if let Some(insert_result) = insert_result {
                     insert_result.mamba_exist = false;
                 }
+            }
+        }
+    }
+
+    /// Reclaim redundant host slots before evicting host-only Mamba states.
+    fn reclaim_coexisting_host_values(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        num_tokens: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        // Prefer hot device states. Keep backups of imminent demotions until
+        // other duplicates run out, as Full does.
+        for spare_imminent_demotes in [true, false] {
+            if tree_core.mamba_host_duplicates == 0 || tracker[&MAMBA] >= num_tokens {
+                break;
+            }
+            let mut deferred = false;
+            let candidates: Vec<_> = tree_core
+                .device_lru_list(MAMBA)
+                .iter()
+                .filter(|&id| tree_core.arena.has_host_value(id, MAMBA))
+                .take(tree_core.mamba_host_duplicates)
+                .filter(|&id| {
+                    !tree_core.arena.node(id).write_back_queued
+                        && tree_core.can_reclaim_coexisting_host_value_(id, MAMBA)
+                })
+                .filter(|&id| {
+                    let spare = spare_imminent_demotes && tree_core.is_device_walk_candidate_(id);
+                    deferred |= spare;
+                    !spare
+                })
+                .take(num_tokens - tracker[&MAMBA])
+                .collect();
+            for node_id in candidates {
+                tree_core.release_coexisting_host_value_(
+                    node_id,
+                    MAMBA,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                );
+            }
+            if !deferred {
+                break;
             }
         }
     }

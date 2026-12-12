@@ -16,8 +16,10 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.unified_cache.cache_action import MambaEvictExcessPathStates
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.unified_cache.components.mamba import (
     MambaComponent,
 )
@@ -52,6 +54,7 @@ class _FakeTreeCore:
             )
         }
         self.mamba_path_cap_counts_host = False
+        self.mamba_host_duplicates = 0
         self.evicted = []
         self.cascaded = []
         # No joint token/window LRU: this tree keeps no window.
@@ -100,6 +103,15 @@ def _build_unified_chain(cap, length=3):
         nodes.append(node)
         parent = node
     return component, nodes, core, cache
+
+
+def _backup_mamba(component, node, slot):
+    component.commit_hicache_transfer(
+        node,
+        CacheTransferPhase.BACKUP_HOST,
+        [PoolTransfer(name=PoolName.MAMBA, host_indices=torch.tensor([slot]))],
+        cache_actions=[],
+    )
 
 
 class TestMambaPathStateCap(unittest.TestCase):
@@ -155,7 +167,7 @@ class TestMambaPathStateCap(unittest.TestCase):
     def test_unified_cache_preserves_existing_host_backup(self):
         component, nodes, core, cache = _build_unified_chain(cap=2)
         mamba_data = nodes[0].component_data[ComponentType.MAMBA]
-        mamba_data.host_value = torch.tensor([10])
+        _backup_mamba(component, nodes[0], 10)
 
         device_frees = defaultdict(list)
         host_frees = defaultdict(list)
@@ -165,6 +177,7 @@ class TestMambaPathStateCap(unittest.TestCase):
         )
         self.assertEqual(cache_actions, [])
 
+        self.assertEqual(core.mamba_host_duplicates, 0)
         self.assertIsNone(mamba_data.value)
         self.assertIsNotNone(mamba_data.host_value)
         self.assertTrue(core.host_lru_lists[ComponentType.MAMBA].in_list(nodes[0]))
@@ -178,7 +191,7 @@ class TestMambaPathStateCap(unittest.TestCase):
         core.component_evictable_size_[ComponentType.MAMBA] -= 1
         host_only.host_value = torch.tensor([10])
         core.host_lru_lists[ComponentType.MAMBA].insert_mru(nodes[0])
-        nodes[1].component_data[ComponentType.MAMBA].host_value = torch.tensor([11])
+        _backup_mamba(component, nodes[1], 11)
         return component, nodes, core
 
     def test_unified_cache_counts_and_frees_host_copies_when_counting_host(self):
@@ -194,6 +207,7 @@ class TestMambaPathStateCap(unittest.TestCase):
                 self.assertEqual(
                     [v.item() for v in device_frees[ComponentType.MAMBA]], [1]
                 )
+                self.assertEqual(core.mamba_host_duplicates, 0)
                 freed_host = [v.item() for v in host_frees[ComponentType.MAMBA]]
                 host_lru = core.host_lru_lists[ComponentType.MAMBA]
                 if counts_host:
@@ -251,12 +265,14 @@ class TestMambaPathStateCap(unittest.TestCase):
                 component.host_only_checkpoint = True
                 core.mamba_path_cap_counts_host = counts_host
                 both = nodes[0].component_data[ComponentType.MAMBA]
-                both.host_value = torch.tensor([10])
+                _backup_mamba(component, nodes[0], 10)
+                self.assertEqual(core.mamba_host_duplicates, 1)
                 device_frees = defaultdict(list)
                 host_frees = defaultdict(list)
                 component._evict_excess_path_states(
                     nodes[-1], device_frees, host_frees, []
                 )
+                self.assertEqual(core.mamba_host_duplicates, 0)
                 self.assertIsNone(both.value)
                 self.assertEqual(
                     [v.item() for v in device_frees[ComponentType.MAMBA]], [0]
