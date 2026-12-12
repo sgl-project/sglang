@@ -210,6 +210,9 @@ jobs:
         python3 scripts/install_quant_videogen.py
         uv pip install --no-deps "loguru>=0.7" "termcolor>=2.3"
         uv pip install --no-deps comfy-kitchen==0.2.36
+        # VAR-Q's pure-Python CPU codec path, pinned; lets the real-provider
+        # CPU contract tests run. The CUDA extension is not built here.
+        uv pip install --no-deps "VAR-Q @ git+https://github.com/lujiaji/VAR-Q.git@93f7f3f6021f66f10831d26a683b2f8653a91472"
     secrets: inherit
 
   multimodal-gen-unit-test-b300:
@@ -225,6 +228,9 @@ jobs:
       caller_inputs: ${{ toJson(inputs) }}
       job_timeout_minutes: 120
       run_timeout_minutes: 60
+      pre_suite_commands: |
+        # Same pinned VAR-Q package as the H100 unit lane (CPU codec path).
+        uv pip install --no-deps "VAR-Q @ git+https://github.com/lujiaji/VAR-Q.git@93f7f3f6021f66f10831d26a683b2f8653a91472"
     secrets: inherit
 
   diffusion-coverage-check:
