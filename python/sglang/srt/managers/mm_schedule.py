@@ -765,14 +765,30 @@ def _plan_frame_groups(
     split = [_can_split_video(item) for item in items]
     if not any(split):
         return None
+    chunk_start = req_info.extend_prefix_len
+    chunk_end = chunk_start + req_info.extend_seq_len
+    # Batch complete clips together in eager mode. Keep graph shapes and an
+    # explicit per-call patch budget under the frame-group packer's control.
+    if (
+        len(items) > 1
+        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        and envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is None
+    ):
+        for i, item in enumerate(items):
+            if (
+                split[i]
+                and item.offsets[0][0] >= chunk_start
+                and item.offsets[-1][1] < chunk_end
+            ):
+                split[i] = False
     return _FrameGroupRequest(
         req_idx=req_info.req_idx,
         owner_rid=owner_rid,
         items=items,
         split=split,
         temporal_patches_per_group=temporal_patches,
-        chunk_start=req_info.extend_prefix_len,
-        chunk_end=req_info.extend_prefix_len + req_info.extend_seq_len,
+        chunk_start=chunk_start,
+        chunk_end=chunk_end,
     )
 
 

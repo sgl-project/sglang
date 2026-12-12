@@ -685,6 +685,25 @@ def test_a_subclass_does_not_inherit_the_frame_group_declaration():
     assert model.call_rows == [GROUPS * GROUP_ROWS] * len(VIDEO_CHUNKS)
 
 
+@pytest.mark.parametrize("partial_last", [False, True])
+def test_complete_clips_share_one_eager_call_in_a_video_chunk(partial_last):
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _FrameGroupModel()
+    videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(5)]
+    # Each clip has two spans at 2-5 and 8-11 relative to its start.
+    length = 54 if partial_last else 60
+    with (
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
+    ):
+        actual = _run_video_chunk(model.get_video_feature, videos, 0, length)
+
+    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, length)])
+    assert model.call_items == ([4, 1] if partial_last else [5])
+    assert sum(model.call_rows) == (9 if partial_last else 10) * GROUP_ROWS
+
+
 @pytest.mark.parametrize("cache_bytes, split", [(2048, True), (3072, False)])
 def test_whether_videos_fit_the_cache_is_judged_by_their_combined_entry(
     cache_bytes, split
