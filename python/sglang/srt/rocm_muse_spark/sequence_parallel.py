@@ -35,6 +35,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
+    fp8_prefill_gemm_into,
     quantize_head_rows_fp8,
     quantize_rows_fp8,
 )
@@ -61,6 +62,7 @@ _PREFILL_SP = envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 _PREFILL_ULYSSES = envs.SGLANG_ROCM_MUSE_PREFILL_ULYSSES.get()
 _ULYSSES_LOCAL_GATE = envs.SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE.get()
 _ULYSSES_PIPELINE = envs.SGLANG_ROCM_MUSE_ULYSSES_PIPELINE.get()
+PREFILL_FP8_HIPBLASLT = envs.SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT.get()
 _comm_stream = None
 _VERIFY_SP = os.environ.get("SGLANG_ROCM_MUSE_VERIFY_SP", "1") == "1"
 # From 128-row verify widths; narrower ones keep the all-reduce path.
@@ -720,7 +722,7 @@ def ulysses_attention(
     if attention.ulysses_o_fp8 is not None:
         # The row quantization reads the head blocks in place, no transposed copy.
         xq, xs = quantize_head_rows_fp8(heads)
-        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8)
+        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8, PREFILL_FP8_HIPBLASLT)
     heads = heads.transpose(0, 1).reshape(shard_rows, -1)
     return F.linear(heads, attention.ulysses_o_weight)
 
@@ -728,7 +730,9 @@ def ulysses_attention(
 def _qkv_projection(attention, x, x_fp8) -> torch.Tensor:
     if attention.ulysses_qkv_fp8 is not None:
         xq, xs = x_fp8 if x_fp8 is not None else quantize_rows_fp8(x)
-        return fp8_prefill_gemm(xq, xs, attention.ulysses_qkv_fp8)
+        return fp8_prefill_gemm(
+            xq, xs, attention.ulysses_qkv_fp8, PREFILL_FP8_HIPBLASLT
+        )
     return F.linear(x, attention.ulysses_qkv_weight)
 
 
@@ -745,18 +749,9 @@ def _o_projection(attention, heads: torch.Tensor, gate: torch.Tensor) -> torch.T
     heads = _gated_heads(attention, heads, gate)
     if attention.ulysses_o_fp8 is not None:
         xq, xs = quantize_head_rows_fp8(heads)
-        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8)
+        return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8, PREFILL_FP8_HIPBLASLT)
     rows = heads.shape[1]
     return F.linear(heads.transpose(0, 1).reshape(rows, -1), attention.ulysses_o_weight)
-
-
-def _fp8_prefill_gemm_into(out, xq, xs, fp8_weight) -> None:
-    """``fp8_prefill_gemm`` written into ``out``, a row block of a preallocated output: the same aiter CK call
-    (no tuned config for these shapes, so no split-K)."""
-    from aiter import gemm_a8w8_ck
-
-    wq, ws = fp8_weight
-    gemm_a8w8_ck(xq, wq, xs.view(-1, 1), ws.view(-1, 1), out, None, 0)
 
 
 def _ulysses_attention_local_gate(
@@ -798,8 +793,10 @@ def _ulysses_chunk_plan(
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]] | None:
     """(QKV-side, output-side) row ranges of the pipelined Ulysses shard, or None when it runs unchunked. FP8
     projections only: aiter's CK FP8 GEMM runs one kernel config for every M >= 1024 (no tuned rows for these
-    shapes) and the gfx1250 MXFP8 GEMM one per weight shape, so chunk rows are bit-identical to whole-shard rows,
-    while hipBLASLt picks its BF16 algorithm per M.
+    shapes) and the gfx1250 MXFP8 GEMM one per weight shape, while hipBLASLt picks its BF16 algorithm per M. A chunk
+    at a ``HIPBLASLT_ROWS`` width runs hipBLASLt's row-wise FP8 GEMM where the whole shard runs CK (with
+    ``PREFILL_FP8_HIPBLASLT``; e.g. a 4096-row shard's QKV chunks of 2560 + 1536 rows), so its rows can be one BF16
+    ulp off the whole-shard rows; chunks that stay on CK are bit-identical to them.
     Every chunk keeps at least 1024 rows."""
     if not (
         _ULYSSES_PIPELINE
@@ -828,8 +825,9 @@ def _ulysses_attention_pipelined(
     attention, x, x_fp8, positions, forward_batch, sp: SPShape, group, plan
 ) -> torch.Tensor:
     """``_ulysses_attention_local_gate`` with both all-to-alls cut into row chunks of the shard (``plan``): every
-    chunk's projections are row-local, so the result is bit-identical while the side stream moves one chunk as the
-    main stream projects another."""
+    chunk's projections are row-local, so the result equals the unchunked one (up to one BF16 ulp in the projections
+    where a chunk runs on hipBLASLt and the whole shard on CK, see ``_ulysses_chunk_plan``) while the side stream
+    moves one chunk as the main stream projects another."""
     qkv_chunks, o_chunks = plan
     recv, gates = _pipelined_qkv_all_to_all(
         attention, x, x_fp8, group, qkv_chunks=qkv_chunks, o_chunks=o_chunks
@@ -857,7 +855,9 @@ def _pipelined_qkv_all_to_all(attention, x, x_fp8, group, qkv_chunks, o_chunks):
     recv.record_stream(comm)
     gates = [x.new_empty((world, hi - lo, attention.q_size)) for lo, hi in o_chunks]
     for lo, hi in qkv_chunks:
-        qkv = fp8_prefill_gemm(xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8)
+        qkv = fp8_prefill_gemm(
+            xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8, PREFILL_FP8_HIPBLASLT
+        )
         qkv = qkv.view(hi - lo, world, -1)
         send = qkv.new_empty((world, hi - lo, qkv_width))
         _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
@@ -905,7 +905,9 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
         heads.record_stream(main)
         xq, xs = quantize_head_rows_fp8(_gated_heads(attention, heads, gate))
         # Written in place: a per-chunk copy runs at a sixth of its speed next to the RCCL kernels.
-        _fp8_prefill_gemm_into(result[lo:hi], xq, xs, attention.ulysses_o_fp8)
+        fp8_prefill_gemm_into(
+            result[lo:hi], xq, xs, attention.ulysses_o_fp8, PREFILL_FP8_HIPBLASLT
+        )
     return result
 
 
