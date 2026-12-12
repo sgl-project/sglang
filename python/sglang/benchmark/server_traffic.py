@@ -846,9 +846,8 @@ def run_benchmark(
     get_request: Callable = get_request,
     calculate_metrics: Callable = calculate_metrics,
 ):
-    """Run the benchmark ``args_`` describes. ``get_request`` paces the requests
-    and ``calculate_metrics`` summarizes their outputs; a caller may pass its own
-    with the same signatures. The Rust client uses neither."""
+    """A caller may replace ``get_request`` and ``calculate_metrics`` with
+    functions of the same signatures; the Rust client uses neither."""
     if isinstance(args_, TrafficArgs):
         # A copy, so resolving the port, the model and the like leaves the
         # caller's options as they were.
@@ -1055,8 +1054,7 @@ def run_benchmark(
 
 
 def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> TrafficArgs:
-    """Parse and check the command line. A ``parser_class`` subclass may extend
-    the flags' choices or defaults through ``add_argument``."""
+    """A ``parser_class`` subclass may extend choices or defaults in ``add_argument``."""
     parser = parser_class(description="Benchmark the online serving throughput.")
     TrafficArgs.add_cli_args(parser)
     args = TrafficArgs.from_cli_args(parser.parse_args())

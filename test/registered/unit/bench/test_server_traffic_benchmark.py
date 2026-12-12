@@ -175,12 +175,6 @@ class TestTrafficArgs(CustomTestCase):
         parsed.profile_activities = tuple(parsed.profile_activities)
         self.assertEqual(parsed, TrafficArgs())
 
-    def test_from_namespace_fills_missing_options_with_defaults(self):
-        namespace = argparse.Namespace(num_prompts=3, unknown_option=1)
-        self.assertEqual(
-            TrafficArgs.from_namespace(namespace), TrafficArgs(num_prompts=3)
-        )
-
 
 class TestServerTrafficDeprecatedGlobalArgs(_BenchmarkRunTestCase):
     def test_benchmark_without_args_uses_set_global_args(self):

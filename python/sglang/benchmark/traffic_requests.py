@@ -50,8 +50,6 @@ def args_or_global(args: Optional["TrafficArgs"]) -> "TrafficArgs":
 
 
 def set_global_args(args_: argparse.Namespace):
-    """Deprecated: pass a ``TrafficArgs`` as ``benchmark(args=...)`` or
-    ``RequestFuncInput(args=...)`` instead."""
     warnings.warn(
         "set_global_args is deprecated and will be removed in a future release; "
         "pass a TrafficArgs as benchmark(args=...) or RequestFuncInput(args=...).",
