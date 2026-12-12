@@ -39,6 +39,8 @@ from sglang.srt.disaggregation.kv_events import (
     StorageMedium,
 )
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_decode
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -48,6 +50,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
@@ -1097,6 +1100,81 @@ class TestRadixCache(CustomTestCase):
         # Should have called free_segment and reduced size
         mock_allocator.free_segment.assert_called()
         self.assertLess(cache.total_size(), initial_size)
+
+    def test_paged_decode_only_evicts_for_new_pages(self):
+        page_size = 64
+        cached_tokens = 4 * page_size
+        key = RadixKey(array("q", range(cached_tokens)))
+        device = get_device()
+        for free_pages, crosses_boundary in ((0, False), (1, True), (0, True)):
+            with self.subTest(free_pages=free_pages, crosses_boundary=crosses_boundary):
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=cached_tokens + (2 + free_pages) * page_size,
+                    page_size=page_size,
+                    dtype=torch.float16,
+                    device=device,
+                    kvcache=None,
+                    need_sort=True,
+                )
+                req_pool = ReqToTokenPool(
+                    size=2,
+                    row_width=page_size + 1,
+                    device=device,
+                    enable_memory_saver=False,
+                )
+                cache = RadixCache(
+                    CacheInitParams(
+                        disable=False,
+                        req_to_token_pool=req_pool,
+                        token_to_kv_pool_allocator=allocator,
+                        page_size=page_size,
+                    )
+                )
+                cache.insert(
+                    InsertParams(key=key, value=allocator.alloc(cached_tokens))
+                )
+                running_slots = allocator.alloc(2 * page_size).view(2, page_size)
+                match = MatchPrefixParams(key=key)
+                self.assertEqual(
+                    cache.match_prefix(match).device_prefix_len, cached_tokens
+                )
+                self.assertEqual(allocator.available_size(), free_pages * page_size)
+
+                # The first request may need a fresh page. The second always
+                # writes into the tail it already owns.
+                seq_lens_cpu = torch.tensor([page_size + int(crosses_boundary), 4])
+                seq_lens = seq_lens_cpu.to(device)
+                batch_indices = torch.arange(2, device=device)
+                last_loc = running_slots[batch_indices, seq_lens - 2]
+                rows = batch_indices + 1
+                fused_write = allocator.supports_fused_decode_write
+                if fused_write:
+                    req_pool.write((rows, seq_lens - 2), last_loc.to(torch.int32))
+                out = alloc_paged_token_slots_decode(
+                    cache,
+                    seq_lens,
+                    seq_lens_cpu,
+                    None if fused_write else last_loc,
+                    req_to_token_write=(req_pool.req_to_token, rows)
+                    if fused_write
+                    else None,
+                )
+                if fused_write:
+                    self.assertTrue(
+                        torch.equal(
+                            req_pool.req_to_token[rows, seq_lens - 1],
+                            out.to(torch.int32),
+                        )
+                    )
+
+                self.assertEqual(out[1].item(), last_loc[1].item() + 1)
+                if crosses_boundary:
+                    self.assertEqual(out[0].item() % page_size, 0)
+                    self.assertNotIn(out[0].item(), running_slots[0].tolist())
+                else:
+                    self.assertEqual(out[0].item(), last_loc[0].item() + 1)
+                remaining = 0 if crosses_boundary and free_pages == 0 else cached_tokens
+                self.assertEqual(cache.match_prefix(match).device_prefix_len, remaining)
 
     def test_page_alignment_boundary(self):
         """Test page alignment with different sizes."""
