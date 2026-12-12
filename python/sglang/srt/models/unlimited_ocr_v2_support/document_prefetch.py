@@ -107,6 +107,9 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
             return None
         return emb
 
+    def holds_for(self, rid: Optional[str], item_key: Optional[bytes]) -> bool:
+        return item_key in self._owned.get(rid, ())
+
     def encode_ahead(
         self,
         *,
