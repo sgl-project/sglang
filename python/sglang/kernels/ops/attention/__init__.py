@@ -819,6 +819,17 @@ for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
     )
 del _mod, _fn, _desc
 
+# Qwen4 DFlash2 on gfx950: the causal 8-row draft block extend (FP8 or BF16 prefix cache, split-KV, head_dim
+# 128) the Triton draft backend dispatches to by shape; registered for inventory.
+register_kernel(
+    KernelSpec(
+        op="attention.dflash_causal_block_gfx950",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dflash_causal_block_gfx950:dflash_causal_block_gfx950",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 _MUSE_SPARK_GFX950_FLYDSL_KERNELS = [
     (
