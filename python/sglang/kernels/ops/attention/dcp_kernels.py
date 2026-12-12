@@ -611,6 +611,8 @@ def _dcp_lse_combine_kernel(
     out_stride_B,
     out_stride_H,
     out_stride_D,
+    out_lse_stride_B,
+    out_lse_stride_H,
     N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     IS_BASE_E: tl.constexpr,
@@ -682,7 +684,10 @@ def _dcp_lse_combine_kernel(
             global_lse = tl.log(weight_sum) + lse_max
         else:
             global_lse = tl.log2(weight_sum) + lse_max
-        out_lse_offset = batch_idx * recv_lse_stride_B + head_idx * recv_lse_stride_H
+        # out_lse is a freshly allocated contiguous buffer; its layout must come
+        # from its own strides, not from recv_lse's (callers pass strided and
+        # transposed recv_lse views).
+        out_lse_offset = batch_idx * out_lse_stride_B + head_idx * out_lse_stride_H
         tl.store(out_lse_ptr + out_lse_offset, global_lse)
 
 
@@ -730,6 +735,10 @@ def dcp_lse_combine_triton(
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        # out_lse is only allocated when return_lse=True; the store is compiled
+        # out otherwise, so 0 is a safe placeholder.
+        out_lse.stride(0) if return_lse else 0,
+        out_lse.stride(1) if return_lse else 0,
         N=N,
         HEAD_DIM=D,
         IS_BASE_E=is_lse_base_on_e,
