@@ -60,7 +60,7 @@ class TransferInfo(msgspec.Struct):
 class KVArgsRegisterInfo:
     """A decode rank's buffers and layout, from its REGISTER. Prefill itself
     fills requires_dcp_relayout, the dcp_* fields, dst_homogeneous_mem_kind,
-    kv_xfer_segments and unified_layout_error while preparing transfers."""
+    kv_xfer_segments and layout_error while preparing transfers."""
 
     room: str
     endpoint: str
@@ -94,4 +94,5 @@ class KVArgsRegisterInfo:
     dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
-    unified_layout_error: Optional[str] = None
+    layout_error: Optional[str] = None
+    dst_dsa_kv_format: Optional[str] = None

@@ -669,6 +669,16 @@ class HiSparseCoordinator:
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
+                tail_slots = self.mem_pool_device.index_kpool - 1
+                if tail_slots and _is_xpu:
+                    raise ValueError(
+                        "HiSparse KPool tail columns are not supported on XPU yet."
+                    )
+                self.top_k += tail_slots
+                if self.device_buffer_size < self.top_k:
+                    raise ValueError(
+                        "HiSparse device_buffer_size must cover top-k and tail columns."
+                    )
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
