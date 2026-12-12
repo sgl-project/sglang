@@ -26,6 +26,9 @@ from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
+from sglang.srt.speculative.dflash_sampling_torch import (
+    compute_dflash_sampling_verify_torch,
+)
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
 
@@ -62,9 +65,8 @@ _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
 
 
 # DFlash does not run sampling verify on NPU, even where the op exists.
-_DFLASH_SAMPLING_VERIFY_AVAILABLE = (
-    tree_speculative_sampling_target_only is not None and not _is_npu
-)
+# Backends without a dedicated kernel use the pure-PyTorch linear-chain fallback.
+_DFLASH_SAMPLING_VERIFY_AVAILABLE = not _is_npu
 
 
 def is_dflash_sampling_verify_available() -> bool:
@@ -1126,6 +1128,22 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
         raise ValueError(
             "uniform_samples_for_final_sampling shape mismatch. "
             f"Expected {(bs,)}, got {tuple(uniform_samples_for_final_sampling.shape)}."
+        )
+
+    # The kernel stays wherever verify_sampling resolves one; the fallback is the
+    # only path elsewhere (CPU, XPU, ROCm without gfx95, out-of-tree platforms).
+    if tree_speculative_sampling_target_only is None:
+        return compute_dflash_sampling_verify_torch(
+            candidates=candidates,
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            max_top_k=max_top_k,
+            uniform_top_k_value=uniform_top_k_value,
+            threshold_single=threshold_single,
+            threshold_acc=threshold_acc,
+            uniform_samples=uniform_samples,
+            uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
+            use_sparse_topk=use_sparse_topk,
         )
 
     # Cached across steps, and `correct_len` below aliases `accept_token_num`,
