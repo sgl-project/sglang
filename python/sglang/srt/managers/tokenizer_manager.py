@@ -1206,28 +1206,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
-    def _shares_kv_handshake_room(self, obj: GenerateReqInput) -> bool:
-        # The n>1 fan-out copies one bootstrap_room into every sample; only a
-        # request the prefill answers alone or the fake backend registers none.
-        if self.disaggregation_mode not in (
-            DisaggregationMode.PREFILL,
-            DisaggregationMode.DECODE,
-        ):
-            return False
-        if obj.parallel_sample_num == 1:
-            return False
-        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
-        if transfer_backend == TransferBackend.FAKE:
-            return False
-        return not all(
-            lacks_decode_peer(
-                obj[i],
-                disaggregation_mode=self.disaggregation_mode,
-                transfer_backend=transfer_backend,
-            )
-            for i in range(obj.batch_size)
-        )
-
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1246,12 +1224,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 "max_thinking_tokens requires the server to be launched with "
                 "--enable-strict-thinking"
-            )
-
-        if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
-            raise ValueError(
-                "Parallel sampling (n > 1) is not supported under PD "
-                "disaggregation; send n separate requests instead."
             )
 
         self._validate_routed_dp_rank(obj)
@@ -3293,8 +3265,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     pool=self.mm_processor.cudaipc_mmfeature_pool,
                 )
 
-            # Cache the common prefix for parallel sampling
-            for i in range(batch_size):
+            # A PD warmup would open an extra transfer on a sample's room.
+            # Prefill already caches the common prefix while serving the samples.
+            warmup_indices = (
+                range(batch_size)
+                if self.disaggregation_mode
+                not in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE)
+                else ()
+            )
+            for i in warmup_indices:
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release
                 # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
@@ -3342,6 +3321,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for sample_index in range(obj.parallel_sample_num):
                     tmp_obj = copy.copy(objs[i])
                     tokenized_obj = copy.copy(tokenized_objs[i])
+                    # Normalization assigns matching, distinct rooms on P and D.
+                    room = obj.bootstrap_room[i + sample_index * batch_size]
+                    if room is not None:
+                        tmp_obj.bootstrap_room = room
+                        tokenized_obj.bootstrap_room = room
                     tokenized_obj.sampling_params = (
                         tokenized_obj.sampling_params.for_sample(sample_index)
                     )

@@ -1,20 +1,11 @@
-"""TokenizerManager rejects parallel sampling (n > 1) under PD disaggregation.
-
-The n > 1 fan-out copies the first tokenized request for every sample and only
-regenerates the rid, so all n samples (and the cache warm-up) carry the same
-bootstrap_room. On a PD prefill or decode that means n senders or receivers
-share one handshake room: their statuses bleed into each other and the first
-to conclude clears the room under the others. Rejecting the request up front
-gives the client a 400 instead of n racing transfers.
-
-A request that opens no handshake is let through: one with no bootstrap host,
-which the prefill answers alone, and any request on the fake transfer backend.
-"""
+"""PD parallel samples use independent matched rooms without a warmup transfer."""
 
 import asyncio
-import unittest
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -24,6 +15,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
+from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -61,10 +53,10 @@ def _submit(
 
 
 class TestParallelSamplingUnderPD(CustomTestCase):
-    def test_n_gt_1_is_rejected_on_prefill_and_decode(self):
+    def test_n_gt_1_passes_on_prefill_and_decode(self):
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
             with self.subTest(mode=mode.value):
-                with self.assertRaisesRegex(ValueError, "n > 1"):
+                with self.assertRaises(_PastTheGuard):
                     _submit(_make_tm(mode), _request(n=2, bootstrap_host="10.0.0.1"))
 
     def test_n_gt_1_passes_without_disaggregation(self):
@@ -93,5 +85,78 @@ class TestParallelSamplingUnderPD(CustomTestCase):
             )
 
 
+@pytest.mark.parametrize(
+    "mode", [DisaggregationMode.PREFILL, DisaggregationMode.DECODE]
+)
+@pytest.mark.parametrize("rooms", [12345, [12345, 12346], [12345, 12345]])
+@pytest.mark.parametrize("stream", [False, True])
+def test_fanout_uses_all_normalized_rooms_without_warmup(mode, rooms, stream):
+    async def run():
+        request = GenerateReqInput(
+            input_ids=[[1, 2], [3, 4]],
+            sampling_params={"n": 2, "max_new_tokens": 8},
+            bootstrap_host="10.0.0.1",
+            bootstrap_port=8998,
+            bootstrap_room=rooms,
+            stream=stream,
+        )
+        request.normalize_batch_and_arguments()
+        tm = TokenizerManager.__new__(TokenizerManager)
+        tm.disaggregation_mode = mode
+        tm.mm_processor = None
+        tm.rid_to_state = {}
+        sent = []
+
+        def init_state(obj):
+            tm.rid_to_state[obj.rid] = SimpleNamespace(
+                time_stats=MagicMock(), lora_released=False
+            )
+
+        async def tokenize(obj):
+            return SimpleNamespace(
+                rid=obj.rid,
+                input_ids=obj.input_ids,
+                bootstrap_room=obj.bootstrap_room,
+                mm_inputs=None,
+                sampling_params=SamplingParams(**obj.sampling_params),
+            )
+
+        async def send(obj):
+            sent.append(obj)
+
+        async def dispatch(coroutine, *_args):
+            await coroutine
+
+        async def wait(obj, _request, *, state):
+            yield {"meta_info": {"id": obj.rid}}
+
+        tm._init_req_state = init_state
+        tm._tokenize_one_request = tokenize
+        tm._send_one_request = send
+        tm._send_with_disconnect_monitor = dispatch
+        tm._wait_one_response = wait
+        for rid in request.rid:
+            init_state(SimpleNamespace(rid=rid))
+        states = dict(tm.rid_to_state)
+        output = [row async for row in tm._handle_batch_request(request, None, states)]
+        expected = [
+            request.bootstrap_room[i + sample * 2]
+            for i in range(2)
+            for sample in range(2)
+        ]
+        assert len(set(expected)) == 4
+        assert [item.bootstrap_room for item in sent] == expected
+        assert all(item.sampling_params.max_new_tokens == 8 for item in sent)
+        assert len({item.rid for item in sent}) == 4
+        if stream:
+            assert sorted(row["index"] for row in output) == list(range(4))
+        else:
+            assert len(output[0]) == 4
+        return expected
+
+    # Both independently normalized sides must derive the same room identifiers.
+    assert asyncio.run(run()) == asyncio.run(run())
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

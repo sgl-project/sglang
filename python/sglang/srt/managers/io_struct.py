@@ -23,6 +23,7 @@ instead, such as sglang.srt.utils.common.
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import pickle
 import uuid
@@ -1126,7 +1127,27 @@ class GenerateReqInput:
         elif not isinstance(self.bootstrap_room, list):
             self.bootstrap_room = [self.bootstrap_room + i for i in range(num)]
         elif isinstance(self.bootstrap_room, list):
-            self.bootstrap_room = self.bootstrap_room * self.parallel_sample_num
+            if self.parallel_sample_num > 1:
+                # Explicit per-prompt rooms need independent sample namespaces,
+                # even when callers choose adjacent room numbers.
+                self.bootstrap_room = [
+                    (
+                        int.from_bytes(
+                            hashlib.blake2b(
+                                f"sglang:pd-sample:{room}:{index}:{sample}".encode(),
+                                digest_size=8,
+                            ).digest(),
+                            "little",
+                        )
+                        & ((1 << 63) - 1)
+                        if room is not None
+                        else None
+                    )
+                    for sample in range(self.parallel_sample_num)
+                    for index, room in enumerate(self.bootstrap_room)
+                ]
+            else:
+                self.bootstrap_room = list(self.bootstrap_room)
 
         # Normalize bootstrap_pair_key
         if self.bootstrap_pair_key is None:
