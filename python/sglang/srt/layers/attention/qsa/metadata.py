@@ -47,6 +47,19 @@ def build_qsa_row_ranges(
     return row_starts, row_ends, compressed_cu_seqlens
 
 
+class QSAStraddlePlan(msgspec.Struct, frozen=True):
+    """Groups that an extend completes but its prefix started: members before the
+    prefix come from the pending ring, read before this forward overwrites it."""
+
+    ring_slots: torch.Tensor  # [rows * ratio] pending-ring slot of each member
+    chunk_rows: torch.Tensor  # [rows * ratio] packed chunk row of each member
+    from_ring: torch.Tensor  # [rows * ratio] member precedes the prefix
+    rope_positions: torch.Tensor  # [rows * ratio, 3] members' RoPE coordinates
+    write_locs: torch.Tensor  # [rows] compressed slot, or inert slot 0
+    # A completing row's tail reuses the group's ring slots: store after compressing.
+    defer_ring_store: bool
+
+
 class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     """All per-forward metadata consumed specifically by ``QSAIndexer``.
 
@@ -77,7 +90,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     # Parallel per-group arrays for the groups compressed this forward:
     # slot, sequence-local group-end position, and owning metadata row.
     # The first member's token row in this forward's packed tensors is extend only,
-    # where group-aligned chunks keep every member in-chunk; None on paged forwards.
+    # where each planned group lies in the chunk; None on paged forwards.
     write_locs: Optional[torch.Tensor] = None
     compress_group_positions: Optional[torch.Tensor] = None
     compress_sequence_ids: Optional[torch.Tensor] = None
@@ -93,6 +106,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     pending_ring_slots: Optional[torch.Tensor] = None
     compress_group_ring_locs: Optional[torch.Tensor] = None
     extend_rope_matrix: Optional[torch.Tensor] = None
+    straddle_plan: Optional[QSAStraddlePlan] = None
     graph_ring_group_locs: Optional[torch.Tensor] = None
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
