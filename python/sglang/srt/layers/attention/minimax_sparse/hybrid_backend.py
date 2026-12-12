@@ -30,6 +30,9 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
         # Let the sparse decode reuse the dense paged backend (page table + workspace).
         self.sparse.dense_backend = dense_backend
         self._builds_dense_metadata = not sparse_backend.skips_unused_dense_metadata()
+        self.needs_cpu_seq_lens = sparse_backend.needs_cpu_seq_lens or (
+            self._builds_dense_metadata and dense_backend.needs_cpu_seq_lens
+        )
         self.extend_dummy_seqs_capped_by_req_pool = getattr(
             dense_backend, "extend_dummy_seqs_capped_by_req_pool", False
         ) or getattr(sparse_backend, "extend_dummy_seqs_capped_by_req_pool", False)
