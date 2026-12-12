@@ -5,7 +5,7 @@ metatags:
 ---
 ## Benchmark
 
-SGLang provides four benchmark tools that operate at different levels of the stack. The table below summarizes their key differences:
+SGLang provides three benchmark tools that operate at different levels of the stack. The table below summarizes their key differences:
 
 <table>
   <thead>
@@ -18,25 +18,19 @@ SGLang provides four benchmark tools that operate at different levels of the sta
   </thead>
   <tbody>
     <tr>
-      <td><code>bench_serving</code></td>
+      <td><code>server_traffic</code></td>
       <td>Yes (async HTTP client to a running server)</td>
       <td>Yes (indirectly, via server)</td>
       <td>Realistic online serving benchmarks with latency metrics (TTFT, TPOT, ITL)</td>
     </tr>
     <tr>
-      <td><code>bench_one_batch_server</code></td>
+      <td><code>server_batch</code></td>
       <td>Yes (sends HTTP requests to a running server)</td>
       <td>Yes (indirectly, via server)</td>
       <td>End-to-end single-batch latency including HTTP and scheduler overhead</td>
     </tr>
     <tr>
-      <td><code>bench_offline_throughput</code></td>
-      <td>No</td>
-      <td>Yes (directly uses <code>Engine</code> in-process)</td>
-      <td>Maximum throughput measurement without HTTP overhead</td>
-    </tr>
-    <tr>
-      <td><code>bench_one_batch</code></td>
+      <td><code>model_batch</code></td>
       <td>No</td>
       <td>No (directly calls <code>ModelRunner</code>)</td>
       <td>Kernel-level latency profiling of a single static batch</td>
@@ -44,34 +38,34 @@ SGLang provides four benchmark tools that operate at different levels of the sta
   </tbody>
 </table>
 
-Use `bench_serving` by default unless there are specific needs.
+Use `server_traffic` by default.
 
-**`bench_serving`** is an async HTTP load-testing client that sends requests at controlled rates with configurable concurrency to a running server. It measures realistic online serving metrics including time-to-first-token (TTFT), time-per-output-token (TPOT), inter-token latency (ITL), and throughput. Use `num-prompts >= 5 * max-concurrency` to measure steady-state performance. Launch a server with `sglang.launch_server` first.
+**`server_traffic`** is an async HTTP client that sends requests to a running server at a controlled rate and concurrency, and reports TTFT, TPOT, ITL, and throughput. Use `num-prompts >= 5 * max-concurrency` for steady-state numbers.
 
   ```bash Command
-  python3 -m sglang.benchmark.serving --backend sglang --max-concurrency 16 --num-prompts 80 --random-input-len 256 --random-output-len 32 --dataset-name random
+  python3 -m sglang.benchmark.server_traffic --backend sglang --max-concurrency 16 --num-prompts 80 --random-input-len 256 --random-output-len 32 --dataset-name random
   ```
 
-**`bench_one_batch_server`** sends a single batch as one HTTP request to a running server. Due to only having a single batch, the server is never in a steady-state and metrics will be biased. Launch a server with `sglang.launch_server` first.
+  For maximum offline throughput, send all prompts at once: `--request-rate inf` and no `--max-concurrency`.
 
   ```bash Command
-  python3 -m sglang.benchmark.one_batch_server --base-url http://127.0.0.1:30000 --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32
+  python3 -m sglang.benchmark.server_traffic --backend sglang --num-prompts 10 --request-rate inf
+  ```
+
+**`server_batch`** sends one batch as one HTTP request to a running server. The server never reaches a steady state, so the metrics are biased.
+
+  ```bash Command
+  python3 -m sglang.benchmark.server_batch --base-url http://127.0.0.1:30000 --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32
   ```
 
   - Pass `--enable-multi-batch` and set `--batch-size` to a multiple of the server's `--max-running-requests` to stabilize throughput measurements. Surplus requests are queued by the scheduler and promoted batch-by-batch, amortizing per-request prefill and first-step transients into steady-state decode. Under this flag, only `overall_throughput` is authoritative; `input_throughput`, `output_throughput`, `last_ttft`, and ITL include cross-batch queueing in their denominators and should be treated as informational.
-  - Pass `--disable-ignore-eos` when benchmarking with real prompts, where forcing decode past EOS would shift the output distribution toward gibberish. Requests then early-stop, so the whole-run `output_throughput`/ITL include the decaying-batch tail; the report gains steady-state columns measured only over the window where every request is still decoding (from the last request's first token to the first request's finish). Replay recorded traffic with `--dataset-name sharegpt` or `--dataset-name custom --dataset-path <conversations.jsonl>` (recorded completion lens are ignored; `--output-len` is the shared `max_new_tokens` cap). For OpenAI-format traces with per-request parameters, use `bench_serving`.
+  - Pass `--disable-ignore-eos` with real prompts, where decoding past EOS would push the output toward gibberish. Requests then stop early, so whole-run `output_throughput`/ITL include the decaying-batch tail; the report adds steady-state columns over the window where every request is still decoding (last request's first token to first request's finish). Replay recorded traffic with `--dataset-name sharegpt` or `--dataset-name custom --dataset-path <conversations.jsonl>`; recorded completion lengths are ignored and `--output-len` caps `max_new_tokens`. For OpenAI-format traces with per-request parameters, use `server_traffic`.
   - Pass `--lora-name <name>` to route every prompt through a pre-loaded LoRA adapter. Requires the server to be launched with `--enable-lora --lora-paths <name>=<path>`.
 
-**`bench_offline_throughput`** directly instantiates the `Engine` object in-process (no HTTP server) and submits all requests at once via `engine.generate()`. The engine's scheduler handles batching and execution. This measures maximum achievable throughput without any network overhead.
+**`model_batch`** is the lowest-level tool: it builds a `ModelRunner` and calls `extend()` / `decode()` on one static batch, bypassing the scheduler. Prefill and decode run separately, which eases profiling but makes the metrics unrealistic. Without dynamic batching it can run out of memory at batch sizes a real server handles, since a server chunks prefill. Best for profiling individual kernels.
 
   ```bash Command
-  python3 -m sglang.benchmark.offline_throughput --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --num-prompts 10
-  ```
-
-**`bench_one_batch`** is the lowest-level tool. It directly instantiates a `ModelRunner` and calls `extend()` / `decode()` on a fixed static batch, bypassing the scheduler entirely. The prefill and decode phases are run separately, making profiling easier but rendering the metrics unrealistic. Because there is no dynamic batching, it may run out of memory for batch sizes that a real server can handle (a real server chunks prefill into smaller batches). This is best suited for profiling individual kernel performance.
-
-  ```bash Command
-  python3 -m sglang.benchmark.one_batch --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32
+  python3 -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32
   ```
 
 ## Profile with PyTorch Profiler
@@ -90,7 +84,7 @@ On Ascend NPU, traces use the native `*_ascend_pt/ASCEND_PROFILER_OUTPUT/trace_v
 
 The Diffusion wrapper owns idempotency and instance cleanup. Its `stop_on_error()` method performs local cleanup without adding collectives or background analysis for NPU, logs cleanup errors, and lets the executor preserve the original inference error. Non-NPU trace export and rank selection keep their existing behavior. Background parser status never participates in capture-stop collectives.
 
-### Profile a server with `sglang.benchmark.serving`
+### Profile a server with `sglang.benchmark.server_traffic`
 
 ```bash Command
 # set trace path
@@ -101,21 +95,21 @@ export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
 python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
 
 # send profiling request from client
-python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile
+python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile
 ```
 
-`--profile` calls the `/start_profile` and `/stop_profile` admin endpoints, so the server must be launched with `SGLANG_ADMIN_API_KEY` set (or `--admin-api-key`) and `bench_serving` must be given the same key, which it reads from `SGLANG_ADMIN_API_KEY` (or `--admin-api-key`).
+`--profile` calls the `/start_profile` and `/stop_profile` admin endpoints, so the server and `server_traffic` both need the same key, from `SGLANG_ADMIN_API_KEY` or `--admin-api-key`.
 
-For `bench_serving --profile`, the output directory is selected on the client side from `--profile-output-dir` or `SGLANG_TORCH_PROFILER_DIR` (fallback: `/tmp`), then sent in the `/start_profile` request.
+With `server_traffic --profile`, the client picks the output directory from `--profile-output-dir` or `SGLANG_TORCH_PROFILER_DIR` (fallback: `/tmp`) and sends it in the `/start_profile` request.
 If you call `/start_profile` directly and do not provide `output_dir`, the server uses its own `SGLANG_TORCH_PROFILER_DIR` (fallback: `/tmp`).
 
 Setting `SGLANG_TORCH_PROFILER_DIR` on both server and client is still recommended to avoid confusion about where traces are written.
 
-For more details, please refer to [Bench Serving Guide](./bench_serving).
+See the [Server Traffic Benchmark Guide](./server_traffic) for details.
 
 ### Profile In PD Disaggregation Mode
 
-When profiling in PD disaggregation mode, prefill and decode workers **must be profiled separately** due to torch profiler limitations. The `bench_serving` command provides dedicated options for this:
+In PD disaggregation mode, prefill and decode workers **must be profiled separately** (a torch profiler limitation); `server_traffic` has an option for each:
 
 #### Profile Prefill Workers
 
@@ -132,14 +126,14 @@ python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --d
 sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-urls http://127.0.0.1:30000 http://127.0.0.1:30001 --host 0.0.0.0 --port 8000
 
 # send profiling request targeting prefill workers
-python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000
+python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000
 ```
 
 #### Profile Decode Workers
 
 ```bash Command
 # send profiling request targeting decode workers
-python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001
+python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001
 ```
 
 #### Important Notes
@@ -148,25 +142,22 @@ python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1
 - Both options support multiple worker URLs for multi-instance setups:
   ```bash Command
   # Profile multiple prefill workers
-  python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000 http://127.0.0.1:30002
+  python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000 http://127.0.0.1:30002
 
   # Profile multiple decode workers
-  python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001 http://127.0.0.1:30003
+  python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001 http://127.0.0.1:30003
   ```
 - Make sure `SGLANG_TORCH_PROFILER_DIR` is set on all worker nodes before starting the servers
 - For more details on setting up PD disaggregation, see [PD Disaggregation Guide](../advanced_features/pd_disaggregation)
 
-### Profile a server with `sglang.benchmark.offline_throughput`
+### Profile one batch with `sglang.benchmark.model_batch`
 ```bash Command
 export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 
-# profile one batch with bench_one_batch.py
-# batch size can be controlled with --batch-size argument
-python3 -m sglang.benchmark.one_batch --model-path meta-llama/Llama-3.1-8B-Instruct --batch-size 32 --input-len 1024 --output-len 10 --profile
-
-# profile multiple batches with bench_offline_throughput.py
-python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-8B-Instruct --dataset-name random --num-prompts 10 --profile --mem-frac=0.8
+python3 -m sglang.benchmark.model_batch --model-path meta-llama/Llama-3.1-8B-Instruct --batch-size 32 --input-len 1024 --output-len 10 --profile
 ```
+
+To profile multiple batches, run `server_traffic --request-rate inf --profile` against a running server, as in the server profiling section above.
 
 ### Profile a server with `sglang.profiler`
 
@@ -314,7 +305,7 @@ curl -X POST http://127.0.0.1:30000/start_profile \
   }'
 
 # Terminal 3: Send requests to generate load
-python -m sglang.benchmark.serving --backend sglang --num-prompts 100
+python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 100
 
 # Terminal 2: Stop profiling when done
 curl -X POST http://127.0.0.1:30000/stop_profile \
@@ -403,7 +394,11 @@ RuntimeError: !stack.empty() INTERNAL ASSERT FAILED at "/pytorch/torch/csrc/auto
 This is likely a PyTorch Bug reported in [Bug: vLLM Profiler](https://github.com/vllm-project/vllm/issues/18240) and [Bug: torch.profiler.profile](https://github.com/pytorch/pytorch/issues/101632). As a workaround, you may disable `with_stack` with an environment variable such as follows:
 ```bash Command
 export SGLANG_PROFILE_WITH_STACK=False
-python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-8B-Instruct --dataset-name random --num-prompts 10 --profile --mem-frac=0.8
+export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
+python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
+
+# in another terminal with the same SGLANG_ADMIN_API_KEY, once the server is up
+python -m sglang.benchmark.server_traffic --backend sglang --dataset-name random --num-prompts 10 --request-rate inf --profile
 ```
 
 ### View traces
@@ -418,7 +413,7 @@ client can generate a small trace file (&lt;100MB) by controlling number of prom
 For example, when profiling a server,
 
 ```bash Command
-python -m sglang.benchmark.serving --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 2 --sharegpt-output-len 100 --profile
+python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 2 --sharegpt-output-len 100 --profile
 ```
 
 This command sets the number of prompts to 2 with `--num-prompts` argument and limits the length of output sequences to 100 with `--sharegpt-output-len` argument, which can generate a small trace file for browser to open smoothly.
@@ -447,7 +442,7 @@ Additionally, if you want to locate the SGLang Python source code through the cu
 2. To profile a single batch, use
 
    ```bash Command
-   nsys profile --trace-fork-before-exec=true --cuda-graph-trace=node python3 -m sglang.benchmark.one_batch --model meta-llama/Meta-Llama-3-8B --batch-size 64 --input-len 512
+   nsys profile --trace-fork-before-exec=true --cuda-graph-trace=node python3 -m sglang.benchmark.model_batch --model meta-llama/Meta-Llama-3-8B --batch-size 64 --input-len 512
    ```
 
 3. To profile a server, e.g.
@@ -459,7 +454,7 @@ Additionally, if you want to locate the SGLang Python source code through the cu
    nsys profile --trace-fork-before-exec=true --cuda-graph-trace=node -o sglang.out --delay 60 --duration 70 python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --disable-radix-cache
 
    # client
-   python3 -m sglang.benchmark.serving --backend sglang --num-prompts 1000 --dataset-name random --random-input 1024 --random-output 512
+   python3 -m sglang.benchmark.server_traffic --backend sglang --num-prompts 1000 --dataset-name random --random-input 1024 --random-output 512
    ```
 
    In practice, we recommend users to set `--duration` argument to a large value. Whenever user wants the server to stop profiling. Firstly run:
@@ -539,7 +534,7 @@ This method allows you to control exactly when profiling starts/stops via HTTP A
 
    ```bash Command
    # Terminal 3: Generate workload
-   python -m sglang.benchmark.serving --backend sglang --num-prompts 100
+   python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 100
    ```
 
 4. Profiling will automatically stop after 10 steps (due to `num_steps: 10`). If you hadn't specified `num_steps`, you would need to manually stop it:
@@ -568,7 +563,7 @@ python -m sglang.launch_server \
 nsys profile --trace-fork-before-exec=true \
   --cuda-graph-trace=node \
   -o layerwise_profile \
-  python -m sglang.benchmark.serving --backend sglang --num-prompts 10
+  python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 10
 ```
 
 This approach profiles the entire client execution, including all server interactions. The layerwise NVTX markers will be visible in the Nsight Systems timeline.
@@ -601,7 +596,7 @@ In the Nsight Systems GUI, you'll see:
 2. You can benchmark a model with modified configs (e.g., less layers) by using `--json-model-override-args`. For example, you can benchmark a model with only 2 layers and 2 kv heads using:
 
    ```bash Command
-   python -m sglang.benchmark.one_batch --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32 --load-format dummy --json-model-override-args '{"num_hidden_layers": 1, "num_key_value_heads": 1}'
+   python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3.1-8B-Instruct --batch-size 32 --input-len 256 --output-len 32 --load-format dummy --json-model-override-args '{"num_hidden_layers": 1, "num_key_value_heads": 1}'
    ```
 
 3. You can use `--python-backtrace=cuda` to see python call stack for all CUDA kernels, as in PyTorch Profiler. (Caveat: this can cause inaccurately long kernel runtimes for CUDA event based timing)
