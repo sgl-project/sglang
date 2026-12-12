@@ -843,6 +843,98 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         )
 
+    def test_deterministic_fa3_fp8_selection(self):
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        for sm, dtype, expected in (
+            (80, "bf16", "fa3"),
+            (89, "fp8_e4m3", "triton"),
+            (89, "auto", "fa3"),
+            (90, "fp8_e4m3", "fa3"),
+        ):
+            with (
+                self.subTest(sm=sm, dtype=dtype),
+                override_platform(
+                    is_cuda=True,
+                    device_sm=sm,
+                    is_hip=False,
+                    is_xpu=False,
+                    is_sm100=False,
+                    is_sm120=False,
+                ),
+            ):
+                view = SimpleNamespace(
+                    enable_deterministic_inference=True,
+                    attention_backend=None,
+                    kv_cache_dtype=dtype,
+                )
+                self.assertEqual(
+                    _deterministic_attention_backend(view),
+                    {"attention_backend": expected},
+                )
+
+    def test_deterministic_triton_fp8_on_ampere(self):
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        for backend, prefill, decode in (
+            (None, None, None),
+            ("triton", None, None),
+            ("flashinfer", "triton", None),
+            ("flashinfer", None, "triton"),
+            (None, "flashinfer", None),
+        ):
+            view = SimpleNamespace(
+                enable_deterministic_inference=True,
+                kv_cache_dtype="fp8_e4m3",
+                attention_backend=backend,
+                prefill_attention_backend=prefill,
+                decode_attention_backend=decode,
+            )
+            for sm in (80, 86):
+                with (
+                    self.subTest(
+                        sm=sm, backend=backend, prefill=prefill, decode=decode
+                    ),
+                    override_platform(is_cuda=True, device_sm=sm),
+                    self.assertRaisesRegex(ValueError, "fp8_e4m3.*bf16"),
+                ):
+                    _deterministic_attention_backend(view)
+
+    def test_deterministic_triton_fp8_overridden_for_both_phases(self):
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        view = SimpleNamespace(
+            enable_deterministic_inference=True,
+            kv_cache_dtype="fp8_e4m3",
+            attention_backend="triton",
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="flashinfer",
+        )
+        with override_platform(is_cuda=True, device_sm=80):
+            self.assertEqual(_deterministic_attention_backend(view), {})
+
+    def test_deterministic_fa3_explicit_fp8_on_ada(self):
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        with override_platform(is_cuda=True, device_sm=89):
+            view = SimpleNamespace(
+                enable_deterministic_inference=True,
+                attention_backend="triton",
+                kv_cache_dtype="fp8_e4m3",
+            )
+            self.assertEqual(_deterministic_attention_backend(view), {})
+            for field in (
+                "attention_backend",
+                "prefill_attention_backend",
+                "decode_attention_backend",
+            ):
+                with (
+                    self.subTest(field=field),
+                    patch.object(view, field, "fa3", create=True),
+                ):
+                    with self.assertRaisesRegex(ValueError, "fp8_e4m3"):
+                        _deterministic_attention_backend(view)
+
     def test_deterministic_incompatible_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend

@@ -1402,12 +1402,37 @@ def _deterministic_attention_backend(view: Any) -> dict:
                 f"but {flag} is '{backend}'{note}."
             )
 
+    # The SM8x FlashAttention kernels only accept FP16/BF16 inputs.
+    sm8x_fp8 = (
+        getattr(view, "kv_cache_dtype", None) == "fp8_e4m3"
+        and get_platform().is_cuda
+        and 80 <= get_platform().device_sm < 90
+    )
+    if sm8x_fp8:
+        # Unset phases inherit the global backend or the automatic choice below.
+        default_backend = view.attention_backend or "triton"
+        effective_backends = (
+            prefill_backend or default_backend,
+            decode_backend or default_backend,
+        )
+        if "fa3" in effective_backends:
+            raise ValueError(
+                "FA3 does not support an fp8_e4m3 KV cache on Ampere or Ada. "
+                "Use a BF16 KV cache or, on Ada, use triton for both phases."
+            )
+        # Triton only accepts the CUDA fp8e4nv type starting at SM89.
+        if get_platform().device_sm < 89 and "triton" in effective_backends:
+            raise ValueError(
+                "Triton requires SM89 or newer for an fp8_e4m3 KV cache. "
+                "Use --kv-cache-dtype bf16 on Ampere."
+            )
+
     if view.attention_backend is None:
         # User didn't specify attention backend, fallback based on GPU architecture
         if get_platform().is_xpu:
             # fa3 and flashinfer have no XPU kernels.
             backend = "intel_xpu"
-        elif get_platform().is_hip:
+        elif get_platform().is_hip or sm8x_fp8:
             backend = "triton"
         elif get_platform().is_sm100 or get_platform().is_sm120:
             # Blackwell and newer architectures
