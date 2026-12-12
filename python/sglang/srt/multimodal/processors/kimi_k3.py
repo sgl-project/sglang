@@ -720,6 +720,11 @@ class KimiK3ImageProcessor(
         deferred: Optional[KimiK3DeferredPreprocessing] = None,
     ) -> KimiK3ImagePreprocessArtifact:
         """Freeze one image's prompt-independent preprocessing result."""
+        # Check before the cast/hash OOM handlers or transport move GPU
+        # patches to the host without changing the resize algorithm.
+        checkpoint_retry = (
+            is_hip() and deferred is None and feature.device.type == "cpu"
+        )
         cast = None
         # Use the same feature-hash contract as MultimodalDataItem.
         try:
@@ -752,6 +757,7 @@ class KimiK3ImageProcessor(
             grid_thw=grid_thw,
             feature=feature,
             deferred=deferred,
+            checkpoint_retry=checkpoint_retry,
         )
 
     def prepare_artifact_batch(
@@ -877,7 +883,11 @@ class KimiK3ImageProcessor(
                 item.set_hash(artifact.feature_hash)
             else:
                 item.set_identity(
-                    kimi_image_identity(artifact.artifact_key, artifact.grid_thw)
+                    kimi_image_identity(
+                        artifact.artifact_key,
+                        artifact.grid_thw,
+                        checkpoint_retry=artifact.checkpoint_retry,
+                    )
                 )
             if self.keep_mm_features_on_device and item.feature is not None:
                 item.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = (

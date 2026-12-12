@@ -952,6 +952,45 @@ def test_kimi_k3_cached_artifact_is_composed_per_prompt():
     torch.testing.assert_close(first.mm_items[0].feature, second.mm_items[0].feature)
 
 
+@pytest.mark.parametrize("cls", [KimiK2_5VLImageProcessor, KimiK3ImageProcessor])
+def test_kimi_rocm_cpu_retry_does_not_reuse_float_identity(cls):
+    processor = object.__new__(cls)
+    key = "sha256:" + "cd" * 32
+    grid = (1, 2, 6)
+    item = _image_item(torch.ones(12, 2), [grid])
+    with (
+        patch("sglang.srt.multimodal.processors.kimi_common.is_hip", return_value=True),
+        patch.object(processor, "kimi_content_config_digest", return_value=key),
+    ):
+        processor.assign_kimi_image_identities([item], [object()])
+    assert item.identity == kimi_image_identity(key, grid, checkpoint_retry=True)
+    assert item.identity != kimi_image_identity(key, grid)
+
+
+def test_kimi_k3_rocm_cpu_retry_is_transient():
+    hf = _CheckpointProcessor()
+    hf.tokenizer = _AnySizeTokenizer()
+    with (
+        _k3_processor(hf, mm_preprocess_cache_size_mb=1) as processor,
+        patch("sglang.srt.multimodal.processors.kimi_k3.is_hip", return_value=True),
+        patch.object(processor, "_should_defer_gpu_preprocessing", return_value=False),
+        patch.object(
+            processor._processor,
+            "_gpu_preprocess",
+            side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory"),
+        ) as resize,
+    ):
+        image = _png_image_data(56, 28)
+        for _ in range(2):
+            (artifact,) = asyncio.run(processor.prepare_media_artifacts([image]))
+            assert artifact.cache_value() is None
+            output = processor.compose_request([1, 42, 2], [artifact])
+            assert output.mm_items[0].identity == kimi_image_identity(
+                artifact.artifact_key, artifact.grid_thw, checkpoint_retry=True
+            )
+        assert resize.call_count == 2
+
+
 def test_kimi_k3_normal_cache_path_connects_real_producer_to_model_consumer():
     hf_processor = _HFProcessor()
     hf_processor.tokenizer = _AnySizeTokenizer()
