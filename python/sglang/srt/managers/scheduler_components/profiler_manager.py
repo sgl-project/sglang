@@ -16,6 +16,10 @@ from typing import (
 
 import torch
 
+from sglang.srt.distributed.parallel_state import (
+    cpu_sends_issued,
+    cpu_sends_waited_before,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput, ProfileReqType
@@ -50,6 +54,13 @@ logger = logging.getLogger(__name__)
 @dataclass(kw_only=True)
 class SchedulerProfilerManager:
     get_forward_ct: Callable[[], int]
+    # A profiled gloo send waited after its session stopped writes into the
+    # stopped session's freed event buffer. PP leaves sends un-waited across
+    # iterations on purpose (send windows, lagged commits), and waiting them
+    # early can deadlock the pipeline, so a PP stop disables RecordFunction and
+    # runs in run_deferred_stop() once their owners have waited every send
+    # issued before it.
+    defer_stop_for_comm: bool = False
     # Taken at construction: a batch can stop profiling while a scoped
     # override has moved the TP group.
     dp_tp_cpu_group: Any = field(init=False)
@@ -78,6 +89,8 @@ class SchedulerProfilerManager:
         self.profile_by_stage: bool = False
         self.profile_in_progress: bool = False
         self.merge_profiles = False
+        self.stop_deferred: bool = False
+        self.stop_after_send_seq: int = 0
         self.detailed_annotations: bool = False
 
         # For ROCM
@@ -119,6 +132,14 @@ class SchedulerProfilerManager:
             return ProfileReqOutput(
                 success=False,
                 message="Profiling is already in progress. Call /stop_profile first.",
+            )
+
+        if profile_by_stage and self.defer_stop_for_comm:
+            # Stage triggers stop and restart inside run_batch, where PP sends of
+            # the stopped session are still pending.
+            return ProfileReqOutput(
+                success=False,
+                message="profile_by_stage is not supported with pipeline parallelism.",
             )
 
         self.profile_by_stage = profile_by_stage
@@ -458,13 +479,46 @@ class SchedulerProfilerManager:
             if (
                 self.profiler_target_forward_ct
                 and self.profiler_target_forward_ct <= self.get_forward_ct()
+                and self.profile_in_progress
             ):
-                self._stop_profile()
+                if self.defer_stop_for_comm:
+                    self._defer_stop()
+                else:
+                    self._stop_profile()
             if (
                 self.profiler_start_forward_ct
                 and self.profiler_start_forward_ct == self.get_forward_ct()
             ):
                 self._start_profile()
+
+    def _defer_stop(self) -> None:
+        if self.stop_deferred:
+            return
+        self.stop_deferred = True
+        self.stop_after_send_seq = cpu_sends_issued()
+        # Sends issued from now on record nothing, so only the earlier ones
+        # must be waited before the session stops.
+        torch._C._autograd._enable_record_function(False)
+
+    def run_deferred_stop(self) -> None:
+        """Run a deferred stop; call only between loop iterations."""
+        if envs.SGLANG_PROFILE_V2.get() or not self.stop_deferred:
+            return
+        ready = torch.tensor(
+            [int(cpu_sends_waited_before(self.stop_after_send_seq))],
+            dtype=torch.int32,
+        )
+        # _stop_profile ends with a barrier on this group, so its ranks must all
+        # stop in the same iteration although only some of them send.
+        torch.distributed.all_reduce(
+            ready, op=torch.distributed.ReduceOp.MIN, group=self.dp_tp_cpu_group
+        )
+        if not ready.item():
+            return
+        self.stop_deferred = False
+        torch._C._autograd._enable_record_function(True)
+        if self.profile_in_progress:
+            self._stop_profile()
 
     def _profile(self, recv_req: ProfileReq):
         if recv_req.req_type == ProfileReqType.START_PROFILE:
@@ -499,4 +553,10 @@ class SchedulerProfilerManager:
                 )
                 return self._start_profile()
         else:
+            if self.defer_stop_for_comm and self.profile_in_progress:
+                self._defer_stop()
+                return ProfileReqOutput(
+                    success=True,
+                    message="Stop deferred until pending PP sends are waited.",
+                )
             return self._stop_profile()

@@ -855,6 +855,7 @@ class SchedulerPPMixin:
     def _pp_ingest_requests(self: Scheduler) -> List:
         """Hold a pause, and the inputs after it, until no micro-batch is
         unprocessed."""
+        self.profiler_manager.run_deferred_stop()
         has_unprocessed_mb = any(mb is not None for mb in self.mbs)
         received = self.ingest_requests(stop_at_pause=has_unprocessed_mb)
         if self.pp_group.is_first_rank:
@@ -1133,7 +1134,7 @@ class SchedulerPPMixin:
     ) -> None:
         with self.pp_comm_stream_ctx:
             for p2p_work in work:
-                p2p_work.work.wait()
+                p2p_work.wait()
         if fence_next_forward and work:
             # CUDA Graph outputs are views of replay-owned static buffers. Do not
             # replay the next forward until NCCL has stopped reading the previous
