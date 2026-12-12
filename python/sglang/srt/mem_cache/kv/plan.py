@@ -32,7 +32,7 @@ from sglang.srt.mem_cache.kv.decl import (
     TensorPartDecl,
     WindowLifetime,
     primary_window,
-    window_sub_pool_name,
+    sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, _store_dtype_for
 from sglang.srt.mem_cache.kv.layout.composite import (
@@ -54,14 +54,6 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
     MLADraftRegion,
 )
-
-# The draft placement and the id spaces name sub-pools by these; windows are
-# named by `window_sub_pool_name`.
-_SUB_POOL_NAMES: Dict[Type, str] = {
-    FullLifetime: "full",
-    StateLifetime: "mamba",
-    RequestLifetime: "request",
-}
 
 
 class SubPoolExternal(msgspec.Struct, frozen=True, kw_only=True):
@@ -407,12 +399,6 @@ def _chain_key(key: Tuple[KVLifetime, int]) -> tuple:
     return (rank, -window, unit)
 
 
-def _sub_pool_name(lifetime: KVLifetime) -> str:
-    if isinstance(lifetime, WindowLifetime):
-        return window_sub_pool_name(lifetime.window)
-    return _SUB_POOL_NAMES[type(lifetime)]
-
-
 # Per (lifetime, unit) group: each geometry its layers declare, in order of
 # first declaration, with the layers declaring it.
 _Groups = Dict[Tuple[KVLifetime, int], List[Tuple[PartGeometry, List[int]]]]
@@ -445,7 +431,7 @@ def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]
         for geometry, layers in entries:
             if not isinstance(geometry, StateGeometry) or not geometry.request_parts:
                 continue
-            name = _sub_pool_name(lifetime)
+            name = sub_pool_name(lifetime)
             parts.extend(
                 msgspec.structs.replace(part, name=f"{name}.{part.name}")
                 for part in geometry.request_parts
@@ -454,13 +440,6 @@ def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]
     if not parts:
         return None
     return RequestGeometry(parts=tuple(parts)), sorted(layer_ids)
-
-
-def sub_pool_names(decls: Sequence[KVLayerDecl]) -> Tuple[str, ...]:
-    """The sub-pools a plan of these declarations holds, owner first: what the
-    fused-draft placement needs before the plan exists."""
-    keys = _group_parts(decls, page_size=1)
-    return tuple(_sub_pool_name(lt) for lt, _ in sorted(keys, key=_chain_key))[::-1]
 
 
 def _needs_unit_layout(geometry: PartGeometry) -> bool:
@@ -655,7 +634,7 @@ def plan_kv_storage(
     groups = _group_parts(decls, page_size)
     if not any(isinstance(lt, FullLifetime) for lt, _ in groups):
         raise ValueError("unified storage needs a FULL virtual-id owner")
-    names_by_key = {key: _sub_pool_name(key[0]) for key in groups}
+    names_by_key = {key: sub_pool_name(key[0]) for key in groups}
     if fused_draft is not None:
         for name, band in fused_draft.new_bands.items():
             region = fused_draft.region(name)
@@ -692,6 +671,12 @@ def plan_kv_storage(
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
             groups[key] = [(geometry, [])]
             names_by_key[key] = name
+        unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
+        if unknown:
+            raise ValueError(
+                f"fused draft regions {unknown} name no sub-pool of the plan "
+                f"{sorted(names_by_key.values())}"
+            )
     chain = sorted(groups, key=lambda key: (*_chain_key(key), names_by_key[key]))
 
     sub_pools = []

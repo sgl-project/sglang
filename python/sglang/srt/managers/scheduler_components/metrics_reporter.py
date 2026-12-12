@@ -51,8 +51,8 @@ from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.managers.utils import EmbeddingBatchResult
 
 
@@ -912,6 +912,10 @@ class SchedulerMetricsReporter:
                 decode_tokens=decode_tokens,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+            if not batch.spec_algorithm.is_none():
+                self.metrics_collector.increment_realtime_spec_verify_calls(
+                    batch.batch_size()
+                )
             if self.enable_mfu_metrics:
                 flops, read_bytes, write_bytes = self._estimate_decode_perf(
                     batch, decode_tokens

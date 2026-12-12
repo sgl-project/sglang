@@ -79,6 +79,7 @@ from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_draft_l2_prefetch import (
     DraftL2Prefetch,
@@ -571,13 +572,14 @@ class DFlashWorkerV2(BaseSpecWorker):
     """
 
     _hosts_draft: bool = True
-    _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+    # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+    _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
 
     @property
     def has_bound_runtime(self) -> bool:
-        return self._runtime is not None
+        return self._megakernel_dflash_runtime is not None
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -798,6 +800,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        if hasattr(self.draft_model, "configure_embed_dtype"):
+            emb = _resolve_dflash_embedding_module(self.draft_model, target_model)
+            with draft_model_scope():
+                self.draft_model.configure_embed_dtype(unwrap_lora_layer(emb))
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
@@ -881,7 +887,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             block_verification=self._block_verification,
             lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
         )
-        self._aux_graphs = {}
+        self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
+        self._logged_aux_graph_mismatch = False
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
@@ -890,18 +897,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
-            and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
         )
         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
         # one; built before the KV pools are sized, so its allocations come out of the KV
         # budget.
-        self._runtime = bind_dflash_runtime(self, target_model)
+        self._megakernel_dflash_runtime = bind_dflash_runtime(self, target_model)
         # Side stream only where KV frees wait on it (overlap scheduler, no unified
         # memory or HiCache), and beside a bound runtime only if it joins the aux.
         self._aux_overlap = (
             self._use_aux_graph
-            and (self._runtime is None or "join_aux" in self._runtime.bindings)
+            and (
+                self._megakernel_dflash_runtime is None
+                or "join_aux" in self._megakernel_dflash_runtime.bindings
+            )
             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
             and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
@@ -1235,6 +1244,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                         if self.corrector is not None
                         else make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+                    if self.corrector is not None:
+                        self.draft_model_runner.capture_head_hooks.append(
+                            self._draft_sampler.capture_head_hook
+                        )
+                runtime = self._megakernel_dflash_runtime
+                if runtime is not None and runtime.draft_graph_tail_hook is not None:
+                    self.draft_model_runner.capture_tail_hooks.append(
+                        runtime.draft_graph_tail_hook
+                    )
                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                     self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
@@ -1242,6 +1260,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+        if capture_decode_cuda_graph and self._use_aux_graph:
+            # After the target decode capture fixes its batch buckets, and before
+            # post-capture KV sizing measures the free memory.
+            self._init_aux_graph_runner()
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -1428,8 +1450,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
-            if self._runtime is not None:
-                sampler = self._runtime.draft_sampler(lm_head)
+            if self._megakernel_dflash_runtime is not None:
+                sampler = self._megakernel_dflash_runtime.draft_sampler(lm_head)
                 if sampler is not None:
                     return _BoundRuntimeDraftSampler(sampler)
             if self._target_tp_rank == 0:
@@ -1471,6 +1493,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._corrector_sampler = self._build_corrector_sampler(
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs)
             )
+            # A bound runtime picks its round's phases here; None keeps this sampler.
+            if self._megakernel_dflash_runtime is not None:
+                sampler = self._megakernel_dflash_runtime.draft_sampler(lm_head)
+                if sampler is not None:
+                    return sampler
             return self._corrector_sampler
         if not hasattr(lm_head, "weight"):
             return _eager("quantized lm_head has no dense weight")
@@ -2695,6 +2722,62 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
     @in_draft_model_scope
+    def _init_aux_graph_runner(self) -> None:
+        target_runner = self.target_worker.model_runner
+        decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
+        if not decode_bs:
+            return
+        # A verify step holds at most the running limit of this rank; past the
+        # largest decode bucket the target decode is eager and so is the append.
+        running = int(target_runner.max_running_requests)
+        buckets = [bs for bs in decode_bs if bs < running]
+        buckets.append(next((bs for bs in decode_bs if bs >= running), decode_bs[-1]))
+        projected = self.draft_model.fc_tp_columns is not None
+        width = self.draft_model.target_hidden_width
+        hidden_dtype = target_runner.dtype
+        if projected:
+            # Serving projects under inference mode; this only reads the width and
+            # dtype of the projected hidden.
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                probe = self.draft_model.project_target_hidden(
+                    torch.zeros(
+                        (int(self.block_size), width),
+                        dtype=hidden_dtype,
+                        device=self.device,
+                    )
+                )
+            width, hidden_dtype = int(probe.shape[-1]), probe.dtype
+
+        def append(hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector):
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=cache_loc,
+                positions=positions,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                projected=projected,
+                corrector_locs=corrector,
+            )
+
+        runner = DFlashAuxGraphRunner(
+            append,
+            capture_bs=buckets,
+            block_size=int(self.block_size),
+            hidden_width=width,
+            hidden_dtype=hidden_dtype,
+            with_corrector=self.corrector is not None,
+            device=self.device,
+            batched_small_copy=self._batched_small_copy,
+        )
+        runner.capture()
+        self._aux_graph_runner = runner
+        logger.info(
+            "DFLASH aux CUDA graphs captured: bs %s, block %d",
+            runner.capture_bs,
+            runner.block_size,
+        )
+
+    @in_draft_model_scope
     def _append_target_hidden_decode(
         self,
         *,
@@ -2706,8 +2789,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         swa_cache_loc: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
     ) -> None:
+        runner = self._aux_graph_runner
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
-        if not self._use_aux_graph or swa_cache_loc is not None:
+        if runner is None or swa_cache_loc is not None:
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=cache_loc,
@@ -2724,56 +2808,40 @@ class DFlashWorkerV2(BaseSpecWorker):
         if projected:
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)
-
-        key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape))
-        entry = self._aux_graphs.get(key)
-        inputs = (target_hidden, cache_loc, positions, commit_lens)
-        if corrector_locs is not None:
-            inputs += (corrector_locs,)
-        if entry is None:
-            static = tuple(torch.empty_like(t) for t in inputs)
-            for dst, src in zip(static, inputs):
-                dst.copy_(src)
-            hidden_buf, loc_buf, pos_buf, commit_buf, *corrector_bufs = static
-
-            def append():
-                self._append_target_hidden_to_draft_kv_by_loc(
-                    target_hidden=hidden_buf,
-                    cache_loc=loc_buf,
-                    positions=pos_buf,
-                    cache_loc_2d=loc_buf.view(cache_loc_2d.shape),
-                    commit_lens=commit_buf,
-                    projected=projected,
-                    corrector_locs=corrector_bufs[0] if corrector_bufs else None,
+        bs = int(cache_loc_2d.shape[0])
+        if not runner.can_run_graph(bs, target_hidden):
+            # Past the largest bucket the target decode is eager too.
+            if bs <= runner.max_bs and not self._logged_aux_graph_mismatch:
+                logger.warning(
+                    "DFLASH aux graph: target hidden %s %s does not match the "
+                    "captured width %d, %s; appending eagerly. Logged once per worker.",
+                    tuple(target_hidden.shape),
+                    target_hidden.dtype,
+                    runner.hidden_width,
+                    runner.hidden_dtype,
                 )
-
-            stream = torch.cuda.Stream(device=target_hidden.device)
-            current = torch.cuda.current_stream(target_hidden.device)
-            stream.wait_stream(current)
-            # Warm-up before capture: rewriting only the committed rows is idempotent.
-            with torch.cuda.stream(stream):
-                append()
-            current.wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                append()
-            current.wait_stream(stream)
-            entry = (static, graph)
-            self._aux_graphs[key] = entry
-            logger.info(
-                "DFLASH aux CUDA graph captured rows=%d", target_hidden.shape[0]
+                self._logged_aux_graph_mismatch = True
+            self._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=target_hidden,
+                cache_loc=cache_loc,
+                positions=positions,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                projected=projected,
+                corrector_locs=corrector_locs,
             )
-        elif self._batched_small_copy and try_small_copy(
-            list(entry[0][1:]), list(inputs[1:])
-        ):
-            entry[0][0].copy_(inputs[0])
-        else:
-            for dst, src in zip(entry[0], inputs):
-                dst.copy_(src)
+            return
+        graph = runner.load_batch(
+            target_hidden=target_hidden,
+            cache_loc=cache_loc,
+            positions=positions,
+            commit_lens=commit_lens,
+            corrector_locs=corrector_locs,
+        )
         if self._aux_overlap:
-            self._replay_aux_overlapped(entry[1])
+            self._replay_aux_overlapped(graph)
         else:
-            entry[1].replay()
+            graph.replay()
 
     def _replay_aux_overlapped(self, graph: torch.cuda.CUDAGraph) -> None:
         current = torch.cuda.current_stream(self.device)
@@ -2971,12 +3039,17 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         model_runner = self.target_worker.model_runner
         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+            num_requests = commit_lens.shape[0]
             attn_backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=last_correct_step_indices,
                 mamba_track_indices=batch.mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
                 model=model_runner.model,
-                req_pool_indices=batch.req_pool_indices[: commit_lens.shape[0]],
+                req_pool_indices=batch.req_pool_indices[:num_requests],
+                # Views of the verify's metadata: no forward has run since.
+                state_slots=attn_backend.forward_state_slots(
+                    num_requests, batch.mamba_track_indices
+                ),
             )
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:
@@ -3458,9 +3531,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
-        if self._runtime is not None:
+        if self._megakernel_dflash_runtime is not None:
             # The bound runtime runs the whole round, or returns None for the stock one.
-            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            result = self._megakernel_dflash_runtime.decode_round(
+                batch, on_publish=on_publish
+            )
             if result is not None:
                 return result
 
