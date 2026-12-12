@@ -77,6 +77,26 @@ def torchvision_reference(array, height, width, *, filter):
     return image[0].permute(1, 2, 0).contiguous()
 
 
+def torch_float_reference(frames, size):
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        return torch.cat(
+            [
+                F.interpolate(
+                    frame.permute(2, 0, 1)[None].float() / 255,
+                    size=size,
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=False,
+                )
+                for frame in frames
+            ]
+        )
+    finally:
+        torch.set_num_threads(threads)
+
+
 def _patterns(rng, shape):
     random = rng.integers(0, 256, (*shape, 3), dtype=np.uint8)
     checkerboard = ((np.indices(shape).sum(axis=0) % 2) * 255).astype(np.uint8)
@@ -128,6 +148,98 @@ class TestResizeRGB(CustomTestCase):
                         self.assertEqual(output.shape, (*target, 3))
                         self.assertEqual(output.dtype, torch.uint8)
                         self.assertTrue(output.is_contiguous())
+
+    def test_torch_float_bilinear_fusions(self):
+        rng = np.random.default_rng(81)
+        normalize = dict(mean=(0.25, 0.5, 0.125), std=(0.5, 0.25, 0.75))
+        round_pixels = dict(round_output_to_uint8_grid=True)
+        pad = dict(pad=(2, 1, 0, 3))
+        for source, size, options in (
+            ((17, 31), (17, 31), normalize),
+            ((21, 17), (16, 16), round_pixels | pad | normalize),
+            ((7, 9), (18, 24), round_pixels),
+            ((1, 11), (9, 11), {"pad": (2, 3)}),
+            ((17, 7), (1, 1), pad),
+        ):
+            with self.subTest(source=source, size=size, options=options):
+                # Slice the last two columns off each row to exercise padded strides.
+                frames = torch.from_numpy(
+                    rng.integers(
+                        0, 256, (2, source[0], source[1] + 2, 3), dtype=np.uint8
+                    )
+                )
+                images = frames.cuda()[:, :, :-2]
+                expected = torch_float_reference(frames[:, :, :-2].contiguous(), size)
+                if options.get("round_output_to_uint8_grid"):
+                    expected = (expected * 255).round().clamp(0, 255) / 255
+                if "pad" in options:
+                    sides = options["pad"]
+                    if len(sides) == 2:
+                        bottom, right = sides
+                        sides = (0, right, 0, bottom)
+                    expected = F.pad(expected, sides)
+                expected = expected.permute(0, 2, 3, 1)
+                if "mean" in options:
+                    expected = (
+                        expected - torch.tensor(options["mean"])
+                    ) / torch.tensor(options["std"])
+                actual = resize_rgb(
+                    images, *size, filter="bilinear", reference="torch_float", **options
+                )
+                torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    def test_torch_float_ignores_caller_thread_count(self):
+        frames = torch.randint(
+            256,
+            (2, 256, 256, 3),
+            dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(73),
+        )
+        # At output row 3 the x86 DEFAULT reference lands exactly on 127.5.
+        frames[1, :, :, 0] = 0
+        frames[1, :4, :, 0] = 255
+        size = (224, 224)
+        expected = torch_float_reference(frames, size).permute(0, 2, 3, 1)
+        images = frames.cuda()
+        threads = torch.get_num_threads()
+        try:
+            for count in (1, 2):
+                torch.set_num_threads(count)
+                actual = resize_rgb(
+                    images, *size, filter="bilinear", reference="torch_float"
+                )
+                torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        finally:
+            torch.set_num_threads(threads)
+
+    def test_torch_float_crop_padding_and_patch_output(self):
+        frames = torch.arange(2 * 7 * 9 * 3, dtype=torch.uint8).reshape(2, 7, 9, 3)
+        reference = torch_float_reference(frames, (6, 8))
+        # Crop to 5x6, then pad to an 8x8 canvas; the 2x2 patches repeat twice.
+        pixels = F.pad(reference[:, :, 1:6, 2:8], (1, 1, 2, 1))
+        expected = (
+            pixels.reshape(2, 3, 2, 2, 2, 2, 2, 2)
+            .permute(0, 2, 5, 3, 6, 1, 4, 7)
+            .unsqueeze(6)
+            .expand(-1, -1, -1, -1, -1, -1, 2, -1, -1)
+            .reshape(32, 24)
+        )
+        storage = torch.full((34, 24), float("nan"), device="cuda")
+        out = storage[1:-1]
+        actual = resize_rgb(
+            frames.cuda(),
+            6,
+            8,
+            filter="bilinear",
+            reference="torch_float",
+            crop=(1, 2, 5, 6),
+            pad=(1, 1, 2, 1),
+            patches=(2, 2, 2),
+            out=out,
+        )
+        self.assertEqual(actual.data_ptr(), out.data_ptr())
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        self.assertTrue(storage[0].isnan().all() and storage[-1].isnan().all())
 
     def test_rgba_matches_pillow_premultiplied_resize(self):
         """RGBA resamples alpha-premultiplied values and divides them back out."""
@@ -345,8 +457,36 @@ class TestResizeRGB(CustomTestCase):
             resize_rgb(
                 image, 8, 8, mean=(0.5, 0.5, 0.5), std=(1.0, 0.0, 1.0), **options
             )
+        for reference in ("pillow", "torchvision"):
+            kwargs = dict(filter="bilinear", reference=reference)
+            for extra, message in (
+                (
+                    {"round_output_to_uint8_grid": True},
+                    "Omit round_output_to_uint8_grid",
+                ),
+                ({"pad": (0, 1, 1, 0)}, "accepts pad="),
+            ):
+                with (
+                    self.subTest(reference=reference, extra=extra),
+                    self.assertRaisesRegex(
+                        ValueError, f"reference='{reference}'.*{message}"
+                    ),
+                ):
+                    resize_rgb(image, 4, 4, **kwargs, **extra)
+        for pad in ((0, 0, 1, -1), (1, 0, 2)):
+            with self.subTest(pad=pad), self.assertRaisesRegex(ValueError, "pad"):
+                resize_rgb(
+                    image, 4, 4, filter="bilinear", reference="torch_float", pad=pad
+                )
+        lut = torch.zeros((3, 256), dtype=torch.float32)
+        with self.assertRaisesRegex(ValueError, "reference='torch_float'.*Omit lut"):
+            resize_rgb(image, 4, 4, filter="bilinear", reference="torch_float", lut=lut)
         # Torchvision's CUDA path silently swaps Lanczos for bicubic; never do that.
-        for filter, reference in (("lanczos", "torchvision"), ("bicubic", "cv2")):
+        for filter, reference in (
+            ("lanczos", "torchvision"),
+            ("bicubic", "cv2"),
+            ("bicubic", "torch_float"),
+        ):
             with (
                 self.subTest(filter=filter, reference=reference),
                 self.assertRaises(ValueError),

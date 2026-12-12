@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact GPU RGB resampling with optional crop, normalization and patch layout."""
+"""GPU RGB resampling with optional crop, normalization and patch layout."""
 
 import math
 import threading
@@ -12,11 +12,13 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 from PIL import __version__ as pillow_version
+from triton.language.extra import libdevice
 
-# Filters each reference implements on uint8 RGB with antialiasing.
+# Filters supported by each CPU reference for uint8 RGB input.
 _REFERENCE_FILTERS = {
     "pillow": ("lanczos", "bicubic", "bilinear"),
     "torchvision": ("bicubic", "bilinear"),
+    "torch_float": ("bilinear",),
 }
 _SUPPORT = {"lanczos": 3.0, "bicubic": 2.0, "bilinear": 1.0}
 _PILLOW_PRECISION = 22
@@ -330,15 +332,32 @@ def _resample_pass(
     else:
         value = pixel.to(tl.uint8)
     out = dst + batch * dst_stride_batch
+    _store_rgb(out, value, index, valid, canvas_width, patch, merge, temporal)
+
+
+@triton.jit
+def _store_rgb(
+    out,
+    value,
+    index,
+    valid,
+    output_width,
+    patch: tl.constexpr,
+    merge: tl.constexpr,
+    temporal: tl.constexpr,
+):
     if patch == 0:
         tl.store(out + index, value, valid)
     else:
         # Qwen2-VL patchify: rows (block_y, block_x, merge_y, merge_x),
         # columns (channel, temporal, patch_y, patch_x).
+        channel = index % 3
+        out_x = index // 3 % output_width
+        out_y = index // (3 * output_width)
         grid_y = out_y // patch
         grid_x = out_x // patch
         row = (
-            (grid_y // merge * (canvas_width // (patch * merge)) + grid_x // merge)
+            (grid_y // merge * (output_width // (patch * merge)) + grid_x // merge)
             * merge
             + grid_y % merge
         ) * merge + grid_x % merge
@@ -348,11 +367,102 @@ def _resample_pass(
             tl.store(out + offset + frame * patch * patch, value, valid)
 
 
+@triton.jit
+def _cpu_madd(a, b, c, use_fma: tl.constexpr):
+    if use_fma:
+        return tl.fma(a, b, c)
+    # Round the product before adding so half-byte ties match the CPU reference.
+    return libdevice.mul_rn(a, b) + c
+
+
+@triton.jit
+def _bilinear_float(
+    src,
+    dst,
+    source_h,
+    source_w,
+    output_h,
+    output_w,
+    crop_top,
+    crop_left,
+    crop_h,
+    crop_w,
+    pad_top,
+    pad_left,
+    scale_y,
+    scale_x,
+    stride_batch,
+    stride_y,
+    stride_x,
+    stride_channel,
+    tiles_per_image,
+    identity: tl.constexpr,
+    use_fma: tl.constexpr,
+    round_output_to_uint8_grid: tl.constexpr,
+    mean: tl.constexpr,
+    std: tl.constexpr,
+    patch: tl.constexpr,
+    merge: tl.constexpr,
+    temporal: tl.constexpr,
+    block: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    batch = (tile // tiles_per_image).to(tl.int64)
+    index = tile % tiles_per_image * block + tl.arange(0, block)
+    valid = index < output_h * output_w * 3
+    channel = index % 3
+    x = index // 3 % output_w - pad_left
+    y = index // (3 * output_w) - pad_top
+    inside = valid & (x >= 0) & (x < crop_w) & (y >= 0) & (y < crop_h)
+    x += crop_left
+    y += crop_top
+    pixels = src + batch * stride_batch + channel * stride_channel
+    if identity:
+        value = tl.load(pixels + y * stride_y + x * stride_x, inside, 0)
+        value = tl.div_rn(value.to(tl.float32), 255.0)
+    else:
+        sy = tl.maximum(0.0, _cpu_madd(y.to(tl.float32) + 0.5, scale_y, -0.5, use_fma))
+        sx = tl.maximum(0.0, _cpu_madd(x.to(tl.float32) + 0.5, scale_x, -0.5, use_fma))
+        y0 = tl.minimum(sy.to(tl.int32), source_h - 1)
+        x0 = tl.minimum(sx.to(tl.int32), source_w - 1)
+        y1 = tl.minimum(y0 + 1, source_h - 1)
+        x1 = tl.minimum(x0 + 1, source_w - 1)
+        dy = tl.minimum(sy - y0, 1.0)
+        dx = tl.minimum(sx - x0, 1.0)
+        p00 = tl.load(pixels + y0 * stride_y + x0 * stride_x, inside, 0)
+        p01 = tl.load(pixels + y0 * stride_y + x1 * stride_x, inside, 0)
+        p10 = tl.load(pixels + y1 * stride_y + x0 * stride_x, inside, 0)
+        p11 = tl.load(pixels + y1 * stride_y + x1 * stride_x, inside, 0)
+        p00 = tl.div_rn(p00.to(tl.float32), 255.0)
+        p01 = tl.div_rn(p01.to(tl.float32), 255.0)
+        p10 = tl.div_rn(p10.to(tl.float32), 255.0)
+        p11 = tl.div_rn(p11.to(tl.float32), 255.0)
+        # Match single-threaded ATen RGB accumulation, including half-byte ties.
+        value = p01 * ((1.0 - dy) * dx)
+        value = _cpu_madd(p00, (1.0 - dy) * (1.0 - dx), value, use_fma)
+        value = _cpu_madd(p10, dy * (1.0 - dx), value, use_fma)
+        value = _cpu_madd(p11, dy * dx, value, use_fma)
+        if round_output_to_uint8_grid:
+            value = tl.div_rn(
+                libdevice.rint(tl.clamp(value * 255.0, 0.0, 255.0)), 255.0
+            )
+    if mean is not None:
+        offset = tl.where(
+            channel == 0, mean[0], tl.where(channel == 1, mean[1], mean[2])
+        )
+        scale = tl.where(channel == 0, std[0], tl.where(channel == 1, std[1], std[2]))
+        value = tl.div_rn(value - offset, scale)
+    out = dst + batch * output_h * output_w * 3 * temporal
+    _store_rgb(out, value, index, valid, output_w, patch, merge, temporal)
+
+
 def _check_options(
     image, height, width, filter, reference, crop, mean, std, lut, patches, pad
 ):
     if reference not in _REFERENCE_FILTERS:
-        raise ValueError(f"reference must be one of {tuple(_REFERENCE_FILTERS)}")
+        raise ValueError(
+            f"Unknown reference={reference!r}. Choose one of {tuple(_REFERENCE_FILTERS)}."
+        )
     if filter not in _REFERENCE_FILTERS[reference]:
         raise ValueError(
             f"{reference} reference supports filters "
@@ -395,10 +505,23 @@ def _check_options(
         or left + output_w > width
     ):
         raise ValueError("crop must be a positive rectangle within the resized image")
+    if reference == "torch_float" and lut is not None:
+        raise ValueError(
+            "reference='torch_float' uses interpolated FP32 values. "
+            "Omit lut or pass mean and std for normalization."
+        )
     if pad is None:
         pad = (0, 0)
-    if len(pad) != 2 or min(pad) < 0:
-        raise ValueError("pad must be non-negative (bottom, right)")
+    if len(pad) == 2:
+        bottom, right = pad
+        pad = (0, right, 0, bottom)
+    elif reference != "torch_float" or len(pad) != 4:
+        raise ValueError(
+            f"reference={reference!r} accepts pad=(bottom, right). "
+            "Only reference='torch_float' also accepts (left, right, top, bottom)."
+        )
+    if min(pad) < 0:
+        raise ValueError("pad values must be non-negative")
     if (mean is None) != (std is None):
         raise ValueError("mean and std must be provided together")
     if mean is not None:
@@ -428,37 +551,48 @@ def resize_rgb(
     filter: str,
     reference: str,
     crop: tuple[int, int, int, int] | None = None,
-    pad: tuple[int, int] | None = None,
+    pad: tuple[int, int] | tuple[int, int, int, int] | None = None,
     mean: tuple[float, float, float] | None = None,
     std: tuple[float, float, float] | None = None,
     lut: torch.Tensor | None = None,
     patches: tuple[int, int, int] | None = None,
     out: torch.Tensor | None = None,
+    round_output_to_uint8_grid: bool = False,
 ) -> torch.Tensor:
-    """Resize CUDA uint8 HWC/NHWC RGB or RGBA to ``height x width`` bit-exactly.
+    """Resize CUDA uint8 HWC/NHWC RGB or RGBA to ``height x width``.
 
-    ``reference`` names the CPU implementation the output equals bit for bit;
-    callers choose it, the kernel never substitutes one for another:
+    Choose ``reference`` to match the model's CPU preprocessing:
 
-    - ``"pillow"``: the installed Pillow ``Image.resize`` with ``filter`` in lanczos,
-      bicubic or bilinear (22-bit integer weights). Pillow <13 is supported.
-      RGBA input follows ``Image.resize`` on mode RGBA: it resamples
-      alpha-premultiplied values and returns RGBA, and returns the input
-      unchanged when the size does not change.
-    - ``"torchvision"``: ``torchvision.transforms.v2.functional.resize`` on a
-      CPU uint8 tensor with ``antialias=True`` (int16 weights), for bicubic or
-      bilinear. Torchvision's CUDA path resizes in float32 and differs.
+    ===========  ==========================  ===================================  ==============
+    Reference    Allowed filters             Reference-specific options           Default output
+    ===========  ==========================  ===================================  ==============
+    pillow       lanczos, bicubic, bilinear  lut                                  uint8
+    torchvision  bicubic, bilinear           lut                                  uint8
+    torch_float  bilinear                    round_output_to_uint8_grid           float32
+    ===========  ==========================  ===================================  ==============
 
-    Both resample each changed axis in a separable integer pass, in the
-    reference's order, rounding to uint8 between passes, so results do not
-    depend on accumulation order.
+    ``pillow`` matches Pillow <13 ``Image.resize`` (22-bit weights).
+    On RGBA input it resizes premultiplied colors, or copies the pixels when
+    the size stays the same. RGBA accepts only the Pillow reference with
+    no normalization, patches or padding.
+    ``torchvision`` matches torchvision v2 ``functional.resize`` on a CPU uint8
+    tensor with ``antialias=True``. Both round to uint8 after each resized axis.
+    Optional ``lut`` maps those bytes through a float32 ``[3, 256]`` table on
+    the CPU or input device. Choose either ``lut`` or the ``mean``/``std`` pair.
 
-    Optional ``crop=(top, left, height, width)`` selects an in-bounds rectangle
-    of the resized image, and ``pad=(bottom, right)`` appends zero pixels below
-    and to the right of it. ``mean`` and ``std`` fuse ``(pixel / 255 - mean) /
-    std``; ``lut`` instead maps each (channel, pixel) through a float32
-    ``[3, 256]`` table (on the CPU or the input device), for normalization
-    formulas that round differently. Either returns float32.
+    ``torch_float`` converts bytes to float32 in [0, 1] before interpolation.
+    With ``align_corners=False`` and ``antialias=False``, the GPU output matches
+    the single-threaded PyTorch CPU result bit for bit. Setting
+    ``round_output_to_uint8_grid=True`` rounds the interpolated output to the
+    nearest multiple of 1/255 before normalization. Its dtype stays float32.
+    This reference also accepts four-sided ``pad=(left, right, top, bottom)``.
+
+    All references accept ``crop``, ``mean``/``std``, ``patches`` and ``out``.
+    ``crop=(top, left, height, width)`` selects a rectangle of the resized image.
+    On RGB input, ``pad=(bottom, right)`` adds zeros to the cropped image
+    before normalization with any reference.
+    Pass ``mean`` and ``std`` together to normalize [0, 1] pixels per channel.
+    Both forms of normalization (mean/std and LUT) return float32.
 
     By default the output is contiguous ``[..., height, width, C]``.
     ``patches=(patch_size, merge_size, temporal_patch_size)`` writes the
@@ -475,11 +609,19 @@ def resize_rgb(
     crop, pad, mean, std = _check_options(
         image, height, width, filter, reference, crop, mean, std, lut, patches, pad
     )
+    float_resize = reference == "torch_float"
+    if not float_resize and round_output_to_uint8_grid:
+        raise ValueError(
+            f"reference={reference!r} already rounds to uint8 after each resized axis. "
+            "Omit round_output_to_uint8_grid or set it to False."
+        )
     top, left, output_h, output_w = crop
-    canvas_h, canvas_w = output_h + pad[0], output_w + pad[1]
+    pad_left, pad_right, pad_top, pad_bottom = pad
+    canvas_h = output_h + pad_top + pad_bottom
+    canvas_w = output_w + pad_left + pad_right
     channels = image.shape[-1]
     normalize = mean is not None or lut is not None
-    if mean is not None:
+    if mean is not None and not float_resize:
         lut = _normalization(mean, std)
     elif lut is not None and lut.device.type == "cpu":
         lut = lut.contiguous().numpy()
@@ -496,7 +638,7 @@ def resize_rgb(
     else:
         rows = canvas_h * canvas_w // (patch * patch)
         shape = (batch_size * rows, 3 * temporal * patch * patch)
-    dtype = torch.float32 if normalize else torch.uint8
+    dtype = torch.float32 if normalize or float_resize else torch.uint8
     if out is None:
         out = torch.empty(shape, dtype=dtype, device=image.device)
     elif (
@@ -514,6 +656,39 @@ def resize_rgb(
     )
     if max(source_span, per_image) > _MAX_INDEX:
         raise ValueError("RGB resampling indexes each image with int32 offsets")
+    strides = (image.stride(0) if image.ndim == 4 else 0, *image.stride()[-3:])
+    if float_resize:
+        tiles = triton.cdiv(canvas_h * canvas_w * 3, 256)
+        with torch.cuda.device(image.device):
+            _bilinear_float[(tiles * batch_size,)](
+                image,
+                out,
+                source_h,
+                source_w,
+                canvas_h,
+                canvas_w,
+                top,
+                left,
+                output_h,
+                output_w,
+                pad_top,
+                pad_left,
+                source_h / height,
+                source_w / width,
+                *strides,
+                tiles,
+                (source_h, source_w) == (height, width),
+                torch.backends.cpu.get_cpu_capability() != "DEFAULT",
+                round_output_to_uint8_grid,
+                mean,
+                std,
+                patch,
+                merge,
+                temporal,
+                256,
+                enable_fp_fusion=False,
+            )
+        return out
     # Pillow 12.2 changed the pass order for tall images during downsampling
     order = (
         ("y", "x")
@@ -557,7 +732,6 @@ def resize_rgb(
         lut = lut.contiguous()
 
     src = image
-    strides = (image.stride(0) if image.ndim == 4 else 0, *image.stride()[-3:])
     for step, axis in enumerate(passes):
         other = "y" if axis == "x" else "x"
         pending = other in passes[step + 1 :]
