@@ -14,9 +14,11 @@ else:
     _flashinfer_top_k = None
 
 
-def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+def radix_topk(
+    scores: torch.Tensor, k: int, sorted: bool = True
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The ``k`` largest values of each row of ``scores`` and their int64 ids,
-    sorted descending.
+    sorted descending unless ``sorted`` is False.
 
     FlashInfer's radix select reads each row once and is several times faster
     than ``torch.topk`` on a large vocabulary. It runs in deterministic mode:
@@ -28,9 +30,9 @@ def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor
     if _flashinfer_top_k is not None and scores.is_cuda:
         # FlashInfer only reads dense rows.
         return _flashinfer_top_k(
-            scores.contiguous(), k, sorted=True, deterministic=True
+            scores.contiguous(), k, sorted=sorted, deterministic=True
         )
-    return torch.topk(scores, k, dim=-1)
+    return torch.topk(scores, k, dim=-1, sorted=sorted)
 
 
 __all__ = ["radix_topk"]

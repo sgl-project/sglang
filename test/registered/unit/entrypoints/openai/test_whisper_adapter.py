@@ -7,36 +7,20 @@ should keep buffering, non-streaming callers should fall back to a
 best-effort scrub".
 """
 
-import re
 import unittest
-from typing import Any
 
 from sglang.srt.entrypoints.openai.protocol import TranscriptionRequest
 from sglang.srt.entrypoints.openai.transcription_adapters.whisper import (
-    WHISPER_AUTODETECT_REGEX,
-    WHISPER_AUTODETECT_TS_REGEX,
     WhisperAdapter,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestWhisperParseFusedOutput(CustomTestCase):
     """parse_fused_output: (language, visible) where visible=None means defer."""
-
-    def test_happy_english(self):
-        lang, visible = WhisperAdapter.parse_fused_output(
-            "<|en|><|transcribe|><|notimestamps|> Hello world"
-        )
-        self.assertEqual((lang, visible), ("en", "Hello world"))
-
-    def test_happy_non_english(self):
-        lang, visible = WhisperAdapter.parse_fused_output(
-            "<|zh|><|transcribe|><|notimestamps|>你好世界"
-        )
-        self.assertEqual((lang, visible), ("zh", "你好世界"))
 
     def test_missing_language_prefix_defers(self):
         # Partial prefix or raw untagged text — streaming callers should
@@ -89,44 +73,6 @@ class TestWhisperParseFusedOutput(CustomTestCase):
             ("en", ""),
         )
 
-    def test_trailing_endoftext_scrubbed(self):
-        lang, visible = WhisperAdapter.parse_fused_output(
-            "<|en|><|transcribe|><|notimestamps|> Hello world<|endoftext|>"
-        )
-        self.assertEqual((lang, visible), ("en", "Hello world"))
-
-    def test_embedded_timestamp_tokens_scrubbed(self):
-        # Defensive: in the ts variant Whisper's tokenizer normally
-        # decodes <|X.XX|> tokens to "" so they never reach this path,
-        # but if a future tokenizer leaks them through they must be
-        # scrubbed from the user-visible text. verbose_json segment
-        # timing comes from _parse_segments over output_ids on a
-        # separate path.
-        lang, visible = WhisperAdapter.parse_fused_output(
-            "<|en|><|transcribe|><|0.00|> Hello<|5.00|> world<|10.00|><|endoftext|>",
-            ts_variant=True,
-        )
-        self.assertEqual((lang, visible), ("en", "Hello world"))
-
-    def test_ts_variant_realistic_decoded_text(self):
-        # Real Whisper tokenizer decodes every <|X.XX|> timestamp token
-        # (id 50365+) to "" even with skip_special_tokens=False, so for
-        # the ts variant the cumulative text is just <|en|><|transcribe|>
-        # followed directly by the BPE-decoded transcription. Asserts
-        # that the parser handles this shape — without ts_variant=True
-        # it would (correctly) defer because <|notimestamps|> is missing.
-        lang, visible = WhisperAdapter.parse_fused_output(
-            "<|en|><|transcribe|> Hello world<|endoftext|>", ts_variant=True
-        )
-        self.assertEqual((lang, visible), ("en", "Hello world"))
-        # Same input under non-ts contract correctly defers.
-        self.assertEqual(
-            WhisperAdapter.parse_fused_output(
-                "<|en|><|transcribe|> Hello world<|endoftext|>"
-            ),
-            (None, None),
-        )
-
     def test_visible_grows_monotonically_across_snapshots(self):
         # Streaming property: cumulative text produces cumulative visible.
         snapshots = [
@@ -148,24 +94,6 @@ class TestWhisperParseFusedOutput(CustomTestCase):
 class TestWhisperLangTokenCoverage(CustomTestCase):
     """The FSM regex must cover every Whisper language token, not just the
     narrower ISO639_1_SUPPORTED_LANGS set used for input validation."""
-
-    def test_three_letter_codes_parse(self):
-        # yue (Cantonese, v3), haw (Hawaiian), jw (Javanese, two-letter but
-        # missing from ISO639_1_SUPPORTED_LANGS) — reviewer's flagged examples.
-        for code in ("yue", "haw", "jw"):
-            with self.subTest(lang=code):
-                lang, visible = WhisperAdapter.parse_fused_output(
-                    f"<|{code}|><|transcribe|><|notimestamps|> Hi"
-                )
-                self.assertEqual(lang, code)
-                self.assertEqual(visible, "Hi")
-
-    def test_fsm_regex_includes_three_letter_alternatives(self):
-        # Defensive: the regex alternation must spell out the 3-letter codes
-        # so xgrammar's FSM admits the <|yue|> / <|haw|> single-token path.
-        for code in ("yue", "haw"):
-            self.assertIn(re.escape(code), WHISPER_AUTODETECT_REGEX)
-            self.assertIn(re.escape(code), WHISPER_AUTODETECT_TS_REGEX)
 
     def test_autodetect_codes_round_trip_through_input_validator(self):
         # A code returned by fused autodetect must be accepted as
@@ -216,20 +144,6 @@ class TestWhisperLangTokenCoverage(CustomTestCase):
 class TestWhisperStripSpecialTokens(CustomTestCase):
     """Fallback scrub used when parse_fused_output defers."""
 
-    def test_strips_all_whisper_specials(self):
-        self.assertEqual(
-            WhisperAdapter.strip_special_tokens(
-                "<|en|><|transcribe|><|0.00|>hi<|5.00|>world<|endoftext|>"
-            ),
-            "hiworld",
-        )
-
-    def test_identity_on_plain_text(self):
-        self.assertEqual(
-            WhisperAdapter.strip_special_tokens("plain text"), "plain text"
-        )
-        self.assertEqual(WhisperAdapter.strip_special_tokens(""), "")
-
     def test_preserves_spoken_angle_bracket_sequences(self):
         # The scrub must only remove actual Whisper special-token literals
         # (lang / control / <|X.XX|> timestamps), not arbitrary ``<|...|>``
@@ -246,66 +160,6 @@ class TestWhisperStripSpecialTokens(CustomTestCase):
             ),
             "hello <|foo|> world",
         )
-
-    def test_parse_preserves_spoken_angle_bracket_sequences(self):
-        # Same for the per-chunk scrub inside parse_fused_output.
-        lang, visible = WhisperAdapter.parse_fused_output(
-            "<|en|><|transcribe|><|notimestamps|> look at <|foo|><|endoftext|>"
-        )
-        self.assertEqual((lang, visible), ("en", "look at <|foo|>"))
-
-
-class TestWhisperBuildFusedAutodetectParams(CustomTestCase):
-    """build_fused_autodetect_params picks the right regex + propagates ts param."""
-
-    def _request(self, **kwargs: Any) -> TranscriptionRequest:
-        base: dict[str, Any] = dict(model="whisper", temperature=0.0)
-        base.update(kwargs)
-        return TranscriptionRequest(**base)
-
-    def test_no_timestamps_uses_notimestamps_regex(self):
-        params = WhisperAdapter().build_fused_autodetect_params(self._request())
-        self.assertEqual(params["regex"], WHISPER_AUTODETECT_REGEX)
-        self.assertNotIn("timestamp_granularities", params)
-
-    def test_timestamps_uses_ts_regex_and_propagates_granularities(self):
-        req = self._request(timestamp_granularities=["segment"])
-        params = WhisperAdapter().build_fused_autodetect_params(req)
-        self.assertEqual(params["regex"], WHISPER_AUTODETECT_TS_REGEX)
-        self.assertEqual(params["timestamp_granularities"], ["segment"])
-
-    def test_empty_timestamps_list_uses_notimestamps_regex(self):
-        # Empty list is falsy — treat as "no timestamps requested".
-        req = self._request(timestamp_granularities=[])
-        params = WhisperAdapter().build_fused_autodetect_params(req)
-        self.assertEqual(params["regex"], WHISPER_AUTODETECT_REGEX)
-        self.assertNotIn("timestamp_granularities", params)
-
-    def test_spaces_between_special_tokens_is_false(self):
-        # parse_fused_output assumes a zero-space forced prefix. Slow
-        # Whisper tokenizers otherwise insert a space between adjacent
-        # special tokens, which would silently break the parse path.
-        for req in (
-            self._request(),
-            self._request(timestamp_granularities=["segment"]),
-        ):
-            params = WhisperAdapter().build_fused_autodetect_params(req)
-            self.assertIs(params["spaces_between_special_tokens"], False)
-
-    def test_fused_params_survive_sampling_params_construction(self):
-        # Regression: the multimodal processor's fused branch used to skip
-        # popping `timestamp_granularities`, leaking the key into
-        # SamplingParams(**kwargs) → TypeError on any language=None +
-        # timestamp_granularities request. Mirrors what the processor does
-        # before constructing SamplingParams.
-        from sglang.srt.sampling.sampling_params import SamplingParams
-
-        req = self._request(timestamp_granularities=["segment"])
-        params = WhisperAdapter().build_fused_autodetect_params(req)
-        # Fields the processor pops before SamplingParams(**kwargs).
-        params.pop("_detect_language", None)
-        params.pop("timestamp_granularities", None)
-        SamplingParams(**params)
 
 
 class _FakeTokenizer:

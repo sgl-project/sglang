@@ -33,7 +33,7 @@ export const config = {
   // model-specific GPU is config data, never an engine-catalog edit. Add the id to
   // supportedHardware above too. Delete if you only use catalog GPUs.
   // hardware: [
-  //   { id: "rtx6000", label: "RTX PRO 6000", vram: "96GB", vendor: "nvidia" },
+  //   { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "nvidia" },
   // ],
 
   // 2nd dim. Single-element `default` if the model has no variant axis; else list
@@ -91,7 +91,7 @@ export const config = {
   // block (and the benchmarks file) if you have no measured numbers yet.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

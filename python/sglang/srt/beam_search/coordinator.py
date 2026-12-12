@@ -58,13 +58,15 @@ from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.logprob_processor import compute_row_log_normalizer
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
     FINISH_MATCHED_TOKEN,
 )
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -72,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
@@ -85,19 +88,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
+def _rows_topk_logprobs(
+    pieces: Sequence[torch.Tensor],
+    num_candidates: int,
+    *,
+    use_row_logsumexp_kernel: bool,
+):
+    """Each row's top candidates and their log-probabilities.
+    use_row_logsumexp_kernel normalizes with the row logsumexp kernel and takes
+    the top-k in the logits' dtype, so only the selected values become fp32."""
     # One logsumexp per piece: it is not batch-invariant on CUDA, and folding
     # pieces shifts the leader's lse by an ulp, flipping near-equal beams.
     vals, toks = [], []
     for piece in pieces:
         if piece.shape[0] == 0:
             continue
-        x = piece.float()
-        # lse instead of a full [rows, vocab] log_softmax; topk order on raw
-        # logits is identical under the monotone shift.
-        lse = torch.logsumexp(x, dim=-1, keepdim=True)
-        v, t = torch.topk(x, num_candidates, dim=-1)
-        vals.append(v - lse)
+        if use_row_logsumexp_kernel:
+            # One program per row, so a row's normalizer does not depend on its piece.
+            row_max, row_log_sum = compute_row_log_normalizer(piece)
+            v, t = torch.topk(piece, num_candidates, dim=-1)
+            vals.append((v.float() - row_max[:, None]) - row_log_sum[:, None])
+        else:
+            x = piece.float()
+            # lse instead of a full [rows, vocab] log_softmax; topk order on raw
+            # logits is identical under the monotone shift.
+            lse = torch.logsumexp(x, dim=-1, keepdim=True)
+            v, t = torch.topk(x, num_candidates, dim=-1)
+            vals.append(v - lse)
         toks.append(t)
     return torch.cat(vals), torch.cat(toks)
 
@@ -116,8 +133,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
+    # Read from SGLANG_USE_BEAM_FAST_VOCAB_SELECTION in __post_init__.
+    _use_fast_vocab_selection: bool = False
 
     def __post_init__(self) -> None:
+        self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(
@@ -206,8 +226,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 f"beam_width or raise --max-running-requests."
             )
 
-        # Effective generation budget: keep prompt + budget + member margin
-        # within the row width so member-side length can never truncate first.
+        # Effective generation budget: keep budget + member margin within the
+        # scheduler's context clamp so member-side length can never truncate first.
         prompt_len = len(req.origin_input_ids)
         max_new_tokens = min(
             (
@@ -215,7 +235,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 if user_params.max_new_tokens is not None
                 else 1 << 30
             ),
-            self.max_req_len - prompt_len - 1 - MEMBER_LENGTH_MARGIN,
+            self.max_req_len - prompt_len - MEMBER_LENGTH_MARGIN,
         )
         if max_new_tokens < 1:
             return (
@@ -387,7 +407,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if final:
             # Prefill-terminated (max_new_tokens == 1): no spawn, but the relay
             # slot still needs a token so an overshoot step has a valid input.
-            self._stash_next_tokens([req.kv.req_pool_idx], next_tokens[:1])
+            rows = async_h2d(
+                [req.kv.req_pool_idx],
+                dtype=torch.int64,
+                device=self.req_to_token_pool.device,
+            )
+            self._stash_next_tokens(rows, next_tokens[:1])
             return
         self._spawn_member_rows(group, req)
         req.output_ids.append(0)  # length placeholder; DAG owns history
@@ -424,11 +449,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         )
         group.member_rows = member_rows
         group.member_rows_cpu = member_rows_cpu
-        leader_row = torch.tensor(
-            [leader.kv.req_pool_idx],
-            dtype=torch.int64,
-            pin_memory=torch.device(device).type == "cuda",
-        ).to(device, non_blocking=True)
+        leader_row = async_h2d(
+            [leader.kv.req_pool_idx], dtype=torch.int64, device=device
+        )
         group.all_rows = torch.cat([leader_row, member_rows])
 
     def select_and_relay_decode(
@@ -545,7 +568,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         normalizers=None,
     ):
         if self.trie_constraint is None:
-            return _rows_topk_logprobs(pieces, group.num_candidates)
+            return _rows_topk_logprobs(
+                pieces,
+                group.num_candidates,
+                use_row_logsumexp_kernel=self._use_fast_vocab_selection,
+            )
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.
         assert group.num_generated < self.trie_constraint.config.num_codebooks
@@ -659,11 +686,5 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             group.clear_staged()
             self._num_live_groups -= 1
 
-    def _stash_next_tokens(self, rows, tokens) -> None:
-        # Accepts GPU tensors (decode path, no D2H) or host lists (prefill).
-        device = self.req_to_token_pool.device
-        if not torch.is_tensor(rows):
-            rows = torch.tensor(rows, dtype=torch.int64, device=device)
-        if not torch.is_tensor(tokens):
-            tokens = torch.tensor(tokens, dtype=torch.int64, device=device)
+    def _stash_next_tokens(self, rows: torch.Tensor, tokens: torch.Tensor) -> None:
         self.future_map.stash(rows, RelayPayload(bonus_tokens=tokens))

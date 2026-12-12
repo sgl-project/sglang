@@ -1,12 +1,28 @@
 #!/bin/bash
 # Install dependencies for CUDA CI jobs.
 #
-# CU_VERSION (default: cu130) controls PyTorch index URL, FlashInfer JIT cache
+# CU_VERSION (default: cu134) controls PyTorch index URL, FlashInfer JIT cache
 # index, and the sglang wheel index. CUDA 13 only.
 set -euxo pipefail
 
+# Hugging Face tokens on self-hosted runners come from the runner environment,
+# not from GitHub secrets, so GitHub does not mask them. Register them as
+# masks so later steps print *** instead. Tracing is off here: with -x on,
+# the echo line itself would print the token before GitHub masks it.
+{ set +x; } 2>/dev/null
+for _hf_token in "${HF_TOKEN:-}" "${HUGGING_FACE_HUB_TOKEN:-}" \
+    "$(cat "${HF_HOME:-${HOME}/.cache/huggingface}/token" 2>/dev/null || true)"; do
+    if [ -n "${_hf_token}" ]; then
+        echo "::add-mask::${_hf_token}"
+    fi
+done
+unset _hf_token
+set -x
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+# docker/ci.Dockerfile points this at a fixed path: a job container's HOME changes per job.
+CI_CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}"
 
 # shellcheck source=scripts/ci/utils/git_clone_with_retry.sh
 source "${SCRIPT_DIR}/../utils/git_clone_with_retry.sh"
@@ -32,9 +48,9 @@ mark_step_done() {
 
 configure_environment() {
     # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
-    # the sglang wheel index. Only CUDA 13 lanes exist: PyTorch 2.14 publishes
-    # no CUDA 12 wheels for the cu129 index the retired cu12 lane used.
-    CU_VERSION="${CU_VERSION:-cu130}"
+    # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
+    # its CUDA 13.4 wheels on the cu134 index and none on cu130.
+    CU_VERSION="${CU_VERSION:-cu134}"
     CU_STRIP="${CU_VERSION#cu}"
     case "${CU_STRIP}" in
         13*) ;;
@@ -105,6 +121,7 @@ configure_environment() {
     if [ -n "${GITHUB_ENV:-}" ]; then
         # Self-heal: see install_rustup.sh for context on missing _runner_file_commands/.
         mkdir -p "$(dirname "$GITHUB_ENV")" 2>/dev/null || true
+        printf 'CU_VERSION=%s\nUSE_VENV=%s\n' "$CU_VERSION" "$USE_VENV" >> "$GITHUB_ENV"
         echo "VIRTUAL_ENV=$UV_VENV" >> "$GITHUB_ENV" || true
         # ci_cleanup_venv.sh deletes this path, so only the per-job venv exports it.
         if [ "$USE_VENV" = "1" ]; then
@@ -252,15 +269,27 @@ install_apt_packages() {
 install_gdrcopy() {
     # DeepEP tests only run on 4+ GPU hosts. Keep GDRCopy in the shared CUDA
     # bootstrap while avoiding the libgdrapi package build on the 1- and 2-GPU jobs.
-    local gpu_count=0
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        gpu_count=$(
-            (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true) |
-                awk 'NF {count++} END {print count + 0}'
-        )
+    # INSTALL_GDRCOPY overrides the GPU count either way, e.g. docker/ci.Dockerfile
+    # builds with no GPU visible.
+    local install=0
+    if [ "${INSTALL_GDRCOPY+set}" = set ]; then
+        case "$INSTALL_GDRCOPY" in 1 | true | yes) install=1 ;; esac
+        echo "INSTALL_GDRCOPY=${INSTALL_GDRCOPY} (manually set via environment)"
+    else
+        local gpu_count=0
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            gpu_count=$(
+                (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true) |
+                    awk 'NF {count++} END {print count + 0}'
+            )
+        fi
+        echo "${gpu_count}-GPU runner"
+        if [ "${gpu_count}" -ge 4 ]; then
+            install=1
+        fi
     fi
-    if [ "${gpu_count}" -lt 4 ]; then
-        echo "Skipping GDRCopy install on ${gpu_count}-GPU runner"
+    if [ "${install}" != 1 ]; then
+        echo "Skipping GDRCopy install"
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
@@ -371,15 +400,15 @@ setup_cargo_cache() {
     # rust/target, so every job recompiles the whole dependency graph. Move the
     # target dir out of the tree: setuptools-rust has no target-dir option of its
     # own and defers to CARGO_TARGET_DIR, which uv passes to the build backend.
-    # Runner containers built from different images share ${HOME}/.cache, and
+    # Runner containers built from different images share CI_CACHE_DIR, and
     # cargo reruns a cached build-script binary without rebuilding it when only
     # the libc changed, so each glibc gets its own tree.
-    local cargo_target_root="${HOME}/.cache/sglang-cargo-target"
+    local cargo_target_root="${CI_CACHE_DIR}/sglang-cargo-target"
     local libc_tag
     libc_tag="$(getconf GNU_LIBC_VERSION 2>/dev/null | tr ' ' '-')"
     export CARGO_TARGET_DIR="${cargo_target_root}/${libc_tag:-unknown-libc}"
-    local cargo_target_lock="${HOME}/.cache/sglang-cargo-target.lock"
-    mkdir -p "${HOME}/.cache"
+    local cargo_target_lock="${CI_CACHE_DIR}/sglang-cargo-target.lock"
+    mkdir -p "${CI_CACHE_DIR}"
     exec 9>"${cargo_target_lock}"
     echo "Waiting for exclusive cargo target lock: ${cargo_target_lock}"
     flock --exclusive 9
@@ -545,12 +574,15 @@ uninstall_stale_flashinfer() {
 
 install_pytorch_stack() {
     PYTORCH_SPECS=()
-    for package in torch torchaudio torchvision torchcodec; do
+    for package in torch torchaudio torchvision; do
         spec=$(grep -Po -m1 "\"${package}([<>=!~ ;][^\"]*)?\"" python/pyproject.toml | tr -d '"' || true)
         if [ -n "$spec" ]; then
             PYTORCH_SPECS+=("$spec")
         fi
     done
+    # torchcodec has no cu134 build on the PyTorch index; its PyPI wheel is
+    # installed separately so the PyTorch-index-only install above can resolve.
+    TORCHCODEC_SPEC=$(grep -Po -m1 '"torchcodec([<>=!~ ;][^"]*)?"' python/pyproject.toml | tr -d '"' || true)
 
     # A cancelled install can leave dist-info without files, which uv then skips.
     REINSTALL_ARGS=$(python3 -c '
@@ -568,6 +600,11 @@ for name in ("torch", "torchaudio", "torchvision", "torchcodec", "triton"):
         "${PYTORCH_SPECS[@]}" \
         $REINSTALL_ARGS \
         --index-url "https://download.pytorch.org/whl/${CU_VERSION}"
+
+    # --no-deps keeps the PyPI resolve from swapping the torch installed above.
+    if [ -n "$TORCHCODEC_SPEC" ]; then
+        $PIP_CMD install "$TORCHCODEC_SPEC" --no-deps $PIP_INSTALL_SUFFIX
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -594,7 +631,7 @@ require_prebuilt_rust_exts() {
     suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
     local missing=()
     local module
-    for module in server grpc multimodal; do
+    for module in server multimodal; do
         [ -f "python/sglang/srt/rust_extensions/_${module}${suffix}" ] || missing+=("${module}")
     done
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache${suffix}" ] \
@@ -626,11 +663,14 @@ install_sglang() {
     echo "Installing python extras: [${EXTRAS}]"
     # editable checkout paths are identical across runner containers; keep
     # distribution locks separate while reusing each runner's warm cache
-    local editable_cache_dir="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
+    local editable_cache_dir="${UV_CACHE_DIR:-${CI_CACHE_DIR}/uv}"
     if [ -n "${RUNNER_NAME:-}" ]; then
         editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
     fi
-    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX
+    # The extra index keeps the cu134 torch build in scope for pip, which
+    # ignores the pyproject's [tool.uv.sources] entry for torch.
+    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -707,7 +747,8 @@ install_sglang_kernel() {
             exit 1
         fi
         echo "Installing sgl-kernel wheel: $KERNEL_WHL"
-        $PIP_CMD install "$KERNEL_WHL" --force-reinstall $PIP_INSTALL_SUFFIX
+        # Without --no-deps the reinstall swaps the cu134 torch for PyPI's CUDA 13.2 build.
+        $PIP_CMD install "$KERNEL_WHL" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     else
         if [ "${CUSTOM_BUILD_SGL_KERNEL:-}" = "true" ] && [ ! -d "python/sglang/kernels/aot/dist" ]; then
             echo "ERROR: CUSTOM_BUILD_SGL_KERNEL=true but python/sglang/kernels/aot/dist not found."
@@ -735,7 +776,7 @@ install_sglang_kernel() {
     if installed_wheel_ok sgl-deep-gemm "${SGL_DEEP_GEMM_VERSION}"; then
         echo "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION} already installed, keeping it"
     else
-        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall $PIP_INSTALL_SUFFIX
+        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     fi
 
     mark_step_done "${FUNCNAME[0]}"
@@ -758,6 +799,7 @@ download_flashinfer_cache() {
         CU_VERSION="$CU_VERSION" \
         PIP_CMD="$PIP_CMD" \
         PIP_INSTALL_SUFFIX="$PIP_INSTALL_SUFFIX" \
+        CI_CACHE_DIR="$CI_CACHE_DIR" \
         bash "${SCRIPT_DIR}/ci_download_flashinfer_jit_cache.sh"
 
     mark_step_done "${FUNCNAME[0]}"
@@ -771,10 +813,10 @@ stabilize_flashinfer_jit_paths() {
         return
     fi
 
-    STABLE_FI_DIR="${HOME}/.cache/flashinfer/_stable_src"
+    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src"
 
     # Clear stale cached_ops (keep valid compiled kernels)
-    if [ -d "${HOME}/.cache/flashinfer" ]; then
+    if [ -d "${CI_CACHE_DIR}/flashinfer" ]; then
         STALE_COUNT=0
         while IFS= read -r ninja_file; do
             STALE_PATH=$(grep -o '/tmp/sglang-ci-[^ ]*\|flashinfer-src' "$ninja_file" 2>/dev/null | head -1 || true)
@@ -784,7 +826,7 @@ stabilize_flashinfer_jit_paths() {
                     STALE_COUNT=$((STALE_COUNT + 1))
                 fi
             fi
-        done < <(find "${HOME}/.cache/flashinfer" -name "build.ninja" -type f 2>/dev/null)
+        done < <(find "${CI_CACHE_DIR}/flashinfer" -name "build.ninja" -type f 2>/dev/null)
         echo "Cleaned $STALE_COUNT stale FlashInfer cached_ops (kept valid ones)"
     fi
 
@@ -816,7 +858,7 @@ stabilize_flashinfer_jit_paths() {
 
 install_extra_deps() {
     MOONCAKE_VERSION="0.3.14"
-    NIXL_VERSION="1.3.0"
+    NIXL_VERSION="1.5.0"
     MOONCAKE_PKG="mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
     MOONCAKE_STALE_PKG="mooncake-transfer-engine"
     NIXL_BIN_NAME="nixl-cu13"
@@ -847,7 +889,11 @@ install_extra_deps() {
             --no-deps --force-reinstall $PIP_INSTALL_SUFFIX
     fi
 
-    if [ "$IS_BLACKWELL" != "1" ]; then
+    if [ "$OPTIONAL_DEPS" = "diffusion" ]; then
+        # The media client uses httpcore's sni_hostname when dialing a validated IP.
+        # Resolve both packages for runners that retained the older evaluation stack.
+        $PIP_CMD install httpx "httpcore>=0.17.2" $PIP_INSTALL_SUFFIX
+    elif [ "$IS_BLACKWELL" != "1" ]; then
         # pyarrow 26 and ml-dtypes 0.6 need NumPy 2 at import, but lmms_eval pins
         # numpy 1.26.4; drop the caps once lmms_eval allows NumPy 2.
         $PIP_CMD install "lmms_eval==0.5.0" "pyarrow<26" "ml-dtypes<0.6" $PIP_INSTALL_SUFFIX
@@ -867,23 +913,23 @@ install_msa() {
         return
     fi
     # MiniMax MSA sparse-attention kernels: MiniMax-M3.1 imports them at startup on
-    # Blackwell. Same commit and layout as docker/Dockerfile.cu134; editable because
+    # Blackwell. Same commit and layout as docker/Dockerfile; editable because
     # prefill JIT-compiles against its CUTLASS submodule.
     if [ "$IS_BLACKWELL" != "1" ]; then
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
     local msa_commit msa_dir
-    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile.cu134")
+    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile")
     if [ -z "$msa_commit" ]; then
-        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile.cu134"
+        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile"
         exit 1
     fi
-    msa_dir="${HOME}/.cache/sglang-ci/minimax-msa/${msa_commit}"
-    # Runner containers share ${HOME}/.cache: without the lock, one job's rm -rf
+    msa_dir="${CI_CACHE_DIR}/sglang-ci/minimax-msa/${msa_commit}"
+    # Runner containers share CI_CACHE_DIR: without the lock, one job's rm -rf
     # deletes the tree another job is still cloning.
-    mkdir -p "${HOME}/.cache/sglang-ci"
-    exec 8>"${HOME}/.cache/sglang-ci/minimax-msa.lock"
+    mkdir -p "${CI_CACHE_DIR}/sglang-ci"
+    exec 8>"${CI_CACHE_DIR}/sglang-ci/minimax-msa.lock"
     flock --exclusive 8
     if [ ! -f "${msa_dir}/.complete" ]; then
         rm -rf "$msa_dir"
@@ -953,8 +999,17 @@ print("NCCL package and runtime versions are 2.31.2")
 
 import torch
 print(torch.version.cuda)
-import deep_ep
-print(f"deep_ep loads from {deep_ep.__file__}")
+if os.environ.get("SGLANG_CI_IMAGE_BUILD") == "1":
+    # deep_ep refuses to import without a CUDA device, and an image build has
+    # none: check that it is installed instead.
+    import importlib.util
+    deep_ep_spec = importlib.util.find_spec("deep_ep")
+    if deep_ep_spec is None:
+        raise SystemExit("deep_ep is not installed")
+    print(f"deep_ep installed at {deep_ep_spec.origin} (not imported: no GPU in an image build)")
+else:
+    import deep_ep
+    print(f"deep_ep loads from {deep_ep.__file__}")
 import cutlass
 import cutlass.cute
 
@@ -978,7 +1033,7 @@ print(f"sglang resolves to {spec.origin}")
 # so a .so that cannot load passes find_spec and only fails inside some suite.
 import importlib
 if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
-    for mod in ("server", "grpc", "multimodal"):
+    for mod in ("server", "multimodal"):
         name = f"sglang.srt.rust_extensions._{mod}"
         try:
             importlib.import_module(name)
