@@ -549,8 +549,10 @@ def with_state_ple(
 
 # The part every token KV view holds; other parts get their own names.
 KV_PART = "kv"
-# A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool.
+# A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool,
+# and the row family of their scales, which follow a page's keys.
 INDEX_K_PART = "index_k"
+INDEX_K_SCALE = "index_k_scale"
 # A request's recurrent state, one slot per request, in the state sub-pool.
 STATE_PART = "state"
 

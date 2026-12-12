@@ -2,7 +2,7 @@
 
 from array import array
 from types import SimpleNamespace
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -15,6 +15,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.pricing import ChainSnapshot, snapshot_chain
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_unified_pools
 from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
     FullLifetime,
     MHAGeometry,
     MLAGeometry,
@@ -24,13 +25,14 @@ from sglang.srt.mem_cache.kv.decl import (
     kv_layer_decls,
     window_sub_pool_name,
 )
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.base import layer_rows
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.unit import encode_dtype
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
+from sglang.srt.mem_cache.kv.plan import bind_rows
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement, _holds
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -246,15 +248,44 @@ class FakeUnifiedSWAKVPool:
 
 
 class SpecArena(KVArena):
-    """A test's arena that also remembers the specs it was laid out from."""
+    """A test's arena that also remembers the specs it was laid out from, and
+    the fused draft placed in them."""
 
-    def __init__(self, specs, **kwargs):
+    def __init__(self, specs, *, fused_draft=None, **kwargs):
         super().__init__(**kwargs)
         self._specs = {s.name: s for s in specs}
+        self._fused_draft = fused_draft
         self._followers: Dict[str, list] = {}
 
     def spec(self, name: str):
         return self._specs[name]
+
+    def unit_layout(self, name: str, layer_ids: Optional[Sequence[int]] = None):
+        """Sub-pool ``name``'s unit layout, bound as a plan binds it: the
+        target's rows to ``layer_ids`` (one per layer from 0 by default), the
+        fused draft's to its runners' lanes."""
+        spec = self._specs[name]
+        if layer_ids is None:
+            layer_ids = range(spec.layer_num)
+        return bind_rows(
+            spec.unit_layout(page_size=self.band(name).unit_entries),
+            sub_pool=name,
+            target_layer_ids=lambda rows: tuple(layer_ids),
+            fused_draft=self._fused_draft,
+        )
+
+    def view_rows(self, name: str, family: str, owner: str = "target"):
+        """Per layer (a draft runner's lanes for its ``owner``), the rows of
+        KV family ``family`` a view of sub-pool ``name`` reads."""
+        layout = self.unit_layout(name)
+        return layer_rows(
+            self,
+            sub_pool=name,
+            layout=layout,
+            family=family,
+            layer_ids=layout.rows(part=KV_PART, family=family, owner=owner).layer_ids,
+            owner=owner,
+        )
 
     def follow(self, name: str, fake) -> None:
         """Let a fake view's payload follow this band's unit moves."""
@@ -298,6 +329,7 @@ def arena_of(
     ]
     return SpecArena(
         sub_pool_specs,
+        fused_draft=fused_draft,
         bands=bands,
         total_bytes=total_bytes,
         sink_bytes=max(b.unit_bytes for b in bands),
@@ -323,6 +355,7 @@ def plan_stand_in(arena: SpecArena, fused_draft=None) -> SimpleNamespace:
     """What draft binding reads of a plan, over a test arena's specs."""
     return SimpleNamespace(
         fused_draft=fused_draft,
+        unit_layout=arena.unit_layout,
         sub_pool=lambda name: SimpleNamespace(
             spec=arena.spec(name),
             lifetime=FullLifetime()
@@ -899,7 +932,26 @@ def _ends_summary(views) -> tuple:
     return (_view_summary(views[0]), _view_summary(views[-1]))
 
 
-def _sub_pool_summary(arena: KVArena, spec) -> dict:
+def _draft_rows(arena: KVArena, plan, name: str) -> Tuple[list, list]:
+    """The fused draft's K and V rows in sub-pool ``name``, lane by lane, as
+    each runner's draft view reads its lanes."""
+    layout = plan.unit_layout(name)
+    k, v = [], []
+    for rows in layout.types:
+        if rows.owner != "target" and rows.family == "k":
+            view = DraftMHAView(
+                arena=arena,
+                host_spec=plan.sub_pool(name).spec,
+                layout=layout,
+                owner=rows.owner,
+                layer_lanes=dict(enumerate(rows.layer_ids)),
+            )
+            k += view.k_buffer
+            v += view.v_buffer
+    return k, v
+
+
+def _sub_pool_summary(arena: KVArena, plan, spec, view) -> dict:
     out = {
         "layer_num": spec.layer_num,
         "entry_bytes": spec.entry_bytes(),
@@ -951,13 +1003,14 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
         }
         return out
     if isinstance(spec, MHASubPoolSpec):
-        k, v = spec.views(arena)
-        out["views"] = {"k": _ends_summary(k), "v": _ends_summary(v)}
+        out["views"] = {
+            "k": _ends_summary(view.k_buffer),
+            "v": _ends_summary(view.v_buffer),
+        }
     else:
-        assert isinstance(spec, MLASubPoolSpec), type(spec)
-        out["views"] = {"kv": _ends_summary(spec.views(arena))}
+        out["views"] = {"kv": _ends_summary(view.kv_buffer)}
     if spec.draft_region is not None:
-        d_k, d_v = spec.draft_views(arena)
+        d_k, d_v = _draft_rows(arena, plan, spec.name)
         out["views"]["draft_k"] = _ends_summary(d_k)
         out["views"]["draft_v"] = _ends_summary(d_v)
     return out
@@ -1120,6 +1173,7 @@ def unified_layout_summary(bundle) -> dict:
     arena = bundle.arena
     plan = bundle.token_to_kv_pool_allocator.storage.plan
     specs = [plan.sub_pool(band.name).spec for band in arena.bands]
+    views = _kv_pools(bundle)
     raw_base = arena.raw.data_ptr()
     out = {
         "chain": tuple((b.name, b.grow_direction) for b in arena.bands),
@@ -1127,14 +1181,14 @@ def unified_layout_summary(bundle) -> dict:
         "total_bytes": arena.total_bytes,
         "reserved_floor": plan.sink_bytes(),
         "active_allocation_bytes": arena.accessible_bytes,
-        "sub_pools": {s.name: _sub_pool_summary(arena, s) for s in specs},
+        "sub_pools": {
+            s.name: _sub_pool_summary(arena, plan, s, views.get(s.name)) for s in specs
+        },
         "members": {
             name: _member_summary(m)
             for name, m in _chain_members(bundle.token_to_kv_pool_allocator).items()
         },
-        "pools": {
-            name: _pool_summary(p, raw_base) for name, p in _kv_pools(bundle).items()
-        },
+        "pools": {name: _pool_summary(p, raw_base) for name, p in views.items()},
         "layer_maps": _layer_maps(bundle),
         "capacity": _capacity_summary(bundle),
         **_consumer_facts(bundle.storage, raw_base),

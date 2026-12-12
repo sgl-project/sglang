@@ -42,7 +42,10 @@ def _make_unified_pool(heads, page_size=PS):
         page_size=page_size,
     )
     return MHAView(
-        arena=arena, spec=specs[0], page_size=page_size, model_layer_ids=(0, 1)
+        arena=arena,
+        spec=specs[0],
+        layout=arena.unit_layout("full"),
+        model_layer_ids=(0, 1),
     )
 
 

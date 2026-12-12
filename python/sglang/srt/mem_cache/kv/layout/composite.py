@@ -22,11 +22,7 @@ from typing import ClassVar, Dict, List, Protocol, Tuple, runtime_checkable
 
 import torch
 
-from sglang.srt.mem_cache.kv.layout.base import (
-    SubPoolSpec,
-    check_physical_id_bound,
-    dense_rows,
-)
+from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.unit import (
     LAYER_MAJOR,
     TOKEN_MAJOR,
@@ -65,18 +61,6 @@ class UnitPart(ABC):
         return ROW_ALIGN_BYTES
 
     @abstractmethod
-    def views(
-        self,
-        raw: torch.Tensor,
-        *,
-        offset: int,
-        spec: "CompositeSubPoolSpec",
-        pages: int,
-    ) -> List[torch.Tensor]:
-        """Per layer, the part's data in every page, starting at byte
-        ``offset`` of page 0 (page ``p`` at ``p * spec.page_bytes()``)."""
-
-    @abstractmethod
     def unit_types(
         self, *, offset: int, spec: "CompositeSubPoolSpec"
     ) -> Tuple[TypeRows, ...]:
@@ -106,18 +90,6 @@ class LayerMajorRows(UnitPart):
     def grid(self) -> int:
         # Readers take the page stride as a whole number of rows.
         return math.lcm(ROW_ALIGN_BYTES, self.row_bytes)
-
-    def views(self, raw, *, offset, spec, pages):
-        p, row = spec.page_size, self.row_bytes
-        return [
-            torch.as_strided(
-                raw,
-                (pages, p, 1, row),
-                (spec.page_bytes(), row, row, 1),
-                offset + l * p * row,
-            )
-            for l in range(self.layer_num)
-        ]
 
     def unit_types(self, *, offset, spec):
         p, row = spec.page_size, self.row_bytes
@@ -155,15 +127,6 @@ class PageBlobs(UnitPart):
 
     def nbytes(self, page_size: int) -> int:
         return self.layer_num * page_size * self.bytes_per_token
-
-    def views(self, raw, *, offset, spec, pages):
-        blob = spec.page_size * self.bytes_per_token
-        return [
-            torch.as_strided(
-                raw, (pages, blob), (spec.page_bytes(), 1), offset + l * blob
-            )
-            for l in range(self.layer_num)
-        ]
 
     def unit_types(self, *, offset, spec):
         p, blob = spec.page_size, spec.page_size * self.bytes_per_token
@@ -207,18 +170,6 @@ class TokenRows(UnitPart):
     def nbytes(self, page_size: int) -> int:
         return self.layer_num * self.row_bytes
 
-    def views(self, raw, *, offset, spec, pages):
-        p, entry, row = spec.page_size, spec.token_bytes(), self.row_bytes
-        return [
-            torch.as_strided(
-                raw,
-                (pages, p, 1, row),
-                (spec.page_bytes(), entry, row, 1),
-                offset + l * row,
-            )
-            for l in range(self.layer_num)
-        ]
-
     def unit_types(self, *, offset, spec):
         return (
             TypeRows(
@@ -246,7 +197,7 @@ class UnitPartGeometry(Protocol):
 
     def unit_part(self, *, name: str, layer_num: int) -> UnitPart: ...
 
-    def unit_view(self, *, arena, spec, part, page_size): ...
+    def unit_view(self, *, arena, sub_pool, layout, part): ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -338,15 +289,6 @@ class CompositeSubPoolSpec(SubPoolSpec):
                 for part in self.parts
                 for rows in part.unit_types(offset=offsets[part.name], spec=self)
             ),
-        )
-
-    def part_views(self, arena, name: str) -> List[torch.Tensor]:
-        """Per layer, part ``name``'s data over this sub-pool's band of
-        ``arena``, indexed by physical page."""
-        pages = dense_rows(arena, self.name) // self.page_size
-        check_physical_id_bound(sub_pool=self.name, n_rows=pages * self.page_size)
-        return self.part(name).views(
-            arena.raw, offset=self.offsets()[name], spec=self, pages=pages
         )
 
     def get_dtype(self) -> torch.dtype:

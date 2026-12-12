@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.kv.layout.mla import (
     MLAView,
 )
 from sglang.srt.mem_cache.kv.layout.state import NGramView, ShortConvView, StateView
+from sglang.srt.mem_cache.kv.layout.unit import UnitLayout
 from sglang.srt.mem_cache.kv.memory.arena import GB, KVArena, plan_bands
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
@@ -199,24 +200,25 @@ def _build_token_view(
     plan: KVStoragePlan,
     ctx: UnifiedBuildContext,
 ):
-    """A token sub-pool's view in its layout; a composite's other parts are
-    bound by `_bind_unit_parts`."""
+    """A token sub-pool's view, reading its unit layout; a composite's other
+    parts are bound by `_bind_unit_parts`."""
+    layout = plan.unit_layout(sub_pool.name)
     if isinstance(sub_pool.spec, CompositeSubPoolSpec):
         kv = sub_pool.part(KV_PART)
-        return _unit_view(kv, sub_pool, arena, plan)
+        return _unit_view(kv, sub_pool, arena, layout)
     if isinstance(sub_pool.spec, MLASubPoolSpec):
         # Addressed by the 0..N-1 index of its layers, so start_layer stays 0.
         return MLAView(
             arena=arena,
             spec=sub_pool.spec,
+            layout=layout,
             kv_cache_dtype=sub_pool.geometry.kv_cache_dtype,
-            page_size=plan.page_size,
             model_layer_ids=tuple(sub_pool.layer_ids),
         )
     return MHAView(
         arena=arena,
         spec=sub_pool.spec,
-        page_size=plan.page_size,
+        layout=layout,
         model_layer_ids=tuple(sub_pool.layer_ids),
         start_layer=0,
         end_layer=len(sub_pool.layer_ids) - 1,
@@ -224,28 +226,28 @@ def _build_token_view(
 
 
 def _unit_view(
-    part: PlannedPart, sub_pool: PlannedSubPool, arena: KVArena, plan: KVStoragePlan
+    part: PlannedPart, sub_pool: PlannedSubPool, arena: KVArena, layout: UnitLayout
 ):
     """The view a composite sub-pool's part is read through."""
     geometry = part.geometry
     if isinstance(geometry, UnitPartGeometry):
         return geometry.unit_view(
-            arena=arena, spec=sub_pool.spec, part=part, page_size=plan.page_size
+            arena=arena, sub_pool=sub_pool.name, layout=layout, part=part
         )
     if isinstance(geometry, MLAGeometry) and geometry.layer_major:
         return LayerMajorMLAView(
             arena=arena,
-            spec=sub_pool.spec,
+            sub_pool=sub_pool.name,
+            layout=layout,
             geometry=geometry,
-            page_size=plan.page_size,
             model_layer_ids=part.layer_ids,
         )
     if isinstance(geometry, IndexKeyGeometry):
         return IndexKeyView(
             arena=arena,
-            spec=sub_pool.spec,
+            sub_pool=sub_pool.name,
+            layout=layout,
             geometry=geometry,
-            page_size=plan.page_size,
             model_layer_ids=part.layer_ids,
         )
     raise NotImplementedError(
@@ -263,7 +265,7 @@ def _bind_unit_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
             router.bind_part(
                 sub_pool=sub_pool.name,
                 part=part.name,
-                view=_unit_view(part, sub_pool, arena, plan),
+                view=_unit_view(part, sub_pool, arena, plan.unit_layout(sub_pool.name)),
                 indices={layer_id: i for i, layer_id in enumerate(part.layer_ids)},
             )
 

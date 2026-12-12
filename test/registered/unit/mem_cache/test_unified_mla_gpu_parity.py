@@ -88,8 +88,8 @@ def _make_pools(ps: int, n_tokens: int = 4096):
     unified = MLAView(
         arena=pool,
         spec=pool.spec("full"),
+        layout=pool.unit_layout("full"),
         kv_cache_dtype=_DTYPE,
-        page_size=ps,
     )
     max_tokens = pool.num_entries("full")
     ref = MLATokenToKVPool(

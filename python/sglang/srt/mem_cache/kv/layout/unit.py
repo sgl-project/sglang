@@ -74,6 +74,89 @@ class UnitLayout(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
         page is laid out layer by layer, however its rows pack."""
         return self.strategy == LAYER_MAJOR
 
+    def rows(self, *, part: str, family: str, owner: str = "target") -> TypeRows:
+        """The rows of ``part``'s ``family`` that ``owner`` writes."""
+        for rows in self.types:
+            if (rows.part, rows.family, rows.owner) == (part, family, owner):
+                return rows
+        raise KeyError(f"the unit holds no {owner} {part}.{family} rows")
+
+    def validate(self) -> None:
+        """Refuse rows a reader could not take or could not find: one row type
+        for each (owner, part, family), since a view looks its rows up by that
+        key (`rows`); one layer id per offset, each id once (or no id for the
+        one offset of a part without layers), since a view selects a layer's
+        rows by its id; no negative dimension in a row's shape, which a view
+        takes as its tensor's (a row of no dimensions is one element, one of a
+        zero dimension none); a value prefix (`value_width`) within the row;
+        rows a whole number of elements apart and stepping forward, since a
+        view strides by elements, even where a unit holds one row or rows of
+        no bytes; and every row of the unit inside it, on a multiple of its
+        element size and overlapping no other row."""
+        keys = set()
+        for rows in self.types:
+            key = (rows.owner, rows.part, rows.family)
+            if key in keys:
+                raise ValueError(
+                    f"the unit holds two {rows.owner} {rows.part}.{rows.family} "
+                    "row types; a view finds only the first"
+                )
+            keys.add(key)
+            ids = rows.layer_ids or (None,)
+            if len(ids) != len(rows.layer_offsets) or len(set(ids)) != len(ids):
+                raise ValueError(
+                    f"{rows.owner} {rows.part}.{rows.family} rows bind layers "
+                    f"{rows.layer_ids} to offsets {rows.layer_offsets}: each "
+                    "offset needs an id of its own"
+                )
+            if any(n < 0 for n in rows.row_shape):
+                raise ValueError(
+                    f"{rows.owner} {rows.part}.{rows.family} rows have shape "
+                    f"{rows.row_shape}; a view takes no negative dimension"
+                )
+            width = rows.row_shape[-1] if rows.row_shape else 0
+            if rows.value_width is not None and not 0 < rows.value_width <= width:
+                raise ValueError(
+                    f"{rows.owner} {rows.part}.{rows.family} rows name a value "
+                    f"prefix of {rows.value_width} elements in rows of {width}"
+                )
+            if rows.row_stride < 0 or rows.row_stride % rows.dtype.itemsize:
+                raise ValueError(
+                    f"{rows.owner} {rows.part}.{rows.family} rows of {rows.dtype} "
+                    f"step {rows.row_stride} B from row to row; a view steps "
+                    "forward by whole elements"
+                )
+        spans = []
+        for rows in self.types:
+            itemsize = rows.dtype.itemsize
+            row_bytes = math.prod(rows.row_shape) * itemsize
+            for offset in rows.layer_offsets if row_bytes else ():
+                for r in range(rows.rows_per_page):
+                    start = offset + r * rows.row_stride
+                    if (
+                        start < 0
+                        or start % itemsize
+                        or start + row_bytes > self.page_bytes
+                    ):
+                        raise ValueError(
+                            f"{rows.owner} {rows.part}.{rows.family}: a {row_bytes}-byte "
+                            f"row of {rows.dtype} at byte {start} does not fit a "
+                            f"{self.page_bytes}-byte unit"
+                        )
+                    spans.append((start, start + row_bytes, rows))
+        spans.sort(key=lambda span: span[:2])
+        for (_, end, a), (start, _, b) in zip(spans, spans[1:]):
+            if end > start:
+                raise ValueError(
+                    f"{a.owner} {a.part}.{a.family} and {b.owner} {b.part}.{b.family} "
+                    f"rows overlap at byte {start} of a {self.page_bytes}-byte unit"
+                )
+
+
+def draft_owner(runner: int) -> str:
+    """The owner of the rows fused draft runner ``runner`` writes."""
+    return f"draft.{runner}"
+
 
 def rows_view(
     *,
@@ -127,6 +210,30 @@ def rows_view(
         ),
         typed.storage_offset() + offset // itemsize,
     )
+
+
+def flat_rows(
+    *,
+    raw: torch.Tensor,
+    layout: UnitLayout,
+    rows: TypeRows,
+    layer: Optional[int],
+    pages: int,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """`rows_view`'s rows as one run of ``pages * rows_per_page`` rows, unit
+    after unit, so a row's position in the run is its physical id. Only rows
+    packed in their unit (`UnitLayout.packed`) form one run."""
+    if not layout.packed(rows):
+        raise ValueError(
+            f"{rows.part}.{rows.family} rows step {rows.row_stride} B, "
+            f"{rows.rows_per_page} to a {layout.page_bytes}-byte unit, so "
+            "consecutive units do not continue them"
+        )
+    paged = rows_view(
+        raw=raw, layout=layout, rows=rows, layer=layer, pages=pages, dtype=dtype
+    )
+    return paged.view(pages * rows.rows_per_page, *rows.row_shape)
 
 
 def encode_dtype(value) -> str:
