@@ -4,10 +4,12 @@ Contract (the only configuration served; ``tile_union_plan`` rejects anything el
 16 q heads / 2 KV heads, head_dim 256, bf16 q / K / V, int32 indices [T, 2051] of
 request-relative positions (Qwen4-35B-A3B QSA: 512 selected 4-token blocks + a 0-3
 token causal tail; -1 padding). Every row attends to its own selected positions,
-like ``sparse_attn._sparse_gqa_prefill`` / ``_sparse_gqa_chunk_prefill``. Entries past
-the row's position are ignored and duplicate entries within a row are not supported
-(the QSA indexer emits neither). A tile whose rows select nothing writes 0 rows; on
-the per-row path such a row is NaN, like the Triton kernels. Verified on H200 for
+like ``sparse_attn._sparse_gqa_prefill`` / ``_sparse_gqa_chunk_prefill``. Selections
+must be causal and free of duplicates within a row (the QSA indexer guarantees both):
+an entry past the row's position is dropped on the union path but attended on the
+per-row path. A row that selects nothing is 0 on the union path and NaN on the
+per-row path, like the Triton kernels. The plan is host math on the batch, so a CUDA
+graph may capture a call only for a batch layout it replays unchanged. Verified on H200 for
 contexts up to ``MAX_CONTEXT_TOKENS``. Two K / V modes: packed rows (the extend's own
 K / V when no request has a prefix) or KV-pool slots read in place through
 req_to_token (no packing copy).
