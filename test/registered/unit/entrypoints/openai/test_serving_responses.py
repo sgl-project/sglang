@@ -1248,7 +1248,15 @@ def test_inline_instruction_keeps_history_prefix(
 
 def test_inline_instruction_preserves_inkling_rendered_prefix_ids():
     """Rendered prompt token IDs from the real Inkling renderer keep the full prefix."""
-    from sglang.srt.parser.inkling_renderer import render_inkling_messages
+    from sglang.srt.parser.inkling_renderer import (
+        load_tml_renderers,
+        render_inkling_messages,
+    )
+    from sglang.srt.parser.inkling_tokenizer import (
+        INKLING_SPECIAL_TOKEN_IDS,
+        MESSAGE_SYSTEM,
+        MESSAGE_USER,
+    )
 
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     tokenizer_manager = MockTokenizerManager()
@@ -1282,6 +1290,23 @@ def test_inline_instruction_preserves_inkling_rendered_prefix_ids():
     after_ids = render_inkling_messages(after)
     assert len(before_ids) > 1
     assert after_ids[: len(before_ids) - 1] == before_ids[:-1]
+
+    tml_tokenizer = load_tml_renderers().tokenizer
+    suffix_ids = after_ids[len(before_ids) - 1 :]
+    sys_idx = suffix_ids.index(INKLING_SPECIAL_TOKEN_IDS[MESSAGE_SYSTEM])
+    user_idx = suffix_ids.index(INKLING_SPECIAL_TOKEN_IDS[MESSAGE_USER], sys_idx + 1)
+    instr_ids = list(tml_tokenizer.encode_ordinary("New instruction"))
+    next_turn_ids = list(tml_tokenizer.encode_ordinary("Next turn"))
+    sys_slice = suffix_ids[sys_idx + 1 : user_idx]
+    user_slice = suffix_ids[user_idx + 1 :]
+    assert any(
+        sys_slice[i : i + len(instr_ids)] == instr_ids
+        for i in range(len(sys_slice) - len(instr_ids) + 1)
+    )
+    assert any(
+        user_slice[i : i + len(next_turn_ids)] == next_turn_ids
+        for i in range(len(user_slice) - len(next_turn_ids) + 1)
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
