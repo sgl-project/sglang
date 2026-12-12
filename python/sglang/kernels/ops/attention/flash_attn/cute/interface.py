@@ -70,7 +70,7 @@ from sglang.kernels.ops.attention.flash_attn.cute.shearing_bias import ShearingB
 from sglang.kernels.ops.attention.flash_attn.cute.sm100_hd256_2cta_fmha_forward import (
     BlackwellFusedMultiHeadAttentionForward,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute.utils import make_aux_data
 
 
 def _parse_arch_str(arch_str):
@@ -1756,7 +1756,7 @@ def _flash_attn_fwd(
             compile_args.extend(
                 [
                     sparse_tensors,
-                    AuxData(cute_aux_tensors, aux_scalars),
+                    make_aux_data(cute_aux_tensors, aux_scalars),
                 ]
             )
             if arch // 10 in [9, 10, 11] or arch_forward_host is not None:
@@ -1865,7 +1865,7 @@ def _flash_attn_fwd(
                         if normalized_block_sparse_tensors is not None
                         else None
                     ),
-                    AuxData(aux_tensors, aux_scalars),
+                    make_aux_data(aux_tensors, aux_scalars),
                 ]
             )
             if arch // 10 in [9, 10, 11] or arch_forward_host is not None:
