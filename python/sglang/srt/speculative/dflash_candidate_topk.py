@@ -149,6 +149,31 @@ def _fused_candidate_all_gather(
     return gathered_vals, gathered_ids
 
 
+def _gather_candidates(
+    lm_head: nn.Module, vals: torch.Tensor, ids: torch.Tensor, *, with_partition: bool
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    group = lm_head.tp_group
+    start = int(lm_head.shard_indices.org_vocab_start_index)
+    if (
+        vals.device.type == "npu"
+        and not with_partition
+        and lm_head.org_vocab_size <= 1 << 31
+    ):
+        # Keep FP32 scores and integer ids in separate planes. Gathering along
+        # K preserves the rank order used to break ties in the final top-k.
+        payload = torch.empty((2, *vals.shape), dtype=torch.int32, device=vals.device)
+        payload[0].view(torch.float32).copy_(vals)
+        torch.add(ids, start, out=payload[1])
+        gathered = group.all_gather(payload, dim=-1)
+        return gathered[0].view(torch.float32), gathered[1]
+
+    global_ids = ids.long() + start
+    fused = _fused_candidate_all_gather(group, vals, global_ids)
+    if fused is not None:
+        return fused
+    return group.all_gather(vals.float(), dim=-1), group.all_gather(global_ids, dim=-1)
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -213,13 +238,9 @@ def candidate_topk(
         vals, ids = radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
-    if gathered is not None:
-        gathered_vals, gathered_ids = gathered
-    else:
-        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+    gathered_vals, gathered_ids = _gather_candidates(
+        lm_head, vals, ids, with_partition=with_partition
+    )
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(
