@@ -4600,6 +4600,21 @@ class ServingChatTestCase(CustomTestCase):
             special_case="mistral"
         )
 
+    def test_mistral_common_thinking_capability(self):
+        self._setup_mistral_reasoning()
+        self.chat._uses_mistral_common_tokenizer = True
+        setting = self.tm.tokenizer.tokenizer.instruct_tokenizer.tokenizer.model_settings_builder.reasoning_effort
+        for values, supported in [
+            (None, False),
+            (["none"], False),
+            (["none", "high"], True),
+        ]:
+            with self.subTest(values=values):
+                setting.values = values
+                self.assertIs(self.chat.supports_mistral_common_thinking, supported)
+        self.chat._uses_mistral_common_tokenizer = False
+        self.assertFalse(self.chat.supports_mistral_common_thinking)
+
     def test_continued_open_reasoning_reaches_the_grammar(self):
         self._setup_mistral_reasoning()
         user = {"role": "user", "content": "Is [THINK] a token?"}
