@@ -44,7 +44,10 @@ from sglang.srt.configs.step5 import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_max_decode_ahead,
+    get_spec_decode_headroom,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     get_compress_state_write_pad,
@@ -54,6 +57,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -759,7 +763,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
+        cell_size += self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
         return cell_size
+
+    @staticmethod
+    def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+        index_head_dim = sdsa_index_head_dim(hf_config)
+        if index_head_dim is None or num_layers == 0:
+            return 0
+        return SdsaTokenToKVPool.sdsa_bytes_per_token(
+            index_head_dim=index_head_dim, num_layers=num_layers
+        )
 
     @staticmethod
     def _compute_qsa_cell_size(
@@ -1316,18 +1335,31 @@ def compute_swa_request_cap(
     max_running_requests: int | None = None,
 ) -> int:
     """Worst-case SWA slots the scheduler holds live at max_running_requests."""
-    draft_tokens = get_spec().speculative_num_draft_tokens or 1
-    eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+    decode_node = get_disagg().disaggregation_mode == "decode"
+    if decode_node:
+        # Rows a decode keeps past the window between two retirements, as the
+        # demand prices them (`window_retirement`): the interval in rows, or where
+        # windows retire every interval forwards, every row those forwards commit;
+        # and the pages a step may take past its need.
+        retention = window_retirement(shares_prefixes=False).eviction_interval
+        headroom = get_spec_decode_headroom(page_size)
+    else:
+        # A draft step per interval row. A request between its last prefill chunk
+        # and its second decode step still holds up to two chunks; the in-flight
+        # term below covers one batch of them, the others borrow these rows.
+        draft_tokens = get_spec().speculative_num_draft_tokens or 1
+        retention = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get()) * draft_tokens
+        headroom = 0
 
-    # __________[padding][eviction_interval][window]
+    # __________[padding][retention][window]
     # Padding to make sure eviction point is page-aligned.
-    trailing_tokens = window + eviction_interval * draft_tokens + page_size
-    per_request = trailing_tokens + get_max_decode_ahead(page_size)
+    trailing_tokens = window + retention + page_size
+    per_request = trailing_tokens + get_max_decode_ahead(page_size) + headroom
 
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
-    if get_disagg().disaggregation_mode == "decode":
+    if decode_node:
         return (
             per_request * num_reqs
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots

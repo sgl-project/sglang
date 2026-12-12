@@ -12,7 +12,7 @@ use crate::message::config::{
     ServerArgs,
 };
 use crate::message::response::{BatchHeader, frame_decode_batch_cols};
-use crate::{AbortHook, GenerateHook};
+use crate::{AbortHook, GenerateBodyHook, GenerateHook};
 
 /// A frontend serving HTTP on one address, whose scheduler is the test.
 pub struct SchedulerlessServer(Runtime);
@@ -21,6 +21,7 @@ pub struct SchedulerlessServer(Runtime);
 #[derive(Default)]
 pub struct Extensions {
     pub generate_hook: Option<Arc<dyn GenerateHook>>,
+    pub generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
     pub abort_hook: Option<Arc<dyn AbortHook>>,
     /// The package's declared route auth levels (see
     /// `Server::start_with_extensions`).
@@ -82,6 +83,7 @@ impl SchedulerlessServer {
                 ..Default::default()
             }),
             generate_hook: extensions.generate_hook,
+            generate_body_hook: extensions.generate_body_hook,
             generate_validator: None,
             abort_hook: extensions.abort_hook,
             server_info_state_keys: Vec::new(),

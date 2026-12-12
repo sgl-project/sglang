@@ -81,6 +81,9 @@ from sglang.srt.configs.nano_nemotron_vl import (
 )
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
+from sglang.srt.configs.nemotron_shortcut import (  # noqa: F401  registers its layout
+    NemotronShortcutLayout,
+)
 from sglang.srt.configs.olmo3 import Olmo3Config
 from sglang.srt.configs.qwen3_5 import (
     Qwen3_5Config,

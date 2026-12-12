@@ -326,7 +326,7 @@ python -m sglang.launch_server \
 ##### 5.1.1.1 Low Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -380,7 +380,7 @@ Max ITL (ms):                            7.46
 ##### 5.1.1.2 Medium Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -434,7 +434,7 @@ Max ITL (ms):                            25.14
 ##### 5.1.1.3 High Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -489,7 +489,7 @@ Max ITL (ms):                            52.93
 ##### 5.1.2.1 Low Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -542,7 +542,7 @@ Max ITL (ms):                            5.67
 ##### 5.1.2.2 Medium Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -595,7 +595,7 @@ Max ITL (ms):                            522.26
 ##### 5.1.2.3 High Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -650,7 +650,7 @@ Max ITL (ms):                            136.00
 #### 5.1.3.1 Low Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -703,7 +703,7 @@ Max ITL (ms):                            4.95
 ##### 5.1.3.2 Medium Concurrency
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
@@ -757,7 +757,7 @@ Max ITL (ms):                            36.01
 
 - **Benchmark Command**:
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/Glyph \
   --dataset-name random \
