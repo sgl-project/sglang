@@ -2,10 +2,12 @@
 graph recorded on the shared capture stream and the alt stream carries it."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.early_verify_metadata import (
     EarlyVerifyMetadata,
 )
@@ -20,6 +22,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 PRIORITY = -1
+_FB_VIEW = SimpleNamespace(forward_mode=ForwardMode.DECODE)
 
 
 def _kernel_node_priorities(graph: torch.cuda.CUDAGraph) -> list[int]:
@@ -55,6 +58,9 @@ class _GlueBackend:
     def __init__(self):
         self.seq_lens = torch.zeros(4, device="cuda")
 
+    def requires_eager_metadata_for(self, forward_mode):
+        return self.requires_eager_metadata
+
     def init_forward_metadata_out_graph(self, fb_view):
         self.seq_lens.add_(1)
 
@@ -89,7 +95,7 @@ class TestGraphStreamPriority(CustomTestCase):
         glue = MetadataGlueGraph("cuda", strict=True)
         backend = _GlueBackend()
         for _ in range(MetadataGlueGraph.NUM_WARMUP + 1):
-            glue.run(backend, fb_view=None, key="k")
+            glue.run(backend, fb_view=_FB_VIEW, key="k")
         torch.cuda.synchronize()
         self.assertTrue(glue.is_captured("k"))
         self.assertEqual(glue._capture_stream.priority, PRIORITY)
