@@ -10,6 +10,7 @@ from sglang.kernels.ops.communication import muse_spark_all_gather as gather
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     WorkspaceLease,
 )
+from sglang.srt.layers.communication import muse_spark_gemm_ag
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,7 +24,9 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.comm.has_multicast = True
         self.comm.request = SimpleNamespace(push_slot_bytes=512 * 8192 * 2)
 
-    def supported(self, m=16, n=4096, capability=(10, 0), *, x=None, weight=None):
+    def supported(
+        self, m=16, n=4096, capability=(10, 0), *, x=None, weight=None, pooler=False
+    ):
         x = torch.empty(m, 64, dtype=torch.bfloat16) if x is None else x
         weight = torch.empty(n, 64, dtype=torch.bfloat16) if weight is None else weight
         with (
@@ -31,7 +34,7 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
             patch.object(gather, "current_arch") as arch,
         ):
             arch.return_value.is_sm.side_effect = lambda *sm: sm == capability
-            return gather.gemm_ag_supported(self.comm, x, weight)
+            return gather.gemm_ag_supported(self.comm, x, weight, pooler=pooler)
 
     def test_b200_tp8_token_and_output_boundaries(self):
         for n in (4096, 8192):
@@ -43,10 +46,19 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.assertFalse(self.supported(0))
 
     def test_existing_hardware_and_small_projection_paths(self):
+        for capability in ((10, 3), (10, 7)):
+            for tp, cap in ((4, gather.TP4_MAX_TOKENS), (8, gather.MAX_TOKENS)):
+                self.comm.world_size = tp
+                self.assertTrue(self.supported(cap, capability=capability, pooler=True))
+                self.assertFalse(
+                    self.supported(cap + 1, capability=capability, pooler=True)
+                )
+        # The unpooler keeps SM103 only, up to MAX_TOKENS.
         for tp in (4, 8):
             self.comm.world_size = tp
-            self.assertTrue(self.supported(512, capability=(10, 3)))
-            self.assertFalse(self.supported(513, capability=(10, 3)))
+            self.assertTrue(self.supported(gather.MAX_TOKENS, capability=(10, 3)))
+            self.assertFalse(self.supported(gather.MAX_TOKENS + 1, capability=(10, 3)))
+            self.assertFalse(self.supported(9, capability=(10, 7)))
         for tp in (2, 4):
             self.comm.world_size = tp
             self.assertFalse(self.supported(9))
@@ -54,6 +66,26 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.comm.world_size = 8
         for capability in ((10, 1), (12, 0)):  # SM90 has its own Hopper path
             self.assertFalse(self.supported(9, capability=capability))
+
+    def test_ag_norm_quant_arch_width_and_availability(self):
+        def supported(n, capability=(10, 7), available=True):
+            with (
+                patch.object(muse_spark_gemm_ag, "current_arch") as arch,
+                patch.object(
+                    muse_spark_gemm_ag, "_norm_quant_available", return_value=available
+                ),
+            ):
+                arch.return_value.is_sm.side_effect = lambda *sm: sm == capability
+                return muse_spark_gemm_ag.gemm_ag_norm_fp4_quant_supported(n)
+
+        for capability in ((10, 3), (10, 7)):
+            for n in (1024, 4096, 8192):
+                self.assertTrue(supported(n, capability))
+        for n in (512, 1536, 9216):
+            self.assertFalse(supported(n))
+        for capability in ((10, 0), (9, 0)):
+            self.assertFalse(supported(4096, capability))
+        self.assertFalse(supported(4096, available=False))
 
     def test_dtype_shape_and_layout_fallbacks(self):
         self.assertFalse(self.supported(x=torch.empty(16, 64, dtype=torch.float16)))
