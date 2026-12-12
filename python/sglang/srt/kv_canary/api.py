@@ -107,9 +107,9 @@ def install_canary(
         1 + draft_step if model_runner.is_draft_worker else 0
     )
     if draft_step > 0:
-        # Step k > 0 rotates the draft's own guesses into the last k rows of every
-        # window and no later window rewrites them, so its labels are not compared
-        # with the request's tokens.
+        # Step k > 0 leaves its own guesses in the last k rows of every window, never
+        # rewritten: its rows keep their position, chain and fingerprint checks, but
+        # no row's token is compared with the request's, at any position.
         config = dataclasses.replace(config, enable_verify_token_assert=False)
     storage = StaticCanaryStorage.attach(
         pool=model_runner.token_to_kv_pool,
