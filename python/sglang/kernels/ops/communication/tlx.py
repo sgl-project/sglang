@@ -9,7 +9,8 @@
   workspace.
 
 All of them are collective over the group: every rank calls them with the same shapes, in the same order.
-Gfx950 only: the all-reduce caller gates the architecture, and ``collectives_supported`` checks the collectives'.
+Gfx950 only, on a Triton that keeps their barriers' volatile spin loops: callers check ``collectives_supported``
+first.
 """
 
 import torch
@@ -18,9 +19,9 @@ ALL_REDUCE_WORLD_SIZES = (2, 4, 8)
 
 
 def collectives_supported(device: torch.device) -> bool:
-    """Whether ``all_gather`` / ``reduce_scatter`` / ``all_to_all`` run correctly here: gfx950, TLX present, and a
-    Triton that keeps their barriers' volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton). Identical on
-    every rank of one installation, so ranks agree without communicating."""
+    """Whether ``all_reduce`` / ``all_gather`` / ``reduce_scatter`` / ``all_to_all`` run correctly here: gfx950, TLX
+    present, and a Triton that keeps their barriers' volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton).
+    Identical on every rank of one installation, so ranks agree without communicating."""
     from sglang.kernels.jit.utils.tlx_runtime import (
         tlx_missing,
         volatile_spin_loops_kept,
