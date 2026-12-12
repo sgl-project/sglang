@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import torch
 import torch.distributed
 
@@ -17,7 +18,10 @@ from sglang.srt.disaggregation.utils import (
     is_aborted,
     poll_and_all_reduce_attn_cp_tp_group,
 )
-from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+from sglang.srt.distributed.communication_op import (
+    attn_cp_tp_broadcast_pyobj,
+    control_request_broadcast_pyobj,
+)
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_pp_indices
@@ -25,9 +29,14 @@ from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import (
+    BeginWeightUpdateReqInput,
     CheckpointReqInput,
     CheckpointReqType,
+    EndWeightUpdateReqInput,
     FlushCacheReqInput,
+    UpdateWeightFromDiskReqOutput,
+    UpdateWeightsFromTensorReqInput,
+    UpdateWeightsFromTensorReqOutput,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -35,6 +44,10 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    PipelineWeightSession,
+    exchange_pipeline_session,
+)
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
     allocate_distinct_stream,
@@ -49,7 +62,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_spec,
+    is_control_broadcast_local,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -74,6 +93,7 @@ if TYPE_CHECKING:
         ReleaseMemoryOccupationReqOutput,
         RpcReqInput,
         RpcReqOutput,
+        UpdateWeightFromDiskReqInput,
     )
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
@@ -191,6 +211,7 @@ class PPBatchMetadata:
 
 class SchedulerPPMixin:
     _pp_flush_probe = False
+    _pp_weight_session: Optional[PipelineWeightSession] = None
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
 
     # Gated PP+spec relay flow. Class-level default so schedulers that never
@@ -205,7 +226,14 @@ class SchedulerPPMixin:
     _pp_checked_allocator: Optional[ChainAllocator] = None
     _pp_capacity_digest: Optional[bytes] = None
     _pp_reqs_awaiting_verdict: Tuple[
-        Union[ReleaseMemoryOccupationReqInput, RpcReqInput], ...
+        Union[
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightFromDiskReqInput,
+            UpdateWeightsFromTensorReqInput,
+            EndWeightUpdateReqInput,
+        ],
+        ...,
     ] = ()
 
     @DynamicGradMode()
@@ -1214,26 +1242,124 @@ class SchedulerPPMixin:
             )
         return p2p_work
 
+    def _pp_dispatch_weight_update(self: Scheduler, recv_req) -> None:
+        if isinstance(recv_req, (BeginWeightUpdateReqInput, EndWeightUpdateReqInput)):
+            self.weight_updater.start_pipeline_session_control(recv_req)
+            assert recv_req is self.weight_updater._pending_session_control
+            self.weight_updater._session_control_dispatched = True
+            return
+        # A raw request can be relayed while a pause still holds its dispatch.
+        # The preceding stage's verdict, rather than a later mutation of that
+        # already-copied request, decides whether this stage may open weights.
+        earlier = None
+        if not self.pp_group.is_first_rank:
+            earlier = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+        if earlier is not None and not getattr(
+            earlier[1], "weights_loaded", earlier[1].success
+        ):
+            if isinstance(recv_req, UpdateWeightsFromTensorReqInput):
+                self.weight_updater.discard_tensor_payload(recv_req)
+            output = earlier[1]
+        else:
+            output = self._request_dispatcher(recv_req)
+        if (
+            earlier is not None
+            and getattr(earlier[1], "cache_flush_attempted", False)
+            and not getattr(output, "cache_flush_attempted", False)
+        ):
+            output = self.weight_updater.flush_skipped_pipeline_update(recv_req, output)
+        # A skipped stage must invalidate even when the first stage's loader
+        # refused before writing. A busy preflight initiates no flush anywhere.
+        elif (
+            earlier is not None
+            and output is earlier[1]
+            and getattr(output, "cache_flush_attempted", False)
+        ):
+            output = self.weight_updater.flush_skipped_pipeline_update(recv_req, output)
+        self._pp_pass_verdict(output, recv_req, earlier=earlier)
+
     def _pp_pass_verdict(
         self: Scheduler,
-        output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
-        recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
+        output: Union[
+            ReleaseMemoryOccupationReqOutput,
+            RpcReqOutput,
+            UpdateWeightFromDiskReqOutput,
+            UpdateWeightsFromTensorReqOutput,
+        ],
+        recv_req: Union[
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightFromDiskReqInput,
+            UpdateWeightsFromTensorReqInput,
+        ],
+        *,
+        earlier=None,
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
+        is_weight_update = isinstance(
+            output,
+            (
+                UpdateWeightFromDiskReqOutput,
+                UpdateWeightsFromTensorReqOutput,
+            ),
+        )
+        if (
+            is_weight_update
+            and not output.success
+            and (earlier is None or output is not earlier[1])
+        ):
+            output = msgspec.structs.replace(
+                output, message=f"PP stage {get_parallel().pp_rank}: {output.message}"
+            )
         if self.pp_group.is_first_rank:
-            first_stage_ok = output.success
+            # A loaded checkpoint still needs every later stage's load verdict
+            # when this stage's cache flush was refused.
+            first_stage_ok = (
+                output.weights_loaded
+                if hasattr(output, "weights_loaded")
+                else output.success
+            )
             if first_stage_ok:
                 self._pp_reqs_awaiting_verdict += (recv_req,)
             else:
-                # Answer a failure at once: a release fails on a busy pipeline,
-                # which stalls if this stage waits on a later one.
+                # Busy releases/reloads and failed first-stage loads cannot
+                # publish success. Do not stall their pipeline on a later stage.
                 self.send_control_output(output, recv_req)
         else:
-            first_stage_ok, earlier = self._pp_recv_pyobj_from_prev_stage(
-                tag=_VERDICT_TAG
+            first_stage_ok, previous = (
+                earlier
+                if earlier is not None
+                else self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             )
-            if not earlier.success:
-                output = earlier
+            if is_weight_update:
+                errors = list(
+                    dict.fromkeys(
+                        r.message for r in (previous, output) if not r.success
+                    )
+                )
+                output = msgspec.structs.replace(
+                    output,
+                    success=previous.success and output.success,
+                    message=" | ".join(errors) if errors else output.message,
+                    **(
+                        {
+                            "weights_loaded": previous.weights_loaded
+                            and output.weights_loaded
+                        }
+                        if hasattr(output, "weights_loaded")
+                        else {}
+                    ),
+                    **(
+                        {
+                            "cache_flush_attempted": previous.cache_flush_attempted
+                            or output.cache_flush_attempted
+                        }
+                        if hasattr(output, "cache_flush_attempted")
+                        else {}
+                    ),
+                )
+            elif not previous.success:
+                output = previous
         if not self.pp_group.is_last_rank:
             self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
                 [first_stage_ok, output],
@@ -1242,7 +1368,7 @@ class SchedulerPPMixin:
             )
         elif first_stage_ok:
             # Blocking: a verdict is awaited only on an idle pipeline (a release
-            # succeeds only then, and an Engine RPC cannot overlap generation),
+            # or disk load succeeds only then; Engine RPCs exclude generation),
             # and the first stage receives it at the end of its iteration.
             self._pp_send_pyobj_to_next_stage([output], tag=_VERDICT_TAG)
 
@@ -1252,6 +1378,121 @@ class SchedulerPPMixin:
             (verdict,) = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             self.send_control_output(verdict, recv_req)
         self._pp_reqs_awaiting_verdict = ()
+        self._pp_finish_weight_session()
+
+    def _pp_session_exchange(self: Scheduler, value):
+        parallel = get_parallel()
+        local = is_control_broadcast_local()
+        leader = (
+            (parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0)
+            if local
+            else parallel.tp_rank == 0
+        )
+        if not leader:
+            return None
+        if value is not None:
+            value = f"PP stage {parallel.pp_rank}: {value}"
+        return exchange_pipeline_session(
+            value,
+            pp_rank=parallel.pp_rank,
+            pp_size=parallel.pp_size,
+            tp_size=parallel.tp_size,
+            dp_offset=(
+                parallel.attn_dp_rank * parallel.attn_cp_size * parallel.attn_tp_size
+            )
+            if local
+            else 0,
+            group=self.world_group.cpu_group,
+        )
+
+    def _pp_poll_session_exchange(self: Scheduler, future):
+        parallel = get_parallel()
+        local = is_control_broadcast_local()
+        leader = (
+            (parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0)
+            if local
+            else parallel.tp_rank == 0
+        )
+        (done,) = control_request_broadcast_pyobj([future.done()] if leader else None)
+        if not done:
+            return None
+        return control_request_broadcast_pyobj(future.result() if leader else None)
+
+    def _pp_finish_weight_session(self: Scheduler) -> None:
+        updater = self.weight_updater
+        state = self._pp_weight_session
+        if state is None:
+            if updater._pending_session_control is None:
+                return
+            request = updater._session_decision
+            if request is not None:
+                updater._session_decision = None
+                updater._session_terminal = True
+            else:
+                request = updater._pending_session_control
+                if (
+                    request is None
+                    or not updater._session_control_dispatched
+                    or updater._prepared_session_control is not None
+                ):
+                    return
+            error, data = updater.prepare_session_control(request)
+            if request.phase == "prepare" and request.rid is not None:
+                # Store the reservation before joining the exchange. Its
+                # completion then proves every stage can accept a decision,
+                # even if a tail stage has not polled its result yet.
+                updater.remember_session_preparation(request, data, error)
+            elif request.phase == "prepare":
+                updater._session_terminal = True
+            self._pp_weight_session = PipelineWeightSession(
+                request, data, self._pp_session_exchange(error)
+            )
+            return
+        errors = self._pp_poll_session_exchange(state.future)
+        if errors is None:
+            return
+        message = " | ".join(
+            dict.fromkeys(error for error in errors if error is not None)
+        )
+        if state.request.phase == "prepare":
+            output = updater.session_control_output(
+                state.request, not message, message or "Success"
+            )
+            if state.request.rid is not None:
+                updater.remember_session_preparation(
+                    state.request, state.data, message or None
+                )
+            else:
+                updater.clear_session_control()
+            self._pp_weight_session = None
+            if self.pp_group.is_first_rank:
+                self.send_control_output(output, state.request)
+            return
+        if state.output is None:
+            if message or state.request.phase == "cancel":
+                state.output = updater.session_control_output(
+                    state.request, not message, message or "Success"
+                )
+            else:
+                state.output = updater.commit_session_control(state.request, state.data)
+            if state.request.phase in ("commit", "cancel"):
+                updater._prepared_session_control = None
+            # A second CPU exchange acknowledges every stage's mutation or
+            # cleanup. Neither exchange blocks
+            # the scheduler's ordinary disaggregation consensus traffic.
+            state.future = self._pp_session_exchange(
+                None if message or state.output.success else state.output.message
+            )
+            return
+        output = msgspec.structs.replace(
+            state.output,
+            success=state.output.success and not message,
+            message=message or state.output.message,
+        )
+        self._pp_weight_session = None
+        updater.clear_session_control()
+        if self.pp_group.is_first_rank:
+            self.send_control_output(output, state.request)
 
     def _pp_recv_pyobj_from_prev_stage(self: Scheduler, tag: int = 0):
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:

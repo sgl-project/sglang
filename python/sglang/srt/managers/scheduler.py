@@ -2698,6 +2698,17 @@ class Scheduler(
             self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
             return
 
+        if get_parallel().pp_size > 1 and isinstance(
+            recv_req,
+            (
+                UpdateWeightFromDiskReqInput,
+                UpdateWeightsFromTensorReqInput,
+                BeginWeightUpdateReqInput,
+                EndWeightUpdateReqInput,
+            ),
+        ):
+            self._pp_dispatch_weight_update(recv_req)
+            return
         output = self._request_dispatcher(recv_req)
         if output is None:
             output = self._rust_control_ack(recv_req)

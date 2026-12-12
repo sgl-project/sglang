@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import Future
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
@@ -508,6 +509,19 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
         self.assertEqual(model.norm.tolist(), [6.0, 1.0])
         self.assertEqual(self.recorded, [])
 
+    def test_refusal_before_loading_does_not_claim_a_cache_flush(self):
+        # A preceding PP stage may have loaded; the PP verdict must distinguish
+        # this refusal from invalidation that actually ran on this stage.
+        for route in ("disk", "tensor"):
+            with self.subTest(route=route):
+                manager = self._manager(_runner())
+                manager.is_fully_idle = lambda **kwargs: False
+                manager.flush_cache = Mock(return_value=True)
+                result = getattr(manager, f"update_weights_from_{route}")(_request())
+                self.assertFalse(result.success)
+                self.assertFalse(result.cache_flush_attempted)
+                manager.flush_cache.assert_not_called()
+
     def test_required_flush_readiness_is_agreed_before_loading(self):
         """A HiCache write on one TP rank must refuse the update before
         another rank installs weights or clears its warm prefix cache."""
@@ -726,6 +740,213 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
             target.weight_updater.update_weights_from_tensor.assert_not_called()
         self.assertEqual(prefixes, [[], []])
 
+    def _pipeline_session_pair(self, busy):
+        stages, packed, replies = [], [True, True], []
+        for stage in range(2):
+            runner = _runner()
+            runner.weight_updater.begin_weight_update.side_effect = lambda stage=stage: (
+                packed.__setitem__(stage, False)
+            )
+            runner.weight_updater.end_weight_update.side_effect = (
+                lambda stage=stage, **kwargs: packed.__setitem__(stage, True)
+            )
+            manager = self._manager(runner, session=False)
+            manager.is_fully_idle = lambda stage=stage, **kwargs: not busy[stage]
+            scheduler = Scheduler.__new__(Scheduler)
+            scheduler.weight_updater = manager
+            scheduler.pp_group = SimpleNamespace(
+                world_size=2,
+                cpu_group=None,
+                is_first_rank=stage == 0,
+                is_last_rank=stage == 1,
+            )
+            scheduler._pp_reqs_awaiting_verdict = ()
+            scheduler._pp_verdict_send_work = []
+            scheduler._pp_send_pyobj_to_next_stage = Mock(return_value=[])
+            scheduler._pp_recv_pyobj_from_prev_stage = lambda **kwargs: stages[
+                0
+            ]._pp_send_pyobj_to_next_stage.call_args.args[0]
+            scheduler._request_dispatcher = manager.begin_weight_update
+            scheduler.send_control_output = lambda result, request: replies.append(
+                result
+            )
+            scheduler.pause_state = PauseState()
+            scheduler.wait_for_launched_forward = lambda: None
+            manager.scheduler = scheduler
+            stages.append(scheduler)
+
+        exchanges = {}
+
+        def exchange(stage, value):
+            future = Future()
+            exchanges[stage] = (
+                future,
+                None if value is None else f"PP stage {stage}: {value}",
+            )
+            if len(exchanges) == 2:
+                values = [exchanges[i][1] for i in range(2)]
+                for pending, _ in exchanges.values():
+                    pending.set_result(values)
+                exchanges.clear()
+            return future
+
+        for stage, scheduler in enumerate(stages):
+            scheduler._pp_session_exchange = lambda value, stage=stage: exchange(
+                stage, value
+            )
+            scheduler._pp_poll_session_exchange = lambda future: (
+                future.result() if future.done() else None
+            )
+
+        def drain_protocol():
+            for _ in range(6):
+                for stage, scheduler in enumerate(stages):
+                    with get_parallel().override(pp_size=2, pp_rank=stage):
+                        scheduler._pp_finish_weight_session()
+
+        def dispatch(stage, request):
+            with get_parallel().override(pp_size=2, pp_rank=stage):
+                if not stages[stage].weight_updater.defer_control_request(request):
+                    stages[stage]._pp_dispatch_weight_update(request)
+
+        def tick(stage):
+            with get_parallel().override(pp_size=2, pp_rank=stage):
+                stages[stage]._pp_finish_weight_session()
+
+        return stages, packed, replies, dispatch, tick, drain_protocol
+
+    def test_pipeline_begin_refusal_leaves_every_session_and_packed_weight_untouched(
+        self,
+    ):
+        """A later HiCache refusal must precede unpacking on every stage,
+        including when one stage still holds begin behind a retract pause."""
+        busy = [False, True]
+        stages, packed, replies, dispatch, _, drain_protocol = (
+            self._pipeline_session_pair(busy)
+        )
+        with get_parallel().override(pp_size=2):
+            requests = [BeginWeightUpdateReqInput() for _ in stages]
+            for stage, s in enumerate(stages):
+                s.weight_updater.take_held_control_requests([requests[stage]])
+            # A later stage's pause still holds begin when stage zero gets there.
+            dispatch(0, requests[0])
+            self.assertEqual(packed, [True, True])
+            following = PauseGenerationReqInput()
+            self.assertTrue(stages[0].weight_updater.defer_control_request(following))
+            self.assertEqual(stages[0].weight_updater.take_held_control_requests(), [])
+            drain_protocol()
+            self.assertEqual(replies, [])
+            dispatch(1, requests[1])
+            drain_protocol()
+            self.assertFalse(replies[-1].success)
+            self.assertIn("PP stage 1", replies[-1].message)
+            self.assertEqual(packed, [True, True])
+            self.assertTrue(all(s.weight_updater._session is None for s in stages))
+            self.assertEqual(
+                stages[0].weight_updater.take_held_control_requests(), [following]
+            )
+            busy[1] = False
+            for stage, s in enumerate(stages):
+                request = BeginWeightUpdateReqInput()
+                s.weight_updater.take_held_control_requests([request])
+                dispatch(stage, request)
+            drain_protocol()
+            self.assertTrue(replies[-1].success)
+            self.assertEqual(packed, [False, False])
+            self.assertTrue(all(s.weight_updater._session is not None for s in stages))
+
+            busy[1] = True
+            for stage in range(2):
+                dispatch(stage, EndWeightUpdateReqInput())
+            drain_protocol()
+            self.assertFalse(replies[-1].success)
+            self.assertEqual(packed, [False, False])
+            self.assertTrue(
+                all(stage.weight_updater._session is not None for stage in stages)
+            )
+            busy[1] = False
+            for stage in range(2):
+                dispatch(stage, EndWeightUpdateReqInput())
+            drain_protocol()
+            self.assertTrue(replies[-1].success)
+            self.assertEqual(packed, [True, True])
+            self.assertTrue(
+                all(stage.weight_updater._session is None for stage in stages)
+            )
+
+    def test_decision_and_next_control_can_overtake_a_tail_stage_poll(self):
+        """PP0 may acknowledge preparation/cleanup before a tail stage polls
+        its finished CPU exchange. Neither following decision may be lost."""
+        stages, packed, replies, dispatch, tick, drain = self._pipeline_session_pair(
+            [False, False]
+        )
+        for stage in range(2):
+            dispatch(stage, BeginWeightUpdateReqInput(rid="A", phase="prepare"))
+            tick(stage)
+        tick(0)
+        self.assertTrue(replies[-1].success)
+        for stage in range(2):
+            dispatch(stage, BeginWeightUpdateReqInput(rid="A", phase="cancel"))
+        tick(0)
+        tick(1)
+        tick(1)
+        tick(0)
+        tick(1)
+        tick(0)
+        self.assertIsNone(stages[0].weight_updater._pending_session_control)
+        before = len(replies)
+        cancellation = BeginWeightUpdateReqInput(rid="B", phase="cancel")
+        for stage in range(2):
+            dispatch(stage, cancellation)
+        tick(0)
+        tick(1)
+        held = stages[1].weight_updater.take_held_control_requests()
+        self.assertEqual(held, [cancellation])
+        dispatch(1, held[0])
+        drain()
+        self.assertEqual(len(replies), before + 1)
+        self.assertTrue(replies[-1].success)
+        self.assertEqual(packed, [True, True])
+        self.assertTrue(
+            all(
+                stage.weight_updater._pending_session_control is None
+                for stage in stages
+            )
+        )
+
+    def test_queued_decision_holds_the_next_preparation_on_every_stage(self):
+        """A tail can receive a decision before polling it. A following
+        preparation must stay queued on both stages, not disappear at the tail."""
+        stages, packed, replies, dispatch, tick, drain = self._pipeline_session_pair(
+            [False, False]
+        )
+        for stage in range(2):
+            dispatch(stage, BeginWeightUpdateReqInput(rid="A", phase="prepare"))
+            tick(stage)
+        tick(0)
+        tick(1)
+        for stage in range(2):
+            dispatch(stage, BeginWeightUpdateReqInput(rid="A", phase="cancel"))
+        tick(0)  # PP0 polls its decision before the tail does.
+        following = BeginWeightUpdateReqInput(rid="B", phase="prepare")
+        for stage in range(2):
+            dispatch(stage, following)
+        drain()
+        for stage, scheduler in enumerate(stages):
+            held = scheduler.weight_updater.take_held_control_requests()
+            self.assertEqual(held, [following])
+            dispatch(stage, held[0])
+        drain()
+        self.assertEqual(len(replies), 3)
+        self.assertTrue(all(reply.success for reply in replies))
+        for stage in range(2):
+            dispatch(stage, BeginWeightUpdateReqInput(rid="B", phase="cancel"))
+        drain()
+        self.assertEqual(packed, [True, True])
+        self.assertTrue(
+            all(s.weight_updater._pending_session_control is None for s in stages)
+        )
+
     def test_ordinary_pipeline_intake_does_not_scan_for_session_controls(self):
         """Session detection must not add a second walk over a poll of
         generation requests; held pauses already retain their own inputs."""
@@ -738,6 +959,63 @@ class TestNativeWeightUpdateAgreement(_WeightUpdaterManagerTestBase):
         manager = self._manager(_runner(), session=False)
         with get_parallel().override(pp_size=2):
             self.assertIs(manager.take_held_control_requests(requests), requests)
+
+    def test_skipped_pipeline_stage_matches_the_refused_load_cache_flush(self):
+        """An empty checkpoint must invalidate the same warm prefixes on
+        every stage. A busy preflight or flush_cache=False invalidates none."""
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+
+        for route in ("disk", "tensor"):
+            for busy, flush in ((False, True), (False, False), (True, True)):
+                with self.subTest(route=route, busy=busy, flush=flush):
+                    caches = [["warm-prefix"], ["warm-prefix"]]
+                    runners = [_runner((False, "empty checkpoint")), _runner()]
+                    stages = []
+                    for stage in range(2):
+                        manager = self._manager(runners[stage])
+                        manager.is_fully_idle = lambda stage=stage, **kwargs: (
+                            not (busy and stage == 0)
+                        )
+                        manager.flush_cache = lambda stage=stage, **kwargs: (
+                            caches[stage].clear() or True
+                        )
+                        scheduler = Scheduler.__new__(Scheduler)
+                        scheduler.weight_updater = manager
+                        scheduler.pp_group = SimpleNamespace(
+                            is_first_rank=stage == 0, is_last_rank=stage == 1
+                        )
+                        scheduler._pp_reqs_awaiting_verdict = ()
+                        scheduler._pp_verdict_send_work = []
+                        scheduler._pp_send_pyobj_to_next_stage = Mock(return_value=[])
+                        scheduler._pp_recv_pyobj_from_prev_stage = lambda **kwargs: (
+                            stages[0]._pp_send_pyobj_to_next_stage.call_args.args[0]
+                        )
+                        scheduler.send_control_output = Mock()
+                        scheduler._request_dispatcher = getattr(
+                            manager, f"update_weights_from_{route}"
+                        )
+                        stages.append(scheduler)
+                    request = (
+                        UpdateWeightFromDiskReqInput(
+                            model_path="empty", flush_cache=flush
+                        )
+                        if route == "disk"
+                        else UpdateWeightsFromTensorReqInput(
+                            serialized_named_tensors=[b"", b""], flush_cache=flush
+                        )
+                    )
+                    for stage, scheduler in enumerate(stages):
+                        with get_parallel().override(pp_size=2, pp_rank=stage):
+                            scheduler._pp_dispatch_weight_update(request)
+                    self.assertEqual(
+                        caches,
+                        [[], []]
+                        if flush and not busy
+                        else [["warm-prefix"], ["warm-prefix"]],
+                    )
+                    getattr(
+                        runners[1].weight_updater, f"update_weights_from_{route}"
+                    ).assert_not_called()
 
     def test_pipeline_retracted_waiters_do_not_block_a_paused_reload(self):
         """Retracted requests can wait without KV during a pause. They do
