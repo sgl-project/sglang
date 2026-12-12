@@ -6,8 +6,10 @@ import sys
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
-from sglang.kernels.ops.kvcache.copy_pages import _BLOCK, copy_pages
+from sglang.kernels.ops.kvcache.copy_pages import _BLOCK, copy_pages, page_blocks
 from sglang.kernels.ops.kvcache.zero_pages import bind_zero_pages, zero_pages
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -71,6 +73,26 @@ def test_bind_zero_pages(raw):
     assert v2p.tolist() == [2, -1, -1, 1]
     assert p2v.tolist() == [-1, 3, 0]
     assert torch.equal(pages, expected)
+
+
+@triton.jit
+def _page_blocks_probe(page_words, out, BLOCK: tl.constexpr):
+    tl.store(out, page_blocks(page_words, BLOCK))
+
+
+@pytest.mark.parametrize(
+    "page_words", [1, _BLOCK, 2**31 - _BLOCK - 1, 2**31 - 1024, 2**31 - 1, 2**31 + 5]
+)
+def test_page_blocks_do_not_wrap_near_int32(page_words):
+    """The block count the kernels loop to stays exact for pages within one
+    block of 2**31 words, where a 32-bit ``cdiv`` wraps negative and every
+    kernel would silently skip its page (a 16 GiB page, too large to test
+    directly)."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    out = torch.zeros(1, dtype=torch.int64, device="cuda")
+    _page_blocks_probe[(1,)](page_words, out, BLOCK=_BLOCK)
+    assert out.item() == -(-page_words // _BLOCK)
 
 
 if __name__ == "__main__":
