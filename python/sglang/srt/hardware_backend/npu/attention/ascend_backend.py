@@ -144,6 +144,7 @@ class ForwardMetadata:
     seq_lens: Optional[torch.Tensor] = None
     cu_seqlens_q: Optional[torch.Tensor] = None  # Query offsets, including leading 0.
     actual_seq_lengths_q: Optional[torch.Tensor] = None
+    dsa_verify_bsnd_query_lengths: Optional[torch.Tensor] = None
     actual_seq_lengths_q_pa: Optional[torch.Tensor] = None
     # CPU mirror of actual_seq_lengths_q_pa for host-side padding trims.
     actual_seq_lengths_q_pa_cpu: Optional[torch.Tensor] = None
@@ -2042,6 +2043,7 @@ class AscendAttnBackend(AttentionBackend):
         scaling,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        bsnd_query_lengths=None,
     ):
         # Before arch35, sparse attention requires a power-of-two head group.
         # Arch35 supports K3.1's 96 query heads without padding.
@@ -2052,6 +2054,14 @@ class AscendAttnBackend(AttentionBackend):
         if head_padding:
             q_nope = torch.nn.functional.pad(q_nope, (0, 0, 0, head_padding))
             q_pe = torch.nn.functional.pad(q_pe, (0, 0, 0, head_padding))
+        layout_query = "TND"
+        if bsnd_query_lengths is not None:
+            batch_size = bsnd_query_lengths.numel()
+            q_nope = q_nope.unflatten(0, (batch_size, -1))
+            q_pe = q_pe.unflatten(0, (batch_size, -1))
+            topk_indices = topk_indices.unflatten(0, (batch_size, -1))
+            actual_seq_qlen = bsnd_query_lengths
+            layout_query = "BSND"
         attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
             query=q_nope,
             key=k_nope,
@@ -2068,12 +2078,14 @@ class AscendAttnBackend(AttentionBackend):
             ),
             block_table=self.forward_metadata.block_tables,
             sparse_block_size=1,
-            layout_query="TND",
+            layout_query=layout_query,
             layout_kv="PA_BSND",
             sparse_mode=3,
             attention_mode=2,
             return_softmax_lse=False,
         )
+        if bsnd_query_lengths is not None:
+            attn_out = attn_out.flatten(0, 1)
         return attn_out[:, :num_q_heads] if head_padding else attn_out
 
     def _forward_fp8_sparse(
@@ -2396,6 +2408,16 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_lengths_kv,
                 )
             else:
+                bsnd_query_lengths = None
+                candidate = self.forward_metadata.dsa_verify_bsnd_query_lengths
+                if (
+                    candidate is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                    and forward_batch.ragged_verify_layout is None
+                    and q_nope.shape[0]
+                    == candidate.numel() * self.speculative_num_draft_tokens
+                ):
+                    bsnd_query_lengths = candidate
                 attn_out = self._forward_unquantized_sparse(
                     q_nope=q_nope,
                     q_pe=q_pe,
@@ -2405,6 +2427,7 @@ class AscendAttnBackend(AttentionBackend):
                     scaling=layer.scaling,
                     actual_seq_qlen=actual_seq_qlen,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    bsnd_query_lengths=bsnd_query_lengths,
                 )
 
         return attn_out

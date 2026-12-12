@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
@@ -29,6 +32,8 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,24 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # DSA derives effective lengths from the raw graph inputs after the base
         # update. Keep a separate buffer for each backend and capture bucket.
         metadata.seq_lens = seq_lens.clone()
+        if (
+            envs.SGLANG_NPU_DSA_VERIFY_BSND.get()
+            and forward_mode.is_target_verify()
+            and bs >= 8
+            and not self.is_draft_worker
+            and not self.dsa_dcp_target
+            and self.dsa_index_kpool > 1
+            and self.qk_rope_head_dim == 0
+            and self.kv_cache_dtype == torch.bfloat16
+            and self.speculative_num_draft_tokens == 5
+            and is_npu_arch35()
+        ):
+            # Stock verification uses the complete fixed-width Q row count
+            # even for padded slots. BSND needs per-request lengths, not ends.
+            metadata.dsa_verify_bsnd_query_lengths = torch.full_like(
+                metadata.actual_seq_lengths_q, self.speculative_num_draft_tokens
+            )
+            logger.info("DSA sparse attention uses BSND for target verify bs=%d", bs)
         return metadata
 
     def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
