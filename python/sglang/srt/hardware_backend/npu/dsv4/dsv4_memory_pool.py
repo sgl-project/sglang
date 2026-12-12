@@ -464,6 +464,17 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in self.compression_ratios
         )
 
+    @property
+    def supports_decode_radix_cache(self) -> bool:
+        # C1/C2 KV and index rows share the full page id. PD transfers the
+        # SWA tail and any pending C2 half-pair separately for each request.
+        ratios = set(self.compression_ratios) - {0}
+        return (
+            self._is_v41_model()
+            and bool(ratios)
+            and ratios.issubset(NPUDSV4KVLayout.COMPRESSED_RATIOS)
+        )
+
     def compressed_kv_layout(self, compress_ratio: int):
         """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
