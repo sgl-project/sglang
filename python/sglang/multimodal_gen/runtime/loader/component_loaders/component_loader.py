@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
 )
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.utils import (
+    _compute_shard_stats,
     _list_safetensors_files,
     _normalize_component_type,
     component_name_to_loader_cls,
@@ -169,6 +170,8 @@ class ComponentLoader(ABC):
         self.component_architecture: str | None = None
         self.component_type: str | None = None
         self._native_load_manages_placement = False
+        self._last_resolved_weights_path: str | None = None
+        self._last_selected_weight_files: list[str] | None = None
 
     def structural_component_name(self, component_name: str) -> str:
         """Return the config slot without changing the exact policy key."""
@@ -353,6 +356,8 @@ class ComponentLoader(ABC):
 
         """
         self._native_load_manages_placement = False
+        self._last_resolved_weights_path = None
+        self._last_selected_weight_files = None
         self.component_load_precision(server_args, component_name)
         component_weight_override = self.resolve_component_weight_override(
             server_args, component_name
@@ -475,6 +480,8 @@ class ComponentLoader(ABC):
                     f"Error while loading customized {component_name}, falling back to native version"
                 )
             # fallback to native version
+            self._last_resolved_weights_path = None
+            self._last_selected_weight_files = None
             component = self._load_native_with_context(
                 component_model_path,
                 server_args,
@@ -514,6 +521,35 @@ class ComponentLoader(ABC):
                             server_args.should_start_component_on_cpu(component_name)
                         )
                     )
+                effective_path = (
+                    self._last_resolved_weights_path
+                    or component_weight_override
+                    or component_model_path
+                )
+                selected_files = (
+                    [f for f in self._last_selected_weight_files if os.path.isfile(f)]
+                    if self._last_selected_weight_files
+                    else None
+                )
+                if (
+                    selected_files
+                    and self._last_selected_weight_files is not None
+                    and len(selected_files) == len(self._last_selected_weight_files)
+                ):
+                    src_dir = (
+                        effective_path
+                        if isinstance(effective_path, str)
+                        and os.path.isdir(effective_path)
+                        else os.path.dirname(selected_files[0])
+                    )
+                    try:
+                        component._sglang_weight_source = {
+                            "source_weights_dir": src_dir,
+                            "selected_weight_files": tuple(selected_files),
+                            "shard_stats": _compute_shard_stats(selected_files),
+                        }
+                    except Exception:
+                        pass
             current_gpu_mem = current_platform.get_available_gpu_memory()
             model_size = get_memory_usage_of_component(component) or "NA"
             consumed = gpu_mem_before_loading - current_gpu_mem
@@ -754,6 +790,8 @@ class WeightOverrideComponentLoader(ComponentLoader):
         replicated_group: dist.ProcessGroup | None = None,
     ) -> nn.Module:
         """Restore mapped model state with optional TP/FSDP materialization."""
+        if weight_files:
+            self._last_selected_weight_files = list(weight_files)
         return maybe_load_fsdp_model(
             model_cls=model_cls,
             init_params=init_params,
@@ -806,6 +844,7 @@ class WeightOverrideComponentLoader(ComponentLoader):
             return component_model_path
         self.validate_component_weight_override(override)
         weights_path = materialize_weight(resolve_weight(override))
+        self._last_resolved_weights_path = weights_path
         logger.info("Using weight override for %s: %s", component_name, weights_path)
         return weights_path
 
