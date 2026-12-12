@@ -275,6 +275,38 @@ mod tests {
 
     use crate::render::ChatFormatter;
 
+    /// The fallback binds the conversation after merging template kwargs.
+    #[test]
+    fn fallback_preserves_glm53_messages() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/parity/glm-5.3.json"))
+                .unwrap();
+        let mut config = fixture["config"].clone();
+        config["chat_template"] = fixture["chat_template"].clone();
+        let formatter = ChatFormatter::from_tokenizer_config(&config).unwrap();
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "developer")
+            .unwrap();
+        let request =
+            serde_json::from_value::<dynamo_protocols::types::CreateChatCompletionRequest>(
+                case["request"].clone(),
+            )
+            .unwrap();
+        let request = crate::render::TemplateArgsRequest {
+            request: &request,
+            args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
+            messages: None,
+            tools: None,
+        };
+        assert_eq!(
+            formatter.render_prompt(&request).unwrap().as_str(),
+            case["prompt"].as_str().unwrap()
+        );
+    }
+
     /// GLM-5.3 is known by its template and always thinks; GLM-4.5's toggle is not GLM-5.3.
     #[test]
     fn template_selects_glm53() {

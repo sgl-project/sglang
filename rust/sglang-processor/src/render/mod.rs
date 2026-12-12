@@ -151,8 +151,34 @@ impl ChatFormatter {
                     message: QWEN38_DEVELOPER_ERROR.to_owned(),
                 })
             }
+            ChatFormatter::Glm53 {
+                formatter,
+                message_context,
+            } => {
+                let mut messages = match request.typed_messages() {
+                    Some(messages) => serde_json::to_value(messages),
+                    None => serde_json::to_value(request.messages()),
+                }
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                })?;
+                dynamo_renderer::request_rules::normalize_tool_call_arguments(&mut messages)
+                    .map_err(|error| TemplateError::Renderer {
+                        message: error.to_string(),
+                    })?;
+                let mut args = request.chat_template_args().cloned().unwrap_or_default();
+                args.insert(message_context.clone(), messages);
+                render_oai(
+                    formatter,
+                    &TemplateArgsRequest {
+                        request,
+                        args,
+                        messages: None,
+                        tools: None,
+                    },
+                )
+            }
             ChatFormatter::Beam { formatter, .. }
-            | ChatFormatter::Glm53 { formatter, .. }
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),

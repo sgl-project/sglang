@@ -45,6 +45,67 @@ mod tests {
     use super::super::test_utils::checkpoint_formatter;
     use super::*;
 
+    /// Negative-zero tool history takes the GLM fallback with real messages.
+    #[test]
+    fn glm53_fallback_preserves_messages_and_continuation() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../sglang-processor/tests/fixtures/parity/glm-5.3.json"
+        ))
+        .unwrap();
+        let formatter = checkpoint_formatter(
+            &fixture["config"],
+            fixture["chat_template"].as_str().unwrap(),
+        );
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "negative_zero_arguments")
+            .unwrap();
+        for continuing in [false, true] {
+            let mut body = case["request"].clone();
+            body["chat_template_kwargs"] = serde_json::json!({"__sglang_glm53_messages": []});
+            if continuing {
+                body["continue_final_message"] = true.into();
+                body["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "role": "assistant", "content": "Partial answer"
+                    }));
+            }
+            assert!(matches!(
+                formatter.render_request(body.clone(), &HashMap::new()),
+                Err(TemplateError::NeedsRenderFallback { .. })
+            ));
+            let request = serde_json::from_value(body.clone()).unwrap();
+            let rendered = render_chat(&formatter, body, &request, &HashMap::new()).unwrap();
+            let prompt = rendered.prompt.as_str();
+            assert!(prompt.contains("<|user|>Hi"), "{prompt}");
+            assert!(
+                prompt.contains("<tool_call>foo<arg_key>x</arg_key>"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("<arg_key>y</arg_key><arg_value>-0.0</arg_value>"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("<|observation|><tool_response>r</tool_response>"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.ends_with("<|user|>More<|assistant|><think>"),
+                "{prompt}"
+            );
+            assert_eq!(
+                rendered.continuation,
+                if continuing { "Partial answer" } else { "" }
+            );
+        }
+    }
+
     /// Floats Qwen3.8's renderer declines (serde_json prints them unlike Python)
     /// render through the template instead of failing the request.
     #[test]
