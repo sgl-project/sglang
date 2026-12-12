@@ -692,9 +692,23 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         tokenizer.clone(),
                     );
                     if let Some((listener, service)) = grpc_server {
+                        let kv_event_relay = cfg
+                            .server_args
+                            .deployment_info
+                            .kv_event_relay
+                            .as_ref()
+                            .map(|relay| {
+                                api_server::grpc::kv_events::KvEventRelay::start(&relay.endpoint)
+                            });
                         tokio::join!(
                             http,
-                            api_server::grpc::app::serve(listener, service, core, shutdown_rx)
+                            api_server::grpc::app::serve(
+                                listener,
+                                service,
+                                kv_event_relay,
+                                core,
+                                shutdown_rx
+                            )
                         );
                     } else {
                         http.await;
@@ -1305,6 +1319,62 @@ mod tests {
         assert!(std::net::TcpStream::connect(http_addr).is_err());
         assert!(std::net::TcpStream::connect(grpc_addr).is_err());
         drop((client, stream));
+        rt.request_shutdown();
+    }
+
+    /// A graceful drain ends the open `SubscribeKvEvents` streams, which never
+    /// end by themselves, instead of waiting out the graceful-close timeout.
+    #[test]
+    fn grpc_drain_ends_kv_event_streams() {
+        use sglang_api_types::api::v1::kv_events_client::KvEventsClient;
+        use std::time::Duration;
+
+        use crate::message::config::{DeploymentInfo, KvEventRelaySource};
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            deployment_info: DeploymentInfo {
+                // No publisher binds it: the stream stays open and idle.
+                kv_event_relay: Some(KvEventRelaySource {
+                    endpoint: format!("ipc:///tmp/sglang-test-{}", uuid::Uuid::new_v4()),
+                    block_size: 1,
+                }),
+                ..Default::default()
+            },
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        // Multi-threaded, as in `grpc_drains_with_http`.
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut stream = client_runtime.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .expect("connect gRPC client");
+            KvEventsClient::new(channel)
+                .subscribe_kv_events(proto::SubscribeKvEventsRequest {})
+                .await
+                .expect("SubscribeKvEvents RPC")
+                .into_inner()
+        });
+
+        rt.begin_drain(false);
+        let status = client_runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), stream.message()).await
+            })
+            .expect("the drain left the KV event stream open")
+            .expect_err("the stream must end with a status");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        wait_drain_complete(&rt);
+        drop(stream);
         rt.request_shutdown();
     }
 

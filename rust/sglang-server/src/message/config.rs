@@ -695,6 +695,11 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    /// The scheduler publisher's private PUB socket this listener relays as
+    /// `sglang.api.v1.KvEvents`; set only when it publishes and gRPC is on. Reported
+    /// only as gRPC's `grpc_kv_events_block_size`.
+    #[serde(skip_serializing)]
+    pub kv_event_relay: Option<KvEventRelaySource>,
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
@@ -742,6 +747,14 @@ pub struct KvEventSource {
     pub dp_rank: u32,
     pub endpoint: String,
     pub topic: String,
+    pub block_size: u32,
+}
+
+/// The private socket the listener relays, and its events' block size, which
+/// Python computes as for `kv_event_sources`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct KvEventRelaySource {
+    pub endpoint: String,
     pub block_size: u32,
 }
 

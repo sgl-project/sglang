@@ -1690,6 +1690,110 @@ pub struct HiCacheStorageResponse {
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubscribeKvEventsRequest {}
+/// Mirrors the engine's EventBatch: \[ts, events, attn_dp_rank\], plus the ZMQ sequence frame.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvEventBatch {
+    /// the engine publisher's own number, same as on ZMQ
+    #[prost(uint64, tag = "1")]
+    pub sequence_number: u64,
+    #[prost(double, tag = "2")]
+    pub ts: f64,
+    #[prost(uint32, optional, tag = "3")]
+    pub attn_dp_rank: ::core::option::Option<u32>,
+    #[prost(message, repeated, tag = "4")]
+    pub events: ::prost::alloc::vec::Vec<KvCacheEvent>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KvCacheEvent {
+    #[prost(oneof = "kv_cache_event::Event", tags = "1, 2, 3")]
+    pub event: ::core::option::Option<kv_cache_event::Event>,
+}
+/// Nested message and enum types in `KvCacheEvent`.
+pub mod kv_cache_event {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "1")]
+        BlockStored(super::BlockStored),
+        #[prost(message, tag = "2")]
+        BlockRemoved(super::BlockRemoved),
+        #[prost(message, tag = "3")]
+        AllBlocksCleared(super::AllBlocksCleared),
+    }
+}
+/// Block hashes are uniformly random 64-bit values, so fixed width is smaller
+/// and cheaper to encode than a varint.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlockStored {
+    #[prost(sfixed64, repeated, tag = "1")]
+    pub block_hashes: ::prost::alloc::vec::Vec<i64>,
+    /// unset for a root block
+    #[prost(sfixed64, optional, tag = "2")]
+    pub parent_block_hash: ::core::option::Option<i64>,
+    #[prost(uint32, tag = "5")]
+    pub block_size: u32,
+    #[prost(string, optional, tag = "7")]
+    pub medium: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "8")]
+    pub cache_salt: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "9")]
+    pub session_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub lora_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// one per block
+    #[prost(message, repeated, tag = "11")]
+    pub mm_routing_spans: ::prost::alloc::vec::Vec<BlockMmRoutingSpans>,
+    /// flat across all blocks in the event
+    #[prost(oneof = "block_stored::TokenIds", tags = "3, 4")]
+    pub token_ids: ::core::option::Option<block_stored::TokenIds>,
+}
+/// Nested message and enum types in `BlockStored`.
+pub mod block_stored {
+    /// flat across all blocks in the event
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum TokenIds {
+        #[prost(message, tag = "3")]
+        Single(super::TokenIdList),
+        /// EAGLE pages: \[token, next token\]
+        #[prost(message, tag = "4")]
+        Pairs(super::TokenIdPairList),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TokenIdList {
+    #[prost(uint64, repeated, tag = "1")]
+    pub token_ids: ::prost::alloc::vec::Vec<u64>,
+}
+/// \[token, next token\] pairs flattened: token_ids\[2i\], token_ids\[2i + 1\].
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TokenIdPairList {
+    #[prost(uint64, repeated, tag = "1")]
+    pub token_ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BlockRemoved {
+    #[prost(sfixed64, repeated, tag = "1")]
+    pub block_hashes: ::prost::alloc::vec::Vec<i64>,
+    #[prost(string, optional, tag = "2")]
+    pub medium: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AllBlocksCleared {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BlockMmRoutingSpans {
+    #[prost(message, repeated, tag = "1")]
+    pub spans: ::prost::alloc::vec::Vec<MmRoutingSpan>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MmRoutingSpan {
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    #[prost(uint64, tag = "2")]
+    pub length: u64,
+    #[prost(string, tag = "3")]
+    pub label: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OllamaMessage {
     #[prost(string, tag = "1")]
@@ -4001,6 +4105,10 @@ pub struct DeploymentInfo {
     /// Each of them reports the same list, so one connection finds the rest.
     #[prost(message, repeated, tag = "20")]
     pub node_listeners: ::prost::alloc::vec::Vec<NodeRustListener>,
+    /// Set when this listener streams its own rank's (dp_rank's) events over
+    /// `KvEvents`: the block size, in tokens, of their block hashes.
+    #[prost(uint32, optional, tag = "21")]
+    pub grpc_kv_events_block_size: ::core::option::Option<u32>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.
