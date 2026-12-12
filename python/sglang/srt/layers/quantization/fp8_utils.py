@@ -2946,9 +2946,39 @@ def requant_block_scale_ue8m0_for_deepgemm(
     ):
         return False
 
+    # Set by restore_block_scale_ue8m0_for_deepgemm before a weight reload.
+    packed = getattr(weight_scale, "ue8m0_packed", None)
+    weight_storage = weight.data
     requant_weight_ue8m0_inplace(weight, weight_scale, weight_block_size)
+    if packed is not None:
+        # Captured CUDA graphs read the storages of the first load.
+        for param, storage in ((weight, weight_storage), (weight_scale, packed)):
+            storage.copy_(param.data)
+            param.data = storage
+        weight_scale.ue8m0_packed = None
     weight_scale.format_ue8m0 = True
+    weight_scale.ue8m0_requanted = True
     return True
+
+
+def restore_block_scale_ue8m0_for_deepgemm(
+    weight: torch.nn.Parameter,
+    weight_scale: torch.nn.Parameter,
+    weight_block_size: List[int],
+) -> None:
+    """Undo requant_block_scale_ue8m0_for_deepgemm so checkpoint scales load again.
+
+    The requantized weight stays; its UE8M0 scales come back as exact fp32 values.
+    """
+    if not getattr(weight_scale, "ue8m0_requanted", False):
+        return
+    n, k = weight.shape[-2:]
+    packed = weight_scale.data
+    scale = inverse_transform_scale_ue8m0(packed, mn=n)
+    weight_scale.data = scale[..., : ceil_div(k, weight_block_size[1])].contiguous()
+    weight_scale.ue8m0_packed = packed
+    weight_scale.format_ue8m0 = False
+    weight_scale.ue8m0_requanted = False
 
 
 def requant_weight_ue8m0(
@@ -3193,23 +3223,22 @@ def _inverse_transform_scale_ue8m0_impl(sf_packed):
     assert sf_packed.dtype == torch.int32
 
     mn_repeat_128, k_div_4 = sf_packed.shape
-    mn = mn_repeat_128 // block_size
+    mn = ceil_div(mn_repeat_128, block_size)
     k = k_div_4 * 4
 
     # packed u8 -> fp32
     sf_u8 = sf_packed.contiguous().flatten().view(torch.uint8).view(mn_repeat_128, k)
     sf_fp32 = (sf_u8.to(torch.int32) << 23).view(torch.float32)
 
-    # remove repeat
-    sf_reshaped = sf_fp32.view(mn, block_size, k)
-    sf_unrepeated = sf_reshaped[:, 0:1, :]
-    if not torch.all(sf_unrepeated == sf_reshaped):
+    # remove repeat; the last block may be partial
+    sf_unrepeated = sf_fp32[::block_size].contiguous()
+    sf_reshaped = sf_unrepeated.repeat_interleave(block_size, dim=0)[:mn_repeat_128]
+    if not torch.all(sf_reshaped == sf_fp32):
         from sglang.srt.debug_utils.dumper import get_tensor_info
 
         raise AssertionError(
             f"sf_unrepeated != sf_reshaped ({get_tensor_info(sf_unrepeated)=} {get_tensor_info(sf_reshaped)=})"
         )
-    sf_unrepeated = sf_unrepeated.squeeze(1).contiguous()
 
     assert sf_unrepeated.shape == (mn, k)
     return sf_unrepeated

@@ -158,13 +158,10 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
 
 class TestInverseTransformScaleUe8m0(CustomTestCase):
     def test_round_trip(self):
-        for _ in range(100):
-            weight_bf16 = torch.randn(
-                # DeepSeek V3 kv_b_proj
-                (32768, 512),
-                dtype=torch.bfloat16,
-                device="cuda",
-            )
+        # DeepSeek V3 kv_b_proj, then a fused q_a + kv_a projection
+        # (its last row block holds 64 rows).
+        for shape in [(32768, 512)] * 100 + [(2112, 1024)]:
+            weight_bf16 = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
 
             weight_block_size = [128, 128]
 

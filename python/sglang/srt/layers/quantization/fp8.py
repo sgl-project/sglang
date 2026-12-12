@@ -86,6 +86,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    restore_block_scale_ue8m0_for_deepgemm,
     stage_deepgemm_ue8m0_scale,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
@@ -815,6 +816,14 @@ class Fp8LinearMethod(LinearMethodBase):
             is_checkpoint_fp8_serialized=self.is_checkpoint_fp8_serialized,
             params_dtype=params_dtype,
         )
+
+    def restore_weights_before_loading(self, layer: Module) -> None:
+        if self.block_quant:
+            restore_block_scale_ue8m0_for_deepgemm(
+                weight=layer.weight,
+                weight_scale=layer.weight_scale_inv,
+                weight_block_size=self.weight_block_size,
+            )
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
