@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
     MatchResult,
+    tree_retirement_page_size,
 )
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -994,6 +995,8 @@ class SWAComponent(TreeComponent):
         return effective_cache_len
 
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
+        tree_page = tree_retirement_page_size(self.cache)
+        kwargs = {} if tree_page is None else {"page_size": tree_page}
         self.cache.kv_storage().advance(
             req,
             pre_len,
@@ -1004,6 +1007,7 @@ class SWAComponent(TreeComponent):
             window_sub_pool=self.window_sub_pool,
             reprefill_tail_tokens=self.cache.window_reprefill_tail_tokens(req),
             shares_prefixes=True,
+            **kwargs,
         )
 
     def free_out_of_window_slots(

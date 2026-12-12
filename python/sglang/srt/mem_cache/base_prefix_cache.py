@@ -27,6 +27,7 @@ from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.kv.advance import retires_at_allocator_page
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_match import (
@@ -258,6 +259,21 @@ def evictable_by_sub_pool(tree_cache, allocator=None) -> dict[str, int]:
             tree_cache.mamba_evictable_size() if tree_cache.supports_mamba() else 0
         )
     return evictable
+
+
+def tree_retirement_page_size(tree_cache) -> Optional[int]:
+    """The prefix tree's page size for static-pool window retirement when it
+    shares prefixes at a page other than its allocator's, outside padded CP
+    and DCP; otherwise None."""
+    if not isinstance(tree_cache, BasePrefixCache):
+        return None
+    allocator = tree_cache.token_to_kv_pool_allocator
+    if allocator.storage is not None or not tree_cache.supports_prefix_sharing():
+        return None
+    page_size = tree_cache.page_size
+    if page_size == allocator.page_size or retires_at_allocator_page():
+        return None
+    return page_size
 
 
 @dataclasses.dataclass
