@@ -3516,6 +3516,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
     ):
+        # A control request can reach a worker that has never served generation.
+        # Its receive loop must consume the router's broadcast acknowledgement.
+        self.auto_create_handle_loop()
         loop = asyncio.get_event_loop()
         self._pause_continue_future = loop.create_future()
         self._dispatch_to_scheduler(obj)
